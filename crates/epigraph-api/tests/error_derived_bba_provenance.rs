@@ -241,9 +241,10 @@ async fn rows(pool: &PgPool, claim: Uuid, frame: Uuid) -> Vec<epigraph_db::MassF
     .expect("read BBA rows")
 }
 
-/// Promotion moves the latest `hypothesis_assessment` BBA with its
-/// provenance, so the moved row keeps the source's effective weight, and the
-/// source row is gone afterwards. The source row
+/// Promotion moves the `hypothesis_assessment` BBAs with their provenance, so
+/// the moved row keeps the source's effective weight, and nothing is left on
+/// `hypothesis_assessment` afterwards. Since migration 422 every row moves, in
+/// place (the same row id), not only the latest one. The source row
 /// is seeded typed, with a reliability, an intra locality and an evidence
 /// link: an untyped error_derived source would let a copy that drops all four
 /// columns pass.
@@ -303,14 +304,29 @@ async fn promote_copies_the_source_bba_with_its_provenance(
     )
     .await
     .expect("store the typed source BBA");
-    // Latest by construction, so the route copies this row.
-    sqlx::query("UPDATE mass_functions SET created_at = NOW() + interval '1 minute' WHERE id = $1")
-        .bind(source_id)
-        .execute(&pool)
-        .await
-        .expect("make the typed source the latest row");
+    // The gate reads the fold of every row since 422 (backlog 4146768d), and
+    // the untyped analysis (weight 0.5) and the intra-discounted source
+    // together fold below 0.6: a full-weight row from a third agent clears it.
+    let gate_agent = seed_agent(&pool).await;
+    epigraph_db::MassFunctionRepository::store_with_perspective(
+        &pool,
+        a.hypothesis,
+        a.frame,
+        Some(gate_agent),
+        None,
+        &serde_json::json!({"0": 0.8, "0,1": 0.2}),
+        None,
+        Some("error_derived"),
+        Some(1.0),
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("store the gate-clearing BBA");
+    let before = rows(&pool, a.hypothesis, a.frame).await.len();
 
-    // Snapshot the source BEFORE promoting: the promotion retires it.
+    // Snapshot the source BEFORE promoting: the promotion moves it.
     let source = rows(&pool, a.hypothesis, a.frame)
         .await
         .into_iter()
@@ -333,15 +349,15 @@ async fn promote_copies_the_source_bba_with_its_provenance(
     assert!(status.is_success(), "promote: {status} {body}");
 
     assert!(
-        rows(&pool, a.hypothesis, a.frame)
-            .await
-            .iter()
-            .all(|r| r.id != source_id),
-        "the promoted source row is retired from hypothesis_assessment"
+        rows(&pool, a.hypothesis, a.frame).await.is_empty(),
+        "nothing is left on hypothesis_assessment"
     );
     let copies = rows(&pool, a.hypothesis, rv_frame).await;
-    assert_eq!(copies.len(), 1, "one promoted BBA: {copies:?}");
-    let copy = &copies[0];
+    assert_eq!(copies.len(), before, "every row moved: {copies:?}");
+    let copy = copies
+        .iter()
+        .find(|r| r.id == source_id)
+        .expect("the source row itself moved");
     assert_eq!(copy.source_agent_id, Some(source_agent));
     assert_eq!(copy.masses, source.masses);
     assert_eq!(copy.combination_method.as_deref(), Some("auto_wire"));

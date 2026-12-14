@@ -3773,6 +3773,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          It returns a count, no row. The viewer is spent on the stamp, which the definer reads.",
     ),
     (
+        "mass_function.rs",
+        "promote_hypothesis_bbas",
+        "WRITE through migration 422's SECURITY DEFINER `epigraph_promote_hypothesis_bbas` \
+         on the promotion's STAMPED transaction (`AppState::write_as`, or the CLI's maintenance \
+         connection): it moves every BBA of one promoted hypothesis from \
+         `hypothesis_assessment` to `research_validity` in place, and the definer refuses a \
+         session that does not write the claim (BPB01), a claim not yet promoted (BPB02) or a \
+         move that would collide on `research_validity` (BPB04). It returns a count, no row. \
+         The viewer is spent on the stamp, which the definer reads.",
+    ),
+    (
         "paper.rs",
         "set_source_digest_if_null",
         "WRITE of one `papers.source_digest` (migration 377) on the document ingest's own \

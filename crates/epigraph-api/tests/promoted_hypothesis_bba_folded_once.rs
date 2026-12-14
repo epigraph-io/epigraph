@@ -159,6 +159,22 @@ async fn analyze_new_result(
     body
 }
 
+/// Give `claim`'s live BBAs full weight (`source_strength` 1.0). Since
+/// migration 422 (backlog 4146768d) the promotion gate reads the FOLD, which
+/// weights the analyze route's untyped `error_derived` row at 0.5: one
+/// analysis folds to about 0.41, below the 0.6 gate. These tests are about
+/// who may promote and what moves, not about the weight.
+async fn full_weight(pool: &PgPool, claim: Uuid) {
+    sqlx::query(
+        "UPDATE mass_functions SET source_strength = 1.0 \
+          WHERE claim_id = $1 AND retracted_at IS NULL",
+    )
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("give the BBAs full weight");
+}
+
 /// Bring `claim` to a promotable state through the real `analyze` route: a
 /// completed experiment whose result has an analysis with an explicit scope,
 /// and the `error_derived` BBA that route writes (untyped, no `evidence_id`)
@@ -173,6 +189,7 @@ async fn make_promotable(
     let rv_frame = ensure_frame(pool, "research_validity").await;
     let (addr, shutdown) = spawn_app(conn_opts).await;
     analyze_new_result(pool, addr, agent, claim, "supports").await;
+    full_weight(pool, claim).await;
 
     let source = rows(pool, claim, hyp_frame).await;
     assert_eq!(
@@ -692,6 +709,7 @@ async fn make_promotable_by_legacy_rows(
     )
     .await
     .expect("seed the error_derived BBA");
+    full_weight(pool, claim).await;
     let (addr, shutdown) = spawn_app(conn_opts).await;
     Ready {
         addr,
@@ -873,17 +891,17 @@ async fn a_promotion_racing_a_committed_promotion_is_refused(
     );
 }
 
-/// The source BBA can be retracted between the route's read of it and the
-/// retire step (SPEC §11 K4a site 6, through the REST route): since backlog
-/// b9c4e809 the read runs on the promotion's own transaction after the status
-/// flip, and a concurrent retraction that commits after that read is seen by
-/// the retire's re-check. Here the retraction lands inside the promotion's
-/// transaction right after the read, deterministically: a trigger on the
-/// research_validity copy (`copy_to_frame`, which follows the read and
-/// precedes the retire). A retracted row is never retired: the promotion is
-/// refused as a caller that cannot retire its source, and nothing is written.
+/// The source BBA can be retracted between the promotion gate's read and the
+/// move (SPEC §11 K4a site 6, through the REST route). Before migration 422
+/// the promotion copied the latest row and then retired it, and a retracted
+/// source refused the promotion. Since 422 (backlog 4146768d) the promotion
+/// MOVES every row in place, retracted ones included: a retraction that lands
+/// inside the promotion's transaction is carried onto `research_validity`,
+/// never undone and never duplicated. Here the retraction lands
+/// deterministically on the status flip (a trigger on the claim row, which
+/// follows the gate and precedes the move).
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_source_retracted_between_the_read_and_the_retire_refuses_the_promotion(
+async fn a_source_retracted_between_the_read_and_the_move_moves_retracted(
     pool_opts: PgPoolOptions,
     conn_opts: PgConnectOptions,
 ) {
@@ -910,10 +928,10 @@ async fn a_source_retracted_between_the_read_and_the_retire_refuses_the_promotio
         "PREMISE: the source is live"
     );
 
-    // The race, made deterministic: the promotion's research_validity copy
-    // (written after the source read, before the retire) retracts the source
-    // in the same transaction (all three retraction columns, as the retract
-    // definer writes them).
+    // The race, made deterministic: the promotion's status flip (after the
+    // gate's read, before the move) retracts the source in the same
+    // transaction (all three retraction columns, as the retract definer
+    // writes them).
     for sql in [
         format!(
             "CREATE FUNCTION k4a_s6_race() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER \
@@ -925,10 +943,11 @@ async fn a_source_retracted_between_the_read_and_the_retire_refuses_the_promotio
             source.id
         ),
         format!(
-            "CREATE TRIGGER k4a_s6_race AFTER INSERT ON mass_functions FOR EACH ROW \
-             WHEN (NEW.claim_id = '{}'::uuid AND NEW.frame_id = '{}'::uuid) \
+            "CREATE TRIGGER k4a_s6_race AFTER UPDATE ON claims FOR EACH ROW \
+             WHEN (NEW.id = '{}'::uuid \
+                   AND NEW.properties->>'hypothesis_status' = 'promoted') \
              EXECUTE FUNCTION k4a_s6_race()",
-            r.claim, r.rv_frame
+            r.claim
         ),
     ] {
         sqlx::query(&sql)
@@ -938,50 +957,20 @@ async fn a_source_retracted_between_the_read_and_the_retire_refuses_the_promotio
     }
 
     let (status, body) = promote(r.addr, agent, r.claim).await;
-    assert_eq!(
-        status,
-        reqwest::StatusCode::FORBIDDEN,
-        "a source retracted since the read must refuse the promotion: {status} {body}"
-    );
-    assert!(
-        body.contains("cannot retire that BBA"),
-        "the refusal is the retire's clean false, not an error: {body}"
-    );
-    assert!(
-        rows(&pool, r.claim, r.rv_frame).await.is_empty(),
-        "a refused promotion writes no research_validity copy"
-    );
-    assert!(
-        rows(&pool, r.claim, r.hyp_frame)
-            .await
-            .iter()
-            .any(|row| row.id == source.id),
-        "a refused promotion leaves the source in place"
-    );
-    assert!(
-        !retracted(pool.clone(), source.id).await,
-        "the race's retraction rolled back with the refused promotion"
-    );
-    let promoted: Option<String> =
-        sqlx::query_scalar("SELECT properties->>'hypothesis_status' FROM claims WHERE id = $1")
-            .bind(r.claim)
-            .fetch_one(&pool)
-            .await
-            .expect("read the status");
-    assert_ne!(
-        promoted.as_deref(),
-        Some("promoted"),
-        "a refused promotion leaves the status unpromoted"
-    );
-
-    // CALIBRATION: without the race the same promotion lands, so the refusal
-    // above was the retracted row's.
-    for sql in [
-        "DROP TRIGGER k4a_s6_race ON mass_functions",
-        "DROP FUNCTION k4a_s6_race()",
-    ] {
-        sqlx::query(sql).execute(&pool).await.expect(sql);
-    }
-    let (status, body) = promote(r.addr, agent, r.claim).await;
     assert!(status.is_success(), "promote: {status} {body}");
+    assert!(
+        rows(&pool, r.claim, r.hyp_frame).await.is_empty(),
+        "nothing is left on hypothesis_assessment"
+    );
+    let on_rv = rows(&pool, r.claim, r.rv_frame).await;
+    assert_eq!(
+        on_rv.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![source.id],
+        "the source row itself moved, once: {on_rv:?}"
+    );
+    assert!(
+        retracted(pool.clone(), source.id).await,
+        "the race's retraction is carried onto research_validity, not undone"
+    );
+    assert_eq!(on_rv[0].masses, source.masses, "with its masses");
 }

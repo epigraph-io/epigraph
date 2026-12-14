@@ -378,7 +378,8 @@ pub fn is_lineage_relationship(s: &str) -> bool {
 /// created OR re-asserted.
 ///
 /// Delegates to `epigraph_engine::edge_factor::auto_wire_edge_if_epistemic`,
-/// which uses the canonical `binary_truth` frame and the `RestrictionKind`
+/// which files the BBA on the canonical `binary_truth` frame (on a hypothesis
+/// target, its status frame: backlog 4146768d) and uses the `RestrictionKind`
 /// transmission factors per `RestrictionProfile::scientific()`. Then runs
 /// 1-hop propagation to dependents (reasoning-trace input chain) — an
 /// HTTP-only concern that doesn't belong in the engine factor module.

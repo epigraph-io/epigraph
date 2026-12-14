@@ -7028,6 +7028,29 @@ the commit that closes it. No block is open.
   backfill: migrate in a write-quiet window; a lock not taken within its 3s `lock_timeout`
   aborts the file with nothing changed. **Applied to throwaway databases only, NOT to any
   deployed database.**
+- **422**: `hypothesis_bba_analysis_slot_and_promote_move` (backlog 4146768d). A hypothesis's
+  belief was split: a second analysis by one agent replaced the first (both sat on the agent's
+  unslotted key), and a promotion copied only the latest `hypothesis_assessment` row onto
+  `research_validity`, leaving every other row on a frame no reader of a promoted hypothesis
+  reads. Re-states 372's `mass_functions_slot_shape` with a fifth kind, `analysis` (`slot_id` =
+  the analysed experiment result), so each analysed result is its own row and a re-analysis of
+  one result replaces its row; the other kinds and shape rules are 372's.
+  Adds `epigraph_promote_hypothesis_bbas(claim) RETURNS bigint`, SECURITY DEFINER on
+  `pg_catalog, pg_temp`, owned by `epigraph_maintenance`, EXECUTE for `epigraph_app` (and the
+  maintenance role) only: the BBA twin of 345's factor move. It moves every row of the claim on
+  `hypothesis_assessment` to `research_validity` by an UPDATE of `frame_id` in place (id, owner
+  group, visibility, author, slot, masses and retraction state kept; retracted rows move too).
+  It refuses, moving nothing: BPB01 (42501) unless the session writes the claim; BPB02 (55000)
+  unless the claim is `promoted`; BPB03 (P0002) when a frame is missing; BPB04 (23505) when a
+  row would collide on `research_validity` (267's key or 372's one-live-unslotted index); 22004
+  for a NULL claim. Registered with `epigraph-tenancy-backfill verify` (owner and app grant).
+  No reader, policy or other grant changes; a BBA a writer left on `binary_truth` for a
+  hypothesis before this change stays there (the `hypothesis_fold_census` binary reports it).
+  Pinned by `epigraph-db/tests/hypothesis_bba_promote_definer_422.rs` and
+  `epigraph-api/tests/hypothesis_one_fold.rs`. Undo: `docs/runbooks/422-undo.sql` (roll the
+  binary back first; refuses while any `analysis` slot row exists; run it before
+  `372-undo.sql`). **Deploy order:** migrate, then the binary (an older binary runs unchanged
+  beside 422). **Applied to throwaway databases only, NOT to any deployed database.**
 - **424**: `prompt_frame_conflict` (backlog 510d3fe3). The database runs neither zstd nor BLAKE3,
   so 388's registration stored the FIRST frame under a prompt-file key forever (`ON CONFLICT
   (blob_hash) DO NOTHING`, comparing only `raw_size`) and dropped every later frame unseen: a

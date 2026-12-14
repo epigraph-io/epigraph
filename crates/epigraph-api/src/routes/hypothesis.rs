@@ -374,32 +374,26 @@ pub async fn hypothesis_status(
         })?;
 
     let (bel_supported, bel_unsupported) = if let Some((fid,)) = frame_id {
-        // Propagated for the same reason as the two reads below: this is the
-        // first of the four statements that now share one connection, so under
-        // `SessionGucMode::Transaction` a swallow here is what would abort the
-        // transaction and make all three later defaults fire silently.
-        let mass_rows =
-            epigraph_db::MassFunctionRepository::get_for_claim_frame(&mut *read, &viewer, id, fid)
-                .await
-                .map_err(|e| ApiError::InternalError {
-                    message: format!("{e}"),
-                })?;
-
-        // Use the most recent mass function's masses for belief
-        if let Some(latest) = mass_rows.last() {
-            let m_supported = latest
-                .masses
-                .get("0")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let m_unsupported = latest
-                .masses
-                .get("1")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            (m_supported, m_unsupported)
-        } else {
-            (0.0, 0.0)
+        // THE FOLD, not one row (backlog 4146768d): every BBA on the frame
+        // (each analysis, each edge factor, each evidence row), discounted and
+        // combined by the same pipeline that writes the claim's cache
+        // (`recompute_claim_belief_on_frame`), so this status, the promotion
+        // gate it feeds and `get_belief` read one value. This read used to
+        // take `mass_rows.last()`, the most recent row alone, so a second
+        // analysis or an edge factor changed `get_belief` and left the status
+        // where it was. Propagated, not swallowed: this is the first of the
+        // statements that share one connection, so under
+        // `SessionGucMode::Transaction` a swallow here would abort the
+        // transaction and make the later defaults fire silently.
+        match epigraph_engine::edge_factor::preview_claim_belief_on_frame(
+            &mut read, &viewer, id, fid,
+        )
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to fold the hypothesis's belief: {e}"),
+        })? {
+            Some(fold) => (fold.belief, fold.disbelief),
+            None => (0.0, 0.0),
         }
     } else {
         (0.0, 0.0)
@@ -584,15 +578,8 @@ pub async fn promote_hypothesis(
     // the status write of every group-owned hypothesis as a "conflict".
     let mut tx = state.write_as(&viewer, "promote_hypothesis").await?;
 
-    // Get frame IDs
-    let hyp_frame: (Uuid,) =
-        sqlx::query_as("SELECT id FROM frames WHERE name = 'hypothesis_assessment'")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| ApiError::InternalError {
-                message: format!("hypothesis_assessment frame not found: {e}"),
-            })?;
-
+    // The target frame's id, for the response (the BBA and factor moves name
+    // both frames themselves).
     let rv_frame: (Uuid,) =
         sqlx::query_as("SELECT id FROM frames WHERE name = 'research_validity'")
             .fetch_one(&mut *tx)
@@ -641,50 +628,32 @@ pub async fn promote_hypothesis(
         return Err(status_write_refused(id));
     }
 
-    // 1. Copy the most recent mass function from hypothesis_assessment to research_validity
-    let mass_rows = epigraph_db::MassFunctionRepository::get_for_claim_frame(
-        &mut *tx,
-        &viewer,
-        id,
-        hyp_frame.0,
-    )
-    .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("{e}"),
-    })?;
-
-    // `copy_to_frame` keeps evidence_type, source_strength, locality_tag and
-    // evidence_id, which the raw INSERT this replaced dropped (bc06ec6f).
-    //
-    // The promotion MOVES the BBA: the source row is retired in the same
-    // transaction (backlog 846b808e). Both frames are binary, so a copy left
-    // beside its source was read, and for an evidence-less row folded, twice.
-    // A caller who cannot retire the source is refused and nothing is written.
-    if let Some(latest) = mass_rows.last() {
-        epigraph_db::MassFunctionRepository::copy_to_frame(&mut *tx, latest, rv_frame.0)
-            .await
-            .map_err(|e| ApiError::InternalError {
-                message: format!("Failed to copy mass function: {e}"),
-            })?;
-        let retired = epigraph_db::ExperimentRepository::retire_promoted_hypothesis_bba(
-            &mut *tx,
-            &viewer,
-            latest.id,
-            id,
-            hyp_frame.0,
-        )
+    // 1. MOVE every BBA of the hypothesis from hypothesis_assessment to
+    //    research_validity (backlog 4146768d). This copied the most recent
+    //    row alone and retired it, so every other input of the fold the gate
+    //    above read (another analysis, another agent's analysis, an edge
+    //    factor) stayed behind on a frame no reader of a promoted hypothesis
+    //    reads. Migration 422's definer updates each row's frame in place,
+    //    keeping its id, owner group, author and slot: the promoter could not
+    //    move another agent's row itself (it is owned by that agent's group),
+    //    and a copy would re-own it. It refuses a session that does not write
+    //    this (already promoted, step 0) claim, and refuses rather than merge
+    //    a row whose key research_validity already holds (409).
+    epigraph_db::MassFunctionRepository::promote_hypothesis_bbas(&mut tx, id)
         .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("Failed to retire the promoted mass function: {e}"),
+        .map_err(|e| {
+            if crate::errors::db_is_insufficient_privilege(&e) {
+                status_write_refused(id)
+            } else if let epigraph_db::DbError::Refused { message, .. } = &e {
+                ApiError::Conflict {
+                    reason: format!("{message}; nothing was written"),
+                }
+            } else {
+                ApiError::InternalError {
+                    message: format!("Failed to move the hypothesis's BBAs: {e}"),
+                }
+            }
         })?;
-        if !retired {
-            return Err(ApiError::Forbidden {
-                reason: "promotion moves the hypothesis_assessment BBA onto research_validity, \
-                         and this caller cannot retire that BBA; nothing was written"
-                    .to_string(),
-            });
-        }
-    }
 
     // 2. Add to research_validity frame
     sqlx::query(
@@ -713,7 +682,16 @@ pub async fn promote_hypothesis(
             }
         })?;
 
-    // 4. The status was written first (step 0).
+    // 4. Refold the cache from the frame that now holds the evidence, by
+    //    the owner rule every recompute uses, so `get_belief` serves the fold
+    //    the gate read (research_validity) and not the moved frame's.
+    epigraph_engine::edge_factor::recompute_claim_cached_belief(&mut tx, &viewer, id)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to refold the promoted hypothesis's belief: {e}"),
+        })?;
+
+    // 5. The status was written first (step 0).
 
     tx.commit().await.map_err(|e| ApiError::InternalError {
         message: format!("Promotion transaction failed: {e}"),
