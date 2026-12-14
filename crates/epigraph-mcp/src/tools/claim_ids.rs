@@ -1,14 +1,18 @@
-//! Abbreviated claim ids (backlog `30d8b667`).
+//! Abbreviated claim ids (backlog `30d8b667`) and external ids (backlog
+//! `16f30831`, K9).
 //!
-//! * `resolve_claim_id_prefix`: the claims an 8-or-more hex prefix (the
-//!   `30d8b667` form prose and backlog items cite) names, every match when it
-//!   is ambiguous.
+//! * `resolve_claim_id_prefix`: the claims (or, with `kind`, the edges or
+//!   papers) an 8-or-more hex prefix (the `30d8b667` form prose and backlog
+//!   items cite) names, every match when it is ambiguous.
+//! * `resolve_external_id`: the records whose `properties.external` declares
+//!   an external id (migration 423).
 //! * `lint_claim_id_citations`: the claim ids a claim's text cites, each
 //!   classified by whether the citation is wired as an edge to the claim.
 //!
-//! Both are reads on the caller's viewer-stamped connection. A claim the
-//! caller cannot read is not a match, so a prefix naming only hidden claims
-//! reads exactly like one naming nothing; a hidden edge is not wiring.
+//! All are reads on the caller's viewer-stamped connection. A record the
+//! caller cannot read is not a match, so a prefix or external id naming only
+//! hidden records reads exactly like one naming nothing; a hidden edge is not
+//! wiring.
 
 use std::collections::HashSet;
 
@@ -16,15 +20,15 @@ use rmcp::model::*;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
+use crate::errors::{from_service, internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
-use crate::types::{LintClaimIdCitationsParams, ResolveClaimIdPrefixParams};
+use crate::types::{
+    LintClaimIdCitationsParams, ResolveClaimIdPrefixParams, ResolveExternalIdParams,
+};
 
 use epigraph_core::ClaimId;
-use epigraph_db::{id_prefix_bounds, ClaimIdPrefixMatch, ClaimIdPrefixRepository, ClaimRepository};
+use epigraph_db::{id_prefix_bounds, ClaimIdPrefixRepository, ClaimRepository};
 
-const DEFAULT_MATCH_LIMIT: i64 = 10;
-const MAX_MATCH_LIMIT: i64 = 50;
 /// Matches looked up per cited token by the lint. A citation with more
 /// readable matches than this is ambiguous whatever they are.
 const LINT_MATCHES_PER_TOKEN: i64 = 10;
@@ -39,64 +43,35 @@ fn success_json(value: &impl Serialize) -> Result<CallToolResult, McpError> {
     )]))
 }
 
-#[derive(Debug, Serialize)]
-struct PrefixMatch {
-    id: Uuid,
-    content: String,
-    content_truncated: bool,
-    is_current: bool,
-}
-
-impl From<ClaimIdPrefixMatch> for PrefixMatch {
-    fn from(m: ClaimIdPrefixMatch) -> Self {
-        Self {
-            id: m.id,
-            content: m.content,
-            content_truncated: m.content_truncated,
-            is_current: m.is_current,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct PrefixResolution {
-    prefix: String,
-    matches: Vec<PrefixMatch>,
-    /// More than one readable claim carries the prefix.
-    ambiguous: bool,
-    /// More matches exist than `limit` returned.
-    truncated: bool,
-}
-
+/// `resolve_claim_id_prefix`: any kind's prefix since backlog `16f30831`
+/// (`kind`: claim, the default, edge or paper), on the core its HTTP twin
+/// `GET /api/v1/resolve/prefix` runs.
 pub async fn resolve_claim_id_prefix(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: ResolveClaimIdPrefixParams,
 ) -> Result<CallToolResult, McpError> {
-    let (lo, hi) = id_prefix_bounds(&params.prefix).ok_or_else(|| {
-        invalid_params(
-            "prefix must be 8 to 32 hex digits of a claim id (hyphens ignored), e.g. 30d8b667",
-        )
-    })?;
-    let limit = params
-        .limit
-        .unwrap_or(DEFAULT_MATCH_LIMIT)
-        .clamp(1, MAX_MATCH_LIMIT);
-
     let mut read = server.read_as(viewer, "resolve_claim_id_prefix").await?;
-    let mut rows = ClaimIdPrefixRepository::matches(&mut *read, viewer, lo, hi, limit + 1)
+    let answer = epigraph_service::identifiers::resolve_id_prefix_on(&mut read, viewer, params)
         .await
-        .map_err(internal_error)?;
+        .map_err(from_service)?;
     read.commit().await.map_err(internal_error)?;
+    success_json(&answer)
+}
 
-    let truncated = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
-    rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    success_json(&PrefixResolution {
-        prefix: params.prefix.trim().to_ascii_lowercase(),
-        ambiguous: rows.len() > 1,
-        truncated,
-        matches: rows.into_iter().map(PrefixMatch::from).collect(),
-    })
+/// `resolve_external_id` (backlog `16f30831`, K9): the records an external
+/// id names, on the core its HTTP twin `GET /api/v1/resolve/external` runs.
+pub async fn resolve_external_id(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: ResolveExternalIdParams,
+) -> Result<CallToolResult, McpError> {
+    let mut read = server.read_as(viewer, "resolve_external_id").await?;
+    let answer = epigraph_service::identifiers::resolve_external_id_on(&mut read, viewer, params)
+        .await
+        .map_err(from_service)?;
+    read.commit().await.map_err(internal_error)?;
+    success_json(&answer)
 }
 
 /// The claim-id citations in `text`, distinct, lower-cased, in order of first

@@ -1457,7 +1457,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Resolve an abbreviated claim id (the 8-hex form prose cites, e.g. 30d8b667; 8 to 32 hex digits, hyphens and case ignored) to the claims whose ids start with it. Returns {prefix, matches: [{id, content (first 300 characters), content_truncated, is_current}], ambiguous (more than one match), truncated (more than limit exist)}; matches are in id order, every one of them when the prefix is ambiguous. Only claims you may read are matches: a prefix naming only claims you cannot read returns no match, exactly like one naming nothing. Fewer than 8 hex digits, or any non-hex character, is refused as invalid params."
+        description = "Resolve an abbreviated id (the 8-hex form prose cites, e.g. 30d8b667; 8 to 32 hex digits, hyphens and case ignored) to the records whose ids start with it: claims, or edges or papers with kind. Returns {prefix, matches: [{id, content (first 300 characters), content_truncated, is_current}], ambiguous, truncated}, in id order. Only records you may read match: a prefix naming only hidden ones returns no match, exactly like one naming nothing."
     )]
     async fn resolve_claim_id_prefix(
         &self,
@@ -1470,7 +1470,20 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Lint a claim's text for claim-id citations that are not wired as edges. Extracts every full uuid and every standalone 8-hex-digit token from the claim's content (distinct, first appearance first, at most 100; longer hex runs such as commit shas and hashes are not citations), resolves each to the claims you may read, and classifies it: wired (a claim it names shares a live edge with this claim, either direction, any relationship), unwired (it names exactly one other claim and no edge joins them), ambiguous (several claims, none wired), unresolved (names no claim you can read: not an id, or one you cannot see), self (names only this claim). A 4-letter hex word after an id (`30d8b667-face`) is first read as part of the id; when that longer prefix names no claim you can read, the citation is looked up again without the word and reported at the shorter prefix, with the written form in `cited_as`. Returns {claim_id, citations: [{token, status, matches, cited_as?}], unwired: [tokens], tokens_truncated}. Read-only; it never writes the missing edge. A claim you cannot read is reported as not found."
+        description = "Resolve an external id (scheme and id, e.g. doi 10.1000/x, orcid, remote-epigraph) to the claims, edges and papers whose properties.external declares it. Returns {scheme, id, matches: [{kind, id, version, is_current}], ambiguous, truncated}: current holders (one per owner group) first, then retired records of its lineage. Records you cannot read are absent, so a hidden id answers exactly like an unknown one."
+    )]
+    async fn resolve_external_id(
+        &self,
+        Parameters(params): Parameters<crate::types::ResolveExternalIdParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::claim_ids::resolve_external_id(self, viewer, params).await
+    }
+
+    #[tool(
+        description = "Lint a claim's text for claim-id citations not wired as edges. Extracts every full uuid and standalone 8-hex token (distinct, first appearance first, at most 100; longer hex runs such as commit shas are not citations), resolves each to the claims you may read and classifies it: wired (shares a live edge with this claim, any direction or relationship), unwired (names exactly one other claim, no edge), ambiguous (several claims, none wired), unresolved (none you can read), self (only this claim). A 4-letter hex word after an id (`30d8b667-face`) is retried without it when the longer prefix names nothing; the written form is then in `cited_as`. Returns {claim_id, citations: [{token, status, matches, cited_as?}], unwired, tokens_truncated}. Read-only. A claim you cannot read is reported as not found."
     )]
     async fn lint_claim_id_citations(
         &self,

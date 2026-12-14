@@ -67,6 +67,14 @@ const RECALL_CONTEXT: &[(&str, &str)] = &[
     ("assemble_neighbor_paragraphs", "recall_context.rs"),
 ];
 
+/// As [`INGEST`], for the identifier resolution cores (backlog 16f30831, K9):
+/// MCP `resolve_external_id` / `GET /api/v1/resolve/external` and
+/// `resolve_claim_id_prefix` / `GET /api/v1/resolve/prefix`.
+const IDENTIFIERS: &[(&str, &str)] = &[
+    ("resolve_external_id_on", "identifiers.rs"),
+    ("resolve_id_prefix_on", "identifiers.rs"),
+];
+
 /// The HTTP twins of the MCP read tools.
 const TWINS: &str = "epigraph-api/src/routes/mcp_twins.rs";
 
@@ -200,6 +208,15 @@ fn the_recall_core_lives_in_the_service_crate() {
 #[test]
 fn the_recall_with_context_core_lives_in_the_service_crate() {
     let problems = misplaced(RECALL_CONTEXT);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Backlog 16f30831: the identifier resolution cores live in
+/// `epigraph_service::identifiers`. The MCP tools and the REST twins open the
+/// caller's read and call them; they define none of it.
+#[test]
+fn the_identifier_resolution_cores_live_in_the_service_crate() {
+    let problems = misplaced(IDENTIFIERS);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 

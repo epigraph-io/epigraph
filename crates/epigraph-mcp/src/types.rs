@@ -555,20 +555,12 @@ pub struct UpdateWithEvidenceParams {
 
 // ── Provenance ──
 
-/// Parameters for MCP `resolve_claim_id_prefix` (backlog `30d8b667`).
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ResolveClaimIdPrefixParams {
-    #[schemars(
-        description = "The abbreviated claim id: 8 to 32 hex digits from the start of the uuid \
-                       (e.g. 30d8b667, or 30d8b667-0ca4; hyphens and case are ignored). A full \
-                       uuid resolves to itself."
-    )]
-    pub prefix: String,
-
-    #[schemars(description = "Most matches to return (default 10, at most 50).")]
-    #[serde(default)]
-    pub limit: Option<i64>,
-}
+// `resolve_claim_id_prefix`'s (backlog `30d8b667`; any kind since
+// `16f30831`) and `resolve_external_id`'s parameters: defined in the service
+// crate with the core both the tool and its HTTP twin run.
+pub use epigraph_service::identifiers::{
+    ResolveExternalIdParams, ResolveIdPrefixParams as ResolveClaimIdPrefixParams,
+};
 
 /// Parameters for MCP `screen_claim_atomicity` (backlog `72850d43`).
 #[derive(Debug, Deserialize, JsonSchema)]

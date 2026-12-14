@@ -1417,7 +1417,14 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/recall/context",
             post(mcp_twins::recall_with_context),
-        );
+        )
+        // MCP `resolve_external_id` and `resolve_claim_id_prefix` (backlog
+        // 16f30831, K9).
+        .route(
+            "/api/v1/resolve/external",
+            get(mcp_twins::resolve_external_id),
+        )
+        .route("/api/v1/resolve/prefix", get(mcp_twins::resolve_id_prefix));
 
     // Authentication for `protected`: OAuth2 Bearer, unconditionally.
     //
