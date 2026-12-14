@@ -213,8 +213,8 @@ pub use claim_history::{
     PredecessorHit, RetiredLexicalHit, RetiredLexicalScope, MAX_HISTORY_ROWS, MAX_PREDECESSOR_DEPTH,
 };
 pub use claim_id_prefix::{
-    id_prefix_bounds, ClaimIdPrefixMatch, ClaimIdPrefixRepository, ID_PREFIX_CONTENT_CHARS,
-    MIN_ID_PREFIX_HEX,
+    id_prefix_bounds, ClaimIdPrefixMatch, ClaimIdPrefixRepository, IdPrefixKind,
+    IdPrefixRepository, ID_PREFIX_CONTENT_CHARS, MIN_ID_PREFIX_HEX,
 };
 pub use claim_ingest::{
     credited_agent_end, ingest_only_edge_refusal, is_agent_attribution, ClaimIngestRecord,

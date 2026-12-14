@@ -63,6 +63,111 @@ pub struct ClaimIdPrefixMatch {
 
 pub struct ClaimIdPrefixRepository;
 
+/// The record kinds an id prefix resolves for (backlog `16f30831`, K9): the
+/// kinds that exist today. Questions, observations, runs, requests, artifacts
+/// and bundles join when their tables land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdPrefixKind {
+    Claim,
+    Edge,
+    Paper,
+}
+
+impl IdPrefixKind {
+    /// The kind a caller names (`claim`, `edge`, `paper`; case and
+    /// surrounding space ignored), or `None` for any other word.
+    #[must_use]
+    pub fn parse(kind: &str) -> Option<Self> {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "claim" => Some(Self::Claim),
+            "edge" => Some(Self::Edge),
+            "paper" => Some(Self::Paper),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Edge => "edge",
+            Self::Paper => "paper",
+        }
+    }
+}
+
+/// Prefix resolution for every [`IdPrefixKind`], generalised from
+/// [`ClaimIdPrefixRepository::matches`]: the same `id BETWEEN lo AND hi`
+/// range on each table's primary key, viewer-spliced with that table's own
+/// rule, so a record the viewer cannot read is absent exactly as one that
+/// does not exist.
+///
+/// A match's `content` is what tells matches apart: a claim's text, an
+/// edge's `source_type:source_id relationship target_type:target_id`, a
+/// paper's title (its document key when it has none). `is_current` is a
+/// claim's `is_current`, an edge's `valid_to IS NULL`, and always true for a
+/// paper.
+pub struct IdPrefixRepository;
+
+impl IdPrefixRepository {
+    /// The `kind` records `viewer` may read whose id lies in `[lo, hi]`, in
+    /// id order, at most `limit` of them.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] when the query fails.
+    pub async fn matches<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        kind: IdPrefixKind,
+        lo: Uuid,
+        hi: Uuid,
+        limit: i64,
+    ) -> Result<Vec<ClaimIdPrefixMatch>, DbError> {
+        let template = match kind {
+            IdPrefixKind::Claim => {
+                return ClaimIdPrefixRepository::matches(executor, viewer, lo, hi, limit).await;
+            }
+            IdPrefixKind::Edge => {
+                "WITH m AS ( \
+                     SELECT e.id, \
+                            e.source_type || ':' || e.source_id::text || ' ' || e.relationship \
+                              || ' ' || e.target_type || ':' || e.target_id::text AS text, \
+                            e.valid_to IS NULL AS is_current \
+                     FROM edges e \
+                     WHERE e.id BETWEEN $1 AND $2 \
+                       /* {EDGE_VISIBILITY:e} */ \
+                     ORDER BY e.id \
+                     LIMIT $3) \
+                 SELECT id, left(text, $4) AS content, char_length(text) > $4 AS content_truncated, \
+                        is_current \
+                 FROM m ORDER BY id"
+            }
+            IdPrefixKind::Paper => {
+                "WITH m AS ( \
+                     SELECT p.id, COALESCE(NULLIF(p.title, ''), p.doi) AS text \
+                     FROM papers p \
+                     WHERE p.id BETWEEN $1 AND $2 \
+                       /* {VISIBILITY:p} */ \
+                     ORDER BY p.id \
+                     LIMIT $3) \
+                 SELECT id, left(text, $4) AS content, char_length(text) > $4 AS content_truncated, \
+                        true AS is_current \
+                 FROM m ORDER BY id"
+            }
+        };
+        let sql = viewer.splice(template, 5);
+        let mut q = sqlx::query_as::<_, ClaimIdPrefixMatch>(&sql)
+            .bind(lo)
+            .bind(hi)
+            .bind(limit)
+            .bind(ID_PREFIX_CONTENT_CHARS);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+}
+
 impl ClaimIdPrefixRepository {
     /// The claims `viewer` may read whose id lies in `[lo, hi]` (from
     /// [`id_prefix_bounds`]), in id order, at most `limit` of them. An
@@ -157,6 +262,16 @@ mod tests {
         let full = "1a2b3c4d-0ca4-4b7f-aa85-000000000001";
         let (lo, hi) = id_prefix_bounds(full).expect("valid");
         assert_eq!((lo.to_string(), hi.to_string()), (full.into(), full.into()));
+    }
+
+    #[test]
+    fn the_kinds_parse_by_name_and_nothing_else_does() {
+        for kind in [IdPrefixKind::Claim, IdPrefixKind::Edge, IdPrefixKind::Paper] {
+            assert_eq!(IdPrefixKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(IdPrefixKind::parse(" Edge "), Some(IdPrefixKind::Edge));
+        assert_eq!(IdPrefixKind::parse("question"), None);
+        assert_eq!(IdPrefixKind::parse(""), None);
     }
 
     #[test]
