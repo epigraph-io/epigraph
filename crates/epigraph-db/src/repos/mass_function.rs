@@ -1692,6 +1692,43 @@ impl MassFunctionRepository {
         Ok(exists)
     }
 
+    /// The frame an edge's BBA on `claim_id` already sits on (any row keyed
+    /// on the edge's slot, retracted included), or `None` when the edge has
+    /// never been wired onto that claim.
+    ///
+    /// A re-wire stays on this frame (backlog 4146768d): the frame is part of
+    /// the upsert key, so re-wiring an edge wired onto `binary_truth` before
+    /// hypothesis edge BBAs moved to the status frame would otherwise add a
+    /// second row for the same edge on the hypothesis's frame, and every
+    /// cross-frame fold would read that edge twice. A retracted row holds its
+    /// key, so its frame is the frame a re-wire must ask about.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn edge_slot_frame<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        edge_id: Uuid,
+    ) -> Result<Option<Uuid>, DbError> {
+        let sql = viewer.splice(
+            r#"
+            SELECT frame_id FROM mass_functions
+             WHERE claim_id = $1 AND slot_kind = 'edge' AND slot_id = $2
+               /* {VISIBILITY:mass_functions} */
+             ORDER BY created_at ASC, id ASC
+             LIMIT 1
+            "#,
+            3,
+        );
+        let mut vq = sqlx::query_scalar(&sql).bind(claim_id).bind(edge_id);
+        if let Some(g) = viewer.group_bind() {
+            vq = vq.bind(g);
+        }
+        Ok(vq.fetch_optional(executor).await?)
+    }
+
     /// The id of a RETRACTED row holding the upsert key `(claim_id, frame_id,
     /// source_agent_id, perspective_id, slot)` that `viewer` can read, if any.
     ///

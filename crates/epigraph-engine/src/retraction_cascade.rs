@@ -638,11 +638,25 @@ async fn invalidate_and_rewire(
         let key_held = if kept == 0 {
             false
         } else {
+            // The frame the edge's rows on the target sit on: a hypothesis
+            // target's are on its status frame (backlog 4146768d).
+            let key_frame = match MassFunctionRepository::edge_slot_frame(
+                &mut *sp, viewer, *target_id, *edge_id,
+            )
+            .await
+            {
+                Ok(held) => held.unwrap_or(frame_id),
+                Err(e) => {
+                    report.note_error(&format!("look up the frame of edge {edge_id}'s BBA"), e);
+                    let _ = sp.rollback().await;
+                    continue;
+                }
+            };
             match MassFunctionRepository::retracted_row_at_key(
                 &mut *sp,
                 viewer,
                 *target_id,
-                frame_id,
+                key_frame,
                 Some(source_agent_id),
                 None,
                 Some(epigraph_db::BbaSlot::Edge(*edge_id)),
@@ -996,6 +1010,18 @@ async fn repair_one(
         .begin()
         .await
         .map_err(|e| format!("savepoint for the repair probe: {e}"))?;
+    // A hypothesis's edge BBAs live on its status frame (backlog 4146768d), so
+    // that is the frame its repair refolds; every other claim keeps the
+    // binary frame the cascade was handed.
+    let frame_id =
+        match crate::promotion::hypothesis_filing_frame(&mut probe, viewer, target_id).await {
+            Ok(Some(row)) => row.id,
+            Ok(None) => frame_id,
+            Err(e) => {
+                let _ = probe.rollback().await;
+                return Err(format!("hypothesis filing frame of {target_id}: {e}"));
+            }
+        };
     let outcome =
         match recompute_claim_belief_on_frame(&mut probe, viewer, target_id, frame_id).await {
             Ok(true) => Ok(()),
