@@ -581,20 +581,39 @@ fn scope_set(doc: &Value) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// Every scope an MCP tool requires that a connector can be granted: the
-/// codomain of `SCOPE_MAP` less the admin-only scopes.
+/// Tool scopes neither metadata document advertises although a connector
+/// could be granted them. `groups:write` carries the group membership acts
+/// (create a team group, invite, accept an invitation), which are the
+/// Person's own decision: a connector that asks for every advertised scope
+/// must not hold them by default. A new tool scope fails the tests below
+/// until it is either advertised or named here.
+const WITHHELD_FROM_CONNECTORS: &[&str] = &["groups:write"];
+
+/// Every scope an MCP tool requires that a connector is offered: the
+/// codomain of `SCOPE_MAP` less the admin-only scopes and
+/// [`WITHHELD_FROM_CONNECTORS`].
 fn mcp_connector_scopes() -> std::collections::BTreeSet<String> {
     let scopes: std::collections::BTreeSet<String> = epigraph_service::catalog::SCOPE_MAP
         .iter()
         .map(|(_, scope)| *scope)
         .filter(|scope| !epigraph_auth::is_admin_only_scope(scope))
+        .filter(|scope| !WITHHELD_FROM_CONNECTORS.contains(scope))
         .map(str::to_string)
         .collect();
-    // CALIBRATION: the table's two scope families are both in it.
+    // CALIBRATION: the table's two scope families are both in it, and every
+    // withheld scope is one the table really requires.
     assert!(
         scopes.contains("claims:read") && scopes.contains("groups:read"),
         "{scopes:?}"
     );
+    for withheld in WITHHELD_FROM_CONNECTORS {
+        assert!(
+            epigraph_service::catalog::SCOPE_MAP
+                .iter()
+                .any(|(_, scope)| scope == withheld),
+            "CALIBRATION: {withheld} is no tool's scope"
+        );
+    }
     scopes
 }
 
@@ -602,10 +621,13 @@ fn mcp_connector_scopes() -> std::collections::BTreeSet<String> {
 /// metadata document advertised it, so a connector that asks for what
 /// `scopes_supported` lists was never granted it and every group tool
 /// answered Forbidden. Both documents advertise every scope an MCP tool
-/// requires (less the admin-only ones), and the resource doc's list is a
+/// requires (less the admin-only and withheld ones), and the resource doc's list is a
 /// subset of the authorization server's (RFC 9728 / RFC 8414 coherence).
 ///
-/// Red on the old code: both lists lacked groups:read and groups:write.
+/// Neither document advertises a scope in [`WITHHELD_FROM_CONNECTORS`].
+///
+/// Red on the old code: both lists lacked groups:read. Red on a list that
+/// advertises groups:write.
 #[tokio::test]
 async fn both_metadata_documents_advertise_every_mcp_tool_scope() {
     let (status, as_doc) = get_json(app(), "/.well-known/oauth-authorization-server").await;
@@ -625,6 +647,13 @@ async fn both_metadata_documents_advertise_every_mcp_tool_scope() {
         pr_listed.is_subset(&as_listed),
         "the resource doc lists {pr_listed:?}, not all in the AS doc's {as_listed:?}"
     );
+    for withheld in WITHHELD_FROM_CONNECTORS {
+        assert!(
+            !as_listed.contains(*withheld) && !pr_listed.contains(*withheld),
+            "{withheld} is withheld from connectors but advertised: authorization \
+             server {as_listed:?}, protected resource {pr_listed:?}"
+        );
+    }
 }
 
 // ── /.well-known/jwks.json (DB-free) ─────────────────────────────────────────

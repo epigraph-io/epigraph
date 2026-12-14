@@ -46,21 +46,26 @@ pub async fn authorization_server_metadata(State(state): State<AppState>) -> Jso
         // `canonical_scopes::PUBLIC_CLIENT_READ_SCOPES` (read/analysis only) and
         // the `client_type:"agent"` arm grants an EMPTY set.
         //
-        // This list mirrors, entry for entry, the eleven-scope set that arm used
-        // to auto-activate — that is why it looks like a grant list. It is not
-        // one. If it drifts from `epigraph_core::canonical_scopes`, fix it there
-        // and here together; a scope advertised here and unknown to
-        // canonical_scopes is decorative, which is exactly how `groups:read`
-        // ended up checked by nothing. No retired scope
+        // This list started as the scope set that arm used to auto-activate,
+        // which is why it looks like a grant list. It is not one. Every entry
+        // must be known to `epigraph_core::canonical_scopes`: a scope
+        // advertised here and unknown there is decorative. No retired scope
         // (`canonical_scopes::RETIRED_SCOPES`) is listed: none is issued.
         //
         // It also lists every scope an MCP tool requires (the tool scope
         // table, `epigraph_service::catalog::SCOPE_MAP`) less the admin-only
-        // ones, so the protected resource's list below stays a subset of it.
+        // ones and `groups:write`, so the protected resource's list below
+        // stays a subset of it. `groups:write` is withheld from both lists: it
+        // carries the group membership acts (create a team group, invite,
+        // accept an invitation), which are the Person's own decision, and a
+        // connector that asks for every advertised scope would otherwise hold
+        // them. This is not a boundary: the consent (`authorize.rs::
+        // consent_scopes`) still grants it to a client that names it, or that
+        // names no scope at all, when the Person's grant holds it.
         "scopes_supported": [
             "claims:read", "claims:write", "evidence:write",
             "edges:read", "edges:write", "agents:read", "groups:read",
-            "groups:write", "analysis:belief", "analysis:propagation"
+            "analysis:belief", "analysis:propagation"
         ]
     });
     // Only a kernel that signs EdDSA has a key to publish; an HS256 kernel's
@@ -89,7 +94,8 @@ pub async fn protected_resource_metadata(State(state): State<AppState>) -> Json<
         // Advertise exactly the /mcp scopes a connector authorizing through THIS AS
         // can both obtain and use: the tool scope table's codomain
         // (`epigraph_service::catalog::SCOPE_MAP`: claims:read, claims:write,
-        // groups:read, groups:write, claims:admin) less the admin-only scopes. A
+        // groups:read, groups:write, claims:admin) less the admin-only scopes
+        // and groups:write (withheld from connectors: see the AS doc above). A
         // connector asks for what this list names and the consent grants only
         // that, so a tool scope missing here (groups:read was) is one no connector
         // token carries. claims:admin is unreachable here: no register.rs grant
@@ -99,7 +105,7 @@ pub async fn protected_resource_metadata(State(state): State<AppState>) -> Json<
         // coherence (the AS doc's scopes_supported omits claims:admin). No MCP
         // tool requires analysis:belief. Pinned by
         // tests/oauth_authorization_code.rs.
-        "scopes_supported": ["claims:read", "claims:write", "groups:read", "groups:write"],
+        "scopes_supported": ["claims:read", "claims:write", "groups:read"],
         "bearer_methods_supported": ["header"]
     }))
 }
