@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.path.dirname(HERE)
@@ -176,6 +177,41 @@ class AnswerTest(unittest.TestCase):
         self.assertFalse(arm.rows("audit.jsonl")[-1]["no_answer_phase_writes"])
         self.assertEqual(arm.rows("answers.jsonl"), [])
 
+    def test_a_write_between_questions_fails_the_run(self):
+        # Each question's own before/after window sees no change, so only the
+        # run-level count (claims_delta against the observe writes) catches it.
+        arm = Arm(self)
+        self.assertEqual(arm.run("observe"), 0)
+        real = ea.answer_phase
+        calls = []
+
+        def write_after_the_first_question(*a, **kw):
+            out = real(*a, **kw)
+            if not calls:
+                with arm.api.lock:
+                    arm.api.claims.append({"id": "between", "content": "intruder",
+                                           "group_id": None, "labels": []})
+            calls.append(1)
+            return out
+
+        with mock.patch.object(ea, "answer_phase", write_after_the_first_question):
+            self.assertEqual(arm.run("answer"), 1)
+        audit = arm.rows("audit.jsonl")[-1]
+        self.assertEqual((audit["answer_phase_writes_total"], audit["claims_delta"],
+                          audit["observe_writes"]), (0, 1, 0))
+        self.assertFalse(audit["no_answer_phase_writes"])
+        self.assertEqual(len(arm.rows("answers.jsonl")), len(calls))
+        self.assertGreater(len(calls), 1)
+
+    def test_an_unmeasured_answer_leaves_the_audit_dirty(self):
+        arm = Arm(self)
+        self.assertEqual(arm.run("observe"), 0)
+        self.assertEqual(arm.run("answer", env={"FAKE_ANSWER_EXIT": "3"}), 1)
+        audit = arm.rows("audit.jsonl")[-1]
+        self.assertEqual((audit["answer_events"], audit["answer_events_unmeasured"],
+                          audit["claims_delta"]), (1, 1, 0))
+        self.assertFalse(audit["no_answer_phase_writes"])
+
     def test_answering_resumes(self):
         arm = Arm(self)
         self.assertEqual(arm.run("observe,answer"), 0)
@@ -218,6 +254,19 @@ class JudgeAndScoreTest(unittest.TestCase):
         self.assertEqual(score["judge"]["score"], 1.0)
         self.assertTrue(score["no_answer_phase_writes"])
         self.assertEqual(score["pins"]["dataset_commit"], arm.cfg["dataset"]["commit"])
+
+    def test_the_judge_score_weighs_partial_and_wrong_grades(self):
+        arm = Arm(self, per_category=3)
+        grades = {"What does Ari paint?": "partially", "What did Ari paint first?": "wrong",
+                  "Where does the cat play?": "partially", "What did Bo paint?": "wrong"}
+        self.assertEqual(arm.run(env={"FAKE_JUDGE_GRADES": json.dumps(grades)}), 0)
+        score = load_json(os.path.join(arm.out, "score.json"))
+        judge = score["judge"]
+        self.assertEqual((judge["correct"], judge["partially"], judge["wrong"]), (3, 2, 2))
+        self.assertAlmostEqual(judge["score"], (3 * 1.0 + 2 * 0.5) / 7)
+        single_hop = score["by_category"]["4 single-hop"]["judge"]
+        self.assertAlmostEqual(single_hop["score"], (0.5 + 0.0 + 0.5) / 3)
+        self.assertEqual(score["by_category"]["5 adversarial"]["judge"]["score"], 0.0)
 
     def test_the_judge_is_blind_to_memories(self):
         arm = Arm(self, per_category=1)
