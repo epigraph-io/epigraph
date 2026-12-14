@@ -37,6 +37,12 @@
 //! blank stakes and an empty context) is sent without the two keys, exactly
 //! as before they existed, so its digest on the server does not change.
 //!
+//! One item may have several dossiers in the file: they are written in file
+//! order, so put the oldest first and the current one last (the newest
+//! written is the item's dossier, the others its history). Two rows with the
+//! same item AND the same dossier are refused: the server would take the
+//! second for a re-submit of the first and keep the order it already has.
+//!
 //! The WHOLE file is validated before anything is written: every bad row is
 //! reported by its kind and index, and a file with any bad row writes nothing.
 //! No message ever quotes dossier or ruling text (questions, notes and so on
@@ -92,7 +98,8 @@ const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 /// Import a private JSON export of rulings-docket dossiers and rulings through
 /// the rulings write API.
 ///
-/// Dossiers are written first (PUT .../docket/<item_id>/dossier), then rulings
+/// Dossiers are written first (PUT .../docket/<item_id>/dossier), in file
+/// order (several for one item: oldest first, the current one last), then rulings
 /// (POST .../docket/<item_id>/ruling) with their historical ruled_at. The whole
 /// file is validated before any write; a bad row is reported by its index and
 /// field only, never by its text. A re-run is idempotent: rows the server
@@ -638,15 +645,20 @@ fn validate(bytes: &[u8]) -> Result<Docket, Vec<String>> {
     let dossiers = array(&mut p, "dossiers");
     let rulings = array(&mut p, "rulings");
 
-    let mut dossier_seen: HashMap<Uuid, usize> = HashMap::new();
+    // One item may carry several dossiers (its history, oldest first); the
+    // same dossier twice on one item is refused, keyed by its PUT body as the
+    // server keys a re-submit (the dossier's content digest).
+    let mut dossier_seen: HashMap<(Uuid, String), usize> = HashMap::new();
     for (i, v) in dossiers.iter().enumerate() {
         let path = format!("dossiers[{i}]");
         if let Some(row) = validate_dossier(&mut p, v, &path) {
-            if let Some(first) = dossier_seen.insert(row.item_id, i) {
+            let body = serde_json::to_string(&row.dossier).unwrap_or_default();
+            if let Some(first) = dossier_seen.insert((row.item_id, body), i) {
                 p.push(
-                    &format!("{path}.item_id"),
+                    &path,
                     format!(
-                        "repeats the item of dossiers[{first}] (one dossier per item per file)"
+                        "is the same dossier for the same item as dossiers[{first}]; the server \
+                         would take it for a re-submit and not write it again"
                     ),
                 );
             }
@@ -1243,13 +1255,33 @@ mod tests {
         ));
     }
 
+    /// Several dossiers for one item are its history: they are kept, in
+    /// file order. The same dossier twice for one item is refused (the
+    /// server would answer the second as a re-submit of the first and keep
+    /// its order), even with another item's dossier between them.
     #[test]
-    fn a_repeated_dossier_item_and_a_json_syntax_error_are_refused() {
-        let file = serde_json::json!({"dossiers": [dossier(A), dossier(A)], "rulings": []});
-        let problems = validate(file.to_string().as_bytes()).expect_err("invalid");
-        assert!(problems
+    fn history_rows_for_one_item_are_kept_in_file_order_and_an_exact_repeat_is_refused() {
+        let mut newer = dossier(A);
+        newer["question"] = Value::from(format!("{SENTINEL} newer question"));
+        let file = serde_json::json!({"dossiers": [dossier(A), newer, dossier(B)], "rulings": []});
+        let docket = validate(file.to_string().as_bytes()).expect("history is valid");
+        let order: Vec<(Uuid, &str)> = docket
+            .dossiers
             .iter()
-            .any(|p| p.starts_with("dossiers[1].item_id: repeats the item of dossiers[0]")));
+            .map(|d| (d.item_id, d.dossier.question.as_str()))
+            .collect();
+        let a = Uuid::parse_str(A).unwrap();
+        assert_eq!(order[0], (a, format!("{SENTINEL} question").as_str()));
+        assert_eq!(order[1], (a, format!("{SENTINEL} newer question").as_str()));
+        assert_eq!(docket.dossiers.len(), 3);
+
+        let file =
+            serde_json::json!({"dossiers": [dossier(A), dossier(B), dossier(A)], "rulings": []});
+        let problems = validate(file.to_string().as_bytes()).expect_err("an exact repeat");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0]
+            .starts_with("dossiers[2]: is the same dossier for the same item as dossiers[0]"));
+        assert!(!problems[0].contains(SENTINEL));
 
         let broken = format!("{{\"dossiers\": [\"{SENTINEL}\" ");
         let problems = validate(broken.as_bytes()).expect_err("invalid");

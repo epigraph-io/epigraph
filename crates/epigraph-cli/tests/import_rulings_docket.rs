@@ -307,6 +307,29 @@ async fn stakes_and_context_reach_the_write_api_and_an_old_dossier_is_sent_uncha
     assert_eq!(questions.len(), 2);
 }
 
+/// Two dossiers for one item (its history, then its current dossier) are
+/// both written, in file order, so the current one is the newer claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_dossiers_for_one_item_are_written_in_file_order() {
+    let older = fixture()["dossiers"][0].clone();
+    let current = current_with_context();
+    let export = json!({"dossiers": [older.clone(), current.clone()], "rulings": []});
+    let (r, questions) = import_dossiers(&export).await;
+    r.assert_private();
+    assert_eq!(r.code, Some(0), "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stdout
+            .contains("dossiers: 2 created, 0 unchanged, 0 refused, 0 failed, 0 not attempted"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(
+        questions,
+        [older["question"].clone(), current["question"].clone()],
+        "the item's older dossier first, then its current one"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rerun_reports_every_row_unchanged() {
     let server = MockServer::start().await;
