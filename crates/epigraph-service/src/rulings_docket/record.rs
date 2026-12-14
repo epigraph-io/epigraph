@@ -819,9 +819,8 @@ pub struct DecisionDossier {
     pub options: Vec<DossierOption>,
     /// The recommended option (its key must name one of `options`) and why.
     pub recommendation: DossierRecommendation,
-    /// Ids (uuids) of claims you can read that support the dossier (at most
+    /// Ids (uuids) of claims you can read that support the dossier (1 to
     /// 50).
-    #[serde(default)]
     pub evidence: Vec<String>,
     /// Optional conflict-cluster key, for a `graph_conflict` item.
     #[serde(default)]
@@ -831,9 +830,9 @@ pub struct DecisionDossier {
 /// The stored dossier of `item_id` from a [`DecisionDossier`], after every
 /// check: non-blank question, background and stakes; at least two options
 /// with unique keys and every field non-blank; a recommendation naming one
-/// of them with a non-blank rationale; at most [`MAX_EVIDENCE_IDS`] distinct
+/// of them with a non-blank rationale; one to [`MAX_EVIDENCE_IDS`] distinct
 /// evidence ids. `background` becomes
-/// `<background>\n\nStakes: <stakes>[\n\nEvidence: <id>, <id>...]`.
+/// `<background>\n\nStakes: <stakes>\n\nEvidence: <id>, <id>...`.
 /// Returns the dossier and its distinct evidence ids, which the front end
 /// checks with [`require_readable_evidence`].
 ///
@@ -895,7 +894,11 @@ pub fn decision_dossier(
             "the recommendation must name the key of one of the options",
         ));
     }
-    let mut evidence: Vec<Uuid> = Vec::with_capacity(input.evidence.len());
+    // Distinct ids in first-seen order. A set answers membership, and the
+    // cap is checked as each new id arrives, so a body of any length costs
+    // one pass and at most `MAX_EVIDENCE_IDS + 1` distinct ids are held.
+    let mut evidence: Vec<Uuid> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (i, raw) in input.evidence.iter().enumerate() {
         let id = Uuid::parse_str(raw.trim()).map_err(|_| {
             DocketError::invalid(
@@ -903,25 +906,29 @@ pub fn decision_dossier(
                 format!("{raw:?} is not a claim id"),
             )
         })?;
-        if !evidence.contains(&id) {
+        if seen.insert(id) {
+            if evidence.len() == MAX_EVIDENCE_IDS {
+                return Err(DocketError::invalid(
+                    "dossier.evidence",
+                    format!("at most {MAX_EVIDENCE_IDS} evidence ids"),
+                ));
+            }
             evidence.push(id);
         }
     }
-    if evidence.len() > MAX_EVIDENCE_IDS {
+    if evidence.is_empty() {
         return Err(DocketError::invalid(
             "dossier.evidence",
-            format!("at most {MAX_EVIDENCE_IDS} evidence ids"),
+            "a dossier cites at least one evidence claim id",
         ));
     }
-    let mut background = format!(
-        "{}\n\nStakes: {}",
+    let ids: Vec<String> = evidence.iter().map(Uuid::to_string).collect();
+    let background = format!(
+        "{}\n\nStakes: {}\n\nEvidence: {}",
         input.background.trim_end(),
-        input.stakes.trim()
+        input.stakes.trim(),
+        ids.join(", ")
     );
-    if !evidence.is_empty() {
-        let ids: Vec<String> = evidence.iter().map(Uuid::to_string).collect();
-        background.push_str(&format!("\n\nEvidence: {}", ids.join(", ")));
-    }
     let dossier = Dossier {
         item_id,
         question: input.question,
@@ -1313,5 +1320,33 @@ mod tests {
         let mut d = decision();
         d.evidence = vec!["not-a-uuid".to_string()];
         assert_eq!(field_of(d), "dossier.evidence[0]");
+        let mut d = decision();
+        d.evidence = Vec::new();
+        assert_eq!(field_of(d), "dossier.evidence");
+    }
+
+    /// The cap counts DISTINCT ids: repeats of one id are one citation,
+    /// however many there are, and the 51st distinct id is refused.
+    #[test]
+    fn evidence_is_capped_on_distinct_ids() {
+        let mut d = decision();
+        d.evidence = vec![Uuid::nil().to_string(); 10 * MAX_EVIDENCE_IDS];
+        let (_, evidence) = decision_dossier(Uuid::nil(), d).unwrap();
+        assert_eq!(evidence, vec![Uuid::nil()]);
+        let mut d = decision();
+        d.evidence = (1..=MAX_EVIDENCE_IDS as u128)
+            .map(|n| Uuid::from_u128(n).to_string())
+            .chain(std::iter::once(Uuid::from_u128(1).to_string()))
+            .collect();
+        let (_, evidence) = decision_dossier(Uuid::nil(), d).unwrap();
+        assert_eq!(evidence.len(), MAX_EVIDENCE_IDS);
+        let mut d = decision();
+        d.evidence = (1..=MAX_EVIDENCE_IDS as u128 + 1)
+            .map(|n| Uuid::from_u128(n).to_string())
+            .collect();
+        assert!(matches!(
+            decision_dossier(Uuid::nil(), d),
+            Err(DocketError::Invalid { ref field, .. }) if field == "dossier.evidence"
+        ));
     }
 }
