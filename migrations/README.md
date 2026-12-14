@@ -6998,6 +6998,48 @@ the commit that closes it. No block is open.
   the binary back first; refuses unless propagation holds 420's or 405's body; loses the store's
   rows). **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT
   to any deployed database.**
+- **423**: `external_identifiers` (backlog 16f30831, native-research-structure K9 part 1: the
+  kinds that exist today). A record imported from another system (DOI, ORCID, at-uri, accession,
+  remote EpiGraph id) had no enforced or resolvable external identity, so a re-import duplicated.
+  A record's `properties.external` is an array of `{scheme, id, version?}`; the side table
+  `external_identifiers(record_kind claim|edge|paper, record_id, scheme, external_id, version,
+  record_group_id, is_current)` mirrors it (`record_group_id` is the record's `owner_group_id`,
+  copied as the unique key's scope and named apart so no tier-A census reads it as a tenancy
+  column), kept in step by the definer
+  `epigraph_sync_external_identifiers()` (owned by `epigraph_maintenance`, `search_path =
+  pg_catalog, pg_temp`) on AFTER INSERT / UPDATE OF properties, owner_group_id and the currency
+  column (claims `is_current`, edges `valid_to`) / DELETE of `claims`, `edges` and `papers`, each
+  trigger gated by a WHEN on `properties ? 'external'`. The partial unique index
+  `external_identifiers_current_key (record_group_id, scheme, external_id) WHERE is_current`
+  holds one current record per identity per owner group, of any kind; a retired record keeps its
+  row as the identity's lineage (a supersession retires first, which frees the identity for the
+  successor). A scheme is lower-cased and must match `^[a-z][a-z0-9+.-]{0,63}$`; an id is
+  trimmed and matched exactly as written (1 to 2048 characters; a DOI's case is significant); a
+  malformed entry is refused 22023, a second current holder 23505 naming the identity and not its
+  holder. Row security ENABLEd and FORCEd: a session reads a crosswalk row only when it can read
+  the record (an EXISTS on the record's table under that table's row security), and writes are
+  the definer's and the maintenance session's only; the application role holds SELECT. The
+  readers: MCP `resolve_external_id` and its twin `GET /api/v1/resolve/external`, and
+  `resolve_claim_id_prefix` gains `kind` (claim, edge, paper) with its twin
+  `GET /api/v1/resolve/prefix`; a record the caller cannot read answers exactly like an unknown
+  id. The repository's `import_claim_conn` gives import semantics (same identity and content: no
+  op; changed content: supersede with lineage; a new identity: insert), under an advisory lock
+  per identity. Not here: the kinds that do not exist yet (questions, observations, runs,
+  research requests, artifacts, bundles), adapters calling the import, edge and paper import, and
+  per-scheme normalisation. Pinned by `epigraph-db/tests/external_identifiers_423.rs` and
+  `epigraph-api/tests/resolve_identifier_routes.rs`. Undo: `docs/runbooks/423-undo.sql` (roll
+  the binary back first; loses only derived rows, re-derivable from `properties.external`).
+  **Deploy notes:** the backfill copies every existing `properties.external` set-based (no
+  no-op UPDATE, so no other trigger fires) and REFUSES the whole migration on one malformed
+  entry (22023, with the count) or one pre-existing conflict (23505). Measure before deploying:
+  `SELECT 'claims', count(*) FROM claims WHERE properties ? 'external' UNION ALL SELECT 'edges',
+  count(*) FROM edges WHERE properties ? 'external' UNION ALL SELECT 'papers', count(*) FROM
+  papers WHERE properties ? 'external';`, and, if any are nonzero, check them against the shape
+  above. `CREATE TRIGGER` holds a SHARE ROW EXCLUSIVE lock on the three tables (writers wait,
+  readers do not) until COMMIT, so the backfill's scan of each table runs under it; the file sets
+  `lock_timeout = '3s'`. **Deploy order:** migrate, then the binary (an older binary runs
+  unchanged beside the table; a 423 binary's resolve tool needs it). **Applied to throwaway
+  databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

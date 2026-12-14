@@ -1304,6 +1304,24 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          connection's stamp; the route reads the target through the caller's viewer first.",
     ),
     (
+        "external_identity.rs",
+        "import_claim_conn",
+        "WRITE (backlog 16f30831, K9 import). Its one read, the current holder of an identity in \
+         the declared owner group from `external_identifiers` joined to `claims`, decides the \
+         import it guards (no-op, supersede, insert) and returns only the caller's own outcome, \
+         on the caller's stamped transaction: 423's row policy and claims' row security hide a \
+         holder the session cannot read. The writes go through `supersede_act_conn` and \
+         `create_signed_reporting_conn`, whose WITH CHECK judges the connection's stamp.",
+    ),
+    (
+        "external_identity.rs",
+        "declare_conn",
+        "WRITE, private to `import_claim_conn`. Copies one claim's `properties.external` onto \
+         another claim (the import's successor or its own new row) in one UPDATE of `claims`; \
+         both rows are the import's own, it returns no row, and claims_tenancy's WITH CHECK \
+         judges the connection's stamp.",
+    ),
+    (
         "vector_scan.rs",
         "begin_iterative_hnsw",
         "NO ROW READ. A crate-private helper that opens a savepoint and sets two \

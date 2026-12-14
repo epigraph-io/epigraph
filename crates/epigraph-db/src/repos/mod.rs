@@ -70,6 +70,7 @@ pub mod event;
 pub mod evidence;
 pub mod evidence_encryption;
 pub mod experiment;
+pub mod external_identity;
 pub mod factor;
 pub mod foreign_attach;
 pub mod frame;
@@ -270,6 +271,10 @@ pub use evidence::{
 };
 pub use experiment::{
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
+};
+pub use external_identity::{
+    ClaimImport, ExternalIdMatch, ExternalIdentityRepository, ExternalImport, ExternalRef,
+    MAX_EXTERNAL_ID_CHARS, MAX_EXTERNAL_VERSION_CHARS,
 };
 pub use factor::FactorRepository;
 pub use frame::FrameRepository;

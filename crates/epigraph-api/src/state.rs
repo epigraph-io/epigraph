@@ -896,6 +896,11 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // migration that creates them, on the same precedent; each principal reads
     // and writes only its own rows. Inert on a database below 380.
     "submit_idempotency_records",
+    // The external-identity crosswalk (423, backlog 16f30831), FORCEd by the
+    // migration that creates it, on the same precedent; a row is readable when
+    // its record is, and only the sync trigger and maintenance write. Inert on
+    // a database below 423.
+    "external_identifiers",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.
