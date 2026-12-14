@@ -391,7 +391,7 @@ fn a_new_call_inside_a_registered_unit_is_a_finding() {
         .iter_mut()
         .find(|s| s.path == path)
         .expect("experiment_loop.rs is scanned");
-    let call = "epigraph_db::MassFunctionRepository::store(";
+    let call = "epigraph_db::MassFunctionRepository::store_in_slot(";
     let at = src.text.find(call).expect("the registered store call");
     src.text
         .insert_str(at, "epigraph_db::MassFunctionRepository::store(); ");
