@@ -162,9 +162,11 @@ BEGIN
                       AND (s.slot_kind IS NULL OR s.slot_kind = 'dedup_moved')
                       AND (t.slot_kind IS NULL OR t.slot_kind = 'dedup_moved'))));
     IF v_collide > 0 THEN
-        RAISE EXCEPTION 'BPB04: % BBA row(s) of claim % on hypothesis_assessment already have '
+        -- No count in the text: it is counted with definer rights, across
+        -- rows the caller may not read, and the route returns this text.
+        RAISE EXCEPTION 'BPB04: a BBA row of claim % on hypothesis_assessment already has '
                         'a row under the same key on research_validity; nothing was moved',
-                        v_collide, p_claim
+                        p_claim
             USING ERRCODE = '23505',
                   HINT = 'Run the hypothesis_fold_census binary and decide which row stays.';
     END IF;

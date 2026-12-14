@@ -359,6 +359,12 @@ async fn a_key_research_validity_already_holds_is_refused_not_merged(pool: PgPoo
     let (code, msg) = refused(&app, Some(w.claim), "collision").await;
     assert_eq!(code, "23505", "{msg}");
     assert!(msg.starts_with("BPB04"), "{msg}");
+    // The definer counts with its own rights, across rows the caller may not
+    // read, and the route returns this text in its 409: it names no count.
+    assert!(
+        msg.starts_with(&format!("BPB04: a BBA row of claim {} on", w.claim)),
+        "the refusal names the claim, not a row count: {msg}"
+    );
     assert_eq!(
         row_of(&pool, fine).await.0,
         w.hyp,
