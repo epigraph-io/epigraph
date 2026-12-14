@@ -60,9 +60,13 @@
 -- `workflows_read`), so no one locks a run on a plan they cannot read. A run
 -- id that leaks is useless to anyone else: the report path reads the run on
 -- the reporter's stamp, and another principal's run answers like an unknown
--- id. Nobody but its starter learns that a run was started (the plan's
--- readers do not see who ran it), which mirrors 363's rule that an
--- outsider's report is not published to the plan's readers.
+-- id. Only its starter reads the run row itself (who started it, when, the
+-- digest it was shown), which mirrors 380's per-principal records. The run
+-- id is not secret once reported: the report and its step rows carry it, so
+-- whoever reads those rows (every reader of a public workflow's step rows,
+-- through get_workflow_executions) sees it. It is an opaque id that only the
+-- starter can report under, and one run has one report, so it links no
+-- report to another.
 --
 -- The application role gets SELECT and INSERT only: a run is never edited or
 -- deleted by the request path, and no UPDATE or DELETE policy exists. An

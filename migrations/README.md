@@ -7010,7 +7010,8 @@ the commit that closes it. No block is open.
   transaction and refuses a report whose `workflow_id` is not the locked generation;
   `get_workflow_executions` shows `run_id` and the run's generation. Row security, FORCEd at
   creation, 380's shape: SELECT and INSERT admit only the session principal's own rows, INSERT
-  only for a workflow the session reads; 126's three refusal-only elevated policies (class
+  only for a workflow the session reads (the run ROW is the starter's alone; the run id itself
+  is visible to whoever reads the report's step rows, and only the starter can report under it); 126's three refusal-only elevated policies (class
   T-RUN); the application role holds SELECT and INSERT only; 166's `role_agent_write_check` is
   installed. No function added. Registered in `state.rs::FORCE_PROTECTED_SET`,
   `docs/runbooks/079-undo.sql`, `locked_decisions.rs`, `rls_enforcement.rs` (UPDATE and DELETE
