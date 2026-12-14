@@ -612,6 +612,14 @@ const WRITE_BODIES_WITHOUT_AUTH: &[(&str, &str)] = &[
          item 4 (still on the unstamped pool)",
     ),
     (
+        "start_workflow_run",
+        "acts as the caller's stamped VIEWER, not a write identity: one transaction stamped \
+         with that viewer (`begin_as`) inserts the run row, and migration 425's \
+         `workflow_runs_insert` policy admits it only when its principal_id is that \
+         transaction's `epigraph.principal_id`. The row has no author column and the tool \
+         authors no claim",
+    ),
+    (
         "sweep_semantic_duplicates",
         "maintenance session over the maintenance connection, gated by claims:admin",
     ),
