@@ -202,6 +202,85 @@ pub fn with_kind(mut e: McpError) -> McpError {
     e
 }
 
+/// The prefix of rmcp's answer to tool arguments that do not deserialize.
+/// rmcp sends that answer as an `is_error` tool result, not as a JSON-RPC
+/// error (`ToolRouter::call`), so it never reaches [`with_kind`].
+pub const ARGUMENT_REFUSAL_PREFIX: &str = "failed to deserialize parameters:";
+
+/// A hint for a tool call whose other parameters appear to have been sent
+/// INSIDE one of its string arguments (backlog 3883e9e7): a client that lost
+/// the parameter boundary sends `{"content": "...\", \"methodology\": ..."}`,
+/// and rmcp's accurate "missing field `methodology`" alone reads like a
+/// quoting problem.
+///
+/// `None` unless a parameter `schema` requires is missing from `arguments`
+/// (so a call that deserializes pays for no scan) and some string argument
+/// holds the quoted JSON key (`"name":`, whitespace allowed before the colon)
+/// of a parameter the call did not send. A parameter the call sent beside the
+/// string is never named, nor is a name the text merely mentions.
+#[must_use]
+pub fn embedded_parameters_hint(
+    schema: &serde_json::Map<String, serde_json::Value>,
+    arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    let sent = |name: &str| arguments.is_some_and(|a| a.contains_key(name));
+    let required_missing = schema
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|req| {
+            req.iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|name| !sent(name))
+        });
+    if !required_missing {
+        return None;
+    }
+    let unsent: Vec<&str> = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)?
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !sent(name))
+        .collect();
+    arguments?.iter().find_map(|(carrier, value)| {
+        let text = value.as_str()?;
+        let embedded: Vec<String> = unsent
+            .iter()
+            .filter(|name| holds_json_key(text, name))
+            .map(|name| format!("`{name}`"))
+            .collect();
+        (!embedded.is_empty()).then(|| {
+            format!(
+                "Hint: the parameters {} appear to be embedded inside `{carrier}` as JSON \
+                 text. Send each as its own argument beside `{carrier}`, not inside it.",
+                embedded.join(", ")
+            )
+        })
+    })
+}
+
+/// Whether `text` holds `"name"` followed (after optional whitespace) by `:`.
+fn holds_json_key(text: &str, name: &str) -> bool {
+    let quoted = format!("\"{name}\"");
+    text.match_indices(&quoted)
+        .any(|(at, _)| text[at + quoted.len()..].trim_start().starts_with(':'))
+}
+
+/// `result` with `hint` appended to its text when it is rmcp's argument
+/// refusal ([`ARGUMENT_REFUSAL_PREFIX`]); any other result is unchanged.
+/// rmcp's own text is kept as it was: clients match on its prefix.
+pub fn hint_argument_refusal(result: &mut CallToolResult, hint: &str) {
+    if result.is_error != Some(true) {
+        return;
+    }
+    if let Some(ContentBlock::Text(text)) = result.content.first_mut() {
+        if text.text.starts_with(ARGUMENT_REFUSAL_PREFIX) {
+            text.text.push('\n');
+            text.text.push_str(hint);
+        }
+    }
+}
+
 /// The caller's `v` for parameter `name` when it is in `[0.0, 1.0]`, else
 /// INVALID_PARAMS naming both: a confidence, strength, reliability or truth
 /// value the caller sent is refused, never clamped (backlog 41cd11dd). The

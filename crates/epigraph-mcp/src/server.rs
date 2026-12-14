@@ -3420,12 +3420,26 @@ impl ServerHandler for EpiGraphMcpFull {
             context.extensions.insert(auth);
         }
 
+        // Arguments that do not deserialize leave rmcp as an `is_error` tool
+        // result, before the tool runs. When the call's other parameters look
+        // embedded inside one of its strings, that result also says so
+        // (backlog 3883e9e7). Computed here because `request` moves below; it
+        // scans nothing unless a required parameter is missing.
+        let embedded_hint = self.tool_router.get(&request.name).and_then(|tool| {
+            crate::errors::embedded_parameters_hint(&tool.input_schema, request.arguments.as_ref())
+        });
+
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let result = tools::viewer::with_admitted_delegation(
+        let mut result = tools::viewer::with_admitted_delegation(
             admitted_delegation,
             self.tool_router.call(tcc),
         )
         .await;
+        if let (Some(hint), Ok(rmcp::model::CallToolResponse::Complete(refused))) =
+            (embedded_hint.as_deref(), result.as_mut())
+        {
+            crate::errors::hint_argument_refusal(refused, hint);
+        }
         let answer = match (elevated, recording) {
             (Some(viewer), Some((tool, arguments, jti))) => {
                 // An elevated call is recorded from its COMPLETE result. rmcp
