@@ -4,10 +4,14 @@
 //! Tool search ranks a tool by its description and an agent skims the first
 //! sentence to decide whether to load the rest (MCP clients use progressive
 //! disclosure). An opening that leads with a caveat ("READ-ONLY", "Admin
-//! only", "DEPRECATED"), a mechanic ("Phase 1 of ..."), a bare count ("Up to
-//! 1000 ...") or a noun phrase ("The ... view") hides what the call does from
-//! both (backlog 979ff4dd). The caveat still belongs in the description, after
-//! the opening.
+//! only"), a mechanic ("Phase 1 of ..."), a bare count ("Up to 1000 ...") or a
+//! noun phrase ("The ... view") hides what the call does from both (backlog
+//! 979ff4dd). The caveat still belongs in the description, after the opening.
+//!
+//! One opening is a deliberate exception: a deprecated alias leads with
+//! "DEPRECATED: use <replacement>", so tool search steers an agent to the
+//! replacement instead of the alias (`get_provenance_chain`, pinned by
+//! `provenance_chain_tool.rs`).
 //!
 //! Asserted against `EpiGraphMcpFull::all_tools_json()`, the same
 //! router-derived JSON `tools/list` serves. No DB.
@@ -20,7 +24,6 @@ const NOT_AN_OPENING: &[(&str, &str)] = &[
     ("READ-ONLY", "a caveat"),
     ("WRITE-ONLY", "a caveat"),
     ("Admin only", "a caveat"),
-    ("DEPRECATED", "a caveat"),
     ("MOVED", "a caveat"),
     ("FAST PATH", "a caveat"),
     ("Requires", "a precondition"),
@@ -53,7 +56,6 @@ const OPENINGS: &[(&str, &str)] = &[
     ("label_dedup_index_view", "List up to 100 canonical claims by id, each with every claim marked a duplicate of it"),
     ("link_agent_identity", "Link a document ingest's person author record to the registered human it is, so get_agent and find_agent show one person."),
     ("unlink_agent_identity", "End a link_agent_identity link"),
-    ("get_provenance_chain", "Get a claim's provenance as a chain."),
     ("traverse", "Walk the graph from a starting node of any entity type (multi-hop)."),
     ("embedding_neighborhood_density", "Measure how densely claims cluster around a free-text query:"),
 ];
@@ -129,7 +131,6 @@ fn the_opening_check_refuses_caveats_and_admits_verbs() {
     for d in [
         "READ-ONLY detail for ONE theme.",
         "Admin only: end a link.",
-        "DEPRECATED: use get_provenance.",
         "Phase 1 of the two-phase ingest.",
         "Up to 1000 edges per call.",
         "The label-dedup index view.",
@@ -141,6 +142,7 @@ fn the_opening_check_refuses_caveats_and_admits_verbs() {
         "Link two records. Admin only.",
         "Semantic search over every embedded claim.",
         "Quick-store a memory as a testimonial claim.",
+        "DEPRECATED: use get_provenance with shape=\"chain\".",
     ] {
         assert!(bad_opening(d).is_none(), "refused {d:?}");
     }

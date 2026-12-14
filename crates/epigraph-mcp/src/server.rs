@@ -1864,7 +1864,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Get a claim's provenance as a chain. DEPRECATED: use get_provenance with shape=\"chain\"; refuses from 2027-01-31. \
+        description = "DEPRECATED: use get_provenance with shape=\"chain\"; refuses from 2027-01-31. \
                        Details: docs/architecture/mcp-tool-reference.md#get_provenance"
     )]
     async fn get_provenance_chain(
