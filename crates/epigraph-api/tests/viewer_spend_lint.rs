@@ -902,7 +902,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // an untenanted read (experiment_results) and writes against it, all on ONE
     // stamped transaction, so the edges and the BBA, which take the
     // hypothesis's tenancy, are checked against the caller's writable set. The
-    // hypothesis id is the gate's answer, not a second `experiments` read.
+    // hypothesis id is the gate's answer, not a second `experiments` read. The
+    // BBA is stored in the result's analysis slot (`store_in_slot`, migration
+    // 422) on that same transaction.
     (
         "experiment_loop.rs",
         "analyze_result",
@@ -914,7 +916,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ExperimentRepository::update_status",
             "ExperimentResultRepository::get",
             "ExperimentResultRepository::update_status",
-            "MassFunctionRepository::store",
+            "MassFunctionRepository::store_in_slot",
             "sqlx::query_as(INSERT).fetch_one",
         ],
     ),
@@ -1150,20 +1152,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // gated: the status re-check calls `hypothesis_status` with a scoped copy
     // of the caller's own viewer (`detach_scoped`), then writes on ONE
     // transaction stamped with that viewer (`write_as`, backlog b9c4e809), so
-    // row security decides every statement below; the two SELECTs are frames
-    // by name. The factor move (migration 345, backlog 9a9d6850) is a
-    // definer that reads that stamp: it refuses a session that does not write
-    // the promoted claim.
+    // row security decides every statement below; the SELECT is the target
+    // frame by name. The factor move (migration 345, backlog 9a9d6850) and the BBA
+    // move (migration 422, backlog 4146768d) are definers that read that
+    // stamp: each refuses a session that does not write the promoted claim.
     (
         "hypothesis.rs",
         "promote_hypothesis",
         &[
             "FactorRepository::promote_hypothesis_factors",
-            "MassFunctionRepository::copy_to_frame",
+            "MassFunctionRepository::promote_hypothesis_bbas",
             "hypothesis_status",
             "sqlx::query(INSERT).execute",
             "sqlx::query(UPDATE).execute",
-            "sqlx::query_as(SELECT).fetch_one",
             "sqlx::query_as(SELECT).fetch_one",
         ],
     ),
