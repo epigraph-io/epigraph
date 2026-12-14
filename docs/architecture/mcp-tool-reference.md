@@ -989,38 +989,6 @@ resolved  ->  scan-pending  ->  observed:yes | observed:partial | observed:no
   already-observed item again adds `scan-pending` beside that label). The
   check that consumes this label owns those cases.
 
-**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
-shortened the served description; its usage detail is back in the
-description (backlog 979ff4dd), which leaves out only the rule a caller with
-no authenticated principal cannot write, which the server applies to every
-HTTP call before any tool runs. The text the description carried before that
-trim follows verbatim.
-
-Retire a backlog claim in one call. Submits a resolution claim through the
-submit_claim pipeline (content prefixed 'Resolves <original_id>: ', labeled
-['resolved']), then adds the labels 'resolved' and 'scan-pending' to the
-original (keeping 'backlog'; the original stays current and is not
-superseded). Optional basis_claim_ids: the claims that justified the closure,
-each recorded as a `basis -justifies-> resolution` edge so a later retraction
-of a basis can be reverse-queried to find the closures resting on it (nothing
-is reopened automatically). Returns {resolution_claim_id, original_id,
-original_labels, basis_claim_ids, basis_edge_ids}. All-or-nothing on the write
-authority of the calling agent (your own OAuth agent over HTTP, where a caller
-with no authenticated principal cannot write; this server's own agent on
-stdio): the resolution claim, its edges and the original's labels commit
-together, or nothing is written and a retry is safe. An original owned by a
-group you cannot write is refused, unless your token holds a live claims:admin
-grant: then the resolution claim is still yours, in your own group, and only
-the original's labels are written through the audited admin path. Only the
-resolution claim's embedding runs after commit, best-effort. LIFECYCLE:
-resolved -> scan-pending -> observed:yes|partial|no. 'scan-pending' means the
-fix has not yet been checked against the running system; a later check outside
-this call replaces it via update_labels with observed:yes (it took effect),
-observed:partial or observed:no, and observed:no files a new backlog item.
-'resolved' stays in every state, so open-backlog queries
-(exclude_labels=['resolved']) are unaffected. Details:
-docs/architecture/mcp-tool-reference.md#resolve_backlog_item
-
 ## query_claims
 
 Queries claims by belief-score range, newest first. The served description
@@ -1961,40 +1929,6 @@ conjunct_count, note} when the text appears to assert several independent
 things (see screen_claim_atomicity); it is a warning only, the claim is
 written as submitted.
 
-**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
-shortened the served description; its usage detail is back in the
-description (backlog 979ff4dd), which leaves out only the rule a caller with
-no authenticated principal cannot write, which the server applies to every
-HTTP call before any tool runs. The text the description carried before that
-trim follows verbatim.
-
-Submit an epistemic claim with evidence. The full evidence text is preserved
-for human audit. Supports all evidence types; the type describes the evidence
-and does not weight the belief: confidence is wired once as an agent
-assessment (0.6x). Prefer this over memorize when you have a source or data to
-cite. The claim is authored by the calling agent (your own OAuth agent over
-HTTP, where a caller with no authenticated principal cannot write; this
-server's own agent on stdio) and owned by its personal group, or its
-operator's when operator-linked. A call is refused with nothing written when
-that personal-group membership was revoked or (HTTP) the agent has no live
-writable membership at all; restoring it is an operator action.
-All-or-nothing: the claim, its evidence, reasoning trace, verb-edges and its
-Dempster-Shafer belief commit together; if the belief cannot be wired nothing
-is written, so a retry is safe. Only the embedding is best-effort after commit
-(embedded=false). When the claim already existed the response carries
-deduplicated {by: 'content_hash' | 'novelty_gate', existing_claim_id,
-inputs_applied, inputs_discarded}. content_hash (you already stored identical
-content): labels merge and a new evidence row and trace are recorded; belief
-and truth_value do not change. novelty_gate (a near-identical current claim,
-possibly another agent's): no claim row is written and your evidence
-corroborates it (corroboration {claim_id, evidence_id}: an evidence row, its
-BBA and an AUTHORED edge), or, when you may not attach to it, your own claim
-is inserted (corroboration.refused). If the gate could not run, gate_skipped
-{reason} says so. HTTP POST /api/v1/claims runs no novelty gate. A response
-may carry atomicity {sentences, clause_joins, quantities, conjunct_count,
-note} when the text asserts several things (see screen_claim_atomicity); a
-warning only. Details: docs/architecture/mcp-tool-reference.md#submit_claim
-
 ## memorize
 
 Quick-stores a memory as a testimonial claim.
@@ -2035,37 +1969,6 @@ atomicity {sentences, clause_joins, quantities, conjunct_count, note} when the
 text appears to assert several independent things (see
 screen_claim_atomicity); it is a warning only, the claim is written as
 submitted.
-
-**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
-shortened the served description; its usage detail is back in the
-description (backlog 979ff4dd), which leaves out only the rule a caller with
-no authenticated principal cannot write, which the server applies to every
-HTTP call before any tool runs. The text the description carried before that
-trim follows verbatim.
-
-Quick-store a memory as a testimonial claim (confidence wired as an agent
-assessment, 0.6x). For facts you want to recall later. Tags are persisted as
-claim labels, queryable via `query_claims_by_label`. The claim is authored by
-the calling agent (your own OAuth agent over HTTP, where a caller with no
-authenticated principal cannot write; this server's own agent on stdio) and
-owned by its personal group, or its operator's when operator-linked. A call is
-refused with nothing written when that personal-group membership was revoked
-or (HTTP) the agent has no live writable membership at all; restoring it is an
-operator action. All-or-nothing: the claim, its tags, evidence, trace and
-Dempster-Shafer belief commit together; if the belief cannot be wired nothing
-is written. Only the embedding is best-effort after commit. When the memory
-already existed the response carries deduplicated {by, existing_claim_id,
-inputs_applied, inputs_discarded}. content_hash: tags merge, confidence is
-recorded only if the existing memory had no reasoning trace, and the belief
-does not change. novelty_gate (a near-identical current claim, possibly
-another agent's): no claim row is written and your evidence corroborates it
-(corroboration {claim_id, evidence_id}), or, when you may not attach to it,
-your own memory is inserted (corroboration.refused). If the gate could not
-run, gate_skipped {reason} says so. HTTP POST /api/v1/claims runs no novelty
-gate. A response may carry atomicity {sentences, clause_joins, quantities,
-conjunct_count, note} when the text asserts several things (see
-screen_claim_atomicity); a warning only. Details:
-docs/architecture/mcp-tool-reference.md#memorize
 
 ## get_provenance
 
@@ -2281,10 +2184,8 @@ the maintenance DSN: embed_backfill.
 
 **Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
 shortened the served description; its usage detail is back in the
-description (backlog 979ff4dd), which leaves out only the migration number
-and the rule a caller with no authenticated principal cannot write, which
-the server applies to every HTTP call before any tool runs. The text the
-description carried before that trim follows verbatim.
+description (backlog 979ff4dd), which leaves out only the migration number.
+The text the description carried before that trim follows verbatim.
 
 Promote two existing claims into a mutually-exclusive alternative_of pair —
 the symmetric edge suggest_alternative_sets tells you to submit but
@@ -2306,46 +2207,13 @@ read is reported as not found, and one touching a group-private claim owned by
 a group the calling agent cannot write (another agent's private claim) is
 refused with nothing written.
 
-## patch_claim
-
-**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
-shortened the served description; its usage detail is back in the
-description (backlog 979ff4dd), which leaves out only the rule a caller with
-no authenticated principal cannot write, which the server applies to every
-HTTP call before any tool runs. The text the description carried before that
-trim follows verbatim.
-
-Patch a claim atomically (trace_id, properties JSONB merge, label add/remove).
-FAST PATH — does NOT emit provenance. Use REST PATCH /api/v1/claims/:id if
-audit trail required. When the caller is authenticated (HTTP), the whole patch
-requires claims:admin or ownership of the claim, as PATCH /api/v1/claims/:id
-does. All-or-nothing: the whole patch lands or nothing does. A claim you
-cannot read is reported as not found. A claim owned by a group the calling
-agent (your own OAuth agent over HTTP, where a caller with no authenticated
-principal cannot write; this server's own agent on stdio) cannot write
-(another agent's claim) is refused with nothing written. With a claims:admin
-token (HTTP) a claim owned by a group you cannot write is written through the
-AUDITED ADMIN PATH instead: the write records you (the admin) as principal,
-never the claim's author, and a security_events audit row (claims.admin_write)
-names you, your token, the claim and the before/after state; it requires a
-live claims:admin grant on your token's own client record, and is refused with
-nothing written otherwise. On an --allow-unauthenticated-http listener the
-injected context carries claims:admin but no client record, so a claim owned
-by a group this server cannot write is refused there (ADM02) with nothing
-written. Adding or removing 'resolved' needs ownership on stdio too (the
-author, or an agent linked to the same operator; a server with no declared
-signer identity may retire only claims it authored). The response's admin_path
-field says which path ran.
-
 ## patch_edge
 
 **Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
 shortened the served description; its usage detail is back in the
 description (backlog 979ff4dd), which leaves out only how a mislabelled edge
-was handled before this tool existed, and the rule a caller with no
-authenticated principal cannot write, which the server applies to every HTTP
-call before any tool runs. The text the description carried before that trim
-follows verbatim.
+was handled before this tool existed. The text the description carried
+before that trim follows verbatim.
 
 Update an existing edge in place: retire it by closing its lifecycle window
 (valid_to) and/or shallow-merge a JSON object into its properties. MCP-native
@@ -2399,89 +2267,3 @@ request-serving MCP server holds no maintenance connection, so the call is
 refused with nothing written (JSON-RPC -32600, data.status=moved, not
 retryable) and names the operator CLI that runs it on the maintenance DSN:
 recompute_claim_belief.
-
-## retract_bba
-
-**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
-shortened the served description; its usage detail is back in the
-description (backlog 979ff4dd), which leaves out only the rule a caller with
-no authenticated principal cannot write, which the server applies to every
-HTTP call before any tool runs. The text the description carried before that
-trim follows verbatim.
-
-Retract ONE mass function (BBA) by its id, with a reason. A retracted BBA is
-excluded from every belief fold and read (DS combine, scoped and perspective
-belief, the atom cache, BetP) and is kept, with who retracted it, when and
-why, for audit; the claim's cached belief is then recomputed from the BBAs
-that remain, in the same transaction (belief_recomputed says whether a cache
-was written), or, when none remains, set to the explicit vacuous value Bel 0,
-Pl 1, BetP 0.5, not_enough_info (belief_vacated), and the stored scoped
-beliefs that folded the retracted BBA (the global scope, its own perspective's
-and those of communities counting that perspective) are deleted
-(scoped_beliefs_cleared; the next evidence write on that claim and frame
-stores fresh ones). Only a writer of the BBA's owning group may retract it, or
-a caller whose token carries claims:admin and whose token's own client record
-still holds that grant (recorded as arm=admin). A BBA you cannot read reports
-not found, exactly like a random id; one you can read but may not retract is
-refused; neither writes anything. The first retraction writes one
-security_events audit row (mass_functions.retract) holding the row as it was;
-retracting it again changes nothing and answers status=already_retracted. A
-retracted BBA keeps its key: a later write of the same claim, frame, source
-agent and perspective_id (for example resubmitting through submit_ds_evidence)
-is refused with an error coded RT07 and changes nothing; unretract_bba
-(audited) is the only way back. Written with the calling agent's write
-authority (your own OAuth agent over HTTP, where a caller with no
-authenticated principal cannot write; this server's own agent on stdio).
-
-## set_source_reliability
-
-**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
-shortened the served description; its usage detail is back in the
-description (backlog 979ff4dd), which leaves out only the rule a caller with
-no authenticated principal cannot write, which the server applies to every
-HTTP call before any tool runs. The text the description carried before that
-trim follows verbatim.
-
-Set a perspective's source-reliability map (evidence-type tag -> alpha in
-[0,1]) — the frame-function lens read by scoped_belief /
-get_perspective_belief, so two observers weight the same evidence differently.
-An empty map clears the override. Keys are matched against each BBA's
-evidence_type lowercased and strict-key: a key that is not lowercase, or not
-in the evidence-type vocabulary, is still stored but is returned in
-unknown_keys (with one sentence per key in warnings). A key that is not
-lowercase never applies. A lowercase key outside the vocabulary matches no BBA
-any ingest or edge path writes, but it DOES weight BBAs submitted through
-submit_ds_evidence with that same unrecognised evidence_type, which that tool
-accepts (it reports them in its own unknown_keys). Both fields are omitted
-when every key is known. Unknown keys are a warning, never a refusal. Written
-with the calling agent's write authority (your own OAuth agent over HTTP,
-where a caller with no authenticated principal cannot write; this server's own
-agent on stdio): a perspective you cannot read reports not found, one you
-cannot write is refused, and neither writes anything. Over HTTP it also
-requires the perspective's owner, the owner's operator, or claims:admin.
-
-## submit_bug_report
-
-**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
-shortened the served description; its usage detail is back in the
-description (backlog 979ff4dd), which leaves out only the rule a caller with
-no authenticated principal cannot write, which the server applies to every
-HTTP call before any tool runs. The text the description carried before that
-trim follows verbatim.
-
-Report a bug to the platform operators, whether or not you can read their
-backlog. WRITE-ONLY: the report is filed as ONE claim authored by you (your
-own OAuth agent over HTTP, where a caller with no authenticated principal
-cannot write; this server's own agent on stdio), owned by the instance's
-bug-intake group and visible only to that group, so you cannot read it back
-with get_claim, recall or any query; list_my_bug_reports shows your own
-reports and their labels. Labels: backlog, bug-report, intake, plus
-severity:<x> and component:<x> when given (triage decides everything after
-that). The answer is always {claim_id, submitted_at} and nothing else: there
-is no dedup, no similarity check and no hint about other reports, so filing
-something already reported is harmless. Refused with nothing written when the
-instance has no intake configured, when you are not an agent bound to a human
-operator (or are a system agent), when the title or description is empty or a
-field is too long (title 200 characters, description and repro 20480 bytes,
-evidence 51200 bytes), or when you have filed too many reports in the last
-hour or day. Never put secrets in a report.

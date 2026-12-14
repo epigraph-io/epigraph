@@ -430,3 +430,34 @@ fn the_history_check_catches_each_marker() {
         assert!(narrates_history(d).is_empty(), "flagged usage text {d:?}");
     }
 }
+
+/// Where a description names who a write runs as, it also says who cannot
+/// write: on a listener with no authenticated principal, every tool that
+/// needs `claims:write` is refused at the per-tool scope gate, while read
+/// tools still run there. That is a refusal of the call, not history, so it
+/// stays in the description. Every "(your own OAuth agent over HTTP" clause
+/// carries it.
+#[test]
+fn every_calling_agent_clause_says_a_caller_with_no_principal_cannot_write() {
+    const CALLER: &str = "your own OAuth agent over HTTP";
+    const RULE: &str =
+        "your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write;";
+    let mut seen = 0;
+    let mut missing = Vec::new();
+    for (name, d) in tools() {
+        let callers = d.matches(CALLER).count();
+        seen += callers;
+        if d.matches(RULE).count() != callers {
+            missing.push(name);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "these descriptions name the calling agent without saying a caller with no \
+         authenticated principal cannot write: {missing:?}"
+    );
+    assert!(
+        seen >= 14,
+        "CALIBRATION: expected at least 14 calling-agent clauses, found {seen}"
+    );
+}

@@ -56,13 +56,9 @@ const POINTED: &[&str] = &[
     // pre-trim text, now fully back, lost the section and its pointer.
     "backfill_embeddings",
     "link_alternative",
-    "patch_claim",
     "patch_edge",
     "query_claims",
     "recompute_beliefs",
-    "retract_bba",
-    "set_source_reliability",
-    "submit_bug_report",
 ];
 
 fn doc() -> String {
