@@ -8,6 +8,7 @@
 //!   stakes, options with consequence / effort / follow-up, recommendation,
 //!   and the evidence context, each entry linked to its claim page when it
 //!   cites one), its current ruling, every ruling, and every older dossier;
+//!   a list row shows the recommended option;
 //! - `/rulings/clusters?status=` groups the `graph_conflict` items by their
 //!   dossier's cluster.
 //!
@@ -157,6 +158,8 @@ struct ItemRow {
     status: StatusView,
     labels: Vec<String>,
     question: Option<String>,
+    /// The dossier's recommended option (its label, else its key).
+    recommended: Option<String>,
     choice: Option<String>,
     ruled: String,
     ruling_count: u64,
@@ -174,6 +177,7 @@ fn item_row(it: &DocketItem, links: &Links) -> ItemRow {
             .as_ref()
             .map(|d| truncate_chars(d.question.trim(), ROW_TEXT_CHARS))
             .filter(|q| !q.is_empty()),
+        recommended: it.dossier.as_ref().and_then(recommended_label),
         choice: it
             .current_ruling
             .as_ref()

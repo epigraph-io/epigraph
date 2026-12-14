@@ -946,6 +946,50 @@ async fn an_item_without_stakes_or_context_shows_neither() {
     assert!(!res.body.contains("dossier__context"), "{}", res.body);
 }
 
+/// Each docket list row and cluster row shows its dossier's recommended
+/// option by label; a row without a dossier or a recommendation shows none.
+#[tokio::test]
+async fn a_docket_row_shows_the_recommended_option() {
+    let app = spawn().await;
+    let mut no_rec = dossier(ITEM_C, "Which way for item C?", None);
+    no_rec["recommendation"] = Value::Null;
+    let item_c = docket_item(
+        ITEM_C,
+        "Synthetic item C without a recommendation",
+        &["decision"],
+        "open",
+        Some((DOSSIER_OLD, no_rec)),
+        None,
+        0,
+    );
+    let items = json!([open_item_a(), ruled_item_b(), item_c]);
+    mount_docket(&app, json!({"items": items, "next_cursor": null})).await;
+    Mock::given(method("GET"))
+        .and(path(CLUSTERS))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "clusters": [{"cluster": "cluster-one", "items": items}]
+        })))
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+    for uri in ["/explorer/rulings", "/explorer/rulings/clusters"] {
+        let res = app.get_as(uri, &sid).await;
+        assert_eq!(res.status, StatusCode::OK, "{uri}: {}", res.body);
+        let body = &res.body;
+        assert_eq!(
+            body.matches("Recommended: <strong>Option Beta</strong>")
+                .count(),
+            1,
+            "{uri}: item A's row names its recommended option: {body}"
+        );
+        assert_eq!(
+            body.matches("Recommended:").count(),
+            1,
+            "{uri}: rows without a recommendation show none: {body}"
+        );
+    }
+}
+
 /// Clusters default to every status, forward a chosen tab, list each
 /// cluster's items with links to their dossier pages, and mark a singleton
 /// (keyed by its own item id) as one.

@@ -138,7 +138,8 @@ and served from this origin like every other asset, so the CSP stays
 
 `/rulings` lists the docket: current claims labelled `decision`,
 `decision-needed` or `graph_conflict`, in an Open, Ruled, Moot or All tab,
-optionally narrowed to one of those labels, 25 per page with an Older link.
+optionally narrowed to one of those labels, 25 per page with an Older link;
+each row shows its dossier's recommended option.
 `/rulings/item/{id}` shows one item's dossier (question, background, stakes,
 the options with their consequence, effort and follow-up, the recommendation
 and its rationale, the evidence context with each entry's kind, title, ref,
