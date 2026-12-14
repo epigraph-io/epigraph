@@ -31,9 +31,15 @@
 --     alone: the frame stored under `blob_hash` when one is stored AND its
 --     bytes differ from `content` (the frame the caller is about to send);
 --     NULL when none is stored or it is byte-equal. 22023 for a key that is
---     not 32 bytes or a NULL frame. It returns a stored frame only to the
---     role that can already store one under any key, and only under a key it
---     names.
+--     not 32 bytes or a NULL frame. The byte comparison saves a transfer and
+--     is NOT an access limit: any other frame (an empty one included) returns
+--     the stored one, so (a) returns the frame stored under a key the caller
+--     names. That is acceptable while the attestor is a single host, which
+--     already holds every group's prompt files, can already store a frame
+--     under any key, and has no SELECT on `agent_prompt_snapshots` (so it
+--     cannot enumerate keys). A second host or tenant sharing the attestor
+--     role, or blob keys readable by it anywhere, would widen what (a)
+--     discloses, and must revisit it.
 -- (b) 388's `epigraph_register_agent_identity` re-stated (signature, result
 --     shape, owner and ACL unchanged; delta marked `-- 424`). On a conflict
 --     (a frame under a stored key) whose bytes differ from the stored frame:
@@ -126,8 +132,9 @@ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_agent_prompt_stored_frame(bytea, bytea) FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_agent_prompt_stored_frame(bytea, bytea) IS
-    'The frame stored under a prompt-file key when it differs from the caller''s frame, else '
-    'NULL; the identity attestor''s alone (424). The caller decompresses and verifies it.';
+    'The frame stored under a prompt-file key the caller names (NULL when none is stored or it '
+    'is byte-equal to the caller''s frame); the identity attestor''s alone (424). The caller '
+    'decompresses and verifies it.';
 
 -- ===================================================================
 -- (b) THE REGISTRATION (388's body; delta marked `-- 424`)

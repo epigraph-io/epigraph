@@ -7005,7 +7005,9 @@ the commit that closes it. No block is open.
   correct registration succeeded without anyone learning it. A byte comparison cannot decide it
   (zstd frames are not canonical). Adds `epigraph_agent_prompt_stored_frame(blob_hash, content)`
   (definer, owned by the maintenance role, executable by the identity attestor alone): the stored
-  frame when it differs from the caller's, else NULL; 22023 for a malformed key or NULL frame.
+  frame when it differs from the caller's, else NULL; 22023 for a malformed key or NULL frame. The
+  comparison is no access limit (the read returns the frame stored under a key the caller names);
+  that holds while the attestor is a single host with no SELECT on `agent_prompt_snapshots`.
   Re-states 388's `epigraph_register_agent_identity` (md5 precondition on 388's body, 55000
   otherwise; signature, result shape, owner and ACL unchanged): a document marked
   `frames_reconciled: true` (boolean, else 22023) whose frame differs from the stored one is

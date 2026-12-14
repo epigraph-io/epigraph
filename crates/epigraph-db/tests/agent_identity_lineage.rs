@@ -461,9 +461,11 @@ async fn the_attestor_role_holds_registration_and_nothing_else_it_could_abuse(po
         granted,
         vec![
             // Migration 424: before registering, the writer reads the frame
-            // stored under a key it is about to send, only when that frame
-            // differs from its own, to verify it. One blob, under a key the
-            // caller names; the attestor can already store one under any key.
+            // stored under a key it names, to verify it (the byte comparison
+            // with its own frame saves a transfer and limits nothing). The
+            // attestor can already store a frame under any key and has no
+            // SELECT on agent_prompt_snapshots to learn keys; a second host or
+            // tenant on this role would widen what the read discloses.
             "epigraph_agent_prompt_stored_frame(bytea,bytea) EXECUTE".to_string(),
             "epigraph_register_agent_identity(bytea,uuid,text,text,text,bytea,jsonb) EXECUTE"
                 .to_string(),
