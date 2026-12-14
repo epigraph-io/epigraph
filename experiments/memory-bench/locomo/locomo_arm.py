@@ -314,7 +314,9 @@ def cmd_run(args) -> int:
             state = ea.fresh_tokens(ea.load_state(args.state_dir), args.state_dir)
             reader = ea.ReadOnlyApi(state["base_url"], state["read_token"]["token"])
             claims_end = reader.claims_total()
-            entries = [json.loads(x) for x in ledger.read_text().splitlines()[ledger_start:]]
+            # A run whose first write failed may have no ledger yet.
+            lines = ledger.read_text().splitlines() if ledger.exists() else []
+            entries = [json.loads(x) for x in lines[ledger_start:]]
             answers = [e for e in entries if e["event"] == "answer"]
             writes = sum(e["created"] for e in entries if e["event"] == "observe")
             answer_writes = sum(e["answer_phase_writes"] or 0 for e in answers)

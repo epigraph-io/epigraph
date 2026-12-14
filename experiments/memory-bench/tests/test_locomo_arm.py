@@ -274,6 +274,17 @@ class RefusalTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(arm.api.claims, [])
 
+    def test_a_refused_first_write_is_reported_not_a_traceback(self):
+        arm = Arm(self)
+        path = os.path.join(arm.state, ea.STATE_FILE)
+        state = load_json(path)
+        state["group_id"] = "00000000-0000-0000-0000-000000000000"  # not a bench group
+        ea.save_state(arm.state, state)
+        self.assertEqual(arm.run("observe"), 1)
+        self.assertIn("a observe write answered 403", arm.stderr)
+        audit = arm.rows("audit.jsonl")[-1]
+        self.assertEqual((audit["observe_writes"], audit["claims_delta"]), (0, 0))
+
     def test_run_refuses_a_config_init_did_not_pin(self):
         arm = Arm(self)
         cfg = dict(arm.cfg, recall=dict(arm.cfg["recall"], k=3))
