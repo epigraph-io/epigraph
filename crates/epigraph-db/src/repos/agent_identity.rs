@@ -16,10 +16,13 @@
 //!   the same bytes, so on this path the check fails only on an encoder
 //!   fault. It is public as the contract for a writer that builds its own
 //!   document; a writer that calls the definer directly is not covered by it.
-//!   It also cannot see a frame ALREADY stored under the hash: the definer
-//!   drops the incoming frame on conflict, comparing only `raw_size`, and the
-//!   attestor cannot read the blob table. Detecting that needs a definer
-//!   change.
+//!   It then reconciles the document with the frames ALREADY stored under
+//!   its hashes ([`AgentIdentityRepository::reconcile_snapshot_document`],
+//!   migration 424): a stored frame that does not decode to its key refuses
+//!   the registration; one that does is the same text, and its bytes are
+//!   re-sent, so the definer sees no conflict. A writer that skips this and
+//!   sends a different frame under a stored hash keeps the stored frame, and
+//!   the definer records the conflict as a security event.
 //! * [`AgentIdentityRepository::prompt_history`] calls
 //!   `epigraph_agent_prompt_history`, which reads the session principal
 //!   (operator or admin, else `AID06`; a non-admin operator gets only the
@@ -62,6 +65,10 @@ pub const OPERATOR_CONFLICT: &str = "AID07";
 /// SQLSTATE: the identity already has a different active signing key.
 /// Revoking a bound key is a maintenance act; the host then registers anew.
 pub const SIGNING_KEY_CONFLICT: &str = "AID08";
+/// SQLSTATE (migration 424): a document marked `frames_reconciled` sends a
+/// frame other than the one stored under its hash (another writer stored it
+/// after this one read); read the stored frames again.
+pub const FRAME_CONFLICT: &str = "AID11";
 
 /// zstd level for stored prompt files (D4). Files are small and written once
 /// per identity change, so the slowest standard level costs nothing measurable.
@@ -466,7 +473,8 @@ impl AgentIdentityRepository {
     /// the write-side half of the reader's check, for the frames THIS caller
     /// sends; any frame of the right text passes, whatever encoder or level
     /// produced it. It says nothing about a frame already stored under the
-    /// hash, and nothing about writers that do not call it.
+    /// hash ([`Self::reconcile_snapshot_document`] checks that), and nothing
+    /// about writers that do not call it.
     ///
     /// # Errors
     /// [`DbError::InvalidData`] naming the first file whose frame does not
@@ -512,6 +520,77 @@ impl AgentIdentityRepository {
         Ok(())
     }
 
+    /// Reconcile a verified snapshot document with the frames already stored
+    /// under its hashes, then mark it `frames_reconciled` (migration 424).
+    ///
+    /// For each stored file, migration 424's
+    /// `epigraph_agent_prompt_stored_frame` returns the frame stored under the
+    /// file's `blob_hash` when it differs from the document's. That frame is
+    /// decompressed and re-hashed: if it decodes to `raw_size` bytes hashing
+    /// to the key it is the same text compressed another way, and the
+    /// document takes its bytes (so the definer sees no conflict); if not, the
+    /// stored frame is bad and, the table being append-only, a registration
+    /// naming the key would record a file that can never be read back, so it
+    /// is refused. The definer refuses a marked document whose frame still
+    /// differs ([`FRAME_CONFLICT`]: a frame stored after this read).
+    ///
+    /// Run [`Self::verify_snapshot_document`] first: this trusts the shape.
+    /// The connection must be the attestor's.
+    ///
+    /// # Errors
+    /// [`DbError::InvalidData`] naming the first file whose stored frame does
+    /// not decode to its key; `DbError::QueryFailed` from the read (42501 for
+    /// a connection that is not the attestor).
+    pub async fn reconcile_snapshot_document(
+        conn: &mut sqlx::PgConnection,
+        snapshot: &mut Value,
+    ) -> Result<(), DbError> {
+        for file in PROMPT_FILES {
+            let Some(entry) = snapshot.get_mut(file).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if entry.contains_key("refused") {
+                continue;
+            }
+            let field = |key: &str| {
+                entry
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .and_then(|h| hex::decode(h).ok())
+            };
+            let (Some(hash), Some(content)) = (field("blob_hash"), field("content")) else {
+                continue;
+            };
+            let raw_size = entry.get("raw_size").and_then(Value::as_u64);
+            let stored: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT public.epigraph_agent_prompt_stored_frame($1, $2)")
+                    .bind(&hash)
+                    .bind(&content)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            let Some(stored) = stored else { continue };
+            let refuse = |why: String| DbError::InvalidData {
+                reason: format!(
+                    "snapshot.{file}: the frame already stored under its blob_hash {} {why}; \
+                     stored blobs are append-only, refusing to register",
+                    hex::encode(&hash)
+                ),
+            };
+            let blob = verified_blob(file, Some(hash.clone()), Some(stored.clone()))
+                .map_err(|why| refuse(format!("fails verification ({why})")))?
+                .ok_or_else(|| refuse("is missing".into()))?;
+            if Some(blob.bytes.len() as u64) != raw_size {
+                return Err(refuse(format!(
+                    "decompresses to {} bytes, not the declared raw_size",
+                    blob.bytes.len()
+                )));
+            }
+            entry.insert("content".into(), Value::String(hex::encode(stored)));
+        }
+        snapshot["frames_reconciled"] = Value::Bool(true);
+        Ok(())
+    }
+
     /// Register (or re-register) a host-attested identity through migration
     /// 161's `epigraph_register_agent_identity`. Idempotent: the same identity,
     /// parent, group and files again only bumps the snapshot's `last_seen`.
@@ -524,14 +603,17 @@ impl AgentIdentityRepository {
     /// [`NOT_ADOPTABLE`], [`OPERATOR_CONFLICT`] or [`SIGNING_KEY_CONFLICT`] for
     /// the refusals, 22023 for malformed input (or a signing key already bound
     /// elsewhere), 42501 for a connection that is not the attestor; each writes
-    /// nothing. [`DbError::InvalidData`] from [`Self::snapshot_document`] or
-    /// [`Self::verify_snapshot_document`], before anything is sent.
+    /// nothing; [`FRAME_CONFLICT`] when a frame was stored under one of its
+    /// hashes between the reconcile and the call (retry). [`DbError::InvalidData`]
+    /// from [`Self::snapshot_document`], [`Self::verify_snapshot_document`] or
+    /// [`Self::reconcile_snapshot_document`], before anything is written.
     pub async fn register(
         conn: &mut sqlx::PgConnection,
         reg: &IdentityRegistration,
     ) -> Result<IdentityRegistered, DbError> {
-        let snapshot = Self::snapshot_document(reg)?;
+        let mut snapshot = Self::snapshot_document(reg)?;
         Self::verify_snapshot_document(&snapshot)?;
+        Self::reconcile_snapshot_document(conn, &mut snapshot).await?;
         Ok(sqlx::query_as::<_, IdentityRegistered>(
             "SELECT agent_id, agent_created, succession_created, snapshot_id, snapshot_created, \
                     signing_key_registered, operator_id, inherited, link_live, inherit_reason \

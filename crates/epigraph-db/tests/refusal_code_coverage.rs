@@ -180,7 +180,7 @@ const REDACTED: &[(&[&str], &str)] = &[
     ),
     (&["AG01"], "the agents competence guard trigger"),
     (
-        &["AID03", "AID05", "AID07", "AID08"],
+        &["AID03", "AID05", "AID07", "AID08", "AID11"],
         "agent identity registration; repos/agent_identity.rs names them as SQLSTATE \
          constants but no arm maps them (DbError::QueryFailed); only AID06 is mapped",
     ),

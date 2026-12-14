@@ -6998,6 +6998,26 @@ the commit that closes it. No block is open.
   the binary back first; refuses unless propagation holds 420's or 405's body; loses the store's
   rows). **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT
   to any deployed database.**
+- **424**: `prompt_frame_conflict` (backlog 510d3fe3). The database runs neither zstd nor BLAKE3,
+  so 388's registration stored the FIRST frame under a prompt-file key forever (`ON CONFLICT
+  (blob_hash) DO NOTHING`, comparing only `raw_size`) and dropped every later frame unseen: a
+  frame of the wrong text withheld that file from every history naming the key, and a later
+  correct registration succeeded without anyone learning it. A byte comparison cannot decide it
+  (zstd frames are not canonical). Adds `epigraph_agent_prompt_stored_frame(blob_hash, content)`
+  (definer, owned by the maintenance role, executable by the identity attestor alone): the stored
+  frame when it differs from the caller's, else NULL; 22023 for a malformed key or NULL frame.
+  Re-states 388's `epigraph_register_agent_identity` (md5 precondition on 388's body, 55000
+  otherwise; signature, result shape, owner and ACL unchanged): a document marked
+  `frames_reconciled: true` (boolean, else 22023) whose frame differs from the stored one is
+  refused `AID11` writing nothing; an unmarked one keeps the stored frame as before and records
+  the conflict as one `agent.prompt_frame_conflict` security event (`success = false`; each file,
+  its key and both frames' SHA-256). `AgentIdentityRepository::register` reconciles: a stored
+  frame that does not decode to its key refuses the registration before anything is written; one
+  that does is re-sent byte for byte. Pinned by `epigraph-db/tests/prompt_frame_conflict.rs`.
+  Undo: `docs/runbooks/424-undo.sql` (roll a reconciling binary back first; restores 388's body
+  and drops the read). **Deploy order:** migrate, then the binary (a binary that reconciles needs
+  424; writers that do not reconcile run unchanged on it). **Applied to throwaway databases only,
+  NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
