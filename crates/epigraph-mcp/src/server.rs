@@ -2546,7 +2546,7 @@ impl EpiGraphMcpFull {
     // ── Events (2 tools) ──
 
     #[tool(
-        description = "Query the event log with optional type and actor filters. Returns recent graph events. An event naming a claim you cannot read is left out, and a tool.invoked event (one per MCP tool call) is returned only to the agent that made the call."
+        description = "Query the event log by type, actor and group; since pages a resumable cursor. An event naming a claim you cannot read is left out, and a tool.invoked event (one per MCP tool call) is returned only to the agent that made the call."
     )]
     async fn list_events(
         &self,

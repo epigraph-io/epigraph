@@ -145,7 +145,7 @@ pub use repos::{
     DedupRevert, DerivationEvidence, DeviationReasonSummary, DivergenceRepository,
     DuplicateProvenance, EdgeEncryptionRepository, EdgeEncryptionRow, EdgeRepository, EdgeTenancy,
     EmbeddingSeedScope, EntityRepository, EntityRow, EntityTypeEntry, EntityTypeRepository,
-    EpistemicEdgePairRow, EventCursor, EventRepository, EventRow, EvidenceAtTimeRow,
+    EpistemicEdgePairRow, EventCursor, EventQuery, EventRepository, EventRow, EvidenceAtTimeRow,
     EvidenceClaimLink, EvidenceDetailRow, EvidenceDirection, EvidenceEdge, EvidenceEdgeRow,
     EvidenceEncryptionRepository, EvidenceEncryptionRow, EvidenceListFilter, EvidenceListRow,
     EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, EvolveStepResult,

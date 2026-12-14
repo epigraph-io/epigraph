@@ -3416,7 +3416,11 @@ pub struct WithdrawChallengeParams {
 
 // ── Events ──
 
-#[derive(Debug, Deserialize, JsonSchema)]
+/// `list_events`' parameters. `since` / `after_id` are the cursor of
+/// `GET /api/v1/events`, checked by the same codec
+/// (`epigraph_db::EventCursor::from_parts`); `group_id` is the same group
+/// filter (backlog 5dbfa597).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ListEventsParams {
     #[schemars(description = "Filter by event type (e.g. 'claim.created', 'claim.challenged')")]
     pub event_type: Option<String>,
@@ -3424,7 +3428,22 @@ pub struct ListEventsParams {
     #[schemars(description = "Filter by actor UUID")]
     pub actor_id: Option<String>,
 
-    #[schemars(description = "Maximum number of events to return (default 50)")]
+    #[schemars(
+        description = "Only events whose payload names a claim owned by this group (UUID) that you can read. Must be a group you are a member of; any other is refused."
+    )]
+    pub group_id: Option<String>,
+
+    #[schemars(
+        description = "Cursor (RFC 3339 timestamp): return the OLDEST events at or after it, oldest first, instead of the newest. To resume, pass back the response's next_cursor (since and after_id). The cursor is not commit-ordered: a consumer that must not miss events re-reads an overlap window (5 minutes) behind since and dedupes by event id."
+    )]
+    pub since: Option<String>,
+
+    #[schemars(
+        description = "Cursor tiebreaker (event UUID), used with since: only events after (since, after_id) are returned, so each event is served once while paging. Requires since."
+    )]
+    pub after_id: Option<String>,
+
+    #[schemars(description = "Maximum number of events to return (default 50, max 500)")]
     pub limit: Option<i64>,
 }
 

@@ -262,7 +262,7 @@ pub use elevation_ceremony::{
 };
 pub use entity::{EntityRepository, EntityRow};
 pub use entity_type::{EntityTypeEntry, EntityTypeRepository, TenancyPrecondition};
-pub use event::{EventCursor, EventRepository, EventRow};
+pub use event::{EventCursor, EventQuery, EventRepository, EventRow};
 pub use evidence::{
     DatasetEvidence, DerivationEvidence, EvidenceAtTimeRow, EvidenceClaimLink, EvidenceDetailRow,
     EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceListFilter, EvidenceListRow,
