@@ -30,7 +30,7 @@
 //!   insert transaction; `epigraph-api`'s `claims_embedding_outbox_http.rs`
 //!   holds that path).
 //!   [`the_trigger_when_is_the_embeddable_population_less_the_seal`] reads the
-//!   const from `src/repos/claim.rs` and fails when they diverge; change the
+//!   const from `src/repos/claim/mod.rs` and fails when they diverge; change the
 //!   const and the trigger (a new migration) together.
 //!
 //! Every arm that asserts "no job" sits beside a calibration arm of the same
@@ -51,7 +51,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// The claim source this file holds the trigger against.
-const CLAIM_RS: &str = include_str!("../src/repos/claim.rs");
+const CLAIM_RS: &str = include_str!("../src/repos/claim/mod.rs");
 
 /// A well-formed 1536-d pgvector literal, the dimension of `claims.embedding`.
 fn pgvec() -> String {
@@ -542,13 +542,13 @@ async fn the_outbox_trigger_has_its_catalog_shape(pool: PgPool) {
 // ===================================================================
 
 /// `ClaimRepository`'s private `EMBEDDABLE_POPULATION`, read from
-/// `src/repos/claim.rs` and un-escaped as rustc reads the literal.
+/// `src/repos/claim/mod.rs` and un-escaped as rustc reads the literal.
 fn embeddable_population() -> String {
     const MARKER: &str = "const EMBEDDABLE_POPULATION: &str = \"";
     assert_eq!(
         CLAIM_RS.matches(MARKER).count(),
         1,
-        "src/repos/claim.rs must define EMBEDDABLE_POPULATION exactly once as a plain string \
+        "src/repos/claim/mod.rs must define EMBEDDABLE_POPULATION exactly once as a plain string \
          literal; if its form changed, update this reader (and keep migration 375's trigger in \
          step with it)"
     );
