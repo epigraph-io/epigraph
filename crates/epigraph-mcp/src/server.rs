@@ -1820,6 +1820,65 @@ impl EpiGraphMcpFull {
         crate::tools::bug_report::list_my_bug_reports(self, viewer, params, auth).await
     }
 
+    // ── Rulings Docket (5 tools, backlog 3ed8be55) ──
+
+    #[tool(description = "List Rulings Docket items with their dossier and current ruling.")]
+    async fn docket_list(
+        &self,
+        Parameters(params): Parameters<crate::types::DocketListParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::docket::docket_list(self, viewer, params).await
+    }
+
+    #[tool(description = "One Rulings Docket item with all its rulings and dossiers.")]
+    async fn docket_item(
+        &self,
+        Parameters(params): Parameters<crate::types::DocketItemParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::docket::docket_item(self, viewer, params).await
+    }
+
+    #[tool(description = "File a decision item and its dossier on the Rulings Docket.")]
+    async fn docket_file_item_with_dossier(
+        &self,
+        Parameters(params): Parameters<crate::types::DocketFileItemWithDossierParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::docket::docket_file_item_with_dossier(self, viewer, params, auth).await
+    }
+
+    #[tool(description = "File a dossier for an existing Rulings Docket item.")]
+    async fn docket_put_dossier(
+        &self,
+        Parameters(params): Parameters<crate::types::DocketPutDossierParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::docket::docket_put_dossier(self, viewer, params, auth).await
+    }
+
+    #[tool(
+        description = "Record the operator's ruling on a Rulings Docket item. Human operators only; agents are refused."
+    )]
+    async fn docket_record_ruling(
+        &self,
+        Parameters(params): Parameters<crate::types::DocketRecordRulingParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::docket::docket_record_ruling(self, viewer, params, auth).await
+    }
+
     #[tool(
         description = "Patch a claim atomically (trace_id, properties JSONB merge, label add/remove). FAST PATH — does NOT emit provenance. Use REST PATCH /api/v1/claims/:id if audit trail required. When the caller is authenticated (HTTP), the whole patch requires claims:admin or ownership of the claim, as PATCH /api/v1/claims/:id does. All-or-nothing: the whole patch lands or nothing does. A claim you cannot read is reported as not found. A claim owned by a group the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio) cannot write (another agent's claim) is refused with nothing written. With a claims:admin token (HTTP) a claim owned by a group you cannot write is written through the AUDITED ADMIN PATH instead: the write records you (the admin) as principal, never the claim's author, and a security_events audit row (claims.admin_write) names you, your token, the claim and the before/after state; it requires a live claims:admin grant on your token's own client record, and is refused with nothing written otherwise. On an --allow-unauthenticated-http listener the injected context carries claims:admin but no client record, so a claim owned by a group this server cannot write is refused there (ADM02) with nothing written. Adding or removing 'resolved' needs ownership on stdio too (the author, or an agent linked to the same operator; a server with no declared signer identity may retire only claims it authored). The response's admin_path field says which path ran."
     )]

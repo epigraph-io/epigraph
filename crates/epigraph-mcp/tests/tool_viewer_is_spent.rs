@@ -1134,6 +1134,34 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "maintenance_lock::try_take",
         ],
     ),
+    // opener: `claim_helper::begin_author_stamped_tx_for`; authority: `record::team_gate` (may
+    // the caller write the TEAM group, directly or through its live human: ids and the D-V3
+    // grant only, on the caller's viewer-stamped read; a new item has no item to read yet).
+    (
+        "docket.rs",
+        "docket_file_item_with_dossier",
+        &[
+            "claim_helper::begin_author_stamped_tx_for",
+            "record::team_gate",
+        ],
+    ),
+    // opener: `claim_helper::begin_author_stamped_tx_for`.
+    (
+        "docket.rs",
+        "docket_put_dossier",
+        &["claim_helper::begin_author_stamped_tx_for"],
+    ),
+    // opener: `claim_helper::begin_author_stamped_tx_for`; authority:
+    // `record::require_human_operator` (migration 122's `epigraph_is_human_operator` on the
+    // caller's id: a boolean, on the caller's viewer-stamped read).
+    (
+        "docket.rs",
+        "docket_record_ruling",
+        &[
+            "claim_helper::begin_author_stamped_tx_for",
+            "record::require_human_operator",
+        ],
+    ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`,
     // `ds_divergence::record_divergence`; opener: `claim_helper::begin_author_stamped_tx`;
     // authority: `foreign_attach::is_foreign_public_claim`; no SQL: `evidence_type_resolves`.
