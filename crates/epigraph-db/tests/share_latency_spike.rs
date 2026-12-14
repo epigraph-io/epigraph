@@ -12,8 +12,9 @@
 //!   (`public.epigraph_principal_id()`), with a pinned `search_path`. Every
 //!   read names it as `(SELECT ...)`, so it runs once per statement.
 //! * `share_spike.share_eligible(kind, id)`: the hold guard (not current, sealed,
-//!   pinned), a non-inlinable definer called per row by the claims policy, as
-//!   the single eligibility guard would be.
+//!   pinned), a non-inlinable definer called per row, as the single
+//!   eligibility guard would be. Each policy shape below has its own form of
+//!   the guard; the claims policy AND every read apply it.
 //! * Row security on every member table, `TO epigraph_app`, keyed on
 //!   `share_members` and the live shares; the `share_members` policy names no
 //!   member table.
@@ -22,8 +23,10 @@
 //!   `read_share_claims` (a 100-row keyset page through the member probe and
 //!   the liveness check), `recall_in_share` (an EXACT scan: every member's
 //!   distance is computed in a materialized CTE, so no vector index can serve
-//!   it), and `share_fold_inputs` (the member subgraph to a depth, with only
-//!   the BBAs whose evidence is a member of THIS share or public).
+//!   it), and `share_fold_inputs` (the subgraph of ELIGIBLE members to a
+//!   depth, with only the BBAs whose evidence is a member of THIS share or
+//!   public). Each applies the shape's eligibility guard to every member row,
+//!   public ones included, so a held member reads and folds as a non-member.
 //! * A Rust in-memory evaluator for per-share belief over the fold inputs:
 //!   memoised recursion in canonical (id) order, each edge factor rebuilt from
 //!   the source's per-share belief, an edge that closes a cycle vacuous, BBAs
@@ -34,7 +37,8 @@
 //! 1. Small, always-run tests that the prototype reads return what the share
 //!    semantics require (only eligible live members of the named share; the
 //!    exact top-k; belief from this share's inputs only, cycles vacuous, depth
-//!    bounded), under EVERY policy shape below. Without them a measured number
+//!    bounded; a held member, public or not, absent from every read and
+//!    folding as a non-member), under EVERY policy shape below. Without them a measured number
 //!    could be the cost of a wrong query.
 //! 2. `share_read_p95s_against_the_gates_as_designed_and_remedied`
 //!    (`#[ignore]`, heavy: about 2.5 minutes, most of it an HNSW build). It runs
@@ -53,21 +57,30 @@
 //!
 //! # Result (2026-12-14; PostgreSQL 16, pgvector 0.8; CI database; debug build)
 //!
-//! p95 in ms; a range where repeated runs differed:
+//! p95 in ms, one run, with every read applying the shape's eligibility guard
+//! itself (page, recall, and each node of the belief walk):
 //!
-//! | policy shape       | recall 10k   | recall 5k | page 100 | belief d1 / d4 / d8 |
-//! |--------------------|-------------:|----------:|---------:|--------------------:|
-//! | `AsDesigned`       | 277-285 MISS | 139-147 | 5-6    | 12 / 27 / 52        |
-//! | `InitPlanLiveness` | 209-217 MISS | 107-109 | 3.5    | 8-9 / 17-22 / 31-37 |
-//! | `SetBased`         | 72-84        | 47-60   | 25-32  | 8-12 / 17-21 / 31-36 |
-//! | `HeldSet`          | 76-86        | 39-45   | 4      | 8 / 17 / 31-33      |
-//! | no row security    | 52-57        |         |        |                     |
+//! | policy shape       | recall 10k | recall 5k | page 100 | belief d1 / d4 / d8 |
+//! |--------------------|-----------:|----------:|---------:|--------------------:|
+//! | `AsDesigned`       | 420 MISS   | 215 MISS  | 6        | 15 / 39 / 94        |
+//! | `InitPlanLiveness` | 346 MISS   | 191       | 9        | 14 / 33 / 68        |
+//! | `SetBased`         | 93         | 74        | 45       | 79 / 88 / 104       |
+//! | `HeldSet`          | 76         | 39        | 6        | 16 / 26 / 42        |
+//! | no row security    | 50         |           |          |                     |
 //!
-//! ("no row security" is the same `recall_in_share` call by the table owner.)
+//! ("no row security" is `HeldSet`'s `recall_in_share` called by the table
+//! owner: row security bypassed, only the read's own set-based guard left.)
+//!
+//! An earlier run of the same harness, in which the reads leaned on the
+//! claims policy for eligibility (so a public held member leaked onto a page,
+//! into recall and into belief), measured recall 10k at 277-285 (`AsDesigned`)
+//! and 72-84 (`SetBased`) and the `SetBased` page at 25-32: as designed, the
+//! per-row guard is now paid twice for a private row, once by the policy and
+//! once by the read.
 //!
 //! * The exact scan itself is not what misses the gate: the same recall with row
-//!   security bypassed is about 52 ms for 10k members. The miss is the claims
-//!   policy, paid once per candidate row (about 23 us a row as designed):
+//!   security bypassed is about 50 ms for 10k members. The miss is the per-row
+//!   cost of the guard (about 42 us a member as designed, policy plus read):
 //!   `m.share_id IN (SELECT my_live_shares())` inside the correlated member
 //!   probe re-runs the liveness function per row (`ProjectSet ... loops=10000`
 //!   in the plan), and the eligibility definer is called per row.
@@ -76,27 +89,55 @@
 //!   statement, even inside the probe. Replacing the per-row eligibility call by
 //!   inline tests of the row's own hold columns plus one hashed set of
 //!   table-held shared members (`HeldSet`) meets every gate. `SetBased` (one
-//!   hashed set of every eligible shared claim) also passes, but its page cost
-//!   grows with the size of ALL the reader's live shares, not with the page.
-//! * As designed, recall would meet 200 ms only up to about 7,000 members (it is
-//!   linear: about 140 ms at 5k, 280 ms at 10k).
+//!   hashed set of every eligible shared claim) also passes, but every read
+//!   that applies its guard builds that set over ALL the reader's live shares:
+//!   its page (45 ms) is near its gate and its belief at depth 1 costs 79 ms,
+//!   and both grow with the reader's shares, not with the page or the walk.
+//! * Neither shape removes the size limit; it raises it. Recall is linear in
+//!   the share's size: `HeldSet` at about 7.5 us a member (39 ms at 5k, 76 ms
+//!   at 10k) meets 200 ms up to roughly 25,000 members; as designed (about
+//!   42 us a member) only up to about 4,700, or about 7,000 if the guard were
+//!   paid once per row (the earlier run).
 //! * The naive `ORDER BY embedding <=> q LIMIT k` is planned onto the global
-//!   HNSW index and returned 0 to 3 of the exact top 10 members (the index
-//!   yields its ef_search nearest rows of the whole table; the membership filter
-//!   then drops most of them). Share recall must not be answerable from a
-//!   global vector index; `RECALL_BODY` scores every member inside a
-//!   materialized CTE.
+//!   HNSW index and returned 0 to 3 of the exact top 10 members across runs.
+//!   The data here is uniform random 1536-d vectors, on which approximate
+//!   search is weak anyway, and half the claims are members, so the run does
+//!   not isolate how much of the loss is the membership filter dropping index
+//!   candidates. The conclusion stands on the filter argument alone: an index
+//!   over the whole table yields at most ef_search rows of it, the filter then
+//!   drops the non-members, and nothing bounds what is left. Share recall must
+//!   not be answerable from a global vector index; `RECALL_BODY` scores every
+//!   member inside a materialized CTE.
 //! * Per-share belief at depth 8 (672 BBAs, 464 edges folded, one statement
-//!   plus the Rust evaluation in a DEBUG build) is under a sixth of its gate.
+//!   plus the Rust evaluation in a DEBUG build), with the guard on every
+//!   node of the walk, is under half its gate in every shape.
 //!
 //! Not measured here: production hardware and cache state, JIT settings (the
 //! recall statement's cost crosses the default `jit_above_cost`; JIT added
 //! about 11 ms to one plan), the real overlap of members across shares (every
-//! extra membership row adds work to the member probe), and the real claim
-//! count and BBA depth distribution. The prototype's eligibility guard models
-//! three holds (current, sealed, pinned); the planned guard has more, several of
-//! them table-based, so the as-designed per-row cost here is a lower bound, and
-//! `HeldSet` would carry one hashed set per table-based hold.
+//! extra membership row adds work to the member probe), the real claim count
+//! and BBA depth distribution, and a release build of the evaluator.
+//!
+//! Not modelled here, so the prototype's costs are lower bounds where they
+//! would add work:
+//!
+//! * The planned guard's other holds. The prototype models three (current,
+//!   sealed, pinned); the planned guard has more, several of them table-based,
+//!   and `HeldSet` would carry one hashed set per table-based hold.
+//! * A guard bound to the caller. `share_eligible` answers for any claim id to
+//!   anyone who may execute it (an existence oracle: true for a real id, false
+//!   for a random one); a safe per-row guard would also test the caller's
+//!   shares, a further per-row cost for `AsDesigned`. `HeldSet`'s and
+//!   `SetBased`'s definers are already bound to the caller's live shares.
+//! * The rule that a BBA counts only when EVERY referent is shared: the fold
+//!   checks only the evidence referent.
+//! * The withheld marker and its propagation, and the K1 dependence grouping
+//!   of BBAs before combination.
+//! * The fold inputs' access path. Here `share_fold_inputs` is an invoker
+//!   function over row-secured `bbas` and `evidence`, and the `bbas` policy
+//!   does not test the evidence (a direct `SELECT` returns a BBA on unshared
+//!   evidence); the planned path is an internal maintenance-owned definer that
+//!   never exposes raw masses, which this shape must not be carried into.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -282,6 +323,25 @@ impl Policies {
     ];
 }
 
+/// The eligibility guard on the claim row aliased `a`, in the shape's own
+/// form. The read functions apply it themselves, to every member row, public
+/// ones included: the claims policy's `visibility = 'public'` arm admits a
+/// public row whatever its holds, and a production claims policy has other
+/// arms (owner, group) besides, so a share read never leans on row security
+/// for eligibility.
+fn claim_eligible(v: Policies, a: &str) -> String {
+    match v {
+        Policies::AsDesigned | Policies::InitPlanLiveness => {
+            format!("share_spike.share_eligible('claim', {a}.id)")
+        }
+        Policies::SetBased => format!("{a}.id IN (SELECT share_spike.eligible_shared_claims())"),
+        Policies::HeldSet => format!(
+            "{a}.is_current AND NOT {a}.sealed \
+             AND NOT ({a}.id IN (SELECT share_spike.held_shared_claims()))"
+        ),
+    }
+}
+
 fn policies_sql(v: Policies) -> String {
     let live = match v {
         Policies::AsDesigned => "IN (SELECT share_spike.my_live_shares())",
@@ -293,18 +353,12 @@ fn policies_sql(v: Policies) -> String {
         Policies::SetBased => {
             "claims.id IN (SELECT share_spike.eligible_shared_claims())".to_string()
         }
-        Policies::HeldSet => format!(
+        Policies::AsDesigned | Policies::InitPlanLiveness | Policies::HeldSet => format!(
             "EXISTS (SELECT 1 FROM share_spike.share_members m \
                       WHERE m.member_kind = 'claim' AND m.member_id = claims.id \
                         AND m.share_id {live}) \
-             AND claims.is_current AND NOT claims.sealed \
-             AND NOT (claims.id IN (SELECT share_spike.held_shared_claims()))"
-        ),
-        Policies::AsDesigned | Policies::InitPlanLiveness => format!(
-            "EXISTS (SELECT 1 FROM share_spike.share_members m \
-                      WHERE m.member_kind = 'claim' AND m.member_id = claims.id \
-                        AND m.share_id {live}) \
-             AND share_spike.share_eligible('claim', claims.id)"
+             AND {}",
+            claim_eligible(v, "claims")
         ),
     };
     format!(
@@ -347,8 +401,10 @@ CREATE POLICY share_reader ON share_spike.bbas FOR SELECT TO epigraph_app
     )
 }
 
+/// Installs shape `v`: its row-security policies and the read functions with
+/// its eligibility guard.
 async fn apply_policies(pool: &PgPool, v: Policies) {
-    let sql = policies_sql(v);
+    let sql = policies_sql(v) + &read_functions_sql(v);
     sqlx::raw_sql(&sql)
         .execute(pool)
         .await
@@ -356,8 +412,9 @@ async fn apply_policies(pool: &PgPool, v: Policies) {
 }
 
 /// The page body: the member probe (`m.share_id = $1`), the per-statement
-/// liveness check, keyset continuation on the member id. No owner cache
-/// column (`truth_value`) is projected. `$1` share, `$2` after-key, `$3` limit.
+/// liveness check, the eligibility guard (`ELIGIBLE(c)`, see [`body`]),
+/// keyset continuation on the member id. No owner cache column
+/// (`truth_value`) is projected. `$1` share, `$2` after-key, `$3` limit.
 const READ_PAGE_BODY: &str = r"
 SELECT c.id, c.content, c.properties, c.created_at
   FROM share_spike.share_members m
@@ -365,6 +422,7 @@ SELECT c.id, c.content, c.properties, c.created_at
  WHERE m.share_id = $1
    AND m.member_kind = 'claim'
    AND $1 IN (SELECT share_spike.my_live_shares())
+   AND ELIGIBLE(c)
    AND m.member_id > COALESCE($2, '00000000-0000-0000-0000-000000000000'::uuid)
  ORDER BY m.member_id
  LIMIT $3
@@ -383,6 +441,7 @@ WITH scored AS MATERIALIZED (
      WHERE m.share_id = $1
        AND m.member_kind = 'claim'
        AND $1 IN (SELECT share_spike.my_live_shares())
+       AND ELIGIBLE(c)
        AND c.embedding IS NOT NULL
 )
 SELECT id, distance FROM scored ORDER BY distance, id LIMIT $3
@@ -397,15 +456,18 @@ SELECT c.id, (c.embedding OPERATOR(public.<=>) $2::public.vector) AS distance
  WHERE m.share_id = $1
    AND m.member_kind = 'claim'
    AND $1 IN (SELECT share_spike.my_live_shares())
+   AND ELIGIBLE(c)
    AND c.embedding IS NOT NULL
  ORDER BY c.embedding OPERATOR(public.<=>) $2::public.vector
  LIMIT $3
 ";
 
 /// The fold inputs of one claim in one share: the member subgraph walked
-/// backwards from the claim over member edges whose source is a member, to
-/// depth `$3`; then every member edge among those nodes and every
-/// unretracted BBA on them whose evidence is a member of `$1` or public.
+/// backwards from the claim over member edges whose source is an ELIGIBLE
+/// member, to depth `$3` (a held claim is neither the walk's root nor one of
+/// its nodes, so it folds exactly as a non-member does); then every member
+/// edge among those nodes and every unretracted BBA on them whose evidence is
+/// a member of `$1` or public.
 const FOLD_INPUTS_BODY: &str = r"
 WITH RECURSIVE
 live AS MATERIALIZED (
@@ -414,7 +476,9 @@ live AS MATERIALIZED (
 walk(node, depth) AS (
     SELECT m.member_id, 0
       FROM share_spike.share_members m
+      JOIN share_spike.claims c ON c.id = m.member_id
      WHERE m.share_id = $1 AND m.member_kind = 'claim' AND m.member_id = $2
+       AND ELIGIBLE(c)
        AND EXISTS (SELECT 1 FROM live)
     UNION
     SELECT e.source_id, w.depth + 1
@@ -424,7 +488,9 @@ walk(node, depth) AS (
         ON me.share_id = $1 AND me.member_kind = 'edge' AND me.member_id = e.id
       JOIN share_spike.share_members ms
         ON ms.share_id = $1 AND ms.member_kind = 'claim' AND ms.member_id = e.source_id
+      JOIN share_spike.claims cs ON cs.id = e.source_id
      WHERE w.depth < $3
+       AND ELIGIBLE(cs)
 ),
 nodes AS MATERIALIZED (SELECT DISTINCT node FROM walk)
 SELECT 'edge'::text AS kind, e.target_id AS node, e.source_id AS other,
@@ -446,20 +512,31 @@ SELECT 'bba'::text, b.claim_id, b.id, NULL::double precision, b.masses
                       AND mv.member_id = ev.id))
 ";
 
-fn read_functions_sql() -> String {
+/// A read body for shape `v`: each `ELIGIBLE(<alias>)` becomes that shape's
+/// eligibility guard on the claim row `<alias>`.
+fn body(template: &str, v: Policies) -> String {
+    ["c", "cs"].iter().fold(template.to_string(), |t, a| {
+        t.replace(&format!("ELIGIBLE({a})"), &claim_eligible(v, a))
+    })
+}
+
+fn read_functions_sql(v: Policies) -> String {
+    let page = body(READ_PAGE_BODY, v);
+    let recall = body(RECALL_BODY, v);
+    let fold = body(FOLD_INPUTS_BODY, v);
     format!(
         r"
-CREATE FUNCTION share_spike.read_share_claims(uuid, uuid, integer)
+CREATE OR REPLACE FUNCTION share_spike.read_share_claims(uuid, uuid, integer)
 RETURNS TABLE (id uuid, content text, properties jsonb, created_at timestamptz)
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$ {READ_PAGE_BODY} $fn$;
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$ {page} $fn$;
 
-CREATE FUNCTION share_spike.recall_in_share(uuid, public.vector, integer)
+CREATE OR REPLACE FUNCTION share_spike.recall_in_share(uuid, public.vector, integer)
 RETURNS TABLE (id uuid, distance double precision)
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$ {RECALL_BODY} $fn$;
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$ {recall} $fn$;
 
-CREATE FUNCTION share_spike.share_fold_inputs(uuid, uuid, integer)
+CREATE OR REPLACE FUNCTION share_spike.share_fold_inputs(uuid, uuid, integer)
 RETURNS TABLE (kind text, node uuid, other uuid, strength double precision, masses jsonb)
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$ {FOLD_INPUTS_BODY} $fn$;
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fn$ {fold} $fn$;
 
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA share_spike TO epigraph_app;
 "
@@ -479,11 +556,6 @@ async fn install_prototype(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("prototype guards and policies");
-    let functions = read_functions_sql();
-    sqlx::raw_sql(&functions)
-        .execute(pool)
-        .await
-        .expect("prototype read functions");
     apply_policies(pool, Policies::AsDesigned).await;
 }
 
@@ -560,6 +632,42 @@ async fn seed_claim(pool: &PgPool, owner: Uuid, embedding: Option<&[f32]>) -> Uu
     .await
     .expect("claim");
     id
+}
+
+/// Holds and visibility changes, as the table owner.
+async fn on_claim(pool: &PgPool, sql: &str, id: Uuid) {
+    sqlx::query(sql)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+async fn pin(pool: &PgPool, id: Uuid) {
+    on_claim(
+        pool,
+        "INSERT INTO share_spike.pins (claim_id) VALUES ($1)",
+        id,
+    )
+    .await;
+}
+
+async fn seal(pool: &PgPool, id: Uuid) {
+    on_claim(
+        pool,
+        "UPDATE share_spike.claims SET sealed = true WHERE id = $1",
+        id,
+    )
+    .await;
+}
+
+async fn publish(pool: &PgPool, id: Uuid) {
+    on_claim(
+        pool,
+        "UPDATE share_spike.claims SET visibility = 'public' WHERE id = $1",
+        id,
+    )
+    .await;
 }
 
 /// A connection running as the application role with `principal` stamped as
@@ -843,15 +951,12 @@ async fn a_share_page_holds_only_eligible_members_of_the_named_live_share(pool: 
             add_member(&pool, share, "claim", c).await;
             expected.insert(c);
         }
-        // Members that must not appear: pinned, retired, another live share's,
-        // a revoked share's, an expired share's, and a non-member.
+        // Members that must not appear: pinned, retired, sealed, public but
+        // pinned, another live share's, a revoked share's, an expired share's,
+        // and a non-member.
         let pinned = seed_claim(&pool, p.owner_group, None).await;
         add_member(&pool, share, "claim", pinned).await;
-        sqlx::query("INSERT INTO share_spike.pins (claim_id) VALUES ($1)")
-            .bind(pinned)
-            .execute(&pool)
-            .await
-            .unwrap();
+        pin(&pool, pinned).await;
         let retired = seed_claim(&pool, p.owner_group, None).await;
         add_member(&pool, share, "claim", retired).await;
         sqlx::query("UPDATE share_spike.claims SET is_current = false WHERE id = $1")
@@ -859,6 +964,15 @@ async fn a_share_page_holds_only_eligible_members_of_the_named_live_share(pool: 
             .execute(&pool)
             .await
             .unwrap();
+        let sealed = seed_claim(&pool, p.owner_group, None).await;
+        add_member(&pool, share, "claim", sealed).await;
+        seal(&pool, sealed).await;
+        // Public AND pinned: the public arm of the claims policy admits the row,
+        // so only the read's own eligibility check keeps it off the page.
+        let public_pinned = seed_claim(&pool, p.owner_group, None).await;
+        add_member(&pool, share, "claim", public_pinned).await;
+        publish(&pool, public_pinned).await;
+        pin(&pool, public_pinned).await;
         let elsewhere = seed_claim(&pool, p.owner_group, None).await;
         add_member(&pool, other_live, "claim", elsewhere).await;
         let in_revoked = seed_claim(&pool, p.owner_group, None).await;
@@ -941,14 +1055,18 @@ async fn recall_in_share_is_the_exact_top_k_over_the_named_shares_members(pool: 
             add_member(&pool, other_live, "claim", decoy_shared).await;
             seed_claim(&pool, p.owner_group, Some(&at_angle(theta, axis + 50))).await;
         }
-        // The closest member of all, but pinned: ineligible.
+        // The closest members of all, but held: pinned, sealed, and public but
+        // pinned (which the claims policy's public arm admits). Ineligible.
         let pinned = seed_claim(&pool, p.owner_group, Some(&at_angle(0.001, 400))).await;
         add_member(&pool, share, "claim", pinned).await;
-        sqlx::query("INSERT INTO share_spike.pins (claim_id) VALUES ($1)")
-            .bind(pinned)
-            .execute(&pool)
-            .await
-            .unwrap();
+        pin(&pool, pinned).await;
+        let sealed = seed_claim(&pool, p.owner_group, Some(&at_angle(0.002, 401))).await;
+        add_member(&pool, share, "claim", sealed).await;
+        seal(&pool, sealed).await;
+        let public_pinned = seed_claim(&pool, p.owner_group, Some(&at_angle(0.003, 402))).await;
+        add_member(&pool, share, "claim", public_pinned).await;
+        publish(&pool, public_pinned).await;
+        pin(&pool, public_pinned).await;
         sqlx::raw_sql(HNSW_INDEX).execute(&pool).await.unwrap();
 
         let query = at_angle(0.0, 1);
@@ -1017,6 +1135,16 @@ async fn shared_belief_counts_only_this_shares_inputs_and_breaks_cycles(pool: Pg
         let from_outside = seed_edge(&pool, o, outside, r, 1.0).await;
         add_member(&pool, share, "edge", from_outside).await;
         seed_bba(&pool, o, outside, shared_ev, &simple_json(&frame, 0.9)).await;
+        // Never walked: a held member (public, so the claims policy admits it,
+        // and pinned) feeding R over a shared edge with strong shared support.
+        // A held member must fold exactly like a non-member.
+        let held = seed_claim(&pool, o, None).await;
+        add_member(&pool, share, "claim", held).await;
+        publish(&pool, held).await;
+        pin(&pool, held).await;
+        seed_bba(&pool, o, held, shared_ev, &simple_json(&frame, 0.9)).await;
+        let from_held = seed_edge(&pool, o, held, r, 1.0).await;
+        add_member(&pool, share, "edge", from_held).await;
 
         let mut reader = reader_conn(&pool, p.reader).await;
         for (depth, want) in [(0, 0.6), (1, 0.8), (2, 0.9), (8, 0.9)] {
@@ -1026,6 +1154,14 @@ async fn shared_belief_counts_only_this_shares_inputs_and_breaks_cycles(pool: Pg
                 "{v:?} depth {depth}: belief {got}, expected {want}"
             );
         }
+        // Asked about directly, the held member answers as a non-member does
+        // (nothing), so the answer does not reveal the hold.
+        let of_held = shared_belief(&mut reader, &frame, share, held, 8).await;
+        let of_outside = shared_belief(&mut reader, &frame, share, outside, 8).await;
+        assert!(
+            of_held.abs() < 1e-12 && of_outside.abs() < 1e-12,
+            "{v:?}: a held member's belief {of_held} must equal a non-member's {of_outside} (0)"
+        );
 
         let mut outsider = reader_conn(&pool, p.outsider).await;
         let none = shared_belief(&mut outsider, &frame, share, r, 8).await;
@@ -1387,17 +1523,19 @@ async fn share_read_p95s_against_the_gates_as_designed_and_remedied(pool: PgPool
     println!("SPIKE postgres {} pgvector {}", versions.0, versions.1);
 
     // The recall plan is an exact scan: no vector index serves it.
-    let plan = explain(&mut reader, RECALL_BODY, share, &queries[0]).await;
+    let designed_recall = body(RECALL_BODY, Policies::AsDesigned);
+    let plan = explain(&mut reader, &designed_recall, share, &queries[0]).await;
     assert!(
         !plan.contains("claims_embedding_hnsw"),
         "recall_in_share must be an exact scan, got:\n{plan}"
     );
-    let naive = explain(&mut reader, RECALL_NAIVE_BODY, share, &queries[0]).await;
+    let naive_body = body(RECALL_NAIVE_BODY, Policies::AsDesigned);
+    let naive = explain(&mut reader, &naive_body, share, &queries[0]).await;
     let naive_uses_index = naive.contains("claims_embedding_hnsw");
     println!("SPIKE naive ORDER BY <=> form uses the global HNSW index: {naive_uses_index}");
     if naive_uses_index {
         let exact = recall(&mut reader, share, &queries[0], 10).await;
-        let naive_sql = format!("SELECT id FROM ({RECALL_NAIVE_BODY}) n");
+        let naive_sql = format!("SELECT id FROM ({naive_body}) n");
         let naive_ids: Vec<Uuid> = sqlx::query_scalar(&naive_sql)
             .bind(share)
             .bind(queries[0].clone())
@@ -1428,9 +1566,11 @@ async fn share_read_p95s_against_the_gates_as_designed_and_remedied(pool: PgPool
         let verdict = measure(&mut reader, v, shares, &queries, &keys, &frame, graph.root).await;
         verdicts.push(verdict);
     }
-    // The floor, measured last on a warm cache: the same recall statement as the table owner, row security
-    // bypassed. This is the cost of reading 10k members, detoasting their
-    // vectors and scoring them.
+    // The floor, measured last on a warm cache: the last shape's (HeldSet's)
+    // recall function called by the table owner, so row security is bypassed
+    // and only the read's own (cheap, set-based) eligibility guard remains.
+    // This is the cost of reading 10k members, detoasting their vectors and
+    // scoring them.
     let mut owner = pool.connect_options().connect().await.unwrap();
     sqlx::query("SELECT set_config('epigraph.principal_id', $1, false)")
         .bind(p.reader.to_string())
@@ -1448,11 +1588,12 @@ async fn share_read_p95s_against_the_gates_as_designed_and_remedied(pool: PgPool
         }
     }
     report(
-        "floor: recall 10k, no row security",
+        "floor: recall 10k, HeldSet read, no row security",
         &stats(samples),
         RECALL_GATE,
     );
-    let plan = explain_analyze(&mut owner, RECALL_BODY, share, &queries[1]).await;
+    let floor_body = body(RECALL_BODY, Policies::HeldSet);
+    let plan = explain_analyze(&mut owner, &floor_body, share, &queries[1]).await;
     for line in plan.lines() {
         println!("SPIKE plan floor | {line}");
     }
@@ -1489,10 +1630,14 @@ async fn measure(
     root: Uuid,
 ) -> Verdict {
     println!("SPIKE ---- policies {v:?}");
-    let plan = explain_analyze(reader, RECALL_BODY, share, &queries[1]).await;
+    let plan = explain_analyze(reader, &body(RECALL_BODY, v), share, &queries[1]).await;
     for line in plan.lines() {
         println!("SPIKE plan {v:?} | {line}");
     }
+    assert!(
+        !plan.contains("claims_embedding_hnsw"),
+        "{v:?}: recall_in_share must be an exact scan, got:\n{plan}"
+    );
 
     // (1) recall_in_share, exact over 10k members, and over 5k for the slope.
     let mut samples = Vec::new();
