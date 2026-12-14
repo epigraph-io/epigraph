@@ -3178,6 +3178,18 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_provenance_record_tenancy", 421),
     ("epigraph_provenance_log_inherit_tenancy", 421),
     ("epigraph_provenance_log_follow", 421),
+    // 423 (backlog 16f30831), the external-identity crosswalk's sync trigger
+    // on `claims`, `edges` and `papers`. It DELETEs and INSERTs rows of the
+    // FORCEd `external_identifiers`, whose only write policy admits
+    // `epigraph_bypass()` or `epigraph_definer_bypass()` (the owner). Under a
+    // non-member owner, or one without INSERT on the table, every write of a
+    // record that declares `properties.external` (an import, a supersession
+    // of such a record) is refused 42501: fail CLOSED (loud). Its DELETE
+    // matches no row and raises nothing, so a record deleted under such an
+    // owner leaves its crosswalk rows behind (quiet). They keep the
+    // identity's key in that owner group, so once the owner is corrected a
+    // new import of it is refused 23505 until they are removed.
+    ("epigraph_sync_external_identifiers", 423),
     // 424 (backlog 510d3fe3), the attestor's read of the prompt frame stored
     // under a key it names. It reads the FORCEd `agent_prompt_blobs` through
     // `epigraph_definer_bypass()` (the owner). Under a non-member owner it
@@ -6936,6 +6948,8 @@ mod definer_register_tests {
         // 421: the provenance row's tenancy stamp and its per-kind follow.
         "epigraph_provenance_log_inherit_tenancy",
         "epigraph_provenance_log_follow",
+        // 423: the external-identity crosswalk's sync trigger.
+        "epigraph_sync_external_identifiers",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each
