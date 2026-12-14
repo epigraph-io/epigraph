@@ -927,17 +927,9 @@ impl MassFunctionRepository {
             .bind(claim_id)
             .fetch_one(&mut *conn)
             .await
-            .map_err(|e| match e {
-                // BPB04: a designed refusal of state, answered with its own
-                // text rather than an anonymous duplicate.
-                sqlx::Error::Database(db) if db.message().starts_with("BPB04") => {
-                    DbError::Refused {
-                        kind: crate::RefusalKind::State,
-                        message: db.message().to_string(),
-                    }
-                }
-                other => DbError::from(other),
-            })
+            // BPB04: a designed refusal of state, answered with its own text
+            // rather than an anonymous duplicate (the registry's `Bpb` family).
+            .map_err(|e| DbError::from_definer(e, crate::refusal_codes::Family::Bpb))
     }
 
     /// Store a mass function with an optional perspective association

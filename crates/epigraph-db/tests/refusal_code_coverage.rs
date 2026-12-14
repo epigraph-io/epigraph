@@ -164,12 +164,6 @@ const RECOGNISED: &[Recognised] = &[
         source: include_str!("../../epigraph-api/src/routes/privatization.rs"),
         needles: &[r#"== Some("CUS04")"#],
     },
-    Recognised {
-        codes: &["BPB04"],
-        path: "crates/epigraph-db/src/repos/mass_function.rs",
-        source: include_str!("../src/repos/mass_function.rs"),
-        needles: &[r#"db.message().starts_with("BPB04")"#],
-    },
 ];
 
 /// Raised codes no Rust arm names, by the surface that raises them. Seeded

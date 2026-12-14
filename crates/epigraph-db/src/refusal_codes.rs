@@ -405,6 +405,11 @@ pub const REGISTRY: &[RefusalCode] = &[
     prefix("CND03", Answer::Guard(RefusalKind::State)),
     prefix("CND04", Answer::Guard(RefusalKind::Authority)),
     prefix("CND05", Answer::Guard(RefusalKind::Input)),
+    // Migration 422: the promoted hypothesis's BBA move. BPB04, a moved row
+    // that would collide with one `research_validity` already holds, is a
+    // state refusal answered by `MassFunctionRepository::promote_hypothesis_bbas`
+    // (its family's one caller); BPB01 to BPB03 stay database errors.
+    prefix("BPB04", STATE),
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and
@@ -427,6 +432,8 @@ pub enum Family {
     Psd,
     /// `AILnn`, migration 371: the agent identity links.
     Ail,
+    /// `BPBnn`, migration 422: the promoted hypothesis's BBA move.
+    Bpb,
 }
 
 impl Family {
@@ -439,6 +446,7 @@ impl Family {
             Self::Tgp => "TGP",
             Self::Psd => "PSD",
             Self::Ail => "AIL",
+            Self::Bpb => "BPB",
         }
     }
 
