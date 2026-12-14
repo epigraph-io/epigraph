@@ -11,6 +11,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_epigraph-operator");
 #[test]
 fn each_verbs_help_opens_with_its_own_description() {
     for (verb, opening) in [
+        (
+            "clear-belief-cache",
+            "Clear listed claims' cached belief to NULL",
+        ),
         ("factor-audit", "Classify the belief-propagation factors"),
         (
             "factor-audit-reverse",
