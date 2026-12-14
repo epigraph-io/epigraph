@@ -195,6 +195,27 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
     ),
     ("perspective.rs::set_reliability_map", "caller-supplied id"),
     ("semantic_link.rs::retract", "caller-supplied ids"),
+    // ── pre-existing, first measured by the `repos/claim/` split ────────────
+    // Not new writes. `strip_test_modules` cuts a file at its first
+    // `#[cfg(test)]`, and these functions sat below claim.rs's first test
+    // module, so this lint never read them. Moving them, unchanged, into a
+    // child file with no test module (backlog 39955709) brings them into the
+    // scan; they are recorded as the debt they always were.
+    (
+        "claim.rs::mark_duplicate_act",
+        "caller-supplied ids (the duplicate and its canonical); moved unchanged into \
+         claim/dedup.rs, not a new write",
+    ),
+    (
+        "claim.rs::repair_marked_duplicate",
+        "caller-supplied ids (the duplicate and its canonical); moved unchanged into \
+         claim/dedup.rs, not a new write",
+    ),
+    (
+        "claim.rs::reverse_marked_duplicate",
+        "caller-supplied ids (the duplicate and its canonical); moved unchanged into \
+         claim/dedup.rs, not a new write",
+    ),
     // ── derived-row writes keyed on a claim the caller named ────────────────
     // The row written is not the row the caller identified: these update a
     // belief/classification/mass row derived from a claim id. Gating them wants
