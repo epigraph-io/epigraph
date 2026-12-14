@@ -3153,6 +3153,14 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_claim_embedding_guard", 420),
     ("epigraph_retired_claim_has_no_embeddings", 420),
     ("epigraph_sealed_claim_has_no_embeddings", 420),
+    // 424 (backlog 510d3fe3), the attestor's read of the prompt frame stored
+    // under a key it names. It reads the FORCEd `agent_prompt_blobs` through
+    // `epigraph_definer_bypass()` (the owner). Under a non-member owner it
+    // sees no blob and answers NULL, so the repository writer sends its own
+    // frame marked `frames_reconciled` and the registration refuses AID11 on
+    // every key that already holds a different frame: fail CLOSED (loud), but
+    // with a misleading "read it again" reason, which this entry reports.
+    ("epigraph_agent_prompt_stored_frame", 424),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4712,6 +4720,15 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_role_owner_may_run",
         "public.epigraph_role_owner_may_run(uuid, uuid)",
+        false,
+    ),
+    // 424: the identity attestor's read only (the host's registration
+    // login); the application role never asks it. An app grant would let a
+    // request DSN turn any prompt-file key into its stored frame, around the
+    // group scoping of the prompt-history reads.
+    (
+        "epigraph_agent_prompt_stored_frame",
+        "public.epigraph_agent_prompt_stored_frame(bytea, bytea)",
         false,
     ),
     // 362: the write-scope re-provision verbs are maintenance-only. An app

@@ -1,7 +1,12 @@
 -- Undo migration 388 (prompt_snapshot_group_scope): restore the five bodies
 -- 388 re-stated, then drop `agent_prompt_snapshots.group_id`.
 --
--- READ FIRST: roll back first any binary or host that SENDS `group_id` in the
+-- READ FIRST: if migration 424 is applied, run `docs/runbooks/424-undo.sql`
+-- first. This file restores 195's registration body without checking the live
+-- one, so run alone it would overwrite 424's body and leave 424's
+-- stored-frame read in place.
+--
+-- Then roll back first any binary or host that SENDS `group_id` in the
 -- snapshot document (the restored registration refuses the key 22023, so its
 -- containers would not start). Binaries that only READ prompt history need
 -- no rollback: the readers' signatures and result shapes are unchanged.

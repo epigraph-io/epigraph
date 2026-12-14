@@ -2026,6 +2026,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent_identity.rs",
+        "reconcile_snapshot_document",
+        "READ through migration 424's `epigraph_agent_prompt_stored_frame` SECURITY DEFINER \
+         function, EXECUTE-able by the `epigraph_identity_attestor` role ONLY (PUBLIC and its \
+         owner revoked): the CONNECTION's role is the authorisation, as for `register`, whose \
+         first step it is. Returns the agent_prompt_blobs frame stored under a key the caller \
+         names (the byte comparison with the caller's frame is no access limit; the attestor has \
+         no SELECT on agent_prompt_snapshots to enumerate keys); blobs carry no tenancy column, \
+         so there is nothing for a Viewer to filter.",
+    ),
+    (
+        "agent_identity.rs",
         "prompt_history",
         "READ through migration 161's `epigraph_agent_prompt_history` SECURITY DEFINER function, \
          the only reader of agent_prompt_snapshots / agent_prompt_blobs / agent_succession \
