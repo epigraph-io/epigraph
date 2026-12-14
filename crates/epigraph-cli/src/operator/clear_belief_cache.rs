@@ -253,7 +253,13 @@ struct Pending {
 /// A statement failing (a lock not granted within `lock_timeout` among them),
 /// a clear that declined or left more than NULL, `--confirm-count` not the
 /// cleared count, or a wave record that cannot be written. The transaction is
-/// rolled back in every case: nothing is written.
+/// rolled back in every case but a failed commit, so the database is
+/// unchanged. A failure after the wave file was opened (a wave record or the
+/// audit row) can leave that file behind holding records of the uncommitted
+/// run; the error names it (a restore from it reports `already_restored`),
+/// and the next run needs a new `--wave-out`. A failed commit may or may not
+/// have committed; its error says so, and a restore from the wave file is
+/// correct in both cases.
 pub async fn run(
     conn: &mut PgConnection,
     o: &Options,
@@ -307,12 +313,22 @@ pub async fn run(
         );
     }
     let wave_out = o.wave_out.as_ref().ok_or_else(|| anyhow!("validated"))?;
+    // Once records are appended the wave file is on disk, so a later failure
+    // cannot say "nothing was written": only the database write rolls back.
+    let left_behind = || {
+        format!(
+            "the database write was rolled back; the wave file {} (and its sidecar) may \
+             hold records of this uncommitted run (a restore from it reports \
+             already_restored); re-run with a new --wave-out",
+            wave_out.display()
+        )
+    };
     let log = WaveLog::open(wave_out, &o.wave, wave_at)
-        .map_err(|e| anyhow!("{e}; rolled back, nothing was written"))?;
+        .map_err(|e| anyhow!("{e}; the database write was rolled back; use a new --wave-out"))?;
     let cleared: Vec<Uuid> = pending.iter().map(|p| p.claim_id).collect();
     for p in pending {
         log.record_claim(p.claim_id, p.before, p.written)
-            .map_err(|e| anyhow!("wave record: {e}; rolled back, nothing was written"))?;
+            .map_err(|e| anyhow!("wave record: {e}; {}", left_behind()))?;
     }
     let held: Vec<Uuid> = report
         .outcomes
@@ -354,8 +370,19 @@ pub async fn run(
         },
     )
     .await
-    .context("writing the audit row; rolled back, nothing was written")?;
-    tx.commit().await.context("commit")?;
+    .with_context(|| format!("writing the audit row; {}", left_behind()))?;
+    // A failed COMMIT is not always a rollback: a connection lost after the
+    // server committed reports an error too. The wave file is then the run's
+    // record, and a restore from it is correct either way.
+    tx.commit().await.with_context(|| {
+        format!(
+            "commit: the outcome is unknown if the connection dropped mid-commit; the wave \
+             file {} holds this run's records: restore_belief_cache --from it undoes the run \
+             if it committed and reports already_restored if it did not; re-run with a new \
+             --wave-out",
+            wave_out.display()
+        )
+    })?;
     report.applied = true;
     writeln!(
         out,
