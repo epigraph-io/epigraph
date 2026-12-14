@@ -419,6 +419,22 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          default-denies every non-superuser role, and 380 grants the application SELECT \
          and INSERT only.",
     ),
+    // ---- Migration 425: workflow runs. -------------------------------------
+    (
+        "workflow_runs",
+        "UPDATE",
+        "A workflow run (425) records the generation it locked when it was started; \
+         nothing edits it. Under FORCE the absent UPDATE policy default-denies every \
+         non-superuser role, and 425 grants the application SELECT and INSERT only.",
+    ),
+    (
+        "workflow_runs",
+        "DELETE",
+        "A workflow run (425) is never deleted by the application; it goes only with its \
+         workflow row (FK cascade) and no retention runs yet (425's header). Under FORCE \
+         the absent DELETE policy default-denies every non-superuser role, and 425 grants \
+         the application SELECT and INSERT only.",
+    ),
 ];
 
 /// Every relation the migrations FORCE.
@@ -507,6 +523,8 @@ const PROTECTED: &[&str] = &[
     "agent_identity_links",
     // Migration 380 (backlog 7849aac6): each principal's own rows only.
     "submit_idempotency_records",
+    // Migration 425 (backlog e85a6d5f): 380's posture, each principal's own runs.
+    "workflow_runs",
 ];
 
 // ===========================================================================

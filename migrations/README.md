@@ -6998,6 +6998,28 @@ the commit that closes it. No block is open.
   the binary back first; refuses unless propagation holds 420's or 405's body; loses the store's
   rows). **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT
   to any deployed database.**
+- **425**: `workflow_runs` (backlog e85a6d5f). A harness outside the host that pins workflow
+  generations chained `find_workflow_hierarchical` and `get_workflow_plan` and then reported with
+  nothing tying the report to the plan it read. Adds `workflow_runs` (`principal_id uuid NOT NULL`,
+  `workflow_id` FK to `workflows` ON DELETE CASCADE, the locked `canonical_name` and `generation`
+  copied from that row, `wfd1` the plan digest shown or NULL, `created_at`), written by MCP
+  `start_workflow_run` on the caller-stamped transaction that read the plan. Adds `run_id uuid
+  NULL` (no FK) to `workflow_outcome_reports` and `behavioral_executions`, and the UNIQUE partial
+  index `workflow_outcome_reports_run_once` (a run has one outcome report; a second is refused as
+  a state refusal). `report_hierarchical_outcome(run_id)` reads the run on the report's own
+  transaction and refuses a report whose `workflow_id` is not the locked generation;
+  `get_workflow_executions` shows `run_id` and the run's generation. Row security, FORCEd at
+  creation, 380's shape: SELECT and INSERT admit only the session principal's own rows, INSERT
+  only for a workflow the session reads; 126's three refusal-only elevated policies (class
+  T-RUN); the application role holds SELECT and INSERT only; 166's `role_agent_write_check` is
+  installed. No function added. Registered in `state.rs::FORCE_PROTECTED_SET`,
+  `docs/runbooks/079-undo.sql`, `locked_decisions.rs`, `rls_enforcement.rs` (UPDATE and DELETE
+  deliberately uncovered) and `elevation_arms_census.rs`. Pinned by
+  `epigraph-db/tests/workflow_runs_425.rs` (posture, principal isolation, the live head, one report
+  per run, the undo) and `epigraph-mcp/tests/workflow_run_lock.rs`. Undo:
+  `docs/runbooks/425-undo.sql` (roll the binary back FIRST; drops the table, the index and both
+  columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
+  hierarchical report row).
 
 ## `-- no-transaction` migrations
 

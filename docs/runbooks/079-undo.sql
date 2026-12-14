@@ -171,7 +171,10 @@ DECLARE t text;
           'submit_idempotency_records',
           -- ---- per-space claim vectors (420) -----------------------------
           -- FORCEd by 420 at creation, same precedent and reason.
-          'claim_embeddings'];
+          'claim_embeddings',
+          -- ---- workflow runs (425) ---------------------------------------
+          -- FORCEd by 425 at creation, same precedent and reason.
+          'workflow_runs'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

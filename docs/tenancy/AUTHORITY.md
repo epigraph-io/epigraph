@@ -68,8 +68,8 @@ application session calls (`role_assignments_maintenance_insert`,
 `role_assignments_maintenance_update`, `platform_roles_maintenance_insert`,
 `instance_admins_maintenance_insert`, `privatization_audit_append`, ...); the
 world-readable catalogues (`agents_identity`, `platform_roles_read`); and the
-caller-only `submit_idempotency_records_read` and
-`submit_idempotency_records_insert`. `epigraph_lockdown_privileged()` and
+caller-only `submit_idempotency_records_read`,
+`submit_idempotency_records_insert`, `workflow_runs_read` and `workflow_runs_insert`. `epigraph_lockdown_privileged()` and
 `epigraph_session_is_privileged_writer()` widen the same idea to a superuser
 or a `BYPASSRLS` login for the triggers that must also recognise one.
 
