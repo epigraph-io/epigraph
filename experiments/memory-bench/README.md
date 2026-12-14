@@ -196,3 +196,84 @@ does):
 ```bash
 python3 -m unittest discover -s experiments/memory-bench/tests
 ```
+
+## The LoCoMo arm (backlog de5060cf)
+
+`locomo/locomo_arm.py` runs [LoCoMo](https://github.com/snap-research/locomo)
+(long two-person conversations with question/answer pairs) over the same
+adapter. It does not go through memory-benchmark-harness: it drives the
+adapter's own state, writes and answer phase, and scores with LoCoMo's rules.
+`locomo/locomo-config.json` pins:
+- the dataset file (`data/locomo10.json` at a fixed commit, with its sha256);
+- the sample: 1 conversation and up to 3 questions per category, drawn with a
+  fixed seed;
+- `k` and the over-fetch;
+- the answer model (the adapter's) and the judge model.
+
+```bash
+L=experiments/memory-bench/locomo
+eval "$(experiments/memory-bench/scratch-db.sh up --build)"
+python3 $L/locomo_arm.py fetch --config $L/locomo-config.json --out <dir>/locomo10.json
+python3 experiments/memory-bench/epigraph_adapter.py init --config $L/locomo-config.json \
+  --state-dir "$MEMBENCH_STATE_DIR" --bench-env "$MEMBENCH_STATE_DIR/bench.env"
+python3 $L/locomo_arm.py run --config $L/locomo-config.json \
+  --state-dir "$MEMBENCH_STATE_DIR" --data <dir>/locomo10.json --out-dir <dir>/run
+experiments/memory-bench/scratch-db.sh teardown "$MEMBENCH_STATE_DIR"
+```
+
+`fetch` downloads the pinned file at run time and refuses it unless its
+sha256 matches. `run` refuses a `--data` file with another sha256. The
+dataset is CC BY-NC 4.0, so it is never committed. The tests use a synthetic
+conversation in its shape.
+
+The phases (`--phases`, default all four) work as follows:
+- **observe**: writes every dialog line of each selected conversation as one
+  claim in the bench group, with the write token. The claim reads
+  `[<line id>] <session date and time> | <speaker>: <text>`, plus the photo
+  caption when there is one. The line id keeps two identical lines (two
+  "Thanks!") as two claims under the write's `if_not_exists`.
+- **answer**: for each sampled question, the adapter's `answer_phase`, as for
+  AMA-Bench: one recall and one LLM call with the `claims:read` token, the
+  claim count read before and after, and a change fails the question. The
+  prompt asks for the answer only, and for the reply "Not mentioned in the
+  conversation." when the memories do not hold it.
+- **judge**: one call per answer to a blind judge (`locomo/locomo_judge.py`,
+  rubric `locomo-judge-v1`). It sees the question, the gold answer and the
+  response, never the memories. For a category-5 (adversarial) question it
+  sees the dataset's distractor as the wrong answer. A reply that is not one
+  JSON object with one grade (`correct`, `partially` or `wrong`) is retried
+  once, then left unjudged, and `run` exits 1.
+- **score**: computes LoCoMo's token F1 for each answer (`locomo/locomo_scoring.py`):
+  - categories 2, 3 and 4: token F1, with the gold cut at the first `;`
+    for category 3;
+  - category 1: the per-part F1 over `,`-separated parts;
+  - category 5: 1 when the answer says "not mentioned" or "no information
+    available".
+
+  Tokens are stemmed as LoCoMo's script stems them: `locomo/porter_stemmer.py`
+  is NLTK's default-mode Porter stemmer, ported, so the scoring needs no
+  dependency.
+
+Every phase resumes: questions already in `answers.jsonl` or `judge.jsonl`
+are skipped.
+
+`<out-dir>` then holds:
+- `answers.jsonl`, one row per question: the prediction, the line ids
+  recalled, and the model;
+- `judge.jsonl`, one grade per question;
+- `scores.jsonl`, the F1 and the grade per question;
+- `audit.jsonl`, one line per `run` that wrote or answered, with the same
+  `no_answer_phase_writes` check as the adapter's `run`;
+- `score.json`, which holds the pins, the overall and per-category F1, the
+  grade counts, a judge score (correct 1, partially 0.5, wrong 0), and
+  whether every audit was clean.
+
+The outputs carry the dataset's text, so keep them out of the repository.
+
+Limits:
+- Without an embedder, recall ranking measures nothing (see above). A run
+  without `OPENAI_API_KEY` checks the pipeline and the output format, not
+  memory quality.
+- All of a conversation's lines are claims in one group, so the per-run
+  scenario marker and the over-fetch isolate conversations, as for
+  AMA-Bench.
