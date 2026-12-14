@@ -9,12 +9,24 @@
 //!   `target -RESOLVED_BY-> PR`).
 //! * `PUT /api/v1/rulings/docket/:item_id/dossier`: a `ruling-dossier` claim,
 //!   `properties.dossier = {item_id, question, background, options,
-//!   recommendation, cluster}`, content
+//!   recommendation, cluster[, stakes][, context]}`, content
 //!   `Dossier for <item_id> (<first 16 hex of BLAKE3 of the canonical
 //!   properties.dossier JSON>): <question>`, and the edge
 //!   `item -relates_to-> dossier`. A changed dossier is a NEW claim (its
 //!   content carries the digest); the newest one is the item's dossier and the
 //!   older ones are its history.
+//!
+//!   `stakes` (what rides on the decision, at most 4,000 characters) and
+//!   `context` (at most 20 evidence entries `{kind, ref, title, excerpt, why,
+//!   claim_id?}`, `kind` one of `graph`, `code`, `doc`, `pr`, `arch_review`;
+//!   `ref` and `title` non-blank and at most 500 characters, `why` at most
+//!   500 and `excerpt` at most 2,000, both may be blank) are optional. They are
+//!   stored only when present: a blank `stakes` and an empty `context` are
+//!   omitted, so a dossier without them has the canonical JSON and digest it
+//!   had before the two fields existed. A context `claim_id` is stored as
+//!   given, never looked up: an entry may cite a claim the writer cannot read,
+//!   and the claim page a reader follows decides what they see. A bound broken
+//!   is a 400 naming the field (`dossier.stakes`, `dossier.context[i].kind`).
 //!
 //! # Ownership goes to the team, credit to the caller
 //!
@@ -94,8 +106,8 @@ use epigraph_service::rulings_docket::record as core;
 use uuid::Uuid;
 
 pub use core::{
-    dossier_content, dossier_digest16, is_docket_item, ruling_content, Dossier, DossierInput,
-    DossierOption, DossierRecommendation, PutDossierRequest, PutDossierResponse,
+    dossier_content, dossier_digest16, is_docket_item, ruling_content, Dossier, DossierContext,
+    DossierInput, DossierOption, DossierRecommendation, PutDossierRequest, PutDossierResponse,
     RecordRulingRequest, RecordRulingResponse, Ruling, MAX_CHOICE_CHARS, MAX_NOTE_BYTES,
     MAX_RULED_AT_SKEW_SECS, OPERATOR_RULING_LABEL, RELATES_TO, RESOLVED_BY, RULING_DOSSIER_LABEL,
 };

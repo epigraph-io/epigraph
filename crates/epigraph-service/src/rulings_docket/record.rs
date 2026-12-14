@@ -142,6 +142,42 @@ pub struct DossierRecommendation {
     pub rationale: String,
 }
 
+/// The kinds of evidence a dossier's context entry can cite.
+pub const CONTEXT_KINDS: [&str; 5] = ["graph", "code", "doc", "pr", "arch_review"];
+/// Most characters in a dossier's `stakes`.
+pub const MAX_STAKES_CHARS: usize = 4_000;
+/// Most entries in a dossier's `context`.
+pub const MAX_CONTEXT_ENTRIES: usize = 20;
+/// Most characters in a context entry's `excerpt`.
+pub const MAX_CONTEXT_EXCERPT_CHARS: usize = 2_000;
+/// Most characters in a context entry's `ref`, `title` or `why`.
+pub const MAX_CONTEXT_FIELD_CHARS: usize = 500;
+
+/// One piece of evidence a dossier cites: a graph claim, code, a document,
+/// a pull request or an architecture review.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DossierContext {
+    /// One of `graph`, `code`, `doc`, `pr`, `arch_review`.
+    pub kind: String,
+    /// Where the evidence is: a path, a pull request, a claim id.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The evidence in a few words.
+    pub title: String,
+    /// The passage that matters (may be blank).
+    #[serde(default)]
+    pub excerpt: String,
+    /// Why it bears on the decision (may be blank).
+    #[serde(default)]
+    pub why: String,
+    /// The claim the entry cites, when it is one. Stored as given: the
+    /// claim page a reader follows decides who may see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub claim_id: Option<Uuid>,
+}
+
 /// The dossier a client sends: the stored `properties.dossier` without
 /// `item_id`, which the path supplies. An `item_id` in the body is accepted
 /// only when it names the path's item.
@@ -159,11 +195,20 @@ pub struct DossierInput {
     pub recommendation: Option<DossierRecommendation>,
     #[serde(default)]
     pub cluster: Option<String>,
+    /// What rides on the decision. A blank value is stored as absent.
+    #[serde(default)]
+    pub stakes: Option<String>,
+    /// The evidence the dossier cites.
+    #[serde(default)]
+    pub context: Vec<DossierContext>,
 }
 
 /// `properties.dossier` exactly as stored (contract (b)). `recommendation`
 /// and `cluster` serialize as an explicit `null` when absent, so the
 /// canonical JSON (and so the content digest) is one string per dossier.
+/// `stakes` and `context` are OMITTED when absent or empty, so a dossier
+/// without them has the canonical JSON (and digest) it had before they
+/// existed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Dossier {
     pub item_id: Uuid,
@@ -172,6 +217,10 @@ pub struct Dossier {
     pub options: Vec<DossierOption>,
     pub recommendation: Option<DossierRecommendation>,
     pub cluster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stakes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<DossierContext>,
 }
 
 /// A dossier request (`PUT /api/v1/rulings/docket/:item_id/dossier`).
@@ -278,11 +327,74 @@ pub fn validate_ruling(req: &RecordRulingRequest) -> Result<(), DocketError> {
     Ok(())
 }
 
+/// `stakes` as stored: absent when blank, else at most [`MAX_STAKES_CHARS`].
+///
+/// # Errors
+/// [`DocketError::Invalid`] on `dossier.stakes` when it is too long.
+pub fn stakes_of(stakes: Option<String>) -> Result<Option<String>, DocketError> {
+    let Some(s) = stakes.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if s.chars().count() > MAX_STAKES_CHARS {
+        return Err(DocketError::invalid(
+            "dossier.stakes",
+            format!("dossier.stakes must be at most {MAX_STAKES_CHARS} characters"),
+        ));
+    }
+    Ok(Some(s))
+}
+
+/// The bounds of a dossier's `context`: at most [`MAX_CONTEXT_ENTRIES`]
+/// entries, each with a `kind` from [`CONTEXT_KINDS`], a non-blank `ref` and
+/// `title` of at most [`MAX_CONTEXT_FIELD_CHARS`], a `why` of at most
+/// [`MAX_CONTEXT_FIELD_CHARS`] and an `excerpt` of at most
+/// [`MAX_CONTEXT_EXCERPT_CHARS`] (both may be blank). A `claim_id` is not
+/// looked up.
+///
+/// # Errors
+/// [`DocketError::Invalid`] naming the first field that fails.
+pub fn validate_context(context: &[DossierContext]) -> Result<(), DocketError> {
+    if context.len() > MAX_CONTEXT_ENTRIES {
+        return Err(DocketError::invalid(
+            "dossier.context",
+            format!("dossier.context has at most {MAX_CONTEXT_ENTRIES} entries"),
+        ));
+    }
+    for (i, c) in context.iter().enumerate() {
+        if !CONTEXT_KINDS.contains(&c.kind.as_str()) {
+            return Err(DocketError::invalid(
+                &format!("dossier.context[{i}].kind"),
+                format!("kind must be one of {}", CONTEXT_KINDS.join(", ")),
+            ));
+        }
+        for (part, value, max, may_be_blank) in [
+            ("ref", &c.reference, MAX_CONTEXT_FIELD_CHARS, false),
+            ("title", &c.title, MAX_CONTEXT_FIELD_CHARS, false),
+            ("excerpt", &c.excerpt, MAX_CONTEXT_EXCERPT_CHARS, true),
+            ("why", &c.why, MAX_CONTEXT_FIELD_CHARS, true),
+        ] {
+            if !may_be_blank && value.trim().is_empty() {
+                return Err(DocketError::invalid(
+                    &format!("dossier.context[{i}].{part}"),
+                    format!("every context entry needs a non-blank {part}"),
+                ));
+            }
+            if value.chars().count() > max {
+                return Err(DocketError::invalid(
+                    &format!("dossier.context[{i}].{part}"),
+                    format!("a context entry's {part} is at most {max} characters"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The stored dossier of `item_id` from a client's input.
 ///
 /// # Errors
-/// [`DocketError::Invalid`] when the input names another item or has a blank
-/// question.
+/// [`DocketError::Invalid`] when the input names another item, has a blank
+/// question, or breaks a bound of [`stakes_of`] or [`validate_context`].
 pub fn dossier_from_input(item_id: Uuid, input: DossierInput) -> Result<Dossier, DocketError> {
     if input.item_id.is_some_and(|id| id != item_id) {
         return Err(DocketError::invalid(
@@ -296,6 +408,8 @@ pub fn dossier_from_input(item_id: Uuid, input: DossierInput) -> Result<Dossier,
             "dossier.question must not be blank",
         ));
     }
+    let stakes = stakes_of(input.stakes)?;
+    validate_context(&input.context)?;
     Ok(Dossier {
         item_id,
         question: input.question,
@@ -303,6 +417,8 @@ pub fn dossier_from_input(item_id: Uuid, input: DossierInput) -> Result<Dossier,
         options: input.options,
         recommendation: input.recommendation,
         cluster: input.cluster,
+        stakes,
+        context: input.context,
     })
 }
 
@@ -936,6 +1052,8 @@ pub fn decision_dossier(
         options: input.options,
         recommendation: Some(input.recommendation),
         cluster: input.cluster,
+        stakes: None,
+        context: Vec::new(),
     };
     Ok((dossier, evidence))
 }
@@ -1135,6 +1253,8 @@ mod tests {
             }],
             recommendation: None,
             cluster: None,
+            stakes: None,
+            context: Vec::new(),
         }
     }
 
@@ -1170,6 +1290,193 @@ mod tests {
             dossier_digest16(&sample()).unwrap(),
             dossier_digest16(&changed).unwrap()
         );
+    }
+
+    fn input(v: serde_json::Value) -> DossierInput {
+        serde_json::from_value(v).expect("a well-formed dossier input")
+    }
+
+    fn sample_input() -> serde_json::Value {
+        serde_json::json!({
+            "question": "Pick one?",
+            "background": "Synthetic background.",
+            "options": [{"key": "a", "label": "Option A", "consequence": "c",
+                         "effort": "s", "follow_up": "f"}],
+        })
+    }
+
+    /// A dossier filed without stakes and context, or with a blank stakes
+    /// and an empty context, stores the canonical JSON (and so the digest) a
+    /// dossier had before the two fields existed.
+    #[test]
+    fn a_dossier_without_stakes_or_context_keeps_its_digest() {
+        let item = sample().item_id;
+        let pinned = epigraph_crypto::to_canonical_json(&sample()).unwrap();
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({"stakes": null, "context": []}),
+            serde_json::json!({"stakes": "  \n"}),
+        ] {
+            let mut v = sample_input();
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let d = dossier_from_input(item, input(v)).unwrap();
+            assert_eq!(epigraph_crypto::to_canonical_json(&d).unwrap(), pinned);
+            assert_eq!(
+                dossier_digest16(&d).unwrap(),
+                dossier_digest16(&sample()).unwrap()
+            );
+        }
+    }
+
+    /// The stored shape of stakes and context: `ref` under its wire name, a
+    /// missing `claim_id` omitted, a missing excerpt / why stored blank.
+    #[test]
+    fn stakes_and_context_have_a_fixed_canonical_json() {
+        let mut v = sample_input();
+        let o = v.as_object_mut().unwrap();
+        o.insert("stakes".into(), "A late answer blocks the build.".into());
+        o.insert(
+            "context".into(),
+            serde_json::json!([
+                {"kind": "graph", "ref": "claim 0000000b", "title": "T1",
+                 "excerpt": "E1", "why": "W1",
+                 "claim_id": "00000000-0000-0000-0000-00000000000b"},
+                {"kind": "code", "ref": "src/lib.rs", "title": "T2"},
+            ]),
+        );
+        let d = dossier_from_input(sample().item_id, input(v)).unwrap();
+        assert_eq!(
+            epigraph_crypto::to_canonical_json(&d).unwrap(),
+            "{\"background\":\"Synthetic background.\",\"cluster\":null,\
+             \"context\":[{\"claim_id\":\"00000000-0000-0000-0000-00000000000b\",\
+             \"excerpt\":\"E1\",\"kind\":\"graph\",\"ref\":\"claim 0000000b\",\
+             \"title\":\"T1\",\"why\":\"W1\"},{\"excerpt\":\"\",\"kind\":\"code\",\
+             \"ref\":\"src/lib.rs\",\"title\":\"T2\",\"why\":\"\"}],\
+             \"item_id\":\"00000000-0000-0000-0000-0000000000a1\",\"options\":[{\
+             \"consequence\":\"c\",\"effort\":\"s\",\"follow_up\":\"f\",\"key\":\"a\",\
+             \"label\":\"Option A\"}],\"question\":\"Pick one?\",\"recommendation\":null,\
+             \"stakes\":\"A late answer blocks the build.\"}"
+        );
+        assert_ne!(
+            dossier_digest16(&d).unwrap(),
+            dossier_digest16(&sample()).unwrap()
+        );
+        // The stored JSON reads back as the same dossier.
+        let back: Dossier = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
+        assert_eq!(back, d);
+    }
+
+    fn entry(kind: &str) -> DossierContext {
+        DossierContext {
+            kind: kind.to_string(),
+            reference: "r".to_string(),
+            title: "t".to_string(),
+            excerpt: String::new(),
+            why: String::new(),
+            claim_id: None,
+        }
+    }
+
+    fn refused_on(stakes: Option<String>, context: Vec<DossierContext>) -> Option<String> {
+        let mut d = input(sample_input());
+        d.stakes = stakes;
+        d.context = context;
+        match dossier_from_input(Uuid::nil(), d) {
+            Ok(_) => None,
+            Err(DocketError::Invalid { field, .. }) => Some(field),
+            Err(other) => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    /// The caps admit the largest measured import data (16 entries, a
+    /// 1,000-character excerpt, 256-character ref / title / why, 500
+    /// characters of stakes, blank excerpt and why) and each cap itself;
+    /// one more is refused on its field.
+    #[test]
+    fn stakes_and_context_are_capped_on_their_field() {
+        let wide = |n: usize| "é".repeat(n);
+        let big = |e: usize, f: usize| DossierContext {
+            kind: "arch_review".to_string(),
+            reference: wide(f),
+            title: wide(f),
+            excerpt: wide(e),
+            why: wide(f),
+            claim_id: Some(Uuid::nil()),
+        };
+        assert_eq!(
+            refused_on(Some(wide(500)), vec![big(1_000, 256); 16]),
+            None,
+            "the measured import data"
+        );
+        assert_eq!(
+            refused_on(
+                Some(wide(MAX_STAKES_CHARS)),
+                vec![big(MAX_CONTEXT_EXCERPT_CHARS, MAX_CONTEXT_FIELD_CHARS); MAX_CONTEXT_ENTRIES]
+            ),
+            None,
+            "every cap itself"
+        );
+        assert_eq!(
+            refused_on(Some(wide(MAX_STAKES_CHARS + 1)), vec![]).as_deref(),
+            Some("dossier.stakes")
+        );
+        assert_eq!(
+            refused_on(None, vec![entry("doc"); MAX_CONTEXT_ENTRIES + 1]).as_deref(),
+            Some("dossier.context")
+        );
+        let over = |f: fn(&mut DossierContext)| {
+            let mut e = entry("pr");
+            f(&mut e);
+            refused_on(None, vec![entry("doc"), e])
+        };
+        assert_eq!(
+            over(|e| e.excerpt = "x".repeat(MAX_CONTEXT_EXCERPT_CHARS + 1)).as_deref(),
+            Some("dossier.context[1].excerpt")
+        );
+        assert_eq!(
+            over(|e| e.reference = "x".repeat(MAX_CONTEXT_FIELD_CHARS + 1)).as_deref(),
+            Some("dossier.context[1].ref")
+        );
+        assert_eq!(
+            over(|e| e.title = "x".repeat(MAX_CONTEXT_FIELD_CHARS + 1)).as_deref(),
+            Some("dossier.context[1].title")
+        );
+        assert_eq!(
+            over(|e| e.why = "x".repeat(MAX_CONTEXT_FIELD_CHARS + 1)).as_deref(),
+            Some("dossier.context[1].why")
+        );
+        assert_eq!(
+            over(|e| e.reference = " ".to_string()).as_deref(),
+            Some("dossier.context[1].ref")
+        );
+        assert_eq!(
+            over(|e| e.title = String::new()).as_deref(),
+            Some("dossier.context[1].title")
+        );
+    }
+
+    /// `kind` is exactly graph, code, doc, pr or arch_review.
+    #[test]
+    fn a_context_kind_outside_the_five_is_refused() {
+        for kind in CONTEXT_KINDS {
+            assert_eq!(refused_on(None, vec![entry(kind)]), None, "{kind}");
+        }
+        for kind in ["", "Graph", "arch-review", "issue", " code"] {
+            assert_eq!(
+                refused_on(None, vec![entry("doc"), entry(kind)]).as_deref(),
+                Some("dossier.context[1].kind"),
+                "{kind:?}"
+            );
+        }
+        // An unknown key in an entry is refused by the body's shape.
+        let mut v = sample_input();
+        v.as_object_mut().unwrap().insert(
+            "context".into(),
+            serde_json::json!([{"kind": "doc", "ref": "r", "title": "t", "url": "u"}]),
+        );
+        assert!(serde_json::from_value::<DossierInput>(v).is_err());
     }
 
     #[test]

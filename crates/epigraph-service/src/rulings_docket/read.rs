@@ -112,7 +112,25 @@ pub struct DossierRecommendation {
     pub rationale: String,
 }
 
-/// `properties.dossier` of a dossier claim.
+/// One evidence entry of a dossier's `context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DossierContext {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, rename = "ref")]
+    pub reference: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<Uuid>,
+}
+
+/// `properties.dossier` of a dossier claim. `stakes` and `context` are
+/// omitted when absent, as they are stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dossier {
     pub item_id: Uuid,
@@ -125,6 +143,10 @@ pub struct Dossier {
     pub recommendation: Option<DossierRecommendation>,
     #[serde(default)]
     pub cluster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stakes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<DossierContext>,
 }
 
 /// One dossier claim of an item.

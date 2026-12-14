@@ -698,6 +698,162 @@ async fn an_edge_refusal_rolls_the_ruling_back(pool: PgPool) {
     assert_eq!(edges_after, edges_before, "no edge written");
 }
 
+/// The first 16 hex of BLAKE3 over the canonical JSON of `dossier`.
+fn digest16(dossier: &Value) -> String {
+    let canonical = epigraph_crypto::to_canonical_json(dossier).unwrap();
+    let mut h = hex::encode(epigraph_crypto::ContentHasher::hash(canonical.as_bytes()));
+    h.truncate(16);
+    h
+}
+
+/// A dossier PUT with `stakes` and `context` stores both and the docket
+/// read returns them; a `context` entry's `claim_id` is stored as given,
+/// even one the caller cannot read. A dossier without them is stored
+/// WITHOUT the two keys (its digest is the one it had before they existed),
+/// and re-sending it with a blank stakes and an empty context is the same
+/// dossier (200, same claim).
+#[sqlx::test(migrations = "../../migrations")]
+async fn stakes_and_context_are_stored_and_read_and_their_absence_keeps_the_digest(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic context item").await;
+    label_item(&pool, item, &["decision"]).await;
+    let cited = Uuid::new_v4(); // no such claim: stored as given
+    let with = json!({
+        "question": "Synthetic question with context?",
+        "background": "b".repeat(2_500),
+        "options": [{"key": "a", "label": "A", "consequence": "c", "effort": "s", "follow_up": "f"}],
+        "recommendation": {"option_key": "a", "rationale": "r"},
+        "cluster": null,
+        "stakes": "Synthetic stakes: a late answer blocks the build.",
+        "context": [
+            {"kind": "graph", "ref": "claim 0000", "title": "Synthetic claim",
+             "excerpt": "Synthetic excerpt.", "why": "It shows the cost.",
+             "claim_id": cited},
+            {"kind": "arch_review", "ref": "docs/synthetic.md", "title": "Synthetic review",
+             "excerpt": "", "why": ""}
+        ]
+    });
+    let (status, b) = put_dossier(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "dossier": with}),
+    )
+    .await;
+    assert_eq!(status, 201, "{b}");
+    let id = id_of(&b["dossier_claim_id"]);
+    let mut expected = with.clone();
+    expected["item_id"] = json!(item.to_string());
+    let c = stored(&pool, id).await;
+    assert_eq!(c.properties["dossier"], expected, "stored as sent");
+    assert_eq!(
+        c.content,
+        format!(
+            "Dossier for {item} ({}): Synthetic question with context?",
+            digest16(&expected)
+        )
+    );
+
+    let (status, read) = send(
+        addr,
+        reqwest::Method::GET,
+        &format!("/api/v1/rulings/docket/{item}"),
+        w.alice,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(
+        read["item"]["dossier"], expected,
+        "the docket read returns them"
+    );
+    assert_eq!(read["dossiers"][0]["dossier"], expected);
+
+    // Without stakes and context: no new keys, the pre-change digest.
+    let plain_item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic plain item").await;
+    label_item(&pool, plain_item, &["decision"]).await;
+    let plain = synthetic_dossier("plain");
+    let (status, b) = put_dossier(
+        addr,
+        w.alice,
+        plain_item,
+        json!({"group_id": w.t, "dossier": plain}),
+    )
+    .await;
+    assert_eq!(status, 201, "{b}");
+    let plain_id = id_of(&b["dossier_claim_id"]);
+    let c = stored(&pool, plain_id).await;
+    let stored_dossier = c.properties["dossier"].as_object().unwrap();
+    assert!(
+        !stored_dossier.contains_key("stakes") && !stored_dossier.contains_key("context"),
+        "{stored_dossier:?}"
+    );
+    let mut expected = plain.clone();
+    expected["item_id"] = json!(plain_item.to_string());
+    assert_eq!(c.properties["dossier"], expected);
+    assert!(c.content.contains(&format!("({})", digest16(&expected))));
+
+    let mut blank = plain.clone();
+    blank["stakes"] = json!(" ");
+    blank["context"] = json!([]);
+    let (status, again) = put_dossier(
+        addr,
+        w.alice,
+        plain_item,
+        json!({"group_id": w.t, "dossier": blank}),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "a blank stakes and empty context is the same dossier: {again}"
+    );
+    assert_eq!(id_of(&again["dossier_claim_id"]), plain_id);
+}
+
+/// An oversize stakes or context, or a context kind outside the five, is a
+/// 400 naming the field, and nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_oversize_stakes_or_context_is_a_400_on_its_field(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic caps item").await;
+    label_item(&pool, item, &["decision"]).await;
+    let entry = |kind: &str| json!({"kind": kind, "ref": "r", "title": "t"});
+    let cases = [
+        ("stakes", json!("s".repeat(4_001)), "dossier.stakes"),
+        (
+            "context",
+            Value::Array(vec![entry("doc"); 21]),
+            "dossier.context",
+        ),
+        (
+            "context",
+            json!([entry("doc"), entry("issue")]),
+            "dossier.context[1].kind",
+        ),
+        (
+            "context",
+            json!([{"kind": "pr", "ref": "r", "title": "t", "excerpt": "e".repeat(2_001)}]),
+            "dossier.context[0].excerpt",
+        ),
+        (
+            "context",
+            json!([{"kind": "pr", "ref": "r".repeat(501), "title": "t"}]),
+            "dossier.context[0].ref",
+        ),
+    ];
+    for (key, value, field) in cases {
+        let mut d = synthetic_dossier("caps");
+        d[key] = value;
+        let (status, b) =
+            put_dossier(addr, w.alice, item, json!({"group_id": w.t, "dossier": d})).await;
+        assert_eq!(status, 400, "{field}: {b}");
+        assert_eq!(b["details"]["field"], field, "{b}");
+    }
+    assert_eq!(count_labelled(&pool, "ruling-dossier").await, 0);
+}
+
 /// A minimal synthetic dossier body (without `item_id`), varied by `q`.
 fn synthetic_dossier(q: &str) -> Value {
     json!({
