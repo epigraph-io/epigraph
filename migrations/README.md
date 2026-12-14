@@ -6998,6 +6998,28 @@ the commit that closes it. No block is open.
   the binary back first; refuses unless propagation holds 420's or 405's body; loses the store's
   rows). **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT
   to any deployed database.**
+- **421**: `provenance_log_tenancy` (backlog 95c3f4fc). `provenance_log` had no tenancy and no
+  row security, so every application session read every row, including the patch payload of a
+  patch to a group-private claim. Adds `owner_group_id`, `visibility` (062's tier-A shape and
+  constraint names, NOT NULL, no default), `co_owner_group_id` (a co-owned edge's, else NULL) and
+  `tenancy_basis` (`record` or `orphan`). The backfill copies each kind's record pair (`claim`,
+  `evidence`, `trace`, `frame`, `edge` with its co-owner; `agent` from 405's `scope_group_id`,
+  else public; `analysis` public, `analyses` having no tenancy) and classifies every row whose
+  record is missing as an orphan, stamped (`group`, seed) so no application session reads it,
+  reporting the counts per kind and basis (NOTICE); it refuses (PRV01) a migrator that cannot
+  read every record. A BEFORE INSERT definer stamps the record's pair over any declaration (an
+  orphan for a missing record, which the INSERT policy then refuses: no existence oracle), and
+  six AFTER UPDATE follow triggers on `claims`, `evidence`, `reasoning_traces`, `frames`, `edges`
+  and `agents` re-stamp a record's rows when its pair changes (catching propagation's own
+  re-tenants). 001's `provenance_log_immutable` is replaced on this table by
+  `epigraph_provenance_log_append_only` (every DELETE, and every UPDATE of a non-tenancy column,
+  refused). Row security ENABLEd and FORCEd: read and insert on 077's edge predicate (owner and
+  co-owner), update for maintenance and its definers only, 115's owner-delete rule and guard,
+  126's refusal-only elevated arms. The revision-store columns the item also names (runs and
+  requests) are NOT in this file. Pinned by `epigraph-db/tests/provenance_log_tenancy.rs`.
+  Undo: `docs/runbooks/421-undo.sql` (roll the binary back first; run it before 405's undo).
+  **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any
+  deployed database.**
 
 ## `-- no-transaction` migrations
 

@@ -171,7 +171,10 @@ DECLARE t text;
           'submit_idempotency_records',
           -- ---- per-space claim vectors (420) -----------------------------
           -- FORCEd by 420 at creation, same precedent and reason.
-          'claim_embeddings'];
+          'claim_embeddings',
+          -- ---- the provenance ledger (421) -------------------------------
+          -- FORCEd by 421 with its tenancy columns, same precedent and reason.
+          'provenance_log'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c
