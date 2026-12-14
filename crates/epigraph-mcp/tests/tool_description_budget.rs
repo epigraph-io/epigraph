@@ -88,7 +88,6 @@ const OVERSIZE_ALLOWLIST: &[(&str, usize)] = &[
     ("ingest_document_spine", 1_900),
     ("ingest_workflow", 1_900),
     ("link_epistemic", 1_900),
-    ("list_workflows", 1_700),
     ("mark_duplicate", 1_900),
     ("memorize", 1_700),
     ("patch_claim", 1_600),
