@@ -840,6 +840,17 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// rather than staying readable to its parent's old readers. A no-op on a
 /// database before 240, where runs carry no tenancy; the report half is a
 /// no-op before 363.
+///
+/// Since migration 421 (backlog 95c3f4fc) the same holds for the
+/// `provenance_log` rows about a re-tenanted record: 421's follow triggers on
+/// `claims`, `evidence`, `reasoning_traces` and `edges` re-stamp a record's
+/// rows when its pair changes, so a batch also updates every such row whose
+/// pair differs. The snapshot names the rows about the parents themselves,
+/// their evidence and traces, and every edge with an endpoint among the
+/// parents or their evidence (a superset of what a batch re-tenants), and
+/// each must afterwards carry its record's pair (with an edge's co-owner).
+/// An orphan row (`tenancy_basis = 'orphan'`) has no record and no follow
+/// moves it. The provenance half is a no-op before 421.
 #[derive(Debug, Default)]
 pub struct RunsFollow {
     /// Run id -> `(owner_group_id, visibility)` before the batch's first write.
@@ -847,7 +858,57 @@ pub struct RunsFollow {
     /// Plan-tenanted report id -> `(owner_group_id, visibility)` before the
     /// batch's first write; empty before migration 363.
     reports_before: BTreeMap<Uuid, (Uuid, String)>,
+    /// Provenance row id -> `(owner_group_id, visibility, co_owner_group_id)`
+    /// before the batch's first write; empty before migration 421.
+    provenance_before: BTreeMap<Uuid, ProvenancePair>,
 }
+
+/// A `provenance_log` row's `(owner_group_id, visibility, co_owner_group_id)`.
+type ProvenancePair = (Uuid, String, Option<Uuid>);
+
+/// The `provenance_log` rows (migration 421) about the records a batch over
+/// `$1` (claim or workflow ids) may re-tenant: the parents, their evidence
+/// and traces, and every edge with an endpoint among the parents or their
+/// evidence. Orphans are left out: no follow moves them.
+const PROVENANCE_OF_PARENTS_SQL: &str = "\
+    WITH ev AS (SELECT id FROM evidence WHERE claim_id = ANY($1)), \
+         tr AS (SELECT id FROM reasoning_traces WHERE claim_id = ANY($1)), \
+         ed AS (SELECT id FROM edges WHERE source_id = ANY($1) OR target_id = ANY($1) \
+                UNION SELECT id FROM edges WHERE source_id IN (SELECT id FROM ev) \
+                UNION SELECT id FROM edges WHERE target_id IN (SELECT id FROM ev)) \
+    SELECT p.id, p.owner_group_id, p.visibility::text, p.co_owner_group_id \
+      FROM provenance_log p \
+     WHERE p.tenancy_basis = 'record' \
+       AND ((p.record_type = 'claim' AND p.record_id = ANY($1)) \
+         OR (p.record_type = 'evidence' AND p.record_id IN (SELECT id FROM ev)) \
+         OR (p.record_type = 'trace' AND p.record_id IN (SELECT id FROM tr)) \
+         OR (p.record_type = 'edge' AND p.record_id IN (SELECT id FROM ed)))";
+
+/// `provenance_log` rows by id with their record's CURRENT pair, or NULLs
+/// when the record no longer exists (or is of a kind a batch never moves).
+const PROVENANCE_AND_RECORD_SQL: &str = "\
+    SELECT p.id, p.owner_group_id, p.visibility::text, p.co_owner_group_id, \
+           COALESCE(c.owner_group_id, e.owner_group_id, t.owner_group_id, g.owner_group_id), \
+           COALESCE(c.visibility::text, e.visibility::text, t.visibility::text, \
+                    g.visibility::text), \
+           g.co_owner_group_id \
+      FROM provenance_log p \
+      LEFT JOIN claims c ON p.record_type = 'claim' AND c.id = p.record_id \
+      LEFT JOIN evidence e ON p.record_type = 'evidence' AND e.id = p.record_id \
+      LEFT JOIN reasoning_traces t ON p.record_type = 'trace' AND t.id = p.record_id \
+      LEFT JOIN edges g ON p.record_type = 'edge' AND g.id = p.record_id \
+     WHERE p.id = ANY($1)";
+
+/// A row of [`PROVENANCE_AND_RECORD_SQL`].
+type ProvenanceAndRecord = (
+    Uuid,
+    Uuid,
+    String,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<String>,
+    Option<Uuid>,
+);
 
 impl RunsFollow {
     /// The current pair of every run of `parents` (claim or workflow ids)
@@ -886,9 +947,23 @@ impl RunsFollow {
             } else {
                 Vec::new()
             };
+        let provenance: Vec<(Uuid, Uuid, String, Option<Uuid>)> =
+            if has_column(conn, "provenance_log", "tenancy_basis").await? {
+                sqlx::query_as(PROVENANCE_OF_PARENTS_SQL)
+                    .bind(parents)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .context("reading the provenance rows of the batch's parents")?
+            } else {
+                Vec::new()
+            };
         Ok(Some(Self {
             before: rows.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
             reports_before: reports.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
+            provenance_before: provenance
+                .into_iter()
+                .map(|(id, g, v, co)| (id, (g, v, co)))
+                .collect(),
         }))
     }
 
@@ -953,6 +1028,34 @@ impl RunsFollow {
                 expected,
                 &mut v,
             );
+        }
+        if !self.provenance_before.is_empty() {
+            let ids: Vec<Uuid> = self.provenance_before.keys().copied().collect();
+            let rows: Vec<ProvenanceAndRecord> = sqlx::query_as(PROVENANCE_AND_RECORD_SQL)
+                .bind(&ids)
+                .fetch_all(&mut *conn)
+                .await
+                .context("re-reading the provenance rows of the batch's parents")?;
+            let mut changed = 0_i64;
+            for (id, g, vis, co, rg, rv, rco) in rows {
+                let now = (g, vis, co);
+                if self.provenance_before.get(&id) != Some(&now) {
+                    changed += 1;
+                }
+                if let (Some(rg), Some(rv)) = (rg, rv) {
+                    let (g, vis, co) = now;
+                    if (rg, rv.as_str(), rco) != (g, vis.as_str(), co) {
+                        v.push(format!(
+                            "provenance_log {id}: the row carries ({vis}, {g}, co-owner {co:?}) \
+                             but its record is ({rv}, {rg}, co-owner {rco:?}); migration 421's \
+                             follow trigger did not re-stamp it"
+                        ));
+                    }
+                }
+            }
+            if changed > 0 {
+                expected.entry("provenance_log".to_string()).or_default().1 += changed;
+            }
         }
         Ok(v)
     }
