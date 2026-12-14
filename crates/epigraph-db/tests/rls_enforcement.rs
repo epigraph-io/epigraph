@@ -507,6 +507,9 @@ const PROTECTED: &[&str] = &[
     "agent_identity_links",
     // Migration 380 (backlog 7849aac6): each principal's own rows only.
     "submit_idempotency_records",
+    // Migration 423 (backlog 16f30831): a row is readable when its record is;
+    // writes are the maintenance-owned sync trigger's and maintenance's only.
+    "external_identifiers",
 ];
 
 // ===========================================================================
