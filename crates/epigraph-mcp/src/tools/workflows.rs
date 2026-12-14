@@ -1425,9 +1425,12 @@ async fn flat_workflow_run_counts(
 /// Build `index_outcome`'s companion claim (backlog c276b834, ruling
 /// c31db63d option b) BEFORE the report's transaction opens: its content from
 /// the reporter's own `outcome_details` and execution-log `actual` text only,
-/// its owner and visibility from the resolver `submit_claim` uses (the
-/// reporter's default), signed by this server, and its vector generated
-/// best-effort. `None` when `index_outcome` is false.
+/// authored by the reporter, signed by this server, and its vector generated
+/// best-effort. `None` when `index_outcome` is false. Its owner and
+/// visibility (the reporter's default, as `submit_claim` resolves it) and the
+/// operator-grant refusal are `write_outcome_companion`'s, on the report's
+/// transaction after an idempotency replay has answered, so a replayed key
+/// returns the stored result whatever the reporter's default is now.
 async fn prepare_outcome_companion(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1439,11 +1442,6 @@ async fn prepare_outcome_companion(
         return Ok(None);
     }
     let author = server.write_identity(auth, viewer).await?.agent_id();
-    let resolved =
-        crate::claim_helper::resolve_claim_visibility(server, author, None, None).await?;
-    if resolved.operator_grant.is_some() {
-        return Err(invalid_params(wo::OUTCOME_COMPANION_VIA_OPERATOR));
-    }
     let steps: Vec<wo::CompanionStep<'_>> = params
         .execution_log
         .iter()
@@ -1475,7 +1473,6 @@ async fn prepare_outcome_companion(
             Some(&server.signer),
         ),
         signer_id: Some(server.signer_agent_id().await?),
-        decl: resolved.decl,
         embedding,
     }))
 }

@@ -1901,19 +1901,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &["WorkflowRepository::ingest_anchors"],
     ),
     // backlog c276b834: the outcome companion, on the report's own
-    // transaction, stamped from the caller. untenanted: `resolve_write_decl`
-    // reads the caller's OWN default and memberships (the decl `submit_claim`
-    // resolves for an omitted visibility), and `AgentRepository::get_by_id` the
-    // caller's own `agents` row for its key when the server has no edge
-    // signer. The companion's writes and its `cites` probe are in
+    // transaction, stamped from the caller. untenanted:
+    // `AgentRepository::get_by_id` reads the caller's own `agents` row for its
+    // key when the server has no edge signer. The companion's default
+    // resolution, its writes and its `cites` probe are in
     // `wo::write_outcome_companion`, handed the viewer.
     (
         "workflows.rs",
         "write_outcome_companion_in",
-        &[
-            "AgentRepository::get_by_id",
-            "ClaimRepository::resolve_write_decl",
-        ],
+        &["AgentRepository::get_by_id"],
     ),
     // backlog c831df4a: the step routes and the lineage gate hand the caller's
     // viewer to `workflow_authority`, which reads the target row through it

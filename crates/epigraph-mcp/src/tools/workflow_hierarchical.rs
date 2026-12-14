@@ -437,8 +437,9 @@ pub struct OutcomeReportMeta<'a> {
     pub metrics: Option<&'a std::collections::BTreeMap<String, f64>>,
     /// The reporter-owned companion claim to write in the report's own
     /// transaction (`report_workflow_outcome`'s `index_outcome`, backlog
-    /// c276b834), built and resolved before the transaction opens. `None`
-    /// writes none, and the report is byte-identical to one without it.
+    /// c276b834), built before the transaction opens; its owner and
+    /// visibility are resolved at step 5b, after a replay has answered.
+    /// `None` writes none, and the report is byte-identical to one without it.
     pub companion: Option<CompanionWrite<'a>>,
 }
 
@@ -820,9 +821,11 @@ pub async fn do_report_hierarchical_outcome_as(
     }
 
     // 5b. The reporter's companion claim, when asked for (backlog c276b834):
-    //     owned by the reporter at its default visibility, on this transaction,
-    //     so a refusal rolls the whole report back. Before the report row, so
-    //     its id is stored in the result a replay answers.
+    //     owned by the reporter at its default visibility, resolved here on
+    //     this transaction (after the replay above, so a replayed key answers
+    //     whatever the default is now), so a refusal rolls the whole report
+    //     back. Before the report row, so its id is stored in the result a
+    //     replay answers.
     let outcome_claim_id = match meta.companion {
         Some(write) => Some(
             epigraph_service::workflow_outcome::write_outcome_companion(

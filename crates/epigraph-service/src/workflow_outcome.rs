@@ -173,22 +173,26 @@ pub fn companion_claim(
     claim
 }
 
-/// A companion ready to write: built and signed, its owner and visibility
-/// resolved, and its vector generated (best-effort) before the report's
-/// transaction opened.
+/// A companion ready to write: built and signed, and its vector generated
+/// (best-effort) before the report's transaction opened. Its owner and
+/// visibility are resolved by [`write_outcome_companion`], on the report's
+/// transaction, after an idempotency replay has had its chance to answer.
 #[derive(Debug, Clone)]
 pub struct OutcomeCompanion {
+    /// Authored by the reporter (`claim.agent_id`), whose default the write
+    /// resolves.
     pub claim: epigraph_core::Claim,
     /// The agent whose key signed `claim`, when it is signed.
     pub signer_id: Option<uuid::Uuid>,
-    /// The reporter's default declaration (`ClaimRepository::resolve_write_decl`).
-    pub decl: epigraph_core::TenancyDecl,
     /// The pgvector literal of the content's embedding, if one was generated.
     pub embedding: Option<String>,
 }
 
 /// Write `companion` on `conn`, the report's own transaction (stamped for the
-/// reporter, who must write `companion.decl`'s group): the claim (a plain
+/// reporter): first the reporter's default declaration, resolved with
+/// `ClaimRepository::resolve_write_decl` as `submit_claim` resolves an omitted
+/// visibility, refused with [`OUTCOME_COMPANION_VIA_OPERATOR`] when it names
+/// a team the reporter writes only through its operator; then the claim (a plain
 /// insert, never a dedup: identical successive reports are two runs), its
 /// labels, the reporter's AUTHORED edge, its vector, and a `cites` edge to the
 /// workflow's claim when `viewer` reads one with that id. Returns the claim id.
@@ -198,8 +202,10 @@ pub struct OutcomeCompanion {
 /// on every claim write.
 ///
 /// # Errors
-/// [`ServiceError::Repository`] for a refused insert or label write, and the
-/// edge helper's errors.
+/// [`ServiceError::InvalidParams`] for a default reached only through the
+/// operator, before anything is written; [`ServiceError::Repository`] for a
+/// failed resolution or a refused insert or label write; and the edge
+/// helper's errors.
 pub async fn write_outcome_companion(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -209,13 +215,25 @@ pub async fn write_outcome_companion(
     tool_name: &'static str,
 ) -> Result<uuid::Uuid, ServiceError> {
     use epigraph_db::{ClaimRepository, WorkflowRepository};
+    let resolved = ClaimRepository::resolve_write_decl(
+        &mut *conn,
+        companion.claim.agent_id.as_uuid(),
+        epigraph_core::VisibilityChoice::Default,
+    )
+    .await
+    .map_err(ServiceError::Repository)?;
+    if resolved.operator_grant.is_some() {
+        return Err(ServiceError::InvalidParams(
+            OUTCOME_COMPANION_VIA_OPERATOR.to_owned(),
+        ));
+    }
     let plan_public = WorkflowRepository::plan_is_public(&mut *conn, workflow_id)
         .await
         .map_err(ServiceError::Repository)?;
     let claim = ClaimRepository::create_strict_signed(
         &mut *conn,
         &companion.claim,
-        companion.decl,
+        resolved.decl,
         companion.signer_id,
     )
     .await

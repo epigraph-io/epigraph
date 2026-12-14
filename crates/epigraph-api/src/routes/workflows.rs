@@ -265,10 +265,12 @@ async fn outcome_companion_draft(
 
 /// Write `draft` as the caller's companion claim on `tx`, the report's own
 /// stamped transaction, and return its id (backlog c276b834). Owner and
-/// visibility are the caller's default (`ClaimRepository::resolve_write_decl`,
-/// the resolver MCP `submit_claim` uses), read on `tx` before the write; the
-/// claim is signed by this API's key when it attests, as `POST
-/// /api/v1/claims` signs. A refusal fails the report: the caller drops `tx`.
+/// visibility are the caller's default, resolved on `tx` by
+/// `wo::write_outcome_companion` (`ClaimRepository::resolve_write_decl`, the
+/// resolver MCP `submit_claim` uses); the claim is signed by this API's key
+/// when it attests, as `POST /api/v1/claims` signs. A refusal fails the
+/// report (the caller drops `tx`) with its caller class: the operator-grant
+/// refusal is a 400 and a refused write keeps `DbError`'s class.
 #[cfg(feature = "db")]
 async fn write_outcome_companion_in(
     tx: &mut sqlx::PgConnection,
@@ -285,17 +287,6 @@ async fn write_outcome_companion_in(
     let author = viewer.principal().ok_or_else(|| ApiError::Unauthorized {
         reason: "index_outcome needs an authenticated agent".into(),
     })?;
-    let resolved = epigraph_db::ClaimRepository::resolve_write_decl(
-        &mut *tx,
-        author,
-        epigraph_core::VisibilityChoice::Default,
-    )
-    .await?;
-    if resolved.operator_grant.is_some() {
-        return Err(ApiError::BadRequest {
-            message: wo::OUTCOME_COMPANION_VIA_OPERATOR.into(),
-        });
-    }
     let key = state.edge_signing_key();
     let author_key = match key {
         Some(k) => k.signer.public_key(),
@@ -314,14 +305,22 @@ async fn write_outcome_companion_in(
     let companion = wo::OutcomeCompanion {
         claim: wo::companion_claim(content.clone(), author, author_key, key.map(|k| k.signer)),
         signer_id: key.map(|k| k.signer_id),
-        decl: resolved.decl,
         embedding: embedding.clone(),
     };
     wo::write_outcome_companion(tx, viewer, &companion, workflow_id, key, tool)
         .await
         .map(Some)
-        .map_err(|e| ApiError::InternalError {
-            message: format!("the outcome claim write failed: {e}"),
+        .map_err(|e| match e {
+            epigraph_service::errors::ServiceError::InvalidParams(message) => {
+                ApiError::BadRequest { message }
+            }
+            epigraph_service::errors::ServiceError::Denied(reason) => {
+                ApiError::Forbidden { reason }
+            }
+            epigraph_service::errors::ServiceError::Repository(db) => ApiError::from(db),
+            other => ApiError::InternalError {
+                message: format!("the outcome claim write failed: {other}"),
+            },
         })
 }
 

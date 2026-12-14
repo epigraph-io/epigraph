@@ -20,7 +20,7 @@
 //!   the fields a report had before the flag existed.
 //! * The legacy flat path writes the companion too, citing the flat claim.
 //! * A default team written only through the reporter's operator is refused
-//!   with nothing written.
+//!   with nothing written; a replayed key still answers its stored companion.
 //!
 //! # Verified to fail
 //!
@@ -31,7 +31,9 @@
 //! with the insert through `create_or_get_signed`, the identical-reports arm
 //! fails; with `outcome_claim_id` not stored in the report's result, the
 //! replay arm fails; with its `skip_serializing_if` removed, the
-//! `index_outcome: false` arm fails.
+//! `index_outcome: false` arm fails. With the default resolved and the
+//! operator-grant refused before the transaction (the replay check), the
+//! replayed-key arm fails.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -665,6 +667,63 @@ async fn a_default_team_reached_through_the_operator_is_refused_with_nothing_wri
             .expect("use_count");
     assert_eq!(use_count, None, "nothing was written");
     assert_eq!(companions(&pool, crew).await, 0);
+}
+
+/// A replayed idempotency key answers the stored result, the first report's
+/// `outcome_claim_id` included, even when the reporter's default has since
+/// become a team it writes only through its operator: the companion's
+/// resolution and refusal run after the replay, as the report's other
+/// standing checks do.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replayed_key_answers_its_companion_after_the_default_turns_operator_only(pool: PgPool) {
+    let (server, _scoped) = app_role(&pool).await;
+    let (owner, group) = fixture::seed_agent_with_group(&pool, "oc-owner3").await;
+    let wf = plan(&pool, owner, group, true).await;
+    let (crew, _) = fixture::seed_agent_with_group(&pool, "oc-crew3").await;
+    let first = report(
+        &pool,
+        &server,
+        crew,
+        params(wf, "keyed run", Some("k-op"), true),
+    )
+    .await
+    .expect("recorded");
+    let c = companion_of(&first);
+
+    let t = team(&pool, "human's team 3").await;
+    let (human, _) = fixture::seed_human_operator(&pool, "oc-human3").await;
+    add_member(&pool, t, human, "writer").await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, crew, human)
+            .await
+            .expect("live link");
+    }
+    let err = report(
+        &pool,
+        &server,
+        crew,
+        params(wf, "fresh run", Some("k-new"), true),
+    )
+    .await
+    .expect_err("a fresh report is refused now");
+    assert!(
+        err.message.contains("through your operator"),
+        "{}",
+        err.message
+    );
+
+    let again = report(
+        &pool,
+        &server,
+        crew,
+        params(wf, "keyed run", Some("k-op"), true),
+    )
+    .await
+    .expect("the replay answers the stored result");
+    assert_eq!(again["idempotent_replay"], true, "{again}");
+    assert_eq!(companion_of(&again), c, "{again}");
+    assert_eq!(companions(&pool, crew).await, 1);
 }
 
 /// Backlog 4781bf41: `recall` finds a companion by its outcome details.
