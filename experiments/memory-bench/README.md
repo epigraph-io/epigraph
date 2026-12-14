@@ -176,10 +176,10 @@ Limits:
   deployment is that `bench.env`'s client credentials exist only in the
   scratch database `scratch-db.sh` created: never point `--bench-env` at
   credentials from anywhere else.
-- **Recall needs an embedder.** Without `OPENAI_API_KEY` (or `JINA_API_KEY`)
-  the server embeds a query with a deterministic mock vector but stores no
-  embedding on a claim write: the mock provider does not own the claim
-  embedding column. So `claims.embedding` stays empty, semantic search
+- **Recall needs an embedder.** Without `OPENAI_API_KEY` the server embeds
+  a query with a deterministic mock vector but stores no embedding on a
+  claim write: only the OpenAI provider owns the claim embedding column (a
+  Jina key does not help, and `scratch-db.sh` does not pass one on). So `claims.embedding` stays empty, semantic search
   returns no hits, and every answer is given "(none)" as its memories. The
   score then measures nothing.
 - **Scenario isolation.** Every scenario shares one group, and the
@@ -238,7 +238,8 @@ The phases (`--phases`, default all four) work as follows:
   "Thanks!") as two claims under the write's `if_not_exists`.
 - **answer**: for each sampled question, the adapter's `answer_phase`, as for
   AMA-Bench: one recall and one LLM call with the `claims:read` token, the
-  claim count read before and after, and a change fails the question. The
+  claim count read before and after, and a change stops the run (exit 1,
+  the remaining questions unanswered). The
   prompt asks for the answer only, and for the reply "Not mentioned in the
   conversation." when the memories do not hold it.
 - **judge**: one call per answer to a blind judge (`locomo/locomo_judge.py`,
