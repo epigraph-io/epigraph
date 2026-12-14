@@ -151,7 +151,7 @@
 //! And a list of claims' cached belief (backlog b21671de; see
 //! [`clear_belief_cache`]):
 //!
-//! * `clear-belief-cache --claims F [--expect-vacuous]` — clear each listed
+//! * `clear-belief-cache --claims F [--expect-vacuous] [--allow-open-world-loss]` — clear each listed
 //!   claim's cache to NULL through `clear_claim_belief`, in one transaction,
 //!   each row locked and its before-image recorded in a belief-cache wave
 //!   file that `restore_belief_cache --from` undoes by compare-and-swap; dry

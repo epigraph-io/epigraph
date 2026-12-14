@@ -260,6 +260,7 @@
 //!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator clear-belief-cache --claims claims.txt [--expect-vacuous] \
+//!         [--allow-open-world-loss] \
 //!         [--apply --confirm-count N --wave-out clear-1.jsonl [--wave NAME]]
 //!     restore_belief_cache --from clear-1.jsonl [--dry-run]   (its undo)
 //!     epigraph-operator frame-belief-profile set --frame <uuid> (--json TEXT | --file F) \
@@ -2142,7 +2143,8 @@ enum Command {
     /// before-image read, and the clear's read-back recorded in a
     /// belief-cache wave file that `restore_belief_cache --from` undoes by
     /// compare-and-swap. A claim with a non-zero `open_world_mass` is held
-    /// (the clear zeroes it and no wave record carries it). With
+    /// (the clear zeroes it and no wave record carries it) unless
+    /// `--allow-open-world-loss`. With
     /// `--expect-vacuous`, a cache that is not the explicit vacuous value
     /// (Bel 0, Pl 1, BetP .5, no missing mass, within 1e-9) is held. The dry
     /// run (default) runs every statement and rolls back. Exit 3: a listed
@@ -2155,6 +2157,11 @@ enum Command {
         /// Hold every claim whose cache is not the explicit vacuous value.
         #[arg(long)]
         expect_vacuous: bool,
+        /// Clear a claim with a non-zero `open_world_mass` instead of holding
+        /// it. The restore does not put that value back; each such claim gets
+        /// an `open_world_lost <id> <value>` line, its only record.
+        #[arg(long)]
+        allow_open_world_loss: bool,
         /// Commit. Needs `--confirm-count` and `--wave-out`.
         #[arg(long)]
         apply: bool,
@@ -3418,6 +3425,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     let clear_belief_cache_opts = if let Command::ClearBeliefCache {
         claims,
         expect_vacuous,
+        allow_open_world_loss,
         apply,
         confirm_count,
         wave_out,
@@ -3428,6 +3436,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         let o = clear_belief_cache::Options {
             claims: operator::read_ids_file(claims)?,
             expect_vacuous: *expect_vacuous,
+            allow_open_world_loss: *allow_open_world_loss,
             apply: *apply,
             confirm_count: *confirm_count,
             wave_out: wave_out.clone(),

@@ -485,8 +485,12 @@ async fn a_cleared_blank_survives_recompute_and_restore_undoes_it(pool: PgPool) 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A non-zero `open_world_mass` is held (the restore could not put it back)
+/// unless `--allow-open-world-loss`, which clears it and prints the lost
+/// value; without `--expect-vacuous` any cache clears, a group-private one
+/// included (the maintenance session reads and writes every listed row).
 #[sqlx::test(migrations = "../../migrations")]
-async fn open_world_mass_is_held_and_any_cache_clears_without_expect_vacuous(pool: PgPool) {
+async fn open_world_mass_is_held_unless_allowed_and_any_cache_clears(pool: PgPool) {
     let (author, group) = fixture::seed_agent_with_group(&pool, "clear-owm").await;
     let (login, dsn) = maintenance_login(&pool).await;
     let dir = scratch_dir();
@@ -500,9 +504,12 @@ async fn open_world_mass_is_held_and_any_cache_clears_without_expect_vacuous(poo
         .expect("open-world mass");
     let plain = claim(&pool, author, group, "public", "plain").await;
     believe(&pool, plain, 0.4, 0.9).await;
+    let private = claim(&pool, author, group, "group", "group-private").await;
+    believe(&pool, private, 0.3, 0.6).await;
     let open_before = cache(&pool, open).await;
     let plain_before = cache(&pool, plain).await;
-    let list = ids_file(&dir, &[open, plain]);
+    let private_before = cache(&pool, private).await;
+    let list = ids_file(&dir, &[open, plain, private]);
     let wave = dir.join("clear-2.jsonl");
 
     let r = operator(
@@ -512,7 +519,7 @@ async fn open_world_mass_is_held_and_any_cache_clears_without_expect_vacuous(poo
             list.to_str().unwrap(),
             "--apply",
             "--confirm-count",
-            "1",
+            "2",
             "--wave-out",
             wave.to_str().unwrap(),
         ],
@@ -520,7 +527,8 @@ async fn open_world_mass_is_held_and_any_cache_clears_without_expect_vacuous(poo
     );
     assert_eq!(r.code, 3, "a held claim exits 3:\n{}", r.show());
     assert_eq!(r.count("held_open_world"), 1, "{}", r.show());
-    assert_eq!(r.count("cleared"), 1, "{}", r.show());
+    assert_eq!(r.count("cleared"), 2, "{}", r.show());
+    assert_eq!(r.count("open_world_lost"), 0, "{}", r.show());
     assert_eq!(cache(&pool, open).await, open_before, "held: untouched");
     assert_eq!(side_columns(&pool, open).await.1, Some(0.1));
     assert_eq!(
@@ -528,14 +536,55 @@ async fn open_world_mass_is_held_and_any_cache_clears_without_expect_vacuous(poo
         cleared(plain_before.belief_frame_id),
         "without --expect-vacuous any cache is cleared"
     );
+    assert_eq!(
+        cache(&pool, private).await,
+        cleared(private_before.belief_frame_id),
+        "a group-private claim is cleared too"
+    );
     let recs = read_wave(std::io::BufReader::new(
         std::fs::File::open(&wave).expect("wave file"),
     ))
     .expect("parse wave");
     assert_eq!(
         recs.iter().map(|r| r.claim_id).collect::<Vec<_>>(),
-        vec![plain]
+        vec![plain, private]
     );
+
+    // The override: cleared, open_world_mass zeroed, the lost value printed.
+    let only_open = ids_file(&dir, &[open]);
+    let wave3 = dir.join("clear-3.jsonl");
+    let r = operator(
+        &[
+            "clear-belief-cache",
+            "--claims",
+            only_open.to_str().unwrap(),
+            "--allow-open-world-loss",
+            "--apply",
+            "--confirm-count",
+            "1",
+            "--wave-out",
+            wave3.to_str().unwrap(),
+        ],
+        &dsn,
+    );
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(r.count("cleared"), 1, "{}", r.show());
+    assert_eq!(r.count("open_world_lost"), 1, "{}", r.show());
+    assert!(
+        r.stdout.contains(&format!("open_world_lost {open} 0.1")),
+        "the lost value is printed:\n{}",
+        r.show()
+    );
+    assert!(
+        r.stdout.contains("NOTE: the restore does not put back"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        cache(&pool, open).await,
+        cleared(open_before.belief_frame_id)
+    );
+    assert_eq!(side_columns(&pool, open).await.1, Some(0.0), "zeroed");
 
     drop_login(&pool, &login).await;
     let _ = std::fs::remove_dir_all(&dir);

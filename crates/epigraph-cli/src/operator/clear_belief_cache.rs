@@ -27,7 +27,8 @@
 //!    `held_not_vacuous` (with `--expect-vacuous`, a cache that is not the
 //!    explicit vacuous value; see [`is_vacuous`]), `held_open_world` (a
 //!    non-zero `open_world_mass`, which the clear zeroes and no wave record
-//!    carries, so a restore could not put it back), or `cleared`;
+//!    carries, so a restore could not put it back; `--allow-open-world-loss`
+//!    clears it anyway and prints the lost value), or `cleared`;
 //! 3. for `cleared`: call `clear_claim_belief`, read the cache back, and
 //!    check it is the cleared image (every column NULL except
 //!    `belief_frame_id`, which the clear leaves as it was). A clear that
@@ -51,7 +52,9 @@
 //! `restore_belief_cache --from <wave-out>` puts each claim's before-image
 //! back by compare-and-swap, only where the row still holds the cleared image.
 //! It restores the seven cache columns: not `open_world_mass` (hence the
-//! `held_open_world` refusal), not `updated_at`. Migration 415's trigger
+//! `held_open_world` refusal, and the `open_world_lost <id> <value>` line
+//! printed for each claim `--allow-open-world-loss` clears anyway: the one
+//! record of that value), not `updated_at`. Migration 415's trigger
 //! stamps `belief_folded_at` with the RESTORE time, so a restored value that
 //! the derivation scope rule would vacate is vacated again by the next
 //! claim-wide recompute.
@@ -74,6 +77,8 @@ pub struct Options {
     /// The listed claims, in file order, duplicates dropped.
     pub claims: Vec<Uuid>,
     pub expect_vacuous: bool,
+    /// Clear a claim with a non-zero `open_world_mass` instead of holding it.
+    pub allow_open_world_loss: bool,
     pub apply: bool,
     pub confirm_count: Option<usize>,
     pub wave_out: Option<PathBuf>,
@@ -127,7 +132,7 @@ pub enum Outcome {
     /// `--expect-vacuous`, and the cache is not the explicit vacuous value.
     HeldNotVacuous,
     /// The claim's `open_world_mass` is not zero: the clear would zero it and
-    /// a restore could not put it back.
+    /// a restore could not put it back (without `--allow-open-world-loss`).
     HeldOpenWorld,
 }
 
@@ -158,6 +163,10 @@ impl Outcome {
 pub struct Report {
     /// Every listed claim with its outcome, in file order.
     pub outcomes: Vec<(Uuid, Option<Outcome>)>,
+    /// Cleared claims whose non-zero `open_world_mass` the clear zeroed
+    /// (`--allow-open-world-loss`), with that value: a restore does not put
+    /// it back.
+    pub open_world_lost: Vec<(Uuid, f64)>,
     pub applied: bool,
 }
 
@@ -256,13 +265,18 @@ pub async fn run(
     let mut report = Report::default();
     let mut pending = Vec::new();
     for &id in &o.claims {
-        let outcome = clear_one(&mut tx, id, o.expect_vacuous, &mut pending).await?;
+        let (outcome, lost) = clear_one(&mut tx, id, o, &mut pending).await?;
         writeln!(out, "{} {id}", outcome.label())?;
+        if let Some(m) = lost {
+            writeln!(out, "open_world_lost {id} {m:?}")?;
+            report.open_world_lost.push((id, m));
+        }
         report.outcomes.push((id, Some(outcome)));
     }
     for outcome in Outcome::ALL {
         writeln!(out, "{}: {}", outcome.label(), report.count(outcome))?;
     }
+    writeln!(out, "open_world_lost: {}", report.open_world_lost.len())?;
 
     if !o.apply {
         tx.rollback().await?;
@@ -298,32 +312,43 @@ pub async fn run(
         "APPLIED: committed. Undo: restore_belief_cache --from {}",
         wave_out.display()
     )?;
+    if !report.open_world_lost.is_empty() {
+        writeln!(
+            out,
+            "NOTE: the restore does not put back open_world_mass; the {} open_world_lost \
+             line(s) above are its only record.",
+            report.open_world_lost.len()
+        )?;
+    }
     Ok(report)
 }
 
 /// Lock, judge and (for [`Outcome::Cleared`]) clear one claim on `tx`.
+/// Returns the outcome and, for a cleared claim whose non-zero
+/// `open_world_mass` the clear zeroed, that value.
 async fn clear_one(
     tx: &mut PgConnection,
     id: Uuid,
-    expect_vacuous: bool,
+    o: &Options,
     pending: &mut Vec<Pending>,
-) -> anyhow::Result<Outcome> {
+) -> anyhow::Result<(Outcome, Option<f64>)> {
     let Some(before) = lock_cache(&mut *tx, id).await.map_err(|e| anyhow!(e))? else {
-        return Ok(Outcome::Missing);
+        return Ok((Outcome::Missing, None));
     };
     if holds_no_cache(&before) {
-        return Ok(Outcome::AlreadyClear);
+        return Ok((Outcome::AlreadyClear, None));
     }
-    if expect_vacuous && !is_vacuous(&before) {
-        return Ok(Outcome::HeldNotVacuous);
+    if o.expect_vacuous && !is_vacuous(&before) {
+        return Ok((Outcome::HeldNotVacuous, None));
     }
     let open_world: Option<f64> =
         sqlx::query_scalar("SELECT open_world_mass FROM claims WHERE id = $1")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
-    if open_world.is_some_and(|m| m != 0.0) {
-        return Ok(Outcome::HeldOpenWorld);
+    let lost = open_world.filter(|&m| m != 0.0);
+    if lost.is_some() && !o.allow_open_world_loss {
+        return Ok((Outcome::HeldOpenWorld, None));
     }
     let n = epigraph_db::MassFunctionRepository::clear_claim_belief(&mut *tx, id).await?;
     if n != 1 {
@@ -344,7 +369,7 @@ async fn clear_one(
         before,
         written,
     });
-    Ok(Outcome::Cleared)
+    Ok((Outcome::Cleared, lost))
 }
 
 #[cfg(test)]
@@ -383,6 +408,7 @@ mod tests {
         let base = Options {
             claims: vec![Uuid::new_v4()],
             expect_vacuous: false,
+            allow_open_world_loss: false,
             apply: true,
             confirm_count: Some(1),
             wave_out: Some(dir.join("w.jsonl")),
