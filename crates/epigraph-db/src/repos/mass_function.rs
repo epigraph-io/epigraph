@@ -718,10 +718,12 @@ pub enum BbaSlot {
     /// An owner's one `/claims/:id/assess` row
     /// ([`assessment_slot_perspective`] of the owner).
     Assessment(Uuid),
-    /// What the analysis with this id (`analyses.id`) concludes on a
-    /// hypothesis: the experiment loop's error-derived BBA (migration 422,
-    /// backlog 4146768d). One row per analysis, so repeat analyses by one
-    /// agent all reach the fold instead of replacing each other.
+    /// What an analysis of the experiment RESULT with this id
+    /// (`experiment_results.id`) concludes on a hypothesis: the experiment
+    /// loop's error-derived BBA (migration 422, backlog 4146768d). One row per
+    /// (agent, result): analyses of different results by one agent all reach
+    /// the fold instead of replacing each other, and a re-analysis of the
+    /// same result replaces its row instead of being counted twice.
     Analysis(Uuid),
 }
 

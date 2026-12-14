@@ -25,11 +25,14 @@
 -- ===================================================================
 --
 --   1. `mass_functions_slot_shape` admits a fifth slot kind, `analysis`:
---      the BBA one analysis (its `analyses.id` is the `slot_id`) concludes
---      on a hypothesis. Each analysis is its own row, so repeat analyses
---      by one agent all reach the fold. (The E3 observation slot, backlog
---      a9b886ca, replaces this key when observations land.) The other four
---      kinds and the shape rules are 372's, unchanged.
+--      the BBA an analysis of one experiment result (its
+--      `experiment_results.id` is the `slot_id`) concludes on a hypothesis.
+--      Each analysed result is its own row, so analyses of different
+--      results by one agent all reach the fold, and a re-analysis of the
+--      same result replaces its row rather than counting it twice. (The
+--      E3 observation slot, backlog a9b886ca, replaces this key when
+--      observations land.) The other four kinds and the shape rules are
+--      372's, unchanged.
 --   2. `public.epigraph_promote_hypothesis_bbas(claim) RETURNS bigint`,
 --      SECURITY DEFINER on `pg_catalog, pg_temp`, owned by
 --      `epigraph_maintenance`, EXECUTE for `epigraph_app` (and the
@@ -91,7 +94,8 @@ COMMENT ON COLUMN public.mass_functions.slot_kind IS
     'factor; slot_id = the edge), ''evidence'' (an evidence row''s auto-wire; '
     'slot_id = the evidence row), ''assessment'' (an owner''s /assess row), '
     '''dedup_moved'' (372) or ''analysis'' (an analysis''s conclusion on a '
-    'hypothesis; slot_id = the analysis, 422). NULL for an unslotted row.';
+    'hypothesis; slot_id = the analysed experiment result, 422). NULL for '
+    'an unslotted row.';
 
 -- ===================================================================
 -- 2. THE PROMOTION'S BBA MOVE

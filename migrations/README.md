@@ -7003,7 +7003,8 @@ the commit that closes it. No block is open.
   unslotted key), and a promotion copied only the latest `hypothesis_assessment` row onto
   `research_validity`, leaving every other row on a frame no reader of a promoted hypothesis
   reads. Re-states 372's `mass_functions_slot_shape` with a fifth kind, `analysis` (`slot_id` =
-  the analysis), so each analysis is its own row; the other kinds and shape rules are 372's.
+  the analysed experiment result), so each analysed result is its own row and a re-analysis of
+  one result replaces its row; the other kinds and shape rules are 372's.
   Adds `epigraph_promote_hypothesis_bbas(claim) RETURNS bigint`, SECURITY DEFINER on
   `pg_catalog, pg_temp`, owned by `epigraph_maintenance`, EXECUTE for `epigraph_app` (and the
   maintenance role) only: the BBA twin of 345's factor move. It moves every row of the claim on

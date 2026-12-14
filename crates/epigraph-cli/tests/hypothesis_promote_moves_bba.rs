@@ -757,12 +757,15 @@ async fn cli_gate_ignores_a_scoped_analysis_that_analyzed_no_experiment(pool: Pg
     );
 }
 
-/// Backlog 4146768d: two `experiment analyze` runs by ONE agent on one active
-/// hypothesis are two rows on `hypothesis_assessment`, each on its analysis's
-/// own `analysis` slot, and both reach the hypothesis's cache. Under the
-/// agent's unslotted key the second analysis replaced the first.
+/// Backlog 4146768d: `experiment analyze` runs by ONE agent on two results of
+/// one active hypothesis are two rows on `hypothesis_assessment`, each on its
+/// result's own `analysis` slot, and both reach the hypothesis's cache. Under
+/// the agent's unslotted key the second analysis replaced the first. A
+/// re-analysis of the SECOND result replaces its row rather than adding a
+/// third that the fold would count as independent evidence (review of
+/// 4146768d: keyed on the fresh `analyses` row, it added one).
 #[sqlx::test(migrations = "../../migrations")]
-async fn cli_repeat_analyses_by_one_agent_are_each_their_own_row(pool: PgPool) {
+async fn cli_repeat_analyses_by_one_agent_are_one_row_per_result(pool: PgPool) {
     let (agent, _group) = fixture::seed_agent_with_group(&pool, "4146768d-cli-repeat").await;
     let claim = fixture::seed_public_claim(&pool, agent, "4146768d cli repeat analyses").await;
     let hyp_frame = binary_frame(&pool, "hypothesis_assessment").await;
@@ -776,6 +779,7 @@ async fn cli_repeat_analyses_by_one_agent_are_each_their_own_row(pool: PgPool) {
     .await
     .expect("mark the hypothesis active");
     let url = fixture::database_url_for(&pool).await;
+    let mut results = Vec::new();
     for _ in 0..2 {
         let experiment: Uuid = sqlx::query_scalar(
             "INSERT INTO experiments (hypothesis_id, created_by, status) \
@@ -798,6 +802,10 @@ async fn cli_repeat_analyses_by_one_agent_are_each_their_own_row(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .expect("seed result");
+        results.push(result);
+    }
+    // Result 1 once, result 2 twice.
+    for result in [results[0], results[1], results[1]] {
         let out = Command::new(env!("CARGO_BIN_EXE_experiment"))
             .args([
                 "analyze",
@@ -831,24 +839,20 @@ async fn cli_repeat_analyses_by_one_agent_are_each_their_own_row(pool: PgPool) {
     .fetch_all(&pool)
     .await
     .expect("read the analyses' BBAs");
-    assert_eq!(rows.len(), 2, "each analysis is its own row: {rows:?}");
-    let analyses: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT source_id FROM edges WHERE target_id = $1 AND relationship = 'provides_evidence' \
-          ORDER BY created_at",
-    )
-    .bind(claim)
-    .fetch_all(&pool)
-    .await
-    .expect("read the analyses");
+    assert_eq!(
+        rows.len(),
+        2,
+        "one row per analysed result, the repeat replaced its row: {rows:?}"
+    );
     assert_eq!(
         rows.iter()
             .map(|r| (r.0.as_deref(), r.1))
             .collect::<Vec<_>>(),
-        analyses
+        results
             .iter()
-            .map(|a| (Some("analysis"), Some(*a)))
+            .map(|r| (Some("analysis"), Some(*r)))
             .collect::<Vec<_>>(),
-        "each row is on its analysis's slot"
+        "each row is on its result's slot"
     );
     let cache_frame: Option<Uuid> =
         sqlx::query_scalar("SELECT belief_frame_id FROM claims WHERE id = $1")

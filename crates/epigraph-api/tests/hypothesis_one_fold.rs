@@ -106,6 +106,12 @@ async fn rows(pool: &PgPool, claim: Uuid, frame: Uuid) -> Vec<(Uuid, Option<Stri
 
 /// A completed experiment with a result, analysed through the real route.
 async fn analyze_new_result(pool: &PgPool, addr: SocketAddr, agent: Uuid, claim: Uuid) {
+    let (experiment, result) = seed_result(pool, agent, claim).await;
+    analyze(pool, addr, agent, experiment, result).await;
+}
+
+/// An experiment on `claim` with one result, not yet analysed.
+async fn seed_result(pool: &PgPool, agent: Uuid, claim: Uuid) -> (Uuid, Uuid) {
     let experiment: Uuid = sqlx::query_scalar(
         "INSERT INTO experiments (hypothesis_id, created_by, status) \
          VALUES ($1, $2, 'collecting') RETURNING id",
@@ -127,6 +133,12 @@ async fn analyze_new_result(pool: &PgPool, addr: SocketAddr, agent: Uuid, claim:
     .fetch_one(pool)
     .await
     .expect("seed result");
+    (experiment, result)
+}
+
+/// Analyse `result` of `experiment` through the real route (a supporting
+/// analysis), then mark the experiment complete.
+async fn analyze(pool: &PgPool, addr: SocketAddr, agent: Uuid, experiment: Uuid, result: Uuid) {
     let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
     let resp = reqwest::Client::new()
         .post(format!(
@@ -405,5 +417,86 @@ async fn two_analyses_and_a_supports_edge_are_one_fold_read_alike_by_every_reade
         (supported - after.belief).abs() < EPS,
         "status {supported} after promotion is the fold {}",
         after.belief
+    );
+}
+
+/// Analysing ONE result twice keeps ONE analysis row on the hypothesis, and
+/// the fold, the cache and the status read the same before and after the
+/// repeat. Keyed on the fresh `analyses` row (review of backlog 4146768d), a
+/// repeat added a second identical row that Dempster's rule counted as
+/// independent evidence, so one result could clear the promotion gate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn re_analysing_one_result_replaces_its_row_instead_of_counting_it_twice(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let pool = pool_opts
+        .connect_with(conn_opts.clone())
+        .await
+        .expect("seeding pool");
+    let hyp = ensure_frame(&pool, "hypothesis_assessment").await;
+    let _rv = ensure_frame(&pool, "research_validity").await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "4146768d-reanalyst").await;
+    let claim =
+        viewer_fixture::seed_group_claim(&pool, agent, group, "4146768d re-analysed hypothesis")
+            .await;
+    sqlx::query(
+        "UPDATE claims SET properties = properties || '{\"hypothesis_status\": \"active\"}' \
+         WHERE id = $1",
+    )
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("make it a hypothesis");
+    sqlx::query(
+        "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 0)",
+    )
+    .bind(claim)
+    .bind(hyp)
+    .execute(&pool)
+    .await
+    .expect("bind it to hypothesis_assessment");
+
+    let (addr, _shutdown, _state) = spawn_app(&conn_opts).await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+
+    let (experiment, result) = seed_result(&pool, agent, claim).await;
+    analyze(&pool, addr, agent, experiment, result).await;
+    let first = fold(&pool, &viewer, claim, hyp).await;
+    let (served_first, _) = served(&pool, &viewer, claim).await;
+
+    analyze(&pool, addr, agent, experiment, result).await;
+    let on_hyp = rows(&pool, claim, hyp).await;
+    assert_eq!(
+        on_hyp
+            .iter()
+            .filter(|(_, k)| k.as_deref() == Some("analysis"))
+            .count(),
+        1,
+        "a re-analysis of one result replaces its row: {on_hyp:?}"
+    );
+    let second = fold(&pool, &viewer, claim, hyp).await;
+    assert!(
+        (second.belief - first.belief).abs() < 1e-9,
+        "one result is counted once: fold Bel {} after the repeat, {} before",
+        second.belief,
+        first.belief
+    );
+    let (served_second, _) = served(&pool, &viewer, claim).await;
+    assert!(
+        (served_second - served_first).abs() < 1e-9 && (served_second - second.belief).abs() < 1e-9,
+        "get_belief serves the one fold: {served_second} (before {served_first}, fold {})",
+        second.belief
+    );
+    let st = get_status(addr, agent, claim).await;
+    let supported = st["belief"]["supported"].as_f64().expect("status belief");
+    assert!(
+        (supported - second.belief).abs() < 1e-9,
+        "status reads the one fold: {supported} vs {}",
+        second.belief
+    );
+    assert_eq!(
+        st["promotion"]["ready"], false,
+        "one result analysed twice does not clear the promotion gate: {st}"
     );
 }

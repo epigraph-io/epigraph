@@ -801,17 +801,20 @@ pub async fn analyze_result(
         .id;
 
     let masses_json = mass_result.mass_function.masses_to_json();
-    // Keyed on THIS analysis's slot (migration 422, backlog 4146768d): one
-    // row per analysis. Under the agent's unslotted key (267's NULLS NOT
-    // DISTINCT unique key) a second analysis by the same agent replaced the
-    // first, so only the last analysis ever reached the fold. The E3
-    // observation slot (backlog a9b886ca) replaces this key when it lands.
+    // Keyed on the analysed RESULT's slot (migration 422, backlog 4146768d):
+    // one row per (agent, result). Under the agent's unslotted key (267's
+    // NULLS NOT DISTINCT unique key) an analysis of a second result by the
+    // same agent replaced the first, so only the last result ever reached
+    // the fold. Keyed on the result, not on the fresh `analyses` row, a
+    // re-analysis of the SAME result replaces its row instead of adding a
+    // copy the fold would count as independent evidence. The E3 observation
+    // slot (backlog a9b886ca) replaces this key when it lands.
     epigraph_db::MassFunctionRepository::store_in_slot(
         &mut *tx,
         hypothesis_id,
         frame_id,
         Some(author),
-        epigraph_db::BbaSlot::Analysis(analysis_id.0),
+        epigraph_db::BbaSlot::Analysis(result_id),
         &masses_json,
         None,
         Some("error_derived"),
