@@ -7016,7 +7016,11 @@ the commit that closes it. No block is open.
   refused). Row security ENABLEd and FORCEd: read and insert on 077's edge predicate (owner and
   co-owner), update for maintenance and its definers only, 115's owner-delete rule and guard,
   126's refusal-only elevated arms. The revision-store columns the item also names (runs and
-  requests) are NOT in this file. Pinned by `epigraph-db/tests/provenance_log_tenancy.rs`.
+  requests) are NOT in this file. The API lists the table in its FORCE set and its boot check
+  requires 421's seven triggers once its stamp or follow function exists; every API provenance
+  writer records on a transaction stamped from the caller's viewer. Pinned by
+  `epigraph-db/tests/provenance_log_tenancy.rs` and
+  `epigraph-api/tests/tenancy_trigger_boot_refusal.rs`.
   Undo: `docs/runbooks/421-undo.sql` (roll the binary back first; run it before 405's undo).
   **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any
   deployed database.**
