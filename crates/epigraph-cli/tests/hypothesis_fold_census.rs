@@ -303,6 +303,16 @@ async fn the_binary_writes_jsonl_and_refuses_without_a_maintenance_dsn(pool: PgP
     let report: serde_json::Value = serde_json::from_slice(&ran.stdout).expect("summary JSON");
     assert_eq!(report["transaction_read_only"], true);
     assert_eq!(report["promote_collisions"]["count"], 1);
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(&out)
+            .expect("stat the findings")
+            .permissions(),
+    );
+    assert_eq!(
+        mode & 0o077,
+        0,
+        "the findings name private claim ids: owner-only, got {mode:o}"
+    );
     let text = std::fs::read_to_string(&out).expect("the findings");
     assert_eq!(text.lines().count(), 4);
     assert!(text.contains(&w.diverges.to_string()));

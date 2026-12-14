@@ -25,6 +25,7 @@
 
 use anyhow::{anyhow, bail, Context};
 use clap::Parser;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use epigraph_cli::hypothesis_fold_census::{
@@ -88,9 +89,13 @@ async fn main() -> anyhow::Result<()> {
     if dsn_source != epigraph_db::MaintenanceDsnSource::Configured {
         bail!(UNSET_MAINTENANCE_DSN);
     }
+    // New (an existing file is refused) and owner-only (0600, whatever the
+    // umask): every line names private claim ids and beliefs, read across
+    // every owner under bypass (as `decomposes_to_factor_sweep`'s manifests).
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(&cli.out)
         .with_context(|| format!("create {}", cli.out.display()))?;
     let result = census(&cli, file).await;
