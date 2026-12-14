@@ -8,8 +8,8 @@ comparable. CI's Python step is stdlib-only, so this module carries that one
 mode, with no dependency.
 
 Ported from NLTK's nltk/stem/porter.py (NLTK_EXTENSIONS mode only).
-NLTK is Copyright (C) 2001-2025 NLTK Project, licensed under the Apache
-License, Version 2.0. Algorithm: Porter, M. "An algorithm for suffix
+NLTK: Copyright (C) 2001-2026 NLTK Project (the copyright line of nltk 3.10.4),
+licensed under the Apache License, Version 2.0; NLTK ships no NOTICE file. Algorithm: Porter, M. "An algorithm for suffix
 stripping." Program 14.3 (1980): 130-137.
 
 tests/test_locomo_scoring.py pins it against outputs nltk 3.10.4 produced.
