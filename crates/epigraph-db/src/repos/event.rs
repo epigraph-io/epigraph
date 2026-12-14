@@ -32,10 +32,63 @@ pub struct EventRow {
 ///
 /// Neither form is commit-ordered: see [`EventRepository::publish_or_log_conn`]
 /// ("An event's `created_at` is NOT its visibility order").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The ONE codec both transports use (backlog 5dbfa597): `GET /api/v1/events`
+/// and MCP `list_events` take the cursor as the same two parts, check them
+/// with [`Self::from_parts`], and hand the next page's cursor back as
+/// [`Self::after`] of the last event served, serialised as
+/// `{"since": <RFC 3339>, "after_id": <uuid>}`. It is deliberately NOT an
+/// opaque token: a consumer that must not miss events re-reads an overlap
+/// window behind `since` (see `epigraph_api::routes::events::list_events`,
+/// "Cursor contract"), which it can only do while it can read `since`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct EventCursor {
     pub since: DateTime<Utc>,
     pub after_id: Option<Uuid>,
+}
+
+impl EventCursor {
+    /// Why [`Self::from_parts`] refuses `after_id` without `since`. Both
+    /// transports answer it as an input error with this text.
+    pub const AFTER_ID_WITHOUT_SINCE: &'static str =
+        "after_id is a tiebreaker for since and requires it";
+
+    /// How far, in seconds, a poller must re-read BEHIND its cursor (and
+    /// dedupe by event id) to catch events that became visible after it polled
+    /// but carry an earlier `created_at`: the cursor is not commit-ordered.
+    /// `epigraph_api::routes::events::EVENTS_SINCE_OVERLAP_SECS` is this value,
+    /// and its doc says why it is provisional.
+    pub const SINCE_OVERLAP_SECS: u64 = 300;
+
+    /// The cursor a request names, from its two wire parts: `None` without
+    /// `since` (no cursor: the newest events), `Err` for `after_id` without
+    /// `since`, which has no position to break a tie at.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::AFTER_ID_WITHOUT_SINCE`] when `after_id` is set and `since` is not.
+    pub fn from_parts(
+        since: Option<DateTime<Utc>>,
+        after_id: Option<Uuid>,
+    ) -> Result<Option<Self>, &'static str> {
+        match (since, after_id) {
+            (None, Some(_)) => Err(Self::AFTER_ID_WITHOUT_SINCE),
+            (None, None) => Ok(None),
+            (Some(since), after_id) => Ok(Some(Self { since, after_id })),
+        }
+    }
+
+    /// The strict cursor positioned AT an event: the page it starts returns
+    /// only events whose `(created_at, id)` is greater than this one's, so a
+    /// consumer that resumes from the last event it processed is served each
+    /// later event once.
+    #[must_use]
+    pub const fn after(created_at: DateTime<Utc>, id: Uuid) -> Self {
+        Self {
+            since: created_at,
+            after_id: Some(id),
+        }
+    }
 }
 
 pub struct EventRepository;
