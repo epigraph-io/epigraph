@@ -1021,7 +1021,9 @@ pub async fn mark_duplicate(
     };
 
     // Provenance: best-effort (.ok() swallow). content_hash is zero-bytes for mark_duplicate.
-    if let Ok(mut tx) = state.db_pool.begin().await {
+    // On the caller's stamped transaction: since migration 421 the row takes
+    // the claim's pair, and an unstamped session may record only a public one.
+    if let Ok(mut tx) = state.write_as(&viewer, "mark_duplicate_provenance").await {
         let _ = epigraph_db::ProvenanceRepository::append_conn(
             &mut tx,
             "claim",

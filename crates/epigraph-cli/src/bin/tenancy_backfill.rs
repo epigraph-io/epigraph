@@ -3153,6 +3153,22 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_claim_embedding_guard", 420),
     ("epigraph_retired_claim_has_no_embeddings", 420),
     ("epigraph_sealed_claim_has_no_embeddings", 420),
+    // 421 (backlog 95c3f4fc), a provenance row's tenancy. The record lookup
+    // reads the FORCEd `claims`, `evidence`, `reasoning_traces`, `frames`,
+    // `edges` and `agents` through `epigraph_definer_bypass()` (the owner).
+    // Under a non-member owner it does not find a record the writing session
+    // cannot read, so the stamp classifies that row an orphan and the INSERT
+    // policy refuses it: fail CLOSED (the route logs a warning and records
+    // nothing). The stamp calls the lookup, whose EXECUTE is revoked from
+    // PUBLIC, so under an owner without it every provenance INSERT is refused
+    // 42501 (loud). The follow re-stamps a re-tenanted record's rows, admitted
+    // by `provenance_log_maintenance_update`; under a non-member owner it
+    // matches no row and raises nothing: fail OPEN (quiet), the narrowed
+    // record's provenance keeps the old pair and stays readable to its old
+    // readers. Only the operator CLIs' `tables::RunsFollow` check notices.
+    ("epigraph_provenance_record_tenancy", 421),
+    ("epigraph_provenance_log_inherit_tenancy", 421),
+    ("epigraph_provenance_log_follow", 421),
     // 424 (backlog 510d3fe3), the attestor's read of the prompt frame stored
     // under a key it names. It reads the FORCEd `agent_prompt_blobs` through
     // `epigraph_definer_bypass()` (the owner). Under a non-member owner it
@@ -4951,6 +4967,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_mint_edge_factor",
         "public.epigraph_mint_edge_factor(public.edges)",
+        false,
+    ),
+    // 421: a provenance row's record lookup, called only from 421's stamp
+    // (EXECUTE revoked from PUBLIC); an app grant would let the request DSN
+    // read the pair of any record it can name, private or not.
+    (
+        "epigraph_provenance_record_tenancy",
+        "public.epigraph_provenance_record_tenancy(text, uuid)",
         false,
     ),
 ];
@@ -6892,6 +6916,9 @@ mod definer_register_tests {
         "epigraph_claim_embedding_guard",
         "epigraph_retired_claim_has_no_embeddings",
         "epigraph_sealed_claim_has_no_embeddings",
+        // 421: the provenance row's tenancy stamp and its per-kind follow.
+        "epigraph_provenance_log_inherit_tenancy",
+        "epigraph_provenance_log_follow",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each
