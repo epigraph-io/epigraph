@@ -1405,7 +1405,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Admin only (a live instance admin): link a document ingest's person author record to the registered human it is, so get_agent and find_agent show one person. Audited; writes no edge, claim or signature and grants no write right. Refusals: AIL01 not admin, AIL02 bad argument, AIL03 not such a record, AIL04 not a registered human, AIL05 two humans, AIL06 already linked. REST: POST /api/v1/admin/agents/:human_id/identity-links."
+        description = "Link a document ingest's person author record to the registered human it is, so get_agent and find_agent show one person. Admin only (a live instance admin). Audited; writes no edge, claim or signature and grants no write right. Refusals: AIL01 not admin, AIL02 bad argument, AIL03 not such a record, AIL04 not a registered human, AIL05 two humans, AIL06 already linked. REST: POST /api/v1/admin/agents/:human_id/identity-links."
     )]
     async fn link_agent_identity(
         &self,
@@ -1418,7 +1418,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Admin only: end a link_agent_identity link (audited; the row stays, the cards split, it may be re-linked). Refusals: AIL01 not admin, AIL02 bad argument, AIL07 no such link, AIL08 already unlinked. REST: DELETE /api/v1/admin/agents/:human_id/identity-links/:link_id."
+        description = "End a link_agent_identity link (audited; the row stays, the cards split, it may be re-linked). Admin only. Refusals: AIL01 not admin, AIL02 bad argument, AIL07 no such link, AIL08 already unlinked. REST: DELETE /api/v1/admin/agents/:human_id/identity-links/:link_id."
     )]
     async fn unlink_agent_identity(
         &self,
@@ -1613,7 +1613,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "The label-dedup index view. READ-ONLY. For up to 100 canonical claim ids, each canonical with every claim marked a duplicate of it (followed down a chain of marks): a marked duplicate leaves the index family yet keeps its own fields, so read a cluster's latest deadline or extra ids here. Only claims you can read are returned; an unreadable canonical is listed in missing. Each duplicate carries its agent_id. Like the plan, a duplicate whose author has another owner than the canonical's is left out and listed in foreign_duplicates_ignored (same_owner_only, default true; false returns every duplicate). max_claims caps the duplicates read (default and server cap 5000; truncated when hit)."
+        description = "List up to 100 canonical claims by id, each with every claim marked a duplicate of it (followed down a chain of marks): the label-dedup index view. READ-ONLY. A marked duplicate leaves the index family yet keeps its own fields, so read a cluster's latest deadline or extra ids here. Only claims you can read are returned; an unreadable canonical is listed in missing. Each duplicate carries its agent_id. Like the plan, a duplicate whose author has another owner than the canonical's is left out and listed in foreign_duplicates_ignored (same_owner_only, default true; false returns every duplicate). max_claims caps the duplicates read (default and server cap 5000; truncated when hit)."
     )]
     async fn label_dedup_index_view(
         &self,
@@ -1864,7 +1864,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "DEPRECATED: use get_provenance with shape=\"chain\"; refuses from 2027-01-31. \
+        description = "Get a claim's provenance as a chain. DEPRECATED: use get_provenance with shape=\"chain\"; refuses from 2027-01-31. \
                        Details: docs/architecture/mcp-tool-reference.md#get_provenance"
     )]
     async fn get_provenance_chain(
@@ -1923,7 +1923,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Consolidate 2..=20 claims in one of three explicit modes. mode=identity: the sources restate survivor_claim_id; every other source is marked its duplicate exactly as mark_duplicate does (same_as edge, belief inputs pooled, edges moved by the dedup cascade) and can be un-marked with unmark_duplicate; no claim is written, and merged_content and confidence are refused. mode=merge (rewrite is accepted as merge): ONE caller-synthesized claim is written, each source is retired with a forwarding pointer and supersedes lineage (properties.merge), and the sources' live edges move onto it through the audited administrative cascade; `cascade` says applied, deferred (recorded for replay) or failed. A merge carries no belief inputs over and has no un-mark. mode=abstract: ONE more general claim is written and linked to each source by a generalizes edge with moves_belief=false; nothing is retired or moved. merge and abstract need merged_content; the server never calls an LLM. Every mode is ALL-OR-NOTHING: on any error nothing is written, retired or marked, so a retry is safe. The new claim is authored by the calling agent. A source owned by a group you cannot write, or sources spanning two owner groups, is refused permanently (sometimes as INTERNAL_ERROR); do not retry it. After a merge or identity call, a repeat fails with 'source ... is not current', which means the first call landed. An identical merged_content you already hold is returned with already_existed=true. Details: docs/architecture/mcp-tool-reference.md#consolidate_claims"
+        description = "Combine 2..=20 claims in one of three explicit modes: identity marks restatements as duplicates of a survivor, merge replaces them with one synthesized claim, abstract adds one more general claim above them. mode=identity: the sources restate survivor_claim_id; every other source is marked its duplicate exactly as mark_duplicate does (same_as edge, belief inputs pooled, edges moved by the dedup cascade) and can be un-marked with unmark_duplicate; no claim is written, and merged_content and confidence are refused. mode=merge (rewrite is accepted as merge): ONE caller-synthesized claim is written, each source is retired with a forwarding pointer and supersedes lineage (properties.merge), and the sources' live edges move onto it through the audited administrative cascade; `cascade` says applied, deferred (recorded for replay) or failed. A merge carries no belief inputs over and has no un-mark. mode=abstract: ONE more general claim is written and linked to each source by a generalizes edge with moves_belief=false; nothing is retired or moved. merge and abstract need merged_content; the server never calls an LLM. Every mode is ALL-OR-NOTHING: on any error nothing is written, retired or marked, so a retry is safe. The new claim is authored by the calling agent. A source owned by a group you cannot write, or sources spanning two owner groups, is refused permanently (sometimes as INTERNAL_ERROR); do not retry it. After a merge or identity call, a repeat fails with 'source ... is not current', which means the first call landed. An identical merged_content you already hold is returned with already_existed=true. Details: docs/architecture/mcp-tool-reference.md#consolidate_claims"
     )]
     async fn consolidate_claims(
         &self,
@@ -2015,7 +2015,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "The document context of ONE claim, looked up by id: its paper, section, atoms, sibling paragraphs and epistemic edges, with belief fields. Returns {claim_id, context}, where context is exactly the block recall_with_context returns per hit (minus similarity). Use it when you already hold a claim id: searching for the claim's own text can return a near-duplicate instead, and never returns a claim that has no embedding. A claim that is absent or that you cannot read is reported as not found. Read-only; writes no recall audit row."
+        description = "Read the document context of ONE claim, looked up by id: its paper, section, atoms, sibling paragraphs and epistemic edges, with belief fields. Returns {claim_id, context}, where context is exactly the block recall_with_context returns per hit (minus similarity). Use it when you already hold a claim id: searching for the claim's own text can return a near-duplicate instead, and never returns a claim that has no embedding. A claim that is absent or that you cannot read is reported as not found. Read-only; writes no recall audit row."
     )]
     async fn claim_context(
         &self,
@@ -2069,7 +2069,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Phase 1 of the two-phase ingest flow. Ingests a DocumentExtraction with EMPTY atoms (e.g. output of structure_source): writes thesis, sections and paragraphs and ignores atoms. Returns new_paragraph_paths, the paths (e.g. 'sections[0].paragraphs[1]') of paragraphs NEW to this ingest, and paragraphs_deduped for the ones already there: atomize only the new paragraphs, then call ingest_document_inline with atoms for those paths. paragraphs_embedding_queued counts the nodes whose embedding was QUEUED (0 when this server has no embedding provider), not vectors stored (paragraphs_embedded is a deprecated alias). Idempotent PER DOCUMENT: structural nodes are keyed on (document title, structural path, text), so a re-run reuses this document's nodes; a different paper sharing a heading or boilerplate paragraph does NOT dedup against it. SYNCHRONOUS and all-or-nothing: the nodes are authored by the calling agent (your OAuth agent over HTTP; this server's agent on stdio) and owned by its personal group (its operator's when operator-linked); on any error, including a refusal because that agent cannot write the owning group, nothing is written and retrying is safe. It writes processed_by, so check_already_ingested is true from here on, before any atoms exist. Optional `labels` on the extraction go on every node this call writes, beside the doi: label; a node another author already wrote is reused and does not get them (converged_claims_caller_labels_withheld counts those; converged_claims_unlabelled counts reused nodes in groups you cannot write, which get no labels). source.authors[].agent_id names an existing agent, as in ingest_document_inline: give the SAME agent_id here and on the inline call, because a spine call without it attaches the name-derived author, which this server cannot replace afterwards. Details: docs/architecture/mcp-tool-reference.md#ingest_document_spine"
+        description = "Ingest the structure of a document (thesis, sections and paragraphs) from a DocumentExtraction with EMPTY atoms (e.g. output of structure_source), ignoring atoms: phase 1 of the two-phase ingest flow. Returns new_paragraph_paths, the paths (e.g. 'sections[0].paragraphs[1]') of paragraphs NEW to this ingest, and paragraphs_deduped for the ones already there: atomize only the new paragraphs, then call ingest_document_inline with atoms for those paths. paragraphs_embedding_queued counts the nodes whose embedding was QUEUED (0 when this server has no embedding provider), not vectors stored (paragraphs_embedded is a deprecated alias). Idempotent PER DOCUMENT: structural nodes are keyed on (document title, structural path, text), so a re-run reuses this document's nodes; a different paper sharing a heading or boilerplate paragraph does NOT dedup against it. SYNCHRONOUS and all-or-nothing: the nodes are authored by the calling agent (your OAuth agent over HTTP; this server's agent on stdio) and owned by its personal group (its operator's when operator-linked); on any error, including a refusal because that agent cannot write the owning group, nothing is written and retrying is safe. It writes processed_by, so check_already_ingested is true from here on, before any atoms exist. Optional `labels` on the extraction go on every node this call writes, beside the doi: label; a node another author already wrote is reused and does not get them (converged_claims_caller_labels_withheld counts those; converged_claims_unlabelled counts reused nodes in groups you cannot write, which get no labels). source.authors[].agent_id names an existing agent, as in ingest_document_inline: give the SAME agent_id here and on the inline call, because a spine call without it attaches the name-derived author, which this server cannot replace afterwards. Details: docs/architecture/mcp-tool-reference.md#ingest_document_spine"
     )]
     async fn ingest_document_spine(
         &self,
@@ -2146,7 +2146,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Up to 1000 link_epistemic edges per call under link_epistemic's rules. Every row is validated before any write. mode: per_edge (default) or all_or_nothing; dry_run rolls back. One belief recompute per target. Details: docs/architecture/mcp-tool-reference.md#batch_link_epistemic"
+        description = "Create up to 1000 link_epistemic edges in one call, under link_epistemic's rules. Every row is validated before any write. mode: per_edge (default) or all_or_nothing; dry_run rolls back. One belief recompute per target. Details: docs/architecture/mcp-tool-reference.md#batch_link_epistemic"
     )]
     async fn batch_link_epistemic(
         &self,
@@ -2476,7 +2476,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Multi-hop graph walk from a starting node of any entity type. BFS over outgoing edges with optional relationship filter and truth threshold. Each node reports node_type: 'claim' for a claim (with label, its authored truth_value, and belief_score: the effective Dempster-Shafer belief, the same value recall and recall_with_context report as belief_score, falling back to truth_value for a claim with no DS state), otherwise the type recorded on the edge that reached it ('paper', 'workflow', 'agent', ...), and 'unknown' only when no visible edge records one. The walk continues through non-claim nodes (e.g. paper -> asserts -> claim, workflow -> executes -> claim); min_truth filters claim nodes only, on belief_score. Edges are only those between returned nodes; edges_omitted counts the edges followed to nodes not returned (node limit reached or min_truth filtered), so a positive edges_omitted with limit nodes returned means the node limit clipped the walk: raise limit if it is below its maximum of 100, otherwise narrow the walk with relationship or max_depth (limit cannot exceed 100)."
+        description = "Walk the graph from a starting node of any entity type (multi-hop). BFS over outgoing edges with optional relationship filter and truth threshold. Each node reports node_type: 'claim' for a claim (with label, its authored truth_value, and belief_score: the effective Dempster-Shafer belief, the same value recall and recall_with_context report as belief_score, falling back to truth_value for a claim with no DS state), otherwise the type recorded on the edge that reached it ('paper', 'workflow', 'agent', ...), and 'unknown' only when no visible edge records one. The walk continues through non-claim nodes (e.g. paper -> asserts -> claim, workflow -> executes -> claim); min_truth filters claim nodes only, on belief_score. Edges are only those between returned nodes; edges_omitted counts the edges followed to nodes not returned (node limit reached or min_truth filtered), so a positive edges_omitted with limit nodes returned means the node limit clipped the walk: raise limit if it is below its maximum of 100, otherwise narrow the walk with relationship or max_depth (limit cannot exceed 100)."
     )]
     async fn traverse(
         &self,
@@ -2823,7 +2823,7 @@ impl EpiGraphMcpFull {
     // ── Embeddings (2 tools) ──
 
     #[tool(
-        description = "Aggregate claim count + similarity stats for the embedding ball around a free-text query. Mirrors POST /api/v1/embeddings/neighborhood-density. Returns n_claims, mean/median cosine similarity, a squashed sparsity score, and breakdowns by level + source_type. Defaults: radius=0.30 (cosine distance), max_sample=500 (clamped to [1, 5000]). Use this to detect dense regions that warrant theme sub-splitting and to drive the nightly theme-maintenance workflow."
+        description = "Measure how densely claims cluster around a free-text query: claim count + similarity stats for its embedding ball. Mirrors POST /api/v1/embeddings/neighborhood-density. Returns n_claims, mean/median cosine similarity, a squashed sparsity score, and breakdowns by level + source_type. Defaults: radius=0.30 (cosine distance), max_sample=500 (clamped to [1, 5000]). Use this to detect dense regions that warrant theme sub-splitting and to drive the nightly theme-maintenance workflow."
     )]
     async fn embedding_neighborhood_density(
         &self,
@@ -2855,7 +2855,7 @@ impl EpiGraphMcpFull {
     // ── Themes (2 read tools) ──
 
     #[tool(
-        description = "READ-ONLY paged inventory of the theme layer: for each theme its id, label, description, live member_count (COUNT(*) of the is_current claims assigned to it that YOU can read), derived centroid_dim (1536 / 3072 / null), created_at and updated_at. Only themes with at least one current member you can read are listed. Optional label_prefix filter (e.g. \"auto\" for the legacy auto-NN family). Defaults: limit=50 (clamped 1..=500), offset=0. Response carries total / returned / has_more under the SAME predicate (prefix and visibility), so a limit/offset walk terminates exactly. Clusters nothing, wipes nothing, writes nothing — use this to answer \"what topics does this graph cover\"."
+        description = "List the themes of the theme layer, page by page (READ-ONLY): for each theme its id, label, description, live member_count (COUNT(*) of the is_current claims assigned to it that YOU can read), derived centroid_dim (1536 / 3072 / null), created_at and updated_at. Only themes with at least one current member you can read are listed. Optional label_prefix filter (e.g. \"auto\" for the legacy auto-NN family). Defaults: limit=50 (clamped 1..=500), offset=0. Response carries total / returned / has_more under the SAME predicate (prefix and visibility), so a limit/offset walk terminates exactly. Clusters nothing, wipes nothing, writes nothing — use this to answer \"what topics does this graph cover\"."
     )]
     async fn list_themes(
         &self,
@@ -2868,7 +2868,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "READ-ONLY detail for ONE theme: its list_themes summary plus a page of member claim IDs (ids + truth_value + created_at — deliberately NOT content, so this is not a second unredacted content surface; resolve ids via get_claim, which redacts). Select with theme_id OR theme_label, never both; only themes with at least one current member you can read resolve. A malformed theme_id, an unknown or unreadable theme, a label matching nothing, and a label matching several themes are all REJECTED rather than silently widening the query (claim_themes has no UNIQUE(label) constraint). Members are ordered created_at ASC, id ASC — a total order, so a members_limit/members_offset walk yields each member exactly once. Defaults: members_limit=50 (max 500; 0 = summary only), members_offset=0. Response carries members_total / members_returned / members_has_more."
+        description = "Read the detail of ONE theme (READ-ONLY): its list_themes summary plus a page of member claim IDs (ids + truth_value + created_at — deliberately NOT content, so this is not a second unredacted content surface; resolve ids via get_claim, which redacts). Select with theme_id OR theme_label, never both; only themes with at least one current member you can read resolve. A malformed theme_id, an unknown or unreadable theme, a label matching nothing, and a label matching several themes are all REJECTED rather than silently widening the query (claim_themes has no UNIQUE(label) constraint). Members are ordered created_at ASC, id ASC — a total order, so a members_limit/members_offset walk yields each member exactly once. Defaults: members_limit=50 (max 500; 0 = summary only), members_offset=0. Response carries members_total / members_returned / members_has_more."
     )]
     async fn get_theme(
         &self,
