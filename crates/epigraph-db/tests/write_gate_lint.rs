@@ -216,6 +216,26 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
         "caller-supplied ids (the duplicate and its canonical); moved unchanged into \
          claim/dedup.rs, not a new write",
     ),
+    (
+        "claim.rs::deprecate_claim",
+        "caller-supplied id (the claim to retire or revive); moved unchanged into \
+         claim/retire.rs, not a new write",
+    ),
+    (
+        "claim.rs::deprecate_claim_if_current_by",
+        "caller-supplied id (the claim to retire or revive); moved unchanged into \
+         claim/retire.rs, not a new write",
+    ),
+    (
+        "claim.rs::retire_for_workflow_deprecation",
+        "caller-supplied id (the claim to retire or revive); moved unchanged into \
+         claim/retire.rs, not a new write",
+    ),
+    (
+        "claim.rs::revive_workflow_deprecation_retired",
+        "caller-supplied id (the claim to retire or revive); moved unchanged into \
+         claim/retire.rs, not a new write",
+    ),
     // ── derived-row writes keyed on a claim the caller named ────────────────
     // The row written is not the row the caller identified: these update a
     // belief/classification/mass row derived from a claim id. Gating them wants

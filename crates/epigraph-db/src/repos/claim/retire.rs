@@ -1,0 +1,806 @@
+//! `ClaimRepository`'s retire family: supersession (`supersede*` and the
+//! `_conn` edge migrations that follow a retired claim to its successor), the
+//! actor and tool a supersession records, and deprecation (`deprecate_claim*`
+//! and the workflow-deprecation retire and revive). The helpers shared with
+//! the dedup and consolidate paths (`migrate_superseded_edges`,
+//! `lock_repoint_destination`, `canonical_chain`) stay in `mod.rs`.
+
+use super::*;
+
+/// The agent that PERFORMS a supersession, and the write path it came through
+/// (backlog 73085534, operator ruling R-23).
+///
+/// The replacement keeps the documented contract: it inherits the retired
+/// claim's author (`claims.agent_id`) and owner. The acting agent is recorded
+/// as a graph relationship instead, the convention the workflow writes use for
+/// claims authored by someone other than the agent that called (#600,
+/// `epigraph_ingest_executor::record_caller_authorship`): one `AUTHORED` edge,
+/// `agent` -> `claim`, from `agent` to the replacement, with properties
+/// `{"tool": tool, "was_created": true}`, written in the act's own transaction,
+/// plus the act's reserved marker ([`SUPERSEDE_ACT_PROPERTY`]: `tool`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupersedeActor {
+    /// The acting agent (`agents.id`): the caller's agent over HTTP and MCP,
+    /// the named custodian on the operator CLI.
+    pub agent: Uuid,
+    /// The write path, recorded as the edge's `tool` property and its
+    /// [`SUPERSEDE_ACT_PROPERTY`] marker.
+    pub tool: SupersedeTool,
+}
+
+impl SupersedeActor {
+    /// `agent` acting through `tool`.
+    #[must_use]
+    pub const fn new(agent: Uuid, tool: SupersedeTool) -> Self {
+        Self { agent, tool }
+    }
+}
+
+/// The write paths a supersession comes through, spelled as its act's
+/// `AUTHORED` edge records them (`properties.tool`, and the reserved
+/// [`SUPERSEDE_ACT_PROPERTY`] marker).
+///
+/// A CLOSED set, because the marker's value is how the act's edge is told
+/// apart from every other `AUTHORED` edge on a claim (the #600 properties
+/// stay as they are beside it): the edge records who wrote THAT claim, so a later
+/// supersession's edge migration leaves it where it is
+/// ([`SUPERSEDE_ACT_TOOLS`] in `migrate_superseded_edges`), and the operator
+/// arming census reads it to attribute the successor to its actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupersedeTool {
+    /// HTTP `POST /api/v1/claims/:id/supersede` and MCP `supersede_claim`.
+    SupersedeClaim,
+    /// The operator CLI's `custodial-supersede`.
+    CustodialSupersede,
+}
+
+impl SupersedeTool {
+    /// Every write path, in declaration order.
+    pub const ALL: [Self; 2] = [Self::SupersedeClaim, Self::CustodialSupersede];
+
+    /// The `tool` property the act's edge carries.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SupersedeClaim => "supersede_claim",
+            Self::CustodialSupersede => "custodial-supersede",
+        }
+    }
+}
+
+impl ClaimRepository {
+    /// Supersede a claim with a corrected version in a single transaction.
+    ///
+    /// Creates a new claim linked to the old one via `supersedes`, and marks
+    /// the old claim `is_current = false`. Both operations are atomic.
+    ///
+    /// # Errors
+    /// - `DbError::NotFound` if the old claim doesn't exist
+    /// - `DbError::QueryFailed` if the old claim is already superseded or DB fails
+    ///
+    /// # Implementation Notes
+    /// The UPDATE that marks the old claim `is_current = false` also sets
+    /// `embedding = NULL` and `embedding_3072 = NULL` in the **same
+    /// statement**.  This is required by the CHECK constraint
+    /// `chk_deprecated_no_embedding` (migration 052), which fires
+    /// per-statement rather than per-transaction: splitting the assignments
+    /// across two UPDATE statements would violate the constraint between
+    /// statements.  Any future caller — REST handlers, CLI tools, tests
+    /// — must preserve this single-statement invariant.  See also
+    /// [`ClaimRepository::mark_duplicate`] which is subject to the same
+    /// constraint.
+    ///
+    /// # Edge migration policy (issue #398)
+    ///
+    /// Edges are re-pointed at the replacement in both directions, with one
+    /// exception: the WEAKENING relationships
+    /// ([`crate::repos::edge::WEAKENING_RELATIONSHIPS`] — `refutes`,
+    /// `contradicts`) do NOT migrate, in either direction. They stay on
+    /// `old_claim_id`.
+    ///
+    /// The rule follows from what an edge asserts. `A -refutes-> B` is a claim
+    /// about a *specific pair of contents*. Supersession replaces one of those
+    /// contents, so the relation has to be re-established, not assumed — and
+    /// the same reasoning already stated fifty lines below for `properties`
+    /// ("blanket copy would propagate the bug the supersede was meant to
+    /// correct") applies with more force here, because a migrated weakening
+    /// edge does not merely carry a stale value forward, it *suppresses the
+    /// correction*: [`ClaimRepository::dispute_batch`] reads exactly these two
+    /// relationships into `is_contested`, and `recall(exclude_contested: true)`
+    /// drops contested rows.
+    ///
+    /// Both directions are excluded because both were observed corrupting
+    /// production (issue #398):
+    ///
+    /// * **Incoming.** Refute the false claim, then correct it — the natural
+    ///   correction workflow — and the refutation lands on the correction. The
+    ///   fix arrives pre-refuted, by the very claim that motivated it.
+    /// * **Outgoing.** A claim holding two `contradicts` edges was superseded
+    ///   by a replacement that *retracted* those objections; the edges followed,
+    ///   recording the retraction as contesting the claims it declared correct.
+    ///   That instance was cleaned up by hand with `DELETE /api/v1/edges/:id`.
+    ///
+    /// Leaving an outgoing weakening edge on the superseded source is not a
+    /// leak, because `dispute_batch` joins `claims src ON … AND src.is_current`:
+    /// a retired contester stops counting automatically. The cost of the rule is
+    /// therefore bounded and one-directional — a supersession that merely
+    /// *sharpens* an existing refutation must re-file it via `link_epistemic`,
+    /// exactly as it must re-set `properties`. The cost of the opposite default
+    /// is unbounded and silent.
+    ///
+    /// Incoming STRENGTHENING edges still migrate, unchanged. They are the
+    /// mirror-image judgement call, but their failure mode is the loss of a
+    /// positive signal rather than the manufacture of a negative one, and
+    /// changing them is not this function's decision to make.
+    ///
+    /// ## Step lineages (backlog 8d3b4527)
+    ///
+    /// `evolve_step(supersedes)` is a supersession too: it records
+    /// `supersedes = parent`, and the request paths run the same administrative
+    /// cascade. When the old and new claims share a non-null `step_lineage_id`,
+    /// the migration also leaves `executes` (the workflow's FROZEN step; the
+    /// head is resolved through the lineage), the workflow's chain edges
+    /// `step_follows` / `phase_follows` in either direction (they link the
+    /// frozen steps `executes` names, which is the id set
+    /// `workflow_steps::ordered_steps` walks), `revises` in either direction
+    /// (the lineage's branch history, like `supersedes`) on the retired step.
+    /// A supersession made here writes no `step_lineage_id`, so the lineage
+    /// rule does not apply to it. The rule is read from the rows, because the
+    /// deferred replay knows nothing of the original caller.
+    ///
+    /// ## Agent authorship stays (ruling R-133)
+    ///
+    /// Every supersession, lineage or not, leaves agents' `asserts` /
+    /// `AUTHORED` edges ([`STEP_LINEAGE_AGENT_AUTHORSHIP_RELATIONSHIPS`]) and
+    /// any incoming edge carrying the act marker ([`SUPERSEDE_ACT_PROPERTY`])
+    /// on the retired claim: they record who stated or wrote THAT content, and the
+    /// successor (an evolve_step successor is written by its caller) is
+    /// content they never saw. The dedup and merge cascades apply the same
+    /// rule.
+    ///
+    /// ## Non-public steps keep their `executes` (OD-32)
+    ///
+    /// Whatever the lineage, a supersession of a claim whose `visibility` is
+    /// not `public` leaves `executes`
+    /// ([`NON_PUBLIC_FROZEN_RELATIONSHIPS`]) on the retired claim, in either
+    /// direction. That edge is how a frozen workflow generation names its
+    /// steps, and a pinned group-private generation is verified against it, so
+    /// a plain supersede (which writes no lineage) must not re-point it. The
+    /// dedup and merge cascades apply the same rule. The workflow keeps
+    /// executing the retired step until a new generation is published; the
+    /// chain edges `step_follows` / `phase_follows` still move as before
+    /// outside a step lineage. A public step's `executes` moves as before. The
+    /// rule is read from the old claim's row, so the deferred replay gives the
+    /// same result.
+    ///
+    /// ## Self-loop guards — deliberately unreachable
+    ///
+    /// Both statements also carry [`ClaimRepository::mark_duplicate`]'s
+    /// `source_id`/`target_id` self-loop guards, and unlike there they are
+    /// **defence in depth, not a live defect fix**. Issue #398 reports the
+    /// guards as missing; they are, but nothing can currently reach them:
+    ///
+    /// * `supersede` MINTS `new_uuid` in this transaction, so no pre-existing
+    ///   edge can already name it (the only one that does is the `supersedes`
+    ///   edge inserted above, excluded by `lower(relationship) <> 'supersedes'`).
+    ///   Contrast `mark_duplicate`, whose canonical claim pre-exists and
+    ///   routinely already has edges — there the guards are load-bearing.
+    /// * The remaining shape — a pre-existing `old -rel-> old` self-edge that
+    ///   the two statements would compose into `new -rel-> new` — cannot be
+    ///   stored at all: `edges_no_self_loop`
+    ///   (`CHECK (source_id <> target_id OR source_type <> target_type)`,
+    ///   migration 001) rejects claim→claim self-edges on insert.
+    ///
+    /// They are kept anyway because the schema CHECK's failure mode is worse
+    /// than the guards': were a future migration to relax it, an ungarded
+    /// UPDATE that produced a self-loop would abort the whole transaction and
+    /// turn a bad edge into a failed supersession. The guard degrades that to
+    /// "this one edge does not migrate". There is no test pinning them, because
+    /// the precondition cannot be constructed through the schema.
+    #[instrument(skip(pool))]
+    pub async fn supersede(
+        pool: &PgPool,
+        old_claim_id: ClaimId,
+        new_content: &str,
+        new_truth: TruthValue,
+        reason: &str,
+        actor: SupersedeActor,
+    ) -> Result<(Uuid, Uuid), DbError> {
+        let mut tx = pool.begin().await?;
+        let ids =
+            Self::supersede_conn(&mut tx, old_claim_id, new_content, new_truth, reason, actor)
+                .await?;
+        tx.commit().await?;
+        Ok(ids)
+    }
+
+    /// [`Self::supersede`] on a connection the CALLER owns, so it can run inside
+    /// a viewer-stamped transaction (`ScopedPool::begin_as`) and commit with
+    /// whatever else that transaction writes.
+    ///
+    /// Every statement is an `UPDATE`/`INSERT` on `claims` or `edges`, so
+    /// migration 077's `*_tenancy` `WITH CHECK` governs each one. On an
+    /// unstamped session the writable set is `{}` and the first UPDATE is
+    /// refused with `42501` on a schema without the orphan `*_privacy` policies.
+    /// Stamped, the database admits exactly the supersessions the stamp's
+    /// writable set covers. The caller must run this in a transaction: it issues
+    /// several statements that must land together, and it does not begin one.
+    ///
+    /// # Migration 117: a PRIVILEGED session only
+    ///
+    /// The edge migration re-points edges whatever their owner: an incoming
+    /// edge is its SOURCE's writer's assertion, not the superseder's. Since 117
+    /// a non-privileged session's UPDATE of an edge it does not own matches no
+    /// row, so on such a session this would retire the claim and silently
+    /// leave other writers' edges on it. It therefore refuses a non-privileged
+    /// session outright. A request path runs [`Self::supersede_act_conn`] on
+    /// the caller's stamped transaction and [`Self::migrate_superseded_edges_conn`]
+    /// on the maintenance connection (`epigraph_engine::admin_cascade`).
+    ///
+    /// # Errors
+    /// As [`Self::supersede`]: `DbError::NotFound` for a missing (or, on a
+    /// filtered session, invisible) claim, `DbError::QueryFailed` for an
+    /// already-superseded one or any refused statement, `DbError::InvalidData`
+    /// on a non-privileged session.
+    pub async fn supersede_conn(
+        conn: &mut sqlx::PgConnection,
+        old_claim_id: ClaimId,
+        new_content: &str,
+        new_truth: TruthValue,
+        reason: &str,
+        actor: SupersedeActor,
+    ) -> Result<(Uuid, Uuid), DbError> {
+        require_privileged_session(
+            &mut *conn,
+            "supersede_conn (its edge migration re-points other writers' edges)",
+        )
+        .await?;
+        // Unsigned: the privileged one-transaction form has no request
+        // transport whose key could attest the act's edges (its callers are the
+        // pool form and maintenance fixtures). A request path signs through
+        // `supersede_act_conn` with its own key.
+        let (new_uuid, old_uuid) = Self::supersede_act_conn(
+            &mut *conn,
+            None,
+            old_claim_id,
+            new_content,
+            new_truth,
+            reason,
+            actor,
+        )
+        .await?;
+        migrate_superseded_edges(&mut *conn, old_uuid, &[new_uuid]).await?;
+        Ok((new_uuid, old_uuid))
+    }
+
+    /// The supersession's own act, and nothing else: retire `old_claim_id`,
+    /// insert its replacement and the `supersedes` edge between them, and
+    /// record `actor` as the replacement's `AUTHORED` edge (the replacement
+    /// itself keeps the retired claim's author; see [`SupersedeActor`]).
+    /// Returns `(new_id, old_id)`.
+    ///
+    /// Every row it writes is a row the superseder authors (its own claim, the
+    /// replacement, which inherits the old claim's tenancy, and the edge
+    /// between the two), so it runs on the CALLER's stamped transaction and
+    /// the database decides write authority exactly as before. It does NOT
+    /// migrate the old claim's other edges: those belong to whoever asserted
+    /// them, and moving them is the administrative cascade's job
+    /// ([`Self::migrate_superseded_edges_conn`], migration 117). The caller
+    /// must run this in a transaction.
+    ///
+    /// The act's two edges (`supersedes` and the actor's `AUTHORED`) are
+    /// attested at INSERT by `key` (backlog `dae795f8`): the request
+    /// transport's own key (the MCP server's, the API's), never the
+    /// actor's. With `key = None` they are written unsigned (an operator CLI
+    /// with no entity signer).
+    ///
+    /// # Errors
+    /// As [`Self::supersede_conn`], without its privilege requirement, and
+    /// `DbError::InvalidData` if a stored edge cannot be attested.
+    pub async fn supersede_act_conn(
+        conn: &mut sqlx::PgConnection,
+        key: Option<EdgeSigningKey<'_>>,
+        old_claim_id: ClaimId,
+        new_content: &str,
+        new_truth: TruthValue,
+        reason: &str,
+        actor: SupersedeActor,
+    ) -> Result<(Uuid, Uuid), DbError> {
+        let old_uuid: Uuid = old_claim_id.into();
+        let new_uuid = Uuid::new_v4();
+        let content_hash = ContentHasher::hash(new_content.as_bytes());
+        let new_truth_val = new_truth.value();
+
+        // Retire the old claim and read what the replacement inherits in ONE
+        // statement. `AND is_current` is what makes two concurrent
+        // supersessions of one claim mutually exclusive: under READ COMMITTED
+        // the second blocks on the first's row lock, re-evaluates the WHERE
+        // once the first commits, and matches nothing. A separate unlocked
+        // `SELECT is_current` followed by `UPDATE … WHERE id = $1` let both
+        // pass and insert two current successors.
+        //
+        // Both embedding columns are nulled in this same statement: the CHECK
+        // constraint `chk_deprecated_no_embedding` (migration 052) fires
+        // per-statement, not per-transaction, so a two-step update would
+        // violate it between statements.
+        //
+        // Labels are carried so that downstream consumers that filter by
+        // labels (e.g. find_workflow's `labels @> ['workflow']` predicate) do
+        // not silently lose the replacement. Properties are NOT carried
+        // forward: if the supersession is fixing something that lived in
+        // `properties` (e.g. a stale `confidence_source`), blanket copy would
+        // propagate the bug the supersede was meant to correct. Callers that
+        // want to preserve specific properties on the new claim should set
+        // them via a follow-up `patch_claim`.
+        //
+        // The typed retirement record (`retired_kind = 'revision'`, who and
+        // when) lands in this same statement; `retired_into` waits for the
+        // successor's INSERT below, because migration 398's guard refuses a
+        // pointer at a claim the session cannot see, and the successor does
+        // not exist yet.
+        let retire_sql = format!(
+            "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
+             {record}, updated_at = NOW() WHERE id = $1 AND is_current \
+             RETURNING agent_id, COALESCE(labels, ARRAY[]::text[])",
+            record = retirement_record_set_sql("$2", "NULL", "$3"),
+        );
+        let retired: Option<(Uuid, Vec<String>)> = sqlx::query_as(&retire_sql)
+            .bind(old_uuid)
+            .bind(RETIRED_KIND_REVISION)
+            .bind(actor.agent)
+            .fetch_optional(&mut *conn)
+            .await?;
+
+        let (agent_id, mut old_labels) = match retired {
+            Some(r) => r,
+            None => {
+                // Nothing retired: tell a missing claim from a retired one, the
+                // two refusals this function has always distinguished.
+                let is_current: Option<bool> = sqlx::query_scalar(
+                    r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read classifies the refusal of the mutation it guards, not a disclosure to a caller.
+                     SELECT COALESCE(is_current, true) FROM claims WHERE id = $1"#,
+                )
+                .bind(old_uuid)
+                .fetch_optional(&mut *conn)
+                .await?;
+                return Err(match is_current {
+                    None => DbError::NotFound {
+                        entity: "Claim".to_string(),
+                        id: old_uuid,
+                    },
+                    // State: the claim was retired before this request.
+                    Some(false) => DbError::Refused {
+                        kind: crate::RefusalKind::State,
+                        message: format!("Claim {} has already been superseded", old_uuid),
+                    },
+                    // Visible and current, yet the UPDATE matched no row: the
+                    // session may read it but not retire it (an UPDATE policy
+                    // whose USING hides the row, e.g. an elevated session's
+                    // `claims_elevated_no_update`). Refuse rather than insert
+                    // a successor next to a still-current claim; both
+                    // transports map `WriteRefused` to a denial (HTTP 403,
+                    // MCP INVALID_REQUEST).
+                    Some(true) => DbError::WriteRefused {
+                        entity: "Claim".to_string(),
+                        id: old_uuid,
+                        action: "supersede".to_string(),
+                    },
+                });
+            }
+        };
+        // Per-submission review flags describe the OLD content, not the
+        // replacement's, so they do not carry (see `NON_CARRIED_LABELS`).
+        old_labels.retain(|l| !NON_CARRIED_LABELS.contains(&l.as_str()));
+
+        // Insert new claim with supersedes link, carrying forward only labels
+        // from the old row. Embeddings are intentionally NOT copied: the new
+        // claim's content differs and any stale vector would mislead semantic
+        // search. Properties are NOT copied either (see above) — callers must
+        // re-set them explicitly if needed.
+        sqlx::query(
+            "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, \
+                                 supersedes, is_current, labels, \
+                                 created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, true, $7, NOW(), NOW())",
+        )
+        .bind(new_uuid)
+        .bind(new_content)
+        .bind(content_hash.as_slice())
+        .bind(new_truth_val)
+        .bind(agent_id)
+        .bind(old_uuid)
+        .bind(&old_labels)
+        .execute(&mut *conn)
+        .await?;
+        let pointed = sqlx::query(
+            "UPDATE claims SET retired_into = $2 \
+              WHERE id = $1 AND NOT is_current AND retired_kind = $3 AND retired_into IS NULL",
+        )
+        .bind(old_uuid)
+        .bind(new_uuid)
+        .bind(RETIRED_KIND_REVISION)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        revision_pointed(pointed, old_uuid)?;
+
+        // Insert supersedes edge for graph traversal. Signed at INSERT when
+        // the caller passes its key; the edge then carries the writer's clock,
+        // not the transaction's `NOW()`.
+        crate::repos::edge::EdgeRepository::create_signed_conn(
+            &mut *conn,
+            key,
+            new_uuid,
+            "claim",
+            old_uuid,
+            "claim",
+            "supersedes",
+            Some(serde_json::json!({ "reason": reason })),
+            None,
+            None,
+        )
+        .await?;
+
+        // The acting agent (backlog 73085534, ruling R-23): the replacement
+        // above is authored as the RETIRED claim's author, so without this
+        // edge the agent that restated it appears nowhere in the graph. The
+        // #600 convention, spelled as
+        // `epigraph_ingest_executor::record_caller_authorship` writes it (that
+        // crate depends on this one, so the call is the repo function it
+        // uses), plus the reserved `SUPERSEDE_ACT_PROPERTY` marker that tells
+        // this edge apart from any other `AUTHORED` edge. Tenancy comes from the endpoints (`epigraph_edges_tenancy`).
+        // A failure is an error: the act rolls back rather than land a
+        // successor with no record of who wrote it.
+        // The act declares itself to migration 399's guard
+        // (`SUPERSEDE_ACT_SETTING`) for this INSERT alone, inside a savepoint
+        // of its own: an error rolls the declaration back with it, and it is
+        // cleared before the savepoint is released, so no other write of the
+        // caller's transaction can carry the key.
+        {
+            use sqlx::Acquire;
+            let mut sp = conn.begin().await?;
+            declare_supersede_act(&mut sp, true).await?;
+            crate::repos::edge::EdgeRepository::create_if_not_exists_signed_conn(
+                &mut sp,
+                key,
+                actor.agent,
+                "agent",
+                new_uuid,
+                "claim",
+                "AUTHORED",
+                Some(serde_json::json!({
+                    "tool": actor.tool.as_str(),
+                    "was_created": true,
+                    SUPERSEDE_ACT_PROPERTY: actor.tool.as_str(),
+                })),
+                None,
+                None,
+            )
+            .await?;
+            declare_supersede_act(&mut sp, false).await?;
+            sp.commit().await?;
+        }
+
+        Ok((new_uuid, old_uuid))
+    }
+
+    /// The supersession's edge migration, as the administrative cascade runs it
+    /// after the caller's [`Self::supersede_act_conn`] committed.
+    ///
+    /// Re-verifies the committed act first (`new_id` supersedes `old_id`, and
+    /// `old_id` is retired), so it acts only on a supersession that happened,
+    /// and it is idempotent: a second run finds no edge left on `old_id` to
+    /// move. That makes it the replay of a deferred cascade too. Runs in its
+    /// own transaction (a SAVEPOINT when the connection is already in one).
+    ///
+    /// # Errors
+    /// `DbError::InvalidData` on a non-privileged session, or when the claims
+    /// do not record `new_id` superseding a retired `old_id`;
+    /// `DbError::QueryFailed` on any failed statement.
+    pub async fn migrate_superseded_edges_conn(
+        conn: &mut sqlx::PgConnection,
+        old_id: Uuid,
+        new_id: Uuid,
+    ) -> Result<SupersedeEdgeMigration, DbError> {
+        use sqlx::Acquire;
+        require_privileged_session(
+            &mut *conn,
+            "migrate_superseded_edges_conn (it re-points other writers' edges)",
+        )
+        .await?;
+        let mut tx = conn.begin().await?;
+        let recorded: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+            r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read verifies the act the mutation follows.
+            SELECT n.supersedes, COALESCE(o.is_current, true)
+              FROM claims n LEFT JOIN claims o ON o.id = $2
+             WHERE n.id = $1"#,
+        )
+        .bind(new_id)
+        .bind(old_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match recorded {
+            Some((Some(sup), false)) if sup == old_id => {}
+            _ => {
+                return Err(DbError::InvalidData {
+                    reason: format!(
+                        "claim {new_id} does not supersede a retired claim {old_id}; \
+                         refusing to migrate its edges"
+                    ),
+                })
+            }
+        }
+        let migration = migrate_superseded_edges(&mut tx, old_id, &[new_id]).await?;
+        tx.commit().await?;
+        Ok(migration)
+    }
+
+    /// [`Self::migrate_superseded_edges_conn`] for the administrative cascade
+    /// (`epigraph_engine::admin_cascade::apply_after_supersede`, live and
+    /// replayed): the edges move onto the CURRENT head of the supersedes chain
+    /// that starts at `new_id`, not onto `new_id` itself. Returns the migration
+    /// and that chain: `new_id`, then each claim that replaced it in turn,
+    /// ending with the head (`[new_id]` while `new_id` is current).
+    ///
+    /// A deferred cascade can be replayed after its recorded successor was
+    /// itself superseded (a group writer revising a group-owned custodial
+    /// successor before the replay, or a failed deferral overtaken): moved onto
+    /// the retired successor, the predecessor's edges would stay on a claim
+    /// that traversal and belief from the live head never reach (backlog
+    /// 6a670eab). The chain is read through `viewer` (the maintenance
+    /// session's bypass viewer) by the un-mark's own walk, with every claim of
+    /// it held `FOR SHARE` until this transaction ends, so the head cannot be
+    /// retired while the edges move onto it. Refused, with nothing moved, when
+    /// there is no single current head: a claim of the chain was marked a
+    /// duplicate, retired with no replacement, or replaced twice.
+    ///
+    /// # Errors
+    /// As [`Self::migrate_superseded_edges_conn`], and `DbError::InvalidData`
+    /// when the chain has no single current head.
+    pub async fn migrate_superseded_edges_to_head_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        old_id: Uuid,
+        new_id: Uuid,
+    ) -> Result<(SupersedeEdgeMigration, Vec<Uuid>), DbError> {
+        use sqlx::Acquire;
+        require_privileged_session(
+            &mut *conn,
+            "migrate_superseded_edges_to_head_conn (it re-points other writers' edges)",
+        )
+        .await?;
+        let mut tx = conn.begin().await?;
+        // The act's verification, as `migrate_superseded_edges_conn` reads it,
+        // through `viewer` like the chain walk below (the bypass viewer's
+        // fragments are empty).
+        let sql = viewer.splice(
+            "SELECT n.supersedes, COALESCE(o.is_current, true) \
+               FROM claims n LEFT JOIN claims o ON o.id = $2 /* {VISIBILITY:o} */ \
+              WHERE n.id = $1 /* {VISIBILITY:n} */",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, (Option<Uuid>, bool)>(&sql)
+            .bind(new_id)
+            .bind(old_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        match q.fetch_optional(&mut *tx).await? {
+            Some((Some(sup), false)) if sup == old_id => {}
+            _ => {
+                return Err(DbError::InvalidData {
+                    reason: format!(
+                        "claim {new_id} does not supersede a retired claim {old_id}; \
+                         refusing to migrate its edges"
+                    ),
+                })
+            }
+        }
+        let chain = match canonical_chain(&mut tx, viewer, new_id, ChainLock::ForShare).await? {
+            Ok(chain) => chain,
+            Err(why) => {
+                return Err(DbError::InvalidData {
+                    reason: format!(
+                        "claim {old_id} was replaced by {new_id}, whose supersedes chain has \
+                         no single current head ({why}); refusing to migrate its edges"
+                    ),
+                })
+            }
+        };
+        let migration = migrate_superseded_edges(&mut tx, old_id, &chain).await?;
+        tx.commit().await?;
+        Ok((migration, chain))
+    }
+
+    /// Deprecate a single claim: drop its truth to the 0.05 sentinel, flip
+    /// `is_current = false`, and NULL its `embedding` and `embedding_3072` in
+    /// one statement.
+    ///
+    /// This is the canonical deprecation primitive for workflow claims. It is
+    /// the THIRD `is_current = false` cleanup path (alongside `supersede` and
+    /// `mark_duplicate`); per CLAUDE.md "Embedding policy → Cleanup paths",
+    /// any path flipping `is_current = false` MUST null both embedding
+    /// columns in the same statement so the row drops out of semantic recall
+    /// and does not inflate the `stale_present` audit count.
+    ///
+    /// Returns the number of rows affected (0 when `id` does not exist).
+    /// Idempotent: re-running on an already-deprecated claim is a no-op flip
+    /// plus a no-op NULL — safe to call twice (used as the post-deploy
+    /// remediation path for claims deprecated by the pre-fix binary).
+    ///
+    /// Uses the runtime `sqlx::query` (string) form — NOT the compile-time
+    /// `query!` macro — to match the existing deprecation call-sites and to
+    /// avoid touching `.sqlx/` (no `cargo sqlx prepare` required).
+    ///
+    /// # Errors
+    /// Returns `DbError` if the database query fails.
+    /// # The executor is generic, and that is what makes this table writable
+    ///
+    /// This is an `UPDATE claims`, so migration 077's `claims_tenancy`
+    /// `WITH CHECK (owner_group_id = ANY(epigraph_writable_groups()))` governs
+    /// it, and an unstamped application session's writable set is `{}` — the
+    /// UPDATE is refused with `42501`. Only a `ScopedPool::begin_as` connection
+    /// can satisfy it, and that is a transaction rather than a pool. `&PgPool`
+    /// and `&mut PgConnection` both satisfy [`sqlx::PgExecutor`], so existing
+    /// pool-taking callers compile unchanged.
+    pub async fn deprecate_claim<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: ClaimId,
+    ) -> Result<u64, DbError> {
+        let uuid: Uuid = id.into();
+        // The typed retirement record (a withdrawal: no successor) is written
+        // only on a row this call retires; a row already retired keeps its own.
+        let sql = format!(
+            "UPDATE claims \
+             SET truth_value = 0.05, is_current = false, embedding = NULL, \
+                 embedding_3072 = NULL, {record}, updated_at = NOW() \
+             WHERE id = $1",
+            record = retirement_record_set_sql("$2", "NULL", "NULL"),
+        );
+        let result = sqlx::query(&sql)
+            .bind(uuid)
+            .bind(RETIRED_KIND_WITHDRAWAL)
+            .execute(executor)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// [`Self::deprecate_claim`] (same `SET` list, so both ANN columns are
+    /// nulled in the same statement, CLAUDE.md "Cleanup paths"), restricted to
+    /// a row that is still current, so `rows_affected` means "this call retired
+    /// it". `deprecate_workflow` reports only claims whose state changed
+    /// (U017; backlog fe874d2a): a re-run must report nothing. Its flat
+    /// (claim-id) path calls this; the hierarchical path calls
+    /// [`Self::retire_for_workflow_deprecation`], which also marks the
+    /// retirement for a later revival.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the statement fails, including a `42501` refusal
+    /// by `claims_tenancy`'s `WITH CHECK` on a session that may not write it.
+    pub async fn deprecate_claim_if_current<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: ClaimId,
+    ) -> Result<u64, DbError> {
+        Self::deprecate_claim_if_current_by(executor, id, None).await
+    }
+
+    /// [`Self::deprecate_claim_if_current`] naming the agent the retirement
+    /// is recorded as made by (`retired_by`) on a PRIVILEGED session, which
+    /// migration 398's guard does not stamp: an operator verb on the
+    /// maintenance connection passes its operator. On an application session
+    /// the guard records the session principal whatever this names.
+    ///
+    /// # Errors
+    /// As [`Self::deprecate_claim_if_current`].
+    pub async fn deprecate_claim_if_current_by<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: ClaimId,
+        actor: Option<Uuid>,
+    ) -> Result<u64, DbError> {
+        let uuid: Uuid = id.into();
+        let sql = format!(
+            "UPDATE claims \
+             SET truth_value = 0.05, is_current = false, embedding = NULL, \
+                 embedding_3072 = NULL, {record}, updated_at = NOW() \
+             WHERE id = $1 AND is_current",
+            record = retirement_record_set_sql("$2", "NULL", "$3"),
+        );
+        let result = sqlx::query(&sql)
+            .bind(uuid)
+            .bind(RETIRED_KIND_WITHDRAWAL)
+            .bind(actor)
+            .execute(executor)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// The `properties` key [`Self::retire_for_workflow_deprecation`] writes
+    /// and [`Self::revive_workflow_deprecation_retired`] reads and removes.
+    pub const WORKFLOW_DEPRECATION_RETIRED_KEY: &'static str = "workflow_deprecation_retired";
+
+    /// [`Self::deprecate_claim_if_current`] for a hierarchical workflow's
+    /// deprecation, which also MARKS the retirement: `properties` gains
+    /// [`Self::WORKFLOW_DEPRECATION_RETIRED_KEY`] holding the truth value the
+    /// claim had, so a later generation (or `add_step`) that reuses the claim's
+    /// exact text can tell this retirement apart from an `evolve_step`
+    /// supersede (which also sets `is_current = false`, on purpose, with no
+    /// marker) and revive it (backlog 1767f2ae).
+    ///
+    /// # Errors
+    /// As [`Self::deprecate_claim_if_current`].
+    pub async fn retire_for_workflow_deprecation<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: ClaimId,
+    ) -> Result<u64, DbError> {
+        let uuid: Uuid = id.into();
+        let sql = format!(
+            "UPDATE claims \
+             SET truth_value = 0.05, is_current = false, embedding = NULL, \
+                 embedding_3072 = NULL, {record}, updated_at = NOW(), \
+                 properties = COALESCE(properties, '{{}}'::jsonb) \
+                     || jsonb_build_object($2::text, \
+                                           jsonb_build_object('truth_value', truth_value)) \
+             WHERE id = $1 AND is_current",
+            record = retirement_record_set_sql("$3", "NULL", "NULL"),
+        );
+        let result = sqlx::query(&sql)
+            .bind(uuid)
+            .bind(Self::WORKFLOW_DEPRECATION_RETIRED_KEY)
+            .bind(RETIRED_KIND_WITHDRAWAL)
+            .execute(executor)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Undo [`Self::retire_for_workflow_deprecation`] for a claim a live
+    /// workflow is about to execute again: `is_current = true`, the recorded
+    /// truth value back, the marker removed. `true` when this call revived it.
+    ///
+    /// Only a MARKED, non-current claim that names no claim it was retired
+    /// into (its own `supersedes` is NULL) and has no successor (no claim
+    /// `supersedes` it) is revived, so a claim an `evolve_step` superseded,
+    /// one a later `mark_duplicate` or consolidation folded into another claim
+    /// (both write the target into the retired row's own `supersedes`, and
+    /// leave the marker in place), or one retired by any other path, stays
+    /// retired. The vectors were nulled at retirement; the caller re-embeds
+    /// the revived claim.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the statement fails, including a `42501` refusal
+    /// by `claims_tenancy`'s `WITH CHECK` on a session that may not write it.
+    pub async fn revive_workflow_deprecation_retired<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE claims c \
+             SET is_current = true, \
+                 truth_value = (c.properties -> $2::text ->> 'truth_value')::float8, \
+                 properties = c.properties - $2::text, \
+                 retired_kind = NULL, retired_into = NULL, retired_at = NULL, \
+                 retired_by = NULL, \
+                 updated_at = NOW() \
+             WHERE c.id = $1 AND NOT c.is_current AND c.supersedes IS NULL \
+               AND (c.properties -> $2::text ->> 'truth_value') IS NOT NULL \
+               AND NOT EXISTS (SELECT 1 FROM claims s WHERE s.supersedes = c.id)",
+        )
+        .bind(id)
+        .bind(Self::WORKFLOW_DEPRECATION_RETIRED_KEY)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+}
+
+/// Declare [`SUPERSEDE_ACT_SETTING`] on `conn`'s transaction (`on`) or clear
+/// it. Only the supersede act's act-edge INSERT
+/// ([`ClaimRepository::supersede_act_conn`]) calls it, inside a savepoint of
+/// its own.
+async fn declare_supersede_act(conn: &mut sqlx::PgConnection, on: bool) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+        .bind(SUPERSEDE_ACT_SETTING)
+        .bind(if on { "on" } else { "" })
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
