@@ -265,8 +265,10 @@ pub async fn run(
     o: &Options,
     out: &mut impl Write,
 ) -> anyhow::Result<Report> {
-    // SPEC §10.8 `wave_at`: the database clock, in its own statement, before
-    // the run's first write.
+    // `wave_at` (`belief_cache::WaveRecord::at`): one value for the whole
+    // run, read from the database clock in its own statement before the
+    // transaction opens, so it precedes every timestamp the run's writes
+    // stamp and a restore can compare `edges.created_at` against it.
     let wave_at: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
         .fetch_one(&mut *conn)
         .await?;
