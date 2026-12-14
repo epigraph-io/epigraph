@@ -16,7 +16,9 @@
 //!   `AID11`, writing nothing;
 //! * an unmarked document (a writer that does not reconcile) keeps today's
 //!   behaviour, the stored frame wins, but the conflict is recorded as one
-//!   `agent.prompt_frame_conflict` security event;
+//!   `agent.identity_prompt_frame_conflict` security event, once per identity,
+//!   group folder and set of conflicting frames, in a family only a definer
+//!   can write;
 //! * the stored-frame read is the attestor's alone;
 //! * 424 refuses to apply over a registration body it was not written from,
 //!   and its undo restores 388's body and drops the read.
@@ -35,7 +37,7 @@ const ATTESTOR: &str = "epigraph_identity_attestor";
 const REGISTER_SIG: &str =
     "public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)";
 const READ_SIG: &str = "public.epigraph_agent_prompt_stored_frame(bytea, bytea)";
-const CONFLICT_EVENT: &str = "agent.prompt_frame_conflict";
+const CONFLICT_EVENT: &str = "agent.identity_prompt_frame_conflict";
 
 /// The group file every test stores: long and repetitive enough that zstd
 /// levels 1 and 19 produce different frames (a short file is stored raw, the
@@ -317,6 +319,100 @@ async fn an_unreconciled_conflicting_frame_is_recorded(pool: PgPool) {
         conflict_events(&pool).await.len(),
         1,
         "an equal frame is no conflict"
+    );
+}
+
+/// A writer that does not reconcile and re-registers on every spawn records a
+/// conflict once, not on every spawn. A conflict inside a snapshot that
+/// already exists is still recorded the first time it is seen: the same
+/// identity stores a frame, then sends a different one in the same state (no
+/// new snapshot), which is how a bad frame stored at an identity's first
+/// registration meets a good one. A further, different frame is recorded.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repeated_unreconciled_conflict_is_recorded_once(pool: PgPool) {
+    let key = random32();
+    let fast = frame(&text(), 1);
+    let slow = frame(&text(), 19);
+    let mid = frame(&text(), 5);
+    assert!(
+        fast != slow && slow != mid && fast != mid,
+        "three distinct frames"
+    );
+    let agent = register_raw(&pool, key, document(&fast))
+        .await
+        .expect("the first registration stores the level-1 frame");
+    assert!(conflict_events(&pool).await.is_empty());
+
+    assert_eq!(
+        register_raw(&pool, key, document(&slow)).await,
+        Ok(agent),
+        "the same identity in the same state"
+    );
+    let events = conflict_events(&pool).await;
+    assert_eq!(
+        events.len(),
+        1,
+        "a conflict in an existing snapshot is recorded: {events:?}"
+    );
+    assert_eq!(events[0].0, Some(agent));
+
+    register_raw(&pool, key, document(&slow))
+        .await
+        .expect("the next spawn sends the same frame");
+    assert_eq!(
+        conflict_events(&pool).await.len(),
+        1,
+        "the same conflict again is not recorded again"
+    );
+
+    register_raw(&pool, key, document(&mid))
+        .await
+        .expect("a third frame");
+    let events = conflict_events(&pool).await;
+    assert_eq!(
+        events.len(),
+        2,
+        "a different conflicting frame is recorded: {events:?}"
+    );
+    assert_eq!(
+        events[1].1["files"][0]["sent_frame_sha256"],
+        json!(sha256_hex(&mid))
+    );
+}
+
+/// One `event` row written as the application role with no principal, which
+/// `security_events_append` admits for any event type no family reserves.
+async fn app_insert_event(pool: &PgPool, event: &'static str) -> Result<(), String> {
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        let r = sqlx::query(
+            "INSERT INTO security_events (event_type, agent_id, success, details) \
+             VALUES ($1, NULL, false, '{}'::jsonb)",
+        )
+        .bind(event)
+        .execute(&mut *conn)
+        .await
+        .map(|_| ());
+        (conn, r)
+    })
+    .await
+    .map_err(|e| sqlstate(&e).unwrap_or_else(|| e.to_string()))
+}
+
+/// The conflict event is in the registration's reserved `agent.identity_`
+/// family, so a request DSN can neither forge a conflict nor pre-empt the
+/// once-only record of a real one. The control: an unreserved type of the
+/// same shape (the name 424 first used) is writable by the same session.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_conflict_event_is_written_by_the_definer_only(pool: PgPool) {
+    assert_eq!(
+        app_insert_event(&pool, "agent.prompt_frame_conflict").await,
+        Ok(()),
+        "control: the session may write an unreserved event"
+    );
+    assert_eq!(
+        app_insert_event(&pool, CONFLICT_EVENT).await,
+        Err("42501".to_owned()),
+        "the conflict event is reserved to the definer"
     );
 }
 

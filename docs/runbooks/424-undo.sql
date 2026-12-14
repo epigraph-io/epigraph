@@ -8,8 +8,8 @@
 -- fail). Writers that do not reconcile need no rollback.
 --
 -- After the undo a frame that differs from the stored one under its key is
--- again dropped unseen (388). The `agent.prompt_frame_conflict` security
--- events already recorded stay.
+-- again dropped unseen (388). The `agent.identity_prompt_frame_conflict`
+-- security events already recorded stay.
 --
 -- Run on the migration (superuser) DSN, in one transaction. Idempotent.
 -- CREATE OR REPLACE keeps the registration's owner and ACL. 424's

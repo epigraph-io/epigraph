@@ -7010,8 +7010,9 @@ the commit that closes it. No block is open.
   otherwise; signature, result shape, owner and ACL unchanged): a document marked
   `frames_reconciled: true` (boolean, else 22023) whose frame differs from the stored one is
   refused `AID11` writing nothing; an unmarked one keeps the stored frame as before and records
-  the conflict as one `agent.prompt_frame_conflict` security event (`success = false`; each file,
-  its key and both frames' SHA-256). `AgentIdentityRepository::register` reconciles: a stored
+  the conflict as one `agent.identity_prompt_frame_conflict` security event (`success = false`;
+  each file, its key and both frames' SHA-256; in 161's reserved `agent.identity_` family, so only
+  a definer writes one), once per identity, group folder and set of conflicting frames. `AgentIdentityRepository::register` reconciles: a stored
   frame that does not decode to its key refuses the registration before anything is written; one
   that does is re-sent byte for byte. Pinned by `epigraph-db/tests/prompt_frame_conflict.rs`.
   Undo: `docs/runbooks/424-undo.sql` (roll a reconciling binary back first; restores 388's body

@@ -43,9 +43,17 @@
 --         frame after this one read; the writer reads again;
 --       * otherwise (a writer that does not reconcile, e.g. one built before
 --         424): accepted as in 388, the stored frame kept, and the conflict
---         recorded as ONE `security_events` row per registration,
---         `event_type = 'agent.prompt_frame_conflict'`, `success = false`,
---         naming each file, its key and the SHA-256 of both frames.
+--         recorded as ONE `security_events` row,
+--         `event_type = 'agent.identity_prompt_frame_conflict'`,
+--         `success = false`, naming each file, its key and the SHA-256 of
+--         both frames. The type is in 161's reserved `agent.identity_`
+--         family, so only a definer can write one (a request DSN cannot
+--         forge or pre-empt it). It is recorded once per identity, group
+--         folder and set of conflicting frames: a writer that re-registers on
+--         every spawn records a recompression once, not on every spawn, and
+--         a conflict the snapshot already holds (a bad frame stored at the
+--         identity's first registration, a good one sent later) is still
+--         recorded the first time it is seen.
 --     `frames_reconciled` must be a boolean (else 22023, nothing written).
 --     A byte-equal frame, a new key and every other path are unchanged.
 --
@@ -736,10 +744,16 @@ BEGIN
     END IF;
 
     -- 424: the frames an unreconciled document sent that differ from the
-    -- stored ones (the stored frames were kept).
-    IF jsonb_array_length(v_conflicts) > 0 THEN
+    -- stored ones (the stored frames were kept), unless this identity has
+    -- already recorded these conflicts for this group folder.
+    IF jsonb_array_length(v_conflicts) > 0
+       AND NOT EXISTS (SELECT 1 FROM public.security_events e
+                        WHERE e.agent_id = v_child
+                          AND e.event_type = 'agent.identity_prompt_frame_conflict'
+                          AND e.details ->> 'group_folder' IS NOT DISTINCT FROM p_group_folder
+                          AND e.details -> 'files' @> v_conflicts) THEN
         INSERT INTO public.security_events (event_type, agent_id, success, details)
-        VALUES ('agent.prompt_frame_conflict', v_child, false,
+        VALUES ('agent.identity_prompt_frame_conflict', v_child, false,
                 jsonb_build_object('snapshot_id', v_snapshot,
                                    'group_folder', p_group_folder,
                                    'files', v_conflicts,
