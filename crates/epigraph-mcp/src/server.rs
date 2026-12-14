@@ -2546,7 +2546,7 @@ impl EpiGraphMcpFull {
     // ── Events (2 tools) ──
 
     #[tool(
-        description = "Query the event log with optional type, actor and group filters. Without since it returns the most recent events, newest first. With since (and after_id) it pages oldest first from that cursor and returns next_cursor to pass back, so a poller can resume after a restart. The cursor is not commit-ordered, so a consumer that must not miss events re-reads 5 minutes behind since and dedupes by event id. group_id keeps only events naming a readable claim of that group, and must be one of your groups. An event naming a claim you cannot read is left out, and a tool.invoked event (one per MCP tool call) is returned only to the agent that made the call."
+        description = "Query the event log by type, actor and group; since pages a resumable cursor. An event naming a claim you cannot read is left out, and a tool.invoked event (one per MCP tool call) is returned only to the agent that made the call."
     )]
     async fn list_events(
         &self,
