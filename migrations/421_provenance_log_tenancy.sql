@@ -64,8 +64,10 @@
 --      cascades from claims only. Because the arms sit on the record tables,
 --      they also catch every re-tenant propagation itself performs (a claim's
 --      evidence, traces and edges), and every re-tenant made elsewhere (an
---      operator regroup of a frame, a declared-edge narrowing), without
---      re-stating propagation's body.
+--      operator regroup of a claim or edge, a declared-edge narrowing),
+--      without re-stating propagation's body. No code path re-tenants a frame
+--      or an agent today (a maintenance UPDATE is the only way); their arms
+--      are defensive, so the next re-tenant of either is covered.
 --   6. The ledger stays append-only: 001's `provenance_log_immutable`
 --      (`raise_immutable_error`, shared with other tables and NOT changed)
 --      is replaced on this table by `epigraph_provenance_log_append_only`,
