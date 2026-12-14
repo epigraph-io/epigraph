@@ -1,49 +1,49 @@
-//! A ratchet on the size of the MCP tool descriptions (backlog 77037030,
-//! split 1/4 of 52ede4f1; final ceilings set by split 4/4, backlog a4fd4332).
+//! Loose backstops on the size of the MCP tool descriptions (backlog 77037030,
+//! split 1/4 of 52ede4f1; split 4/4 backlog a4fd4332; limits set by operator
+//! ruling b5a6b4b5-edb2-451a-9665-95d027523994, which supersedes e5cd53f9).
 //!
-//! Every client that lists this server's tools pays for every description,
-//! on every session, before it has asked a single question. The descriptions
-//! grew one sentence at a time with nothing to push back, so this test holds
-//! the line:
+//! MCP clients use progressive disclosure: an agent loads a tool's
+//! description only when it looks that tool up, so a description is not paid
+//! for by every session and is not held to a tight length. It must be
+//! properly descriptive: what the call does, its inputs and defaults, what it
+//! writes, what it refuses, and its response. Mechanics, edge cases and
+//! history still belong in the tool's section of
+//! docs/architecture/mcp-tool-reference.md, because they are not the contract,
+//! not because the description is short of room.
+//!
+//! The limits below are backstops against runaway text (a pasted log, a
+//! generated block, a description that kept growing with nobody reading it),
+//! NOT a ratchet. They are not lowered toward the measured size, and a
+//! description is not trimmed below what it needs to describe the call just
+//! to make room. This test checks that:
 //!
 //! * the sum of every tool's description is at most [`TOTAL_CEILING`];
-//! * every tool's description is at most [`PER_TOOL_CAP`], with no exception;
+//! * every tool's description is at most [`PER_TOOL_CAP`], with no exception
+//!   and no per-tool allowlist;
 //! * no description narrates history ([`FORBIDDEN_MARKERS`], a backlog id,
 //!   or the word `backlog ` outside [`BACKLOG_WORD_ALLOWLIST`]; backlog
 //!   12244c11).
 //!
-//! THE CEILINGS ONLY GO DOWN (backlog 52ede4f1). Never raise one to make a
-//! longer description pass: keep the caller-visible contract in the
-//! description and move mechanics, edge cases and history to the tool's
-//! section of docs/architecture/mcp-tool-reference.md (ending the
-//! description with its `Details:` pointer). Moving text into parameter
-//! descriptions is not a trim: the schema reaches the same context.
-//!
 //! Lengths are counted in characters (`char`s), not bytes: an em-dash costs a
 //! reader one character whatever its UTF-8 width.
 
-/// The ceiling on the sum of every tool's description, in characters.
-/// Ratchets down only.
+/// The backstop on the sum of every tool's description, in characters
+/// (operator ruling b5a6b4b5). It catches runaway growth across the whole
+/// tool list; it is not a target and is not lowered toward the measured
+/// total.
 ///
-/// History: 166,000 when the ratchet was introduced (measured 165,905);
-/// 146,000 after split 2/4 (backlog f15f136f); 121,000 after split 3/4
-/// (backlog 12244c11, measured 117,584, then grown by merged tools to
-/// 120,993).
-///
-/// 100,000 since split 4/4 (backlog a4fd4332) trimmed every description to
-/// at most [`PER_TOOL_CAP`] and moved the text it took out, verbatim, to the
-/// reference doc: measured 95,301 characters over 122 tools, with every
-/// refusal a caller can hit still named in its tool's description. The
-/// ceiling sits about 4,700 above that measurement on purpose: tools and
-/// descriptions in flight when it was set (about 2,000 to 4,000 characters
-/// together) must fit when they merge. The next trim lowers it toward its own
-/// measurement.
-const TOTAL_CEILING: usize = 100_000;
+/// History: a ratchet from 166,000 (measured 165,905) down to 100,000 after
+/// split 4/4 (backlog a4fd4332; measured 95,301 over 122 tools). Ruling
+/// b5a6b4b5 replaced the ratchet with this backstop.
+const TOTAL_CEILING: usize = 200_000;
 
-/// The cap on every tool's description, in characters. There is no
-/// allowlist: a description that needs more moves its mechanics to the
-/// reference doc.
-const PER_TOOL_CAP: usize = 1_500;
+/// The backstop on every tool's description, in characters (operator ruling
+/// b5a6b4b5). There is no allowlist: no tool is exempt. A description that
+/// reaches it is carrying mechanics or history, which move to the tool's
+/// section of the reference doc.
+///
+/// History: 1,500 from split 4/4 (backlog a4fd4332) until ruling b5a6b4b5.
+const PER_TOOL_CAP: usize = 3_000;
 
 /// Every tool's name and description length in characters (a tool with no
 /// description counts 0).
@@ -71,18 +71,20 @@ fn budget_violations(lengths: &[(String, usize)]) -> Vec<String> {
     for (name, len) in lengths {
         if *len > PER_TOOL_CAP {
             out.push(format!(
-                "tool `{name}`: description is {len} chars, over the {PER_TOOL_CAP}-char cap. \
-                 Keep the contract and move mechanics and history to its section of \
-                 docs/architecture/mcp-tool-reference.md (the cap has no exceptions, backlog \
-                 52ede4f1)"
+                "tool `{name}`: description is {len} chars, over the {PER_TOOL_CAP}-char \
+                 backstop. Keep the descriptive contract and move mechanics and history to \
+                 its section of docs/architecture/mcp-tool-reference.md (the backstop has no \
+                 per-tool exceptions; ruling b5a6b4b5)"
             ));
         }
     }
     let total: usize = lengths.iter().map(|(_, len)| len).sum();
     if total > TOTAL_CEILING {
         out.push(format!(
-            "all tool descriptions total {total} chars, over TOTAL_CEILING = {TOTAL_CEILING}. \
-             Trim descriptions rather than raise the ceiling (backlog 52ede4f1)"
+            "all tool descriptions total {total} chars, over the TOTAL_CEILING backstop \
+             = {TOTAL_CEILING}. Look for runaway text: mechanics, history or generated \
+             blocks that belong in docs/architecture/mcp-tool-reference.md (ruling \
+             b5a6b4b5)"
         ));
     }
     out
@@ -111,10 +113,10 @@ fn tool_descriptions_fit_the_budget() {
     );
 }
 
-/// The cap has no exception: for EVERY registered tool, a description one
-/// character over [`PER_TOOL_CAP`] is refused by name, and one at the cap is
-/// not refused for its size. The allowlist this replaced let 33 tools pass
-/// at up to 2,000 characters.
+/// The backstop has no exception: for EVERY registered tool, a description
+/// one character over [`PER_TOOL_CAP`] is refused by name, and one at the cap
+/// is not refused for its size. The allowlist an earlier version had let 33
+/// tools pass at up to 2,000 characters; no per-tool exception comes back.
 #[test]
 fn the_per_tool_cap_has_no_exception() {
     let lengths = description_lengths();
@@ -137,30 +139,6 @@ fn the_per_tool_cap_has_no_exception() {
         assert!(
             named(&v),
             "`{name}` one character over the cap was not refused by name: {v:?}"
-        );
-    }
-}
-
-/// The ratchet bites for EVERY tool: appending 2,000 characters to any one
-/// description is a breach whose message names that tool. Run over the real
-/// lengths, so a tool missing from the check fails here.
-#[test]
-fn growing_any_one_description_by_2000_chars_is_refused_by_name() {
-    let lengths = description_lengths();
-    assert!(
-        budget_violations(&lengths).is_empty(),
-        "CALIBRATION: the real descriptions must fit before growing one"
-    );
-    for i in 0..lengths.len() {
-        let mut grown = lengths.clone();
-        grown[i].1 += 2_000;
-        let name = &grown[i].0;
-        let violations = budget_violations(&grown);
-        assert!(
-            violations
-                .iter()
-                .any(|v| v.starts_with(&format!("tool `{name}`:"))),
-            "appending 2,000 chars to `{name}` was not refused by name: {violations:?}"
         );
     }
 }

@@ -48,8 +48,9 @@ const POINTED: &[&str] = &[
     // combined batches that grew them past their ceilings.
     "supersede_claim",
     "batch_submit_claims",
-    // Trimmed under the final 1,500-character cap with no allowlist
-    // (backlog a4fd4332, split 4/4).
+    // Trimmed under the 2026-12-14 1,500-character cap with no allowlist
+    // (backlog a4fd4332, split 4/4; the cap is now a 3,000-character
+    // backstop, ruling b5a6b4b5).
     "apply_label_dedup",
     "backfill_embeddings",
     "check_already_ingested",

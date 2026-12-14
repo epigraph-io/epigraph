@@ -1,10 +1,10 @@
 //! Every refusal a caller can hit stays in its tool's description.
 //!
-//! The description budget (`tool_description_budget.rs`) caps each tool at
-//! 1,500 characters, and a trim to fit it moves mechanics to
-//! docs/architecture/mcp-tool-reference.md. A refusal is not mechanics: an
-//! agent reads only `tools/list`, so a call the server refuses must be named
-//! where the agent looks before calling. The first trim to the cap dropped
+//! A trim of a description (`tool_description_budget.rs` now holds only
+//! loose backstops, 3,000 characters per tool, ruling b5a6b4b5) moves
+//! mechanics to docs/architecture/mcp-tool-reference.md. A refusal is not
+//! mechanics: an agent reads only `tools/list`, so a call the server refuses
+//! must be named where the agent looks before calling. The first trim to the cap dropped
 //! the clauses below while the server kept enforcing every one of them; this
 //! file pins them so the next trim cannot drop them again. The visibility
 //! rule `find_agent` states is pinned for the same reason: a shortened rule

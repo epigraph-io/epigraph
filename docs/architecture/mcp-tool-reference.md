@@ -1,19 +1,25 @@
-# MCP tool reference: the mechanics behind the long descriptions
+# MCP tool reference: the mechanics behind the tool descriptions
 
-Every client that lists this server's tools pays for every tool description,
-in every session, before it asks anything. So a description carries only the
-caller-visible contract: the inputs and their defaults, what the call writes,
-what it refuses, the response fields, and the wait/queued semantics. The
-mechanics, the edge cases and the history live here, one section per tool.
-Each description that has a section names it at its end
+MCP clients use progressive disclosure: an agent loads a tool's description
+only when it looks that tool up, so a description is not held to a tight
+length. It must be properly descriptive: the caller-visible contract, meaning
+the inputs and their defaults, what the call writes, what it refuses, the
+response fields, and the wait/queued semantics. The mechanics, the edge cases
+and the history live here, one section per tool, because they are not the
+contract. Each description that has a section names it at its end
 (`Details: docs/architecture/mcp-tool-reference.md#<tool>`).
 
 The served description is the contract. Where this page and the description
 differ, the description wins and this page is stale.
 `crates/epigraph-mcp/tests/mcp_tool_reference_doc.rs` checks that every
 description pointing here has a section of its name.
-`crates/epigraph-mcp/tests/tool_description_budget.rs` is the size ratchet
-the descriptions are held to.
+`crates/epigraph-mcp/tests/tool_description_budget.rs` holds the descriptions
+to loose backstops against runaway text, 3,000 characters per tool with no
+exceptions and 200,000 in total (operator ruling b5a6b4b5). They are not a
+ratchet and are not lowered toward the measured size. Earlier trims held the
+descriptions to tighter caps (1,500 per tool and 100,000 in total on
+2026-12-14); the text each trim took out is kept verbatim in the tool's
+section below.
 
 ## ingest_document_inline
 
@@ -166,7 +172,8 @@ examples, note}` when some atoms appear to assert several independent things
 (see `screen_claim_atomicity`). It is a warning only; nothing is refused.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Ingest a hierarchical DocumentExtraction passed INLINE (thesis -> sections ->
@@ -239,7 +246,8 @@ thesis, sections and paragraphs and ignores atom fields.
   cannot replace afterwards.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Phase 1 of the two-phase ingest flow. Ingests a DocumentExtraction with EMPTY
@@ -290,7 +298,8 @@ applies, with these differences:
 - Authors: see [Document authors](#document-authors).
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Ingest a hierarchical DocumentExtraction JSON file (thesis -> sections ->
@@ -556,7 +565,8 @@ edge on each claim the call created; the card's counts do not read that
 edge either.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Ingest a hierarchical WorkflowExtraction: persists thesis -> phases -> steps
@@ -671,7 +681,8 @@ reuses (a step already present, an operation atom shared with another
 workflow, a re-ingest) keeps its creator's edge and gets none.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Append or middle-insert a step into an existing hierarchical workflow.
@@ -742,7 +753,8 @@ audited claims:admin path to change it, and anyone else is refused with
 nothing written.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Remove a workflow step from the plan of the workflow's latest generation, by
@@ -843,7 +855,8 @@ not revived when a later generation or add_step reuses its exact text, so that
 workflow then executes a non-current claim.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Deprecate a workflow (and, with cascade, its lineage), all-or-nothing. With
@@ -949,7 +962,8 @@ count, so a plan with no steps is refused to every caller) gets the same
 not-found error as an unknown id, and nothing is written.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Record an outcome for a hierarchical workflow run by workflows-table id.
@@ -1102,7 +1116,8 @@ or contact fields (full_name, email, affiliations). Same rules as GET
 /api/v1/agents/search.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Find a person, an LLM agent or a system identity by NAME (or by exact ORCID /
@@ -1247,7 +1262,8 @@ resolved  ->  scan-pending  ->  observed:yes | observed:partial | observed:no
   check that consumes this label owns those cases.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Retire a backlog claim in one call. Submits a resolution claim through the
@@ -1287,7 +1303,8 @@ back-dated into the window mid-walk shifts later pages, repeating or skipping
 one row; narrow created_before to a past instant for a stable walk.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Query epistemic claims by belief-score range (min_truth / max_truth), newest
@@ -1413,7 +1430,8 @@ submissions from ONE writer weigh as many sources; the cache is attributed per
 write and recomputable, and truth_value is never moved by a non-owner.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Create a BELIEF-AFFECTING epistemic edge source -> target between two existing
@@ -1519,7 +1537,8 @@ the cache is attributed per write and recomputable, and truth_value is never
 moved by a non-owner.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Submit Dempster-Shafer evidence (mass function / BBA) for a claim within a
@@ -1610,7 +1629,8 @@ call is refused with nothing written).
 Use REST endpoint POST /api/v1/claims/:id/dedup for audit-trail provenance.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Mark a claim as a duplicate of a canonical claim WITHOUT creating a new claim:
@@ -1702,7 +1722,8 @@ come back adjacent at their best member's rank, each tagged parent_claim_id;
 it changes order only, never the set.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Semantic search over every embedded claim (paragraphs, atoms, sections,
@@ -1788,7 +1809,8 @@ A claim the call only reuses (a step already present, an operation atom shared
 with another workflow, a re-ingest) keeps its creator's edge and gets none.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Create a generation-incremented hierarchical variant of an existing workflow:
@@ -1872,7 +1894,8 @@ can read, the creating one included) and `ingesters_truncated`. A part you may
 not see is null, exactly as a part that does not exist.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Retrieve a single epistemic claim by its UUID, including full epistemic state,
@@ -1956,7 +1979,8 @@ any refusal over it exactly as for a parent step that does not exist, never
 naming it.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Evolve a versioned step or operation by atomically creating a new claim that
@@ -2039,7 +2063,8 @@ atom shared with another workflow, a re-ingest) keeps its creator's edge and
 gets none.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Store a new workflow with ordered steps and prerequisites. Returns a
@@ -2120,7 +2145,8 @@ the cache is attributed per write and recomputable, and truth_value is never
 moved by a non-owner.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Add new evidence to an existing claim and run a Dempster-Shafer belief update.
@@ -2196,7 +2222,8 @@ When one existing claim already says it all, use mode=identity
 (docs/conventions/duplicates-and-index-hygiene.md).
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Consolidate 2..=20 claims in one of three explicit modes. mode=identity: the
@@ -2338,7 +2365,8 @@ bring those back). The three fields are absent on the embedder-down lexical
 fallback. See docs/architecture/mcp-tool-overlaps.md.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Recall relevant memories using semantic search with epistemic quality scoring.
@@ -2409,7 +2437,8 @@ a group-private claim owned by a group the calling agent cannot write (another
 agent's private claim) is refused with nothing written.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Create a cross-tier structural edge between two existing claims
@@ -2481,7 +2510,8 @@ executes edges (e.g. a plan whose items are all private to a group you are not
 in; a mixed public/private plan reads with gaps).
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Read the FROZEN plan of one hierarchical workflow generation by its
@@ -2548,7 +2578,8 @@ author or date, and created_at is writer-set, so a direct database write can
 copy a bound signature onto another row with the same content.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Verify a claim's Ed25519 signature and BLAKE3 content hash: reports whether
@@ -2621,7 +2652,8 @@ things (see screen_claim_atomicity); it is a warning only, the claim is
 written as submitted.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Submit an epistemic claim with evidence. The full evidence text is preserved
@@ -2693,7 +2725,8 @@ screen_claim_atomicity); it is a warning only, the claim is written as
 submitted.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Quick-store a memory as a testimonial claim (confidence wired as an agent
@@ -2873,7 +2906,8 @@ deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`
 `belief`, `plausibility` and `pignistic_prob`.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Create a new claim that supersedes an existing one: the old claim's is_current
@@ -2929,7 +2963,8 @@ entry is refused that way. The membership is never restored or created; that
 is an operator action.
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Submit multiple claims in a single batch (max 100). Each entry takes the
@@ -2952,7 +2987,8 @@ docs/architecture/mcp-tool-reference.md#batch_submit_claims
 ## apply_label_dedup
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Apply a label-family dedup plan you reviewed. Takes the plan_label_dedup
@@ -2985,7 +3021,8 @@ revert_label_dedup with applied_units alone reverses the label writes.
 ## backfill_embeddings
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Generate and store the missing claims.embedding vector for current,
@@ -3008,7 +3045,8 @@ the maintenance DSN: embed_backfill.
 ## check_already_ingested
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Check whether a paper has been ingested (has a processed_by edge). Returns
@@ -3039,7 +3077,8 @@ spine-ingested before; use query_paper's claim_count for that. Read-only.
 ## countersign_authorship
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Countersign an authorship another ingester named you on: confirm or decline
@@ -3062,7 +3101,8 @@ nothing. Refused, with nothing written, for anyone else.
 ## export_provenance_prov_o
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Export one claim's provenance as a W3C PROV-O JSON-LD document (the
@@ -3092,7 +3132,8 @@ found, the same as an id that names nothing.
 ## find_workflow
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Search for existing workflows by goal using semantic search. Searches BOTH
@@ -3121,7 +3162,8 @@ independent review.
 ## link_alternative
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Promote two existing claims into a mutually-exclusive alternative_of pair —
@@ -3147,7 +3189,8 @@ refused with nothing written.
 ## list_workflows
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Enumerate every workflow you can read, page by page, with no text filter: the
@@ -3179,7 +3222,8 @@ get_workflow_plan.
 ## patch_claim
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Patch a claim atomically (trace_id, properties JSONB merge, label add/remove).
@@ -3207,7 +3251,8 @@ field says which path ran.
 ## patch_edge
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Update an existing edge in place: retire it by closing its lifecycle window
@@ -3235,7 +3280,8 @@ claims:admin. Anyone else is refused with nothing written.
 ## plan_label_dedup
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Plan a label-family dedup pass over an operational INDEX family (label dedup
@@ -3268,7 +3314,8 @@ profile_hash, run_tag, as_of, sections and the units (marks included) only.
 ## publicize_claims
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Make team or private claims PUBLIC (readable by every authenticated agent).
@@ -3294,7 +3341,8 @@ effects}}.
 ## query_paper
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Look up a paper by its DOI, returning its title, claim_count, the ingests of
@@ -3321,7 +3369,8 @@ a partial ingest, not provenance).
 ## query_undecomposed_claims
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 List claims that have NEVER been decomposed — claims that are neither parent
@@ -3345,7 +3394,8 @@ stays terminal whatever its estimate.
 ## recompute_beliefs
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Recompute cached claim beliefs (Bel/Pl/BetP/conflict) from current
@@ -3375,7 +3425,8 @@ recompute_claim_belief.
 ## report_workflow_outcome
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Record what actually happened when you used a workflow. success=true means the
@@ -3405,7 +3456,8 @@ cannot write is refused.
 ## retire_match_candidate
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Retire a promoted match candidate: RETRACTS the matcher edge (closes valid_to
@@ -3428,7 +3480,8 @@ made, which is the same class of act as supersession. Honours read-only mode.
 ## retract_bba
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Retract ONE mass function (BBA) by its id, with a reason. A retracted BBA is
@@ -3458,7 +3511,8 @@ authenticated principal cannot write; this server's own agent on stdio).
 ## set_source_reliability
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Set a perspective's source-reliability map (evidence-type tag -> alpha in
@@ -3482,7 +3536,8 @@ requires the perspective's owner, the owner's operator, or claims:admin.
 ## submit_bug_report
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Report a bug to the platform operators, whether or not you can read their
@@ -3505,7 +3560,8 @@ hour or day. Never put secrets in a report.
 ## unmark_duplicate
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Reverse a mark_duplicate: the claim is current again (supersedes cleared,
@@ -3535,7 +3591,8 @@ anything.
 ## unretract_bba
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Un-retract ONE retracted mass function (BBA) by its id, with a reason: the
@@ -3560,7 +3617,8 @@ OAuth agent over HTTP; this server's own agent on stdio).
 ## update_labels
 
 **Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
+contract under the 1,500-character cap that trim targeted (now a
+3,000-character backstop, ruling b5a6b4b5); the text it carried before
 that trim (backlog a4fd4332) follows verbatim.
 
 Atomically add and/or remove labels on an existing claim. Idempotent. Over
