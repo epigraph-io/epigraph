@@ -102,7 +102,9 @@ async fn cli_promote_leaves_the_evidence_on_one_binary_frame(pool: PgPool) {
         &masses,
         None,
         Some("error_derived"),
-        None,
+        // Full weight: since 422 the gate reads the fold, which weights an
+        // untyped row with no source_strength at 0.5 (0.8 would fold to 0.4).
+        Some(1.0),
         None,
         "unknown",
         None,
@@ -158,7 +160,9 @@ async fn cli_promote_leaves_the_evidence_on_one_binary_frame(pool: PgPool) {
         "it lives on research_validity"
     );
     assert_eq!(folded[0].masses, masses, "with the source's masses");
-    assert_ne!(folded[0].id, source, "the source row itself is retired");
+    // Since migration 422 the promotion MOVES the row in place (backlog
+    // 4146768d): the same row, now on research_validity, not a copy.
+    assert_eq!(folded[0].id, source, "the source row itself moved");
 }
 
 /// `hypothesis status` on a promoted hypothesis reads the frame its evidence
@@ -185,7 +189,9 @@ async fn cli_status_of_a_promoted_hypothesis_reads_research_validity(pool: PgPoo
                 &masses,
                 None,
                 Some("error_derived"),
-                None,
+                // Full weight: since 422 the gate reads the fold, which weights an
+                // untyped row with no source_strength at 0.5 (0.8 would fold to 0.4).
+                Some(1.0),
                 None,
                 "unknown",
                 None,
@@ -250,7 +256,9 @@ async fn cli_analyze_after_promotion_files_on_research_validity(pool: PgPool) {
         &serde_json::json!({"0": 0.8, "0,1": 0.2}),
         None,
         Some("error_derived"),
-        None,
+        // Full weight: since 422 the gate reads the fold, which weights an
+        // untyped row with no source_strength at 0.5 (0.8 would fold to 0.4).
+        Some(1.0),
         None,
         "unknown",
         None,
@@ -407,7 +415,9 @@ async fn store_assessment(
         &masses,
         None,
         Some("error_derived"),
-        None,
+        // Full weight: since 422 the gate reads the fold, which weights an
+        // untyped row with no source_strength at 0.5 (0.8 would fold to 0.4).
+        Some(1.0),
         None,
         "unknown",
         None,
@@ -594,6 +604,10 @@ async fn cli_refuses_to_promote_a_hypothesis_that_is_not_ready(pool: PgPool) {
         String::from_utf8_lossy(&out.stdout)
     );
     assert!(stderr.contains("not ready"), "{stderr}");
+    assert!(
+        !stderr.contains("InsufficientBelief"),
+        "CALIBRATION: refused for the missing analysis, not for its belief: {stderr}"
+    );
     assert!(
         frame_rows(&pool, claim, rv_frame).await.is_empty(),
         "the refused promotion writes no research_validity row"

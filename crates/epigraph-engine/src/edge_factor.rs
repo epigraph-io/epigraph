@@ -1169,6 +1169,11 @@ pub async fn frame_fold_profile(
 #[derive(Debug, Clone, PartialEq)]
 pub struct CombinedBeliefPreview {
     pub belief: f64,
+    /// Belief in the claim's hypothesis being FALSE on the frame: `Bel` of
+    /// every OTHER hypothesis of the frame (on a binary frame, `Bel({1})`
+    /// for a claim at index 0). The hypothesis status and promotion gate read
+    /// it beside [`Self::belief`] from this one fold (backlog 4146768d).
+    pub disbelief: f64,
     pub plausibility: f64,
     pub pignistic_prob: f64,
     pub conflict_k: f64,
@@ -1833,6 +1838,14 @@ async fn preview_of_combined(
 
     let target = FocalElement::positive(BTreeSet::from([hypothesis_index]));
     let bel = measures::belief(combined, &target);
+    let others: BTreeSet<usize> = (0..frame.hypothesis_count())
+        .filter(|i| *i != hypothesis_index)
+        .collect();
+    let disbelief = if others.is_empty() {
+        0.0
+    } else {
+        measures::belief(combined, &FocalElement::positive(others))
+    };
     let pl = measures::plausibility(combined, &target);
     let betp = measures::pignistic_probability(combined, hypothesis_index);
     let missing = combined.mass_of_missing();
@@ -1871,6 +1884,7 @@ async fn preview_of_combined(
 
     Ok(CombinedBeliefPreview {
         belief: bel,
+        disbelief,
         plausibility: pl,
         pignistic_prob: betp,
         conflict_k: conflict,

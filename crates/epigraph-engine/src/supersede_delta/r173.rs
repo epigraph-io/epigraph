@@ -1261,6 +1261,7 @@ mod tests {
     fn preview(belief: f64, plausibility: f64, pignistic_prob: f64) -> CombinedBeliefPreview {
         CombinedBeliefPreview {
             belief,
+            disbelief: 0.0,
             plausibility,
             pignistic_prob,
             conflict_k: 0.0,

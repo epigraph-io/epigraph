@@ -24,7 +24,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ("crates/epigraph-api/src/routes/belief.rs", "submit_evidence", 1, "SPEC §4.1 W3: REST frames/:id/evidence; warn-then-refuse on compounds is PR-W1a"),
     ("crates/epigraph-api/src/routes/experiment_loop.rs", "analyze_result", 1, "SPEC §4.1 W13: experiment outcome BBA; PR-W4 refuses compounds and routes outcomes as evidence"),
     ("crates/epigraph-api/src/routes/hypothesis.rs", "create_hypothesis", 1, "SPEC §4.1 W13: hypothesis prior BBA; PR-W4"),
-    ("crates/epigraph-api/src/routes/hypothesis.rs", "promote_hypothesis", 1, "SPEC §4.1 W13: copy_to_frame on promotion; PR-W4"),
+    ("crates/epigraph-api/src/routes/hypothesis.rs", "promote_hypothesis", 1, "SPEC §4.1 W13: the promotion moves every hypothesis_assessment BBA onto research_validity in place (promote_hypothesis_bbas, migration 422); PR-W4"),
     // --- epigraph-cli -------------------------------------------------------
     ("crates/epigraph-cli/src/backfill_factors.rs", "delete_edge_rows", 1, "SPEC §10.1 H3: rewire deletes an edge's BBAs; PR-F2 maps compound outcomes to keep, never to delete"),
     ("crates/epigraph-cli/src/backfill_factors.rs", "rewire_one", 2, "SPEC §4.1 W8: rewire restamps an edge BBA's tenancy columns, and carries the replaced rows' earliest first_stored_at onto their successor (R-80, migration 415); masses untouched"),
@@ -32,7 +32,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ("crates/epigraph-cli/src/k10_retro.rs", "const RESTORE_ROW_SQL", 1, "K10(3) retro sweep undo (OD-10; R-178(2), R-179): re-inserts a row the sweep deleted from its stored to_jsonb image, only where its id and its upsert key are free; the sweep deleted only live rows off retired sources, so the undo writes back exactly those"),
     ("crates/epigraph-cli/src/bin/experiment.rs", "analyze", 1, "SPEC §4.1 W13: CLI experiment outcome BBA; PR-W4"),
     ("crates/epigraph-cli/src/bin/hypothesis.rs", "create", 1, "SPEC §4.1 W13: CLI hypothesis prior BBA; PR-W4"),
-    ("crates/epigraph-cli/src/bin/hypothesis.rs", "promote", 1, "SPEC §4.1 W13: CLI copy_to_frame on promotion; PR-W4"),
+    ("crates/epigraph-cli/src/bin/hypothesis.rs", "promote", 1, "SPEC §4.1 W13: CLI promotion moves every hypothesis_assessment BBA onto research_validity in place (promote_hypothesis_bbas, migration 422); PR-W4"),
     // --- epigraph-db --------------------------------------------------------
     ("crates/epigraph-db/src/repos/claim.rs", "const MOVE_BBAS_ONTO_CANONICAL_SQL", 1, "SPEC §4.1 W14: dedup moves a duplicate's BBAs onto its canonical; PR-L1c never moves rows onto a compound"),
     ("crates/epigraph-db/src/repos/claim.rs", "repair_marked_duplicate", 2, "SPEC §4.1 W14: dedup repair re-points BBAs, and re-keys a duplicate's live unslotted row onto the ('dedup_moved', dup) slot before the shared move when the canonical holds its key only with a retracted row (migration 372, backlog f592b351; never on a compound canonical); PR-L1c"),
@@ -93,7 +93,9 @@ fn called_after(code: &str, at: usize) -> bool {
 
 /// Offsets of calls to the repo-layer BBA writers in a code view:
 /// `store_with_perspective(…)`, `store_in_slot(…)`, `store_for_evidence(…)`
-/// (migration 267's slot writers) and `copy_to_frame(…)` however qualified, and
+/// (migration 267's slot writers), `copy_to_frame(…)` and
+/// `promote_hypothesis_bbas(…)` (migration 422's in-place move) however
+/// qualified, and
 /// `store(…)` qualified by `MassFunctionRepository::` (or `Self::` inside its
 /// impl).
 fn writer_calls(code: &str, units: &RustUnits) -> Vec<usize> {
@@ -103,6 +105,7 @@ fn writer_calls(code: &str, units: &RustUnits) -> Vec<usize> {
         "store_in_slot",
         "store_for_evidence",
         "copy_to_frame",
+        "promote_hypothesis_bbas",
     ] {
         for at in find_words(code, name) {
             if !declared_at(code, at) && called_after(code, at + name.len()) {
