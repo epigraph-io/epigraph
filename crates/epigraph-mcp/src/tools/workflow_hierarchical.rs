@@ -664,6 +664,35 @@ async fn require_locked_run(
     Ok(())
 }
 
+/// Refuse an idempotent replay whose `run_id` is not the run the stored
+/// report was recorded under (migration 425). A replay without a `run_id`
+/// is answered (with the stored run); one naming the stored run is answered;
+/// one naming any other run, including a report stored with no run, is
+/// refused before anything is written. The stored report is the caller's
+/// own (the key lookup is scoped to the reporting principal), so naming its
+/// run discloses nothing the caller did not write.
+fn refuse_replay_under_another_run(
+    report_id: Uuid,
+    stored_run: Option<Uuid>,
+    requested_run: Option<Uuid>,
+) -> Result<(), McpError> {
+    let Some(requested) = requested_run else {
+        return Ok(());
+    };
+    if stored_run == Some(requested) {
+        return Ok(());
+    }
+    let recorded_under = match stored_run {
+        Some(r) => format!("run {r}"),
+        None => "no run".to_string(),
+    };
+    Err(crate::errors::invalid_params(format!(
+        "this idempotency_key names report {report_id}, recorded under {recorded_under}; \
+         this retry names run {requested}. A key names one report and its run: retry with \
+         the report's own run_id (or none), or use a new key. Nothing was written."
+    )))
+}
+
 /// Refuse a `quality` the `behavioral_executions` CHECK (migration 002:
 /// `quality IS NULL OR quality BETWEEN 0 AND 1`) would refuse anyway, before
 /// anything is written. NaN is refused too: it fails every comparison, so
@@ -796,14 +825,24 @@ pub async fn do_report_hierarchical_outcome_as(
     .map_err(internal_error)?
     {
         epigraph_db::HierarchicalOutcomeRecord::NotFound => return Err(not_found(workflow_id)),
-        epigraph_db::HierarchicalOutcomeRecord::Replayed { report_id, result } => {
+        epigraph_db::HierarchicalOutcomeRecord::Replayed {
+            report_id,
+            result,
+            run_id: stored_run,
+        } => {
+            // The key names ONE report, recorded under ONE run (or none). A
+            // retry naming a different run is refused, so the response never
+            // tells a harness its report is bound to a run it is not bound
+            // to, and that run stays unconsumed. The answer carries the
+            // STORED run, never the retry's.
+            refuse_replay_under_another_run(report_id, stored_run, meta.run_id)?;
             tx.commit().await.map_err(internal_error)?;
             return success_json(&outcome_response(
                 workflow_id,
                 report_id,
                 &result,
                 true,
-                meta.run_id,
+                stored_run,
             ));
         }
         epigraph_db::HierarchicalOutcomeRecord::Recorded(counters) => counters,

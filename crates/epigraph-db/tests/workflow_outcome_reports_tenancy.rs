@@ -324,6 +324,7 @@ async fn a_retry_replays_for_the_reporter_and_a_stranger_learns_nothing(pool: Pg
         HierarchicalOutcomeRecord::Replayed {
             report_id,
             result: result.clone(),
+            run_id: None,
         }
     );
 

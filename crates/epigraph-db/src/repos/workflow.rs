@@ -417,6 +417,11 @@ pub enum HierarchicalOutcomeRecord {
     Replayed {
         report_id: Uuid,
         result: HierarchicalOutcomeResult,
+        /// The run the stored report was recorded under (migration 425), or
+        /// `None` for a report made without one. A transport answers THIS
+        /// run, never the one the retry names, and refuses a retry that
+        /// names a different run.
+        run_id: Option<Uuid>,
     },
     /// The counters moved. The caller writes the step rows and then the
     /// report row ([`WorkflowRepository::insert_hierarchical_outcome_report`])
@@ -1930,7 +1935,7 @@ impl WorkflowRepository {
 
         if let Some(key) = idempotency_key {
             let sql = viewer.splice(
-                "SELECT r.id, r.result FROM workflow_outcome_reports r \
+                "SELECT r.id, r.result, r.run_id FROM workflow_outcome_reports r \
                  JOIN workflows w ON w.id = r.workflow_id \
                  WHERE r.workflow_id = $1 \
                    AND r.reporter_id IS NOT DISTINCT FROM $2 \
@@ -1938,14 +1943,14 @@ impl WorkflowRepository {
                    /* {VISIBILITY:w} */",
                 4,
             );
-            let mut q = sqlx::query_as::<_, (Uuid, serde_json::Value)>(&sql)
+            let mut q = sqlx::query_as::<_, (Uuid, serde_json::Value, Option<Uuid>)>(&sql)
                 .bind(workflow_id)
                 .bind(viewer.principal())
                 .bind(key);
             if let Some(g) = viewer.group_bind() {
                 q = q.bind(g);
             }
-            if let Some((report_id, stored)) = q.fetch_optional(&mut *conn).await? {
+            if let Some((report_id, stored, run_id)) = q.fetch_optional(&mut *conn).await? {
                 let result: HierarchicalOutcomeResult =
                     serde_json::from_value(stored).map_err(|e| DbError::InvalidData {
                         reason: format!(
@@ -1953,7 +1958,11 @@ impl WorkflowRepository {
                              decode: {e}"
                         ),
                     })?;
-                return Ok(HierarchicalOutcomeRecord::Replayed { report_id, result });
+                return Ok(HierarchicalOutcomeRecord::Replayed {
+                    report_id,
+                    result,
+                    run_id,
+                });
             }
         }
 

@@ -1795,7 +1795,11 @@ pub async fn report_hierarchical_outcome(
                 id: workflow_id.to_string(),
             })
         }
-        epigraph_db::HierarchicalOutcomeRecord::Replayed { report_id, result } => {
+        // The REST route reports without a run (migration 425's run_id is an
+        // MCP parameter), so the stored run is not part of its answer.
+        epigraph_db::HierarchicalOutcomeRecord::Replayed {
+            report_id, result, ..
+        } => {
             tx.commit().await.map_err(|e| ApiError::InternalError {
                 message: format!("outcome commit failed: {e}"),
             })?;

@@ -17,6 +17,11 @@
 //!   nothing written.
 //! * `a_run_is_its_starters_alone`: another caller's report under the run is
 //!   refused exactly like an unknown run id, and writes nothing.
+//! * `a_replay_answers_its_stored_run`: an idempotent replay naming a run
+//!   other than the one its stored report was recorded under (a report made
+//!   with no run, or under another of the caller's runs) is refused with
+//!   nothing written and the named run left unconsumed; a replay without a
+//!   run, or naming the stored run, answers the STORED run.
 //!
 //! # Verified to fail
 //!
@@ -26,7 +31,10 @@
 //! `a_report_is_held_to_the_locked_generation` fails; with `meta.run_id`
 //! replaced by `None` on the step rows, the executions arm fails; with
 //! `find_own`'s `principal_id = $2` dropped AND 425's read policy widened to
-//! `USING (true)`, `a_run_is_its_starters_alone` fails.
+//! `USING (true)`, `a_run_is_its_starters_alone` fails. With the replay arm
+//! answering the retry's `run_id` and skipping
+//! `refuse_replay_under_another_run` (the review's probe of c240fb11e),
+//! `a_replay_answers_its_stored_run` fails.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -357,4 +365,85 @@ async fn a_run_is_its_starters_alone(pool: PgPool) {
     );
     assert!(theirs.contains("not found"), "{theirs}");
     assert_eq!(written(&pool, g0).await, (0, 0, 0), "nothing written");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replay_answers_its_stored_run(pool: PgPool) {
+    let scopes = ["claims:read", "claims:write"];
+    let (submitter, auth, view) = seed_caller(&pool, &scopes).await;
+    let group = personal_group_of(&pool, submitter).await;
+    let g0 = generation_of(&pool, "replayed", 0, submitter, group).await;
+    let server = app_role_server(&pool).await;
+    let run_of = |v: &serde_json::Value| v["run_id"].as_str().expect("run_id").to_string();
+    let stored_run = |key: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<Uuid>>(
+                "SELECT run_id FROM workflow_outcome_reports \
+                 WHERE workflow_id = $1 AND idempotency_key = $2",
+            )
+            .bind(g0)
+            .bind(key)
+            .fetch_one(&pool)
+            .await
+            .expect("stored report")
+        }
+    };
+
+    // A report made with no run, then a run on the same generation.
+    report(&server, &view, &auth, g0, None, Some("k1"))
+        .await
+        .expect("a report without a run");
+    let r = run_of(&start(&server, &view, Some(g0), None).await.expect("run R"));
+
+    // Replaying k1 under R is refused: the stored report has no run.
+    let err = report(&server, &view, &auth, g0, Some(&r), Some("k1"))
+        .await
+        .expect_err("a replay naming a run its report was not recorded under");
+    assert!(err.contains("recorded under no run"), "{err}");
+    assert!(err.contains("Nothing was written"), "{err}");
+    assert_eq!(written(&pool, g0).await, (1, 1, 1), "nothing more written");
+    assert_eq!(stored_run("k1").await, None, "k1 stays without a run");
+
+    // A replay without a run answers the stored (absent) run.
+    let replay = report(&server, &view, &auth, g0, None, Some("k1"))
+        .await
+        .expect("a replay without a run");
+    assert_eq!(replay["idempotent_replay"], true, "{replay}");
+    assert!(replay.get("run_id").is_none(), "{replay}");
+
+    // R was not consumed by the refused replay: its own report is recorded.
+    let out = report(&server, &view, &auth, g0, Some(&r), Some("k2"))
+        .await
+        .expect("R's first report");
+    assert_eq!(out["idempotent_replay"], false, "{out}");
+    assert_eq!(out["run_id"], r.as_str(), "{out}");
+    let r_uuid = Uuid::parse_str(&r).expect("uuid");
+    assert_eq!(stored_run("k2").await, Some(r_uuid));
+    assert_eq!(written(&pool, g0).await, (2, 2, 2));
+
+    // Two of the caller's own runs: k2 is A's (R's) report; a replay of it
+    // naming another run B is refused and names the stored run.
+    let b = run_of(&start(&server, &view, Some(g0), None).await.expect("run B"));
+    let err = report(&server, &view, &auth, g0, Some(&b), Some("k2"))
+        .await
+        .expect_err("a replay naming another of the caller's runs");
+    assert!(err.contains(&format!("recorded under run {r}")), "{err}");
+    assert_eq!(written(&pool, g0).await, (2, 2, 2), "nothing more written");
+
+    // A replay without a run, or naming the stored run, answers the STORED run.
+    for named in [None, Some(r.as_str())] {
+        let replay = report(&server, &view, &auth, g0, named, Some("k2"))
+            .await
+            .expect("a replay answered");
+        assert_eq!(replay["idempotent_replay"], true, "{replay}");
+        assert_eq!(replay["run_id"], r.as_str(), "{replay}");
+    }
+
+    // B was not consumed either.
+    let out = report(&server, &view, &auth, g0, Some(&b), Some("k3"))
+        .await
+        .expect("B's first report");
+    assert_eq!(out["run_id"], b.as_str(), "{out}");
+    assert_eq!(written(&pool, g0).await, (3, 3, 3));
 }
