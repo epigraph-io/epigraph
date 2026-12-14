@@ -301,6 +301,7 @@ function | epigraph_principal_id() | owner=<migrator> | security=invoker | lang=
 function | epigraph_privatization_approver_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=28e19600a25ee2c4455d846bf6eb36c2 | config=search_path=pg_catalog, public, pg_temp | public_execute=false
 function | epigraph_privatization_closure(p_seeds uuid[], p_edge_types text[], p_direction text, p_max_depth integer, p_node_cap integer) | owner=<migrator> | security=invoker | lang=sql | leakproof=false | md5=dff2597d1f8707ffbed64a8ec5d18c0f | config=- | public_execute=false
 function | epigraph_privatization_plan_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=b9cdfb9c07968e0da81db33cfcde0d48 | config=search_path=pg_catalog, public, pg_temp | public_execute=false
+function | epigraph_promote_hypothesis_bbas(p_claim uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=68b6947bae12a8198d3584b919c76863 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_promote_hypothesis_factors(p_claim uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=eada6b87f08b7e9057b9d14dcc6c5ea3 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_propagate_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=966f36d063494fb3a86fa3f7221ea894 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_propose_admin_act(p_kind text, p_args jsonb, p_reason text, p_jti text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=2058492076b9a1c2e93e62096ab2acc5 | config=search_path=public, pg_temp | public_execute=false
@@ -1335,6 +1336,8 @@ grant | function | epigraph_platform_audit(p_since timestamp with time zone, p_l
 grant | function | epigraph_platform_audit(p_since timestamp with time zone, p_limit integer) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_platform_roles_guard_update() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_privatization_closure(p_seeds uuid[], p_edge_types text[], p_direction text, p_max_depth integer, p_node_cap integer) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_promote_hypothesis_bbas(p_claim uuid) | epigraph_app | EXECUTE
+grant | function | epigraph_promote_hypothesis_bbas(p_claim uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_promote_hypothesis_factors(p_claim uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_promote_hypothesis_factors(p_claim uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_propagate_tenancy() | epigraph_maintenance | EXECUTE
