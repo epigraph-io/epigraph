@@ -634,4 +634,34 @@ async fn the_424_undo_restores_the_registration_and_drops_the_read(pool: PgPool)
         assert_eq!(registration(&pool).await, before, "run {run}: 388's body");
         assert!(!has_read(&pool).await, "run {run}: the read is gone");
     }
+
+    // A later re-statement (here: 388's body with one comment line more) is
+    // neither 424's body nor 388's, so the undo refuses and changes nothing.
+    sqlx::raw_sql(
+        "DO $$ BEGIN EXECUTE replace(pg_get_functiondef(to_regprocedure(\
+         'public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)')), \
+         'AS $function$', 'AS $function$-- a later re-statement' || chr(10)); END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("re-state the registration");
+    let restated = registration(&pool).await;
+    assert_ne!(restated.0, before.0, "CALIBRATION: the body changed");
+    let mut conn = pool.acquire().await.expect("a connection");
+    let refused = sqlx::raw_sql(UNDO).execute(&mut *conn).await;
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *conn)
+        .await
+        .expect("end the refused undo's transaction");
+    drop(conn);
+    assert_eq!(
+        refused.as_ref().err().and_then(sqlstate).as_deref(),
+        Some("55000"),
+        "the undo refuses a body it did not come from: {refused:?}"
+    );
+    assert_eq!(
+        registration(&pool).await,
+        restated,
+        "the refused undo changed nothing"
+    );
 }

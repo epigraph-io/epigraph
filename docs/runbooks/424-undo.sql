@@ -15,8 +15,29 @@
 -- CREATE OR REPLACE keeps the registration's owner and ACL. 424's
 -- `_sqlx_migrations` row stays; re-introducing the change is a NEW migration,
 -- never a re-run of 424.
+--
+-- PRECONDITION: the live registration body must be 424's (or already 388's:
+-- the undo is idempotent), else this refuses 55000 and changes nothing. A
+-- later migration that re-states the registration is undone first, so this
+-- never silently reverts it.
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+
+DO $$
+DECLARE
+    v_got text;
+BEGIN
+    SELECT md5(p.prosrc) INTO v_got FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('public.epigraph_register_agent_identity(bytea, uuid, '
+                                   'text, text, text, bytea, jsonb)');
+    IF v_got IS DISTINCT FROM '5a7f1f4fb43469a77a76f43476aa1727'
+       AND v_got IS DISTINCT FROM '381ece5f6dc49000b41fbea70e4cb66d' THEN
+        RAISE EXCEPTION '424-undo: epigraph_register_agent_identity (prosrc md5 %) is neither '
+                        '424''s body nor 388''s: a later migration re-stated it. Undo that '
+                        'migration first; nothing was changed', v_got
+              USING ERRCODE = '55000';
+    END IF;
+END $$;
 
 CREATE OR REPLACE FUNCTION public.epigraph_register_agent_identity(
     p_identity_pubkey bytea,
