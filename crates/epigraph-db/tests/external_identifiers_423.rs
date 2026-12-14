@@ -414,6 +414,28 @@ async fn on_the_application_role_the_row_policy_hides_what_the_record_hides(pool
     )
     .await
     .unwrap();
+    // An edge and a paper private to the group, so each arm of the policy's
+    // CASE is exercised, not only the claim arm.
+    let target =
+        fixture::seed_group_claim(&pool, member, group, "private, the edge's target").await;
+    let edge = fixture::seed_edge(&pool, claim, target).await;
+    declare(
+        &pool,
+        "edges",
+        edge,
+        json!([{"scheme": "doi", "id": "app-hidden-edge"}]),
+    )
+    .await
+    .unwrap();
+    let paper = seed_paper(&pool, "10.5555/app-hidden", "group", group).await;
+    declare(
+        &pool,
+        "papers",
+        paper,
+        json!([{"scheme": "doi", "id": "app-hidden-paper"}]),
+    )
+    .await
+    .unwrap();
 
     let url = fixture::database_url_for(&pool).await;
     let scoped =
@@ -423,13 +445,14 @@ async fn on_the_application_role_the_row_policy_hides_what_the_record_hides(pool
     // A bypass-shaped viewer is never stamped; a scoped one whose splice is
     // empty would test nothing. So read the crosswalk table itself, which no
     // predicate splices: only 423's policy decides.
-    let count = |viewer: Viewer| {
+    let count = |viewer: Viewer, external_id: &'static str| {
         let scoped = &scoped;
         async move {
             let mut read = scoped.read_as(&viewer).await.expect("stamped read");
             let n: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM external_identifiers WHERE external_id = 'app-hidden'",
+                "SELECT count(*) FROM external_identifiers WHERE external_id = $1",
             )
+            .bind(external_id)
             .fetch_one(&mut *read)
             .await
             .expect("count");
@@ -437,15 +460,22 @@ async fn on_the_application_role_the_row_policy_hides_what_the_record_hides(pool
             n
         }
     };
-    assert_eq!(
-        count(Viewer::resolve(&pool, member).await.unwrap()).await,
-        1
-    );
-    assert_eq!(
-        count(Viewer::resolve(&pool, stranger).await.unwrap()).await,
-        0,
-        "the stranger cannot read the claim, so not its crosswalk row either"
-    );
+    for (kind, external_id) in [
+        ("claim", "app-hidden"),
+        ("edge", "app-hidden-edge"),
+        ("paper", "app-hidden-paper"),
+    ] {
+        assert_eq!(
+            count(Viewer::resolve(&pool, member).await.unwrap(), external_id).await,
+            1,
+            "the member reads the {kind}'s crosswalk row"
+        );
+        assert_eq!(
+            count(Viewer::resolve(&pool, stranger).await.unwrap(), external_id).await,
+            0,
+            "the stranger cannot read the {kind}, so not its crosswalk row either"
+        );
+    }
 
     let app = fixture::downgraded_pool(&pool, "epigraph_app").await;
     for stmt in [
