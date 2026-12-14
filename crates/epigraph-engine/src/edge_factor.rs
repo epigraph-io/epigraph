@@ -334,6 +334,7 @@ async fn edge_bba_frame(
                 if row.name == BINARY_FRAME_NAME {
                     return Ok((row, binary_frame()?));
                 }
+                // belief-profile: allow-literal (a binary frame's hypothesis count)
                 if row.hypotheses.len() == 2 {
                     let frame = FrameOfDiscernment::new(row.name.clone(), row.hypotheses.clone())
                         .map_err(|e| format!("build frame {}: {e}", row.name))?;
@@ -1842,6 +1843,7 @@ async fn preview_of_combined(
         .filter(|i| *i != hypothesis_index)
         .collect();
     let disbelief = if others.is_empty() {
+        // belief-profile: allow-literal (Bel of the empty set, zero by definition)
         0.0
     } else {
         measures::belief(combined, &FocalElement::positive(others))
