@@ -44,8 +44,9 @@ const PROMOTION_THRESHOLD: f64 = 0.60;
 /// The frame a hypothesis is assessed on until it is promoted.
 pub const HYPOTHESIS_ASSESSMENT_FRAME: &str = "hypothesis_assessment";
 
-/// The frame a promotion MOVES the hypothesis's latest assessment onto (the
-/// source row is retired in the same transaction, backlog 846b808e).
+/// The frame a promotion MOVES every `hypothesis_assessment` BBA of the
+/// hypothesis onto, in place (migration 422's definer, backlog 4146768d;
+/// before it only the latest row moved, backlog 846b808e).
 pub const RESEARCH_VALIDITY_FRAME: &str = "research_validity";
 
 /// The `properties.hypothesis_status` a promotion writes.

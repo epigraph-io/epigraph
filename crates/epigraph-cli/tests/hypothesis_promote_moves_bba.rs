@@ -1,5 +1,7 @@
-//! `hypothesis promote <id>` MOVES the latest `hypothesis_assessment` BBA onto
-//! `research_validity` (backlog 846b808e).
+//! `hypothesis promote <id>` MOVES the `hypothesis_assessment` BBAs onto
+//! `research_validity` (backlog 846b808e). Since migration 422 (backlog
+//! 4146768d) every row moves in place through the definer, not only the
+//! latest one by copy and retire.
 //!
 //! The CLI is the promotion path that actually writes on a cleanly-migrated
 //! schema (it runs on the maintenance connection; the HTTP route's unstamped
