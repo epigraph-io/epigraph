@@ -217,10 +217,12 @@ impl ExternalIdentityRepository {
     ///
     /// # Errors
     /// * [`DbError::InvalidData`] when `decl` is not declared, when the
-    ///   identity's current record in the owner group is not a claim, or when
-    ///   the claim's content already exists from the same agent in another
-    ///   owner group (the identity would be keyed where the caller did not
-    ///   ask);
+    ///   identity's current record in the owner group is not a claim, when
+    ///   the identity has no current holder and the content exists only as a
+    ///   retired claim (a withdrawn or superseded record is not revived by a
+    ///   re-import), or when the claim's content already exists from the same
+    ///   agent in another owner group (the identity would be keyed where the
+    ///   caller did not ask);
     /// * whatever the claim writes return (a refused write, a unique
     ///   violation from 423 when the owner group's holder is hidden from the
     ///   caller).
@@ -296,13 +298,28 @@ impl ExternalIdentityRepository {
                 )
                 .await?;
                 let id: Uuid = row.id.into();
-                let owner: Option<Uuid> = sqlx::query_scalar(
+                let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
                     r#"-- VISIBILITY-EXEMPT: WRITE path. Reads back the row this import just created or deduplicated onto, on the caller's stamped transaction.
-                     SELECT owner_group_id FROM claims WHERE id = $1"#,
+                     SELECT owner_group_id, is_current FROM claims WHERE id = $1"#,
                 )
                 .bind(id)
                 .fetch_optional(&mut *conn)
                 .await?;
+                let (owner, current) = row.unwrap_or((None, false));
+                // The content dedup matches retired rows too. Declaring the
+                // identity there would leave it with no current holder, and
+                // every later import would deduplicate onto the same retired
+                // row again, never reaching the no-op.
+                if !current {
+                    return Err(DbError::InvalidData {
+                        reason: format!(
+                            "this content exists only as a retired claim, so importing it \
+                             under {}:{} would give the identity no current holder; import \
+                             it with the source's current content",
+                            ext.scheme, ext.id
+                        ),
+                    });
+                }
                 if owner != Some(owner_group_id) {
                     return Err(DbError::InvalidData {
                         reason: "this content already exists from the same agent in another \

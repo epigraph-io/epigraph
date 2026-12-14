@@ -27,8 +27,9 @@ mod fixture;
 use epigraph_core::{AgentId, Claim, TenancyDecl, TruthValue};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    id_prefix_bounds, ClaimImport, ExternalIdentityRepository, ExternalImport, ExternalRef,
-    IdPrefixKind, IdPrefixRepository, ScopedPool, SessionGucMode, SupersedeActor, SupersedeTool,
+    id_prefix_bounds, ClaimImport, DbError, ExternalIdentityRepository, ExternalImport,
+    ExternalRef, IdPrefixKind, IdPrefixRepository, ScopedPool, SessionGucMode, SupersedeActor,
+    SupersedeTool,
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -471,6 +472,19 @@ async fn import_as(
     doi: &ExternalRef,
     content: &str,
 ) -> ExternalImport {
+    try_import_as(pool, agent, group, doi, content)
+        .await
+        .expect("import")
+}
+
+/// [`import_as`], committed only when it succeeds (rolled back otherwise).
+async fn try_import_as(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    doi: &ExternalRef,
+    content: &str,
+) -> Result<ExternalImport, DbError> {
     let claim = Claim::new(
         content.to_string(),
         AgentId::from_uuid(agent),
@@ -490,10 +504,9 @@ async fn import_as(
             reason: "re-import with changed content",
         },
     )
-    .await
-    .expect("import");
+    .await?;
     tx.commit().await.expect("commit");
-    out
+    Ok(out)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -579,6 +592,51 @@ async fn an_import_is_a_no_op_a_supersession_or_an_insert(pool: PgPool) {
     assert_eq!(
         import("the source now says B").await,
         ExternalImport::Unchanged { claim_id: new }
+    );
+}
+
+/// A source re-imported after its claim was retired (withdrawn, retracted)
+/// with the identity gone: the content dedup finds the retired row, and
+/// declaring the identity there would leave it with no current holder, so
+/// every later import would land on the same retired row and never reach the
+/// no-op. The import is refused instead, and writes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_import_never_declares_an_identity_on_a_retired_claim(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "k9retired").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+    let doi = ext("doi", "10.5555/retired");
+    let ExternalImport::Inserted {
+        claim_id: first,
+        created: true,
+    } = import_as(&pool, agent, group, &doi, "the source says R").await
+    else {
+        panic!("a new identity inserts");
+    };
+    sqlx::query(
+        "UPDATE claims SET properties = properties - 'external', is_current = false, \
+         embedding = NULL, embedding_3072 = NULL WHERE id = $1",
+    )
+    .bind(first)
+    .execute(&pool)
+    .await
+    .expect("retire without the identity");
+
+    for attempt in 0..2 {
+        let out = try_import_as(&pool, agent, group, &doi, "the source says R").await;
+        let Err(DbError::InvalidData { reason }) = &out else {
+            panic!("attempt {attempt}: a retired claim must not take the identity: {out:?}");
+        };
+        assert!(reason.contains("retired"), "{reason}");
+    }
+    assert!(
+        rows_of(&pool, first).await.is_empty(),
+        "the retired claim gained no crosswalk row"
+    );
+    assert!(
+        resolve_ids(&pool, &viewer, "doi", "10.5555/retired")
+            .await
+            .is_empty(),
+        "the identity names nothing"
     );
 }
 
