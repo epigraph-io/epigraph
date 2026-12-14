@@ -962,8 +962,11 @@ pub async fn require_readable_evidence(
 /// (`public.epigraph_is_human_operator`, migration 122: a live registry row
 /// and its human OAuth client active), read on `conn`. An operated agent, a
 /// delegated run token's principal, a service agent and a stdio server's own
-/// agent are not, so only a Person signed in as themselves passes: the rule
-/// migration 263 applies to a Person's own acts.
+/// agent are not: the rule migration 263 applies to a Person's own acts. The
+/// predicate reads the PRINCIPAL only, so a front end also checks the token
+/// is the human client's own and undelegated (refusing with
+/// [`not_the_operator`]); an agent client's token naming the human's
+/// principal passes this check alone.
 ///
 /// # Errors
 /// [`DocketError::Forbidden`] for any other caller; the read's
@@ -981,12 +984,21 @@ pub async fn require_human_operator(
     if human {
         Ok(())
     } else {
-        Err(DocketError::Forbidden(format!(
-            "{act} records the operator's own decision: only a registered human operator signed \
-             in as themselves may do it, never an agent acting for one; agents file items and \
-             dossiers; nothing was written"
-        )))
+        Err(not_the_operator(act))
     }
+}
+
+/// The refusal of `act` to a caller who is not the operator in person: the
+/// answer of [`require_human_operator`], and of a front end whose token check
+/// (a human client's own, undelegated token) refuses before the database is
+/// asked.
+#[must_use]
+pub fn not_the_operator(act: &str) -> DocketError {
+    DocketError::Forbidden(format!(
+        "{act} records the operator's own decision: only a registered human operator signed in \
+         as themselves may do it, never an agent acting for one; agents file items and \
+         dossiers; nothing was written"
+    ))
 }
 
 /// File a decision item (`content`, labelled [`DECISION_ITEM_LABELS`]) owned

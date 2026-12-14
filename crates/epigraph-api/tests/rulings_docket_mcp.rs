@@ -336,10 +336,11 @@ async fn an_mcp_filed_item_is_on_the_http_docket_and_a_non_writer_files_nothing(
     );
 }
 
-/// `docket_record_ruling` is the operator's: a team-writer agent over HTTP and
-/// a stdio server agent operated by a team-writer human are refused with
-/// nothing written; the human operator, signed in as themselves, records the
-/// ruling and the HTTP docket shows it as current.
+/// `docket_record_ruling` is the operator's: a team-writer agent over HTTP, an
+/// agent client's token naming the human operator, and a stdio server agent
+/// operated by a team-writer human are refused with nothing written; the
+/// human operator, signed in as themselves, records the ruling and the HTTP
+/// docket shows it as current.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_ruling_without_operator_authority_is_refused_and_the_operator_rules(pool: PgPool) {
     let (router, server) = surfaces(&pool).await;
@@ -373,8 +374,12 @@ async fn a_ruling_without_operator_authority_is_refused_and_the_operator_rules(p
                         "note": "synthetic note"});
 
     let alice_token = auth(alice, ClientType::Agent);
+    // A token an AGENT client holds, naming the human's own principal: not the
+    // human signed in as themselves.
+    let hana_as_agent = auth(hana, ClientType::Agent);
     for (caller, label) in [
         (Some(&alice_token), "team-writer agent"),
+        (Some(&hana_as_agent), "agent client naming the human"),
         (None, "operated stdio agent"),
     ] {
         let (code, msg) = refusal(rule(&server, caller, ruling.clone()).await);

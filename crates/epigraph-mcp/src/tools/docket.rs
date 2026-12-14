@@ -17,10 +17,12 @@
 //!   The team owns every row; the caller is its author.
 //! * An agent FILES items and dossiers. `docket_record_ruling` records the
 //!   operator's own decision, so it refuses any caller that is not a
-//!   registered human operator signed in as themselves
-//!   (`record::require_human_operator`): an operated agent, a delegated run
-//!   token, a service agent and a stdio server's own agent are refused with
-//!   nothing written. The HTTP ruling route is not changed here.
+//!   registered human operator signed in as themselves: the token must be a
+//!   human client's own, undelegated one, and its principal a registered
+//!   human operator (`record::require_human_operator`). An agent client's
+//!   token (even one naming the human), an operated agent, a delegated run
+//!   token, a service agent and a stdio session are refused with nothing
+//!   written. The HTTP ruling route is not changed here.
 //! * A dossier filed here is complete (`record::decision_dossier`): question,
 //!   background, stakes, at least two options each with consequence, effort
 //!   and follow_up, a recommendation naming one of them, and evidence ids
@@ -263,6 +265,19 @@ pub async fn docket_record_ruling(
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     const TOOL: &str = "docket_record_ruling";
+    // The operator rules in person: a HUMAN client's own, undelegated token.
+    // A stdio session (the server's own agent), an agent client's token (even
+    // one naming the human's principal) and a delegated run token are refused
+    // before anything is read; the database predicate below then confirms the
+    // principal is a registered human operator.
+    let in_person = crate::caller_authority::CallerAuthority::of(auth)
+        .auth()
+        .is_some_and(|token| {
+            token.client_type == epigraph_auth::ClientType::Human && token.delegated_by.is_none()
+        });
+    if !in_person {
+        return Err(from_docket(record::not_the_operator(TOOL)));
+    }
     let item_id = uuid_param("item_id", &params.item_id)?;
     let request = record::RecordRulingRequest {
         group_id: uuid_param("group_id", &params.group_id)?,
