@@ -54,7 +54,8 @@ pub struct ExternalIdResolution {
     /// Current holders first (one per owner group), then retired records of
     /// the identity's lineage.
     pub matches: Vec<ExternalIdMatch>,
-    /// More than one readable record carries the identity.
+    /// More than one readable record CURRENTLY holds the identity (in
+    /// different owner groups). Retired records of its lineage do not count.
     pub ambiguous: bool,
     /// More matches exist than `limit` returned.
     pub truncated: bool,
@@ -80,11 +81,14 @@ pub async fn resolve_external_id_on(
         .await
         .map_err(db_fault)?;
     let truncated = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
+    // Current holders sort first, so the limit + 1 rows read hold a second
+    // current holder whenever one exists.
+    let ambiguous = rows.iter().filter(|m| m.is_current).count() > 1;
     rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     Ok(ExternalIdResolution {
         scheme: external.scheme,
         id: external.id,
-        ambiguous: rows.len() > 1,
+        ambiguous,
         truncated,
         matches: rows,
     })

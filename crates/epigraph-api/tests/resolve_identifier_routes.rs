@@ -261,3 +261,43 @@ async fn an_id_prefix_resolves_edges_and_papers_and_hides_the_unreadable(pool: P
     );
     assert_eq!(refused.message, "kind must be claim, edge or paper");
 }
+
+/// `ambiguous` counts current holders only: an identity with one current
+/// holder and a retired record of its lineage is not ambiguous; two current
+/// holders (in two owner groups) are.
+#[sqlx::test(migrations = "../../migrations")]
+async fn ambiguous_counts_current_holders_not_lineage(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "k9ambig").await;
+    let retired = fixture::seed_public_claim(&pool, member, "the retired holder").await;
+    declare(&pool, "claims", retired, "doi", "k9-lineage").await;
+    sqlx::query(
+        "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL \
+         WHERE id = $1",
+    )
+    .bind(retired)
+    .execute(&pool)
+    .await
+    .expect("retire");
+    let current = fixture::seed_public_claim(&pool, member, "the current holder").await;
+    declare(&pool, "claims", current, "doi", "k9-lineage").await;
+
+    let one = both_external(&router, &server, member, "k9-lineage").await;
+    assert_eq!(
+        one["matches"],
+        json!([
+            {"kind": "claim", "id": current, "is_current": true},
+            {"kind": "claim", "id": retired, "is_current": false}
+        ]),
+        "{one}"
+    );
+    assert_eq!(
+        one["ambiguous"], false,
+        "a lineage row is not a second holder"
+    );
+
+    let elsewhere = fixture::seed_group_claim(&pool, member, group, "another group's holder").await;
+    declare(&pool, "claims", elsewhere, "doi", "k9-lineage").await;
+    let two = both_external(&router, &server, member, "k9-lineage").await;
+    assert_eq!(two["ambiguous"], true, "two current holders: {two}");
+}
