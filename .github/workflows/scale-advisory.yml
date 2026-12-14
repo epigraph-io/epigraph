@@ -25,7 +25,14 @@ name: Scale (advisory)
 # `claims` partition) and prints the timings it does not assert. It is the
 # job's second step and runs even when the backfill step fails.
 #
-# `crates/epigraph-core/tests/ignored_tests_have_a_lane.rs` fails if either
+# `crates/epigraph-db/tests/share_latency_spike.rs` is the share-read latency
+# spike (backlog 696a1906): it seeds 10k 1536-d member embeddings and a deep
+# belief subgraph, asserts what it can state exactly (the recall plan uses no
+# vector index, the vectors are TOASTed, every read returns its full result)
+# and prints the p95 of each read against its gate without asserting it. It
+# is the job's third step and runs even when an earlier step fails.
+#
+# `crates/epigraph-core/tests/ignored_tests_have_a_lane.rs` fails if any
 # step stops running `--ignored` for its target.
 on:
   schedule:
@@ -47,7 +54,7 @@ jobs:
   backfill-ingest-markers-scale:
     name: production-scale and measurement tests
     runs-on: ubuntu-latest
-    # Two bulk-loading steps share this budget; GitHub's cap is 360.
+    # Three measurement steps share this budget; GitHub's cap is 360.
     timeout-minutes: 240
     services:
       postgres:
@@ -119,4 +126,11 @@ jobs:
         run: >-
           cargo test -p epigraph-db --locked --no-fail-fast
           --test human_identity_visibility_perf
+          -- --ignored --nocapture --test-threads=1
+      - name: share_latency_spike (measurement harness)
+        # Its own signal: run it even when an earlier step failed.
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test -p epigraph-db --locked --no-fail-fast
+          --test share_latency_spike
           -- --ignored --nocapture --test-threads=1

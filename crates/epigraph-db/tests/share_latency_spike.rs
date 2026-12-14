@@ -37,9 +37,13 @@
 //!    bounded), under EVERY policy shape below. Without them a measured number
 //!    could be the cost of a wrong query.
 //! 2. `share_read_p95s_against_the_gates_as_designed_and_remedied`
-//!    (`#[ignore]`, heavy: about 2.5 minutes, most of it an HNSW build). Run it
-//!    on a fresh database with
+//!    (`#[ignore]`, heavy: about 2.5 minutes, most of it an HNSW build). It runs
+//!    weekly in `.github/workflows/scale-advisory.yml`; run it by hand with
 //!    `cargo test -p epigraph-db --test share_latency_spike -- --ignored --nocapture`.
+//!    It asserts what does not depend on the machine (the recall plan uses no
+//!    vector index, the vectors are TOASTed, every read returns its full
+//!    result) and PRINTS each p95 with its PASS/MISS verdict without asserting
+//!    it, since a shared runner's timings are not the code's.
 //!    It seeds 10,000 share members with 1536-d embeddings (TOASTed, as in
 //!    production) among 20,000 claims, a global HNSW index like the one on
 //!    `claims.embedding`, and a result claim carrying 200 BBAs over a layered
@@ -1254,7 +1258,7 @@ async fn explain_analyze(conn: &mut PgConnection, body: &str, share: Uuid, q: &[
 
 /// The spike's measurement. Heavy and on demand: see the module docs.
 #[sqlx::test(migrations = "../../migrations")]
-#[ignore = "latency spike: run with --ignored --nocapture on a fresh database"]
+#[ignore = "latency spike: runs in scale-advisory.yml; run with --ignored --nocapture"]
 async fn share_read_p95s_against_the_gates_as_designed_and_remedied(pool: PgPool) {
     let frame = binary_frame();
     install_prototype(&pool).await;
@@ -1453,22 +1457,19 @@ async fn share_read_p95s_against_the_gates_as_designed_and_remedied(pool: PgPool
         println!("SPIKE plan floor | {line}");
     }
 
-    let [designed, _, set_based, held_set] = verdicts[..] else {
-        unreachable!()
-    };
-    assert!(designed.page, "the page meets its gate as designed");
-    assert!(
-        designed.belief,
-        "per-share belief meets its gate as designed"
-    );
-    assert!(
-        set_based.recall && set_based.page && set_based.belief,
-        "the set-based policy shape meets every gate"
-    );
-    assert!(
-        held_set.recall && held_set.page && held_set.belief,
-        "the held-set policy shape meets every gate"
-    );
+    // The timing verdicts are printed, never asserted: they depend on the
+    // machine (this test runs on a shared CI runner in scale-advisory.yml),
+    // and the plan-shape and result-size assertions above are what can fail
+    // for a reason in the code.
+    let verdict = |ok: bool| if ok { "PASS" } else { "MISS" };
+    for (v, d) in Policies::ALL.iter().zip(&verdicts) {
+        println!(
+            "SPIKE verdict {v:?}: recall {} page {} belief {}",
+            verdict(d.recall),
+            verdict(d.page),
+            verdict(d.belief)
+        );
+    }
 }
 
 #[derive(Clone, Copy)]
