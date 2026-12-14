@@ -48,6 +48,32 @@ const POINTED: &[&str] = &[
     // combined batches that grew them past their ceilings.
     "supersede_claim",
     "batch_submit_claims",
+    // Trimmed under the final 1,500-character cap with no allowlist
+    // (backlog a4fd4332, split 4/4).
+    "apply_label_dedup",
+    "backfill_embeddings",
+    "check_already_ingested",
+    "countersign_authorship",
+    "export_provenance_prov_o",
+    "find_workflow",
+    "link_alternative",
+    "list_workflows",
+    "patch_claim",
+    "patch_edge",
+    "plan_label_dedup",
+    "publicize_claims",
+    "query_claims",
+    "query_paper",
+    "query_undecomposed_claims",
+    "recompute_beliefs",
+    "report_workflow_outcome",
+    "retire_match_candidate",
+    "retract_bba",
+    "set_source_reliability",
+    "submit_bug_report",
+    "unmark_duplicate",
+    "unretract_bba",
+    "update_labels",
 ];
 
 fn doc() -> String {
