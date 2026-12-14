@@ -88,8 +88,9 @@ Environment (optional):
 - `MEMBENCH_STATE_ROOT`: where the state directory goes. Default
   `${TMPDIR:-/tmp}`.
 - `MEMBENCH_PG_IMAGE`: the container image. Default `pgvector/pgvector:pg16`.
-- `OPENAI_API_KEY`: passed to the server, for embeddings. Without it, recall
-  falls back to lexical search.
+- `OPENAI_API_KEY`: passed to the server, for embeddings. Without it, no
+  claim gets an embedding and semantic search returns no hits (see the
+  adapter's limits below).
 
 Binaries: `--bin-dir <dir>`, otherwise `${CARGO_TARGET_DIR:-target}/debug`.
 
@@ -175,9 +176,12 @@ Limits:
   deployment is that `bench.env`'s client credentials exist only in the
   scratch database `scratch-db.sh` created: never point `--bench-env` at
   credentials from anywhere else.
-- **Recall ranking.** It needs an embedder. Without `OPENAI_API_KEY`, the
-  server ranks semantic search with a deterministic mock vector, so the hits
-  come back in an arbitrary order and the score measures nothing.
+- **Recall needs an embedder.** Without `OPENAI_API_KEY` (or `JINA_API_KEY`)
+  the server embeds a query with a deterministic mock vector but stores no
+  embedding on a claim write: the mock provider does not own the claim
+  embedding column. So `claims.embedding` stays empty, semantic search
+  returns no hits, and every answer is given "(none)" as its memories. The
+  score then measures nothing.
 - **Scenario isolation.** Every scenario shares one group, and the
   semantic-search route has no group or label filter. So isolation comes
   from a per-run, per-scenario marker at the start of each claim, plus the
@@ -271,9 +275,9 @@ are skipped.
 The outputs carry the dataset's text, so keep them out of the repository.
 
 Limits:
-- Without an embedder, recall ranking measures nothing (see above). A run
-  without `OPENAI_API_KEY` checks the pipeline and the output format, not
-  memory quality.
+- Without an embedder, recall returns no hits (see above), so every answer
+  abstains. A run without `OPENAI_API_KEY` then checks the pipeline and the
+  output format, not memory quality.
 - All of a conversation's lines are claims in one group, so the per-run
   scenario marker and the over-fetch isolate conversations, as for
   AMA-Bench.
