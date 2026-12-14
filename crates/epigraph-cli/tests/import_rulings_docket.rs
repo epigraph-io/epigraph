@@ -228,6 +228,85 @@ async fn imports_every_dossier_then_every_ruling_with_the_operators_token() {
     server.verify().await;
 }
 
+/// The fixture's first dossier as a newer version: another question, with
+/// stakes and a context.
+fn current_with_context() -> Value {
+    let mut current = fixture()["dossiers"][0].clone();
+    current["question"] = json!(format!("{TEXT}: the current question"));
+    current["stakes"] = json!(format!("{TEXT}: a late answer blocks the pretend build."));
+    current["context"] = json!([
+        {"kind": "graph", "ref": format!("{TEXT}: claim ref"), "title": format!("{TEXT}: cited"),
+         "excerpt": format!("{TEXT}: excerpt"), "why": format!("{TEXT}: why"),
+         "claim_id": "00000000-0000-4000-8000-0000000c0001"},
+        {"kind": "pr", "ref": format!("{TEXT}: pr ref"), "title": format!("{TEXT}: pr"),
+         "excerpt": "", "why": ""}
+    ]);
+    current
+}
+
+/// Imports `export`'s dossiers against one exact-body mock each (each
+/// expected once); returns the run and the questions of the PUTs, in the
+/// order the server received them.
+async fn import_dossiers(export: &Value) -> (Run, Vec<Value>) {
+    let file = write_file(export);
+    let server = MockServer::start().await;
+    for row in export["dossiers"].as_array().expect("dossiers") {
+        dossier_mock(row, 201, dossier_ack(true))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let token = token_file();
+    let uri = server.uri();
+    let r = run(
+        &[
+            "--file",
+            file.to_str().expect("utf-8"),
+            "--api-url",
+            &uri,
+            "--group-id",
+            GROUP,
+            "--token-file",
+            token.to_str().expect("utf-8"),
+        ],
+        &[],
+    )
+    .await;
+    let questions = server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|req| {
+            let body: Value = serde_json::from_slice(&req.body).expect("JSON body");
+            body["dossier"]["question"].clone()
+        })
+        .collect();
+    server.verify().await;
+    (r, questions)
+}
+
+/// A dossier's stakes and context reach the write API as the file gives
+/// them, and a dossier without them is sent without the two keys (each mock
+/// matches its row's exact body).
+#[tokio::test(flavor = "multi_thread")]
+async fn stakes_and_context_reach_the_write_api_and_an_old_dossier_is_sent_unchanged() {
+    let export = json!({
+        "dossiers": [current_with_context(), fixture()["dossiers"][1].clone()],
+        "rulings": []
+    });
+    let (r, questions) = import_dossiers(&export).await;
+    r.assert_private();
+    assert_eq!(r.code, Some(0), "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stdout
+            .contains("dossiers: 2 created, 0 unchanged, 0 refused, 0 failed, 0 not attempted"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(questions.len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rerun_reports_every_row_unchanged() {
     let server = MockServer::start().await;

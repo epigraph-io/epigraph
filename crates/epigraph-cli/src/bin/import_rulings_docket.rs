@@ -23,10 +23,19 @@
 //! dossier: {item_id: uuid, question: string, background: string,
 //!           options: [{key, label, consequence, effort, follow_up}],
 //!           recommendation: {option_key, rationale} | null,
-//!           cluster: string | null}
+//!           cluster: string | null,
+//!           stakes?: string (0..=4000 chars) | null,
+//!           context?: [{kind: graph|code|doc|pr|arch_review,
+//!                       ref: string (1..=500 chars), title: string (1..=500),
+//!                       excerpt?: string (0..=2000), why?: string (0..=500),
+//!                       claim_id?: uuid | null}] (0..=20 entries)}
 //! ruling:  {item_id: uuid, choice: string (1..=200 chars),
 //!           note: string (0..=20000 bytes), ruled_at: RFC 3339}
 //! ```
+//!
+//! `stakes` and `context` are optional. A dossier without them (or with a
+//! blank stakes and an empty context) is sent without the two keys, exactly
+//! as before they existed, so its digest on the server does not change.
 //!
 //! The WHOLE file is validated before anything is written: every bad row is
 //! reported by its kind and index, and a file with any bad row writes nothing.
@@ -62,6 +71,17 @@ use uuid::Uuid;
 const CHOICE_MAX_CHARS: usize = 200;
 /// Longest ruling note the write API accepts, in bytes.
 const NOTE_MAX_BYTES: usize = 20_000;
+/// Longest dossier `stakes` the write API accepts, in characters.
+const STAKES_MAX_CHARS: usize = 4_000;
+/// Most `context` entries the write API accepts on one dossier.
+const CONTEXT_MAX_ENTRIES: usize = 20;
+/// Longest context `excerpt` the write API accepts, in characters.
+const EXCERPT_MAX_CHARS: usize = 2_000;
+/// Longest context `ref`, `title` or `why` the write API accepts, in
+/// characters.
+const CONTEXT_FIELD_MAX_CHARS: usize = 500;
+/// The context kinds the write API accepts.
+const CONTEXT_KINDS: [&str; 5] = ["graph", "code", "doc", "pr", "arch_review"];
 /// Attempts per row on a transport error, a 429 or a 5xx (the write commits
 /// claim and edge in one transaction, and a re-submit is idempotent, so a
 /// retry cannot write a row twice).
@@ -152,8 +172,22 @@ struct Recommendation {
     rationale: String,
 }
 
+/// One evidence entry of a dossier's `context`, as the write API takes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ContextEntry {
+    kind: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    title: String,
+    excerpt: String,
+    why: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_id: Option<Uuid>,
+}
+
 /// The dossier body of the PUT: the dossier WITHOUT its `item_id` (the item
-/// is the route's path parameter).
+/// is the route's path parameter). `stakes` and `context` are left out when
+/// absent, so a dossier without them is the body it was before they existed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct DossierBody {
     question: String,
@@ -161,6 +195,10 @@ struct DossierBody {
     options: Vec<DossierOption>,
     recommendation: Option<Recommendation>,
     cluster: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stakes: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    context: Vec<ContextEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +266,19 @@ impl Problems {
         path: &str,
         fields: &[&str],
     ) -> Option<&'a Map<String, Value>> {
+        self.object_with(v, path, fields, &[])
+    }
+
+    /// `v` as an object with every key of `fields`, any of `optional`, and
+    /// no other; a missing or unknown key is a problem. `None` when `v` is
+    /// not an object.
+    fn object_with<'a>(
+        &mut self,
+        v: &'a Value,
+        path: &str,
+        fields: &[&str],
+        optional: &[&str],
+    ) -> Option<&'a Map<String, Value>> {
         let Value::Object(map) = v else {
             self.push(path, format!("expected an object, found {}", kind(v)));
             return None;
@@ -238,11 +289,38 @@ impl Problems {
             }
         }
         for k in map.keys() {
-            if !fields.contains(&k.as_str()) {
+            if !fields.contains(&k.as_str()) && !optional.contains(&k.as_str()) {
                 self.push(path, format!("unknown field {}", printable_key(k)));
             }
         }
         Some(map)
+    }
+
+    /// The string field `key` of `map`, at most `max` characters and not
+    /// blank unless `may_be_blank`; a problem otherwise (absent fields were
+    /// reported by [`Problems::object`]).
+    fn bounded(
+        &mut self,
+        map: &Map<String, Value>,
+        key: &str,
+        path: &str,
+        max: usize,
+        may_be_blank: bool,
+    ) -> Option<String> {
+        let s = self.string(map, key, path)?;
+        let n = s.chars().count();
+        if !may_be_blank && s.trim().is_empty() {
+            self.push(&format!("{path}.{key}"), "is empty");
+            return None;
+        }
+        if n > max {
+            self.push(
+                &format!("{path}.{key}"),
+                format!("has {n} characters; the limit is {max}"),
+            );
+            return None;
+        }
+        Some(s.to_string())
     }
 
     /// The string field `key` of `map` (absent fields were reported by
@@ -298,6 +376,44 @@ fn validate_option(p: &mut Problems, v: &Value, path: &str) -> Option<DossierOpt
     })
 }
 
+fn validate_context_entry(p: &mut Problems, v: &Value, path: &str) -> Option<ContextEntry> {
+    let map = p.object_with(
+        v,
+        path,
+        &["kind", "ref", "title"],
+        &["excerpt", "why", "claim_id"],
+    )?;
+    let kind = p.string(map, "kind", path);
+    if kind.is_some_and(|k| !CONTEXT_KINDS.contains(&k)) {
+        p.push(
+            &format!("{path}.kind"),
+            format!("must be one of {}", CONTEXT_KINDS.join(", ")),
+        );
+    }
+    let reference = p.bounded(map, "ref", path, CONTEXT_FIELD_MAX_CHARS, false);
+    let title = p.bounded(map, "title", path, CONTEXT_FIELD_MAX_CHARS, false);
+    let excerpt = match map.get("excerpt") {
+        None | Some(Value::Null) => Some(String::new()),
+        Some(_) => p.bounded(map, "excerpt", path, EXCERPT_MAX_CHARS, true),
+    };
+    let why = match map.get("why") {
+        None | Some(Value::Null) => Some(String::new()),
+        Some(_) => p.bounded(map, "why", path, CONTEXT_FIELD_MAX_CHARS, true),
+    };
+    let claim_id = match map.get("claim_id") {
+        None | Some(Value::Null) => Some(None),
+        Some(_) => p.uuid(map, "claim_id", path).map(Some),
+    };
+    Some(ContextEntry {
+        kind: kind.filter(|k| CONTEXT_KINDS.contains(k))?.to_string(),
+        reference: reference?,
+        title: title?,
+        excerpt: excerpt?,
+        why: why?,
+        claim_id: claim_id?,
+    })
+}
+
 fn validate_dossier(p: &mut Problems, v: &Value, path: &str) -> Option<DossierRow> {
     let fields = [
         "item_id",
@@ -307,7 +423,7 @@ fn validate_dossier(p: &mut Problems, v: &Value, path: &str) -> Option<DossierRo
         "recommendation",
         "cluster",
     ];
-    let map = p.object(v, path, &fields)?;
+    let map = p.object_with(v, path, &fields, &["stakes", "context"])?;
     let before = p.0.len();
 
     let item_id = p.uuid(map, "item_id", path);
@@ -392,6 +508,39 @@ fn validate_dossier(p: &mut Problems, v: &Value, path: &str) -> Option<DossierRo
         }
     };
 
+    // A blank stakes is no stakes, as the server stores it.
+    let stakes = match map.get("stakes") {
+        None | Some(Value::Null) => None,
+        Some(_) => p
+            .bounded(map, "stakes", path, STAKES_MAX_CHARS, true)
+            .filter(|s| !s.trim().is_empty()),
+    };
+
+    let mut context = Vec::new();
+    match map.get("context") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(entries)) => {
+            if entries.len() > CONTEXT_MAX_ENTRIES {
+                p.push(
+                    &format!("{path}.context"),
+                    format!(
+                        "has {} entries; the limit is {CONTEXT_MAX_ENTRIES}",
+                        entries.len()
+                    ),
+                );
+            }
+            for (j, entry) in entries.iter().enumerate() {
+                if let Some(e) = validate_context_entry(p, entry, &format!("{path}.context[{j}]")) {
+                    context.push(e);
+                }
+            }
+        }
+        Some(other) => p.push(
+            &format!("{path}.context"),
+            format!("expected an array, found {}", kind(other)),
+        ),
+    }
+
     if p.0.len() > before {
         return None;
     }
@@ -403,6 +552,8 @@ fn validate_dossier(p: &mut Problems, v: &Value, path: &str) -> Option<DossierRo
             options,
             recommendation,
             cluster,
+            stakes,
+            context,
         },
     })
 }
@@ -1105,6 +1256,125 @@ mod tests {
         assert_eq!(problems.len(), 1);
         assert!(problems[0].starts_with("file: not valid JSON"));
         assert!(!problems[0].contains(SENTINEL));
+    }
+
+    fn with_context(item: &str) -> Value {
+        let mut d = dossier(item);
+        d["stakes"] = Value::from(format!("{SENTINEL} stakes"));
+        d["context"] = serde_json::json!([
+            {"kind": "graph", "ref": format!("{SENTINEL} ref"), "title": format!("{SENTINEL} t"),
+             "excerpt": format!("{SENTINEL} e"), "why": format!("{SENTINEL} w"),
+             "claim_id": B},
+            {"kind": "arch_review", "ref": "r", "title": "t", "claim_id": null},
+            {"kind": "code", "ref": "r", "title": "t", "excerpt": "", "why": ""}
+        ]);
+        d
+    }
+
+    /// Stakes and context are carried to the PUT body: an entry's missing or
+    /// null excerpt / why is sent blank, a null claim_id is left out.
+    #[test]
+    fn stakes_and_context_are_carried_to_the_put_body() {
+        let file = serde_json::json!({"dossiers": [with_context(A)], "rulings": []});
+        let docket = validate(file.to_string().as_bytes()).expect("valid");
+        let body = serde_json::to_value(&docket.dossiers[0].dossier).expect("serialize");
+        assert_eq!(body["stakes"], format!("{SENTINEL} stakes"));
+        assert_eq!(
+            body["context"],
+            serde_json::json!([
+                {"kind": "graph", "ref": format!("{SENTINEL} ref"), "title": format!("{SENTINEL} t"),
+                 "excerpt": format!("{SENTINEL} e"), "why": format!("{SENTINEL} w"),
+                 "claim_id": B},
+                {"kind": "arch_review", "ref": "r", "title": "t", "excerpt": "", "why": ""},
+                {"kind": "code", "ref": "r", "title": "t", "excerpt": "", "why": ""}
+            ])
+        );
+        // A blank stakes and an empty context are no stakes and no context.
+        let mut blank = dossier(A);
+        blank["stakes"] = Value::from("  ");
+        blank["context"] = serde_json::json!([]);
+        let file = serde_json::json!({"dossiers": [blank], "rulings": []});
+        let docket = validate(file.to_string().as_bytes()).expect("valid");
+        let body = serde_json::to_value(&docket.dossiers[0].dossier).expect("serialize");
+        assert!(
+            body.get("stakes").is_none() && body.get("context").is_none(),
+            "{body}"
+        );
+    }
+
+    /// The caps admit the largest import data measured (500 characters of
+    /// stakes, 16 entries, a 1,000-character excerpt, 256-character ref /
+    /// title / why, a 2,500-character background) and each cap itself.
+    #[test]
+    fn the_caps_admit_the_measured_import_data() {
+        for (stakes, entries, excerpt, field) in [
+            (500, 16, 1_000, 256),
+            (
+                STAKES_MAX_CHARS,
+                CONTEXT_MAX_ENTRIES,
+                EXCERPT_MAX_CHARS,
+                CONTEXT_FIELD_MAX_CHARS,
+            ),
+        ] {
+            let mut d = dossier(A);
+            d["background"] = Value::from("é".repeat(2_500));
+            d["stakes"] = Value::from("é".repeat(stakes));
+            let entry = serde_json::json!({
+                "kind": "doc", "ref": "é".repeat(field), "title": "é".repeat(field),
+                "excerpt": "é".repeat(excerpt), "why": "é".repeat(field)
+            });
+            d["context"] = Value::Array(vec![entry; entries]);
+            let file = serde_json::json!({"dossiers": [d], "rulings": []});
+            validate(file.to_string().as_bytes()).expect("within the caps");
+        }
+    }
+
+    /// Every stakes and context problem is named by its path, and no message
+    /// quotes the file's text.
+    #[test]
+    fn a_bad_stakes_or_context_is_named_and_no_text_is_quoted() {
+        let mut long_stakes = dossier(A);
+        long_stakes["stakes"] = Value::from(SENTINEL.repeat(1 + STAKES_MAX_CHARS / SENTINEL.len()));
+        let mut many = dossier(A);
+        let entry = serde_json::json!({"kind": "pr", "ref": "r", "title": "t"});
+        many["context"] = Value::Array(vec![entry; CONTEXT_MAX_ENTRIES + 1]);
+        let mut bad = dossier(B);
+        bad["context"] = serde_json::json!([
+            {"kind": SENTINEL, "ref": "r", "title": "t"},
+            {"kind": "doc", "ref": " ", "title": "t"},
+            {"kind": "doc", "ref": "r", "title": "t", "excerpt": SENTINEL.repeat(200)},
+            {"kind": "doc", "ref": "r", "title": "t", "claim_id": SENTINEL},
+            {"kind": "doc", "ref": "r", "title": "t", "url": SENTINEL},
+            {"kind": "doc", "title": "t"},
+            SENTINEL
+        ]);
+        let mut not_array = dossier(B);
+        not_array["context"] = Value::from(SENTINEL);
+        let file = serde_json::json!({
+            "dossiers": [long_stakes, many, bad, not_array],
+            "rulings": []
+        });
+        let problems = validate(file.to_string().as_bytes()).expect_err("invalid");
+        for path in [
+            "dossiers[0].stakes: has ",
+            "dossiers[1].context: has 21 entries; the limit is 20",
+            "dossiers[2].context[0].kind: must be one of graph, code, doc, pr, arch_review",
+            "dossiers[2].context[1].ref: is empty",
+            "dossiers[2].context[2].excerpt: has ",
+            "dossiers[2].context[3].claim_id: is not a UUID",
+            "dossiers[2].context[4]: unknown field `url`",
+            "dossiers[2].context[5]: missing field `ref`",
+            "dossiers[2].context[6]: expected an object, found a string",
+            "dossiers[3].context: expected an array, found a string",
+        ] {
+            assert!(
+                problems.iter().any(|p| p.starts_with(path)),
+                "missing {path}: {problems:?}"
+            );
+        }
+        for p in &problems {
+            assert!(!p.contains(SENTINEL), "a problem quotes the file: {p}");
+        }
     }
 
     /// The PUT body is the dossier WITHOUT its item_id (the path carries it).
