@@ -243,6 +243,7 @@ async fn report_workflow_outcome_weights_its_quality_as_an_agent_assessment(pool
             outcome_details: "ran".to_string(),
             quality: Some(0.8),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )

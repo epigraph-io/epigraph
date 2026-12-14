@@ -100,6 +100,7 @@ async fn report_outcome_dispatches_to_hierarchical_when_id_is_a_workflows_row(po
             outcome_details: "test outcome".to_string(),
             quality: None,
             goal_text: Some(goal.clone()),
+            index_outcome: false,
         },
         None,
     )
@@ -192,6 +193,7 @@ async fn report_outcome_still_handles_legacy_flat_workflow_claim_id(pool: PgPool
             outcome_details: "keyed flat report".to_string(),
             quality: Some(0.8),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )
@@ -222,6 +224,7 @@ async fn report_outcome_still_handles_legacy_flat_workflow_claim_id(pool: PgPool
             outcome_details: "flat report with metrics".to_string(),
             quality: Some(0.8),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )
@@ -260,6 +263,7 @@ async fn report_outcome_still_handles_legacy_flat_workflow_claim_id(pool: PgPool
             outcome_details: "legacy path test".to_string(),
             quality: Some(0.8),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )
@@ -309,6 +313,7 @@ async fn report_outcome_404s_for_truly_unknown_id(pool: PgPool) {
             outcome_details: "x".to_string(),
             quality: None,
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )

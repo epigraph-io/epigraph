@@ -177,6 +177,7 @@ async fn report(
         variance: 0.0,
         step_executions_written: 1,
         unresolved_step_indices: vec![],
+        outcome_claim_id: None,
     };
     let id = WorkflowRepository::insert_hierarchical_outcome_report(
         &mut tx,

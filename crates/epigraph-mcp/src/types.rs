@@ -1211,6 +1211,12 @@ pub struct ReportWorkflowOutcomeParams {
         description = "Your specific goal for this run. If omitted it falls back to the workflow's goal for a legacy flat workflow claim, and to the literal 'hierarchical' for a workflows-table id. More specific goal text improves future affinity matching on both paths; for a workflows-table id an omitted goal is not embedded."
     )]
     pub goal_text: Option<String>,
+
+    #[schemars(
+        description = "Default false. true also writes, in the same all-or-nothing transaction, a companion claim that recall can find: 'Workflow outcome (<success|failure>, <date>): <outcome_details>' plus each execution_log entry's actual text and deviation, at most 2048 bytes. It quotes nothing of the plan (not its goal, title or step text, nor your planned or goal_text). It is yours: authored by you, owned and visible as your default for submit_claim (your default team, else private to you; never public), embedded, labelled status and workflow-outcome, plus workflow:<id> only for a public plan, with a cites edge to the workflow's claim when one with that id is readable to you. Belief-neutral: no evidence, no belief change. Returned as outcome_claim_id; a replay of the same idempotency_key returns the first report's id and writes no second claim. Refused, with nothing written, when your default team is one you write only through your operator."
+    )]
+    #[serde(default)]
+    pub index_outcome: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2923,6 +2929,10 @@ pub struct ReportWorkflowOutcomeResponse {
     /// Present when [`Self::cache_written`] is `false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// The companion claim `index_outcome: true` wrote (backlog c276b834);
+    /// absent otherwise, so a report without it answers as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome_claim_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

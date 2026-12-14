@@ -560,6 +560,7 @@ async fn report_workflow_outcome_on_a_world_workflow_claim_leaves_its_truth_alon
             outcome_details: "ran clean".into(),
             quality: Some(0.9),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )
@@ -598,6 +599,7 @@ fn clean_outcome(wf: Uuid) -> ReportWorkflowOutcomeParams {
         outcome_details: "ran clean".into(),
         quality: Some(0.9),
         goal_text: None,
+        index_outcome: false,
     }
 }
 

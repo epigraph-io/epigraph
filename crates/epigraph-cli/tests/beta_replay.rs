@@ -477,6 +477,7 @@ async fn workflow_outcome_rows_are_reported_and_excludable_apart(pool: PgPool) {
             quality: Some(0.8),
             goal_text: None,
             idempotency_key: None,
+            index_outcome: false,
         },
         None,
     )

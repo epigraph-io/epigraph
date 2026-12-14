@@ -266,6 +266,7 @@ fn outcome(workflow_id: Uuid, key: Option<&str>) -> ReportWorkflowOutcomeParams 
         idempotency_key: key.map(str::to_string),
         quality: None,
         goal_text: None,
+        index_outcome: false,
     }
 }
 

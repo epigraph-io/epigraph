@@ -285,6 +285,7 @@ async fn a_retry_replays_for_the_reporter_and_a_stranger_learns_nothing(pool: Pg
         variance: 0.0,
         step_executions_written: 0,
         unresolved_step_indices: vec![],
+        outcome_claim_id: None,
     };
     let report_id = WorkflowRepository::insert_hierarchical_outcome_report(
         &mut tx,

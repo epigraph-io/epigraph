@@ -414,6 +414,7 @@ pub async fn report_hierarchical_outcome(
             outcome_details: &params.outcome_details,
             idempotency_key: params.idempotency_key.as_deref(),
             metrics: params.metrics.as_ref(),
+            companion: None,
         },
     )
     .await
@@ -434,6 +435,19 @@ pub struct OutcomeReportMeta<'a> {
     /// stored on the report row; an empty object is stored as NULL. A replay
     /// answers from the stored row and ignores these (first write wins).
     pub metrics: Option<&'a std::collections::BTreeMap<String, f64>>,
+    /// The reporter-owned companion claim to write in the report's own
+    /// transaction (`report_workflow_outcome`'s `index_outcome`, backlog
+    /// c276b834), built and resolved before the transaction opens. `None`
+    /// writes none, and the report is byte-identical to one without it.
+    pub companion: Option<CompanionWrite<'a>>,
+}
+
+/// A companion claim to write with a report, and the key that attests its
+/// edges.
+#[derive(Debug, Clone, Copy)]
+pub struct CompanionWrite<'a> {
+    pub companion: &'a epigraph_service::workflow_outcome::OutcomeCompanion,
+    pub edge_key: Option<epigraph_db::repos::EdgeSigningKey<'a>>,
 }
 
 /// Refuse a key or a details text migration 221 would refuse, or a metrics
@@ -485,6 +499,9 @@ fn outcome_response(
     });
     if let Some(w) = unresolved_steps_warning(&result.unresolved_step_indices) {
         response["warning"] = serde_json::Value::String(w);
+    }
+    if let Some(id) = result.outcome_claim_id {
+        response["outcome_claim_id"] = serde_json::Value::String(id.to_string());
     }
     response
 }
@@ -802,6 +819,26 @@ pub async fn do_report_hierarchical_outcome_as(
         .map_err(internal_error)?;
     }
 
+    // 5b. The reporter's companion claim, when asked for (backlog c276b834):
+    //     owned by the reporter at its default visibility, on this transaction,
+    //     so a refusal rolls the whole report back. Before the report row, so
+    //     its id is stored in the result a replay answers.
+    let outcome_claim_id = match meta.companion {
+        Some(write) => Some(
+            epigraph_service::workflow_outcome::write_outcome_companion(
+                &mut tx,
+                viewer,
+                write.companion,
+                workflow_id,
+                write.edge_key,
+                "report_workflow_outcome",
+            )
+            .await
+            .map_err(crate::errors::from_service)?,
+        ),
+        None => None,
+    };
+
     // 6. The report's own row: what it said and what it produced, so a retry
     //    with its key is answered from here. Same transaction: a refused row
     //    rolls back the counters and every step row.
@@ -810,6 +847,7 @@ pub async fn do_report_hierarchical_outcome_as(
         variance,
         step_executions_written: step_executions.len(),
         unresolved_step_indices: unresolved,
+        outcome_claim_id,
     };
     let report_id = epigraph_db::WorkflowRepository::insert_hierarchical_outcome_report(
         &mut tx,
@@ -1565,6 +1603,7 @@ mod tests {
             outcome_details: "first attempt: all checks passed",
             idempotency_key: Some("run-7f3a"),
             metrics: None,
+            companion: None,
         };
         let first = report_with_meta(&pool, workflow_id, true, meta)
             .await
@@ -1582,6 +1621,7 @@ mod tests {
                 outcome_details: "retry",
                 idempotency_key: Some("run-7f3a"),
                 metrics: None,
+                companion: None,
             },
         )
         .await
@@ -1618,6 +1658,7 @@ mod tests {
                 outcome_details: "second run",
                 idempotency_key: Some("run-8b21"),
                 metrics: None,
+                companion: None,
             },
         )
         .await
@@ -1646,6 +1687,7 @@ mod tests {
                 outcome_details: "gate 3 failed: lint ratchet",
                 idempotency_key: None,
                 metrics: None,
+                companion: None,
             },
         )
         .await
@@ -1679,6 +1721,7 @@ mod tests {
                         outcome_details: "raced",
                         idempotency_key: Some("race-key"),
                         metrics: None,
+                        companion: None,
                     },
                 )
                 .await
@@ -1737,16 +1780,19 @@ mod tests {
                 outcome_details: "",
                 idempotency_key: Some("   "),
                 metrics: None,
+                companion: None,
             },
             OutcomeReportMeta {
                 outcome_details: "",
                 idempotency_key: Some(&long_key),
                 metrics: None,
+                companion: None,
             },
             OutcomeReportMeta {
                 outcome_details: &long_details,
                 idempotency_key: None,
                 metrics: None,
+                companion: None,
             },
         ] {
             let err = report_with_meta(&pool, workflow_id, true, meta)
@@ -1803,6 +1849,7 @@ mod tests {
                     outcome_details: "",
                     idempotency_key: None,
                     metrics,
+                    companion: None,
                 },
             )
             .await
@@ -1866,6 +1913,7 @@ mod tests {
                     outcome_details: "",
                     idempotency_key: None,
                     metrics: Some(metrics),
+                    companion: None,
                 },
             )
             .await
