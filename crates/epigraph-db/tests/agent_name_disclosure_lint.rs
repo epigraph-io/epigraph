@@ -34,6 +34,7 @@
 //! are not scanned.
 
 mod lint_text;
+mod source_files;
 
 use lint_text::spend_views;
 use std::path::{Path, PathBuf};
@@ -295,7 +296,8 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Every `crates/<crate>/src/**/*.rs`, as `(<crate>/src/..., source)` with
-/// the `#[cfg(test)] mod` tail cut.
+/// the `#[cfg(test)] mod` tail cut, except a file holding a whole
+/// `#[cfg(test)]` module (`source_files::test_module_files`).
 fn sources() -> Vec<(String, String)> {
     let root = workspace().join("crates");
     let mut out = Vec::new();
@@ -309,14 +311,21 @@ fn sources() -> Vec<(String, String)> {
                 .expect("under crates/")
                 .to_string_lossy()
                 .replace('\\', "/");
-            let mut text = std::fs::read_to_string(&f).expect("read source");
-            if let Some(at) = cfg_test_mod(&text) {
-                text.truncate(at);
-            }
+            let text = std::fs::read_to_string(&f).expect("read source");
             out.push((rel, text));
         }
     }
-    out
+    // A file holding a whole `#[cfg(test)]` module is a test, as an inline
+    // one is; named from the untruncated texts, which hold the declarations.
+    source_files::without_test_module_files(out)
+        .into_iter()
+        .map(|(rel, mut text)| {
+            if let Some(at) = cfg_test_mod(&text) {
+                text.truncate(at);
+            }
+            (rel, text)
+        })
+        .collect()
 }
 
 fn cfg_test_mod(src: &str) -> Option<usize> {

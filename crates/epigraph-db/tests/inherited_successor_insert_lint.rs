@@ -72,8 +72,15 @@ fn inserts_a_claim_naming_supersedes(sql: &str) -> bool {
 
 /// The `(path, fn)` of every matching site in `sources`.
 fn sites(sources: &[Source]) -> BTreeSet<(String, String)> {
+    // A file holding a whole `#[cfg(test)]` module is a fixture, as an inline
+    // `#[cfg(test)] mod` (blanked by `rust_view`) is.
+    let files: Vec<(String, String)> = sources
+        .iter()
+        .map(|s| (s.path.clone(), s.text.clone()))
+        .collect();
+    let tests = source_files::test_module_files(&files);
     let mut out = BTreeSet::new();
-    for s in sources {
+    for s in sources.iter().filter(|s| !tests.contains(&s.path)) {
         let view = rust_view(&s.text);
         let units = RustUnits::new(&view.code);
         for lit in &view.literals {
@@ -174,6 +181,34 @@ fn the_pin_finds_a_new_writer_and_ignores_fixtures() {
         )
         .is_empty(),
         "the column outside the INSERT statement"
+    );
+}
+
+/// A unit-test module kept in a file of its own (`#[cfg(test)] mod t;`, the
+/// layout `repos/claim/` uses) is a fixture like an inline one; the same
+/// file declared as a production child (`mod t;`) is measured.
+#[test]
+fn a_cfg_test_module_file_is_a_fixture_and_a_production_child_is_not() {
+    let base = rust_sources();
+    let parent = "crates/epigraph-api/src/routes/scratch_r85.rs";
+    let child = "crates/epigraph-api/src/routes/scratch_r85/t.rs";
+    let insert = "async fn fixture() { sqlx::query(\"INSERT INTO claims (id, agent_id, \
+                  supersedes) VALUES ($1, $2, $3)\"); }";
+    let hit = |declaration: &str| -> BTreeSet<(String, String)> {
+        let tree = with_scratch(&with_scratch(&base, parent, declaration), child, insert);
+        sites(&tree)
+            .into_iter()
+            .filter(|(p, _)| p == child)
+            .collect()
+    };
+    assert!(
+        hit("#[cfg(test)]\nmod t;\n").is_empty(),
+        "a #[cfg(test)] module file is not a served write"
+    );
+    assert_eq!(
+        hit("mod t;\n"),
+        BTreeSet::from([(child.to_string(), "fixture".to_string())]),
+        "a production child module is measured"
     );
 }
 

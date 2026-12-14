@@ -33,6 +33,7 @@
 
 #![allow(dead_code)] // each lint uses a different subset of this module
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Modules registered by their file path whose code may live in a directory
@@ -227,13 +228,101 @@ pub fn fn_body<'a>(files: &'a [(String, String)], signature: &str) -> &'a str {
     panic!("unbalanced braces after `{signature}`");
 }
 
+/// The paths among `files` that hold a whole `#[cfg(test)]` module: the
+/// `<name>.rs` (or `<name>/mod.rs`) that a file of `files` declares as
+/// `#[cfg(test)] mod <name>;` (optionally `pub`, `pub(crate)` or
+/// `pub(super)`), resolved as rustc resolves it: next to a `lib.rs`,
+/// `main.rs` or `mod.rs`, and in the `<stem>/` directory of any other file.
+///
+/// An inline `#[cfg(test)] mod <name> { .. }` is the scanners' own business
+/// (each strips it from the text); this names the file a test module was
+/// moved into, which a scanner would otherwise read as production code. Only
+/// a declaration that starts its line counts, so a doc comment quoting one
+/// names no file. A module given its file with `#[path]` is not resolved.
+///
+/// A declaration in any file of a split module ([`SPLIT_MODULES`]) also
+/// resolves in the module's own directory: [`split_module`] moves the module
+/// file's second half, declarations included, into a child file, and the
+/// split must measure the same.
+pub fn test_module_files(files: &[(String, String)]) -> BTreeSet<String> {
+    const ATTR: &str = "#[cfg(test)]";
+    let mut out = BTreeSet::new();
+    for (path, text) in files {
+        let (dir, file) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+        let mut module_dirs = vec![match file {
+            "lib.rs" | "main.rs" | "mod.rs" => dir.to_string(),
+            f => {
+                let stem = f.strip_suffix(".rs").unwrap_or(f);
+                if dir.is_empty() {
+                    stem.to_string()
+                } else {
+                    format!("{dir}/{stem}")
+                }
+            }
+        }];
+        let key = module_key(path);
+        if key != *path {
+            module_dirs.push(key.strip_suffix(".rs").unwrap_or(&key).to_string());
+        }
+        for (at, _) in text.match_indices(ATTR) {
+            let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+            if !text[line_start..at].trim().is_empty() {
+                continue;
+            }
+            let rest = text[at + ATTR.len()..].trim_start();
+            let rest = ["pub(crate) ", "pub(super) ", "pub "]
+                .iter()
+                .find_map(|v| rest.strip_prefix(v))
+                .unwrap_or(rest);
+            let Some(rest) = rest.strip_prefix("mod ") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.is_empty() || !rest[name.len()..].trim_start().starts_with(';') {
+                continue; // an inline `mod name { .. }`
+            }
+            for module_dir in &module_dirs {
+                let prefix = if module_dir.is_empty() {
+                    String::new()
+                } else {
+                    format!("{module_dir}/")
+                };
+                for candidate in [
+                    format!("{prefix}{name}.rs"),
+                    format!("{prefix}{name}/mod.rs"),
+                ] {
+                    if files.iter().any(|(p, _)| *p == candidate) {
+                        out.insert(candidate);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `files` without the ones [`test_module_files`] names.
+pub fn without_test_module_files(files: Vec<(String, String)>) -> Vec<(String, String)> {
+    let tests = test_module_files(&files);
+    files
+        .into_iter()
+        .filter(|(p, _)| !tests.contains(p))
+        .collect()
+}
+
 /// Every `.rs` under `dir`, recursively, keyed by its path relative to `dir`
 /// passed through [`module_key`], sorted by key then path. A split module's
 /// files all key as its registered file name (`claim/dedup.rs` as
 /// `claim.rs`); a file in any other subdirectory keys as its relative path,
-/// so it is scanned rather than skipped.
+/// so it is scanned rather than skipped. A file holding a whole
+/// `#[cfg(test)]` module ([`test_module_files`]) is left out, as the
+/// scanners strip an inline one.
 pub fn repo_sources_in(dir: &Path) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String, String)> = read_tree(dir, dir)
+    let mut out: Vec<(String, String, String)> = without_test_module_files(read_tree(dir, dir))
         .into_iter()
         .map(|(rel, text)| (module_key(&rel), rel, text))
         .collect();
