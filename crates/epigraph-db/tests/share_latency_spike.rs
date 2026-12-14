@@ -131,7 +131,7 @@
 //!   `SetBased`'s definers are already bound to the caller's live shares.
 //! * The rule that a BBA counts only when EVERY referent is shared: the fold
 //!   checks only the evidence referent.
-//! * The withheld marker and its propagation, and the K1 dependence grouping
+//! * The withheld marker and its propagation, and the dependence grouping
 //!   of BBAs before combination.
 //! * The fold inputs' access path. Here `share_fold_inputs` is an invoker
 //!   function over row-secured `bbas` and `evidence`, and the `bbas` policy
