@@ -50,31 +50,19 @@ const POINTED: &[&str] = &[
     "batch_submit_claims",
     // Trimmed under the 2026-12-14 1,500-character cap with no allowlist
     // (backlog a4fd4332, split 4/4; the cap is now a 3,000-character
-    // backstop, ruling b5a6b4b5).
-    "apply_label_dedup",
+    // backstop, ruling b5a6b4b5). Their usage detail is back in the
+    // description (backlog 979ff4dd). A section stays where it still holds
+    // text the description leaves out; a tool whose section held only its
+    // pre-trim text, now fully back, lost the section and its pointer.
     "backfill_embeddings",
-    "check_already_ingested",
-    "countersign_authorship",
-    "export_provenance_prov_o",
-    "find_workflow",
     "link_alternative",
-    "list_workflows",
     "patch_claim",
     "patch_edge",
-    "plan_label_dedup",
-    "publicize_claims",
     "query_claims",
-    "query_paper",
-    "query_undecomposed_claims",
     "recompute_beliefs",
-    "report_workflow_outcome",
-    "retire_match_candidate",
     "retract_bba",
     "set_source_reliability",
     "submit_bug_report",
-    "unmark_duplicate",
-    "unretract_bba",
-    "update_labels",
 ];
 
 fn doc() -> String {
