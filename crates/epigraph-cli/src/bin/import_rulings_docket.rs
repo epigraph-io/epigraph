@@ -68,14 +68,22 @@
 //! streak of 403s on `--max-403-streak` distinct items in a row, which is what a
 //! wrong `--group-id` (a group the caller does not write to) looks like.
 //!
-//! `--check-items` writes nothing. It reads each row's item once
-//! (`GET /api/v1/rulings/docket/:item_id`, and on a 404 `GET
+//! `--check-items` writes nothing. It reads the token's agent once (`GET
+//! /api/v1/agents/me`) and each row's item once (`GET
+//! /api/v1/rulings/docket/:item_id`, and on a 404 `GET
 //! /api/v1/claims/:item_id` to tell an unreadable item from a claim that is
 //! not a docket item) and reports, by row, what a run would meet: a 404 or a
 //! 400 refusal, an item that already holds ANOTHER dossier (the row would be
 //! written as its newest, so run a history file only for items without one)
-//! or another ruling, and rows the server already holds. Dossiers are
-//! compared as JSON and rulings by choice and note. It cannot predict a 403.
+//! or another ruling, and rows the server already holds. A ruling is present
+//! only when the token's agent wrote one with the same choice and note; one
+//! that only another author wrote is flagged (a run would write a second
+//! copy), and one owned by another group, or superseded by a later ruling and
+//! sent with a different `ruled_at`, is a would-be 409. Dossiers are compared
+//! as JSON only: the docket read names no dossier's author or owner, so a
+//! dossier another token wrote reads as present although a run would write a
+//! second copy, or answer 409 when another group owns it. It cannot predict a
+//! 403 either.
 //!
 //! Exit status: 0 when every attempted row was created or unchanged (with
 //! `--check-items`: every row is new or already present); 1 when a row was
@@ -182,9 +190,11 @@ struct Args {
     /// (the write would be refused 404), a claim that is not a current docket
     /// item (400), an item that already holds another dossier (the row would
     /// become its newest, over a dossier written earlier) or another ruling,
-    /// and rows already present (a run answers them unchanged). Exits 0 when
-    /// every row is new or present, else 1. It cannot predict a 403: a group
-    /// the token does not write, or an item private to a group it only reads.
+    /// and rows already present (a run answers them unchanged; a ruling only
+    /// when the token's agent wrote it, for --group-id). Exits 0 when every
+    /// row is new or present, else 1. It cannot predict a 403 (a group the
+    /// token does not write, an item private to a group it only reads), nor a
+    /// dossier another token wrote (it reads as present).
     #[arg(long)]
     check_items: bool,
 
@@ -1160,16 +1170,25 @@ struct RulingRead {
     choice: String,
     #[serde(default)]
     note: String,
+    author_agent_id: Uuid,
+    owner_group_id: Uuid,
+    ruled_at: String,
+    is_current: bool,
+}
+
+/// The parts of `GET /api/v1/agents/me` the check reads.
+#[derive(Deserialize)]
+struct WhoAmI {
+    agent_id: Uuid,
 }
 
 /// What the server holds for one item, as the token reads it.
 enum ItemState {
     /// A readable, current docket item: its dossiers (each stored dossier
-    /// without its `item_id`, as a PUT body's dossier) and its rulings'
-    /// `(choice, note)`.
+    /// without its `item_id`, as a PUT body's dossier) and its rulings.
     Docket {
         dossiers: Vec<Value>,
-        rulings: Vec<(String, String)>,
+        rulings: Vec<RulingRead>,
     },
     /// Neither the docket read nor the claim read finds it: a write is
     /// refused 404.
@@ -1207,11 +1226,7 @@ async fn item_state(client: &reqwest::Client, api_url: &str, item_id: Uuid) -> I
                         dossier
                     })
                     .collect(),
-                rulings: detail
-                    .rulings
-                    .into_iter()
-                    .map(|r| (r.choice, r.note))
-                    .collect(),
+                rulings: detail.rulings,
             }
         }
         Ok((StatusCode::UNAUTHORIZED, _)) => ItemState::Unauthorized,
@@ -1238,6 +1253,10 @@ enum RowCheck {
     Present,
     /// The item holds this many OTHER dossiers or rulings.
     OntoOthers(usize),
+    /// The item holds this ruling's choice and note, but only under another
+    /// author: a re-submit matches on (content, author), so a run would write
+    /// a second copy under this token. Counted as onto another ruling.
+    OtherAuthor,
     /// A run would be refused with this status.
     Refused(u16, &'static str),
     /// The check could not tell.
@@ -1268,16 +1287,40 @@ fn dossier_check(state: &ItemState, row: &DossierRow) -> RowCheck {
     })
 }
 
-fn ruling_check(state: &ItemState, row: &RulingRow) -> RowCheck {
-    row_check(state, |s| match s {
-        ItemState::Docket { rulings, .. } => (
-            rulings
-                .iter()
-                .any(|(c, n)| *c == row.choice && *n == row.note),
-            rulings.len(),
-        ),
-        _ => (false, 0),
-    })
+/// One ruling row against its item, as the server would decide a re-submit
+/// by `me` for `group_id`: a stored ruling with the row's choice and note
+/// matches only when `me` wrote it (dedup is on content and author), and is
+/// answered unchanged only when `group_id` owns it (else 409) and it is the
+/// item's current ruling or carries the row's own `ruled_at` (else 409: a
+/// later ruling supersedes it).
+fn ruling_check(state: &ItemState, row: &RulingRow, me: Uuid, group_id: Uuid) -> RowCheck {
+    let ItemState::Docket { rulings, .. } = state else {
+        return row_check(state, |_| (false, 0));
+    };
+    let same_text = |r: &&RulingRead| r.choice == row.choice && r.note == row.note;
+    let Some(mine) = rulings
+        .iter()
+        .filter(same_text)
+        .find(|r| r.author_agent_id == me)
+    else {
+        return if rulings.iter().any(|r| same_text(&r)) {
+            RowCheck::OtherAuthor
+        } else {
+            row_check(state, |_| (false, rulings.len()))
+        };
+    };
+    if mine.owner_group_id != group_id {
+        return RowCheck::Refused(409, "this ruling is already recorded under another group");
+    }
+    let same_instant =
+        DateTime::parse_from_rfc3339(&mine.ruled_at).is_ok_and(|stored| stored == row.ruled_at);
+    if !mine.is_current && !same_instant {
+        return RowCheck::Refused(
+            409,
+            "this ruling is already recorded and a later ruling supersedes it",
+        );
+    }
+    RowCheck::Present
 }
 
 /// Counts of one row kind's checks.
@@ -1295,7 +1338,7 @@ impl CheckTally {
         match check {
             RowCheck::New => self.new += 1,
             RowCheck::Present => self.present += 1,
-            RowCheck::OntoOthers(_) => self.onto_others += 1,
+            RowCheck::OntoOthers(_) | RowCheck::OtherAuthor => self.onto_others += 1,
             RowCheck::Refused(..) => self.refused += 1,
             RowCheck::Failed(_) => self.failed += 1,
         }
@@ -1329,6 +1372,12 @@ fn report_check(what: &str, index: usize, item_id: Uuid, check: &RowCheck, other
                  {consequence}"
             );
         }
+        RowCheck::OtherAuthor => {
+            eprintln!(
+                "{what}[{index}] item {item_id}: the item holds this {other} under another \
+                 author; a run with this token would write a second copy"
+            );
+        }
         RowCheck::Refused(status, why) => {
             eprintln!("{what}[{index}] item {item_id}: a run would be refused {status} ({why})");
         }
@@ -1344,9 +1393,46 @@ fn report_check(what: &str, index: usize, item_id: Uuid, check: &RowCheck, other
 async fn check_items(
     client: &reqwest::Client,
     api_url: &str,
+    group_id: Uuid,
     docket: &Docket,
     limit: Option<usize>,
 ) -> bool {
+    // Whose rulings a run would match: a re-submit dedups on (content,
+    // author), so a stored ruling counts as this row only when the token's
+    // agent wrote it.
+    let whoami = format!("{}/api/v1/agents/me", api_url.trim_end_matches('/'));
+    let me = match exchange(|| client.get(&whoami)).await {
+        Ok((status, body)) if status.is_success() => match serde_json::from_str::<WhoAmI>(&body) {
+            Ok(w) => w.agent_id,
+            Err(_) => {
+                eprintln!(
+                    "agents/me: {} does not parse; the check stops here",
+                    status.as_u16()
+                );
+                println!("check-items: nothing was written");
+                return false;
+            }
+        },
+        Ok((StatusCode::UNAUTHORIZED, _)) => {
+            eprintln!("agents/me: refused 401; the token is not accepted, so the check stops here");
+            println!("check-items: nothing was written");
+            return false;
+        }
+        Ok((status, _)) => {
+            eprintln!(
+                "agents/me: answered {}; the token's agent is unknown, so the check stops here",
+                status.as_u16()
+            );
+            println!("check-items: nothing was written");
+            return false;
+        }
+        Err(why) => {
+            eprintln!("agents/me: check failed ({why}); the check stops here");
+            println!("check-items: nothing was written");
+            return false;
+        }
+    };
+
     let cap = |n: usize| limit.map_or(n, |l| l.min(n));
     let dossier_rows = &docket.dossiers[..cap(docket.dossiers.len())];
     let ruling_rows = &docket.rulings[..cap(docket.rulings.len())];
@@ -1389,7 +1475,7 @@ async fn check_items(
     }
     let mut rulings = CheckTally::default();
     for (i, row) in ruling_rows.iter().enumerate() {
-        let check = ruling_check(&states[&row.item_id], row);
+        let check = ruling_check(&states[&row.item_id], row, me, group_id);
         report_check("rulings", i, row.item_id, &check, "ruling");
         rulings.record(&check);
     }
@@ -1466,7 +1552,7 @@ async fn main() -> ExitCode {
     };
 
     if args.check_items {
-        let clean = check_items(&client, &args.api_url, &docket, args.limit).await;
+        let clean = check_items(&client, &args.api_url, args.group_id, &docket, args.limit).await;
         return if clean {
             ExitCode::SUCCESS
         } else {

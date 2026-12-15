@@ -27,6 +27,9 @@ const FIXTURE: &str = concat!(
 const TEXT: &str = "SYNTHETIC-FIXTURE-TEXT";
 const TOKEN: &str = "tok-SECRET-SENTINEL-0123456789";
 const GROUP: &str = "00000000-0000-4000-8000-00000000a001";
+/// The token's agent, as `GET /api/v1/agents/me` answers it in the
+/// `--check-items` tests.
+const ME: &str = "00000000-0000-4000-8000-00000000b001";
 
 struct Run {
     code: Option<i32>,
@@ -883,10 +886,18 @@ fn stored_dossier(row: &Value) -> Value {
     d
 }
 
+/// A fixture ruling row as the server stores it: written by [`ME`] for
+/// [`GROUP`], the item's current ruling.
 fn stored_ruling(row: &Value) -> Value {
     json!({"claim_id": "00000000-0000-4000-8000-0000000c0e01", "item_id": row["item_id"],
            "choice": row["choice"], "note": row["note"], "ruled_at": row["ruled_at"],
-           "is_current": true})
+           "author_agent_id": ME, "owner_group_id": GROUP,
+           "created_at": "2026-01-01T00:00:00Z", "is_current": true})
+}
+
+/// `GET /api/v1/agents/me` answers [`ME`], once.
+async fn mount_me(server: &MockServer) {
+    mount_get(server, "/api/v1/agents/me", 200, json!({"agent_id": ME})).await;
 }
 
 async fn mount_get(server: &MockServer, route: &str, status: u16, body: Value) {
@@ -920,6 +931,7 @@ async fn check_items_reports_what_a_run_would_meet_and_writes_nothing() {
     let fx = fixture();
     let server = MockServer::start().await;
     refuse_writes(&server).await;
+    mount_me(&server).await;
     let mut other = stored_dossier(&fx["dossiers"][0]);
     other["question"] = json!(format!("{TEXT}: an older question"));
     mount_get(
@@ -994,6 +1006,7 @@ async fn check_items_after_an_import_finds_every_row_present() {
     let fx = fixture();
     let server = MockServer::start().await;
     refuse_writes(&server).await;
+    mount_me(&server).await;
     let d = fx["dossiers"].as_array().expect("dossiers");
     let rl = fx["rulings"].as_array().expect("rulings");
     mount_get(
@@ -1033,12 +1046,103 @@ async fn check_items_after_an_import_finds_every_row_present() {
     server.verify().await;
 }
 
+/// A stored ruling with the row's choice and note is this row only as the
+/// server's re-submit decides it: written by the token's agent (dedup is on
+/// content and author), owned by --group-id, and current or sent with its own
+/// `ruled_at`. Another author's copy is flagged (a run writes a second one);
+/// another group's, or a superseded one re-sent with a different `ruled_at`,
+/// is a would-be 409; a superseded one with its own `ruled_at` is present.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_items_matches_a_ruling_only_as_the_servers_resubmit_would() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    refuse_writes(&server).await;
+    mount_me(&server).await;
+    let d = fx["dossiers"].as_array().expect("dossiers");
+    let rl = fx["rulings"].as_array().expect("rulings");
+    let mut other_author = stored_ruling(&rl[0]);
+    other_author["author_agent_id"] = json!("00000000-0000-4000-8000-00000000b002");
+    let mut other_group = stored_ruling(&rl[1]);
+    other_group["owner_group_id"] = json!("00000000-0000-4000-8000-00000000a002");
+    let mut superseded = stored_ruling(&rl[2]);
+    superseded["is_current"] = json!(false);
+    superseded["ruled_at"] = json!("2025-12-31T00:00:00Z");
+    let mut later = stored_ruling(&rl[2]);
+    later["choice"] = json!("later");
+    later["ruled_at"] = json!("2026-06-01T00:00:00Z");
+    // The same superseded ruling, stored with the row's own instant in the
+    // server's spelling: an import re-run, answered unchanged.
+    let mut own_instant = superseded.clone();
+    own_instant["ruled_at"] = json!("2026-03-04T05:06:07.250000Z");
+    for (item, dossiers, rulings) in [
+        (D1, vec![stored_dossier(&d[0])], vec![other_author]),
+        (D2, vec![stored_dossier(&d[1])], vec![other_group]),
+        (D3, vec![], vec![superseded, later.clone()]),
+    ] {
+        mount_get(
+            &server,
+            &format!("/api/v1/rulings/docket/{item}"),
+            200,
+            docket_detail(item, &dossiers, &rulings),
+        )
+        .await;
+    }
+    let token = token_file();
+    let uri = server.uri();
+
+    let r = run(&check_args(&uri, token.to_str().expect("utf-8")), &[]).await;
+
+    r.assert_private();
+    assert_eq!(r.code, Some(1), "no ruling row is present");
+    assert!(
+        r.stdout.contains(
+            "rulings: 0 new, 0 already present, 1 onto another ruling, 2 would be refused, 0 failed"
+        ),
+        "{}",
+        r.stdout
+    );
+    for line in [
+        format!("rulings[0] item {D1}: the item holds this ruling under another author; a run with this token would write a second copy"),
+        format!("rulings[1] item {D2}: a run would be refused 409 (this ruling is already recorded under another group)"),
+        format!("rulings[2] item {D3}: a run would be refused 409 (this ruling is already recorded and a later ruling supersedes it)"),
+    ] {
+        assert!(r.stderr.contains(&line), "stderr lacks {line:?}");
+    }
+    server.verify().await;
+
+    let server = MockServer::start().await;
+    refuse_writes(&server).await;
+    mount_me(&server).await;
+    for (item, dossiers, rulings) in [
+        (D1, vec![stored_dossier(&d[0])], vec![stored_ruling(&rl[0])]),
+        (D2, vec![stored_dossier(&d[1])], vec![stored_ruling(&rl[1])]),
+        (D3, vec![], vec![own_instant, later]),
+    ] {
+        mount_get(
+            &server,
+            &format!("/api/v1/rulings/docket/{item}"),
+            200,
+            docket_detail(item, &dossiers, &rulings),
+        )
+        .await;
+    }
+    let uri = server.uri();
+    let r = run(&check_args(&uri, token.to_str().expect("utf-8")), &[]).await;
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+    assert!(r
+        .stdout
+        .contains("rulings: 0 new, 3 already present, 0 onto another ruling"));
+    server.verify().await;
+}
+
 /// `--limit` caps the rows checked, so only their items are read; another
 /// ruling on an item is flagged.
 #[tokio::test(flavor = "multi_thread")]
 async fn check_items_reads_only_the_limited_rows_items() {
     let server = MockServer::start().await;
-    let other = json!({"choice": "another", "note": TEXT});
+    mount_me(&server).await;
+    let mut other = stored_ruling(&fixture()["rulings"][0]);
+    other["choice"] = json!("another");
     mount_get(
         &server,
         &format!("/api/v1/rulings/docket/{D1}"),
