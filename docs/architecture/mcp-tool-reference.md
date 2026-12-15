@@ -1,25 +1,19 @@
-# MCP tool reference: the mechanics behind the tool descriptions
+# MCP tool reference: the mechanics behind the long descriptions
 
-MCP clients use progressive disclosure: an agent loads a tool's description
-only when it looks that tool up, so a description is not held to a tight
-length. It must be properly descriptive: the caller-visible contract, meaning
-the inputs and their defaults, what the call writes, what it refuses, the
-response fields, and the wait/queued semantics. The mechanics, the edge cases
-and the history live here, one section per tool, because they are not the
-contract. Each description that has a section names it at its end
+Every client that lists this server's tools pays for every tool description,
+in every session, before it asks anything. So a description carries only the
+caller-visible contract: the inputs and their defaults, what the call writes,
+what it refuses, the response fields, and the wait/queued semantics. The
+mechanics, the edge cases and the history live here, one section per tool.
+Each description that has a section names it at its end
 (`Details: docs/architecture/mcp-tool-reference.md#<tool>`).
 
 The served description is the contract. Where this page and the description
 differ, the description wins and this page is stale.
 `crates/epigraph-mcp/tests/mcp_tool_reference_doc.rs` checks that every
 description pointing here has a section of its name.
-`crates/epigraph-mcp/tests/tool_description_budget.rs` holds the descriptions
-to loose backstops against runaway text, 3,000 characters per tool with no
-exceptions and 200,000 in total (operator ruling b5a6b4b5). They are not a
-ratchet and are not lowered toward the measured size. Earlier trims held the
-descriptions to tighter caps (1,500 per tool and 100,000 in total on
-2026-12-14); the text each trim took out is kept verbatim in the tool's
-section below.
+`crates/epigraph-mcp/tests/tool_description_budget.rs` is the size ratchet
+the descriptions are held to.
 
 ## ingest_document_inline
 
@@ -171,37 +165,6 @@ acknowledgement) carries `atomicity {atoms_screened, compound_atoms,
 examples, note}` when some atoms appear to assert several independent things
 (see `screen_claim_atomicity`). It is a warning only; nothing is refused.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Ingest a hierarchical DocumentExtraction passed INLINE (thesis -> sections ->
-paragraphs -> atoms): like ingest_document, but the typed `extraction` is in
-the call, not a file path. Writes a paper node, claims at each level, their
-edges, evidence, traces, embeddings and atom mass functions, authored by the
-calling agent (your OAuth agent over HTTP; this server's agent on stdio) and
-owned by its personal group (its operator's when operator-linked). If that
-agent cannot write the owning group the call errors and writes nothing.
-SYNCHRONOUS by default (wait omitted or true): the all-or-nothing walk runs in
-the request and returns its result (claims_ingested, relationships_created,
-authors[], ...; `doi` is the document_key) or its error (verbatim guard,
-malformed axis, a rejected row) with nothing written. claims_embedding_queued
-counts embeddings QUEUED (0 when this server has no embedding provider), not
-vectors stored. If the connection drops first, the walk may still commit:
-check query_paper(document_key)'s claim_count; a retry is safe. wait: false
-(opt-in) returns {status: 'queued', paper_id, document_key, title} and runs
-the walk in the background, where a failure reaches only the server log:
-confirm by claim_count rising. Idempotent per document. Optional `labels` go
-on every claim this call writes (a `$` in one is refused). Omit source_text
-for AUTHORED records (no verbatim guard; one call suffices); for extracted
-papers run ingest_document_spine first. A paragraph or section `axis` puts
-atoms on a multi-valued frame, not {TRUE, FALSE}. source.authors[].agent_id
-names an existing agent: one you do not speak for is pending_countersign, and
-this server refuses to replace a name-derived author, so give spine and inline
-the same agent_id. The result may carry an atomicity warning. Details:
-docs/architecture/mcp-tool-reference.md#ingest_document_inline
-
 ## ingest_document_spine
 
 Phase 1 of the two-phase ingest flow. It ingests a `DocumentExtraction` with
@@ -245,38 +208,6 @@ thesis, sections and paragraphs and ignores atom fields.
   spine call without it attaches the name-derived author, which this server
   cannot replace afterwards.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Phase 1 of the two-phase ingest flow. Ingests a DocumentExtraction with EMPTY
-atoms (e.g. output of structure_source): writes thesis, sections and
-paragraphs and ignores atoms. Returns new_paragraph_paths, the paths (e.g.
-'sections[0].paragraphs[1]') of paragraphs NEW to this ingest, and
-paragraphs_deduped for the ones already there: atomize only the new
-paragraphs, then call ingest_document_inline with atoms for those paths.
-paragraphs_embedding_queued counts the nodes whose embedding was QUEUED (0
-when this server has no embedding provider), not vectors stored
-(paragraphs_embedded is a deprecated alias). Idempotent PER DOCUMENT:
-structural nodes are keyed on (document title, structural path, text), so a
-re-run reuses this document's nodes; a different paper sharing a heading or
-boilerplate paragraph does NOT dedup against it. SYNCHRONOUS and
-all-or-nothing: the nodes are authored by the calling agent (your OAuth agent
-over HTTP; this server's agent on stdio) and owned by its personal group (its
-operator's when operator-linked); on any error, including a refusal because
-that agent cannot write the owning group, nothing is written and retrying is
-safe. It writes processed_by, so check_already_ingested is true from here on,
-before any atoms exist. Optional `labels` on the extraction go on every node
-this call writes, beside the doi: label; a node another author already wrote
-is reused and does not get them (converged_claims_caller_labels_withheld
-counts those; converged_claims_unlabelled counts reused nodes in groups you
-cannot write, which get no labels). source.authors[].agent_id names an
-existing agent, as in ingest_document_inline: give the SAME agent_id here and
-on the inline call, because a spine call without it attaches the name-derived
-author, which this server cannot replace afterwards. Details:
-docs/architecture/mcp-tool-reference.md#ingest_document_spine
-
 ## ingest_document
 
 Ingests a `DocumentExtraction` JSON file. The path must be inside the
@@ -296,38 +227,6 @@ applies, with these differences:
   paper existing.
 - Re-runs converge on existing nodes, so retrying is safe.
 - Authors: see [Document authors](#document-authors).
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Ingest a hierarchical DocumentExtraction JSON file (thesis -> sections ->
-paragraphs -> atoms; the path must be inside the server's working directory).
-Same writer and same contract as ingest_document_inline: a paper node, claims
-at each level, their edges, evidence, traces, embeddings and atom mass
-functions, authored by the calling agent and owned by its personal group (its
-operator's when operator-linked). SYNCHRONOUS by default (wait omitted or
-true): the call runs the all-or-nothing walk in the request and returns the
-walk's own result (claims_ingested, relationships_created, authors[], ...;
-`doi` is the document_key) or its error (a write-authority refusal, verbatim
-guard, malformed axis, a rejected row), and an error means nothing was
-written, the paper row included. claims_embedding_queued counts the created
-claims whose embedding was QUEUED (0 when this server has no embedding
-provider), not vectors stored (claims_embedded is a deprecated alias). If the
-connection drops before the answer arrives, the walk may still commit: check
-query_paper(document_key)'s claim_count before treating it as failed. wait:
-false is the fire-and-forget opt-in: a write-authority refusal is still a
-synchronous error with nothing written; otherwise the call returns {status:
-'queued', paper_id, document_key} (no authors[]) and the walk runs in the
-background, where any failure reaches only the server log, so confirm it
-landed by query_paper(document_key)'s claim_count rising, not by the paper
-existing. Re-runs converge on existing nodes, so a retry is safe.
-source.authors[].agent_id names an existing agent, with the same rules as
-ingest_document_inline (one you do not speak for is pending_countersign; this
-server refuses to replace a name-derived author). The result may carry an
-atomicity warning. Details:
-docs/architecture/mcp-tool-reference.md#ingest_document
 
 ## Document authors
 
@@ -564,37 +463,6 @@ never stamps them. The agent that called is recorded by its own `AUTHORED`
 edge on each claim the call created; the card's counts do not read that
 edge either.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Ingest a hierarchical WorkflowExtraction: persists thesis -> phases -> steps
--> operation atoms as claims, with `executes` edges from the root to every
-planned claim (plan order). All-or-nothing: an error or refusal writes
-nothing. Re-ingesting an existing canonical_name+generation writes nothing.
-Thesis, phase and step claims are scoped to this canonical_name (atoms are
-shared by text); never reuse the thesis as a phase summary. The caller (OAuth
-agent over HTTP; this server's agent on stdio) is recorded as submitter and
-authors each claim it creates (one AUTHORED edge). Over HTTP only the
-submitter, its operator or delegate, a live owner-group writer, or the audited
-claims:admin path may later change it or add a generation. A new generation
-links to its parent: the parent_canonical_name row at generation - 1 when it
-exists, otherwise the highest existing generation of this canonical_name below
-it, unless parent_canonical_name names another lineage (then no parent).
-Naming a parent at generation 0 is refused. A generation above 0 with no steps
-is refused, and so is an extraction with no thesis and no phases. Generation 0
-with a thesis and no steps is accepted (the store_workflow scaffold). TENANCY:
-a NEW workflow is PRIVATE to its owner group by default (your one team group,
-else your default group); a new generation keeps its lineage's visibility.
-Pass tenancy={visibility: group|public, owner_group_id: G} to choose; the
-caller itself must be a live writer or admin of G. public alone publishes a
-new workflow, and is refused on a new generation of a group-private lineage.
-Reusing a claim private to a group you do not write is refused; reused claims
-are listed in reused_items when tenancy is given. embed=false (default true)
-embeds nothing. Authors resolve by name; source.authors[].agent_id is refused.
-Details: docs/architecture/mcp-tool-reference.md#ingest_workflow
-
 ## add_step
 
 Appends or middle-inserts a step into an existing hierarchical workflow.
@@ -680,37 +548,6 @@ claims themselves are authored by the acting agent too. A claim the call only
 reuses (a step already present, an operation atom shared with another
 workflow, a re-ingest) keeps its creator's edge and gets none.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Append or middle-insert a step into an existing hierarchical workflow.
-`position=None` appends; `position=Some(i)` inserts at the 0-indexed slot i of
-the `step_follows` chain, and the returned step_index is that chain slot. Plan
-order for find_workflow, find_workflow_hierarchical and the step_index of
-report_workflow_outcome / report_hierarchical_outcome is the step_follows
-chain, not plan_index; plan_index in the response is only the stored ordinal
-of the step's executes edge (null when left unindexed: every insert, and an
-append to a workflow with a non-public executes edge or no integer
-plan_index), while get_workflow_plan reports the stored plan_index order (its
-chain_order field lists the step_follows chain). Where the plan's step_follows
-pairs fork or cycle there is no single chain, and readers fall back to stored
-plan_index order. Idempotent on `(canonical_name, step_text)` via
-deterministic claim ID. All-or-nothing. The step takes the workflow's tenancy:
-a group-private workflow's group, or public for a public workflow. The step is
-scoped to this workflow. AUTHORITY: over HTTP only the workflow's recorded
-submitter, its operator, an agent acting for it through a live operator link,
-a live writer of the owner group, or a claims:admin token whose client record
-still grants it (the audited admin path) may change it; anyone else is refused
-with nothing written, and a workflow you cannot read is answered exactly as an
-unknown canonical_name. On stdio this server's own agent must read the
-workflow (and write a group workflow's group) and hold one of the same roles;
-no admin path. Admitted writes are audited. The calling agent (your OAuth
-agent over HTTP; this server's agent on stdio) authors every claim the call
-creates, with one AUTHORED edge each; a claim it only reuses keeps its
-creator's edge. Details: docs/architecture/mcp-tool-reference.md#add_step
-
 ## delete_step
 
 Removes a workflow step from the plan of the workflow's latest generation.
@@ -751,38 +588,6 @@ authored by the acting agent).
 before then) admits over HTTP only a live writer of its owner group or the
 audited claims:admin path to change it, and anyone else is refused with
 nothing written.
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Remove a workflow step from the plan of the workflow's latest generation, by
-step_lineage_id. The latest generation's executes edge into the step is
-retired (valid_to set): find_workflow, find_workflow_hierarchical,
-get_workflow_plan, the outcome reports' step_index and add_step's position no
-longer count it, so the steps after it move up one slot. The step claim itself
-is not changed (its truth_value is belief, and older generations that share
-the claim keep it in their plans); history is preserved. A repeat call on a
-step the plan no longer runs is an error. The step_follows chain is kept
-whole: the steps before and after the removed one are linked with a new
-step_follows edge, so they keep their order. add_step with the same text puts
-the step back at the position it is given (its old step_follows edges are
-removed first; refused, with nothing written, when they cannot be removed or
-another generation's shared edges would place it elsewhere). The response
-lists the retired edge ids (retired_edge_ids). Besides the authority below,
-the caller must write the workflow's owner group or the group that owns the
-executes edge; otherwise it is refused with nothing written. AUTHORITY: over
-HTTP only the workflow's recorded submitter, its operator, an agent acting for
-it through a live operator link, a live writer of the owner group, or a
-claims:admin token whose client record still grants it (the audited admin
-path) may change it (a workflow with no recorded submitter: only a live
-owner-group writer or the admin path); anyone else is refused with nothing
-written, and a workflow you cannot read is answered exactly as an unknown
-canonical_name. On stdio this server's own agent must read the workflow (and
-write a group workflow's group) and hold one of the same roles; no admin path.
-Admitted writes are audited. Details:
-docs/architecture/mcp-tool-reference.md#delete_step
 
 ## deprecate_workflow
 
@@ -853,38 +658,6 @@ retired_claim_ids. An id that is neither a claim you can read nor a workflows
 row is an error. Known limitation: a retired thesis, phase or step claim is
 not revived when a later generation or add_step reuses its exact text, so that
 workflow then executes a non-current claim.
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Deprecate a workflow (and, with cascade, its lineage), all-or-nothing. With
-cascade, a hierarchical lineage with a generation you cannot read is refused
-with nothing written. A flat workflow claim gets truth 0.05 and
-is_current=false (cascade follows its variant_of / supersedes claims), and a
-`workflows` row sharing its id is retired with it. A hierarchical workflow id
-retires the workflow as a unit: its row gets `retired_at` (its truth_value is
-not changed; find_workflow_hierarchical hides it unless min_truth <= 0.05 and
-flags a retired head `lineage_head_deprecated`), and its thesis, phase and
-step claims are retired (truth 0.05, is_current=false, embeddings removed)
-unless another live workflow still executes them (kept_shared_claim_ids);
-operation atoms are never retired. With cascade, every later generation or
-variant naming it as parent goes too. A fork under another canonical_name that
-you cannot read belongs to its own group: the cascade neither deprecates it
-nor reports it, and it does not make the cascade refuse. AUTHORITY: over HTTP
-only the workflow's recorded submitter, its operator, an agent acting for it
-through a live operator link, a live writer of the owner group, or a
-claims:admin token whose client record still grants it (the audited admin
-path) may change it (a workflow with no recorded submitter: only a live
-owner-group writer or the admin path); anyone else is refused with nothing
-written. On stdio this server's own agent must read the workflow (and write a
-group workflow's group) and hold one of the same roles; no admin path.
-Admitted writes are audited. The response lists only what changed:
-deprecated_ids and retired_claim_ids. An id that is neither a claim you can
-read nor a workflows row is an error. A retired claim is not revived when a
-later generation or add_step reuses its text. Details:
-docs/architecture/mcp-tool-reference.md#deprecate_workflow
 
 ## report_hierarchical_outcome
 
@@ -960,36 +733,6 @@ refresh_workflow_promotion. A caller that can read none of its steps (no step
 executes edge; a visible thesis, phase or shared operation atom does not
 count, so a plan with no steps is refused to every caller) gets the same
 not-found error as an unknown id, and nothing is written.
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Record an outcome for a hierarchical workflow run by workflows-table id.
-success=true means the workflow's goal was achieved (every gate and check
-passed), not merely that every step ran; a run whose gates or checks failed is
-success=false. Updates the rolling counters and writes one
-behavioral_executions row per step_execution, step_index mapped in PLAN order:
-the step_follows chain, so a step add_step inserted at slot i is step i (when
-the pairs fork or cycle, readers fall back to stored plan_index order). Writes
-no evidence and changes no belief. All-or-nothing: an error (including a step
-row the database refuses) writes nothing; a `quality` outside [0, 1] is
-refused before anything is written. NOT idempotent: do not retry a call that
-succeeded. A step_index that is out of range, whose step is not visible to
-you, or whose position in the plan cannot be established from the steps you
-can read is stored with a null step_claim_id and listed in
-unresolved_step_indices with a warning (the three causes are not told apart).
-A non-blank goal_text is embedded onto every step row (best-effort). A report
-from the submitter, its operator or delegate, an owner-group writer or an
-admin keeps the workflow's visibility; any other reader's is private to its
-own group (refused if it has none); only the submitter's, its operator's or an
-admin's count toward promotion. A caller that can read none of its steps (no
-step executes edge; a visible thesis, phase or shared operation atom does not
-count, so a plan with no steps is refused to every caller) gets the same
-not-found error as an unknown id, and nothing is written. Details:
-docs/architecture/mcp-tool-reference.md#report_hierarchical_outcome
-
 ## narrow_claims
 
 Narrows the caller's own claims through the definer
@@ -1115,32 +858,6 @@ Matches display_name as written (an email-shaped name too); never properties
 or contact fields (full_name, email, affiliations). Same rules as GET
 /api/v1/agents/search.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Find a person, an LLM agent or a system identity by NAME (or by exact ORCID /
-ROR id). Case-, accent- and punctuation-folded; an ORCID matches with or
-without hyphens or the orcid.org prefix; ranked orcid/ror > exact > prefix >
-similar (trigram), then oldest first. A PERSON is named only to readers the
-visibility rule admits (itself, admins, co-members, everyone once it opted in
-with set_profile_visibility or made a public assertion, readers of what it
-filed or countersigned); to anyone else it reads as a nameless service
-principal (display_name oauth:<client row id>, kind unknown, no roles) and is
-never found by its name or ORCID. Each result: id, display_name, kind (human /
-llm_agent / system / role / ingest_author / unknown, from evidence you may
-see), kind_evidence, roles, role_attachments (shown only to the agent, its
-live human and maintenance sessions), orcid / ror_id (visible profile only),
-operator_human {id, display_name} (its live operator link, else its client
-allowance; never an OPERATED_BY edge), linked_identities (on a person),
-created_at, counts (authored_papers, pending_authored_papers, asserted_claims;
-only over what you can read, capped at 10000 with capped=true), tier and
-score. kind and role filters apply before the limit; candidates_truncated=true
-means more than 200 matched, so narrow the name. Matches display_name only,
-never contact fields. Same rules as GET /api/v1/agents/search. Details:
-docs/architecture/mcp-tool-reference.md#find_agent
-
 ## retract_claim
 
 Retires a claim as RETRACTED by a named current claim (backlog 5f0c974a,
@@ -1261,36 +978,6 @@ resolved  ->  scan-pending  ->  observed:yes | observed:partial | observed:no
   already-observed item again adds `scan-pending` beside that label). The
   check that consumes this label owns those cases.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Retire a backlog claim in one call. Submits a resolution claim through the
-submit_claim pipeline (content prefixed 'Resolves <original_id>: ', labeled
-['resolved']), then adds the labels 'resolved' and 'scan-pending' to the
-original (keeping 'backlog'; the original stays current and is not
-superseded). Optional basis_claim_ids: the claims that justified the closure,
-each recorded as a `basis -justifies-> resolution` edge so a later retraction
-of a basis can be reverse-queried to find the closures resting on it (nothing
-is reopened automatically). Returns {resolution_claim_id, original_id,
-original_labels, basis_claim_ids, basis_edge_ids}. All-or-nothing on the write
-authority of the calling agent (your own OAuth agent over HTTP, where a caller
-with no authenticated principal cannot write; this server's own agent on
-stdio): the resolution claim, its edges and the original's labels commit
-together, or nothing is written and a retry is safe. An original owned by a
-group you cannot write is refused, unless your token holds a live claims:admin
-grant: then the resolution claim is still yours, in your own group, and only
-the original's labels are written through the audited admin path. Only the
-resolution claim's embedding runs after commit, best-effort. LIFECYCLE:
-resolved -> scan-pending -> observed:yes|partial|no. 'scan-pending' means the
-fix has not yet been checked against the running system; a later check outside
-this call replaces it via update_labels with observed:yes (it took effect),
-observed:partial or observed:no, and observed:no files a new backlog item.
-'resolved' stays in every state, so open-backlog queries
-(exclude_labels=['resolved']) are unaffected. Details:
-docs/architecture/mcp-tool-reference.md#resolve_backlog_item
-
 ## query_claims
 
 Queries claims by belief-score range, newest first. The served description
@@ -1301,32 +988,6 @@ parameter's own schema text states it too.
 **Paging under writes.** Offsets are positional: a claim created or
 back-dated into the window mid-walk shifts later pages, repeating or skipping
 one row; narrow created_before to a past instant for a stable walk.
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Query epistemic claims by belief-score range (min_truth / max_truth), newest
-first. The score is the claim's Dempster-Shafer pignistic probability when it
-has DS state, else its authored truth_value: the same score recall's min_truth
-gates on, so a claim refuted by epistemic edges is found by max_truth even
-while its stale truth_value is high. Each result carries truth_value (the
-authored value, unchanged) and belief_score (what the range compared).
-currency = current (default) | superseded | all selects the retirement
-population, as on query_claims_by_label (is_current is its deprecated alias).
-exclude_spine=true drops every claim whose properties.level is 0-2 before the
-limit applies: document thesis/section/paragraph nodes (headings, keyword
-lists, captions, transcript turns) and workflow thesis/phase/step nodes alike,
-keeping atoms (level 3) and unleveled claims. created_after / created_before
-(RFC 3339, both inclusive, applied in SQL before limit) with offset page
-through EVERY claim you may read that was created in a window, newest first
-with ties broken by id, so stepping offset by limit lists each row once and a
-short page is the last, provided no claim is written into the window between
-pages (offsets are positional; see created_before); an inverted window or a
-negative offset is refused as invalid params. Returns claims with their labels
-and retirement state. Details:
-docs/architecture/mcp-tool-reference.md#query_claims
 
 ## link_epistemic
 
@@ -1429,38 +1090,6 @@ cached belief combines every stored BBA as an independent source, so many
 submissions from ONE writer weigh as many sources; the cache is attributed per
 write and recomputable, and truth_value is never moved by a non-owner.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Create a BELIEF-AFFECTING epistemic edge source -> target between two existing
-claims and wire it into Dempster-Shafer belief. Positive: supports,
-corroborates, elaborates, generalizes, specializes. Negative (mutual
-exclusion): contradicts, refutes. Moving no belief: cites, qualifies (a scope
-caveat: the source bounds the conditions under which the target applies; moves
-no belief), used instead of contradicts for a caveat, and SAME_MEANING_AS (an
-identity assertion: the two claims say the same thing and both stay current;
-moves no belief), in that exact spelling (equivalent_to, an evidential_support
-factor, goes to POST /api/v1/edges). For supersedes use supersede_claim. A
-positive edge carries the source's doubt too, so it can LOWER the target's
-belief: read target_belief. A negative edge cannot raise it. Idempotent on
-(source, target, relationship), and on the unordered pair for contradicts /
-corroborates: a re-hit returns the edge with was_created=false. The edge is
-written even when no belief moves: belief_wired=true means this call stored
-the edge's mass function and recomputed the target, else belief_wired_reason
-says why (source_has_no_belief, vacuous_source_mass, already_wired,
-structural_relationship, refused_or_failed, edge_retracted,
-source_author_unresolved). target_belief is belief_target_claim_id's cache as
-stored. A contradicts or refutes onto an undecomposed compound adds
-partial_contradiction_risk {conjuncts, hint}, or is refused
-(compound_contradiction_target) under
-EPIGRAPH_CONTRADICT_COMPOUND_GUARD=refuse. Edge, wiring and edge.added event
-commit together as the calling agent; an endpoint in a group-private claim you
-cannot write is refused, nothing written. On a PUBLIC claim you cannot write
-the mass function is your group's and the target's truth_value and labels are
-not written. Details: docs/architecture/mcp-tool-reference.md#link_epistemic
-
 ## submit_ds_evidence
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -1536,35 +1165,6 @@ independent source, so many submissions from ONE writer weigh as many sources;
 the cache is attributed per write and recomputable, and truth_value is never
 moved by a non-owner.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Submit Dempster-Shafer evidence (mass function / BBA) for a claim within a
-frame, optionally under a perspective_id. The belief is recomputed by the same
-combine recompute_beliefs uses (a Dempster fold over the claim's BBAs that
-reports the fold's aggregate conflict as mass_on_conflict), and the claim's
-cached belief changes only when this frame is its cache-owner frame; evidence
-on any other frame is stored and counted in bba_count, the response's belief
-is that frame's own combination, and warnings says so. On a compound claim
-EPIGRAPH_COMPOUND_WRITE_GUARD applies: warn (default) stores the BBA without
-folding it and lists the visible atoms in deprecated_compound_target; refuse
-answers invalid_params (data.error = compound_target, data.visible_atoms) with
-nothing written. File on the atoms instead. Frame assignment, BBA and belief
-commit together; every refusal (a claim you cannot read is not found; a
-group-private claim whose group the calling agent cannot write) writes
-nothing. Resubmitting for the same claim, frame and perspective_id REPLACES
-your earlier BBA: write_outcome is inserted, unchanged (deduplicated=true, not
-combined again) or replaced. combination_method and gamma are DEPRECATED and
-do not change the belief (a non-Dempster method or any gamma adds a warning).
-An evidence_type with no calibrated weight is combined at 0.5 and returned in
-unknown_keys: a warning, never a refusal. On a PUBLIC claim you cannot write,
-the BBA is your group's and public, the claim's truth_value and labels are not
-written, and a missing binary_truth assignment can be created only at
-hypothesis_index 0. Details:
-docs/architecture/mcp-tool-reference.md#submit_ds_evidence
-
 ## mark_duplicate
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -1628,37 +1228,6 @@ call is refused with nothing written).
 
 Use REST endpoint POST /api/v1/claims/:id/dedup for audit-trail provenance.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Mark a claim as a duplicate of a canonical claim WITHOUT creating a new claim:
-the duplicate gets supersedes and is_current=false plus a same_as identity
-edge to the canonical (properties.dedup records this tool, the rule and your
-reason); the canonical's row is untouched and must be CURRENT. A mark can be
-undone: unmark_duplicate (or HTTP POST /api/v1/claims/:id/undedup) on a server
-holding the maintenance connection; request servers refuse it, and there an
-operator runs the `unmark_duplicate` CLI on the maintenance DSN. Undoing a
-mark therefore takes an operator: mark only what you are sure of. For two
-claims that should BOTH stay current use link_epistemic (SAME_MEANING_AS or
-corroborates); for an index family use plan_label_dedup / apply_label_dedup.
-WHO MAY: claims:write and WRITE access to the groups that own the duplicate
-and the canonical (authorship is not enough), or claims:admin (acting with
-this server's agent's authority only while the token's client record still
-grants claims:admin; else ADM02, nothing written). An unreadable claim is not
-found; a readable duplicate you may not retire is refused with
-data.error="not_owner", data.rule="not_claim_writer". The cascade is reported
-as cascade.status="deferred" (the replay timer applies it): the duplicate's
-edges move to the canonical, except the edges that record the duplicate
-itself, which stay on it: an agent's authorship of it, a supersede act edge,
-retracted edges, lineage (supersedes, in any case) edges, the same_as identity
-edge, the document ingest's own edges, and a non-public duplicate's executes
-edges; an edge the canonical already has is retracted instead of moved, and
-edge-keyed mass functions move with their edges. Use POST
-/api/v1/claims/:id/dedup for audit-trail provenance. Details:
-docs/architecture/mcp-tool-reference.md#mark_duplicate
-
 ## recall_with_context
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -1721,34 +1290,6 @@ page so hits sharing a decomposes_to parent (the atoms of one compound claim)
 come back adjacent at their best member's rank, each tagged parent_claim_id;
 it changes order only, never the set.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Semantic search over every embedded claim (paragraphs, atoms, sections,
-workflow steps, submit_claim / memorize claims) with batched structural
-context: parent paper and section, child atoms (each with truth_value and
-belief_score), sibling and neighbor paragraphs, CORROBORATES neighbors, and
-epistemic-edge neighbours (epistemic_edges: supports / refutes / contradicts /
-specializes / elaborates / cites, each with relationship, direction
-incoming|outgoing, truth_value; capped per relationship by epistemic_limit,
-default 4; epistemic_edges_total / _truncated give the full count). A hit with
-no paper omits `paper` and has `section: null`; atoms, siblings and neighbors
-are filled for level-2 paragraph hits only. centroid_dim=3072 is refused.
-diverse=true (max_themes, diversity_weight) spreads results across themes,
-silently falling back to flat ANN when themes are missing or cover too little;
-it is rejected with paper_doi_filter. epistemic_partition=true CHANGES THE
-RESPONSE SHAPE: `results` is omitted and hits are grouped as confirmed /
-uncertain / open_question by belief_score, contest first, so a 0.9 paragraph
-with a live refutation lands in open_question. diversity_radius (cosine, try
-0.15) drops near-copies and shrinks the page. min_truth filters every
-retrieved candidate before the cut to limit; below_confidence_floor counts the
-dropped ones and insufficient_confidence=true means none cleared it.
-group_by_parent=true puts atoms of one parent together (parent_claim_id);
-order only. Details:
-docs/architecture/mcp-tool-reference.md#recall_with_context
-
 ## improve_workflow_hierarchy
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -1808,35 +1349,6 @@ authored by the acting agent too.
 A claim the call only reuses (a step already present, an operation atom shared
 with another workflow, a re-ingest) keeps its creator's edge and gets none.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Create a generation-incremented hierarchical variant of an existing workflow:
-finds the latest generation of parent_canonical_name and ingests the
-extraction at generation + 1 in the same lineage (canonical_name and
-parent_canonical_name are both set to that param; cross-lineage variants are
-not supported). The extraction must carry at least one step: one with no steps
-(including steps under an unrecognised key) is refused as invalid params and
-mints nothing; fix the payload rather than retrying. Same all-or-nothing
-behaviour as ingest_workflow; texts unchanged from the parent are reused. The
-new generation keeps the lineage's visibility: a public lineage stays public
-(in its group when you write it, else your own), and a group-private lineage
-stays in its group, which the calling agent must write. AUTHORITY: over HTTP
-the parent lineage's recorded submitter, its operator, an agent acting for it
-through a live operator link, a live writer of its owner group, or a
-claims:admin token whose client record still grants it (the audited admin
-path; claims:admin in the token alone is refused); a lineage with no recorded
-submitter admits only a live owner-group writer or the admin path. The new
-generation inherits the submitter. On stdio this server's own agent must read
-the workflow (and write a group workflow's group) and hold one of the same
-roles; no admin path. Admitted writes are audited. AUTHORSHIP: every claim the
-call creates gets one AUTHORED edge from the acting agent (your OAuth agent
-over HTTP; this server's agent on stdio); a claim it only reuses keeps its
-creator's edge. Details:
-docs/architecture/mcp-tool-reference.md#improve_workflow_hierarchy
-
 ## get_claim
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -1892,34 +1404,6 @@ claim), `corroborated_by_truncated`, `ingesters` [{agent, human (bound at the
 time of that ingest), paper_id, created_claim, recorded_at}] (every ingest you
 can read, the creating one included) and `ingesters_truncated`. A part you may
 not see is null, exactly as a part that does not exist.
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Retrieve a single epistemic claim by its UUID, including full epistemic state,
-`source_urls` (URLs of its evidence), `datasets` (its dataset evidence:
-{evidence_id, type: "dataset", root_uri, manifest_uri, manifest_blob_id,
-manifest_hash, hash_algorithm, file_count, total_bytes, sample_id, blob_ids}),
-and `authored_by`, tagged by `source`. `source: "agent"` (the filer is the
-author): `agent` {id, display_name}; `human` {id, display_name}, the human the
-agent was bound to WHEN IT FILED the claim (null when none), never inferred
-from an OPERATED_BY edge; `prompt_snapshot` {snapshot_id, model, prompt_hash,
-started_at}, shown only to the agent's linked human and admins. `source:
-"literature"` (the creating ingest recorded that a document created it):
-`paper` {paper {id, doi, title}, authors (the primary authors the creating
-ingest recorded, or an operator's replacement of one), pending_authors (named,
-not yet countersigned, never primary), added_authors (added by a later ingest,
-never primary), authors_truncated} and `ingested_by` {agent, human,
-prompt_snapshot}. Both carry `corroborated_by` (other readable documents that
-recorded the claim, at most 10), `corroborated_by_truncated`, `ingesters`
-[{agent, human, paper_id, created_claim, recorded_at}] and
-`ingesters_truncated`. Every id is shown; a display_name only to readers that
-person is named to (else its oauth:<client row id> placeholder). A part you
-may not see is null, exactly as a part that does not exist.
-workflow_attribution names are never authors. Details:
-docs/architecture/mcp-tool-reference.md#get_claim
 
 ## evolve_step
 
@@ -1978,35 +1462,6 @@ finds it without your row security, applies the same rules to it, and answers
 any refusal over it exactly as for a parent step that does not exist, never
 naming it.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Evolve a versioned step or operation by atomically creating a new claim that
-supersedes or revises an existing one, sharing its step_lineage_id. Use
-'supersedes' for linear refinement: the new claim records supersedes = parent
-and the administrative Supersede cascade (as supersede_claim runs it) carries
-the retired step's edges onto it; the response's `cascade` reports it
-(applied; deferred, for the replay timer, when this server has no maintenance
-connection; or failed, and replayable), with `belief_cascade`. The workflow's
-`executes` edge, its step chain (`step_follows` / `phase_follows`), the
-lineage's `revises` history and other agents' `asserts` / `AUTHORED` stay on
-the retired step. Use 'revises' for a concurrent branch: 'revises' retires
-nothing and runs no cascade. AUTHORITY: when workflows execute the parent's
-step lineage (retracted `executes` edges included), the caller needs workflow
-authority over EVERY one, as add_step does: over HTTP its recorded submitter,
-the submitter's operator or an agent acting for either through a live operator
-link, a live writer of its owner group, or the audited claims:admin path (no
-recorded submitter: only an owner-group writer or the admin path); on stdio
-this server's own agent must read the workflow (and write a group workflow's
-group) and hold one of the same roles. Anyone else is refused with nothing
-written. Every workflow that executes the lineage is checked, including one
-whose `executes` edge, lineage member or row you cannot see, and a refusal
-over such a workflow is answered exactly as for a parent step that does not
-exist, never naming it. Admitted writes are audited per workflow. Details:
-docs/architecture/mcp-tool-reference.md#evolve_step
-
 ## store_workflow
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -2062,35 +1517,6 @@ agent too. A claim the call only reuses (a step already present, an operation
 atom shared with another workflow, a re-ingest) keeps its creator's edge and
 gets none.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Store a new workflow with ordered steps and prerequisites. Returns a
-workflow_id from the hierarchical `workflows` table, NOT a claim id
-(`get_claim` on it 404s): retrieve it with `find_workflow` or
-`find_workflow_hierarchical`, and record runs with `report_workflow_outcome`.
-All-or-nothing: on any error nothing is written. The steps are filed under a
-phase titled 'Body', scoped to this workflow. VISIBILITY: by default PRIVATE
-to its owner group (your one team group if you write exactly one, else your
-default group); tenancy={"visibility":"public","owner_group_id":G} publishes
-it, owned by a group G you write, and
-tenancy={"visibility":"group","owner_group_id":G} keeps it private to G. A
-re-store of an existing goal writes nothing, and a re-store of a workflow you
-cannot read returns no workflow_id. The calling agent is recorded as submitter
-(never changed by a re-ingest); over HTTP only that submitter, its operator,
-an agent acting for it through a live operator link, a live writer of the
-owner group, or the audited claims:admin path may later change it or add a
-generation. A NEW generation of an existing canonical_name needs that
-authority over the lineage's latest generation and inherits its submitter (a
-lineage with no recorded submitter: only an owner-group writer or the admin
-path), and parent_canonical_name is checked against the parent row it links. A
-refusal writes nothing; admitted writes are audited. AUTHORSHIP: every claim
-the call creates gets one AUTHORED edge from the acting agent; a claim it only
-reuses keeps its creator's edge. Details:
-docs/architecture/mcp-tool-reference.md#store_workflow
-
 ## update_with_evidence
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -2144,34 +1570,6 @@ independent source, so many submissions from ONE writer weigh as many sources;
 the cache is attributed per write and recomputable, and truth_value is never
 moved by a non-owner.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Add new evidence to an existing claim and run a Dempster-Shafer belief update.
-Returns before/after truth, pignistic_before (cached BetP before the call) and
-mass_function_id: this call's BBA, for retract_bba (which never restores
-truth_value). ATOMIC: the evidence row, its BBA, the truth_value update and
-any label merge commit together or not at all; a failed belief update returns
-an error naming the step (e.g. `assign_claim: ...`) and writes nothing, so
-re-submitting the same evidence_data once the cause is fixed is safe. On a
-claim you can write, evidence_owner="claim_owner", truth_written=true and
-cache_written=true. On a PUBLIC claim the calling agent cannot write, the
-evidence and BBA are your group's and public, the cached belief is recombined
-over every writer's BBAs through an audited path when the cache carries
-binary_truth or there is none (else cache_written=false and a warning),
-truth_value is not written (truth_written=false, evidence_owner="writer"), and
-a call with labels is refused with nothing written. LABELS take update_labels'
-ownership rule even on a claim you can write: over HTTP a call with labels
-requires that you authored the claim, operate or act for its author, or hold
-claims:admin, so a writer of the owning group who did not author the claim is
-refused with nothing written; on stdio only the 'resolved' label is gated
-(author or same operator; a server with no declared signer identity may retire
-only claims it authored). A group-private claim you cannot read is not found;
-one you can read but not write is refused. Details:
-docs/architecture/mcp-tool-reference.md#update_with_evidence
-
 ## consolidate_claims
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -2220,33 +1618,6 @@ returned with already_existed=true and nothing changes.
 
 When one existing claim already says it all, use mode=identity
 (docs/conventions/duplicates-and-index-hygiene.md).
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Consolidate 2..=20 claims in one of three explicit modes. mode=identity: the
-sources restate survivor_claim_id; every other source is marked its duplicate
-exactly as mark_duplicate does (same_as edge, belief inputs pooled, edges
-moved by the dedup cascade) and can be un-marked with unmark_duplicate; no
-claim is written, and merged_content and confidence are refused. mode=merge
-(rewrite is accepted as merge): ONE caller-synthesized claim is written, each
-source is retired with a forwarding pointer and supersedes lineage
-(properties.merge), and the sources' live edges move onto it through the
-audited administrative cascade; `cascade` says applied, deferred (recorded for
-replay) or failed. A merge carries no belief inputs over and has no un-mark.
-mode=abstract: ONE more general claim is written and linked to each source by
-a generalizes edge with moves_belief=false; nothing is retired or moved. merge
-and abstract need merged_content; the server never calls an LLM. Every mode is
-ALL-OR-NOTHING: on any error nothing is written, retired or marked, so a retry
-is safe. The new claim is authored by the calling agent. A source owned by a
-group you cannot write, or sources spanning two owner groups, is refused
-permanently (sometimes as INTERNAL_ERROR); do not retry it. After a merge or
-identity call, a repeat fails with 'source ... is not current', which means
-the first call landed. An identical merged_content you already hold is
-returned with already_existed=true. Details:
-docs/architecture/mcp-tool-reference.md#consolidate_claims
 
 ## recall
 
@@ -2364,31 +1735,6 @@ exclude_contested / diversity_radius dropping rows (raising limit does not
 bring those back). The three fields are absent on the embedder-down lexical
 fallback. See docs/architecture/mcp-tool-overlaps.md.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Recall relevant memories using semantic search with epistemic quality scoring.
-theme_id / theme_label (from list_themes) PINS the candidate pool to one theme
-in SQL on every leg and echoes it as theme_scope; with offset it walks the
-theme until paging.more_available is false (min_truth / exclude_contested
-filter after the page, so a page can be empty while pages remain). Both are
-rejected with include_workflows=true. epistemic_partition=true CHANGES THE
-RESPONSE SHAPE: `results` is omitted and hits are grouped as confirmed /
-uncertain / open_question by belief_score (the value min_truth gates on),
-contest first, so a 0.9 claim with a live refutation lands in open_question.
-diversity_radius (cosine, try 0.15) drops near-copies of better-ranked hits
-and shrinks the page. n_total_candidates counts well-matched candidates before
-limit/offset, coverage_rate is the share returned, and
-candidate_pool_saturated=true means the true total may be higher (absent on
-the embedder-down lexical fallback). `results` holds current claims only, on
-every leg (the lexical fallback included); retired claims carry no embedding,
-and include_superseded=true adds `historical`, up to 10 retired claims you may
-read, found by lineage or lexical match. See
-docs/architecture/mcp-tool-overlaps.md. Opt-in recency_weight and
-retention_diagnostics. Details: docs/architecture/mcp-tool-reference.md#recall
-
 ## link_hierarchical
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -2436,33 +1782,6 @@ group-private claim you cannot read is reported as not found, and one touching
 a group-private claim owned by a group the calling agent cannot write (another
 agent's private claim) is refused with nothing written.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Create a cross-tier structural edge between two existing claims
-(decomposes_to, section_follows, or continues_argument), a workflow reference
-(executes: workflow -> step claim, repairing a dropped executes edge; invokes:
-workflow or step -> workflow, optional at_step; depends_on: workflow ->
-workflow prerequisite; related_to: symmetric see-also, one edge per unordered
-pair), or asserts (agent -> claim: restores a claim's attribution; only that
-agent or the human operating it through a live binding may write it).
-Endpoints are claims unless source_type / target_type say "workflow" (or
-"agent" for asserts). executes, invokes and depends_on refuse a cycle;
-executes writes from the head generation only, to a claim of the plan's
-lineage or a step the caller or the submitter wrote. A reference touching a
-group-private workflow takes that group's tenancy, so you must write that
-group. A workflow source needs workflow authority as add_step does (a step
-source of invokes: over every workflow executing it). Between public ends it
-is its source end's group's; you must write that group. None of these move
-belief. Idempotent on (source, target, relationship), and for related_to on
-the unordered pair: a re-run returns the edge_id with created=false.
-All-or-nothing as the calling agent: an edge touching a group-private claim
-you cannot read is not found, and one whose group you cannot write is refused
-with nothing written. Details:
-docs/architecture/mcp-tool-reference.md#link_hierarchical
-
 ## get_workflow_plan
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -2509,32 +1828,6 @@ Not found when no such workflow exists or when you can see none of its
 executes edges (e.g. a plan whose items are all private to a group you are not
 in; a mixed public/private plan reads with gaps).
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Read the FROZEN plan of one hierarchical workflow generation by its
-workflows-table id, as the caller. Returns the row (canonical_name,
-generation, goal, parent_id, truth_value, retired, submitter) and every
-executes target of THIS generation in plan_index order: plan_index, level,
-claim_id, content, phase, content_hash, content_hash_ok, visibility,
-owner_group_id, truth_value, is_current and heads_diverged (an evolve_step
-happened). Integrity counts: hidden_count (targets you cannot read),
-unindexed_edges, plan_index_gaps, duplicate_plan_indices and retracted_edges.
-digest_echo (wfd1) is present only when every count is zero; it is
-informational and does not prove the plan complete. chain_order lists the
-plan's level-2 step ids in step_follows chain order: the order find_workflow
-lists them in and the outcome reports' step_index counts, so chain_order[i] is
-step i there. It is outside the digest: not digested, not attested, and items
-stay in plan_index order. It differs from the items when add_step inserted a
-step (unindexed: listed at its slot, not an item) or a writer rewrote a
-plan_index or step_follows edge. When the step_follows pairs fork or cycle it
-falls back to stored plan_index order; a step you cannot read splits the
-chain; and it is not cut at a hidden item. Not found when no such workflow
-exists or you can see none of its executes edges. Details:
-docs/architecture/mcp-tool-reference.md#get_workflow_plan
-
 ## verify_claim
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -2576,32 +1869,6 @@ key is derived from public inputs, so a signature under it is forgeable even
 when bound. key_bound covers only blake3(content): the signature names no
 author or date, and created_at is writer-set, so a direct database write can
 copy a bound signature onto another row with the same content.
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Verify a claim's Ed25519 signature and BLAKE3 content hash: reports whether
-the claim has been tampered with. The signature is checked against the claim's
-SIGNER (claims.signer_id), not its author, so a claim written through MCP and
-signed by the server verifies (signed=true, signature_valid=true) whoever
-authored it; no stored signature reports signed=false. Only a key ADMITTED
-when the claim was created verifies: an attested agent_keys row (signing,
-identity-legacy) of the signer or author whose status and window admit
-created_at, or the signer's agents.public_key when no agent_keys row carries
-it and its key_kind is ed25519. A revoked, pending, out-of-window or
-seed-derived key verifies nothing (signed=true, signature_valid=false: a
-refused key, not tampering). key_bound says whether the verifying key is an
-attested key of the claim's AUTHOR valid at creation; key_kind names it
-(signing, identity-legacy, unattested; null when nothing verifies).
-signature_scheme is v1 (the digest tagged as a claim) or legacy (the bare
-digest); null when nothing verifies. A claim authored over HTTP and signed by
-the server reports key_bound=false. An identity-legacy key is derived from
-public inputs, so a signature under it is forgeable even when bound. key_bound
-covers only blake3(content): the signature names no author or date, so a
-direct database write can copy a bound signature onto another row with the
-same content. Details: docs/architecture/mcp-tool-reference.md#verify_claim
 
 ## submit_claim
 
@@ -2651,38 +1918,6 @@ conjunct_count, note} when the text appears to assert several independent
 things (see screen_claim_atomicity); it is a warning only, the claim is
 written as submitted.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Submit an epistemic claim with evidence. The full evidence text is preserved
-for human audit. Supports all evidence types; the type describes the evidence
-and does not weight the belief: confidence is wired once as an agent
-assessment (0.6x). Prefer this over memorize when you have a source or data to
-cite. The claim is authored by the calling agent (your own OAuth agent over
-HTTP, where a caller with no authenticated principal cannot write; this
-server's own agent on stdio) and owned by its personal group, or its
-operator's when operator-linked. A call is refused with nothing written when
-that personal-group membership was revoked or (HTTP) the agent has no live
-writable membership at all; restoring it is an operator action.
-All-or-nothing: the claim, its evidence, reasoning trace, verb-edges and its
-Dempster-Shafer belief commit together; if the belief cannot be wired nothing
-is written, so a retry is safe. Only the embedding is best-effort after commit
-(embedded=false). When the claim already existed the response carries
-deduplicated {by: 'content_hash' | 'novelty_gate', existing_claim_id,
-inputs_applied, inputs_discarded}. content_hash (you already stored identical
-content): labels merge and a new evidence row and trace are recorded; belief
-and truth_value do not change. novelty_gate (a near-identical current claim,
-possibly another agent's): no claim row is written and your evidence
-corroborates it (corroboration {claim_id, evidence_id}: an evidence row, its
-BBA and an AUTHORED edge), or, when you may not attach to it, your own claim
-is inserted (corroboration.refused). If the gate could not run, gate_skipped
-{reason} says so. HTTP POST /api/v1/claims runs no novelty gate. A response
-may carry atomicity {sentences, clause_joins, quantities, conjunct_count,
-note} when the text asserts several things (see screen_claim_atomicity); a
-warning only. Details: docs/architecture/mcp-tool-reference.md#submit_claim
-
 ## memorize
 
 Quick-stores a memory as a testimonial claim.
@@ -2723,36 +1958,6 @@ atomicity {sentences, clause_joins, quantities, conjunct_count, note} when the
 text appears to assert several independent things (see
 screen_claim_atomicity); it is a warning only, the claim is written as
 submitted.
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Quick-store a memory as a testimonial claim (confidence wired as an agent
-assessment, 0.6x). For facts you want to recall later. Tags are persisted as
-claim labels, queryable via `query_claims_by_label`. The claim is authored by
-the calling agent (your own OAuth agent over HTTP, where a caller with no
-authenticated principal cannot write; this server's own agent on stdio) and
-owned by its personal group, or its operator's when operator-linked. A call is
-refused with nothing written when that personal-group membership was revoked
-or (HTTP) the agent has no live writable membership at all; restoring it is an
-operator action. All-or-nothing: the claim, its tags, evidence, trace and
-Dempster-Shafer belief commit together; if the belief cannot be wired nothing
-is written. Only the embedding is best-effort after commit. When the memory
-already existed the response carries deduplicated {by, existing_claim_id,
-inputs_applied, inputs_discarded}. content_hash: tags merge, confidence is
-recorded only if the existing memory had no reasoning trace, and the belief
-does not change. novelty_gate (a near-identical current claim, possibly
-another agent's): no claim row is written and your evidence corroborates it
-(corroboration {claim_id, evidence_id}), or, when you may not attach to it,
-your own memory is inserted (corroboration.refused). If the gate could not
-run, gate_skipped {reason} says so. HTTP POST /api/v1/claims runs no novelty
-gate. A response may carry atomicity {sentences, clause_joins, quantities,
-conjunct_count, note} when the text asserts several things (see
-screen_claim_atomicity); a warning only. Details:
-docs/architecture/mcp-tool-reference.md#memorize
-
 ## get_provenance
 
 One provenance read with two response shapes (backlog 20e616ce). The served
@@ -2905,30 +2110,6 @@ deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`
 (a compound's cached belief folds its own BBAs), `truth_value` and the cached
 `belief`, `plausibility` and `pignistic_prob`.
 
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Create a new claim that supersedes an existing one: the old claim's is_current
-flips to false and the new claim's supersedes points at it. NEW CLAIM INHERITS
-THE OLD CLAIM'S agent_id. NEW CLAIM INHERITS THE OLD CLAIM'S LABELS, except
-near-duplicate; properties are not carried. WHO MAY: scope claims:write and
-WRITE the group that owns the claim (being its author is not enough), or
-claims:admin. A claim you cannot read is reported as not found; one you can
-read but may not retire is refused with data.error="not_owner",
-data.rule="not_claim_writer" and nothing written. The retirement and the new
-claim commit together under the caller's own authority; a claims:admin caller
-on a claim it does not write borrows this server's agent's authority only
-while its token's client record still grants claims:admin (otherwise ADM02,
-nothing written). The cascade onto other writers' edges and BBAs is
-administrative: cascade.status="deferred", applied by the replay timer.
-dependents lists each current claim the retired claim supports or corroborates
-that you can read, through an edge you can read, read before the cascade;
-belief_cascade.targets names only those the cascade repairs. Use
-mark_duplicate to mark a duplicate WITHOUT creating a new claim. Details:
-docs/architecture/mcp-tool-reference.md#supersede_claim
-
 ## batch_submit_claims
 
 The full contract the description summarizes, as served before it was
@@ -2961,683 +2142,3 @@ authenticated principal cannot write; this server's own agent on stdio), or
 (HTTP) the caller's agent has no live writable membership at all, every
 entry is refused that way. The membership is never restored or created; that
 is an operator action.
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Submit multiple claims in a single batch (max 100). Each entry takes the
-submit_claim fields: content, evidence_data and evidence_type are required;
-methodology (default inductive_generalization), confidence (default 0.5),
-source_url, reasoning, labels and novelty_threshold are optional. Entries are
-submitted one at a time, exactly as submit_claim, each on its own transaction;
-a refused entry writes nothing and the other entries still land. The response
-has submitted and errors (counts), error_details ({index, error, kind, code}
-per refused entry) and results, one per entry in input order: {index, status:
-'ok', ...} carrying that entry's full submit_claim response (with its
-deduplicated block when it repeats an earlier entry or an existing claim), or
-{index, status: 'error', error, kind, code}. kind is one of forbidden,
-not_found, conflict, invalid, unavailable, internal; code is the refusal code
-or null. If the calling agent's personal-group membership was revoked (or,
-over HTTP, it has no live writable membership), every entry is refused;
-restoring it is an operator action. Details:
-docs/architecture/mcp-tool-reference.md#batch_submit_claims
-
-## apply_label_dedup
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Apply a label-family dedup plan you reviewed. Takes the plan_label_dedup
-arguments plus plan_hash. Re-plans from live state first and writes nothing
-when the family read was truncated (refused TRUNCATED) or the fresh plan_hash
-differs (refused PLAN_DRIFT, with the fresh plan to review). Otherwise runs
-each unit in ONE transaction as your write identity: a cluster MARKS every
-loser a duplicate of its survivor through mark_duplicate's act (the loser
-becomes non-current, keeps its labels and evidence, and gains a same_as
-identity edge whose properties.dedup records this tool, the matching tier,
-run_tag and plan_hash; the cascade runs on the administrative connection or is
-deferred), then writes the survivor's labels; a hygiene, close-out or
-lifecycle unit writes labels through the update_labels path. A cluster of more
-than one owner is never marked, whatever your grant: it fails
-CROSS_OWNER_MEMBER and is listed in review. Every member and every write
-target must be yours (CROSS_OWNER_MEMBER / TARGET_NOT_OWNED); over HTTP
-claims:admin passes ownership, but a mark still needs your own write
-authority, as mark_duplicate's: you must write the duplicate and the group
-that owns the (still current) canonical (MARK_REFUSED otherwise). A refused
-unit writes nothing and later units continue. Returns status applied |
-nothing_to_do | refused, per-unit results, counts, review, applied_marks and
-applied_units (every label each committed write actually changed): pass both
-to revert_label_dedup to undo the apply. Its un-marks need the administrative
-(maintenance) connection, which request-serving servers do not hold, so there
-no tool reverts a whole apply with marks and undoing a mark takes an operator:
-the operator un-marks the apply's marks with the `unmark_duplicate` CLI
-(--applied-marks <this response>) on the maintenance DSN, and
-revert_label_dedup with applied_units alone reverses the label writes.
-
-## backfill_embeddings
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Generate and store the missing claims.embedding vector for current,
-non-telemetry claims that lack one (the is_current AND embedding IS NULL gap
-the CLAUDE.md embedding-policy invariant tracks). Server-side, MCP-executable
-counterpart to the embed_backfill CLI: the embed stage of the
-decomposition-cycle's decompose→embed→cross-source-match pipeline. Selection
-is oldest-first so repeated runs drain the gap monotonically. Params: limit
-(default 200, clamped 1..=2000), dry_run (default false — count candidates
-without writing; safe with no OpenAI key). Returns {candidates, embedded,
-failed, dry_run}. Errors if the server has no OPENAI_API_KEY and dry_run is
-false. Covers every tenant's claims. A claim sealed or superseded between
-selection and store is not given a vector and is counted in failed. Requires
-scope claims:admin over HTTP (it reads and writes across every tenant). MOVED
-(operator decision D9): a request-serving MCP server holds no maintenance
-connection, so the call is refused with nothing written (JSON-RPC -32600,
-data.status=moved, not retryable) and names the operator CLI that runs it on
-the maintenance DSN: embed_backfill.
-
-## check_already_ingested
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Check whether a paper has been ingested (has a processed_by edge). Returns
-{already_ingested, paper_id?, doi, pipeline_version,
-matched_pipeline_versions}. Each ingest writes one processed_by stamp per
-pipeline version: 'hierarchical_extraction_v2' for a whole document, and
-'hierarchical_extraction_v2:ch{n}' for EACH chunk of a chunked ingest
-(source.metadata.chapter_index = n). With pipeline_version omitted it matches
-the whole-document stamp AND every ':ch{n}' stamp, and
-matched_pipeline_versions lists the stamps found; already_ingested=true then
-means AT LEAST ONE of them exists, not that every chapter was ingested, so do
-not skip a whole chunked document on it: compare matched_pipeline_versions
-with the chapters you expect, or pass an exact pipeline_version (e.g.
-'hierarchical_extraction_v2:ch3') to check one chunk. A chunked document
-ingested by an older server may carry only its first chunk's stamp, so false
-for a later chunk is not proof that chunk is missing: re-running
-ingest_document_spine with that chunk's extraction is safe, lists its
-already-present paragraphs in paragraphs_deduped and only the missing ones in
-new_paragraph_paths, and writes the chunk's stamp (query_paper's claim_count
-is paper-wide and cannot answer for one chunk). Useful as a quick pre-flight
-read before calling ingest_document_spine. Note: with node-level dedup,
-already_ingested=true means the spine was previously run — it does NOT mean
-all atoms are present. Use ingest_document_spine to discover which paragraphs
-are new. The edge persists, so it cannot confirm a background (wait: false)
-ingest_document / ingest_document_inline of a document that was ingested or
-spine-ingested before; use query_paper's claim_count for that. Read-only.
-
-## countersign_authorship
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Countersign an authorship another ingester named you on: confirm or decline
-it. When an ingest names an author it neither is nor operates, that authorship
-is the ingester's word, marked pending_countersign (query_paper, get_claim's
-pending_authors, the agent card's pending_authored_papers). Only the named
-agent itself, or its live human operator (its operator link while not retired,
-else its unrevoked client allowance; pass agent_id), may act on it. confirm:
-the naming stops being pending everywhere (the card counts the paper under
-authored_papers, get_claim lists you as a primary author where that ingest
-recorded you, query_paper clears the flag); the ingester's asserts it never
-wrote for you are not added, so asserted_claims does not move. decline: the
-naming is retracted and is never shown again; it never stops your own later
-ingest of the document. The signed edge is not edited: the decision is
-recorded beside it, and every act is audited. Returns {paper_id, decision,
-changed: [{edge_id, ingested_by, outcome}]}; nothing pending (never pending,
-already confirmed or declined) returns changed: [] with a message and writes
-nothing. Refused, with nothing written, for anyone else.
-
-## export_provenance_prov_o
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Export one claim's provenance as a W3C PROV-O JSON-LD document (the
-export_provenance operator CLI's document, bounded): the claim and its
-ancestors as prov:Entity, one hop of supersedes predecessors, each claim's
-authoring agent as prov:Agent with a prov:Attribution, and the edges among
-them as prov:Relation with the internal relationship mapped to its PROV-O
-predicate (derived_from -> prov:wasDerivedFrom, supersedes ->
-prov:wasRevisionOf, ...). The ancestor walk follows derivation edges into a
-claim (derived_from, derives_from, generated, uses_evidence, supports,
-elaborates, decomposes_to; up to max_depth, default 5, at most 20); refutes,
-contradicts, corroborates and a successor's supersedes are not ancestry and
-are not walked. Only mapped relationships become relations: an ancestor
-reached over an unmapped one (supports, elaborates, decomposes_to) is an
-entity with its attribution and no relation, and parallel rows of one edge
-fact are one relation. Bounded: at most max_nodes claims (default 50, at most
-200), nearest-first, and each entity's content clipped to max_content_chars
-(default 500, at most 4000; a clipped entity carries content_truncated and
-content_chars). `truncated: true` means the export is incomplete: the node cap
-cut it, or a claim you can read lies past max_depth (`depth_truncated: true`
-says it was the depth). The applied limits are echoed as `limits`. Read-only.
-The export holds only claims you may read: a claim you cannot read is absent
-from every list and its id appears nowhere in the document, even when a
-visible edge points at it. A root claim you cannot read is reported as not
-found, the same as an id that names nothing.
-
-## find_workflow
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Search for existing workflows by goal using semantic search. Searches BOTH
-workflow stores — flat `workflow`-labelled claims and hierarchical `workflows`
-rows (what `store_workflow` / `ingest_workflow` write) — and returns one list
-ranked by similarity. Hierarchical workflows whose steps cannot be resolved
-are withheld rather than returned with an empty `steps` array. For a
-hierarchical result, `steps` is the frozen plan text recorded at ingest, not
-the current step versions: `has_evolved_steps` is true when a step has since
-been evolved (evolve_step), `evolved_steps` lists each such step with its
-current head (`head_claim_id`, `head_content`: the newest head with
-is_current=true, the one evolve_step acts on; `is_current` is false when every
-head of that step is retired; `pending_resolution` when concurrent heads
-exist), and `latest_generation` is the newest generation of the same
-canonical_name (a newer generation exists when it exceeds `generation`). Use
-find_workflow_hierarchical with resolve_to_latest=true for the full per-step
-head view. A hierarchical result also lists `references`: the in-force
-workflow references you can read (invokes, depends_on, related_to,
-alternative_of), each with its `direction` (outgoing, incoming, or mutual for
-the symmetric two), the other workflow's id, canonical_name, generation and
-goal, and for a step claim's invokes `via_step_claim_id`. A flat result may
-carry `promotable` with `promotion_basis: "self_reported"`: advisory only,
-computed from outcome reports callers submitted themselves, with no
-independent review.
-
-## link_alternative
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Promote two existing claims into a mutually-exclusive alternative_of pair —
-the symmetric edge suggest_alternative_sets tells you to submit but
-link_epistemic/link_hierarchical cannot create — or, with source_type and
-target_type both "workflow", mark two rival workflows reaching the same goal
-(both must be readable and public, and you need authority over claim_a's
-workflow, as add_step does; find_workflow and find_workflow_hierarchical list
-the pair). Direction-agnostic and idempotent on the unordered {claim_a,
-claim_b} pair (migration 042's symmetric index): re-runs return the existing
-edge_id with created=false. Optional target_claim_id (the shared target the
-two claims are rival supporters of) and rationale are validated and stored on
-the edge. Deliberately inert at write time — the belief effect of an
-alternative set flows later through CDST max-plausibility combine over the
-alternative_set view, not a Dempster re-wire here. All-or-nothing, on one
-transaction with the calling agent (your own OAuth agent over HTTP, where a
-caller with no authenticated principal cannot write; this server's own agent
-on stdio)'s write authority: an edge touching a group-private claim you cannot
-read is reported as not found, and one touching a group-private claim owned by
-a group the calling agent cannot write (another agent's private claim) is
-refused with nothing written.
-
-## list_workflows
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Enumerate every workflow you can read, page by page, with no text filter: the
-exhaustive walk find_workflow and find_workflow_hierarchical (similarity /
-keyword search, which miss workflows whose goal and name lack the query words)
-are not. One entry per hierarchical LINEAGE (store "hierarchical": its head,
-the highest generation you can read, with canonical_name, generation,
-`generations` = how many generations of it you can read, goal, parent_id,
-created_at, truth_value, `retired_at`, `head_deprecated` = deprecate_workflow
-retired the head (its `retired_at` is set; truth_value is belief, not
-lifecycle), and `live_workflow_id` / `live_generation` = the highest
-generation you can read that is not retired, which is the generation
-find_workflow and find_workflow_hierarchical still return when a newer one was
-deprecated, null when none is), ordered by canonical_name; then one entry per
-flat `workflow`-labelled claim (store "flat": workflow_id, content,
-truth_value, labels, is_current), ordered by id. Pass the returned
-`next_cursor` back as `cursor` until it is null; each lineage is listed once
-even if it gains a generation while you page. A walk is not a snapshot: a
-lineage or flat workflow created while you page is missed if it sorts before
-your cursor (by canonical_name, or by its random claim id). By default
-deprecated workflows are left out (a lineage every readable generation of
-which is retired, a flat claim that is not current); a lineage whose head is
-deprecated but which still has a live generation IS listed by default, flagged
-`head_deprecated`. include_deprecated=true lists the deprecated ones too,
-flagged `deprecated`. Group-private workflows are listed only to readers of
-their group. Steps are not included: read a workflow's plan with
-get_workflow_plan.
-
-## patch_claim
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Patch a claim atomically (trace_id, properties JSONB merge, label add/remove).
-FAST PATH — does NOT emit provenance. Use REST PATCH /api/v1/claims/:id if
-audit trail required. When the caller is authenticated (HTTP), the whole patch
-requires claims:admin or ownership of the claim, as PATCH /api/v1/claims/:id
-does. All-or-nothing: the whole patch lands or nothing does. A claim you
-cannot read is reported as not found. A claim owned by a group the calling
-agent (your own OAuth agent over HTTP, where a caller with no authenticated
-principal cannot write; this server's own agent on stdio) cannot write
-(another agent's claim) is refused with nothing written. With a claims:admin
-token (HTTP) a claim owned by a group you cannot write is written through the
-AUDITED ADMIN PATH instead: the write records you (the admin) as principal,
-never the claim's author, and a security_events audit row (claims.admin_write)
-names you, your token, the claim and the before/after state; it requires a
-live claims:admin grant on your token's own client record, and is refused with
-nothing written otherwise. On an --allow-unauthenticated-http listener the
-injected context carries claims:admin but no client record, so a claim owned
-by a group this server cannot write is refused there (ADM02) with nothing
-written. Adding or removing 'resolved' needs ownership on stdio too (the
-author, or an agent linked to the same operator; a server with no declared
-signer identity may retire only claims it authored). The response's admin_path
-field says which path ran.
-
-## patch_edge
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Update an existing edge in place: retire it by closing its lifecycle window
-(valid_to) and/or shallow-merge a JSON object into its properties. MCP-native
-wrapper for PATCH /api/v1/edges/:id — before this tool the only way to act on
-a mislabeled edge from MCP was raw OAuth + curl. At least one of valid_to /
-properties is required; properties must be a JSON object (a non-object would
-silently convert the JSONB column to an array via Postgres `||`). valid_to
-accepts an RFC3339 timestamp or the literal "now" (resolved server-side, since
-an MCP client has no wall clock). Retiring is the NON-DESTRUCTIVE correction:
-the row and its audit history survive. Emits edge.updated, plus edge.retired
-when valid_to is set. NOTE: this does not invalidate the Dempster-Shafer mass
-function that edge creation wired onto the target claim — the target's cached
-belief still reflects the retired edge. The update and its events commit
-together, with the calling agent (your own OAuth agent over HTTP, where a
-caller with no authenticated principal cannot write; this server's own agent
-on stdio)'s write authority: an edge the CALLER cannot read, or one owned by a
-group the calling agent cannot write (one touching another agent's private
-claim), reports not found and nothing is written. Over HTTP (authenticated)
-the patch also requires ownership of the edge's SOURCE claim, whose author
-asserted it: you authored that claim, you are its author's operator, or your
-token carries claims:admin; an edge whose source is not a claim needs
-claims:admin. Anyone else is refused with nothing written.
-
-## plan_label_dedup
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Plan a label-family dedup pass over an operational INDEX family (label dedup
-is index bookkeeping, never a merge of knowledge claims: mark those one by one
-with mark_duplicate). READ-ONLY. The family and its rules come from a dedup
-profile (schema label-dedup-profile/v2, every family declared family_kind
-'index') pinned by profile_hash, and every family it names must be on this
-server's index-family allowlist (EPIGRAPH_LABEL_DEDUP_INDEX_FAMILIES; empty
-refuses all, FAMILY_NOT_ALLOWED / FAMILY_NOT_INDEX before any family read): on
-stdio a profile_path under this server's profile root
-(EPIGRAPH_MCP_PROFILE_ROOT), and profile_hash must equal the server's pin
-(EPIGRAPH_MCP_PROFILE_PIN) when one is set; over HTTP inline profile_json; or
-profile_claim_id, a claim (read as you) whose content is the profile's exact
-bytes, over HTTP or, under a pin, on stdio. profile_source reports which.
-Reads every CURRENT family claim YOU can read (rows you cannot read are
-invisible), in id order, up to max_claims (default and server cap 5000; a
-larger request is clamped and reported), each with the duplicates its own
-owner already marked onto it (their fields, such as a later deadline, count
-where the claim's own do; another owner's are ignored and listed in
-coverage.foreign_duplicates_ignored). Returns plan_hash, coverage (members,
-truncated, snapshot_at), hygiene, clusters (survivor, losers, carried ids),
-review_pairs, vetoed_chains, past_due, lifecycle, signal sections, the write
-units apply would run (label writes, and per cluster the losers it marks
-duplicates of the survivor), write_check (per write target, whether your
-identity may write it) and unit_check (per unit, whether it is predicted to
-apply: every member owned, ONE owner across the cluster, else review, and per
-mark whether your own write authority admits the dedup act). plan_hash covers
-profile_hash, run_tag, as_of, sections and the units (marks included) only.
-
-## publicize_claims
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Make team or private claims PUBLIC (readable by every authenticated agent).
-Only a live ADMIN of each claim's owning group may do this; a plain writer or
-a reader is refused, and so is an operated agent (an agent with an operator
-link or a client allowance), even one that is itself an admin: its human makes
-the call. Sealed (encrypted) claims are refused. All or nothing: if any claim
-is not found, not readable, sealed or not yours to publish, nothing changes
-and the error lists each refused claim. The owner group stays the same. The
-claims' unpinned evidence and reasoning traces become public with them, and
-edges between claims that are now public become public too. An edge someone
-declared group-only, and evidence an operator hid, stay as they were. Requires
-a reason, recorded with your identity in a claim.publicized audit event.
-Instead of claim_ids, a selection {root, edge_types, direction, max_depth}
-publishes a root and what it decomposes_to and supports (by default): every
-claim reached that you may publish goes with it, and every one you may not is
-a boundary, listed with its reason, left untouched and not walked through.
-dry_run: true returns that plan and changes nothing. Returns {results:
-[{claim_id, outcome: publicized | already_public}]}, and for a selection or a
-dry run also {dry_run, plan: {selection, claims, boundaries, capped,
-effects}}.
-
-## query_paper
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Look up a paper by its DOI, returning its title, claim_count, the ingests of
-it, and ONE ingest's own authors and claims. Every ingester of a document
-writes its own record of it, so a listing is always one ingest (ingested_by):
-that ingest's authors next to that ingest's claims, never another's. ingests[]
-names every ingest {ingested_by, asserted_claim_count, first_written_at},
-oldest first, at most ten (ingests_truncated); pass ingested_by to list
-another one (default: the first). authors[] lists only that ingest's
-authorships in force (an author the operator replaced is gone), in the
-document's author order: {agent_id, name, position, pending_countersign,
-ingested_by}. pending_countersign=true marks an author the ingester named
-without being or operating them: the ingester's word (ingested_by names it),
-not the person's authorship. claims[] is one page (limit, offset, has_more) of
-that ingest's claims, each with created_claim (true: THIS ingest created the
-claim, so its document's authors are its primary authors; false: the ingest
-found the claim already there). A claim the ingest asserted stays listed, with
-is_current=false, after a supersede or duplicate mark. Authors and claims are
-read only as the document ingest wrote them; asserted_claim_count counts the
-listed ingest's claims, and claim_count is the larger of the claims any ingest
-of the paper asserts and the claims labelled doi:<doi> (a presence signal for
-a partial ingest, not provenance).
-
-## query_undecomposed_claims
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-List claims that have NEVER been decomposed — claims that are neither parent
-(source) nor child (target) of any decomposes_to edge. These are standalone
-claims from non-hierarchical paths (memorize, submit_claim, legacy imports).
-Excludes host-telemetry claims and content <=10 chars. Ordered oldest-first.
-Step 1 of the 'Process undecomposed claims through decomposition pipeline'
-workflow. Each row carries looks_atomic. Rows with looks_atomic=true are
-terminal by policy (one sentence, at most 160 chars): decompose_claims skips
-them by default, they never get a decomposes_to edge and so stay in this list,
-and they are NOT a backlog or a defect; do not file them. Feed only
-looks_atomic=false claim_ids to the decompose_claims CLI. This list's row
-count is not a progress measure; decompose_claims' selection line (eligible
-claims) is. Each row also carries conjunct_estimate (a deterministic estimate
-of how many independent assertions the text makes) and conjunct_signals (the
-rules behind an estimate above 1: sentences, semicolon, coordination,
-enumeration, respectively). Both are advisory: they change neither
-looks_atomic nor what decompose_claims selects, and a looks_atomic=true row
-stays terminal whatever its estimate.
-
-## recompute_beliefs
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Recompute cached claim beliefs (Bel/Pl/BetP/conflict) from current
-mass_functions state. Each claim's cache is written from ONE owner frame,
-chosen among the frames holding the claim's input BBAs (stored combination
-results are not inputs), a frame with an input the cache may fold (every
-source at least as widely readable as the claim) before one without, and then:
-binary_truth if the claim has an input there, else claim_validity, else the
-frame the cache already records (belief_frame_id) while it still holds an
-input, else the frame holding the claim's earliest input (ties by frame id).
-No other frame name plays a part, and no frame is created. The in-server
-sibling of the epigraph-recompute-belief CLI. Target by `claim_ids`
-(explicit), `labels` (e.g. a paper's claim set), or neither (bulk over all
-claims with BBAs, bounded by `limit`). Use after ingest or after editing
-calibration.toml / per-frame overrides so the cached scalars catch up to the
-combine path. Each claim's cache is recomputed in its own transaction;
-claims_recomputed and frame_writes count only claims whose cached belief
-columns (belief, plausibility, pignistic_prob, mass_on_empty, mass_on_missing,
-belief_frame_id) were actually written and committed, and a per-claim failure
-is rolled back and listed in errors. Requires scope claims:admin over HTTP (it
-reads and writes across every tenant). MOVED (operator decision D9): a
-request-serving MCP server holds no maintenance connection, so the call is
-refused with nothing written (JSON-RPC -32600, data.status=moved, not
-retryable) and names the operator CLI that runs it on the maintenance DSN:
-recompute_claim_belief.
-
-## report_workflow_outcome
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Record what actually happened when you used a workflow. success=true means the
-workflow's goal was achieved (every gate and check passed), not merely that
-every step ran; a run whose gates or checks failed is success=false. For a
-workflows-table id (what `store_workflow` / `ingest_workflow` return) it
-delegates to `report_hierarchical_outcome` and has that tool's response and
-semantics (including where a report from a caller without authority over the
-workflow is stored and that it does not count toward promotion): counters plus
-per-step rows written all-or-nothing (an error writes nothing), no evidence,
-no belief change, NOT idempotent (do not retry a call that succeeded), and
-execution_log[].step_index mapped to the steps you can read in original plan
-order (an index that matches none is recorded with a null step_claim_id and
-listed in unresolved_step_indices). Legacy flat workflow claim IDs are still
-supported: there the run is recorded as evidence plus a Dempster-Shafer truth
-update, all-or-nothing (an error writes nothing, so an identical retry is
-safe). On a PUBLIC flat workflow claim owned by a group the calling agent
-(your OAuth agent over HTTP; this server's agent on stdio) cannot write (most
-shared workflows), the outcome evidence and its BBA are owned by the calling
-agent's own group (its operator's group for an operated agent) and stay
-public, the claim's cached belief is recombined through an audited path when
-it carries binary_truth or has no cache (cache_written; warning otherwise),
-and the claim's truth_value is NOT written (truth_written=false,
-truth_after=truth_before). A group-private workflow claim the calling agent
-cannot write is refused.
-
-## retire_match_candidate
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Retire a promoted match candidate: RETRACTS the matcher edge (closes valid_to
-— the row and its properties.decided_by survive, so the original promoter
-stays recoverable), deletes the factors/bp_messages/BBAs derived from it,
-flips the candidate to stale, and, when the retirement withdrew anything (an
-edge, factor or edge-keyed BBA), re-derives both endpoints' cached belief from
-the BBAs that survive (an endpoint no BBA backs has its cache cleared;
-reported as `belief_cascade`, which is empty for a candidate never promoted or
-already retired). Retirement is administrative end to end: the flip, the edge
-retraction and the derived-row deletes run together on the server's
-maintenance connection and are audited. Without one nothing changes and the
-retirement is recorded as a deferred request for the operator's replay (the
-result's `retired` and `cascade` say which: applied, deferred or failed, or
-obsolete when the candidate was decided again after the request: closed, never
-retried). Requires claims:admin, unlike promote/reject on
-decide_match_candidate: retirement withdraws an assertion another principal
-made, which is the same class of act as supersession. Honours read-only mode.
-
-## retract_bba
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Retract ONE mass function (BBA) by its id, with a reason. A retracted BBA is
-excluded from every belief fold and read (DS combine, scoped and perspective
-belief, the atom cache, BetP) and is kept, with who retracted it, when and
-why, for audit; the claim's cached belief is then recomputed from the BBAs
-that remain, in the same transaction (belief_recomputed says whether a cache
-was written), or, when none remains, set to the explicit vacuous value Bel 0,
-Pl 1, BetP 0.5, not_enough_info (belief_vacated), and the stored scoped
-beliefs that folded the retracted BBA (the global scope, its own perspective's
-and those of communities counting that perspective) are deleted
-(scoped_beliefs_cleared; the next evidence write on that claim and frame
-stores fresh ones). Only a writer of the BBA's owning group may retract it, or
-a caller whose token carries claims:admin and whose token's own client record
-still holds that grant (recorded as arm=admin). A BBA you cannot read reports
-not found, exactly like a random id; one you can read but may not retract is
-refused; neither writes anything. The first retraction writes one
-security_events audit row (mass_functions.retract) holding the row as it was;
-retracting it again changes nothing and answers status=already_retracted. A
-retracted BBA keeps its key: a later write of the same claim, frame, source
-agent and perspective_id (for example resubmitting through submit_ds_evidence)
-is refused with an error coded RT07 and changes nothing; unretract_bba
-(audited) is the only way back. Written with the calling agent's write
-authority (your own OAuth agent over HTTP, where a caller with no
-authenticated principal cannot write; this server's own agent on stdio).
-
-## set_source_reliability
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Set a perspective's source-reliability map (evidence-type tag -> alpha in
-[0,1]) — the frame-function lens read by scoped_belief /
-get_perspective_belief, so two observers weight the same evidence differently.
-An empty map clears the override. Keys are matched against each BBA's
-evidence_type lowercased and strict-key: a key that is not lowercase, or not
-in the evidence-type vocabulary, is still stored but is returned in
-unknown_keys (with one sentence per key in warnings). A key that is not
-lowercase never applies. A lowercase key outside the vocabulary matches no BBA
-any ingest or edge path writes, but it DOES weight BBAs submitted through
-submit_ds_evidence with that same unrecognised evidence_type, which that tool
-accepts (it reports them in its own unknown_keys). Both fields are omitted
-when every key is known. Unknown keys are a warning, never a refusal. Written
-with the calling agent's write authority (your own OAuth agent over HTTP,
-where a caller with no authenticated principal cannot write; this server's own
-agent on stdio): a perspective you cannot read reports not found, one you
-cannot write is refused, and neither writes anything. Over HTTP it also
-requires the perspective's owner, the owner's operator, or claims:admin.
-
-## submit_bug_report
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Report a bug to the platform operators, whether or not you can read their
-backlog. WRITE-ONLY: the report is filed as ONE claim authored by you (your
-own OAuth agent over HTTP, where a caller with no authenticated principal
-cannot write; this server's own agent on stdio), owned by the instance's
-bug-intake group and visible only to that group, so you cannot read it back
-with get_claim, recall or any query; list_my_bug_reports shows your own
-reports and their labels. Labels: backlog, bug-report, intake, plus
-severity:<x> and component:<x> when given (triage decides everything after
-that). The answer is always {claim_id, submitted_at} and nothing else: there
-is no dedup, no similarity check and no hint about other reports, so filing
-something already reported is harmless. Refused with nothing written when the
-instance has no intake configured, when you are not an agent bound to a human
-operator (or are a system agent), when the title or description is empty or a
-field is too long (title 200 characters, description and repro 20480 bytes,
-evidence 51200 bytes), or when you have filed too many reports in the last
-hour or day. Never put secrets in a report.
-
-## unmark_duplicate
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Reverse a mark_duplicate: the claim is current again (supersedes cleared,
-re-embedded best-effort), its same_as identity edge is retracted, and the
-dedup's repair is undone from the record the repair kept (edges re-pointed
-back onto it, its mass functions returned with their old ownership, edges and
-mass functions the repair retracted or deleted restored, frame bindings it
-added to the canonical removed); both claims' belief is then re-derived. Rows
-a later write has changed are left as they are and counted as drifted. WHO
-MAY: as mark_duplicate (scope claims:write, and write authority over the
-duplicate's AND the canonical's owning groups, or claims:admin); the caller's
-authority is proved on a transaction stamped with its own identity, then the
-act and the reversal commit together on the server's administrative
-connection, audited as cause "undedup" naming the caller. Only a claim a dedup
-marked (one with an in-force same_as identity edge to the claim it supersedes,
-and a recorded repair or a still-pending one, or a legacy fuzzy_dedup_claims
-mark whose edge backfill_dedup_identity_edges reconstructed: nothing to
-restore, reported as cascade.touched.legacy_mark) can be un-marked; anything
-else is refused with nothing written and the reason. A canonical superseded or
-consolidated since the mark is followed to its current replacement
-(current_canonical_id) and the duplicate is restored against it; the caller
-needs the same write authority over every claim of that chain as over the
-canonical. REQUIRES the administrative connection: an un-mark cannot be
-deferred to the replay, so a server without it refuses the call before writing
-anything.
-
-## unretract_bba
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Un-retract ONE retracted mass function (BBA) by its id, with a reason: the
-only way a retracted BBA becomes live again (a write to its key, the same
-claim, frame, source agent and perspective_id, is refused with RT07 while it
-is retracted). It folds again with the masses it was retracted with; the
-claim's cached belief is recomputed from the live BBAs in the same transaction
-(belief_recomputed), and the stored scoped beliefs of its claim and frame that
-will fold it again (the global scope, its own perspective's and those of
-communities counting that perspective) are deleted (scoped_beliefs_cleared;
-the next evidence write stores fresh ones). The same authority as retract_bba:
-a writer of the BBA's owning group, or a caller whose token carries
-claims:admin and whose token's own client record still holds that grant
-(arm=admin); either may un-retract a retraction the other made. A BBA you
-cannot read reports not found, like a random id; one you can read but may not
-un-retract is refused; neither writes anything. An un-retraction writes one
-security_events audit row (mass_functions.unretract) with the reason and the
-row as it was; a BBA that is not retracted answers status=not_retracted and
-changes nothing. Written with the calling agent's write authority (your own
-OAuth agent over HTTP; this server's own agent on stdio).
-
-## update_labels
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the 1,500-character cap that trim targeted (now a
-3,000-character backstop, ruling b5a6b4b5); the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Atomically add and/or remove labels on an existing claim. Idempotent. Over
-HTTP (authenticated) the WHOLE label mutation requires ownership of the claim,
-as patch_claim and PATCH /api/v1/claims/:id/labels do: you authored it, you
-are its author's operator, you act for its author or its author's operator
-through a live delegated run token, or your token carries claims:admin; anyone
-else is refused with nothing written, whatever the labels. On stdio only the
-'resolved' label is gated (adding or removing it needs you to be the author or
-an agent linked to the same operator as its author; a server with no declared
-signer identity, i.e. no --agent-key / --agent-model, may retire only claims
-it authored), and every other label is ungated. When claims:admin is what
-admits you (HTTP) and the claim is owned by a group you cannot write, the
-write goes through the AUDITED ADMIN PATH: it records you (the admin) as
-principal, never the claim's author, and a security_events audit row
-(claims.admin_write) names you, your token, the claim and the before/after
-state; it requires a live claims:admin grant on your token's own client
-record, and is refused with nothing written otherwise. On an
---allow-unauthenticated-http listener the injected context carries
-claims:admin but no client record, so a claim owned by a group this server
-cannot write is refused there (ADM02) with nothing written. The response's
-admin_path field says which path ran.
