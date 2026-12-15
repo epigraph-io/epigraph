@@ -404,6 +404,14 @@ pub struct HierarchicalOutcomeResult {
     /// The `step_index` values written with a NULL `step_claim_id`, in
     /// request order.
     pub unresolved_step_indices: Vec<usize>,
+    /// The reporter-owned companion claim this report wrote when it was asked
+    /// to index its outcome (`index_outcome`, backlog c276b834), so a replay
+    /// of its idempotency key answers the same id and writes no second one.
+    /// Omitted from the stored row and the response when no companion was
+    /// asked for, so such a report is byte-identical to one before the field
+    /// existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_claim_id: Option<Uuid>,
 }
 
 /// What [`WorkflowRepository::record_hierarchical_outcome`] did.
@@ -3488,6 +3496,27 @@ impl WorkflowRepository {
             q = q.bind(g);
         }
         Ok(q.fetch_optional(&mut *conn).await?)
+    }
+
+    /// Whether the plan `id` names is PUBLIC: its `workflows` row, or (a
+    /// legacy flat workflow) its claim. An outcome companion claim
+    /// (`index_outcome`, backlog c276b834) carries a `workflow:<id>` label
+    /// only for a public plan: on a private plan the id would tell the
+    /// companion's readers, who need not read the plan, that it exists.
+    ///
+    /// Reads only rows every session reads, so it takes no viewer.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    pub async fn plan_is_public(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool, DbError> {
+        // VISIBILITY-EXEMPT: the statement admits only public rows.
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM workflows w WHERE w.id = $1 AND w.visibility = 'public') \
+                 OR EXISTS (SELECT 1 FROM claims c WHERE c.id = $1 AND c.visibility = 'public')",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?)
     }
 
     /// Whether `viewer` reads the `workflows` row `id` (ruling R-74,

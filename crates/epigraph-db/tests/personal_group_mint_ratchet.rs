@@ -115,8 +115,12 @@ const WATCHED: &[&str] = &[
     "default_decl_for_author_pool",
     // `ClaimRepository::resolve_write_decl` (claim_visibility.rs), the
     // visibility controls' write-time resolution: its first step is
-    // `default_decl_for_author`. Three callers, all registered.
+    // `default_decl_for_author`. Four callers, all registered.
     "resolve_write_decl",
+    // `epigraph_service::workflow_outcome::write_outcome_companion` (backlog
+    // c276b834): the outcome companion's write, whose first step is
+    // `resolve_write_decl` for the reporter. Three callers, all registered.
+    "write_outcome_companion",
     // `AgentRepository::ensure_for_client` (the OAuth principal mint) and the
     // API helper every token-mint site goes through.
     "ensure_for_client",
@@ -228,6 +232,38 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
          30133ca8), every MCP claim write's visibility resolution, on a pool connection. \
          Definer answer, as `create_claim_core`'s; the MCP server maps the refusal through \
          `visibility_caller_error`.",
+    ),
+    (
+        "epigraph-service/src/workflow_outcome.rs",
+        "resolve_write_decl",
+        1,
+        "`write_outcome_companion` (backlog c276b834): the reporter's default declaration for \
+         its outcome companion claim, on the report's own transaction, stamped from the \
+         reporter's viewer. Its `default_decl_for_author` step is the definer answer: a revoked \
+         or reader membership is refused, never revived (migration 105), and the refusal rolls \
+         the whole report back.",
+    ),
+    (
+        "epigraph-mcp/src/tools/workflows.rs",
+        "write_outcome_companion",
+        1,
+        "Flat `report_workflow_outcome` with `index_outcome=true`, on the report's `tx` stamped \
+         from the caller's viewer. Same disposition as the service entry: definer answer.",
+    ),
+    (
+        "epigraph-mcp/src/tools/workflow_hierarchical.rs",
+        "write_outcome_companion",
+        1,
+        "Hierarchical `report_workflow_outcome` with `index_outcome=true`, on the report's `tx` \
+         stamped from the caller's viewer, after the idempotency replay. Definer answer.",
+    ),
+    (
+        "epigraph-api/src/routes/workflows.rs",
+        "write_outcome_companion",
+        1,
+        "`write_outcome_companion_in` (private to this file; its two callers are the flat and \
+         hierarchical POST .../outcome routes), on the report's `write_as` transaction stamped \
+         from the caller's viewer. Definer answer; the operator-grant refusal is a 400.",
     ),
     (
         "epigraph-mcp/src/tools/claims.rs",

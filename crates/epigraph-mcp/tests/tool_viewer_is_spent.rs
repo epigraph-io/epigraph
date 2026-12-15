@@ -1768,6 +1768,28 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "recall_with_context_core",
         &["spawn_recall_audit", "spawn_recall_audit"],
     ),
+    // write: `ClaimRepository::create_strict_signed`, `ClaimRepository::update_labels_conn`,
+    // `claims::emit_verb_edge_best_effort` (the AUTHORED edge, and the `cites` edge onto the
+    // workflow's claim only after `ClaimRepository::get_by_id` found it through the viewer):
+    // the reporter's outcome companion (backlog c276b834), on the report's own transaction,
+    // stamped from the reporter, at the tenancy its caller resolved from the reporter's
+    // default. authority: `WorkflowRepository::plan_is_public`, a boolean about PUBLIC rows
+    // only, which decides whether the `workflow:<id>` label is allowed; no row content; and
+    // `ClaimRepository::resolve_write_decl`, the reporter's OWN default tenancy, resolved as
+    // `submit_claim` resolves an omitted visibility (definer reads), on this transaction so a
+    // replayed idempotency key never reaches it; it returns a decl, never row content.
+    (
+        "epigraph-service/src/workflow_outcome.rs",
+        "write_outcome_companion",
+        &[
+            "ClaimRepository::create_strict_signed",
+            "ClaimRepository::resolve_write_decl",
+            "ClaimRepository::update_labels_conn",
+            "WorkflowRepository::plan_is_public",
+            "claims::emit_verb_edge_best_effort",
+            "claims::emit_verb_edge_best_effort",
+        ],
+    ),
     // ── crate-root helpers a tool hands its viewer to (`src/*.rs`) ──
     //
     // The author's own viewer, resolved from the author id for a write stamped

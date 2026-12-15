@@ -450,6 +450,7 @@ async fn report_workflow_outcome_signs_its_evidence_under_v1(pool: PgPool) {
             outcome_details: "ran".to_string(),
             quality: Some(0.8),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )

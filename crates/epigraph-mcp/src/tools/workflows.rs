@@ -1422,6 +1422,62 @@ async fn flat_workflow_run_counts(
     }
 }
 
+/// Build `index_outcome`'s companion claim (backlog c276b834, ruling
+/// c31db63d option b) BEFORE the report's transaction opens: its content from
+/// the reporter's own `outcome_details` and execution-log `actual` text only,
+/// authored by the reporter, signed by this server, and its vector generated
+/// best-effort. `None` when `index_outcome` is false. Its owner and
+/// visibility (the reporter's default, as `submit_claim` resolves it) and the
+/// operator-grant refusal are `write_outcome_companion`'s, on the report's
+/// transaction after an idempotency replay has answered, so a replayed key
+/// returns the stored result whatever the reporter's default is now.
+async fn prepare_outcome_companion(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    auth: Option<&epigraph_auth::AuthContext>,
+    params: &ReportWorkflowOutcomeParams,
+) -> Result<Option<epigraph_service::workflow_outcome::OutcomeCompanion>, McpError> {
+    use epigraph_service::workflow_outcome as wo;
+    if !params.index_outcome {
+        return Ok(None);
+    }
+    let author = server.write_identity(auth, viewer).await?.agent_id();
+    let steps: Vec<wo::CompanionStep<'_>> = params
+        .execution_log
+        .iter()
+        .map(|s| wo::CompanionStep {
+            step_index: s.step_index,
+            actual: &s.actual,
+            deviated: s.deviated,
+            deviation_reason: s.deviation_reason.as_deref(),
+        })
+        .collect();
+    let content = wo::companion_content(
+        params.success,
+        chrono::Utc::now().date_naive(),
+        &params.outcome_details,
+        &steps,
+    );
+    let embedding = match server.embedder.generate(&content).await {
+        Ok(v) => Some(pgvector_literal(&v)),
+        Err(e) => {
+            tracing::warn!("outcome companion embedding failed (stored unembedded): {e}");
+            None
+        }
+    };
+    let signer_id = server.signer_agent_id().await?;
+    Ok(Some(wo::OutcomeCompanion {
+        claim: wo::companion_claim(
+            content,
+            author,
+            server.signer.public_key(),
+            Some(&server.signer),
+        ),
+        signer_id: Some(signer_id),
+        embedding,
+    }))
+}
+
 pub async fn report_workflow_outcome(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1454,6 +1510,11 @@ pub async fn report_workflow_outcome(
     };
 
     if is_hierarchical {
+        let companion = prepare_outcome_companion(server, viewer, auth, &params).await?;
+        let edge_key = match companion {
+            Some(_) => Some(server.edge_signing_key().await?),
+            None => None,
+        };
         // Map flat StepExecution → HierarchicalStepExecution (identical
         // field shape; the two structs exist only because each tool owns
         // its own JsonSchema-derived params type).
@@ -1489,6 +1550,12 @@ pub async fn report_workflow_outcome(
                 outcome_details: &params.outcome_details,
                 idempotency_key: params.idempotency_key.as_deref(),
                 metrics: params.metrics.as_ref(),
+                companion: companion.as_ref().map(|companion| {
+                    crate::tools::workflow_hierarchical::CompanionWrite {
+                        companion,
+                        edge_key,
+                    }
+                }),
             },
         )
         .await;
@@ -1512,6 +1579,10 @@ pub async fn report_workflow_outcome(
              `metrics` is supported for workflows-table ids only"
         )));
     }
+
+    // `index_outcome`'s companion, built before the transaction (backlog
+    // c276b834); written in it, below.
+    let companion = prepare_outcome_companion(server, viewer, auth, &params).await?;
 
     // Author = the request's principal (batch H-b, D1); signer = this server.
     let author = server.write_identity(auth, viewer).await?;
@@ -1747,6 +1818,23 @@ pub async fn report_workflow_outcome(
         });
     let use_count = prior_uses + 1;
     let success_count = prior_successes + i64::from(params.success);
+    // The reporter's companion claim (backlog c276b834), in this transaction:
+    // a refusal rolls the evidence and the truth update back with it.
+    let outcome_claim_id = match companion.as_ref() {
+        Some(companion) => Some(
+            epigraph_service::workflow_outcome::write_outcome_companion(
+                &mut tx,
+                viewer,
+                companion,
+                workflow_id,
+                Some(server.edge_signing_key().await?),
+                "report_workflow_outcome",
+            )
+            .await
+            .map_err(crate::errors::from_service)?,
+        ),
+        None => None,
+    };
     tx.commit().await.map_err(internal_error)?;
 
     // ── Behavioral execution row (best-effort) ──────────────────────────
@@ -1848,6 +1936,7 @@ pub async fn report_workflow_outcome(
                  does not re-point. The outcome evidence and its BBA are stored."
             )
         }),
+        outcome_claim_id: outcome_claim_id.map(|id| id.to_string()),
     })
 }
 

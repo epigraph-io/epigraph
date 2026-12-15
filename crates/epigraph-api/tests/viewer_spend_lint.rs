@@ -1644,13 +1644,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // workflow or (a reporter without authority) the session's own write
     // group (migration 363). session: `WorkflowRepository::reporter_write_group`
     // reads `epigraph_writer_group()`, the session's own default write group,
-    // no tenant row.
+    // no tenant row. no SQL: `outcome_companion_draft`, the opt-in outcome
+    // companion's text and its embedding, before the transaction opens
+    // (backlog c276b834; its write is `write_outcome_companion_in`, viewed).
     (
         "workflows.rs",
         "report_hierarchical_outcome",
         &[
             "BehavioralExecutionRepository::create_reported",
             "WorkflowRepository::reporter_write_group",
+            "outcome_companion_draft",
         ],
     ),
     // audit: the admin arm's `workflows.admin_write` row for a report that
@@ -1665,7 +1668,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // gated (`get_by_id_with_labels`) then write on the stamped transaction.
     // The counter read on that transaction left this list when it became
     // `WorkflowRepository::flat_workflow_claim(.., &viewer, ..)` (backlog
-    // 67c905a3).
+    // 67c905a3). no SQL: `outcome_companion_draft`, as in
+    // `report_hierarchical_outcome`.
     (
         "workflows.rs",
         "report_outcome",
@@ -1673,6 +1677,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "BehavioralExecutionRepository::create",
             "ClaimRepository::set_properties_conn",
             "ClaimRepository::update_truth_value_conn",
+            "outcome_companion_draft",
         ],
     ),
     // untenanted: behavioral_executions.
@@ -1881,6 +1886,17 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "workflows.rs",
         "workflow_ingest_submitter",
         &["WorkflowRepository::ingest_anchors"],
+    ),
+    // backlog c276b834: the outcome companion, on the report's own
+    // transaction, stamped from the caller. untenanted:
+    // `AgentRepository::get_by_id` reads the caller's own `agents` row for its
+    // key when the server has no edge signer. The companion's default
+    // resolution, its writes and its `cites` probe are in
+    // `wo::write_outcome_companion`, handed the viewer.
+    (
+        "workflows.rs",
+        "write_outcome_companion_in",
+        &["AgentRepository::get_by_id"],
     ),
     // backlog c831df4a: the step routes and the lineage gate hand the caller's
     // viewer to `workflow_authority`, which reads the target row through it

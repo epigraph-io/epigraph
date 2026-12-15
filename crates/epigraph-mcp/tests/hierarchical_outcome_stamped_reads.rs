@@ -202,6 +202,7 @@ async fn report(
             outcome_details: "stamped-read probe".to_string(),
             quality: Some(0.9),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )
@@ -1448,6 +1449,7 @@ async fn refusals(
             outcome_details: "unreadable-plan probe".to_string(),
             quality: Some(0.9),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )

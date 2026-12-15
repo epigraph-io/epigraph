@@ -980,6 +980,7 @@ async fn report_workflow_outcome_counts_its_outcome_bba(pool: PgPool) {
         outcome_details: details.into(),
         quality: Some(0.9),
         goal_text: None,
+        index_outcome: false,
     };
     let outcome_masses = |body: serde_json::Value| {
         let ev = parse_uuid_field(&body, "evidence_id");

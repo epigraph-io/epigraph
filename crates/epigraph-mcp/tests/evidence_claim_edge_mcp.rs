@@ -301,6 +301,7 @@ async fn report_workflow_outcome_stores_the_outcomes_direction(pool: PgPool) {
                 quality: Some(0.8),
                 goal_text: None,
                 idempotency_key: None,
+                index_outcome: false,
             },
             None,
         )
