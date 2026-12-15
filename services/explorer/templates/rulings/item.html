@@ -57,7 +57,9 @@
   {%- endif %}
   {%- if let Some(rec) = d.recommendation %}
   <div class="dossier__recommendation">
+    {%- if !rec.option.is_empty() %}
     <p>Recommended: <strong>{{ rec.option }}</strong></p>
+    {%- endif %}
     {%- if !rec.rationale.is_empty() %}
     <p class="dossier__rationale">{{ rec.rationale }}</p>
     {%- endif %}

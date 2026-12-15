@@ -927,6 +927,33 @@ async fn the_item_page_shows_stakes_and_the_evidence_context() {
     );
 }
 
+/// A recommendation whose option key is blank names no option: the item
+/// page shows its rationale but no empty "Recommended:" line.
+#[tokio::test]
+async fn a_blank_recommended_key_shows_the_rationale_without_an_empty_label() {
+    let app = spawn().await;
+    let mut detail = full_item_detail();
+    let blank = json!({"option_key": "  ", "rationale": "Synthetic rationale for a blank key"});
+    detail["item"]["dossier"]["recommendation"] = blank.clone();
+    detail["dossiers"][0]["dossier"]["recommendation"] = blank;
+    Mock::given(method("GET"))
+        .and(path(item_path(ITEM_A)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+    let res = app
+        .get_as(&format!("/explorer/rulings/item/{ITEM_A}"), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(
+        res.body.contains("Synthetic rationale for a blank key"),
+        "{}",
+        res.body
+    );
+    assert!(!res.body.contains("Recommended:"), "{}", res.body);
+}
+
 /// A dossier filed without stakes or context renders neither block.
 #[tokio::test]
 async fn an_item_without_stakes_or_context_shows_neither() {
@@ -947,9 +974,12 @@ async fn an_item_without_stakes_or_context_shows_neither() {
 }
 
 /// Each docket list row and cluster row shows its dossier's recommended
-/// option by label; a row without a dossier or a recommendation shows none.
+/// option by label; a row without a dossier or a recommendation, or whose
+/// recommendation has a blank option key, shows none.
 #[tokio::test]
 async fn a_docket_row_shows_the_recommended_option() {
+    const ITEM_D: &str = "1d1d1d1d-0000-4c4b-9a52-3f0d1e2c7a10";
+    const DOSSIER_D: &str = "d0d0d0d0-0003-4c4b-9a52-3f0d1e2c7a10";
     let app = spawn().await;
     let mut no_rec = dossier(ITEM_C, "Which way for item C?", None);
     no_rec["recommendation"] = Value::Null;
@@ -962,7 +992,18 @@ async fn a_docket_row_shows_the_recommended_option() {
         None,
         0,
     );
-    let items = json!([open_item_a(), ruled_item_b(), item_c]);
+    let mut blank_rec = dossier(ITEM_D, "Which way for item D?", None);
+    blank_rec["recommendation"] = json!({"option_key": "  ", "rationale": "r"});
+    let item_d = docket_item(
+        ITEM_D,
+        "Synthetic item D with a blank recommended key",
+        &["decision"],
+        "open",
+        Some((DOSSIER_D, blank_rec)),
+        None,
+        0,
+    );
+    let items = json!([open_item_a(), ruled_item_b(), item_c, item_d]);
     mount_docket(&app, json!({"items": items, "next_cursor": null})).await;
     Mock::given(method("GET"))
         .and(path(CLUSTERS))

@@ -412,6 +412,12 @@ fn recommended_label(d: &Dossier) -> Option<String> {
         .map(|o| o.label.trim())
         .filter(|l| !l.is_empty())
         .unwrap_or(key);
+    // A blank option_key (the HTTP write API does not check it against the
+    // options) names no option: show no "Recommended:" line rather than an
+    // empty one.
+    if label.is_empty() {
+        return None;
+    }
     Some(truncate_chars(label, 200))
 }
 
