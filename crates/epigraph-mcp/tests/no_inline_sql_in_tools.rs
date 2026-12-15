@@ -106,6 +106,11 @@ const EXPECTED_INLINE_SQL: &[(&str, usize, usize)] = &[
     // same commit. Moving it to the repo layer is filed as follow-up work; doing it
     // inside a merge resolution would bury a refactor in a conflict fix.
     ("epigraph-service/src/recall_context.rs", 12, 0),
+    // `record::require_human_operator`'s `epigraph_is_human_operator($1)`
+    // (migration 122): a boolean definer on the caller's own id, read on the
+    // caller's viewer-stamped connection, the statement the operator CLI runs
+    // (backlog 3ed8be55). Not a content read.
+    ("epigraph-service/src/rulings_docket/record.rs", 1, 0),
     ("link_epistemic.rs", 1, 0),
     ("novelty_gate.rs", 0, 2),
     // Test sites 3 -> 9 (U033, 2026-10-13): the all-or-nothing test's
@@ -155,7 +160,9 @@ fn tools_dir() -> PathBuf {
 // `claims_read.rs` and `key_binding.rs`: `tools::claims`' twin cores and the
 // signature binder `verify_claim_report` runs, and `alternative_sets.rs`:
 // `tools::alternative_sets`' core (backlog 36c354e5); `recall_context.rs`:
-// `tools::recall`'s `recall_with_context` core (backlog e4437f4d).
+// `tools::recall`'s `recall_with_context` core (backlog e4437f4d);
+// `rulings_docket/read.rs` and `rulings_docket/record.rs`: `tools::docket`'s
+// Rulings Docket cores (backlog 3ed8be55).
 const MOVED_TOOL_MODULES: &[&str] = &[
     "ds_auto.rs",
     "ingest.rs",
@@ -163,6 +170,8 @@ const MOVED_TOOL_MODULES: &[&str] = &[
     "key_binding.rs",
     "alternative_sets.rs",
     "recall_context.rs",
+    "rulings_docket/read.rs",
+    "rulings_docket/record.rs",
 ];
 
 /// Every scanned file: `tools/` plus the [`MOVED_TOOL_MODULES`].

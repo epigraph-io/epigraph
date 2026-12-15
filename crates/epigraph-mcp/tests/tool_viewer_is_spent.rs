@@ -402,7 +402,9 @@ struct ViewerFn {
 // `recall_context.rs`: `tools::recall`'s `recall_with_context` core with its
 // batched context read (backlog e4437f4d); `ingest_walk.rs` and
 // `ingest_authors.rs`: `tools::ingestion`'s document walk and its author
-// resolution (backlog 15f37caf).
+// resolution (backlog 15f37caf); `rulings_docket/read.rs` and
+// `rulings_docket/record.rs`: the Rulings Docket cores `tools::docket` and the
+// API's docket routes share (backlog 3ed8be55).
 const MOVED_TOOL_MODULES: &[&str] = &[
     "ds_auto.rs",
     "ingest.rs",
@@ -415,6 +417,8 @@ const MOVED_TOOL_MODULES: &[&str] = &[
     "recall_context.rs",
     "ingest_walk.rs",
     "ingest_authors.rs",
+    "rulings_docket/read.rs",
+    "rulings_docket/record.rs",
 ];
 
 fn moved_tool_files() -> Vec<(String, String)> {
@@ -1132,6 +1136,89 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "collapse_pair_act_guarded",
             "maintenance_lock::release",
             "maintenance_lock::try_take",
+        ],
+    ),
+    // The Rulings Docket core (backlog 3ed8be55; the API's `rulings_record.rs`
+    // rows of `viewer_spend_lint.rs` until it moved here). authority:
+    // `team_gate` reads the named group on the caller's viewer-stamped read
+    // (row security shows only a group the caller may see, so only a visible
+    // personal group is recognised) and asks `resolve_visibility_choice`, the
+    // caller's OWN write authority (definers bound to the caller as
+    // principal, migration 346); `gate` reads the item through the viewer
+    // first (404).
+    (
+        "epigraph-service/src/rulings_docket/record.rs",
+        "gate",
+        &["team_gate"],
+    ),
+    // stamped: the tenancy of the ruling claim this request just read through
+    // the viewer, on the same write transaction.
+    (
+        "epigraph-service/src/rulings_docket/record.rs",
+        "read_ruling",
+        &["owner_of"],
+    ),
+    // untenanted: the caller's own agent row (its key, when no API signer
+    // attests). write: the new item's labels and the caller's `AUTHORED`
+    // edge, on the transaction stamped from the caller after `team_gate`;
+    // WITH CHECK and the edge trigger decide them. stamped: `owner_of` reads
+    // the tenancy of the duplicate `create_or_get_signed` just found through
+    // the viewer, on the same transaction, to refuse (409) a match another
+    // group owns.
+    (
+        "epigraph-service/src/rulings_docket/record.rs",
+        "write_item",
+        &[
+            "AgentRepository::get_by_id",
+            "ClaimRepository::update_labels_conn",
+            "EdgeRepository::create_if_not_exists_signed_conn",
+            "owner_of",
+        ],
+    ),
+    // untenanted: the caller's own agent row (its key, when no API signer
+    // attests). write: the new claim's label and properties, the
+    // `item -RESOLVED_BY|relates_to-> claim` edge and the caller's `AUTHORED`
+    // edge, on the transaction stamped from the caller after the item was read
+    // through the viewer; the edge trigger and WITH CHECK decide the edges.
+    // stamped: `owner_of`, as in `write_item`.
+    (
+        "epigraph-service/src/rulings_docket/record.rs",
+        "write_record",
+        &[
+            "AgentRepository::get_by_id",
+            "ClaimRepository::set_properties_conn",
+            "ClaimRepository::update_labels_conn",
+            "EdgeRepository::create_if_not_exists_signed_conn",
+            "EdgeRepository::create_if_not_exists_signed_conn",
+            "owner_of",
+        ],
+    ),
+    // opener: `claim_helper::begin_author_stamped_tx_for`; authority: `record::team_gate` (may
+    // the caller write the TEAM group, directly or through its live human: ids and the D-V3
+    // grant only, on the caller's viewer-stamped read; a new item has no item to read yet).
+    (
+        "docket.rs",
+        "docket_file_item_with_dossier",
+        &[
+            "claim_helper::begin_author_stamped_tx_for",
+            "record::team_gate",
+        ],
+    ),
+    // opener: `claim_helper::begin_author_stamped_tx_for`.
+    (
+        "docket.rs",
+        "docket_put_dossier",
+        &["claim_helper::begin_author_stamped_tx_for"],
+    ),
+    // opener: `claim_helper::begin_author_stamped_tx_for`; authority:
+    // `record::require_human_operator` (migration 122's `epigraph_is_human_operator` on the
+    // caller's id: a boolean, on the caller's viewer-stamped read).
+    (
+        "docket.rs",
+        "docket_record_ruling",
+        &[
+            "claim_helper::begin_author_stamped_tx_for",
+            "record::require_human_operator",
         ],
     ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`,
@@ -2299,34 +2386,55 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
 /// their viewer and their server to (`author_write_authority`, `read_as`,
 /// `write_identity`) moved there from `claim_helper.rs`, `tools/viewer.rs` and
 /// `server.rs` (backlog 30133ca8), and a scan of this crate alone would stop
-/// reading their bodies.
+/// reading their bodies. The service crate is read WITH its subdirectories,
+/// keyed by their path (`epigraph-service/src/rulings_docket/record.rs`): a
+/// core moved into a module directory would otherwise leave every lint here
+/// without a word (backlog 3ed8be55). This crate's own `src/` stays one level
+/// deep, since `src/tools/` is [`tool_files`]' and would be read twice.
 fn root_files() -> Vec<(String, String)> {
     let mut out = Vec::new();
     let roots = [
-        (Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), "src"),
+        (
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            "src",
+            false,
+        ),
         (
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-service/src"),
             "epigraph-service/src",
+            true,
         ),
     ];
-    for (dir, key) in roots {
-        for entry in std::fs::read_dir(&dir).expect("read src dir") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
+    for (dir, key, recurse) in roots {
+        let mut dirs = vec![(dir, key.to_string())];
+        while let Some((dir, key)) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if recurse && path.is_dir() {
+                    let sub = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .expect("utf-8 dir name")
+                        .to_string();
+                    dirs.push((path, format!("{key}/{sub}")));
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .expect("utf-8 file name")
+                    .to_string();
+                if key == "src" && name == "server.rs" {
+                    continue;
+                }
+                out.push((
+                    format!("{key}/{name}"),
+                    std::fs::read_to_string(&path).expect("read src file"),
+                ));
             }
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .expect("utf-8 file name")
-                .to_string();
-            if key == "src" && name == "server.rs" {
-                continue;
-            }
-            out.push((
-                format!("{key}/{name}"),
-                std::fs::read_to_string(&path).expect("read src file"),
-            ));
         }
     }
     out.sort();

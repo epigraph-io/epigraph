@@ -1833,6 +1833,73 @@ impl EpiGraphMcpFull {
         crate::tools::bug_report::list_my_bug_reports(self, viewer, params, auth).await
     }
 
+    // ── Rulings Docket (5 tools, backlog 3ed8be55) ──
+
+    #[tool(
+        description = "List Rulings Docket items newest first, each with its status, its dossier and its current ruling. A docket item is a current claim labelled decision, decision-needed or graph_conflict that you can read. status filters the page: open (the default: no ruling yet), ruled (the current ruling's choice is anything but `moot`), moot (the current ruling's choice is `moot`) or all; label narrows to one of the three labels (absent: any of them). Returns {items: [{item_id, content, labels, agent_id, created_at, status, dossier_claim_id, dossier, current_ruling, ruling_count}], next_cursor}: dossier is the item's newest dossier, current_ruling the newest ruling by ruled_at. limit defaults to 20, at most 100; pass next_cursor back unchanged as after for the next page (null on the last page). Only group-visibility rulings and dossiers you can read count toward status, dossier and ruling_count. Read-only (claims:read). Use docket_item for one item's full history of rulings and dossiers; to add to the docket use docket_file_item_with_dossier (a new decision) or docket_put_dossier (an existing item)."
+    )]
+    async fn docket_list(
+        &self,
+        Parameters(params): Parameters<crate::types::DocketListParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::docket::docket_list(self, viewer, params).await
+    }
+
+    #[tool(
+        description = "Read one Rulings Docket item with its full history: every ruling (current first) and every dossier (newest first). Returns {item, rulings, dossiers}: item is the docket_list row (item_id, content, labels, agent_id, created_at, status, dossier_claim_id, dossier, current_ruling, ruling_count); each ruling is {claim_id, item_id, choice, note, ruled_at, author_agent_id, owner_group_id, created_at, is_current}; each dossier entry is {claim_id, created_at, dossier}, the dossier holding question, background (with the stakes and evidence ids folded in), options (key, label, consequence, effort, follow_up), recommendation and cluster. The current ruling is the newest by ruled_at; status is open with no ruling, moot when the current choice is `moot`, ruled otherwise. Only group-visibility rulings and dossiers you can read are shown. A malformed item_id is refused as invalid params, and an item that is absent, not visible to you, superseded or not a docket item is answered not found. Read-only (claims:read). Use docket_list to find items, and read the item here before docket_put_dossier to see what is already filed."
+    )]
+    async fn docket_item(
+        &self,
+        Parameters(params): Parameters<crate::types::DocketItemParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::docket::docket_item(self, viewer, params).await
+    }
+
+    #[tool(
+        description = "File a new decision item on the Rulings Docket together with its complete dossier, in one transaction. Use it when the decision is not on the docket yet; to give an item already on the docket a dossier (or a revised one) use docket_put_dossier instead. The item is a claim labelled `decision` and `backlog` whose text is item (1 to 20000 bytes). The dossier must be complete: a non-blank question, background and stakes; at least two options with unique keys, each with a non-blank label, consequence, effort and follow_up; a recommendation whose option_key names one of the options, with a non-blank rationale; and 1 to 50 evidence claim ids, each a claim you can read (an id you cannot read is refused as not found); cluster is optional. Stakes and evidence are stored in the dossier's background, so the docket shows them. group_id must be a TEAM group you write (a live writer or admin membership, yours or your human's); a personal group is refused. The team owns the item and the dossier, and you are their author. Needs claims:write. Returns {item_id, item_was_created, dossier_claim_id, dossier_was_created}. Re-filing the same item text answers the item you already filed while it is still a current docket item owned by that team, and is refused otherwise. Nothing is written on any refusal. Filing never rules the item: the operator rules with docket_record_ruling."
+    )]
+    async fn docket_file_item_with_dossier(
+        &self,
+        Parameters(params): Parameters<crate::types::DocketFileItemWithDossierParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::docket::docket_file_item_with_dossier(self, viewer, params, auth).await
+    }
+
+    #[tool(
+        description = "File a complete dossier for a decision item that is already on the Rulings Docket. Use it to give an existing item (a current claim labelled decision, decision-needed or graph_conflict that you can read) its first dossier or a revised one; to put a new decision on the docket use docket_file_item_with_dossier instead. The dossier must be complete: a non-blank question, background and stakes; at least two options with unique keys, each with a non-blank label, consequence, effort and follow_up; a recommendation whose option_key names one of the options, with a non-blank rationale; and 1 to 50 evidence claim ids, each a claim you can read (an id you cannot read is refused as not found); cluster is optional (a conflict-cluster key, for a graph_conflict item). Stakes and evidence are stored in the dossier's background. A changed dossier is a new claim and the newest dossier is the item's dossier; re-sending an identical one answers the one you filed (was_created false). group_id must be a TEAM group you write (a live writer or admin membership, yours or your human's); a personal group is refused. The team owns the dossier and you are its author. Needs claims:write. Returns {dossier_claim_id, was_created}. Nothing is written on any refusal. A dossier never rules the item: the operator rules with docket_record_ruling."
+    )]
+    async fn docket_put_dossier(
+        &self,
+        Parameters(params): Parameters<crate::types::DocketPutDossierParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::docket::docket_put_dossier(self, viewer, params, auth).await
+    }
+
+    #[tool(
+        description = "Record the human operator's ruling on a Rulings Docket item, operator-only: agents are refused and file items and dossiers instead. It refuses, with nothing written, every caller that is not a registered human operator signed in as themselves with their own undelegated human token: an agent client's token (even one naming the operator), a delegated run token, a stdio session, an operated or service agent, and a human who is not a registered operator. Agents do not rule: put the decision on the docket with docket_file_item_with_dossier or docket_put_dossier and leave the ruling to the operator. In a session signed in as the operator, record only the choice the operator stated. choice is 1 to 200 characters, usually a dossier option key; the choice `moot` makes the item moot, any other choice makes it ruled. note is at most 20000 bytes. ruled_at is the server's clock. The newest ruling is the item's current one, so a later ruling replaces an earlier one. group_id must be a TEAM group the operator writes; a personal group is refused. The team owns the ruling and the operator is its author. Needs claims:write. Returns {ruling: {claim_id, item_id, choice, note, ruled_at, author_agent_id, owner_group_id, created_at, is_current}, was_created}. Re-sending the current ruling answers it (was_created false); repeating an older ruling that a later one superseded is refused: add to the note to record it again."
+    )]
+    async fn docket_record_ruling(
+        &self,
+        Parameters(params): Parameters<crate::types::DocketRecordRulingParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::docket::docket_record_ruling(self, viewer, params, auth).await
+    }
+
     #[tool(
         description = "Patch a claim atomically (trace_id, properties JSONB merge, label add/remove). FAST PATH: does NOT emit provenance; use REST PATCH /api/v1/claims/:id if you need an audit trail. All-or-nothing. Over HTTP the patch requires claims:admin or ownership of the claim. A claim you cannot read is not found; one owned by a group the calling agent cannot write is refused with nothing written, except with a live claims:admin grant on your token's client record: then it goes through the AUDITED ADMIN PATH (you recorded as principal, a claims.admin_write security event); otherwise (as on an --allow-unauthenticated-http listener) ADM02, nothing written. Adding or removing 'resolved' needs ownership on stdio too (the author, or an agent of the same operator; a server with no declared signer identity may retire only claims it authored). The response's admin_path field says which path ran. Details: docs/architecture/mcp-tool-reference.md#patch_claim"
     )]

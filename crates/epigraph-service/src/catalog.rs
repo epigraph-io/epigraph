@@ -61,6 +61,9 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("compare_methods", "claims:read"),
     // Backlog 4a338576: two SELECTs on the caller's stamped read; advisory.
     ("compare_workflow_cohorts", "claims:read"),
+    // Rulings Docket reads (backlog 3ed8be55): the viewer-stamped docket read.
+    ("docket_item", "claims:read"),
+    ("docket_list", "claims:read"),
     ("embedding_neighborhood_density", "claims:read"),
     ("evaluate_workflow_promotion", "claims:read"),
     // PROV-O JSON-LD export (backlog 4ba388eb): SELECTs only, on the caller's
@@ -195,6 +198,12 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // Migration 207's write-only intake: the caller files into a group it
     // need not belong to, through the definer, and reads nothing back.
     ("submit_bug_report", "claims:write"),
+    // Rulings Docket writes (backlog 3ed8be55): a team-owned item, dossier or
+    // ruling the caller authors, through the docket's gate. The ruling is
+    // further limited to a registered human operator inside the tool.
+    ("docket_file_item_with_dossier", "claims:write"),
+    ("docket_put_dossier", "claims:write"),
+    ("docket_record_ruling", "claims:write"),
     // The two claim-retiring ACTS (batch OA1, operator decision D1). The act
     // is the caller's own write to a claim it may write; the per-claim rule
     // (admin/writer membership in the owning group, for a dedup of both the
