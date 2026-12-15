@@ -83,6 +83,46 @@ mod tests {
         );
     }
 
+    /// A tool gated on a scope outside the `claims:*` family says so in its
+    /// description (`Requires scope <scope>`), so a caller holding only the
+    /// claims scopes learns from the manifest which grant it lacks instead of
+    /// from a Forbidden. Backlog 6cb1d860: `list_my_groups` needs
+    /// `groups:read` and its description never said so. The `claims:*` tools
+    /// are left out: reading and writing claims is every tool's default.
+    ///
+    /// Red on the old code: the five group tools named no scope.
+    #[test]
+    fn a_tool_outside_the_claims_scopes_names_its_scope() {
+        let tools = EpiGraphMcpFull::all_tools_json();
+        let description = |name: &str| -> String {
+            tools
+                .as_array()
+                .expect("an array")
+                .iter()
+                .find(|t| t["name"] == name)
+                .and_then(|t| t["description"].as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let gated: Vec<(&str, &str)> = SCOPE_MAP
+            .iter()
+            .copied()
+            .filter(|(_, scope)| !scope.starts_with("claims:"))
+            .collect();
+        assert!(
+            gated.iter().any(|(name, _)| *name == "list_my_groups"),
+            "CALIBRATION: {gated:?}"
+        );
+        let silent: Vec<(&str, &str)> = gated
+            .into_iter()
+            .filter(|(name, scope)| !description(name).contains(&format!("Requires scope {scope}")))
+            .collect();
+        assert!(
+            silent.is_empty(),
+            "tools whose description does not say `Requires scope <scope>`: {silent:?}"
+        );
+    }
+
     /// The theme READ tools must sit at `claims:read`, not the `claims:write`
     /// the retired k-means `theme_cluster` carried.
     ///

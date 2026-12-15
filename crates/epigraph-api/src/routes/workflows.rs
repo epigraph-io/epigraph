@@ -203,6 +203,125 @@ pub struct ReportOutcomeRequest {
     /// it (400).
     #[serde(default)]
     pub metrics: Option<std::collections::BTreeMap<String, f64>>,
+    /// Default `false`. `true` also writes, in the report's own transaction, a
+    /// companion claim `recall` can find (backlog c276b834): `Workflow outcome
+    /// (<success|failure>, <date>): <outcome_details>` plus each step's
+    /// `actual` text and deviation, at most 2048 bytes, quoting nothing of the
+    /// plan (nor `planned` or `goal_text`). It is the caller's: authored by
+    /// it, owned and visible at its default visibility (its default team, else
+    /// private; never public), embedded, labelled `status` and
+    /// `workflow-outcome` (plus `workflow:<id>` only for a public plan), with a
+    /// `cites` edge to the workflow's claim when one with that id is readable
+    /// to the caller. Belief-neutral. Answered as `outcome_claim_id`; a
+    /// replayed idempotency key answers the first report's id. Refused (400),
+    /// with nothing written, when the caller's default team is one it writes
+    /// only through its operator.
+    #[serde(default)]
+    pub index_outcome: bool,
+}
+
+/// `index_outcome`'s companion text and its vector, built BEFORE the report's
+/// transaction (embedder latency stays out of the row lock); `None` when the
+/// caller did not ask. The vector comes from `storing_embedding_service`, as
+/// every vector this process stores does.
+#[cfg(feature = "db")]
+async fn outcome_companion_draft(
+    state: &AppState,
+    request: &ReportOutcomeRequest,
+) -> Option<(String, Option<String>)> {
+    use epigraph_service::workflow_outcome as wo;
+    if !request.index_outcome {
+        return None;
+    }
+    let steps: Vec<wo::CompanionStep<'_>> = request
+        .step_executions
+        .iter()
+        .flatten()
+        .map(|s| wo::CompanionStep {
+            step_index: s.step_index,
+            actual: &s.actual,
+            deviated: s.deviated,
+            deviation_reason: s.deviation_reason.as_deref(),
+        })
+        .collect();
+    let content = wo::companion_content(
+        request.success,
+        chrono::Utc::now().date_naive(),
+        &request.outcome_details,
+        &steps,
+    );
+    let embedding = match state.storing_embedding_service() {
+        Some(embedder) => match embedder.generate(&content).await {
+            Ok(v) => Some(epigraph_db::pgvector_literal(&v)),
+            Err(e) => {
+                tracing::warn!("outcome companion embedding failed (stored unembedded): {e}");
+                None
+            }
+        },
+        None => None,
+    };
+    Some((content, embedding))
+}
+
+/// Write `draft` as the caller's companion claim on `tx`, the report's own
+/// stamped transaction, and return its id (backlog c276b834). Owner and
+/// visibility are the caller's default, resolved on `tx` by
+/// `wo::write_outcome_companion` (`ClaimRepository::resolve_write_decl`, the
+/// resolver MCP `submit_claim` uses); the claim is signed by this API's key
+/// when it attests, as `POST /api/v1/claims` signs. A refusal fails the
+/// report (the caller drops `tx`) with its caller class: the operator-grant
+/// refusal is a 400 and a refused write keeps `DbError`'s class.
+#[cfg(feature = "db")]
+async fn write_outcome_companion_in(
+    tx: &mut sqlx::PgConnection,
+    state: &AppState,
+    viewer: &epigraph_db::Viewer,
+    draft: Option<&(String, Option<String>)>,
+    workflow_id: Uuid,
+    tool: &'static str,
+) -> Result<Option<Uuid>, ApiError> {
+    use epigraph_service::workflow_outcome as wo;
+    let Some((content, embedding)) = draft else {
+        return Ok(None);
+    };
+    let author = viewer.principal().ok_or_else(|| ApiError::Unauthorized {
+        reason: "index_outcome needs an authenticated agent".into(),
+    })?;
+    let key = state.edge_signing_key();
+    let author_key = match key {
+        Some(k) => k.signer.public_key(),
+        None => {
+            epigraph_db::AgentRepository::get_by_id(
+                &mut *tx,
+                epigraph_core::AgentId::from_uuid(author),
+            )
+            .await?
+            .ok_or_else(|| ApiError::Unauthorized {
+                reason: format!("token names agent {author}, which does not exist"),
+            })?
+            .public_key
+        }
+    };
+    let companion = wo::OutcomeCompanion {
+        claim: wo::companion_claim(content.clone(), author, author_key, key.map(|k| k.signer)),
+        signer_id: key.map(|k| k.signer_id),
+        embedding: embedding.clone(),
+    };
+    wo::write_outcome_companion(tx, viewer, &companion, workflow_id, key, tool)
+        .await
+        .map(Some)
+        .map_err(|e| match e {
+            epigraph_service::errors::ServiceError::InvalidParams(message) => {
+                ApiError::BadRequest { message }
+            }
+            epigraph_service::errors::ServiceError::Denied(reason) => {
+                ApiError::Forbidden { reason }
+            }
+            epigraph_service::errors::ServiceError::Repository(db) => ApiError::from(db),
+            other => ApiError::InternalError {
+                message: format!("the outcome claim write failed: {other}"),
+            },
+        })
 }
 
 #[cfg(feature = "db")]
@@ -1280,6 +1399,7 @@ pub async fn report_outcome(
     };
 
     // ── ONE stamped transaction for the three writes ──
+    let companion_draft = outcome_companion_draft(&state, &request).await;
     let mut tx = state.write_as(&viewer, "report_outcome").await?;
     let refused = |e: &epigraph_db::DbError| {
         tracing::warn!(
@@ -1413,6 +1533,17 @@ pub async fn report_outcome(
         message: format!("Failed to record the behavioral execution: {e}"),
     })?;
 
+    // `index_outcome`'s companion (backlog c276b834), in this transaction.
+    let outcome_claim_id = write_outcome_companion_in(
+        &mut tx,
+        &state,
+        &viewer,
+        companion_draft.as_ref(),
+        workflow_id,
+        "report_outcome",
+    )
+    .await?;
+
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the outcome report: {e}"),
     })?;
@@ -1423,14 +1554,18 @@ pub async fn report_outcome(
         0.0
     };
 
-    Ok(Json(serde_json::json!({
+    let mut response = serde_json::json!({
         "workflow_id": workflow_id,
         "before_truth": before_truth,
         "after_truth": after_truth,
         "variance": variance,
         "total_uses": use_count,
         "success_rate": success_rate,
-    })))
+    });
+    if let Some(id) = outcome_claim_id {
+        response["outcome_claim_id"] = serde_json::json!(id);
+    }
+    Ok(Json(response))
 }
 
 /// GET /api/v1/workflows/hierarchical/search?q=...&limit=N - Search
@@ -1760,6 +1895,7 @@ pub async fn report_hierarchical_outcome(
     // fails the report and rolls the counters back. Stamped with the caller's
     // viewer so the step lookup (step 4) reads what the CALLER may read; the
     // two writes are to tables with no row security.
+    let companion_draft = outcome_companion_draft(&state, &request).await;
     let mut tx = state
         .write_as(&viewer, "report_hierarchical_outcome")
         .await?;
@@ -1795,7 +1931,11 @@ pub async fn report_hierarchical_outcome(
                 id: workflow_id.to_string(),
             })
         }
-        epigraph_db::HierarchicalOutcomeRecord::Replayed { report_id, result } => {
+        // The REST route reports without a run (migration 425's run_id is an
+        // MCP parameter), so the stored run is not part of its answer.
+        epigraph_db::HierarchicalOutcomeRecord::Replayed {
+            report_id, result, ..
+        } => {
             tx.commit().await.map_err(|e| ApiError::InternalError {
                 message: format!("outcome commit failed: {e}"),
             })?;
@@ -1876,6 +2016,7 @@ pub async fn report_hierarchical_outcome(
                 row,
                 goal_embedding_pgvec.as_deref(),
                 standing,
+                None,
             )
             .await
             .map_err(|e| ApiError::InternalError {
@@ -1887,11 +2028,24 @@ pub async fn report_hierarchical_outcome(
     // 6. The report's own row (migration 221): what it said and what it
     //    produced, so a retry with its key is answered from it. Same
     //    transaction: a refused row rolls back the counters and every step row.
+    // 5b. `index_outcome`'s companion (backlog c276b834), on this
+    //     transaction and before the report row, whose result keeps its id
+    //     for a replay.
+    let outcome_claim_id = write_outcome_companion_in(
+        &mut tx,
+        &state,
+        &viewer,
+        companion_draft.as_ref(),
+        workflow_id,
+        "report_hierarchical_outcome",
+    )
+    .await?;
     let result = epigraph_db::HierarchicalOutcomeResult {
         counters,
         variance,
         step_executions_written: request.step_executions.as_ref().map_or(0, Vec::len),
         unresolved_step_indices: unresolved,
+        outcome_claim_id,
     };
     let report_id = epigraph_db::WorkflowRepository::insert_hierarchical_outcome_report(
         &mut tx,
@@ -1906,6 +2060,7 @@ pub async fn report_hierarchical_outcome(
             result: &result,
             standing,
             metrics: request.metrics.as_ref(),
+            run_id: None,
         },
     )
     .await
@@ -1967,6 +2122,9 @@ fn hierarchical_outcome_response(
         &result.unresolved_step_indices,
     ) {
         response["warning"] = serde_json::Value::String(w);
+    }
+    if let Some(id) = result.outcome_claim_id {
+        response["outcome_claim_id"] = serde_json::Value::String(id.to_string());
     }
     response
 }

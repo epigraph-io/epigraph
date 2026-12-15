@@ -1203,6 +1203,12 @@ pub struct ReportWorkflowOutcomeParams {
         description = "Your specific goal for this run. If omitted it falls back to the workflow's goal for a legacy flat workflow claim, and to the literal 'hierarchical' for a workflows-table id. More specific goal text improves future affinity matching on both paths; for a workflows-table id an omitted goal is not embedded."
     )]
     pub goal_text: Option<String>,
+
+    #[schemars(
+        description = "Default false. true also writes, in the same transaction, a belief-neutral companion claim recall can find: your outcome_details plus each execution_log entry's actual text (at most 2048 bytes), never the plan's text. It is yours: authored by you, at your submit_claim default visibility (your default team, else private to you; never public), embedded, labelled status and workflow-outcome (plus workflow:<id> only for a public plan). Returned as outcome_claim_id; a replayed idempotency_key returns the first report's id. Refused, with nothing written, when your default team is one you write only through your operator."
+    )]
+    #[serde(default)]
+    pub index_outcome: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1377,6 +1383,27 @@ pub struct ReportHierarchicalOutcomeParams {
         description = "Your specific goal for this run, stored on each behavioral_executions row (default 'hierarchical'). A non-blank goal is embedded onto every step row (best-effort), so the run feeds find_workflow's behavioral affinity for this workflow; the 'hierarchical' default is not embedded."
     )]
     pub goal_text: Option<String>,
+
+    #[schemars(
+        description = "Optional run id from start_workflow_run. The report is then held to the generation that run locked: it is refused, with nothing written, when workflow_id is not the run's locked workflow_id, when the run is not yours (another caller's run answers like an unknown id), or when the run already has a report (a run takes one; an idempotent replay with the first report's key is still answered). The run id is recorded on the report and on every step row, and get_workflow_executions lists it with the locked generation."
+    )]
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StartWorkflowRunParams {
+    #[schemars(
+        description = "Lock this exact generation: a `workflows`-table id (what ingest_workflow returns, or a workflow_id from find_workflow_hierarchical or list_workflows). Give this or canonical_name, not both."
+    )]
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+
+    #[schemars(
+        description = "Lock the LIVE head of this lineage: its highest generation you can read that deprecate_workflow has not retired (list_workflows' live_workflow_id). Give this or workflow_id, not both."
+    )]
+    #[serde(default)]
+    pub canonical_name: Option<String>,
 }
 
 // ── Graph ──
@@ -2915,6 +2942,10 @@ pub struct ReportWorkflowOutcomeResponse {
     /// Present when [`Self::cache_written`] is `false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// The companion claim `index_outcome: true` wrote (backlog c276b834);
+    /// absent otherwise, so a report without it answers as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome_claim_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4467,4 +4498,91 @@ pub struct LabelDedupIndexViewParams {
         description = "Leave out a duplicate whose author has another owner than the canonical's, as the plan does (default true); each one left out is listed in foreign_duplicates_ignored. false returns every duplicate"
     )]
     pub same_owner_only: Option<bool>,
+}
+
+/// `docket_list` (Rulings Docket, backlog 3ed8be55).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DocketListParams {
+    #[schemars(
+        description = "open (default), ruled, moot or all. The status comes from the item's current ruling: none is open, the choice `moot` is moot, any other is ruled."
+    )]
+    #[serde(default)]
+    pub status: Option<String>,
+    #[schemars(
+        description = "Only items with this label: decision, decision-needed or graph_conflict. Absent: items with any of them."
+    )]
+    #[serde(default)]
+    pub label: Option<String>,
+    #[schemars(description = "Page size (default 20, at most 100).")]
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[schemars(
+        description = "The previous page's next_cursor, unchanged. Returns {items: [{item_id, content, labels, agent_id, created_at, status, dossier_claim_id, dossier, current_ruling, ruling_count}], next_cursor} newest first; next_cursor is null on the last page. Only rulings and dossiers owned by a team you read count."
+    )]
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+/// `docket_item`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DocketItemParams {
+    #[schemars(
+        description = "The docket item's claim id. Returns {item, rulings (current first), dossiers (newest first)}; an item that is absent, invisible to you, superseded or not a docket item is not found."
+    )]
+    pub item_id: String,
+}
+
+/// `docket_file_item_with_dossier`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DocketFileItemWithDossierParams {
+    #[schemars(
+        description = "The TEAM group that owns the item and its dossier (never a personal group). You must write it, directly or through your human operator. You are the author."
+    )]
+    pub group_id: String,
+    #[schemars(
+        description = "The decision item's text (labelled backlog and decision), 1 to 20000 bytes. Re-filing the same text answers the item you already filed. Returns {item_id, item_was_created, dossier_claim_id, dossier_was_created}; nothing is written on any refusal."
+    )]
+    pub item: String,
+    #[schemars(description = "The complete dossier. Evidence ids are stored in its background.")]
+    pub dossier: epigraph_service::rulings_docket::record::DecisionDossier,
+}
+
+/// `docket_put_dossier`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DocketPutDossierParams {
+    #[schemars(
+        description = "The docket item's claim id (a current claim labelled decision, decision-needed or graph_conflict that you can read)."
+    )]
+    pub item_id: String,
+    #[schemars(
+        description = "The TEAM group that owns the dossier (never a personal group); you must write it. A changed dossier is a new claim and the newest is the item's dossier. Returns {dossier_claim_id, was_created}."
+    )]
+    pub group_id: String,
+    #[schemars(description = "The complete dossier. Evidence ids are stored in its background.")]
+    pub dossier: epigraph_service::rulings_docket::record::DecisionDossier,
+}
+
+/// `docket_record_ruling`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DocketRecordRulingParams {
+    #[schemars(description = "The docket item's claim id.")]
+    pub item_id: String,
+    #[schemars(
+        description = "The TEAM group that owns the ruling (never a personal group); you must write it."
+    )]
+    pub group_id: String,
+    #[schemars(
+        description = "The option chosen, 1 to 200 characters; `moot` makes the item moot. The newest ruling is the item's current one."
+    )]
+    pub choice: String,
+    #[schemars(
+        description = "The operator's note, at most 20000 bytes. Returns {ruling: {claim_id, item_id, choice, note, ruled_at, option_label?, author_agent_id, owner_group_id, created_at, is_current}, was_created}."
+    )]
+    #[serde(default)]
+    pub note: Option<String>,
+    #[schemars(
+        description = "Optional: the chosen option's label as shown, at most 200 characters. Stored with the ruling, not in its content: a re-send with a different label is the same ruling."
+    )]
+    #[serde(default)]
+    pub option_label: Option<String>,
 }

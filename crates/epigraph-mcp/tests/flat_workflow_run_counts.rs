@@ -46,6 +46,7 @@ fn report(workflow_id: Uuid, success: bool) -> ReportWorkflowOutcomeParams {
         outcome_details: format!("flat run counter test, success={success}"),
         quality: None,
         goal_text: Some("deploy containerised service".to_string()),
+        index_outcome: false,
     }
 }
 

@@ -1397,44 +1397,11 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "recall_with_context",
         &["recall_with_context_query_embedding"],
     ),
-    // Rulings Docket write path (backlog f717ae8c). gated: `gate` reads the
-    // item through the viewer first (404); `GroupRepository::get_by_id_conn`
-    // then reads the named group on the same `read_as(viewer)` connection
-    // (stamped: row security shows only a group the caller may see, so only a
-    // visible personal group is recognised), and
-    // `ClaimRepository::resolve_visibility_choice` is the caller's OWN write
-    // authority (definers bound to the caller as principal, migration 346).
-    (
-        "rulings_record.rs",
-        "gate",
-        &[
-            "ClaimRepository::resolve_visibility_choice",
-            "GroupRepository::get_by_id_conn",
-        ],
-    ),
-    // stamped: the tenancy of the ruling claim this request just read through
-    // the viewer, on the same write transaction.
-    ("rulings_record.rs", "read_ruling", &["owner_of"]),
-    // untenanted: the caller's own agent row (its key, when no API signer
-    // attests). write: the new claim's label and properties, the
-    // `item -RESOLVED_BY|relates_to-> claim` edge and the caller's `AUTHORED`
-    // edge, on the transaction stamped from the caller after the item was read
-    // through the viewer; the edge trigger and WITH CHECK decide the edges.
-    // stamped: `owner_of` reads the tenancy of the duplicate claim
-    // `create_or_get_signed` just found through the viewer, on the same
-    // transaction, to refuse (409) a match another group owns.
-    (
-        "rulings_record.rs",
-        "write_record",
-        &[
-            "AgentRepository::get_by_id",
-            "ClaimRepository::set_properties_conn",
-            "ClaimRepository::update_labels_conn",
-            "EdgeRepository::create_if_not_exists_signed_conn",
-            "EdgeRepository::create_if_not_exists_signed_conn",
-            "owner_of",
-        ],
-    ),
+    // The Rulings Docket write path (backlog f717ae8c) left this directory
+    // for `epigraph-service`'s `rulings_docket::record` (backlog 3ed8be55),
+    // whose doc carries the reasons its gate's and write's unviewed calls had
+    // here (the caller's own write authority, the tenancy reads on the write
+    // transaction, the stamped writes); the handlers pass the viewer to it.
     // no SQL (embeddings, including `generate_walk_query_embedding`, the
     // pageable request's variant that answers 503 instead of the mock when the
     // service fails). The centroid-dimension probe's `sqlx::query_scalar` left
@@ -1644,13 +1611,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // workflow or (a reporter without authority) the session's own write
     // group (migration 363). session: `WorkflowRepository::reporter_write_group`
     // reads `epigraph_writer_group()`, the session's own default write group,
-    // no tenant row.
+    // no tenant row. no SQL: `outcome_companion_draft`, the opt-in outcome
+    // companion's text and its embedding, before the transaction opens
+    // (backlog c276b834; its write is `write_outcome_companion_in`, viewed).
     (
         "workflows.rs",
         "report_hierarchical_outcome",
         &[
             "BehavioralExecutionRepository::create_reported",
             "WorkflowRepository::reporter_write_group",
+            "outcome_companion_draft",
         ],
     ),
     // audit: the admin arm's `workflows.admin_write` row for a report that
@@ -1665,7 +1635,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // gated (`get_by_id_with_labels`) then write on the stamped transaction.
     // The counter read on that transaction left this list when it became
     // `WorkflowRepository::flat_workflow_claim(.., &viewer, ..)` (backlog
-    // 67c905a3).
+    // 67c905a3). no SQL: `outcome_companion_draft`, as in
+    // `report_hierarchical_outcome`.
     (
         "workflows.rs",
         "report_outcome",
@@ -1673,6 +1644,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "BehavioralExecutionRepository::create",
             "ClaimRepository::set_properties_conn",
             "ClaimRepository::update_truth_value_conn",
+            "outcome_companion_draft",
         ],
     ),
     // untenanted: behavioral_executions.
@@ -1881,6 +1853,17 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "workflows.rs",
         "workflow_ingest_submitter",
         &["WorkflowRepository::ingest_anchors"],
+    ),
+    // backlog c276b834: the outcome companion, on the report's own
+    // transaction, stamped from the caller. untenanted:
+    // `AgentRepository::get_by_id` reads the caller's own `agents` row for its
+    // key when the server has no edge signer. The companion's default
+    // resolution, its writes and its `cites` probe are in
+    // `wo::write_outcome_companion`, handed the viewer.
+    (
+        "workflows.rs",
+        "write_outcome_companion_in",
+        &["AgentRepository::get_by_id"],
     ),
     // backlog c831df4a: the step routes and the lineage gate hand the caller's
     // viewer to `workflow_authority`, which reads the target row through it

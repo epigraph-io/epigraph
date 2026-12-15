@@ -352,18 +352,36 @@ def handle_event(state_dir, request: dict) -> dict:
         save_state(state_dir, state)
         append_ledger(state_dir, {"event": "seed", "scenario": key, "created": seed_writes})
 
-    # Answer phase: the read-only client only.
+    question = str((request.get("turn") or {}).get("prompt") or "")
+    prediction, memories, meta = answer_phase(state, state_dir, key, marker, question, PROMPT)
+    return {
+        "prediction": prediction,
+        "retrieved_context": memories,
+        "metadata": dict(meta, memory_writes=0, answer_phase_writes=0,
+                         seed_writes=seed_writes, k=cfg["recall"]["k"],
+                         model=cfg["llm"]["model"], adapter=ADAPTER_VERSION),
+    }
+
+
+def answer_phase(state, state_dir, key, marker, question, prompt_template):
+    """ONE recall and ONE LLM call with the read-only client only.
+
+    Reads the visible claim count before and after and raises AnswerPhaseWrote
+    when it changed. The ledger entry is written even when the phase fails
+    (answer_phase_writes stays None: unmeasured). `prompt_template` takes
+    {memories} and {question}. Returns (prediction, memories, metadata).
+    """
+    cfg = state["config"]
     api = ReadOnlyApi(state["base_url"], state["read_token"]["token"])
     rc = cfg["recall"]
-    question = str((request.get("turn") or {}).get("prompt") or "")
     entry = {"event": "answer", "scenario": key, "created": 0, "answer_phase_writes": None}
     try:
         before = api.claims_total()
         hits = api.search(f"{marker} {question}", rc["overfetch"], rc["min_similarity"])
         mine = [h for h in hits if str(h.get("statement", "")).startswith(marker + " ")]
         memories = [h["statement"][len(marker) + 1:] for h in mine[: rc["k"]]]
-        prompt = PROMPT.format(memories="\n".join(f"- {m}" for m in memories) or "(none)",
-                               question=question)
+        prompt = prompt_template.format(
+            memories="\n".join(f"- {m}" for m in memories) or "(none)", question=question)
         prediction = llm_call(cfg, prompt)
         after = api.claims_total()
         entry["answer_phase_writes"] = after - before
@@ -372,16 +390,8 @@ def handle_event(state_dir, request: dict) -> dict:
     if after != before:
         raise AnswerPhaseWrote(f"the answer phase saw the claim count change by "
                                f"{after - before}")
-    return {
-        "prediction": prediction,
-        "retrieved_context": memories,
-        "metadata": {
-            "memory_reads": api.reads, "memory_writes": 0, "answer_phase_writes": 0,
-            "seed_writes": seed_writes, "k": rc["k"], "recall_hits": len(hits),
-            "recall_hits_in_scenario": len(mine), "model": cfg["llm"]["model"],
-            "adapter": ADAPTER_VERSION,
-        },
-    }
+    return prediction, memories, {"memory_reads": api.reads, "recall_hits": len(hits),
+                                  "recall_hits_in_scenario": len(mine)}
 
 
 # --- commands -------------------------------------------------------------------------------------

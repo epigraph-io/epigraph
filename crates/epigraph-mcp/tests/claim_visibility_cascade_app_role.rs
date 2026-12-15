@@ -1496,6 +1496,7 @@ async fn publicize_replaces_a_workflow_truth_value_copied_from_an_outcome_left_b
             quality: Some(0.95),
             goal_text: None,
             idempotency_key: None,
+            index_outcome: false,
         },
         Some(&token(eve)),
     )

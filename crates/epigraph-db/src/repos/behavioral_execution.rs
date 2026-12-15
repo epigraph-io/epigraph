@@ -39,6 +39,21 @@ pub struct BehavioralExecutionRow {
     pub run_label: Option<String>,
 }
 
+/// One row of [`BehavioralExecutionRepository::recent_executions`]: the
+/// stored row plus the run it was reported under (migration 425).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct RecentExecutionRow {
+    #[sqlx(flatten)]
+    pub row: BehavioralExecutionRow,
+    /// The `workflow_runs` row the report was made under, or `None` for a
+    /// report that named no run.
+    pub run_id: Option<Uuid>,
+    /// The generation the run locked, set only with `run_id`: the report path
+    /// refuses a run whose locked generation is not this row's workflow, so it
+    /// is the generation of the row's `workflows` row.
+    pub run_generation: Option<i32>,
+}
+
 /// One recurring `deviation_reason` of one step lineage, as
 /// [`BehavioralExecutionRepository::deviation_summary`] rolls it up.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow, serde::Serialize)]
@@ -91,7 +106,7 @@ impl BehavioralExecutionRepository {
         row: BehavioralExecutionRow,
         goal_embedding_pgvec: Option<&str>,
     ) -> Result<BehavioralExecutionRow, DbError> {
-        Self::insert(executor, row, goal_embedding_pgvec, false, None).await
+        Self::insert(executor, row, goal_embedding_pgvec, false, None, None).await
     }
 
     /// Insert one step row of a hierarchical outcome report with the
@@ -101,6 +116,10 @@ impl BehavioralExecutionRepository {
     /// `'group'`, and the workflow's follow trigger never re-stamps it); every
     /// other standing keeps the workflow's tenancy. `counts_for_promotion` is
     /// bound from the standing.
+    ///
+    /// `run_id` is the `workflow_runs` row the report was made under
+    /// (migration 425), or `None`; the caller has already checked that the
+    /// run locked this row's workflow.
     ///
     /// # Errors
     /// As [`Self::create`], plus 42501 for an outsider that writes no
@@ -112,6 +131,7 @@ impl BehavioralExecutionRepository {
         row: BehavioralExecutionRow,
         goal_embedding_pgvec: Option<&str>,
         standing: crate::ReporterStanding,
+        run_id: Option<Uuid>,
     ) -> Result<BehavioralExecutionRow, DbError> {
         Self::insert(
             executor,
@@ -119,6 +139,7 @@ impl BehavioralExecutionRepository {
             goal_embedding_pgvec,
             standing.reporter_owned(),
             Some(standing.counts_for_promotion()),
+            run_id,
         )
         .await
     }
@@ -129,6 +150,7 @@ impl BehavioralExecutionRepository {
         goal_embedding_pgvec: Option<&str>,
         reporter_owned: bool,
         counts_for_promotion: Option<bool>,
+        run_id: Option<Uuid>,
     ) -> Result<BehavioralExecutionRow, DbError> {
         let result: BehavioralExecutionRow = if let Some(emb) = goal_embedding_pgvec {
             sqlx::query_as(
@@ -137,13 +159,15 @@ impl BehavioralExecutionRepository {
                     id, workflow_id, goal_text, goal_embedding,
                     success, step_beliefs, tool_pattern,
                     quality, deviation_count, total_steps, created_at,
-                    step_claim_id, run_label, reporter_owned, counts_for_promotion
+                    step_claim_id, run_label, reporter_owned, counts_for_promotion,
+                    run_id
                 )
                 VALUES (
                     $1, $2, $3, $4::vector,
                     $5, $6, $7,
                     $8, $9, $10, $11,
-                    $12, $13, $14, $15
+                    $12, $13, $14, $15,
+                    $16
                 )
                 RETURNING id, workflow_id, goal_text,
                           success, step_beliefs, tool_pattern,
@@ -166,6 +190,7 @@ impl BehavioralExecutionRepository {
             .bind(&row.run_label)
             .bind(reporter_owned)
             .bind(counts_for_promotion)
+            .bind(run_id)
             .fetch_one(executor)
             .await
         } else {
@@ -175,13 +200,15 @@ impl BehavioralExecutionRepository {
                     id, workflow_id, goal_text,
                     success, step_beliefs, tool_pattern,
                     quality, deviation_count, total_steps, created_at,
-                    step_claim_id, run_label, reporter_owned, counts_for_promotion
+                    step_claim_id, run_label, reporter_owned, counts_for_promotion,
+                    run_id
                 )
                 VALUES (
                     $1, $2, $3,
                     $4, $5, $6,
                     $7, $8, $9, $10,
-                    $11, $12, $13, $14
+                    $11, $12, $13, $14,
+                    $15
                 )
                 RETURNING id, workflow_id, goal_text,
                           success, step_beliefs, tool_pattern,
@@ -203,6 +230,7 @@ impl BehavioralExecutionRepository {
             .bind(&row.run_label)
             .bind(reporter_owned)
             .bind(counts_for_promotion)
+            .bind(run_id)
             .fetch_one(executor)
             .await
         }
@@ -287,6 +315,10 @@ impl BehavioralExecutionRepository {
     /// an unknown id: no rows. Run it on `viewer`'s STAMPED connection, so the
     /// in-query predicate and the parents' row security agree.
     ///
+    /// Each row carries its `run_id` (migration 425) and, for a row with one,
+    /// `run_generation`: the generation of the row's own `workflows` row, which
+    /// the report path held the run's lock to.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer))]
@@ -295,13 +327,16 @@ impl BehavioralExecutionRepository {
         viewer: &crate::visibility::Viewer,
         workflow_id: Uuid,
         limit: i64,
-    ) -> Result<Vec<BehavioralExecutionRow>, DbError> {
+    ) -> Result<Vec<RecentExecutionRow>, DbError> {
         let sql = viewer.splice(
             r#"
             SELECT be.id, be.workflow_id, be.goal_text,
                    be.success, be.step_beliefs, be.tool_pattern,
                    be.quality, be.deviation_count, be.total_steps, be.created_at,
-                   be.step_claim_id, be.run_label
+                   be.step_claim_id, be.run_label, be.run_id,
+                   (SELECT rw.generation FROM workflows rw
+                     WHERE rw.id = be.workflow_id AND be.run_id IS NOT NULL
+                       /* {VISIBILITY:rw} */) AS run_generation
             FROM behavioral_executions be
             WHERE be.workflow_id = $1
               AND (EXISTS (SELECT 1 FROM workflows w
@@ -313,7 +348,7 @@ impl BehavioralExecutionRepository {
             "#,
             3,
         );
-        let mut q = sqlx::query_as::<_, BehavioralExecutionRow>(&sql)
+        let mut q = sqlx::query_as::<_, RecentExecutionRow>(&sql)
             .bind(workflow_id)
             .bind(limit);
         if let Some(g) = viewer.group_bind() {
@@ -908,10 +943,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recent.len(), 2, "limit honoured");
-        assert_eq!(recent[0].goal_text, "newest", "newest first");
-        assert_eq!(recent[1].goal_text, "mid");
+        assert_eq!(recent[0].row.goal_text, "newest", "newest first");
+        assert_eq!(recent[1].row.goal_text, "mid");
         assert!(
-            recent.iter().all(|r| r.workflow_id == wf),
+            recent.iter().all(|r| r.row.workflow_id == wf),
             "scoped to the requested workflow"
         );
 
@@ -920,7 +955,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all.len(), 3);
-        assert!(all.iter().all(|r| r.workflow_id == wf));
+        assert!(all.iter().all(|r| r.row.workflow_id == wf));
     }
 
     /// `success_stats` returns (successes, total) over the last `window`

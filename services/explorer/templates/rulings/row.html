@@ -2,6 +2,9 @@
   <p class="docket-item__head"><span class="status-badge status-badge--{{ r.status.class }}">{{ r.status.word }}</span> <a href="{{ r.url }}">{{ r.content }}</a></p>
   {%- if let Some(q) = r.question %}
   <p class="docket-item__question">{{ q }}</p>
+  {%- if let Some(rec) = r.recommended %}
+  <p class="small">Recommended: <strong>{{ rec }}</strong></p>
+  {%- endif %}
   {%- else %}
   <p class="small muted">No dossier.</p>
   {%- endif %}

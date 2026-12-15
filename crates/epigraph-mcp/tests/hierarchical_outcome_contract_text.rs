@@ -88,3 +88,31 @@ fn report_hierarchical_outcome_describes_the_unreadable_plan_refusal() {
         "got: {d}"
     );
 }
+
+/// Backlog 4781bf41: `index_outcome` writes a second claim, and the tool
+/// description, not only the parameter's, says whose it is, who can see it,
+/// and that it moves no belief, so a caller choosing to opt in knows what it
+/// publishes.
+#[test]
+fn report_workflow_outcome_describes_the_outcome_companion() {
+    let t = tool("report_workflow_outcome");
+    let d = description(&t);
+    for needle in [
+        "index_outcome=true",
+        "belief-neutral",
+        "reporter-owned claim",
+        "at your default visibility",
+    ] {
+        assert!(d.contains(needle), "missing {needle:?}; got: {d}");
+    }
+    let p = t["inputSchema"]["properties"]["index_outcome"]["description"]
+        .as_str()
+        .unwrap_or_else(|| panic!("index_outcome has a description: {}", t["inputSchema"]))
+        .to_string();
+    for needle in ["outcome_claim_id", "never public"] {
+        assert!(
+            p.contains(needle),
+            "index_outcome: missing {needle:?}; got: {p}"
+        );
+    }
+}

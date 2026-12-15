@@ -257,6 +257,7 @@ async fn an_inserted_step_is_at_its_position_for_every_plan_order_reader(pool: P
             outcome_details: "add_step position probe".to_string(),
             quality: None,
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )

@@ -45,11 +45,6 @@ pub enum DsError {
     #[error("Expected a two-hypothesis frame (got n={n})")]
     NotBinaryFrame { n: usize },
 
-    /// Frame has too many hypotheses for full power-set enumeration (above 20
-    /// for `FrameOfDiscernment::power_set`)
-    #[error("Frame too large for power-set enumeration (n={n})")]
-    FrameTooLarge { n: usize },
-
     /// A conjunction query or item is malformed (an atom repeated, an empty
     /// query, a position outside the query)
     #[error("Invalid conjunction input: {reason}")]

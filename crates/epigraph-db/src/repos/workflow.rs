@@ -404,6 +404,14 @@ pub struct HierarchicalOutcomeResult {
     /// The `step_index` values written with a NULL `step_claim_id`, in
     /// request order.
     pub unresolved_step_indices: Vec<usize>,
+    /// The reporter-owned companion claim this report wrote when it was asked
+    /// to index its outcome (`index_outcome`, backlog c276b834), so a replay
+    /// of its idempotency key answers the same id and writes no second one.
+    /// Omitted from the stored row and the response when no companion was
+    /// asked for, so such a report is byte-identical to one before the field
+    /// existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_claim_id: Option<Uuid>,
 }
 
 /// What [`WorkflowRepository::record_hierarchical_outcome`] did.
@@ -417,6 +425,11 @@ pub enum HierarchicalOutcomeRecord {
     Replayed {
         report_id: Uuid,
         result: HierarchicalOutcomeResult,
+        /// The run the stored report was recorded under (migration 425), or
+        /// `None` for a report made without one. A transport answers THIS
+        /// run, never the one the retry names, and refuses a retry that
+        /// names a different run.
+        run_id: Option<Uuid>,
     },
     /// The counters moved. The caller writes the step rows and then the
     /// report row ([`WorkflowRepository::insert_hierarchical_outcome_report`])
@@ -489,6 +502,11 @@ pub struct NewHierarchicalOutcomeReport<'a> {
     /// Decides the row's tenancy and whether it counts toward promotion
     /// (migration 363).
     pub standing: ReporterStanding,
+    /// The `workflow_runs` row the report was made under (migration 425), or
+    /// `None`. The caller has read the run and checked that it locked
+    /// `workflow_id`; the unique index `workflow_outcome_reports_run_once`
+    /// refuses a second report under one run.
+    pub run_id: Option<Uuid>,
 }
 
 /// The advisory-lock namespace of a step lineage (backlog bf2e9aa6): the first
@@ -1925,7 +1943,7 @@ impl WorkflowRepository {
 
         if let Some(key) = idempotency_key {
             let sql = viewer.splice(
-                "SELECT r.id, r.result FROM workflow_outcome_reports r \
+                "SELECT r.id, r.result, r.run_id FROM workflow_outcome_reports r \
                  JOIN workflows w ON w.id = r.workflow_id \
                  WHERE r.workflow_id = $1 \
                    AND r.reporter_id IS NOT DISTINCT FROM $2 \
@@ -1933,14 +1951,14 @@ impl WorkflowRepository {
                    /* {VISIBILITY:w} */",
                 4,
             );
-            let mut q = sqlx::query_as::<_, (Uuid, serde_json::Value)>(&sql)
+            let mut q = sqlx::query_as::<_, (Uuid, serde_json::Value, Option<Uuid>)>(&sql)
                 .bind(workflow_id)
                 .bind(viewer.principal())
                 .bind(key);
             if let Some(g) = viewer.group_bind() {
                 q = q.bind(g);
             }
-            if let Some((report_id, stored)) = q.fetch_optional(&mut *conn).await? {
+            if let Some((report_id, stored, run_id)) = q.fetch_optional(&mut *conn).await? {
                 let result: HierarchicalOutcomeResult =
                     serde_json::from_value(stored).map_err(|e| DbError::InvalidData {
                         reason: format!(
@@ -1948,7 +1966,11 @@ impl WorkflowRepository {
                              decode: {e}"
                         ),
                     })?;
-                return Ok(HierarchicalOutcomeRecord::Replayed { report_id, result });
+                return Ok(HierarchicalOutcomeRecord::Replayed {
+                    report_id,
+                    result,
+                    run_id,
+                });
             }
         }
 
@@ -2027,11 +2049,12 @@ impl WorkflowRepository {
         let sql = viewer.splice(
             "INSERT INTO workflow_outcome_reports \
                  (workflow_id, reporter_id, idempotency_key, success, quality, run_label, \
-                  outcome_details, result, reporter_owned, counts_for_promotion, metrics) \
-             SELECT w.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 FROM workflows w \
+                  outcome_details, result, reporter_owned, counts_for_promotion, metrics, \
+                  run_id) \
+             SELECT w.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12 FROM workflows w \
              WHERE w.id = $1 /* {VISIBILITY:w} */ \
              RETURNING id",
-            12,
+            13,
         );
         // An empty object says nothing: stored as NULL, like no object.
         let metrics = report
@@ -2053,7 +2076,8 @@ impl WorkflowRepository {
             .bind(result)
             .bind(report.standing.reporter_owned())
             .bind(report.standing.counts_for_promotion())
-            .bind(metrics);
+            .bind(metrics)
+            .bind(report.run_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
@@ -3488,6 +3512,27 @@ impl WorkflowRepository {
             q = q.bind(g);
         }
         Ok(q.fetch_optional(&mut *conn).await?)
+    }
+
+    /// Whether the plan `id` names is PUBLIC: its `workflows` row, or (a
+    /// legacy flat workflow) its claim. An outcome companion claim
+    /// (`index_outcome`, backlog c276b834) carries a `workflow:<id>` label
+    /// only for a public plan: on a private plan the id would tell the
+    /// companion's readers, who need not read the plan, that it exists.
+    ///
+    /// Reads only rows every session reads, so it takes no viewer.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    pub async fn plan_is_public(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool, DbError> {
+        // VISIBILITY-EXEMPT: the statement admits only public rows.
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM workflows w WHERE w.id = $1 AND w.visibility = 'public') \
+                 OR EXISTS (SELECT 1 FROM claims c WHERE c.id = $1 AND c.visibility = 'public')",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?)
     }
 
     /// Whether `viewer` reads the `workflows` row `id` (ruling R-74,

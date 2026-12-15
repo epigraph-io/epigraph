@@ -51,7 +51,8 @@
 #
 # Environment (optional): MEMBENCH_STATE_ROOT (default ${TMPDIR:-/tmp}),
 # MEMBENCH_PG_IMAGE (default pgvector/pgvector:pg16), OPENAI_API_KEY (passed
-# to the server for embeddings; without it recall falls back to lexical).
+# to the server for embeddings; without it no claim gets an embedding and
+# recall returns no hits).
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

@@ -394,6 +394,11 @@ pub async fn report_hierarchical_outcome(
 ) -> Result<CallToolResult, McpError> {
     let workflow_id =
         Uuid::parse_str(&params.workflow_id).map_err(|_| invalid_uuid("workflow_id"))?;
+    let run_id = params
+        .run_id
+        .as_deref()
+        .map(|r| Uuid::parse_str(r.trim()).map_err(|_| invalid_uuid("run_id")))
+        .transpose()?;
 
     do_report_hierarchical_outcome_with_embedder(
         server.scoped.as_ref(),
@@ -414,6 +419,8 @@ pub async fn report_hierarchical_outcome(
             outcome_details: &params.outcome_details,
             idempotency_key: params.idempotency_key.as_deref(),
             metrics: params.metrics.as_ref(),
+            companion: None,
+            run_id,
         },
     )
     .await
@@ -434,6 +441,25 @@ pub struct OutcomeReportMeta<'a> {
     /// stored on the report row; an empty object is stored as NULL. A replay
     /// answers from the stored row and ignores these (first write wins).
     pub metrics: Option<&'a std::collections::BTreeMap<String, f64>>,
+    /// The reporter-owned companion claim to write in the report's own
+    /// transaction (`report_workflow_outcome`'s `index_outcome`, backlog
+    /// c276b834), built before the transaction opens; its owner and
+    /// visibility are resolved at step 5b, after a replay has answered.
+    /// `None` writes none, and the report is byte-identical to one without it.
+    pub companion: Option<CompanionWrite<'a>>,
+    /// The `start_workflow_run` run this report is made under (migration
+    /// 425), or `None`. The report is refused, with nothing written, unless
+    /// the run is the reporter's own and locked this report's workflow id; a
+    /// run takes one report.
+    pub run_id: Option<Uuid>,
+}
+
+/// A companion claim to write with a report, and the key that attests its
+/// edges.
+#[derive(Debug, Clone, Copy)]
+pub struct CompanionWrite<'a> {
+    pub companion: &'a epigraph_service::workflow_outcome::OutcomeCompanion,
+    pub edge_key: Option<epigraph_db::repos::EdgeSigningKey<'a>>,
 }
 
 /// Refuse a key or a details text migration 221 would refuse, or a metrics
@@ -466,6 +492,7 @@ fn outcome_response(
     report_id: Uuid,
     result: &epigraph_db::HierarchicalOutcomeResult,
     replayed: bool,
+    run_id: Option<Uuid>,
 ) -> serde_json::Value {
     let c = result.counters;
     let mut response = serde_json::json!({
@@ -485,6 +512,12 @@ fn outcome_response(
     });
     if let Some(w) = unresolved_steps_warning(&result.unresolved_step_indices) {
         response["warning"] = serde_json::Value::String(w);
+    }
+    if let Some(id) = result.outcome_claim_id {
+        response["outcome_claim_id"] = serde_json::Value::String(id.to_string());
+    }
+    if let Some(run_id) = run_id {
+        response["run_id"] = serde_json::json!(run_id);
     }
     response
 }
@@ -612,6 +645,72 @@ pub async fn do_report_hierarchical_outcome_with_embedder(
     .await
 }
 
+/// Refuse a report under `run_id` unless the run is `viewer`'s own and locked
+/// `workflow_id` (migration 425). Read on the report's stamped transaction,
+/// before any write. Another principal's run answers exactly like an unknown
+/// id; a mismatch names only the run's own locked generation, never anything
+/// about the workflow id the report named.
+async fn require_locked_run(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    run_id: Uuid,
+    workflow_id: Uuid,
+) -> Result<(), McpError> {
+    let principal = viewer.principal().ok_or_else(|| {
+        crate::errors::invalid_params(
+            "`run_id` needs an authenticated caller: a run belongs to the principal that \
+             started it. Nothing was written.",
+        )
+    })?;
+    let run = epigraph_db::WorkflowRunRepository::find_own(conn, principal, run_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| {
+            crate::errors::invalid_params(format!(
+                "run {run_id} not found: a run id comes from start_workflow_run and only its \
+                 starter may report under it. Nothing was written."
+            ))
+        })?;
+    if run.workflow_id != workflow_id {
+        return Err(crate::errors::invalid_params(format!(
+            "run {run_id} locked generation {} of {} (workflow_id {}); this report names \
+             workflow_id {workflow_id}, another generation or workflow. Report against the \
+             locked workflow_id, or start a new run. Nothing was written.",
+            run.generation, run.canonical_name, run.workflow_id
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse an idempotent replay whose `run_id` is not the run the stored
+/// report was recorded under (migration 425). A replay without a `run_id`
+/// is answered (with the stored run); one naming the stored run is answered;
+/// one naming any other run, including a report stored with no run, is
+/// refused before anything is written. The stored report is the caller's
+/// own (the key lookup is scoped to the reporting principal), so naming its
+/// run discloses nothing the caller did not write.
+fn refuse_replay_under_another_run(
+    report_id: Uuid,
+    stored_run: Option<Uuid>,
+    requested_run: Option<Uuid>,
+) -> Result<(), McpError> {
+    let Some(requested) = requested_run else {
+        return Ok(());
+    };
+    if stored_run == Some(requested) {
+        return Ok(());
+    }
+    let recorded_under = match stored_run {
+        Some(r) => format!("run {r}"),
+        None => "no run".to_string(),
+    };
+    Err(crate::errors::invalid_params(format!(
+        "this idempotency_key names report {report_id}, recorded under {recorded_under}; \
+         this retry names run {requested}. A key names one report and its run: retry with \
+         the report's own run_id (or none), or use a new key. Nothing was written."
+    )))
+}
+
 /// Refuse a `quality` the `behavioral_executions` CHECK (migration 002:
 /// `quality IS NULL OR quality BETWEEN 0 AND 1`) would refuse anyway, before
 /// anything is written. NaN is refused too: it fails every comparison, so
@@ -712,6 +811,14 @@ pub async fn do_report_hierarchical_outcome_as(
         .await
         .map_err(crate::errors::db_caller_error)?;
 
+    // 0b. A report under a run (migration 425) is held to the generation the
+    //     run locked, before anything is written: the run must be the
+    //     reporter's own (read on this stamp, whose row security admits only
+    //     the session principal's runs) and must have locked THIS workflow id.
+    if let Some(run_id) = meta.run_id {
+        require_locked_run(&mut tx, viewer, run_id, workflow_id).await?;
+    }
+
     // 1-3. Lock the workflow row, refuse a reporter that reads none of the
     //      plan's STEP `executes` edges exactly like a missing id (before any
     //      write), and move the rolling counters. One repository function,
@@ -736,9 +843,25 @@ pub async fn do_report_hierarchical_outcome_as(
     .map_err(internal_error)?
     {
         epigraph_db::HierarchicalOutcomeRecord::NotFound => return Err(not_found(workflow_id)),
-        epigraph_db::HierarchicalOutcomeRecord::Replayed { report_id, result } => {
+        epigraph_db::HierarchicalOutcomeRecord::Replayed {
+            report_id,
+            result,
+            run_id: stored_run,
+        } => {
+            // The key names ONE report, recorded under ONE run (or none). A
+            // retry naming a different run is refused, so the response never
+            // tells a harness its report is bound to a run it is not bound
+            // to, and that run stays unconsumed. The answer carries the
+            // STORED run, never the retry's.
+            refuse_replay_under_another_run(report_id, stored_run, meta.run_id)?;
             tx.commit().await.map_err(internal_error)?;
-            return success_json(&outcome_response(workflow_id, report_id, &result, true));
+            return success_json(&outcome_response(
+                workflow_id,
+                report_id,
+                &result,
+                true,
+                stored_run,
+            ));
         }
         epigraph_db::HierarchicalOutcomeRecord::Recorded(counters) => counters,
     };
@@ -797,10 +920,33 @@ pub async fn do_report_hierarchical_outcome_as(
             row,
             goal_embedding_pgvec.as_deref(),
             standing,
+            meta.run_id,
         )
         .await
         .map_err(internal_error)?;
     }
+
+    // 5b. The reporter's companion claim, when asked for (backlog c276b834):
+    //     owned by the reporter at its default visibility, resolved here on
+    //     this transaction (after the replay above, so a replayed key answers
+    //     whatever the default is now), so a refusal rolls the whole report
+    //     back. Before the report row, so its id is stored in the result a
+    //     replay answers.
+    let outcome_claim_id = match meta.companion {
+        Some(write) => Some(
+            epigraph_service::workflow_outcome::write_outcome_companion(
+                &mut tx,
+                viewer,
+                write.companion,
+                workflow_id,
+                write.edge_key,
+                "report_workflow_outcome",
+            )
+            .await
+            .map_err(crate::errors::from_service)?,
+        ),
+        None => None,
+    };
 
     // 6. The report's own row: what it said and what it produced, so a retry
     //    with its key is answered from here. Same transaction: a refused row
@@ -810,6 +956,7 @@ pub async fn do_report_hierarchical_outcome_as(
         variance,
         step_executions_written: step_executions.len(),
         unresolved_step_indices: unresolved,
+        outcome_claim_id,
     };
     let report_id = epigraph_db::WorkflowRepository::insert_hierarchical_outcome_report(
         &mut tx,
@@ -824,6 +971,7 @@ pub async fn do_report_hierarchical_outcome_as(
             result: &result,
             metrics: meta.metrics,
             standing,
+            run_id: meta.run_id,
         },
     )
     .await
@@ -846,7 +994,13 @@ pub async fn do_report_hierarchical_outcome_as(
         );
     }
 
-    success_json(&outcome_response(workflow_id, report_id, &result, false))
+    success_json(&outcome_response(
+        workflow_id,
+        report_id,
+        &result,
+        false,
+        meta.run_id,
+    ))
 }
 
 #[cfg(test)]
@@ -1565,6 +1719,8 @@ mod tests {
             outcome_details: "first attempt: all checks passed",
             idempotency_key: Some("run-7f3a"),
             metrics: None,
+            companion: None,
+            run_id: None,
         };
         let first = report_with_meta(&pool, workflow_id, true, meta)
             .await
@@ -1582,6 +1738,8 @@ mod tests {
                 outcome_details: "retry",
                 idempotency_key: Some("run-7f3a"),
                 metrics: None,
+                companion: None,
+                run_id: None,
             },
         )
         .await
@@ -1618,6 +1776,8 @@ mod tests {
                 outcome_details: "second run",
                 idempotency_key: Some("run-8b21"),
                 metrics: None,
+                companion: None,
+                run_id: None,
             },
         )
         .await
@@ -1646,6 +1806,8 @@ mod tests {
                 outcome_details: "gate 3 failed: lint ratchet",
                 idempotency_key: None,
                 metrics: None,
+                companion: None,
+                run_id: None,
             },
         )
         .await
@@ -1679,6 +1841,8 @@ mod tests {
                         outcome_details: "raced",
                         idempotency_key: Some("race-key"),
                         metrics: None,
+                        companion: None,
+                        run_id: None,
                     },
                 )
                 .await
@@ -1737,16 +1901,22 @@ mod tests {
                 outcome_details: "",
                 idempotency_key: Some("   "),
                 metrics: None,
+                companion: None,
+                run_id: None,
             },
             OutcomeReportMeta {
                 outcome_details: "",
                 idempotency_key: Some(&long_key),
                 metrics: None,
+                companion: None,
+                run_id: None,
             },
             OutcomeReportMeta {
                 outcome_details: &long_details,
                 idempotency_key: None,
                 metrics: None,
+                companion: None,
+                run_id: None,
             },
         ] {
             let err = report_with_meta(&pool, workflow_id, true, meta)
@@ -1803,6 +1973,8 @@ mod tests {
                     outcome_details: "",
                     idempotency_key: None,
                     metrics,
+                    companion: None,
+                    run_id: None,
                 },
             )
             .await
@@ -1866,6 +2038,8 @@ mod tests {
                     outcome_details: "",
                     idempotency_key: None,
                     metrics: Some(metrics),
+                    companion: None,
+                    run_id: None,
                 },
             )
             .await

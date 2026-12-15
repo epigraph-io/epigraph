@@ -229,6 +229,7 @@ async fn report_workflow_outcome_weights_its_quality_from_the_served_calibration
             outcome_details: "ran".to_string(),
             quality: Some(0.8),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )

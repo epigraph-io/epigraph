@@ -73,36 +73,6 @@ impl FrameOfDiscernment {
         })
     }
 
-    /// Generate the power set (all 2^n subsets, excluding empty set)
-    ///
-    /// Each subset is a `BTreeSet<usize>` of hypothesis indices.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DsError::FrameTooLarge`] if the frame has more than 20 hypotheses.
-    /// 2^20 = 1 048 576 subsets is the practical upper bound for in-memory enumeration.
-    /// Larger frames must use sparse representations.
-    pub fn power_set(&self) -> Result<Vec<BTreeSet<usize>>, DsError> {
-        let n = self.hypotheses.len();
-        if n > 20 {
-            return Err(DsError::FrameTooLarge { n });
-        }
-        let total = 1usize << n; // 2^n — safe because n <= 20
-        let mut subsets = Vec::with_capacity(total - 1);
-
-        for mask in 1..total {
-            let mut subset = BTreeSet::new();
-            for bit in 0..n {
-                if mask & (1 << bit) != 0 {
-                    subset.insert(bit);
-                }
-            }
-            subsets.push(subset);
-        }
-
-        Ok(subsets)
-    }
-
     /// The full set Theta (all hypothesis indices)
     #[must_use]
     pub fn full_set(&self) -> BTreeSet<usize> {
@@ -289,33 +259,6 @@ mod tests {
                 .unwrap();
         assert_eq!(frame.hypothesis_count(), 3);
         assert_eq!(frame.hypotheses, vec!["a", "b", "c"]);
-    }
-
-    #[test]
-    fn power_set_binary_frame() {
-        let frame = FrameOfDiscernment::new("binary", vec!["true".into(), "false".into()]).unwrap();
-        let ps = frame.power_set().unwrap();
-        // 2^2 - 1 = 3 non-empty subsets: {0}, {1}, {0,1}
-        assert_eq!(ps.len(), 3);
-    }
-
-    #[test]
-    fn power_set_ternary_frame() {
-        let frame =
-            FrameOfDiscernment::new("ternary", vec!["a".into(), "b".into(), "c".into()]).unwrap();
-        let ps = frame.power_set().unwrap();
-        // 2^3 - 1 = 7 non-empty subsets
-        assert_eq!(ps.len(), 7);
-    }
-
-    #[test]
-    fn power_set_rejects_oversized_frame() {
-        let hypotheses: Vec<String> = (0..=20).map(|i| i.to_string()).collect(); // 21 hypotheses
-        let frame = FrameOfDiscernment::new("big", hypotheses).unwrap();
-        assert!(matches!(
-            frame.power_set(),
-            Err(DsError::FrameTooLarge { n: 21 })
-        ));
     }
 
     #[test]

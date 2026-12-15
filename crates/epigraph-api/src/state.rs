@@ -905,6 +905,10 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // its record is, and only the sync trigger and maintenance write. Inert on
     // a database below 423.
     "external_identifiers",
+    // Workflow runs (425, backlog e85a6d5f), FORCEd by the migration that
+    // creates them, on the same precedent; each principal reads and writes
+    // only its own runs. Inert on a database below 425.
+    "workflow_runs",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.

@@ -2494,6 +2494,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "workflow.rs",
+        "plan_is_public",
+        "READ of `workflows` and `claims`, one boolean (backlog c276b834): whether the row \
+         with this id is `visibility = 'public'` in either table, which decides whether a \
+         reporter's outcome companion may carry a `workflow:<id>` label. The predicate asks \
+         only about PUBLIC rows, which every viewer reads, so a spliced viewer predicate \
+         could change nothing; it runs on the reporter's stamped write transaction, whose row \
+         security still applies, and answers no row, id or content.",
+    ),
+    (
+        "workflow.rs",
         "resolve_ingest_parent",
         "READ of `workflows` only (U032): the row an ingest links as `parent_id`, the named \
          parent at `generation - 1` or the lineage's predecessor. Since migration 183 (ruling \
@@ -3868,6 +3878,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          STAMPED transaction; the INSERT policy's WITH CHECK admits only the session \
          principal's own `principal_id`. The table has no tenancy columns; it returns only \
          whether it wrote.",
+    ),
+    (
+        "workflow_run.rs",
+        "find_own",
+        "READ of one migration 425 `workflow_runs` row (no `visibility` / `owner_group_id`) \
+         on the report's STAMPED transaction: the table's row security admits only rows whose \
+         `principal_id` is the session principal, and the query names that principal too, so \
+         the viewer is spent on the stamp.",
     ),
     (
         "frame.rs",

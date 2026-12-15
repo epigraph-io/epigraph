@@ -142,6 +142,7 @@ async fn report(
             run_label: run_label.map(str::to_string),
             metrics,
             goal_text: None,
+            run_id: None,
         },
         Some(auth),
     )

@@ -148,6 +148,16 @@
 //!   the frame (ruling a2162099). Audited
 //!   (`operator.frame_belief_profile_set`).
 //!
+//! And a list of claims' cached belief (backlog b21671de; see
+//! [`clear_belief_cache`]):
+//!
+//! * `clear-belief-cache --claims F [--expect-vacuous] [--allow-open-world-loss]` — clear each listed
+//!   claim's cache to NULL through `clear_claim_belief`, in one transaction,
+//!   each row locked and its before-image recorded in a belief-cache wave
+//!   file that `restore_belief_cache --from` undoes by compare-and-swap; dry
+//!   run unless `--apply --confirm-count N --wave-out W`. Audited
+//!   (`operator.belief_cache_cleared`).
+//!
 //! And keyless team groups (migration 164; see [`team_group`]):
 //!
 //! * `create-group --kind team --name N --admin <person>` — a group with no
@@ -293,6 +303,7 @@ pub mod arm;
 pub mod backfill_markers;
 pub mod bind;
 pub mod binding_client;
+pub mod clear_belief_cache;
 pub mod client_scope;
 pub mod client_status;
 pub mod confirmations;

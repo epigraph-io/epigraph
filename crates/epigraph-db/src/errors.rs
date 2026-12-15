@@ -367,6 +367,18 @@ impl From<sqlx::Error> for DbError {
                 }
             }
             // Check for unique constraint violations
+            // 23505 on migration 425's one-report-per-run index: a run has one
+            // outcome, so a second report under its id is a designed refusal
+            // of state with its own text, as 358's arm above.
+            sqlx::Error::Database(db_err)
+                if db_err.is_unique_violation()
+                    && db_err.constraint() == Some(crate::repos::workflow_run::RUN_ONCE_INDEX) =>
+            {
+                Self::Refused {
+                    kind: RefusalKind::State,
+                    message: crate::repos::workflow_run::RUN_ALREADY_REPORTED.to_string(),
+                }
+            }
             sqlx::Error::Database(db_err) if db_err.is_unique_violation() => Self::DuplicateKey {
                 entity: "entity".to_string(),
                 constraint: db_err.constraint().map(str::to_owned),

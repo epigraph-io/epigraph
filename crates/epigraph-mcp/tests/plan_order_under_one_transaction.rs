@@ -213,6 +213,7 @@ async fn report_outcome_attributes_each_step_index_to_its_planned_step(pool: PgP
             outcome_details: "plan-order probe".to_string(),
             quality: None,
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )

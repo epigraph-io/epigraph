@@ -5,8 +5,10 @@
 //!   `graph_conflict`) in one tab, newest page first, keyset-paged like
 //!   `/recalls`;
 //! - `/rulings/item/{id}` shows one item's dossier (question, background,
-//!   options with consequence / effort / follow-up, recommendation), its
-//!   current ruling, every ruling, and every older dossier;
+//!   stakes, options with consequence / effort / follow-up, recommendation,
+//!   and the evidence context, each entry linked to its claim page when it
+//!   cites one), its current ruling, every ruling, and every older dossier;
+//!   a list row shows the recommended option;
 //! - `/rulings/clusters?status=` groups the `graph_conflict` items by their
 //!   dossier's cluster.
 //!
@@ -156,6 +158,8 @@ struct ItemRow {
     status: StatusView,
     labels: Vec<String>,
     question: Option<String>,
+    /// The dossier's recommended option (its label, else its key).
+    recommended: Option<String>,
     choice: Option<String>,
     ruled: String,
     ruling_count: u64,
@@ -173,6 +177,7 @@ fn item_row(it: &DocketItem, links: &Links) -> ItemRow {
             .as_ref()
             .map(|d| truncate_chars(d.question.trim(), ROW_TEXT_CHARS))
             .filter(|q| !q.is_empty()),
+        recommended: it.dossier.as_ref().and_then(recommended_label),
         choice: it
             .current_ruling
             .as_ref()
@@ -342,10 +347,23 @@ struct DossierView {
     claim_url: Option<String>,
     question: String,
     background: String,
+    stakes: Option<String>,
+    context: Vec<ContextView>,
     options: Vec<OptionView>,
     recommendation: Option<RecommendationView>,
     cluster: Option<String>,
     clusters_url: String,
+}
+
+/// One evidence entry. `claim_url` is set only from a parsed claim id: the
+/// free-text `ref` is never put in a link.
+struct ContextView {
+    kind: String,
+    title: String,
+    reference: String,
+    claim_url: Option<String>,
+    excerpt: String,
+    why: String,
 }
 
 struct OptionView {
@@ -394,6 +412,12 @@ fn recommended_label(d: &Dossier) -> Option<String> {
         .map(|o| o.label.trim())
         .filter(|l| !l.is_empty())
         .unwrap_or(key);
+    // A blank option_key (the HTTP write API does not check it against the
+    // options) names no option: show no "Recommended:" line rather than an
+    // empty one.
+    if label.is_empty() {
+        return None;
+    }
     Some(truncate_chars(label, 200))
 }
 
@@ -403,6 +427,23 @@ fn dossier_view(d: &Dossier, claim: Option<Uuid>, links: &Links) -> DossierView 
         claim_url: claim.map(|c| links.claim(c)),
         question: field(&d.question),
         background: field(&d.background),
+        stakes: d.stakes.as_deref().map(field).filter(|s| !s.is_empty()),
+        context: d
+            .context
+            .iter()
+            .map(|c| ContextView {
+                kind: truncate_chars(c.kind.trim(), 40),
+                title: truncate_chars(c.title.trim(), 500),
+                reference: truncate_chars(c.reference.trim(), 500),
+                claim_url: c
+                    .claim_id
+                    .as_deref()
+                    .and_then(|id| Uuid::parse_str(id.trim()).ok())
+                    .map(|id| links.claim(id)),
+                excerpt: field(&c.excerpt),
+                why: field(&c.why),
+            })
+            .collect(),
         options: d
             .options
             .iter()

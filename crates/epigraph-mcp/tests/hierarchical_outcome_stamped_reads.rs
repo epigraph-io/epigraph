@@ -202,6 +202,7 @@ async fn report(
             outcome_details: "stamped-read probe".to_string(),
             quality: Some(0.9),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )
@@ -473,6 +474,7 @@ async fn a_member_resolves_the_appended_step_after_the_plan(pool: PgPool) {
             run_label: None,
             metrics: None,
             goal_text: None,
+            run_id: None,
         },
         None,
     )
@@ -1432,6 +1434,7 @@ async fn refusals(
             run_label: None,
             metrics: None,
             goal_text: None,
+            run_id: None,
         },
         None,
     )
@@ -1448,6 +1451,7 @@ async fn refusals(
             outcome_details: "unreadable-plan probe".to_string(),
             quality: Some(0.9),
             goal_text: None,
+            index_outcome: false,
         },
         None,
     )
