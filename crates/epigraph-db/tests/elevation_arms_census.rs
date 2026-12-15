@@ -88,6 +88,10 @@ const ARMED_REFUSE_ONLY: &[(&str, &str)] = &[
     // carry its tenancy; an elevated session reads them as its plain viewer
     // does and writes none.
     ("behavioral_executions", "T-PLAN"),
+    // T-PLAN (migration 421, backlog 95c3f4fc): a provenance row carries its
+    // record's tenancy; an elevated session reads it as its plain viewer does
+    // and writes none, as for recorded runs.
+    ("provenance_log", "T-PLAN"),
     // T-PAPER (migration 246, backlog 34864fb5): a paper row carries its
     // ingest's tenancy; an elevated session reads it as its plain viewer does
     // and writes none, as for workflow rows.
@@ -111,6 +115,7 @@ const ARMED_AFTER_126: &[&str] = &[
     "papers",
     "submit_idempotency_records",
     "claim_embeddings",
+    "provenance_log",
     "workflow_runs",
 ];
 
@@ -236,6 +241,14 @@ const EXCLUDED: &[(&str, &str)] = &[
         "agent identity links (371): written only through the two audited admin verbs, read \
          only through epigraph_agent_identity_links_of, which shows a link only where its \
          human is named to the session; a link confers no read and widens nothing",
+    ),
+    (
+        "external_identifiers",
+        "the external-identity crosswalk (423): the application role holds SELECT only (the \
+         maintenance-owned sync trigger and maintenance write it), and its read policy is an \
+         EXISTS on the record's own table under that table's row security, so an elevated \
+         session reads exactly the rows whose records its elevated arms on claims, edges and \
+         papers admit; no arm of its own is needed or added",
     ),
 ];
 
@@ -728,6 +741,16 @@ async fn disarm(conn: &mut sqlx::PgConnection) {
 /// 370 re-states two of 354's bodies, so its undo runs first; the later
 /// re-statements' undos run before that, newest first.
 async fn restore_126_tables(pool: &PgPool) {
+    // 421's follow arm on `agents` names 405's `scope_group_id`, which 405's
+    // undo drops, so 421's undo runs first.
+    let undo_421 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/421-undo.sql"),
+    )
+    .expect("421-undo.sql");
+    sqlx::raw_sql(&undo_421)
+        .execute(pool)
+        .await
+        .expect("the 421 undo applies at head");
     // 420 re-states 405's propagation (the vector store in its derived
     // list), whose body 405's undo checks, so its undo runs first.
     let undo_420 = std::fs::read_to_string(
@@ -814,13 +837,14 @@ async fn rerunning_126_changes_nothing(pool: PgPool) {
         .into_iter()
         .filter(|(t, _)| !t.starts_with("harvester_"))
         .collect();
-    // `restore_126_tables` runs 420's undo first, which drops
-    // `claim_embeddings` with its policies; the rest of head's census holds.
+    // `restore_126_tables` runs 421's undo first, which drops
+    // `provenance_log`'s policies, and 420's, which drops `claim_embeddings`
+    // with its policies; the rest of head's census holds.
     assert_eq!(
         before,
         expected()
             .into_iter()
-            .filter(|(t, s)| !s.is_empty() && t != "claim_embeddings")
+            .filter(|(t, s)| !s.is_empty() && t != "claim_embeddings" && t != "provenance_log")
             .collect()
     );
 }

@@ -937,7 +937,14 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// unfiltered arms read on the caller's stamped connection, since a group
 /// author node is shown only to its group (`routes/agents.rs` 9 -> 5). No file
 /// reached zero.
-const HIGH_WATER: usize = 107;
+/// 107 -> 94 (backlog 95c3f4fc, migration 421): every `record_provenance` row
+/// about a record is written on a transaction stamped from the caller's viewer
+/// (`ProvenanceSession::Viewer`), since 421's row security admits it only for
+/// a session that reads the record (`routes/agents.rs` 5 -> 4,
+/// `routes/claims.rs` 6 -> 4, `routes/crud.rs` 22 -> 17, `routes/edges.rs`
+/// 4 -> 0 and `routes/versioning.rs` 1 -> 0, both keys DELETED:
+/// `HIGH_WATER_FILES` falls by two with them).
+const HIGH_WATER: usize = 94;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1016,7 +1023,9 @@ const HIGH_WATER: usize = 107;
 /// 31 -> 30 when `routes/experiment_loop.rs` reached zero (backlog 30c84267).
 /// 30 -> 29 when `routes/experiments.rs` reached zero (backlog 30c84267).
 /// 29 -> 28 when `routes/political.rs` was deleted (backlog bd13e0e0).
-const HIGH_WATER_FILES: usize = 28;
+/// 28 -> 26 when `routes/edges.rs` and `routes/versioning.rs` reached zero
+/// (backlog 95c3f4fc).
+const HIGH_WATER_FILES: usize = 26;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1028,7 +1037,9 @@ const UNCONVERTED: &[(&str, usize)] = &[
     ("routes/agent_keys.rs", 1),
     // 9 -> 5 (backlog 34864fb5, migration 405): `list_agents`' label and
     // unfiltered arms (rows and counts) read on the caller's stamped connection.
-    ("routes/agents.rs", 5),
+    // 5 -> 4 (backlog 95c3f4fc, migration 421): `update_agent`'s provenance
+    // row is written on a transaction stamped from the caller's viewer.
+    ("routes/agents.rs", 4),
     // `routes/assess.rs` was 1 and is GONE (backlog 74feb76b): `assess_claim`
     // reads and writes on one `AppState::write_as` transaction.
     // `routes/audit.rs` was 1 and is GONE, not zeroed (backlog 8a168dd6):
@@ -1091,7 +1102,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `create_claim_core`'s sealed-submit epoch read
     // (`GroupKeyEpochRepository::get_current_epoch(&state.db_pool, ..)`) with
     // it. Read off this test's own failure (`recorded 7, measured 6`).
-    ("routes/claims.rs", 6),
+    // 6 -> 4 (backlog 95c3f4fc, migration 421): `create_claim_core`'s and
+    // `update_claim`'s provenance rows are written on a transaction stamped
+    // from the caller's viewer.
+    ("routes/claims.rs", 4),
     // `routes/claims_query.rs` was 5 and is GONE, not zeroed: PR-28, conversion
     // shard 2, moved all five onto `AppState::read_as`. Same rule as
     // `routes/lineage.rs` below — `measure()` only ever emits non-zero entries,
@@ -1182,18 +1196,17 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 23 -> 22 (backlog b8f4cb10): `promote_staged_edges` and its raw-pool
     // transaction were deleted with `POST /api/v1/edges-staging/promote`. A
     // removal, not a conversion.
-    ("routes/crud.rs", 22),
-    // 10 before batch W12b (migration 120, D8), which moved `create_edge`,
-    // `create_hierarchical_edge`, `patch_edge`, `delete_edge`, `relate_claims`
-    // and the two helpers `create_edge` reaches (`is_valid_entity_type`,
-    // `entity_exists`) onto `AppState::write_as`. The five that remained were
-    // the post-commit side effects of those handlers (the DS recomputation and
-    // provenance of `create_edge`, its factor INSERT, and the provenance rows of
-    // `delete_edge`, `patch_edge` and `relate_claims`), which run after the
-    // commit on the raw pool exactly as before. 5 -> 4 when atom-level belief
-    // DELETED the factor INSERT (it fed only BP; SPEC §4.1 W10): removed, not
-    // converted.
-    ("routes/edges.rs", 4),
+    // 22 -> 17 (backlog 95c3f4fc, migration 421): the provenance rows of
+    // `create_evidence`, `update_evidence`, `create_reasoning_trace`,
+    // `upsert_cluster` and `assign_claim_to_frame` are written on a
+    // transaction stamped from the caller's viewer. `create_analysis`'s stays
+    // on the pool (`ProvenanceSession::PublicKindPool`): 421 stamps an
+    // analysis row public, `analyses` carrying no tenancy.
+    ("routes/crud.rs", 17),
+    // `routes/edges.rs` was 4 and is GONE (backlog 95c3f4fc, migration 421):
+    // the provenance rows of `create_edge`, `delete_edge`, `patch_edge` and
+    // `relate_claims`, the last post-commit side effects on the raw pool, are
+    // written on a transaction stamped from the caller's viewer.
     // `routes/entities.rs` was 8 and is GONE, not zeroed. Conversion shard 7
     // took 5 (`entity_neighborhood` 2, category A; `query_triples` 3, filed C by
     // PR #460 on the handler's verb but measured as a read). Backlog 850dcc61
@@ -1374,9 +1387,11 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // append. Read off this test's failure output.
     //
     // 2 -> 1 (backlog 79e1f75d): that detached factor-query spawn only logged a
-    // count and is DELETED, not converted. `mark_duplicate`'s provenance append
-    // is the one site left.
-    ("routes/versioning.rs", 1),
+    // count and is DELETED, not converted.
+    //
+    // 1 -> GONE (backlog 95c3f4fc, migration 421): `mark_duplicate`'s
+    // best-effort provenance append runs on a transaction stamped from the
+    // caller's viewer.
     // `routes/voids.rs` was 3 and is GONE, not zeroed: PR-29, conversion shard 3,
     // moved all three onto `AppState::read_as` across its two handlers.
     // NOT exempt, and the decision is deliberate: a webhook subscription is

@@ -349,27 +349,10 @@ async fn status(
         .fetch_optional(pool)
         .await?;
 
+    // The FOLD of every BBA on the frame (backlog 4146768d), by the pipeline
+    // that writes the cache, as the HTTP status reads it; not the latest row.
     let (bel_supported, bel_unsupported) = if let Some((fid,)) = frame_id {
-        let mass_rows =
-            epigraph_db::MassFunctionRepository::get_for_claim_frame(pool, viewer, id, fid)
-                .await
-                .unwrap_or_default();
-        if let Some(latest) = mass_rows.last() {
-            (
-                latest
-                    .masses
-                    .get("0")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
-                latest
-                    .masses
-                    .get("1")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
-            )
-        } else {
-            (0.0, 0.0)
-        }
+        hypothesis_fold(pool, viewer, id, fid).await?
     } else {
         (0.0, 0.0)
     };
@@ -449,6 +432,24 @@ async fn status(
     Ok(())
 }
 
+/// `(Bel(supported), Bel(unsupported))` of the fold of every BBA of
+/// hypothesis `id` on frame `fid` (backlog 4146768d): the pipeline that
+/// writes the cache, so the CLI status and promotion gate read what
+/// `get_belief` serves. `(0, 0)` when the frame holds none.
+async fn hypothesis_fold(
+    pool: &sqlx::PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+    id: Uuid,
+    fid: Uuid,
+) -> Result<(f64, f64), Box<dyn std::error::Error>> {
+    let mut conn = pool.acquire().await?;
+    Ok(
+        epigraph_engine::edge_factor::preview_claim_belief_on_frame(&mut conn, viewer, id, fid)
+            .await?
+            .map_or((0.0, 0.0), |fold| (fold.belief, fold.disbelief)),
+    )
+}
+
 async fn promote(
     pool: &sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
@@ -479,25 +480,7 @@ async fn promote(
             .fetch_one(pool)
             .await?;
 
-    let mass_rows =
-        epigraph_db::MassFunctionRepository::get_for_claim_frame(pool, viewer, id, hyp_frame.0)
-            .await?;
-    let (bel_supported, bel_unsupported) = if let Some(latest) = mass_rows.last() {
-        (
-            latest
-                .masses
-                .get("0")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
-            latest
-                .masses
-                .get("1")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
-        )
-    } else {
-        (0.0, 0.0)
-    };
+    let (bel_supported, bel_unsupported) = hypothesis_fold(pool, viewer, id, hyp_frame.0).await?;
 
     let has_scope: (bool,) = sqlx::query_as(
         r#"
@@ -577,32 +560,11 @@ async fn promote(
         .into());
     }
 
-    // Copy mass function
-    // `copy_to_frame` keeps evidence_type, source_strength, locality_tag and
-    // evidence_id, which the raw INSERT this replaced dropped (bc06ec6f).
-    //
-    // The promotion MOVES the BBA: the source row is retired in the same
-    // transaction (backlog 846b808e), so the evidence is never read twice
-    // across the two binary frames.
-    if let Some(latest) = mass_rows.last() {
-        epigraph_db::MassFunctionRepository::copy_to_frame(&mut *tx, latest, rv_frame.0).await?;
-        let retired = epigraph_db::ExperimentRepository::retire_promoted_hypothesis_bba(
-            &mut *tx,
-            viewer,
-            latest.id,
-            id,
-            hyp_frame.0,
-        )
-        .await?;
-        if !retired {
-            return Err(format!(
-                "could not retire hypothesis_assessment BBA {} after copying it; \
-                 promotion rolled back",
-                latest.id
-            )
-            .into());
-        }
-    }
+    // MOVE every BBA from hypothesis_assessment to research_validity
+    // (backlog 4146768d), through migration 422's definer as the HTTP route
+    // does: each row's frame is updated in place, so every input of the fold
+    // the gate read moves, not only the latest row.
+    epigraph_db::MassFunctionRepository::promote_hypothesis_bbas(&mut tx, id).await?;
 
     // Add to research_validity frame
     sqlx::query("INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 0) ON CONFLICT DO NOTHING")
@@ -615,6 +577,9 @@ async fn promote(
         .bind(rv_frame.0)
         .execute(&mut *tx)
         .await?;
+
+    // Refold the cache by the owner rule, so `get_belief` serves the moved fold.
+    epigraph_engine::edge_factor::recompute_claim_cached_belief(&mut tx, viewer, id).await?;
 
     tx.commit().await?;
 

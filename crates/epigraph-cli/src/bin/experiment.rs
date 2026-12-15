@@ -520,12 +520,17 @@ async fn analyze(
         .map_err(|e| format!("{evidence_frame} frame not found: {e}"))?;
 
     let masses_json = mass_result.mass_function.masses_to_json();
-    epigraph_db::MassFunctionRepository::store_with_perspective(
+    // Keyed on the analysed RESULT's slot (migration 422, backlog 4146768d),
+    // as the REST `analyze` route is: under the agent's unslotted key an
+    // analysis of a second result by the same agent replaced the first, and
+    // keyed on the fresh `analyses` row a re-analysis of the same result
+    // would add a copy the fold counts twice.
+    epigraph_db::MassFunctionRepository::store_in_slot(
         &mut *tx,
         experiment.hypothesis_id,
         frame_id.0,
         Some(agent_id),
-        None, // no perspective
+        epigraph_db::BbaSlot::Analysis(result_id),
         &masses_json,
         None,
         Some("error_derived"),
@@ -538,6 +543,17 @@ async fn analyze(
         None,      // error-derived BBA has no evidence row (issue #197 Phase 3)
     )
     .await?;
+
+    // Refold the hypothesis's cache by the owner rule, so get_belief serves the
+    // fold that holds this analysis (the status and the promotion gate fold
+    // the same frame).
+    epigraph_engine::edge_factor::recompute_claim_cached_belief(
+        &mut tx,
+        viewer,
+        experiment.hypothesis_id,
+    )
+    .await
+    .map_err(|e| format!("refold the hypothesis's belief: {e}"))?;
 
     // Update statuses, on the same transaction; their errors used to be
     // discarded (`.ok()`).

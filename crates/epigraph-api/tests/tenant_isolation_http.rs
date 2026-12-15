@@ -1787,6 +1787,132 @@ async fn list_events_http_hides_a_private_claim_from_seeded_and_route_emitted_ev
     let _ = shutdown.send(());
 }
 
+/// `GET /api/v1/events` with `group_id` and the returned `next_cursor`
+/// (backlog 5dbfa597): a member's group filter keeps only events naming that
+/// group's claim, a stranger's is a 403 naming no claim, and paging by
+/// `next_cursor` serves each event once.
+#[tokio::test(flavor = "multi_thread")]
+async fn list_events_http_group_filter_and_next_cursor() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("connect test pool");
+
+    let (owner_agent, group) = fixture::seed_agent_with_group(&pool, "events-grp-http").await;
+    let (stranger_agent, _) =
+        fixture::seed_agent_with_group(&pool, "events-grp-http-stranger").await;
+    let private =
+        fixture::seed_group_claim(&pool, owner_agent, group, "events-grp-http private").await;
+
+    // A type unique to this run scopes every read below on the shared database.
+    let ty = format!("evgrp.http.{}", Uuid::new_v4().simple());
+    let names_group = epigraph_db::EventRepository::insert(
+        &pool,
+        &ty,
+        Some(owner_agent),
+        &serde_json::json!({ "claim_id": private }),
+    )
+    .await
+    .expect("seed event naming the group claim");
+    let names_nothing = epigraph_db::EventRepository::insert(
+        &pool,
+        &ty,
+        Some(owner_agent),
+        &serde_json::json!({ "note": "no id" }),
+    )
+    .await
+    .expect("seed claimless event");
+
+    let owner_token = common::mint_token_with_agent(&["graph:read"], owner_agent);
+    let stranger_token = common::mint_token_with_agent(&["graph:read"], stranger_agent);
+    let (addr, shutdown) = common::spawn_app(&url).await;
+
+    let get = |token: String, query: Vec<(&'static str, String)>| async move {
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/api/v1/events"))
+            .query(&query)
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("GET /api/v1/events");
+        let status = resp.status().as_u16();
+        (status, resp.text().await.expect("body"))
+    };
+    let event_ids = |body: &str| -> Vec<Uuid> {
+        let v: serde_json::Value = serde_json::from_str(body).expect("json body");
+        v["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .map(|e| e["id"].as_str().expect("id").parse().expect("uuid"))
+            .collect()
+    };
+
+    let (status, body) = get(
+        owner_token.clone(),
+        vec![("event_type", ty.clone()), ("group_id", group.to_string())],
+    )
+    .await;
+    assert_eq!(status, 200, "owner group filter: {body}");
+    assert_eq!(
+        event_ids(&body),
+        vec![names_group],
+        "group_id keeps only the event naming the group's claim: {body}"
+    );
+
+    let (status, body) = get(
+        stranger_token,
+        vec![("event_type", ty.clone()), ("group_id", group.to_string())],
+    )
+    .await;
+    assert_eq!(status, 403, "a stranger's group filter is refused: {body}");
+    assert!(
+        !body.contains(&private.to_string()),
+        "the refusal names no claim: {body}"
+    );
+
+    // Page one event at a time by next_cursor: each event once, then nothing.
+    let mut cursor = ("1970-01-01T00:00:00Z".to_string(), None::<String>);
+    let mut served = Vec::new();
+    for _ in 0..5 {
+        let mut q = vec![
+            ("event_type", ty.clone()),
+            ("limit", "1".to_string()),
+            ("since", cursor.0.clone()),
+        ];
+        if let Some(a) = &cursor.1 {
+            q.push(("after_id", a.clone()));
+        }
+        let (status, body) = get(owner_token.clone(), q).await;
+        assert_eq!(status, 200, "cursor page: {body}");
+        let page = event_ids(&body);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let next = &v["next_cursor"];
+        assert!(
+            next.is_object(),
+            "a cursor page returns next_cursor: {body}"
+        );
+        cursor = (
+            next["since"].as_str().expect("since").to_string(),
+            next["after_id"].as_str().map(str::to_string),
+        );
+        if page.is_empty() {
+            break;
+        }
+        served.extend(page);
+    }
+    // Two autocommit inserts in sequence: oldest first is insertion order.
+    assert_eq!(
+        served,
+        vec![names_group, names_nothing],
+        "each event once, oldest first"
+    );
+
+    let _ = shutdown.send(());
+}
+
 // ── GET /api/v1/match_candidates — the one regression class reachable TODAY ─
 //
 // Every other behaviour change in PR-09 is inert until PR-12 writes the first

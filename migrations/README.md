@@ -6998,6 +6998,127 @@ the commit that closes it. No block is open.
   the binary back first; refuses unless propagation holds 420's or 405's body; loses the store's
   rows). **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT
   to any deployed database.**
+- **421**: `provenance_log_tenancy` (backlog 95c3f4fc). `provenance_log` had no tenancy and no
+  row security, so every application session read every row, including the patch payload of a
+  patch to a group-private claim. Adds `owner_group_id`, `visibility` (062's tier-A shape and
+  constraint names, NOT NULL, no default), `co_owner_group_id` (a co-owned edge's, else NULL) and
+  `tenancy_basis` (`record` or `orphan`). The backfill copies each kind's record pair (`claim`,
+  `evidence`, `trace`, `frame`, `edge` with its co-owner; `agent` from 405's `scope_group_id`,
+  else public; `analysis` public, `analyses` having no tenancy) and classifies every row whose
+  record is missing as an orphan, stamped (`group`, seed) so no application session reads it,
+  reporting the counts per kind and basis (NOTICE); it refuses (PRV01) a migrator that cannot
+  read every record. A BEFORE INSERT definer stamps the record's pair over any declaration (an
+  orphan for a missing record, which the INSERT policy then refuses: no existence oracle), and
+  six AFTER UPDATE follow triggers on `claims`, `evidence`, `reasoning_traces`, `frames`, `edges`
+  and `agents` re-stamp a record's rows when its pair changes (catching propagation's own
+  re-tenants). 001's `provenance_log_immutable` is replaced on this table by
+  `epigraph_provenance_log_append_only` (every DELETE, and every UPDATE of a non-tenancy column,
+  refused). Row security ENABLEd and FORCEd: read and insert on 077's edge predicate (owner and
+  co-owner), update for maintenance and its definers only, 115's owner-delete rule and guard,
+  126's refusal-only elevated arms. The revision-store columns the item also names (runs and
+  requests) are NOT in this file. The API lists the table in its FORCE set and its boot check
+  requires 421's seven triggers once its stamp or follow function exists; every API provenance
+  writer records on a transaction stamped from the caller's viewer. Pinned by
+  `epigraph-db/tests/provenance_log_tenancy.rs` and
+  `epigraph-api/tests/tenancy_trigger_boot_refusal.rs`.
+  Undo: `docs/runbooks/421-undo.sql` (roll the binary back first; run it before 405's undo).
+  **Deploy order:** migrate, then the binary. **Locks:** the file takes SHARE ROW EXCLUSIVE on
+  the six record tables and `groups`, then ACCESS EXCLUSIVE on `provenance_log`, up front and in
+  the writers' order (a patch locks its claim, then the ledger), and holds them through the
+  backfill: migrate in a write-quiet window; a lock not taken within its 3s `lock_timeout`
+  aborts the file with nothing changed. **Applied to throwaway databases only, NOT to any
+  deployed database.**
+- **422**: `hypothesis_bba_analysis_slot_and_promote_move` (backlog 4146768d). A hypothesis's
+  belief was split: a second analysis by one agent replaced the first (both sat on the agent's
+  unslotted key), and a promotion copied only the latest `hypothesis_assessment` row onto
+  `research_validity`, leaving every other row on a frame no reader of a promoted hypothesis
+  reads. Re-states 372's `mass_functions_slot_shape` with a fifth kind, `analysis` (`slot_id` =
+  the analysed experiment result), so each analysed result is its own row and a re-analysis of
+  one result replaces its row; the other kinds and shape rules are 372's.
+  Adds `epigraph_promote_hypothesis_bbas(claim) RETURNS bigint`, SECURITY DEFINER on
+  `pg_catalog, pg_temp`, owned by `epigraph_maintenance`, EXECUTE for `epigraph_app` (and the
+  maintenance role) only: the BBA twin of 345's factor move. It moves every row of the claim on
+  `hypothesis_assessment` to `research_validity` by an UPDATE of `frame_id` in place (id, owner
+  group, visibility, author, slot, masses and retraction state kept; retracted rows move too).
+  It refuses, moving nothing: BPB01 (42501) unless the session writes the claim; BPB02 (55000)
+  unless the claim is `promoted`; BPB03 (P0002) when a frame is missing; BPB04 (23505) when a
+  row would collide on `research_validity` (267's key or 372's one-live-unslotted index); 22004
+  for a NULL claim. Registered with `epigraph-tenancy-backfill verify` (owner and app grant).
+  No reader, policy or other grant changes; a BBA a writer left on `binary_truth` for a
+  hypothesis before this change stays there (the `hypothesis_fold_census` binary reports it).
+  Pinned by `epigraph-db/tests/hypothesis_bba_promote_definer_422.rs` and
+  `epigraph-api/tests/hypothesis_one_fold.rs`. Undo: `docs/runbooks/422-undo.sql` (roll the
+  binary back first; refuses while any `analysis` slot row exists; run it before
+  `372-undo.sql`). **Deploy order:** migrate, then the binary (an older binary runs unchanged
+  beside 422). **Applied to throwaway databases only, NOT to any deployed database.**
+- **423**: `external_identifiers` (backlog 16f30831, native-research-structure K9 part 1: the
+  kinds that exist today). A record imported from another system (DOI, ORCID, at-uri, accession,
+  remote EpiGraph id) had no enforced or resolvable external identity, so a re-import duplicated.
+  A record's `properties.external` is an array of `{scheme, id, version?}`; the side table
+  `external_identifiers(record_kind claim|edge|paper, record_id, scheme, external_id, version,
+  record_group_id, is_current)` mirrors it (`record_group_id` is the record's `owner_group_id`,
+  copied as the unique key's scope and named apart so no tier-A census reads it as a tenancy
+  column), kept in step by the definer
+  `epigraph_sync_external_identifiers()` (owned by `epigraph_maintenance`, `search_path =
+  pg_catalog, pg_temp`) on AFTER INSERT / UPDATE OF properties, owner_group_id and the currency
+  column (claims `is_current`, edges `valid_to`) / DELETE of `claims`, `edges` and `papers`, each
+  trigger gated by a WHEN on `properties ? 'external'`. The edges UPDATE trigger has no column
+  list and compares the final row instead: `edges_tenancy` (BEFORE UPDATE OF source_id,
+  target_id) re-stamps `owner_group_id` on a re-point, which an `UPDATE OF owner_group_id`
+  trigger would miss. The partial unique index
+  `external_identifiers_current_key (record_group_id, scheme, external_id) WHERE is_current`
+  holds one current record per identity per owner group, of any kind; a retired record keeps its
+  row as the identity's lineage (a supersession retires first, which frees the identity for the
+  successor). A scheme is lower-cased and must match `^[a-z][a-z0-9+.-]{0,63}$`; an id is
+  trimmed and matched exactly as written (1 to 2048 characters; a DOI's case is significant); a
+  malformed entry is refused 22023, a second current holder 23505 naming the identity and not its
+  holder. Row security ENABLEd and FORCEd: a session reads a crosswalk row only when it can read
+  the record (an EXISTS on the record's table under that table's row security), and writes are
+  the definer's and the maintenance session's only; the application role holds SELECT. The
+  readers: MCP `resolve_external_id` and its twin `GET /api/v1/resolve/external`, and
+  `resolve_claim_id_prefix` gains `kind` (claim, edge, paper) with its twin
+  `GET /api/v1/resolve/prefix`; a record the caller cannot read answers exactly like an unknown
+  id. The repository's `import_claim_conn` gives import semantics (same identity and content: no
+  op; changed content: supersede with lineage; a new identity: insert), under an advisory lock
+  per identity. Not here: the kinds that do not exist yet (questions, observations, runs,
+  research requests, artifacts, bundles), adapters calling the import, edge and paper import, and
+  per-scheme normalisation. Pinned by `epigraph-db/tests/external_identifiers_423.rs` and
+  `epigraph-api/tests/resolve_identifier_routes.rs`. Undo: `docs/runbooks/423-undo.sql` (roll
+  the binary back first; loses only derived rows, re-derivable from `properties.external`).
+  **Deploy notes:** the backfill copies every existing `properties.external` set-based (no
+  no-op UPDATE, so no other trigger fires) and REFUSES the whole migration on one malformed
+  entry (22023, with the count) or one pre-existing conflict (23505). Measure before deploying:
+  `SELECT 'claims', count(*) FROM claims WHERE properties ? 'external' UNION ALL SELECT 'edges',
+  count(*) FROM edges WHERE properties ? 'external' UNION ALL SELECT 'papers', count(*) FROM
+  papers WHERE properties ? 'external';`, and, if any are nonzero, check them against the shape
+  above. `CREATE TRIGGER` holds a SHARE ROW EXCLUSIVE lock on the three tables (writers wait,
+  readers do not) until COMMIT, so the backfill's scan of each table runs under it; the file sets
+  `lock_timeout = '3s'`. **Deploy order:** migrate, then the binary (an older binary runs
+  unchanged beside the table; a 423 binary's resolve tool needs it). **Applied to throwaway
+  databases only, NOT to any deployed database.**
+- **424**: `prompt_frame_conflict` (backlog 510d3fe3). The database runs neither zstd nor BLAKE3,
+  so 388's registration stored the FIRST frame under a prompt-file key forever (`ON CONFLICT
+  (blob_hash) DO NOTHING`, comparing only `raw_size`) and dropped every later frame unseen: a
+  frame of the wrong text withheld that file from every history naming the key, and a later
+  correct registration succeeded without anyone learning it. A byte comparison cannot decide it
+  (zstd frames are not canonical). Adds `epigraph_agent_prompt_stored_frame(blob_hash, content)`
+  (definer, owned by the maintenance role, executable by the identity attestor alone): the stored
+  frame when it differs from the caller's, else NULL; 22023 for a malformed key or NULL frame. The
+  comparison is no access limit (the read returns the frame stored under a key the caller names);
+  that holds while the attestor is a single host with no SELECT on `agent_prompt_snapshots`.
+  Re-states 388's `epigraph_register_agent_identity` (md5 precondition on 388's body, 55000
+  otherwise; signature, result shape, owner and ACL unchanged): a document marked
+  `frames_reconciled: true` (boolean, else 22023) whose frame differs from the stored one is
+  refused `AID11` writing nothing; an unmarked one keeps the stored frame as before and records
+  the conflict as one `agent.identity_prompt_frame_conflict` security event (`success = false`;
+  each file, its key and both frames' SHA-256; in 161's reserved `agent.identity_` family, so only
+  a definer writes one), once per identity, group folder and set of conflicting frames. `AgentIdentityRepository::register` reconciles: a stored
+  frame that does not decode to its key refuses the registration before anything is written; one
+  that does is re-sent byte for byte. Pinned by `epigraph-db/tests/prompt_frame_conflict.rs`.
+  Undo: `docs/runbooks/424-undo.sql` (roll a reconciling binary back first; restores 388's body
+  and drops the read). **Deploy order:** migrate, then the binary (a binary that reconciles needs
+  424; writers that do not reconcile run unchanged on it). **Applied to throwaway databases only,
+  NOT to any deployed database.**
 - **425**: `workflow_runs` (backlog e85a6d5f). A harness outside the host that pins workflow
   generations chained `find_workflow_hierarchical` and `get_workflow_plan` and then reported with
   nothing tying the report to the plan it read. Adds `workflow_runs` (`principal_id uuid NOT NULL`,

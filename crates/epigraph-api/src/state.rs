@@ -880,6 +880,10 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // that migration, on the same precedent. Apply 246 before or with a binary
     // carrying this name.
     "papers",
+    // The provenance ledger (421, backlog 95c3f4fc): given its record's
+    // tenancy columns and FORCEd by that migration, on the same precedent.
+    // Apply 421 before or with a binary carrying this name.
+    "provenance_log",
     // Declared agent scopes (356, backlog d7ee64a6), FORCEd by the migration
     // that creates them, on the same precedent; privileged policies only. Inert
     // on a database below 356 (the count is over relations that exist).
@@ -896,6 +900,11 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // migration that creates them, on the same precedent; each principal reads
     // and writes only its own rows. Inert on a database below 380.
     "submit_idempotency_records",
+    // The external-identity crosswalk (423, backlog 16f30831), FORCEd by the
+    // migration that creates it, on the same precedent; a row is readable when
+    // its record is, and only the sync trigger and maintenance write. Inert on
+    // a database below 423.
+    "external_identifiers",
     // Workflow runs (425, backlog e85a6d5f), FORCEd by the migration that
     // creates them, on the same precedent; each principal reads and writes
     // only its own runs. Inert on a database below 425.
@@ -1388,6 +1397,40 @@ const TENANCY_TRIGGERS_420: &[(&str, &str)] = &[
 /// documented undo (`docs/runbooks/420-undo.sql`) drops it with the table.
 #[cfg(feature = "db")]
 const MIGRATION_420_MARKERS: &[&str] = &["epigraph_claim_embedding_guard"];
+
+/// The tenancy triggers **migration 421** (backlog 95c3f4fc) adds, as
+/// `(relation, trigger)`: the stamp that gives a `provenance_log` row its
+/// record's pair at INSERT (an orphan when the record does not exist), and
+/// the six follow arms that re-stamp a record's rows when the record changes
+/// its pair. A dropped stamp lets a row land with no tenancy (refused by the
+/// NOT NULL columns, loud); a dropped follow arm is the silent case: the
+/// provenance of a narrowed record, patch payloads included, stays readable
+/// to its old readers, and nothing errors.
+///
+/// Required **only when one of [`MIGRATION_421_MARKERS`] exists**, for the
+/// reasons [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_421: &[(&str, &str)] = &[
+    ("provenance_log", "provenance_log_inherit_tenancy"),
+    ("claims", "claims_provenance_log_inherit_tenancy"),
+    ("evidence", "evidence_provenance_log_inherit_tenancy"),
+    (
+        "reasoning_traces",
+        "reasoning_traces_provenance_log_inherit_tenancy",
+    ),
+    ("frames", "frames_provenance_log_inherit_tenancy"),
+    ("edges", "edges_provenance_log_inherit_tenancy"),
+    ("agents", "agents_provenance_log_inherit_tenancy"),
+];
+
+/// The markers that migration 421 has run: the two functions its triggers
+/// use. Any one present means 421 ran; its documented undo
+/// (`docs/runbooks/421-undo.sql`) drops both.
+#[cfg(feature = "db")]
+const MIGRATION_421_MARKERS: &[&str] = &[
+    "epigraph_provenance_log_inherit_tenancy",
+    "epigraph_provenance_log_follow",
+];
 
 impl AppState {
     /// Create new application state with the given configuration (no database)
@@ -2262,6 +2305,9 @@ impl AppState {
     ///   * [`TENANCY_TRIGGERS_420`] is required only once
     ///     [`MIGRATION_420_MARKERS`] — 420's vector-store row guard — is
     ///     present.
+    ///   * [`TENANCY_TRIGGERS_421`] is required only once any of
+    ///     [`MIGRATION_421_MARKERS`] — 421's provenance stamp and follow
+    ///     functions — is present.
     ///
     /// A trigger whose *table* does not exist is not required — 070 and 074
     /// both guard their `CREATE TRIGGER` with `IF EXISTS (… relkind = 'r')`, so
@@ -2314,6 +2360,7 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_363.iter())
                 .chain(TENANCY_TRIGGERS_368.iter())
                 .chain(TENANCY_TRIGGERS_420.iter())
+                .chain(TENANCY_TRIGGERS_421.iter())
                 .map(|(rel, _)| (*rel).to_string())
                 .collect::<Vec<_>>(),
         )
@@ -2328,8 +2375,8 @@ impl AppState {
         // can never fire. `pg_proc`, not `_sqlx_migrations`: the catalog is what
         // the trigger actually lives in, and a hand-edited migrations table
         // would otherwise decide a safety check.
-        // One read for every marker-gated tier (210's, 240's, 363's, 368's
-        // and 420's), so the boot check keeps a single catalog probe.
+        // One read for every marker-gated tier (210's, 240's, 363's, 368's,
+        // 420's and 421's), so the boot check keeps a single catalog probe.
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT p.proname::text FROM pg_proc p \
                JOIN pg_namespace n ON n.oid = p.pronamespace \
@@ -2343,6 +2390,7 @@ impl AppState {
                 .chain(MIGRATION_363_MARKERS.iter().copied())
                 .chain(MIGRATION_368_MARKERS.iter().copied())
                 .chain(MIGRATION_420_MARKERS.iter().copied())
+                .chain(MIGRATION_421_MARKERS.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         )
@@ -2363,6 +2411,9 @@ impl AppState {
         let migration_420_applied = markers
             .iter()
             .any(|m| MIGRATION_420_MARKERS.contains(&m.as_str()));
+        let migration_421_applied = markers
+            .iter()
+            .any(|m| MIGRATION_421_MARKERS.contains(&m.as_str()));
 
         // 074 ran iff `claims_block_widening` is installed. It is created in
         // section 4, ahead of section 5's `DROP DEFAULT`, so this marker cannot
@@ -2387,6 +2438,9 @@ impl AppState {
         }
         if migration_420_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_420);
+        }
+        if migration_421_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_421);
         }
 
         let mut missing: Vec<String> = Vec::new();

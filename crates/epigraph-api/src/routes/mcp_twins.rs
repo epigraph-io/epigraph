@@ -13,6 +13,8 @@
 //! | `GET /api/v1/claims/:id/compare-methods?frame_id=&hypothesis_index=&perspective_id=` | `compare_methods` |
 //! | `POST /api/v1/recall` | `recall` |
 //! | `POST /api/v1/recall/context` | `recall_with_context` |
+//! | `GET /api/v1/resolve/external?scheme=&id=&limit=` | `resolve_external_id` |
+//! | `GET /api/v1/resolve/prefix?prefix=&kind=&limit=` | `resolve_claim_id_prefix` |
 //!
 //! # `/api/v1/recall` is not `/search/semantic`
 //!
@@ -102,6 +104,9 @@ use epigraph_service::claims_read::{
     QueryUndecomposedClaimsParams, UndecomposedClaimResponse, VerifyClaimReport,
 };
 use epigraph_service::errors::{HttpClass, ServiceError};
+use epigraph_service::identifiers::{
+    ExternalIdResolution, PrefixResolution, ResolveExternalIdParams, ResolveIdPrefixParams,
+};
 use epigraph_service::ingest::{
     CheckAlreadyIngestedParams, CheckAlreadyIngestedResponse, StructureSourceParams,
 };
@@ -146,6 +151,10 @@ pub const TWINS: &[(&str, &str)] = &[
     ("POST /api/v1/recall", "recall"),
     // Backlog e4437f4d: recall_with_context, on the core the tool calls.
     ("POST /api/v1/recall/context", "recall_with_context"),
+    // Backlog 16f30831 (K9): identifier resolution, on the cores in
+    // `epigraph_service::identifiers`.
+    ("GET /api/v1/resolve/external", "resolve_external_id"),
+    ("GET /api/v1/resolve/prefix", "resolve_claim_id_prefix"),
 ];
 
 /// The scope every twin requires: its tool's
@@ -241,6 +250,41 @@ pub async fn query_undecomposed_claims(
         .map_err(from_service)?;
     super::finish_scoped_read(read, "query_undecomposed_claims").await?;
     Ok(Json(page))
+}
+
+/// `GET /api/v1/resolve/external`: MCP `resolve_external_id` (backlog
+/// 16f30831). An id naming only records the caller cannot read answers the
+/// same 200 with no match as an id nobody declared.
+pub async fn resolve_external_id(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<Extension<AuthContext>>,
+    Query(params): Query<ResolveExternalIdParams>,
+) -> Result<Json<ExternalIdResolution>, ApiError> {
+    require_claims_read(auth_ctx, "resolve_external_id")?;
+    let mut read = super::open_scoped_read(&state, &viewer, "resolve_external_id").await?;
+    let answer = epigraph_service::identifiers::resolve_external_id_on(&mut read, &viewer, params)
+        .await
+        .map_err(from_service)?;
+    super::finish_scoped_read(read, "resolve_external_id").await?;
+    Ok(Json(answer))
+}
+
+/// `GET /api/v1/resolve/prefix`: MCP `resolve_claim_id_prefix` (backlog
+/// 30d8b667; `kind` since 16f30831).
+pub async fn resolve_id_prefix(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<Extension<AuthContext>>,
+    Query(params): Query<ResolveIdPrefixParams>,
+) -> Result<Json<PrefixResolution>, ApiError> {
+    require_claims_read(auth_ctx, "resolve_claim_id_prefix")?;
+    let mut read = super::open_scoped_read(&state, &viewer, "resolve_claim_id_prefix").await?;
+    let answer = epigraph_service::identifiers::resolve_id_prefix_on(&mut read, &viewer, params)
+        .await
+        .map_err(from_service)?;
+    super::finish_scoped_read(read, "resolve_claim_id_prefix").await?;
+    Ok(Json(answer))
 }
 
 /// `GET /api/v1/claims/:id/verify`: MCP `verify_claim`.

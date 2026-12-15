@@ -3,19 +3,40 @@
 use rmcp::model::*;
 
 use crate::caller_authority::CallerAuthority;
-use crate::errors::{internal_error, invalid_params, McpError};
+use crate::errors::{db_caller_error, internal_error, invalid_params, refused, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::*;
 
 use epigraph_db::EventRepository;
 
+/// The overlap window `ListEventsParams::since`'s description names in words
+/// ("5 minutes"). A schemars description must be a literal, so this pins the
+/// two together: change the window and this stops compiling until the text
+/// is updated.
+const _: () = assert!(
+    epigraph_db::EventCursor::SINCE_OVERLAP_SECS == 300,
+    "update ListEventsParams::since's description to the new overlap window"
+);
+
 /// List events with optional filtering.
 ///
 /// # Tenancy (PR-09)
 ///
-/// Viewer-scoped via `EventRepository::list`: an event whose payload names a
-/// claim the viewer cannot read is absent. The payload is not metadata — it
-/// carries `claim_id`, `agent_id` and `initial_truth`.
+/// Viewer-scoped via `EventRepository::list_query`: an event whose payload
+/// names a claim the viewer cannot read is absent. The payload is not
+/// metadata — it carries `claim_id`, `agent_id` and `initial_truth`.
+///
+/// # Cursor and group filter (backlog 5dbfa597)
+///
+/// Without `since` this is the "recent events" view it always was (the newest
+/// `limit`, newest first). With `since` (and `after_id`) it is the cursor of
+/// `GET /api/v1/events`, through the same codec
+/// (`epigraph_db::EventCursor::from_parts`) and the same SQL: the OLDEST
+/// `limit` events after the cursor, oldest first, plus a `next_cursor` to pass
+/// back, so a consumer can resume after a restart and is served each event
+/// once while it pages. The cursor is not commit-ordered (see
+/// `EventCursor` and the REST route's "Cursor contract"). `group_id` narrows
+/// to events naming a readable claim of one of the caller's groups.
 pub async fn list_events(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -29,20 +50,62 @@ pub async fn list_events(
                 .map_err(|_| invalid_params(format!("Invalid actor_id UUID: {s}")))
         })
         .transpose()?;
+    let group_id = params
+        .group_id
+        .as_ref()
+        .map(|s| {
+            uuid::Uuid::parse_str(s)
+                .map_err(|_| invalid_params(format!("Invalid group_id UUID: {s}")))
+        })
+        .transpose()?;
+    let since = params
+        .since
+        .as_ref()
+        .map(|s| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .map_err(|_| invalid_params(format!("Invalid since timestamp (RFC 3339): {s}")))
+        })
+        .transpose()?;
+    let after_id = params
+        .after_id
+        .as_ref()
+        .map(|s| {
+            uuid::Uuid::parse_str(s)
+                .map_err(|_| invalid_params(format!("Invalid after_id UUID: {s}")))
+        })
+        .transpose()?;
+    let cursor = epigraph_db::EventCursor::from_parts(since, after_id).map_err(invalid_params)?;
 
-    let limit = params.limit.unwrap_or(50).min(500);
+    let limit = params.limit.unwrap_or(50).clamp(1, 500);
 
     let mut read = server.read_as(viewer, "list_events").await?;
-    let events = EventRepository::list(
+    let events = EventRepository::list_query(
         &mut *read,
         viewer,
-        params.event_type.as_deref(),
-        actor_id,
-        None, // no cursor: MCP `list_events` is a "recent events" view
-        limit,
+        &epigraph_db::EventQuery {
+            event_type: params.event_type.as_deref(),
+            actor_id,
+            group_id,
+            cursor,
+            limit,
+        },
     )
     .await
-    .map_err(internal_error)?;
+    .map_err(|e| match e {
+        // A group the caller is not in: the repo's designed refusal, as a
+        // caller error with its own text.
+        epigraph_db::DbError::Refused { kind, message } => refused(kind, message),
+        other => db_caller_error(other),
+    })?;
+
+    // Under a cursor the page is oldest first, so its last event is where the
+    // next page starts; an empty page leaves the cursor where it was.
+    let next_cursor = cursor.map(|c| {
+        events
+            .last()
+            .map_or(c, |e| epigraph_db::EventCursor::after(e.created_at, e.id))
+    });
 
     let results: Vec<serde_json::Value> = events
         .into_iter()
@@ -62,6 +125,7 @@ pub async fn list_events(
         serde_json::json!({
             "events": results,
             "total": results.len(),
+            "next_cursor": next_cursor,
         })
         .to_string(),
     )]))

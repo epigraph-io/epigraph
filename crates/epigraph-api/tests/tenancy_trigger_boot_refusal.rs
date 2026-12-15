@@ -44,6 +44,16 @@ async fn a_database_at_head_boots(pool: PgPool) {
 /// database below 354 that holds harvester rows, see 354's header.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_below_354_boots(pool: PgPool) {
+    // 421's `agents` follow trigger names 405's `scope_group_id`, which 405's
+    // undo drops, so 421's undo runs first (its runbook's ORDER note).
+    let undo_421 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/421-undo.sql"),
+    )
+    .expect("421-undo.sql");
+    sqlx::raw_sql(&undo_421)
+        .execute(&pool)
+        .await
+        .expect("the 421 undo applies at head");
     // 420 re-states 405's propagation (the vector store in its derived
     // list), whose body 405's undo checks, so its undo runs first.
     let undo_420 = std::fs::read_to_string(
@@ -379,5 +389,48 @@ async fn a_database_with_420_undone_still_boots(pool: PgPool) {
     assert!(
         state.assert_tenancy_triggers_armed().await.is_ok(),
         "420's triggers must be required only where 420's guard says 420 ran"
+    );
+}
+
+// ── migration 421: the provenance ledger's tenancy triggers ───────────────
+//
+// A dropped follow arm errors nowhere: the provenance of a narrowed record,
+// patch payloads included, stays readable to the record's old readers.
+
+/// Dropped, with 421's functions still installed: refused, and named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dropped_421_follow_trigger_is_refused(pool: PgPool) {
+    sqlx::query("DROP TRIGGER claims_provenance_log_inherit_tenancy ON public.claims")
+        .execute(&pool)
+        .await
+        .expect("drop the 421 claims follow trigger");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    let msg = state
+        .assert_tenancy_triggers_armed()
+        .await
+        .expect_err("a database at 421 without its claims follow trigger must not serve")
+        .to_string();
+    assert!(
+        msg.contains("claims.claims_provenance_log_inherit_tenancy"),
+        "the refusal must name claims.claims_provenance_log_inherit_tenancy; got: {msg}"
+    );
+}
+
+/// The discriminator: a database with 421 undone by its documented runbook is
+/// behind, not broken, and boots.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_database_with_421_undone_still_boots(pool: PgPool) {
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/421-undo.sql"),
+    )
+    .expect("421-undo.sql");
+    sqlx::raw_sql(&undo)
+        .execute(&pool)
+        .await
+        .expect("run 421's undo");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    assert!(
+        state.assert_tenancy_triggers_armed().await.is_ok(),
+        "421's triggers must be required only where 421's functions say 421 ran"
     );
 }

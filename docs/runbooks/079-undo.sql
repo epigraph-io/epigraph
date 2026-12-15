@@ -172,6 +172,12 @@ DECLARE t text;
           -- ---- per-space claim vectors (420) -----------------------------
           -- FORCEd by 420 at creation, same precedent and reason.
           'claim_embeddings',
+          -- ---- the provenance ledger (421) -------------------------------
+          -- FORCEd by 421 with its tenancy columns, same precedent and reason.
+          'provenance_log',
+          -- ---- external-identity crosswalk (423) -------------------------
+          -- FORCEd by 423 at creation, same precedent and reason.
+          'external_identifiers',
           -- ---- workflow runs (425) ---------------------------------------
           -- FORCEd by 425 at creation, same precedent and reason.
           'workflow_runs'];

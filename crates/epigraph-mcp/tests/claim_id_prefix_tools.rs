@@ -105,6 +105,7 @@ async fn resolve(
         &viewer,
         ResolveClaimIdPrefixParams {
             prefix: prefix.to_string(),
+            kind: None,
             limit,
         },
     )

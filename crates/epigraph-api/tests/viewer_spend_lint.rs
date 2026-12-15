@@ -283,8 +283,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // a transaction STAMPED from it, and writes the stamped principal's own
     // row, so the viewer is spent on the stamp. untenanted: the agent row
     // (`get_by_id`) and the pre-existing profile-column write (`update`, on the
-    // pool, self or `claims:admin` as before; spec section 15.R8);
-    // `record_provenance` is the request's own audit row. After review
+    // pool, self or `claims:admin` as before; spec section 15.R8). Its
+    // `record_provenance` audit row spends the viewer on its own stamped
+    // transaction (backlog 95c3f4fc). After review
     // (correctness#7) the response is redacted by the stamped disclosure on
     // `read_as(viewer)`, as `get_agent`'s.
     (
@@ -295,7 +296,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "AgentRepository::get_by_id",
             "AgentRepository::set_profile_visibility_conn",
             "AgentRepository::update",
-            "provenance::record_provenance",
         ],
     ),
     // untenanted, as `get_agent`: `get_by_public_key` (backlog 8946be59) reads
@@ -509,14 +509,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // gated (`write_target_of`, viewed) then write, on one transaction stamped
     // from the caller's viewer (backlog a2d3e945): the two `_conn` updates and
     // the properties UPDATE run on that stamp, which `claims_tenancy`'s WITH
-    // CHECK decides; provenance stays on the pool, as `create_claim`'s does.
+    // CHECK decides; provenance on its own caller-stamped transaction since
+    // backlog 95c3f4fc (`record_provenance`), as `create_claim`'s.
     (
         "claims.rs",
         "update_claim",
         &[
             "ClaimRepository::update_trace_id_conn",
             "ClaimRepository::update_truth_value_conn",
-            "provenance::record_provenance",
             "sqlx::query(UPDATE).execute",
         ],
     ),
@@ -697,17 +697,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     (
         "crud.rs",
         "assign_claim_to_frame",
-        &[
-            "FrameRepository::assign_claim",
-            "provenance::record_provenance",
-        ],
+        &["FrameRepository::assign_claim"],
     ),
     // stamped / write (backlog 73d4f7ff): the claim's viewer-spliced
     // pre-read, the author-key read (agents are untenanted), the evidence with
     // its `supports` edge and the best-effort `DERIVED_FROM` edge run on ONE
     // `AppState::write_as` transaction, so the database decides the
     // evidence's owner (migration 114) and refuses what the caller may not
-    // attach. Provenance is the audit-trail append.
+    // attach. Provenance is the audit-trail append, on its own transaction
+    // stamped from the viewer (backlog 95c3f4fc).
     (
         "crud.rs",
         "create_evidence",
@@ -715,21 +713,20 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "AgentRepository::get_by_id",
             "EvidenceRepository::create",
             "belief::create_edge_under_savepoint",
-            "provenance::record_provenance",
         ],
     ),
     // stamped / write (backlog f64cf9c6): the author is the caller; the
     // claim's viewer-spliced pre-read, the trace and its best-effort edge run
     // on ONE `AppState::write_as` transaction, so the database decides the
     // trace's owner (`reasoning_traces_attach_writer`) and refuses what the
-    // caller may not write. Provenance is the audit-trail append.
+    // caller may not write. Provenance is the audit-trail append, on its own
+    // transaction stamped from the viewer (backlog 95c3f4fc).
     (
         "crud.rs",
         "create_reasoning_trace",
         &[
             "ReasoningTraceRepository::create",
             "belief::create_edge_under_savepoint",
-            "provenance::record_provenance",
         ],
     ),
     // untenanted: claim_themes; the centroid is computed from viewer-filtered
@@ -756,22 +753,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "sqlx::query(SELECT).fetch_optional",
         ],
     ),
-    // write: the viewer gates the update itself.
-    (
-        "crud.rs",
-        "update_evidence",
-        &["provenance::record_provenance"],
-    ),
+    // `update_evidence` is gone from this table: the viewer gates the update
+    // itself, and since backlog 95c3f4fc its provenance row is written on a
+    // transaction stamped from that viewer (`record_provenance`).
     // gated: as assign_claim_to_frame (the claim is read through the viewer
     // before the frame is found or created and the binding written).
     (
         "crud.rs",
         "upsert_cluster",
-        &[
-            "FrameRepository::assign_claim",
-            "FrameRepository::create",
-            "provenance::record_provenance",
-        ],
+        &["FrameRepository::assign_claim", "FrameRepository::create"],
     ),
     // stamped: `edges` id projections for a claim already read through the
     // viewer (see viewer_route_table_lint.rs's note on this handler).
@@ -810,7 +800,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "entity_exists",
             "is_valid_entity_type",
             "is_valid_entity_type",
-            "provenance::record_provenance",
             "valid_entity_type_names",
             "valid_entity_type_names",
         ],
@@ -833,7 +822,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::retract_by_id",
             "EdgeRepository::withdraw_edge_bbas_conn",
             "EventRepository::publish_or_log_conn",
-            "provenance::record_provenance",
         ],
     ),
     // stamped: the claim edge naming an evidence row already read through
@@ -854,7 +842,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::withdraw_edge_bbas_conn",
             "EventRepository::publish_or_log_conn",
             "EventRepository::publish_or_log_conn",
-            "provenance::record_provenance",
         ],
     ),
     // gated (both claims through the viewer) then write.
@@ -864,7 +851,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_signed_conn",
-            "provenance::record_provenance",
         ],
     ),
     // gated (`require_writable_targets`) then write.
@@ -916,7 +902,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // an untenanted read (experiment_results) and writes against it, all on ONE
     // stamped transaction, so the edges and the BBA, which take the
     // hypothesis's tenancy, are checked against the caller's writable set. The
-    // hypothesis id is the gate's answer, not a second `experiments` read.
+    // hypothesis id is the gate's answer, not a second `experiments` read. The
+    // BBA is stored in the result's analysis slot (`store_in_slot`, migration
+    // 422) on that same transaction.
     (
         "experiment_loop.rs",
         "analyze_result",
@@ -928,7 +916,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ExperimentRepository::update_status",
             "ExperimentResultRepository::get",
             "ExperimentResultRepository::update_status",
-            "MassFunctionRepository::store",
+            "MassFunctionRepository::store_in_slot",
             "sqlx::query_as(INSERT).fetch_one",
         ],
     ),
@@ -1164,20 +1152,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // gated: the status re-check calls `hypothesis_status` with a scoped copy
     // of the caller's own viewer (`detach_scoped`), then writes on ONE
     // transaction stamped with that viewer (`write_as`, backlog b9c4e809), so
-    // row security decides every statement below; the two SELECTs are frames
-    // by name. The factor move (migration 345, backlog 9a9d6850) is a
-    // definer that reads that stamp: it refuses a session that does not write
-    // the promoted claim.
+    // row security decides every statement below; the SELECT is the target
+    // frame by name. The factor move (migration 345, backlog 9a9d6850) and the BBA
+    // move (migration 422, backlog 4146768d) are definers that read that
+    // stamp: each refuses a session that does not write the promoted claim.
     (
         "hypothesis.rs",
         "promote_hypothesis",
         &[
             "FactorRepository::promote_hypothesis_factors",
-            "MassFunctionRepository::copy_to_frame",
+            "MassFunctionRepository::promote_hypothesis_bbas",
             "hypothesis_status",
             "sqlx::query(INSERT).execute",
             "sqlx::query(UPDATE).execute",
-            "sqlx::query_as(SELECT).fetch_one",
             "sqlx::query_as(SELECT).fetch_one",
         ],
     ),
@@ -1529,7 +1516,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PersonTeamGroupRepository::my_invitations_conn",
         ],
     ),
-    // gated (`write_target_of`) then write.
+    // gated (`write_target_of`) then write. Its provenance row is on a second
+    // caller-stamped transaction since backlog 95c3f4fc (the `db_pool.begin`
+    // is gone): migration 421 gives the row the claim's pair.
     (
         "versioning.rs",
         "mark_duplicate",
@@ -1537,7 +1526,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::mark_duplicate_act_attributed_conn",
             "ProvenanceRepository::append_conn",
             "admin_session_or_deferral",
-            "db_pool.begin",
         ],
     ),
     // gated (`write_target_of`, both claims) then write: the retraction act
@@ -1753,7 +1741,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_signed_conn",
             "Viewer::resolve",
             "db_pool.acquire",
-            "provenance::record_provenance",
             "sqlx::query(UPDATE).execute",
             "sqlx::query(UPDATE).execute",
         ],

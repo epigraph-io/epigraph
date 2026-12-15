@@ -2906,6 +2906,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // caller writes the claim (checked first), so the status read still sees
     // it, and a frame the caller cannot read answers BPF03 (closed).
     ("epigraph_promote_hypothesis_factors", 345),
+    // 422 (backlog 4146768d), a promoted hypothesis's BBA move from
+    // `hypothesis_assessment` to `research_validity` (an UPDATE of
+    // `frame_id` in place, rows other agents own included). Its reads and
+    // its UPDATE of the FORCEd `mass_functions` pass row security through the
+    // owner's definer arm; under a non-member owner without it every row is
+    // filtered and a promotion silently leaves the BBAs behind. Under an
+    // owner without UPDATE on `mass_functions` every promotion is refused
+    // 42501 (loud).
+    ("epigraph_promote_hypothesis_bbas", 422),
     // 346, 077's group-admin predicate re-bodied over 236's bound
     // `epigraph_live_memberships(principal)`. It is the WITH CHECK of 077's
     // `group_memberships_tenancy` and an arm of the privatization plan
@@ -3153,6 +3162,42 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_claim_embedding_guard", 420),
     ("epigraph_retired_claim_has_no_embeddings", 420),
     ("epigraph_sealed_claim_has_no_embeddings", 420),
+    // 421 (backlog 95c3f4fc), a provenance row's tenancy. The record lookup
+    // reads the FORCEd `claims`, `evidence`, `reasoning_traces`, `frames`,
+    // `edges` and `agents` through `epigraph_definer_bypass()` (the owner).
+    // Under a non-member owner it does not find a record the writing session
+    // cannot read, so the stamp classifies that row an orphan and the INSERT
+    // policy refuses it: fail CLOSED (the route logs a warning and records
+    // nothing). The stamp calls the lookup, whose EXECUTE is revoked from
+    // PUBLIC, so under an owner without it every provenance INSERT is refused
+    // 42501 (loud). The follow re-stamps a re-tenanted record's rows, admitted
+    // by `provenance_log_maintenance_update`; under a non-member owner it
+    // matches no row and raises nothing: fail OPEN (quiet), the narrowed
+    // record's provenance keeps the old pair and stays readable to its old
+    // readers. Only the operator CLIs' `tables::RunsFollow` check notices.
+    ("epigraph_provenance_record_tenancy", 421),
+    ("epigraph_provenance_log_inherit_tenancy", 421),
+    ("epigraph_provenance_log_follow", 421),
+    // 423 (backlog 16f30831), the external-identity crosswalk's sync trigger
+    // on `claims`, `edges` and `papers`. It DELETEs and INSERTs rows of the
+    // FORCEd `external_identifiers`, whose only write policy admits
+    // `epigraph_bypass()` or `epigraph_definer_bypass()` (the owner). Under a
+    // non-member owner, or one without INSERT on the table, every write of a
+    // record that declares `properties.external` (an import, a supersession
+    // of such a record) is refused 42501: fail CLOSED (loud). Its DELETE
+    // matches no row and raises nothing, so a record deleted under such an
+    // owner leaves its crosswalk rows behind (quiet). They keep the
+    // identity's key in that owner group, so once the owner is corrected a
+    // new import of it is refused 23505 until they are removed.
+    ("epigraph_sync_external_identifiers", 423),
+    // 424 (backlog 510d3fe3), the attestor's read of the prompt frame stored
+    // under a key it names. It reads the FORCEd `agent_prompt_blobs` through
+    // `epigraph_definer_bypass()` (the owner). Under a non-member owner it
+    // sees no blob and answers NULL, so the repository writer sends its own
+    // frame marked `frames_reconciled` and the registration refuses AID11 on
+    // every key that already holds a different frame: fail CLOSED (loud), but
+    // with a misleading "read it again" reason, which this entry reports.
+    ("epigraph_agent_prompt_stored_frame", 424),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4684,6 +4729,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_promote_hypothesis_factors(uuid)",
         true,
     ),
+    // 422: the hypothesis promote route calls it on the request DSN in the
+    // promotion's transaction; without the grant every promotion is 42501
+    // (answered 403 after the status write, and rolled back).
+    (
+        "epigraph_promote_hypothesis_bbas",
+        "public.epigraph_promote_hypothesis_bbas(uuid)",
+        true,
+    ),
     // 267: every edge withdrawal on the application role
     // (`EdgeRepository::withdraw_edge_bbas_conn`) asks it first, so a
     // missing grant is 42501 on every edge retract, delete and rewire.
@@ -4712,6 +4765,15 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_role_owner_may_run",
         "public.epigraph_role_owner_may_run(uuid, uuid)",
+        false,
+    ),
+    // 424: the identity attestor's read only (the host's registration
+    // login); the application role never asks it. An app grant would let a
+    // request DSN turn any prompt-file key into its stored frame, around the
+    // group scoping of the prompt-history reads.
+    (
+        "epigraph_agent_prompt_stored_frame",
+        "public.epigraph_agent_prompt_stored_frame(bytea, bytea)",
         false,
     ),
     // 362: the write-scope re-provision verbs are maintenance-only. An app
@@ -4934,6 +4996,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_mint_edge_factor",
         "public.epigraph_mint_edge_factor(public.edges)",
+        false,
+    ),
+    // 421: a provenance row's record lookup, called only from 421's stamp
+    // (EXECUTE revoked from PUBLIC); an app grant would let the request DSN
+    // read the pair of any record it can name, private or not.
+    (
+        "epigraph_provenance_record_tenancy",
+        "public.epigraph_provenance_record_tenancy(text, uuid)",
         false,
     ),
 ];
@@ -6875,6 +6945,11 @@ mod definer_register_tests {
         "epigraph_claim_embedding_guard",
         "epigraph_retired_claim_has_no_embeddings",
         "epigraph_sealed_claim_has_no_embeddings",
+        // 421: the provenance row's tenancy stamp and its per-kind follow.
+        "epigraph_provenance_log_inherit_tenancy",
+        "epigraph_provenance_log_follow",
+        // 423: the external-identity crosswalk's sync trigger.
+        "epigraph_sync_external_identifiers",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

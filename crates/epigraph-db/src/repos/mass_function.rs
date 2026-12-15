@@ -718,6 +718,13 @@ pub enum BbaSlot {
     /// An owner's one `/claims/:id/assess` row
     /// ([`assessment_slot_perspective`] of the owner).
     Assessment(Uuid),
+    /// What an analysis of the experiment RESULT with this id
+    /// (`experiment_results.id`) concludes on a hypothesis: the experiment
+    /// loop's error-derived BBA (migration 422, backlog 4146768d). One row per
+    /// (agent, result): analyses of different results by one agent all reach
+    /// the fold instead of replacing each other, and a re-analysis of the
+    /// same result replaces its row instead of being counted twice.
+    Analysis(Uuid),
 }
 
 impl BbaSlot {
@@ -728,6 +735,7 @@ impl BbaSlot {
             Self::Edge(_) => "edge",
             Self::Evidence(_) => "evidence",
             Self::Assessment(_) => "assessment",
+            Self::Analysis(_) => "analysis",
         }
     }
 
@@ -735,12 +743,12 @@ impl BbaSlot {
     #[must_use]
     pub const fn id(self) -> Uuid {
         match self {
-            Self::Edge(id) | Self::Evidence(id) | Self::Assessment(id) => id,
+            Self::Edge(id) | Self::Evidence(id) | Self::Assessment(id) | Self::Analysis(id) => id,
         }
     }
 
     /// The slot two stored columns name; `None` when either is NULL or the
-    /// kind is not one of the three (`dedup_moved`, migration 372, is not: see
+    /// kind is not one of the four (`dedup_moved`, migration 372, is not: see
     /// [`MassFunctionRow::slot`]).
     #[must_use]
     pub fn from_columns(kind: Option<&str>, id: Option<Uuid>) -> Option<Self> {
@@ -748,6 +756,7 @@ impl BbaSlot {
             ("edge", id) => Some(Self::Edge(id)),
             ("evidence", id) => Some(Self::Evidence(id)),
             ("assessment", id) => Some(Self::Assessment(id)),
+            ("analysis", id) => Some(Self::Analysis(id)),
             _ => None,
         }
     }
@@ -891,6 +900,36 @@ impl MassFunctionRepository {
             row.evidence_id,
         )
         .await
+    }
+
+    /// MOVE every BBA of a promoted hypothesis from `hypothesis_assessment`
+    /// to `research_validity`, on the caller's connection (the promotion's
+    /// transaction), and return how many rows moved (backlog 4146768d).
+    ///
+    /// Runs migration 422's `epigraph_promote_hypothesis_bbas` definer, the
+    /// BBA twin of 345's factor move: each row's `frame_id` is updated in
+    /// place, so every row keeps its id, owner group, author, slot and
+    /// retraction state, including the rows another agent owns that the
+    /// promoting session could not write itself. It refuses unless the
+    /// session writes the claim (BPB01, 42501) and the claim's
+    /// `hypothesis_status` is already `promoted` (BPB02, 55000), so write the
+    /// status first; and it refuses (BPB04, 23505) rather than merge a row
+    /// whose key `research_validity` already holds. Nothing moves on a
+    /// refusal.
+    ///
+    /// # Errors
+    /// `DbError` when the definer refuses or the statement fails.
+    pub async fn promote_hypothesis_bbas(
+        conn: &mut sqlx::PgConnection,
+        claim_id: Uuid,
+    ) -> Result<i64, DbError> {
+        sqlx::query_scalar::<_, i64>("SELECT public.epigraph_promote_hypothesis_bbas($1)")
+            .bind(claim_id)
+            .fetch_one(&mut *conn)
+            .await
+            // BPB04: a designed refusal of state, answered with its own text
+            // rather than an anonymous duplicate (the registry's `Bpb` family).
+            .map_err(|e| DbError::from_definer(e, crate::refusal_codes::Family::Bpb))
     }
 
     /// Store a mass function with an optional perspective association
@@ -1645,6 +1684,43 @@ impl MassFunctionRepository {
         let exists: bool = vq.fetch_one(executor).await?;
 
         Ok(exists)
+    }
+
+    /// The frame an edge's BBA on `claim_id` already sits on (any row keyed
+    /// on the edge's slot, retracted included), or `None` when the edge has
+    /// never been wired onto that claim.
+    ///
+    /// A re-wire stays on this frame (backlog 4146768d): the frame is part of
+    /// the upsert key, so re-wiring an edge wired onto `binary_truth` before
+    /// hypothesis edge BBAs moved to the status frame would otherwise add a
+    /// second row for the same edge on the hypothesis's frame, and every
+    /// cross-frame fold would read that edge twice. A retracted row holds its
+    /// key, so its frame is the frame a re-wire must ask about.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn edge_slot_frame<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        edge_id: Uuid,
+    ) -> Result<Option<Uuid>, DbError> {
+        let sql = viewer.splice(
+            r#"
+            SELECT frame_id FROM mass_functions
+             WHERE claim_id = $1 AND slot_kind = 'edge' AND slot_id = $2
+               /* {VISIBILITY:mass_functions} */
+             ORDER BY created_at ASC, id ASC
+             LIMIT 1
+            "#,
+            3,
+        );
+        let mut vq = sqlx::query_scalar(&sql).bind(claim_id).bind(edge_id);
+        if let Some(g) = viewer.group_bind() {
+            vq = vq.bind(g);
+        }
+        Ok(vq.fetch_optional(executor).await?)
     }
 
     /// The id of a RETRACTED row holding the upsert key `(claim_id, frame_id,

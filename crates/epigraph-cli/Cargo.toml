@@ -36,6 +36,19 @@ name = "cache_owner_audit"
 path = "tests/cache_owner_audit.rs"
 required-features = ["db"]
 
+# Backlog 4146768d: the read-only census of hypotheses whose belief is not one
+# fold on their status frame. One READ ONLY transaction on the maintenance
+# connection; writes its findings to --out only.
+[[bin]]
+name = "hypothesis_fold_census"
+path = "src/bin/hypothesis_fold_census.rs"
+required-features = ["db"]
+
+[[test]]
+name = "hypothesis_fold_census"
+path = "tests/hypothesis_fold_census.rs"
+required-features = ["db"]
+
 # Backlog fe1cdcdf: `analyze_graph`'s role-aware claim load.
 [[test]]
 name = "analyze_graph_roles"

@@ -440,27 +440,23 @@ pub async fn cascade_after_dedup(
     // deciding `canonical` is unbacked here would also vacate the very
     // interval phase 2 is about to read.
     match conn.begin().await {
-        Ok(mut sp) => {
-            match recompute_claim_belief_on_frame(&mut sp, viewer, canonical_id, frame_id).await {
-                Ok(_) => {
-                    if let Err(e) = sp.commit().await {
-                        report.note_error(
-                            &format!("release savepoint for canonical {canonical_id}"),
-                            e,
-                        );
-                    }
-                }
-                Err(e) => {
-                    let _ = sp.rollback().await;
+        Ok(mut sp) => match refold_repair_target(&mut sp, viewer, frame_id, canonical_id).await {
+            Ok(_) => {
+                if let Err(e) = sp.commit().await {
                     report.note_error(
-                        &format!(
-                            "pre-refresh canonical {canonical_id} before re-deriving its edges"
-                        ),
+                        &format!("release savepoint for canonical {canonical_id}"),
                         e,
                     );
                 }
             }
-        }
+            Err(e) => {
+                let _ = sp.rollback().await;
+                report.note_error(
+                    &format!("pre-refresh canonical {canonical_id} before re-deriving its edges"),
+                    e,
+                );
+            }
+        },
         Err(e) => report.note_error("savepoint for the canonical pre-refresh", e),
     }
 
@@ -638,11 +634,25 @@ async fn invalidate_and_rewire(
         let key_held = if kept == 0 {
             false
         } else {
+            // The frame the edge's rows on the target sit on: a hypothesis
+            // target's are on its status frame (backlog 4146768d).
+            let key_frame = match MassFunctionRepository::edge_slot_frame(
+                &mut *sp, viewer, *target_id, *edge_id,
+            )
+            .await
+            {
+                Ok(held) => held.unwrap_or(frame_id),
+                Err(e) => {
+                    report.note_error(&format!("look up the frame of edge {edge_id}'s BBA"), e);
+                    let _ = sp.rollback().await;
+                    continue;
+                }
+            };
             match MassFunctionRepository::retracted_row_at_key(
                 &mut *sp,
                 viewer,
                 *target_id,
-                frame_id,
+                key_frame,
                 Some(source_agent_id),
                 None,
                 Some(epigraph_db::BbaSlot::Edge(*edge_id)),
@@ -996,24 +1006,64 @@ async fn repair_one(
         .begin()
         .await
         .map_err(|e| format!("savepoint for the repair probe: {e}"))?;
-    let outcome =
-        match recompute_claim_belief_on_frame(&mut probe, viewer, target_id, frame_id).await {
-            Ok(true) => Ok(()),
-            Ok(false) => match bbas_left_for_cache(&mut probe, viewer, target_id).await {
-                Ok(false) => match claim_holds_belief_cache(&mut probe, target_id).await {
-                    Ok(true) => vacate_unbacked(&mut probe, viewer, target_id)
-                        .await
-                        .map(|_| ()),
-                    Ok(false) => Ok(()),
-                    Err(e) => Err(format!("read the cache of {target_id}: {e}")),
-                },
-                Ok(true) => Ok(()),
-                Err(e) => Err(format!("check surviving BBAs: {e}")),
+    let outcome = match refold_repair_target(&mut probe, viewer, frame_id, target_id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => match bbas_left_for_cache(&mut probe, viewer, target_id).await {
+            Ok(false) => match claim_holds_belief_cache(&mut probe, target_id).await {
+                Ok(true) => vacate_unbacked(&mut probe, viewer, target_id)
+                    .await
+                    .map(|_| ()),
+                Ok(false) => Ok(()),
+                Err(e) => Err(format!("read the cache of {target_id}: {e}")),
             },
-            Err(e) => Err(format!("recompute: {e}")),
-        };
+            Ok(true) => Ok(()),
+            Err(e) => Err(format!("check surviving BBAs: {e}")),
+        },
+        Err(e) => Err(format!("recompute: {e}")),
+    };
     let _ = probe.rollback().await;
     outcome
+}
+
+/// Refold `target_id`'s cache for a repair, on the frame its edge BBAs sit on.
+///
+/// A HYPOTHESIS files its edge BBAs on its status frame (backlog 4146768d,
+/// [`crate::promotion::hypothesis_filing_frame`]), so that is the frame its
+/// repair refolds first; refolding only the `binary_truth` frame the cascade
+/// was handed would answer `Ok(false)` for a hypothesis with no rows there and
+/// leave its cache holding a withdrawn input's influence. When that refold
+/// writes nothing and the handed frame is another one, the handed frame is
+/// refolded next, so a hypothesis whose cache a legacy `binary_truth` row
+/// still owns is repaired exactly as before. Every other claim refolds only
+/// the handed frame. The probe ([`repair_one`]), the write
+/// ([`repair_targets`]) and the dedup pre-refresh all go through here, so they
+/// agree on the frame.
+///
+/// Returns whether a cache was written (as [`recompute_claim_belief_on_frame`]).
+async fn refold_repair_target(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    target_id: Uuid,
+) -> Result<bool, String> {
+    // No status frame to file on (it is missing, or not binary) means the
+    // edge wire filed nothing there either: repair the handed frame alone.
+    let filing =
+        match crate::promotion::hypothesis_filing_frame(&mut *conn, viewer, target_id).await {
+            Ok(row) => row,
+            Err(
+                epigraph_db::DbError::NotFound { .. } | epigraph_db::DbError::InvalidData { .. },
+            ) => None,
+            Err(e) => return Err(format!("hypothesis filing frame of {target_id}: {e}")),
+        };
+    if let Some(row) = filing {
+        if row.id != frame_id
+            && recompute_claim_belief_on_frame(&mut *conn, viewer, target_id, row.id).await?
+        {
+            return Ok(true);
+        }
+    }
+    recompute_claim_belief_on_frame(&mut *conn, viewer, target_id, frame_id).await
 }
 
 /// Recompute each target, or mark it unbacked when nothing survives, recording
@@ -1056,7 +1106,7 @@ async fn repair_targets(
                 return;
             }
         };
-        let ok = match recompute_claim_belief_on_frame(&mut sp, viewer, target_id, frame_id).await {
+        let ok = match refold_repair_target(&mut sp, viewer, frame_id, target_id).await {
             Ok(true) => {
                 report.targets.push(target_id);
                 report.recomputed.push(target_id);

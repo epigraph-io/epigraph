@@ -223,6 +223,11 @@ impl ExperimentRepository {
     /// `research_validity`, so the promotion MOVES the evidence rather than
     /// duplicating it (backlog 846b808e).
     ///
+    /// No promotion path calls this since migration 422 (backlog 4146768d):
+    /// both promotions move every row in place through
+    /// `MassFunctionRepository::promote_hypothesis_bbas`. It is kept for its
+    /// retraction-guard test and for an operator undo.
+    ///
     /// Both frames are 2-hypothesis frames, so a copy left beside its source
     /// was read twice by `MassFunctionRepository::get_for_claim_binary_frames`
     /// and, when the row carries no `evidence_id` (the `error_derived` BBA),

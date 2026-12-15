@@ -16,8 +16,9 @@
 //! every route handler that records an event writes it there (backlog
 //! 8fcc36a0). Each event receives a monotonically increasing `graph_version`,
 //! which orders [`graph_snapshot`]. Incremental synchronisation through
-//! `GET /api/v1/events` is by the `(since, after_id)` cursor instead, and that
-//! cursor is NOT commit-ordered: see [`list_events`] for the contract.
+//! `GET /api/v1/events` (and MCP `list_events`) is by the `(since, after_id)`
+//! cursor instead, and that cursor is NOT commit-ordered: see [`list_events`]
+//! for the contract.
 //!
 //! Without `db` there is no table, and the in-memory `EventStore` (a
 //! module-level `OnceLock`) is the log. It is compiled ONLY under `not(db)`:
@@ -191,6 +192,11 @@ pub struct EventFilter {
     pub after_id: Option<Uuid>,
     /// Only return events of this type
     pub event_type: Option<String>,
+    /// Only return events whose payload names a claim owned by this group that
+    /// the caller can read (backlog 5dbfa597). Must be one of the caller's
+    /// groups (403 otherwise); needs the `db` build (400 without it, which has
+    /// no groups).
+    pub group_id: Option<Uuid>,
     /// Maximum number of events to return (default 100, max 1000)
     pub limit: Option<usize>,
     /// Number of events to skip for pagination
@@ -223,6 +229,40 @@ pub struct EventListResponse {
     /// is capped by the route's overfetch, so it is NOT a count of every
     /// matching event (see [`list_events`], "Cursor contract").
     pub total: usize,
+    /// Under a cursor (`since` given): where the next page starts, the strict
+    /// cursor at the last event served, or the request's own cursor when the
+    /// page is empty. Pass it back as `since` and `after_id`. `None` without a
+    /// cursor (the newest-first view has no "next"). The same shape MCP
+    /// `list_events` returns (`epigraph_db::EventCursor`).
+    #[serde(default)]
+    pub next_cursor: Option<EventListCursor>,
+}
+
+/// The cursor a [`EventListResponse`] hands back: `{since, after_id}`, the
+/// wire form of `epigraph_db::EventCursor` (backlog 5dbfa597). Not opaque, so
+/// a consumer can re-read [`EVENTS_SINCE_OVERLAP_SECS`] behind `since`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventListCursor {
+    pub since: DateTime<Utc>,
+    pub after_id: Option<Uuid>,
+}
+
+impl EventListCursor {
+    /// The cursor after the last event of `page`, or the request's cursor
+    /// (`since`, `after_id`) when the page is empty; `None` without `since`.
+    fn next(filter: &EventFilter, page: &[GraphEvent]) -> Option<Self> {
+        let since = filter.since?;
+        Some(page.last().map_or(
+            Self {
+                since,
+                after_id: filter.after_id,
+            },
+            |e| Self {
+                since: e.created_at,
+                after_id: Some(e.id),
+            },
+        ))
+    }
 }
 
 /// Request body for `POST /api/v1/events`.
@@ -268,6 +308,10 @@ const MAX_PAYLOAD_SIZE: usize = 65_536;
 /// commit-ordered cursor; the trigger for replacing it is in [`list_events`].
 pub const EVENTS_SINCE_OVERLAP_SECS: u64 = 300;
 
+// MCP `list_events` names the same window (`epigraph_db::EventCursor`).
+#[cfg(feature = "db")]
+const _: () = assert!(EVENTS_SINCE_OVERLAP_SECS == epigraph_db::EventCursor::SINCE_OVERLAP_SECS);
+
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 /// `GET /api/v1/events` - Paginated, filterable event log.
@@ -293,6 +337,11 @@ pub const EVENTS_SINCE_OVERLAP_SECS: u64 = 300;
 ///   rows fetched before paging, which the route's overfetch caps. To drain a
 ///   cursor, page until a page comes back shorter than `limit`; do not compare
 ///   against `total`.
+/// * Under a cursor the response carries `next_cursor`, `{since, after_id}`
+///   at the last event served (the request's own cursor for an empty page):
+///   pass it back as the next request's `since` and `after_id`. MCP
+///   `list_events` takes and returns the same cursor through the same codec,
+///   `epigraph_db::EventCursor` (backlog 5dbfa597).
 ///
 /// **The cursor is NOT commit-ordered.** An event's `created_at` is its
 /// transaction's START time and it becomes visible only at COMMIT, so an event
@@ -311,7 +360,21 @@ pub const EVENTS_SINCE_OVERLAP_SECS: u64 = 300;
 /// client, or a webhook relay reading `events`. Today's only `since` poller
 /// (epiclaw-host's synthesis watcher) reads `synthesis.*` events, which are
 /// written by autocommit `POST /api/v1/events`, so its race window is one
-/// statement.
+/// statement. Backlog 5dbfa597 (an integration bridge paging every event
+/// exactly once under concurrent writes) is that consumer; the column is a
+/// schema change, so it is still open, and
+/// `epigraph-mcp/tests/list_events_cursor.rs` pins today's behaviour (a
+/// late commit is behind the strict cursor and the overlap re-read delivers
+/// it once).
+///
+/// # Group filter (backlog 5dbfa597)
+///
+/// `group_id` keeps only events whose payload names a claim owned by that
+/// group which the caller can read (`EventRepository::list_query`). It is one
+/// more conjunct beside the claim suppression below, so an event that also
+/// names a claim the caller cannot read stays absent. Only one of the
+/// caller's own groups may be named: any other is a 403, before anything is
+/// read. The no-db build has no groups and answers `group_id` with a 400.
 ///
 /// # Tenancy (PR-09)
 ///
@@ -361,6 +424,14 @@ pub async fn list_events(
     {
         let limit = filter.limit.unwrap_or(100).min(1000);
         let offset = filter.offset.unwrap_or(0);
+        // The one codec MCP `list_events` uses too; the check above already
+        // refused the only input it rejects.
+        let cursor = epigraph_db::EventCursor::from_parts(filter.since, filter.after_id).map_err(
+            |reason| ApiError::ValidationError {
+                field: "after_id".to_string(),
+                reason: reason.to_string(),
+            },
+        )?;
 
         // 1. Pull from the persisted events table, the ONE source under `db`
         //    (backlog 8fcc36a0). The overfetch below is the window this route
@@ -369,21 +440,24 @@ pub async fn list_events(
         //    `overfetch` rows afterwards, the pre-U045 shape, lost the oldest
         //    whenever more than `overfetch` events sat after the cursor).
         let overfetch = (limit.saturating_add(offset)).saturating_mul(2).max(limit);
-        let cursor = filter.since.map(|since| epigraph_db::EventCursor {
-            since,
-            after_id: filter.after_id,
-        });
-        let rows = epigraph_db::EventRepository::list(
+        let rows = epigraph_db::EventRepository::list_query(
             &_state.db_pool,
             &viewer,
-            filter.event_type.as_deref(),
-            None, // actor_id — not part of the public filter
-            cursor,
-            overfetch as i64,
+            &epigraph_db::EventQuery {
+                event_type: filter.event_type.as_deref(),
+                actor_id: None, // not part of the public filter
+                group_id: filter.group_id,
+                cursor,
+                limit: overfetch as i64,
+            },
         )
         .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("Failed to list persisted events: {e}"),
+        .map_err(|e| match e {
+            // A group the caller is not in: 403 with the repo's words.
+            e @ epigraph_db::DbError::Refused { .. } => ApiError::from(e),
+            e => ApiError::InternalError {
+                message: format!("Failed to list persisted events: {e}"),
+            },
         })?;
 
         let mut events: Vec<GraphEvent> = rows
@@ -409,15 +483,34 @@ pub async fn list_events(
 
         // 4. Apply offset + limit to the sorted set.
         let total = events.len();
-        let events = events.into_iter().skip(offset).take(limit).collect();
+        let events: Vec<GraphEvent> = events.into_iter().skip(offset).take(limit).collect();
+        let next_cursor = EventListCursor::next(&filter, &events);
 
-        Ok(Json(EventListResponse { events, total }))
+        Ok(Json(EventListResponse {
+            events,
+            total,
+            next_cursor,
+        }))
     }
     #[cfg(not(feature = "db"))]
     {
+        // No database, no groups: a group filter has nothing to filter by,
+        // and serving the unfiltered log would answer a narrower question
+        // with a wider one.
+        if filter.group_id.is_some() {
+            return Err(ApiError::ValidationError {
+                field: "group_id".to_string(),
+                reason: "group_id needs the database build; this server has no groups".to_string(),
+            });
+        }
         let store = global_event_store();
         let (events, total) = store.list(&filter).await;
-        Ok(Json(EventListResponse { events, total }))
+        let next_cursor = EventListCursor::next(&filter, &events);
+        Ok(Json(EventListResponse {
+            events,
+            total,
+            next_cursor,
+        }))
     }
 }
 
@@ -944,6 +1037,19 @@ mod tests {
         );
     }
 
+    /// The no-db build has no groups: a `group_id` filter is a 400, never the
+    /// unfiltered log (backlog 5dbfa597).
+    #[tokio::test]
+    async fn group_id_is_refused_without_the_database() {
+        let router = test_router();
+        let request = Request::builder()
+            .uri(format!("/api/v1/events?group_id={}", Uuid::new_v4()))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn snapshot_returns_events_up_to_version() {
         let router = test_router();
@@ -1191,9 +1297,43 @@ mod cursor_tests {
             since,
             after_id,
             event_type: None,
+            group_id: None,
             limit: None,
             offset: None,
         }
+    }
+
+    fn graph_event(created_at: DateTime<Utc>, id: Uuid) -> GraphEvent {
+        GraphEvent {
+            id,
+            event_type: "t".to_string(),
+            actor_id: None,
+            payload: serde_json::json!({}),
+            graph_version: 1,
+            created_at,
+        }
+    }
+
+    /// `next_cursor` (backlog 5dbfa597): the strict cursor at the page's last
+    /// event, the request's own cursor for an empty page, nothing without one.
+    #[test]
+    fn next_cursor_is_the_last_event_or_the_request_cursor() {
+        let page = [graph_event(at(1), id(5)), graph_event(at(2), id(3))];
+        assert_eq!(
+            EventListCursor::next(&cursor(Some(at(0)), None), &page),
+            Some(EventListCursor {
+                since: at(2),
+                after_id: Some(id(3)),
+            })
+        );
+        assert_eq!(
+            EventListCursor::next(&cursor(Some(at(7)), Some(id(9))), &[]),
+            Some(EventListCursor {
+                since: at(7),
+                after_id: Some(id(9)),
+            })
+        );
+        assert_eq!(EventListCursor::next(&cursor(None, None), &page), None);
     }
 
     /// A store holding `events` exactly as given — fixed timestamps and ids,

@@ -77,6 +77,12 @@ const DISCLOSURE_PERF_LANE: Lane = Lane {
     triggers: &["schedule", "workflow_dispatch"],
 };
 
+const SHARE_SPIKE_LANE: Lane = Lane {
+    workflow: ".github/workflows/scale-advisory.yml",
+    step_contains: &["-p epigraph-db", "--test share_latency_spike", "--ignored"],
+    triggers: &["schedule", "workflow_dispatch"],
+};
+
 /// Every `#[ignore]`d test in the workspace and the lane that runs it.
 const REGISTER: &[Entry] = &[
     // Production-scale (~1.25M edges, tens of minutes): too slow for every run.
@@ -96,6 +102,13 @@ const REGISTER: &[Entry] = &[
         file: "crates/epigraph-db/tests/human_identity_visibility_perf.rs",
         test: "measure_the_disclosure_predicate",
         lane: DISCLOSURE_PERF_LANE,
+    },
+    // The share-read latency spike (10k 1536-d embeddings, an HNSW build):
+    // asserts plan shape and result sizes, prints p95s against the gates.
+    Entry {
+        file: "crates/epigraph-db/tests/share_latency_spike.rs",
+        test: "share_read_p95s_against_the_gates_as_designed_and_remedied",
+        lane: SHARE_SPIKE_LANE,
     },
 ];
 
