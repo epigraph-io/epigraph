@@ -40,7 +40,7 @@
 //! change which ruling a re-run matches (and a re-run does not add it to a
 //! ruling already written without it). `legacy_claim_ids` names earlier claims
 //! that recorded the same decision: the server links the ruling to each
-//! (`ruling -derived_from-> legacy`), on a re-run too, so sending the same
+//! (`legacy -derived_from-> ruling`), on a re-run too, so sending the same
 //! rulings again with the ids under the same token adds the links. A row
 //! without the two keys is sent exactly as before they existed, so the command
 //! still works against a server that does not know them.

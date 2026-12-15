@@ -194,6 +194,15 @@ async fn count_edges(pool: &PgPool, source: Uuid, relationship: &str) -> i64 {
         .unwrap()
 }
 
+async fn count_edges_into(pool: &PgPool, target: Uuid, relationship: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM edges WHERE target_id = $1 AND relationship = $2")
+        .bind(target)
+        .bind(relationship)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 #[derive(sqlx::FromRow, Debug)]
 struct StoredClaim {
     content: String,
@@ -1133,8 +1142,9 @@ async fn a_ruling_resubmitted_with_an_option_label_is_the_same_ruling(pool: PgPo
 }
 
 /// `legacy_claim_ids` link the ruling to each legacy claim it restates,
-/// `ruling -derived_from-> legacy`, signed, in the ruling's transaction; an
-/// identical re-submit writes no second edge.
+/// `legacy -derived_from-> ruling` (origin to descendant, the direction the
+/// lineage and PROV-O readers take lowercase `derived_from` in), signed, in
+/// the ruling's transaction; an identical re-submit writes no second edge.
 #[sqlx::test(migrations = "../../migrations")]
 async fn legacy_claim_ids_link_the_ruling_to_each_legacy_claim(pool: PgPool) {
     let (addr, _stop, signer) = spawn(&pool).await;
@@ -1155,18 +1165,23 @@ async fn legacy_claim_ids_link_the_ruling_to_each_legacy_claim(pool: PgPool) {
         "a ruling with both fields stores the label and links the legacy claims"
     );
     for old in [old1, old2] {
-        let (owner, _, edge_signer, signed) = edge(&pool, id, old, "derived_from").await;
+        let (owner, _, edge_signer, signed) = edge(&pool, old, id, "derived_from").await;
         assert_eq!(owner, w.t, "a public legacy claim's edge is the team's");
         assert_eq!(edge_signer, Some(signer));
         assert!(signed);
     }
-    assert_eq!(count_edges(&pool, id, "derived_from").await, 2);
+    assert_eq!(count_edges_into(&pool, id, "derived_from").await, 2);
+    assert_eq!(
+        count_edges(&pool, id, "derived_from").await,
+        0,
+        "nothing runs from the ruling to a legacy claim"
+    );
 
     let (status, b) = rule(addr, w.alice, item, body).await;
     assert_eq!(status, 200, "{b}");
     assert_eq!(id_of(&b["ruling"]["claim_id"]), id);
     assert_eq!(
-        count_edges(&pool, id, "derived_from").await,
+        count_edges_into(&pool, id, "derived_from").await,
         2,
         "no second edge"
     );
@@ -1187,7 +1202,7 @@ async fn a_resubmit_with_legacy_claim_ids_links_an_existing_ruling(pool: PgPool)
     let (s1, b1) = rule(addr, w.alice, item, first.clone()).await;
     assert_eq!(s1, 201, "{b1}");
     let id = id_of(&b1["ruling"]["claim_id"]);
-    assert_eq!(count_edges(&pool, id, "derived_from").await, 0);
+    assert_eq!(count_edges_into(&pool, id, "derived_from").await, 0);
 
     let mut again = first;
     again["legacy_claim_ids"] = json!([old]);
@@ -1195,16 +1210,16 @@ async fn a_resubmit_with_legacy_claim_ids_links_an_existing_ruling(pool: PgPool)
     assert_eq!(s2, 200, "{b2}");
     assert_eq!(id_of(&b2["ruling"]["claim_id"]), id);
     assert_eq!(count_labelled(&pool, "operator-ruling").await, 1);
-    edge(&pool, id, old, "derived_from").await;
+    edge(&pool, old, id, "derived_from").await;
 }
 
 /// A legacy id the caller cannot read (absent, or private to a group it is
 /// not in) is a 400 on `legacy_claim_ids` with the same answer either way; so
 /// are the item itself, a repeated id and more than the cap. Nothing is
 /// written on any refusal. A legacy claim the caller only READS (private to a
-/// group it does not write) is linked: the edge runs from the team's ruling,
-/// so the tenancy trigger gives it to the team, co-owned by the legacy
-/// claim's group.
+/// group it does not write) cannot be linked: the edge runs FROM the legacy
+/// claim, so the tenancy trigger gives it to that group (co-owned by the
+/// team), which the caller may not write; the 403 leaves no ruling either.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_legacy_id_the_caller_cannot_use_is_refused_with_nothing_written(pool: PgPool) {
     let (addr, _stop, _) = spawn(&pool).await;
@@ -1281,10 +1296,17 @@ async fn a_legacy_id_the_caller_cannot_use_is_refused_with_nothing_written(pool:
 
     let (status, b) = rule(addr, w.alice, item, with(json!([ok, read_only]))).await;
     assert_eq!(
-        status, 201,
+        status, 403,
         "a legacy claim in a group the caller only reads: {b}"
     );
-    let id = id_of(&b["ruling"]["claim_id"]);
-    let (owner, co, _, _) = edge(&pool, id, read_only, "derived_from").await;
-    assert_eq!((owner, co), (w.t, Some(foreign)));
+    assert_eq!(
+        count_labelled(&pool, "operator-ruling").await,
+        0,
+        "the ruling rolled back with the refused edge"
+    );
+    let edges_after: i64 = sqlx::query_scalar("SELECT count(*) FROM edges")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(edges_after, edges_before, "no edge written");
 }

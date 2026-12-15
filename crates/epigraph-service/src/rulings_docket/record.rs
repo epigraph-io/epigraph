@@ -42,8 +42,11 @@ pub const RULING_DOSSIER_LABEL: &str = "ruling-dossier";
 pub const RESOLVED_BY: &str = "RESOLVED_BY";
 /// `item -relates_to-> dossier`.
 pub const RELATES_TO: &str = "relates_to";
-/// `ruling -derived_from-> legacy ruling claim` (descendant to origin, the
-/// direction the lineage reads use).
+/// `legacy ruling claim -derived_from-> ruling`: origin to descendant
+/// (`source_id` = the older claim), the direction lowercase `derived_from` is
+/// read in by `LineageRepository`'s ancestor walk, the PROV-O export
+/// (`ruling prov:wasDerivedFrom legacy`) and its `directional_support` factor.
+/// (Uppercase `DERIVED_FROM` is the other spelling, descendant to origin.)
 pub const DERIVED_FROM: &str = "derived_from";
 
 /// The longest `choice`, in characters.
@@ -105,9 +108,9 @@ pub struct RecordRulingRequest {
     pub option_label: Option<String>,
     /// Earlier claims that recorded this same decision (legacy ruling claims
     /// filed before the docket), at most [`MAX_LEGACY_CLAIM_IDS`], distinct,
-    /// each readable by the caller. The ruling is linked `ruling
-    /// -derived_from-> legacy` to each, in its own transaction; a re-submit
-    /// adds the links an existing ruling lacks. Default none.
+    /// each readable by the caller. Each is linked `legacy -derived_from->
+    /// ruling`, in the ruling's own transaction; a re-submit adds the links an
+    /// existing ruling lacks. Default none.
     #[serde(default)]
     pub legacy_claim_ids: Vec<Uuid>,
 }
@@ -898,11 +901,13 @@ async fn require_readable_legacy(
     Ok(())
 }
 
-/// `ruling -derived_from-> legacy` for each of `legacy`, on `tx` (stamped
+/// `legacy -derived_from-> ruling` for each of `legacy`, on `tx` (stamped
 /// from the caller), signed with `attest` at INSERT; an edge that exists is
 /// kept. The edges tenancy trigger decides each edge's owner from its
-/// endpoints: the ruling's team, co-owned by a legacy claim's group when that
-/// claim is private to another group (which the caller only has to read).
+/// endpoints: the ruling's team for a public legacy claim or one the team
+/// owns; for a legacy claim private to ANOTHER group, that group (the source
+/// end), co-owned by the team, which the caller must be able to write, else
+/// the insert is refused and the caller's transaction rolls back.
 async fn link_legacy(
     tx: &mut PgConnection,
     attest: Option<EdgeSigningKey<'_>>,
@@ -919,9 +924,9 @@ async fn link_legacy(
         EdgeRepository::create_if_not_exists_signed_conn(
             &mut *tx,
             attest,
-            ruling,
-            "claim",
             *id,
+            "claim",
+            ruling,
             "claim",
             DERIVED_FROM,
             None,
@@ -937,7 +942,7 @@ async fn link_legacy(
 /// Record `request`'s ruling on `item_id` on `tx`, a transaction stamped from
 /// `caller` (with the grant [`gate`] answered) whose viewer is `viewer`.
 /// `ruled_at` is the [`normalize_ruled_at`] value. The ruling is linked to
-/// each of `request.legacy_claim_ids` (`ruling -derived_from-> legacy`), a
+/// each of `request.legacy_claim_ids` (`legacy -derived_from-> ruling`), a
 /// new ruling and a re-submitted one alike. The caller commits; on an error
 /// nothing must be committed.
 ///

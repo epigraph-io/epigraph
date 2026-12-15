@@ -17,15 +17,17 @@
 //!
 //!   `legacy_claim_ids` (at most 20 distinct claim ids, optional, never the
 //!   item itself) names earlier claims that recorded the same decision before
-//!   the docket existed. The ruling is linked `ruling -derived_from-> legacy`
-//!   to each, signed, in the ruling's transaction; a re-submit of an existing
+//!   the docket existed. Each is linked `legacy -derived_from-> ruling`
+//!   (origin to descendant, as lowercase `derived_from` is read), signed, in
+//!   the ruling's transaction; a re-submit of an existing
 //!   ruling adds the links it lacks (so the links can be added after an
 //!   import by sending the same rulings again under the same token). An id
 //!   the caller cannot read is a 400 on `legacy_claim_ids`, answered the same
 //!   whether the claim is absent or invisible, and nothing is written. The
 //!   edges tenancy trigger owns each edge from its endpoints: the team's for a
-//!   public legacy claim or one in the team, and the team's co-owned by the
-//!   legacy claim's group for one private to another group the caller reads.
+//!   public legacy claim or one in the team; for one private to another group,
+//!   that group's (the source end), co-owned by the team, so the caller must
+//!   write that group too, else the edge is refused 403 and nothing is written.
 //! * `PUT /api/v1/rulings/docket/:item_id/dossier`: a `ruling-dossier` claim,
 //!   `properties.dossier = {item_id, question, background, options,
 //!   recommendation, cluster[, stakes][, context]}`, content
