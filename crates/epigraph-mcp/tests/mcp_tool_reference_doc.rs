@@ -48,6 +48,9 @@ const POINTED: &[&str] = &[
     // combined batches that grew them past their ceilings.
     "supersede_claim",
     "batch_submit_claims",
+    // Trimmed under the 1,500-character cap (backlog e85a6d5f, wave D1214a-11)
+    // with the same text backlog a4fd4332 gives it.
+    "list_workflows",
 ];
 
 fn doc() -> String {

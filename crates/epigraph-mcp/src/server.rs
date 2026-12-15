@@ -1457,6 +1457,19 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
+        description = "Start a run of a hierarchical workflow: lock one generation and get its frozen plan. Give workflow_id or canonical_name (its live head). Returns run_id, workflow_id, generation, wfd1 and plan (get_workflow_plan's payload). Pass run_id to report_hierarchical_outcome, which then refuses another generation. The run is visible only to you."
+    )]
+    async fn start_workflow_run(
+        &self,
+        Parameters(params): Parameters<crate::types::StartWorkflowRunParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::workflow_run::start_workflow_run(self, viewer, params).await
+    }
+
+    #[tool(
         description = "Resolve an abbreviated id (the 8-hex form prose cites, e.g. 30d8b667; 8 to 32 hex digits, hyphens and case ignored) to the records whose ids start with it: claims, or edges or papers with kind. Returns {prefix, matches: [{id, content (first 300 characters), content_truncated, is_current}], ambiguous, truncated}, in id order. Only records you may read match: a prefix naming only hidden ones returns no match, exactly like one naming nothing."
     )]
     async fn resolve_claim_id_prefix(
@@ -2406,7 +2419,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Search hierarchical workflows by free-text over goal and canonical_name (ILIKE). Returns rows from the `workflows` table ONLY, with canonical_name/generation/parent_id and optional resolve_to_latest step-head resolution — narrower and more detailed than `find_workflow`, which now also covers this table but merges it with flat workflow claims and returns frozen steps. With resolve_to_latest=true the true lineage head (highest generation of each matched canonical_name) is always present and flagged `is_lineage_head`, even when its goal no longer matches the query or it is deprecated (`lineage_head_deprecated`). A keyword search, not an enumeration: a workflow whose goal and canonical_name lack the query words is never returned; use list_workflows to walk every workflow you can read. Each row lists `references`: the in-force workflow references you can read (invokes, depends_on, related_to, alternative_of), with `direction` (outgoing, incoming, or mutual), the other workflow, and for a step claim's invokes `via_step_claim_id`."
+        description = "Search hierarchical workflows by free-text over goal and canonical_name (ILIKE). Returns `workflows`-table rows only (canonical_name, generation, parent_id); find_workflow also searches flat workflow claims. With resolve_to_latest=true the true lineage head (highest generation of each matched canonical_name) is always present and flagged `is_lineage_head`, even when its goal no longer matches the query or it is deprecated (`lineage_head_deprecated`). A keyword search, not an enumeration: use list_workflows to walk every workflow you can read. Each row lists `references`: the in-force workflow references you can read (invokes, depends_on, related_to, alternative_of), with `direction` (outgoing, incoming, or mutual), the other workflow, and for a step claim's invokes `via_step_claim_id`."
     )]
     async fn find_workflow_hierarchical(
         &self,
@@ -2419,7 +2432,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Enumerate every workflow you can read, page by page, with no text filter: the exhaustive walk find_workflow and find_workflow_hierarchical (similarity / keyword search, which miss workflows whose goal and name lack the query words) are not. One entry per hierarchical LINEAGE (store \"hierarchical\": its head, the highest generation you can read, with canonical_name, generation, `generations` = how many generations of it you can read, goal, parent_id, created_at, truth_value, `retired_at`, `head_deprecated` = deprecate_workflow retired the head (its `retired_at` is set; truth_value is belief, not lifecycle), and `live_workflow_id` / `live_generation` = the highest generation you can read that is not retired, which is the generation find_workflow and find_workflow_hierarchical still return when a newer one was deprecated, null when none is), ordered by canonical_name; then one entry per flat `workflow`-labelled claim (store \"flat\": workflow_id, content, truth_value, labels, is_current), ordered by id. Pass the returned `next_cursor` back as `cursor` until it is null; each lineage is listed once even if it gains a generation while you page. A walk is not a snapshot: a lineage or flat workflow created while you page is missed if it sorts before your cursor (by canonical_name, or by its random claim id). By default deprecated workflows are left out (a lineage every readable generation of which is retired, a flat claim that is not current); a lineage whose head is deprecated but which still has a live generation IS listed by default, flagged `head_deprecated`. include_deprecated=true lists the deprecated ones too, flagged `deprecated`. Group-private workflows are listed only to readers of their group. Steps are not included: read a workflow's plan with get_workflow_plan."
+        description = "Enumerate every workflow you can read, page by page, with no text filter: the exhaustive walk find_workflow and find_workflow_hierarchical (similarity / keyword search) are not. One entry per hierarchical LINEAGE (store \"hierarchical\": its head, the highest generation you can read, with canonical_name, generation, `generations`, goal, parent_id, created_at, truth_value, `retired_at`, `head_deprecated`, and `live_workflow_id` / `live_generation` = the highest non-retired generation you can read, which find_workflow still returns; null when none), ordered by canonical_name; then one entry per flat `workflow`-labelled claim (store \"flat\": workflow_id, content, truth_value, labels, is_current), ordered by id. Pass `next_cursor` back as `cursor` until it is null; a lineage is listed once even if it gains a generation while you page, but one created behind your cursor is missed. Deprecated workflows are left out by default (a lineage whose every readable generation is retired, a non-current flat claim); a lineage with a deprecated head but a live generation IS listed, flagged `head_deprecated`. include_deprecated=true lists them too, flagged `deprecated`. Steps are not included: use get_workflow_plan. Details: docs/architecture/mcp-tool-reference.md#list_workflows"
     )]
     async fn list_workflows(
         &self,

@@ -425,6 +425,11 @@ pub enum HierarchicalOutcomeRecord {
     Replayed {
         report_id: Uuid,
         result: HierarchicalOutcomeResult,
+        /// The run the stored report was recorded under (migration 425), or
+        /// `None` for a report made without one. A transport answers THIS
+        /// run, never the one the retry names, and refuses a retry that
+        /// names a different run.
+        run_id: Option<Uuid>,
     },
     /// The counters moved. The caller writes the step rows and then the
     /// report row ([`WorkflowRepository::insert_hierarchical_outcome_report`])
@@ -497,6 +502,11 @@ pub struct NewHierarchicalOutcomeReport<'a> {
     /// Decides the row's tenancy and whether it counts toward promotion
     /// (migration 363).
     pub standing: ReporterStanding,
+    /// The `workflow_runs` row the report was made under (migration 425), or
+    /// `None`. The caller has read the run and checked that it locked
+    /// `workflow_id`; the unique index `workflow_outcome_reports_run_once`
+    /// refuses a second report under one run.
+    pub run_id: Option<Uuid>,
 }
 
 /// The advisory-lock namespace of a step lineage (backlog bf2e9aa6): the first
@@ -1933,7 +1943,7 @@ impl WorkflowRepository {
 
         if let Some(key) = idempotency_key {
             let sql = viewer.splice(
-                "SELECT r.id, r.result FROM workflow_outcome_reports r \
+                "SELECT r.id, r.result, r.run_id FROM workflow_outcome_reports r \
                  JOIN workflows w ON w.id = r.workflow_id \
                  WHERE r.workflow_id = $1 \
                    AND r.reporter_id IS NOT DISTINCT FROM $2 \
@@ -1941,14 +1951,14 @@ impl WorkflowRepository {
                    /* {VISIBILITY:w} */",
                 4,
             );
-            let mut q = sqlx::query_as::<_, (Uuid, serde_json::Value)>(&sql)
+            let mut q = sqlx::query_as::<_, (Uuid, serde_json::Value, Option<Uuid>)>(&sql)
                 .bind(workflow_id)
                 .bind(viewer.principal())
                 .bind(key);
             if let Some(g) = viewer.group_bind() {
                 q = q.bind(g);
             }
-            if let Some((report_id, stored)) = q.fetch_optional(&mut *conn).await? {
+            if let Some((report_id, stored, run_id)) = q.fetch_optional(&mut *conn).await? {
                 let result: HierarchicalOutcomeResult =
                     serde_json::from_value(stored).map_err(|e| DbError::InvalidData {
                         reason: format!(
@@ -1956,7 +1966,11 @@ impl WorkflowRepository {
                              decode: {e}"
                         ),
                     })?;
-                return Ok(HierarchicalOutcomeRecord::Replayed { report_id, result });
+                return Ok(HierarchicalOutcomeRecord::Replayed {
+                    report_id,
+                    result,
+                    run_id,
+                });
             }
         }
 
@@ -2035,11 +2049,12 @@ impl WorkflowRepository {
         let sql = viewer.splice(
             "INSERT INTO workflow_outcome_reports \
                  (workflow_id, reporter_id, idempotency_key, success, quality, run_label, \
-                  outcome_details, result, reporter_owned, counts_for_promotion, metrics) \
-             SELECT w.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 FROM workflows w \
+                  outcome_details, result, reporter_owned, counts_for_promotion, metrics, \
+                  run_id) \
+             SELECT w.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12 FROM workflows w \
              WHERE w.id = $1 /* {VISIBILITY:w} */ \
              RETURNING id",
-            12,
+            13,
         );
         // An empty object says nothing: stored as NULL, like no object.
         let metrics = report
@@ -2061,7 +2076,8 @@ impl WorkflowRepository {
             .bind(result)
             .bind(report.standing.reporter_owned())
             .bind(report.standing.counts_for_promotion())
-            .bind(metrics);
+            .bind(metrics)
+            .bind(report.run_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

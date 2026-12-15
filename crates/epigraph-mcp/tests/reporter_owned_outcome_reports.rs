@@ -153,6 +153,7 @@ async fn report_steps(
             run_label: None,
             metrics: None,
             goal_text: Some(details.to_string()),
+            run_id: None,
         },
         Some(auth),
     )

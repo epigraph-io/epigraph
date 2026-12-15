@@ -581,6 +581,7 @@ table | triples | owner=<migrator> | rls=true | force_rls=true
 table | webhook_subscriptions | owner=<migrator> | rls=false | force_rls=false
 table | workflow_executions | owner=<migrator> | rls=false | force_rls=false
 table | workflow_outcome_reports | owner=<migrator> | rls=true | force_rls=true
+table | workflow_runs | owner=<migrator> | rls=true | force_rls=true
 table | workflows | owner=<migrator> | rls=true | force_rls=true
 policy | agent_identity_links | agent_identity_links_privileged_insert | PERMISSIVE | INSERT | roles=public | using=- | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass))
 policy | agent_identity_links | agent_identity_links_privileged_read | PERMISSIVE | SELECT | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass)) | with_check=-
@@ -912,6 +913,11 @@ policy | workflow_outcome_reports | workflow_outcome_reports_elevated_no_update 
 policy | workflow_outcome_reports | workflow_outcome_reports_insert | PERMISSIVE | INSERT | roles=public | using=- | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((NOT reporter_owned) AND (((visibility)::text = 'public'::text) OR (owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[])))) OR (reporter_owned AND ((visibility)::text = 'group'::text) AND (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[])) AND (EXISTS ( SELECT 1\n   FROM workflows w\n  WHERE (w.id = workflow_outcome_reports.workflow_id)))))
 policy | workflow_outcome_reports | workflow_outcome_reports_maintenance_update | PERMISSIVE | UPDATE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass)) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass))
 policy | workflow_outcome_reports | workflow_outcome_reports_read | PERMISSIVE | SELECT | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((visibility)::text = 'public'::text) OR (owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[]))) | with_check=-
+policy | workflow_runs | workflow_runs_elevated_no_delete | RESTRICTIVE | DELETE | roles=epigraph_app | using=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated)) | with_check=-
+policy | workflow_runs | workflow_runs_elevated_no_insert | RESTRICTIVE | INSERT | roles=epigraph_app | using=- | with_check=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated))
+policy | workflow_runs | workflow_runs_elevated_no_update | RESTRICTIVE | UPDATE | roles=epigraph_app | using=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated)) | with_check=-
+policy | workflow_runs | workflow_runs_insert | PERMISSIVE | INSERT | roles=public | using=- | with_check=((principal_id = ( SELECT epigraph_principal_id() AS epigraph_principal_id)) AND (EXISTS ( SELECT 1\n   FROM workflows w\n  WHERE (w.id = workflow_runs.workflow_id))))
+policy | workflow_runs | workflow_runs_read | PERMISSIVE | SELECT | roles=public | using=(principal_id = ( SELECT epigraph_principal_id() AS epigraph_principal_id)) | with_check=-
 policy | workflows | workflows_delete_owner | RESTRICTIVE | DELETE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[]))) | with_check=-
 policy | workflows | workflows_elevated_no_delete | RESTRICTIVE | DELETE | roles=epigraph_app | using=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated)) | with_check=-
 policy | workflows | workflows_elevated_no_insert | RESTRICTIVE | INSERT | roles=epigraph_app | using=- | with_check=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated))
@@ -1788,6 +1794,7 @@ grant | table | workflow_executions | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | workflow_executions | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | workflow_outcome_reports | epigraph_app | INSERT,SELECT
 grant | table | workflow_outcome_reports | epigraph_maintenance | SELECT,UPDATE
+grant | table | workflow_runs | epigraph_app | INSERT,SELECT
 grant | table | workflows | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | workflows | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | view | alt_set_decisions | epigraph_app | DELETE,INSERT,SELECT,UPDATE

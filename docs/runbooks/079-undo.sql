@@ -177,7 +177,10 @@ DECLARE t text;
           'provenance_log',
           -- ---- external-identity crosswalk (423) -------------------------
           -- FORCEd by 423 at creation, same precedent and reason.
-          'external_identifiers'];
+          'external_identifiers',
+          -- ---- workflow runs (425) ---------------------------------------
+          -- FORCEd by 425 at creation, same precedent and reason.
+          'workflow_runs'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

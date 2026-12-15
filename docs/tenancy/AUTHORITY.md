@@ -12,7 +12,7 @@ in `docs/tenancy.md`. Written against the snapshot at `4ea9de5ea`
 ## 1. Database roles (`role |`, `member |`)
 
 No role the migrations create is a superuser or has `BYPASSRLS`. Row security
-is ON and FORCED on 68 tables (`table |` rows, `force_rls=true`), so a
+is ON and FORCED on 69 tables (`table |` rows, `force_rls=true`), so a
 privileged role's reach comes from policy ARMS (section 3), not an attribute.
 
 | Role | What it is for |
@@ -68,10 +68,10 @@ application session calls (`role_assignments_maintenance_insert`,
 `role_assignments_maintenance_update`, `platform_roles_maintenance_insert`,
 `instance_admins_maintenance_insert`, `privatization_audit_append`, ...); the
 world-readable catalogues (`agents_identity`, `platform_roles_read`); and the
-caller-only `submit_idempotency_records_read` and
-`submit_idempotency_records_insert`. `epigraph_lockdown_privileged()` and
-`epigraph_session_is_privileged_writer()` widen the same idea to a superuser
-or a `BYPASSRLS` login for the triggers that must also recognise one.
+caller-only `submit_idempotency_records_read`, `submit_idempotency_records_insert`,
+`workflow_runs_read` and `workflow_runs_insert`. `epigraph_lockdown_privileged()`
+and `epigraph_session_is_privileged_writer()` widen the same idea to a superuser or
+a `BYPASSRLS` login for the triggers that must also recognise one.
 
 ## 4. Which definers bypass row security, and why
 
@@ -167,7 +167,7 @@ passkey ceremony; it opens the session) and `epigraph_redeem_elevation_ticket`
 `epigraph_end_elevations_on_*` triggers end it. Elevation is READ
 only: it opens a PERMISSIVE `<table>_elevated_read` for `epigraph_app` on 26
 tables (`claims_elevated_read`, ...), and RESTRICTIVE `_no_insert`,
-`_no_update` and `_no_delete` arms refuse an elevated write on 38 tables
+`_no_update` and `_no_delete` arms refuse an elevated write on 39 tables
 (`claims_elevated_no_insert`, ...). The 2 tables with the read arm and no
 write arms, `privatization_audit` and `security_events`, need none:
 `epigraph_app` holds only INSERT and SELECT there, and their append policies

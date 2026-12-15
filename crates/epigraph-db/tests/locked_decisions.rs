@@ -2473,6 +2473,10 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // its record is; `record_group_id` is a key scope), so reached through
     // EXTERNAL_IDENTIFIER_TABLES below.
     "external_identifiers",
+    // Workflow runs (425, backlog e85a6d5f): FORCEd by the migration that
+    // creates them; no tenancy columns, so reached through
+    // WORKFLOW_RUN_TABLES below.
+    "workflow_runs",
 ];
 
 /// The ten non-`tier_a` members 079 FORCEs, named so the arithmetic below is
@@ -2599,6 +2603,10 @@ const PAPER_INGEST_RECORD_TABLES: &[&str] = &["paper_ingest_records"];
 /// creates them, none of the earlier kinds, and carrying no `visibility` /
 /// `owner_group_id` columns, so they do not join `tier_a`.
 const SUBMIT_IDEMPOTENCY_TABLES: &[&str] = &["submit_idempotency_records"];
+/// The workflow runs (425), FORCEd by the migration that creates them, none of
+/// the earlier kinds, and carrying no `visibility` / `owner_group_id` columns,
+/// so they do not join `tier_a`.
+const WORKFLOW_RUN_TABLES: &[&str] = &["workflow_runs"];
 
 /// The external-identity crosswalk (423), FORCEd by the migration that creates
 /// it, none of the earlier kinds, and carrying no `visibility` /
@@ -2693,6 +2701,7 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
         .chain(PAPER_INGEST_RECORD_TABLES.iter().map(|s| (*s).to_string()))
         .chain(SUBMIT_IDEMPOTENCY_TABLES.iter().map(|s| (*s).to_string()))
         .chain(EXTERNAL_IDENTIFIER_TABLES.iter().map(|s| (*s).to_string()))
+        .chain(WORKFLOW_RUN_TABLES.iter().map(|s| (*s).to_string()))
         .collect();
     let declared: BTreeSet<String> = FORCE_PROTECTED_SET
         .iter()

@@ -123,6 +123,7 @@ pub mod webhook;
 pub mod workflow;
 pub mod workflow_execution;
 pub mod workflow_outcome_metrics;
+pub mod workflow_run;
 
 // Re-export all repositories for convenience
 pub use activity::ActivityRepository;
@@ -343,6 +344,7 @@ pub use workflow::{
 pub use assertion_nonce::{AssertionNonceRepository, NonceConsumption};
 pub use behavioral_execution::{
     BehavioralExecutionRepository, BehavioralExecutionRow, DeviationReasonSummary,
+    RecentExecutionRow,
 };
 pub use claim_encryption::{ClaimEncryptionRepository, ClaimEncryptionRow};
 pub use edge_encryption::{EdgeEncryptionRepository, EdgeEncryptionRow};
@@ -376,6 +378,7 @@ pub use supersede_delta::{EdgeKeyedBba, FactorlessEdge, SupersedeDeltaRepository
 pub use system_agent::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use task::{TaskRepository, TaskRow};
 pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};
+pub use workflow_run::{WorkflowRunRepository, WorkflowRunRow};
 
 /// Compare what a write could SEE with what it CHANGED, and refuse loudly when
 /// row security left a row it had to change as it was.

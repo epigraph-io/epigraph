@@ -100,6 +100,10 @@ const ARMED_REFUSE_ONLY: &[(&str, &str)] = &[
     // packet-submit idempotency records; an elevated session reads them as its
     // plain viewer does and writes none.
     ("submit_idempotency_records", "T-SUBMIT"),
+    // T-RUN (migration 425, backlog e85a6d5f): a principal's own workflow
+    // runs; an elevated session reads them as its plain viewer does and
+    // writes none.
+    ("workflow_runs", "T-RUN"),
 ];
 
 /// Tables armed by a migration AFTER 126, with the same policy shapes; listed
@@ -112,6 +116,7 @@ const ARMED_AFTER_126: &[&str] = &[
     "submit_idempotency_records",
     "claim_embeddings",
     "provenance_log",
+    "workflow_runs",
 ];
 
 /// No elevated policy, each for a reason. None grants the application a write
