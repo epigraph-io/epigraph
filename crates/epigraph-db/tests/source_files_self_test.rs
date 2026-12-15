@@ -12,8 +12,9 @@ mod source_files;
 
 use source_files::{
     belongs_to, files_defining, fn_body, module_files, module_files_in, module_key, repo_sources,
-    repo_sources_in, split_module, SPLIT_MODULES,
+    repo_sources_in, split_module, test_module_files, without_test_module_files, SPLIT_MODULES,
 };
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const CLAIM: &str = "crates/epigraph-db/src/repos/claim.rs";
@@ -222,6 +223,105 @@ fn the_repos_walk_recurses_and_keys_a_split_module_by_its_file_name() {
         ]),
         "a file in the split module's directory is scanned under the module's name; a file \
          in any other subdirectory is scanned under its own path, never skipped"
+    );
+}
+
+/// A unit-test module moved out of its file (`#[cfg(test)] mod tests;`) is
+/// named by its declaration wherever rustc would look for it, so the
+/// scanners that strip an inline `#[cfg(test)] mod { .. }` can drop the file
+/// too; a production child, an inline test module and a quoted declaration
+/// name nothing.
+#[test]
+fn a_cfg_test_module_file_is_named_by_its_declaration() {
+    let tree = files(&[
+        (
+            "repos/claim.rs",
+            "pub mod x;\n#[cfg(test)]\nmod tests;\nmod dedup;\n/// `#[cfg(test)] mod quoted;`\n\
+             #[cfg(test)]\nmod inline {\n    fn t() {}\n}\n",
+        ),
+        ("repos/claim/tests.rs", "fn t() {}\n"),
+        (
+            "repos/claim/dedup.rs",
+            "#[cfg(test)]\npub(crate) mod dedup_tests;\n#[cfg(test)]\nmod labels;\n",
+        ),
+        ("repos/claim/dedup/dedup_tests.rs", "fn t() {}\n"),
+        // A child's declaration resolves in the child's own directory only:
+        // `dedup.rs`'s `mod labels;` is `claim/dedup/labels.rs` (absent here),
+        // never the production sibling `claim/labels.rs`.
+        ("repos/claim/labels.rs", "fn l() {}\n"),
+        ("repos/claim/quoted.rs", "fn q() {}\n"),
+        ("repos/claim/inline.rs", "fn i() {}\n"),
+        ("repos/claim/x.rs", "fn x() {}\n"),
+        (
+            "src/lib.rs",
+            "#[cfg(test)] mod tests;\n#[cfg(test)]\npub mod deep;\n",
+        ),
+        ("src/tests.rs", "fn t() {}\n"),
+        ("src/deep/mod.rs", "fn d() {}\n"),
+        ("src/x/mod.rs", "#[cfg(test)]\nmod x_tests;\n"),
+        ("src/x/x_tests.rs", "fn t() {}\n"),
+        // The split probe carries a declaration of the module file into a
+        // child; it still names the module directory's file.
+        (
+            "crates/epigraph-db/src/repos/claim/split_probe.rs",
+            "impl A {}\n#[cfg(test)]\nmod label_tests;\n",
+        ),
+        (
+            "crates/epigraph-db/src/repos/claim/label_tests.rs",
+            "fn t() {}\n",
+        ),
+    ]);
+    let want: BTreeSet<String> = [
+        "repos/claim/tests.rs",
+        "repos/claim/dedup/dedup_tests.rs",
+        "src/tests.rs",
+        "src/deep/mod.rs",
+        "src/x/x_tests.rs",
+        "crates/epigraph-db/src/repos/claim/label_tests.rs",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(test_module_files(&tree), want);
+    let kept: Vec<String> = without_test_module_files(tree)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "repos/claim.rs",
+            "repos/claim/dedup.rs",
+            "repos/claim/labels.rs",
+            "repos/claim/quoted.rs",
+            "repos/claim/inline.rs",
+            "repos/claim/x.rs",
+            "src/lib.rs",
+            "src/x/mod.rs",
+            "crates/epigraph-db/src/repos/claim/split_probe.rs",
+        ],
+        "every file but the test-module files stays, in order"
+    );
+}
+
+/// The repos walk leaves a file holding a whole `#[cfg(test)]` module out,
+/// in both layouts of the split module, and keeps its production siblings.
+#[test]
+fn the_repos_walk_leaves_out_a_cfg_test_module_file() {
+    let s = Scratch::new("repos-tests");
+    s.write("claim.rs", "fn root() {}\n#[cfg(test)]\nmod tests;\n");
+    s.write("claim/tests.rs", "fn fixture() {}\n");
+    s.write("claim/dedup.rs", "fn moved() {}\n");
+    s.write("other/mod.rs", "#[cfg(test)]\nmod other_tests;\n");
+    s.write("other/other_tests.rs", "fn other_fixture() {}\n");
+    assert_eq!(
+        repo_sources_in(&s.0),
+        files(&[
+            ("claim.rs", "fn root() {}\n#[cfg(test)]\nmod tests;\n"),
+            ("claim.rs", "fn moved() {}\n"),
+            ("other/mod.rs", "#[cfg(test)]\nmod other_tests;\n"),
+        ]),
+        "a test-module file is a fixture, not repo code"
     );
 }
 
