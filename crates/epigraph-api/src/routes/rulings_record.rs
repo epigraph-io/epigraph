@@ -14,6 +14,18 @@
 //!   ruling and read back, but it is NOT part of the content: a re-submit
 //!   with or without a label matches the same ruling (and, like every
 //!   re-submit, rewrites nothing on it). A blank label is not stored.
+//!
+//!   `legacy_claim_ids` (at most 20 distinct claim ids, optional, never the
+//!   item itself) names earlier claims that recorded the same decision before
+//!   the docket existed. The ruling is linked `ruling -derived_from-> legacy`
+//!   to each, signed, in the ruling's transaction; a re-submit of an existing
+//!   ruling adds the links it lacks (so the links can be added after an
+//!   import by sending the same rulings again under the same token). An id
+//!   the caller cannot read is a 400 on `legacy_claim_ids`, answered the same
+//!   whether the claim is absent or invisible, and nothing is written. The
+//!   edges tenancy trigger owns each edge from its endpoints: the team's for a
+//!   public legacy claim or one in the team, and the team's co-owned by the
+//!   legacy claim's group for one private to another group the caller reads.
 //! * `PUT /api/v1/rulings/docket/:item_id/dossier`: a `ruling-dossier` claim,
 //!   `properties.dossier = {item_id, question, background, options,
 //!   recommendation, cluster[, stakes][, context]}`, content

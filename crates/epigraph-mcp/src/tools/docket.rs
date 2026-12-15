@@ -289,6 +289,7 @@ pub async fn docket_record_ruling(
         note: params.note.unwrap_or_default(),
         ruled_at: None,
         option_label: None,
+        legacy_claim_ids: vec![],
     };
     record::validate_ruling(&request).map_err(from_docket)?;
     let ruled_at = record::normalize_ruled_at(None, chrono::Utc::now()).map_err(from_docket)?;

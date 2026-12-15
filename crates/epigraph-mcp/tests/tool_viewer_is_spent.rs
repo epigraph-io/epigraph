@@ -1158,6 +1158,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "read_ruling",
         &["owner_of"],
     ),
+    // write: the ruling's `derived_from` edges to the legacy claims it
+    // restates (backlog e1223f7a), on the transaction stamped from the caller
+    // after `require_readable_legacy` read each legacy claim through the
+    // viewer; the edge trigger and WITH CHECK decide them.
+    (
+        "epigraph-service/src/rulings_docket/record.rs",
+        "record_ruling_on",
+        &["link_legacy"],
+    ),
     // untenanted: the caller's own agent row (its key, when no API signer
     // attests). write: the new item's labels and the caller's `AUTHORED`
     // edge, on the transaction stamped from the caller after `team_gate`;

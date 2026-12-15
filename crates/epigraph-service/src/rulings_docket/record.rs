@@ -42,11 +42,16 @@ pub const RULING_DOSSIER_LABEL: &str = "ruling-dossier";
 pub const RESOLVED_BY: &str = "RESOLVED_BY";
 /// `item -relates_to-> dossier`.
 pub const RELATES_TO: &str = "relates_to";
+/// `ruling -derived_from-> legacy ruling claim` (descendant to origin, the
+/// direction the lineage reads use).
+pub const DERIVED_FROM: &str = "derived_from";
 
 /// The longest `choice`, in characters.
 pub const MAX_CHOICE_CHARS: usize = 200;
 /// The longest `option_label`, in characters.
 pub const MAX_OPTION_LABEL_CHARS: usize = 200;
+/// The most `legacy_claim_ids` one ruling names.
+pub const MAX_LEGACY_CLAIM_IDS: usize = 20;
 /// The longest `note`, in bytes.
 pub const MAX_NOTE_BYTES: usize = 20_000;
 
@@ -98,6 +103,13 @@ pub struct RecordRulingRequest {
     /// it does not change which ruling a re-submit matches. Blank is absent.
     #[serde(default)]
     pub option_label: Option<String>,
+    /// Earlier claims that recorded this same decision (legacy ruling claims
+    /// filed before the docket), at most [`MAX_LEGACY_CLAIM_IDS`], distinct,
+    /// each readable by the caller. The ruling is linked `ruling
+    /// -derived_from-> legacy` to each, in its own transaction; a re-submit
+    /// adds the links an existing ruling lacks. Default none.
+    #[serde(default)]
+    pub legacy_claim_ids: Vec<Uuid>,
 }
 
 /// A ruling, as the write path returns it (contract (f)).
@@ -348,6 +360,36 @@ pub fn validate_ruling(req: &RecordRulingRequest) -> Result<(), DocketError> {
             "option_label",
             format!("option_label must be at most {MAX_OPTION_LABEL_CHARS} characters"),
         ));
+    }
+    Ok(())
+}
+
+/// The bounds of a ruling's `legacy_claim_ids` on `item_id`: at most
+/// [`MAX_LEGACY_CLAIM_IDS`], no id twice, and never the item itself.
+///
+/// # Errors
+/// [`DocketError::Invalid`] on field `legacy_claim_ids`.
+pub fn validate_legacy_claim_ids(item_id: Uuid, ids: &[Uuid]) -> Result<(), DocketError> {
+    if ids.len() > MAX_LEGACY_CLAIM_IDS {
+        return Err(DocketError::invalid(
+            "legacy_claim_ids",
+            format!("legacy_claim_ids names at most {MAX_LEGACY_CLAIM_IDS} claims"),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if *id == item_id {
+            return Err(DocketError::invalid(
+                "legacy_claim_ids",
+                "legacy_claim_ids names the docket item itself; name the earlier ruling claims",
+            ));
+        }
+        if !seen.insert(*id) {
+            return Err(DocketError::invalid(
+                "legacy_claim_ids",
+                format!("legacy_claim_ids names claim {id} twice"),
+            ));
+        }
     }
     Ok(())
 }
@@ -832,14 +874,78 @@ async fn with_currency(
     Ok(ruling)
 }
 
-/// Record `request`'s ruling on `item_id` on `tx`, a transaction stamped from
-/// `caller` (with the grant [`gate`] answered) whose viewer is `viewer`.
-/// `ruled_at` is the [`normalize_ruled_at`] value. The caller commits; on an
-/// error nothing must be committed.
+/// Every `legacy_claim_ids` entry is a claim `viewer` reads on `conn`.
 ///
 /// # Errors
-/// As [`require_docket_item`] (re-decided on `tx`); [`DocketError::Conflict`]
-/// for a matched record that is not this item's current ruling;
+/// [`DocketError::Invalid`] on `legacy_claim_ids` for an id the caller
+/// cannot read (answered as missing, whether or not it exists).
+async fn require_readable_legacy(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    ids: &[Uuid],
+) -> Result<(), DocketError> {
+    for id in ids {
+        if ClaimRepository::get_by_id(&mut *conn, viewer, ClaimId::from_uuid(*id))
+            .await?
+            .is_none()
+        {
+            return Err(DocketError::invalid(
+                "legacy_claim_ids",
+                format!("legacy claim {id} not found"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `ruling -derived_from-> legacy` for each of `legacy`, on `tx` (stamped
+/// from the caller), signed with `attest` at INSERT; an edge that exists is
+/// kept. The edges tenancy trigger decides each edge's owner from its
+/// endpoints: the ruling's team, co-owned by a legacy claim's group when that
+/// claim is private to another group (which the caller only has to read).
+async fn link_legacy(
+    tx: &mut PgConnection,
+    attest: Option<EdgeSigningKey<'_>>,
+    ruling: Uuid,
+    legacy: &[Uuid],
+) -> Result<(), DocketError> {
+    for id in legacy {
+        if *id == ruling {
+            return Err(DocketError::invalid(
+                "legacy_claim_ids",
+                "legacy_claim_ids names this ruling itself",
+            ));
+        }
+        EdgeRepository::create_if_not_exists_signed_conn(
+            &mut *tx,
+            attest,
+            ruling,
+            "claim",
+            *id,
+            "claim",
+            DERIVED_FROM,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(write_error("edge"))?;
+    }
+    Ok(())
+}
+
+/// Record `request`'s ruling on `item_id` on `tx`, a transaction stamped from
+/// `caller` (with the grant [`gate`] answered) whose viewer is `viewer`.
+/// `ruled_at` is the [`normalize_ruled_at`] value. The ruling is linked to
+/// each of `request.legacy_claim_ids` (`ruling -derived_from-> legacy`), a
+/// new ruling and a re-submitted one alike. The caller commits; on an error
+/// nothing must be committed.
+///
+/// # Errors
+/// As [`require_docket_item`] (re-decided on `tx`); [`DocketError::Invalid`]
+/// on `legacy_claim_ids` for one out of bounds ([`validate_legacy_claim_ids`])
+/// or one the caller cannot read; [`DocketError::Conflict`] for a matched
+/// record that is not this item's current ruling;
 /// [`DocketError::WriteRefused`] for a write the database refused.
 pub async fn record_ruling_on(
     tx: &mut PgConnection,
@@ -852,6 +958,8 @@ pub async fn record_ruling_on(
 ) -> Result<RecordRulingResponse, DocketError> {
     // Re-decided on the write transaction: the gate's read scope is gone.
     require_docket_item(&mut *tx, viewer, item_id).await?;
+    validate_legacy_claim_ids(item_id, &request.legacy_claim_ids)?;
+    require_readable_legacy(&mut *tx, viewer, &request.legacy_claim_ids).await?;
     let mut property = serde_json::json!({
         "item_id": item_id,
         "choice": request.choice,
@@ -895,6 +1003,9 @@ pub async fn record_ruling_on(
              supersedes it; add to the note to record it again; nothing was written"
         )));
     }
+    // On a re-submit too: a ruling recorded before its legacy claims were
+    // known gains the links by being sent again with them.
+    link_legacy(&mut *tx, attest, claim_id, &request.legacy_claim_ids).await?;
     Ok(RecordRulingResponse {
         ruling,
         was_created: written.was_created,
@@ -1579,6 +1690,7 @@ mod tests {
             note: "n".repeat(MAX_NOTE_BYTES),
             ruled_at: None,
             option_label: Some("é".repeat(MAX_OPTION_LABEL_CHARS)),
+            legacy_claim_ids: vec![],
         };
         assert!(validate_ruling(&ok).is_ok());
         let mut long = ok.clone();
