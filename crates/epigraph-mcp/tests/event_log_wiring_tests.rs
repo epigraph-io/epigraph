@@ -121,6 +121,7 @@ async fn submit_claim_emits_claim_created_event() {
             event_type: Some("claim.created".to_string()),
             actor_id: None,
             limit: Some(50),
+            ..Default::default()
         },
     )
     .await
@@ -281,6 +282,7 @@ async fn claim_repo_create_emits_claim_created_event() {
             event_type: Some("claim.created".to_string()),
             actor_id: Some(agent_id.to_string()),
             limit: Some(50),
+            ..Default::default()
         },
     )
     .await
@@ -366,6 +368,7 @@ async fn claim_repo_create_with_id_if_absent_emits_once() {
             event_type: Some("claim.created".to_string()),
             actor_id: Some(agent_id.to_string()),
             limit: Some(50),
+            ..Default::default()
         },
     )
     .await
@@ -433,6 +436,7 @@ async fn create_agent_emits_agent_registered_event() {
             event_type: Some("agent.registered".to_string()),
             actor_id: Some(created.id.as_uuid().to_string()),
             limit: Some(10),
+            ..Default::default()
         },
     )
     .await
@@ -511,6 +515,7 @@ async fn tool_dispatch_emits_tool_invoked_event() {
             event_type: Some("tool.invoked".to_string()),
             actor_id: None,
             limit: Some(50),
+            ..Default::default()
         },
     )
     .await

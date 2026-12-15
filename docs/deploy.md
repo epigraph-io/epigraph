@@ -1710,6 +1710,15 @@ separate feed, and an event in one is not implied to be in the other. A
 subscriber that must not miss claims should reconcile against the API
 rather than rely on webhooks alone.
 
+To reconcile, page with the `(since, after_id)` cursor: both surfaces take it
+and return `next_cursor` to pass back, and both take `group_id` (one of the
+caller's own groups) to narrow to events naming that group's readable claims.
+The cursor is not commit-ordered: an event that commits after a later-started
+one can land behind a cursor that has already moved past it. A consumer that
+must not miss events re-reads 300 seconds (`EVENTS_SINCE_OVERLAP_SECS`) behind
+its cursor and dedupes by event id. A write transaction longer than that
+window can still be missed.
+
 ### Webhook egress guard
 
 One shared module, `epigraph_jobs::egress`, decides whether a webhook

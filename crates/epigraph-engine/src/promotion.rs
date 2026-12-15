@@ -44,8 +44,9 @@ const PROMOTION_THRESHOLD: f64 = 0.60;
 /// The frame a hypothesis is assessed on until it is promoted.
 pub const HYPOTHESIS_ASSESSMENT_FRAME: &str = "hypothesis_assessment";
 
-/// The frame a promotion MOVES the hypothesis's latest assessment onto (the
-/// source row is retired in the same transaction, backlog 846b808e).
+/// The frame a promotion MOVES every `hypothesis_assessment` BBA of the
+/// hypothesis onto, in place (migration 422's definer, backlog 4146768d;
+/// before it only the latest row moved, backlog 846b808e).
 pub const RESEARCH_VALIDITY_FRAME: &str = "research_validity";
 
 /// The `properties.hypothesis_status` a promotion writes.
@@ -211,6 +212,50 @@ pub async fn promoted_hypothesis_filing_frame(
                 "hypothesis {claim} is promoted, so its evidence is filed on \
                  {RESEARCH_VALIDITY_FRAME}, but {RESEARCH_VALIDITY_FRAME} has {} hypotheses and \
                  this evidence is binary; nothing was written",
+                row.hypotheses.len()
+            ),
+        });
+    }
+    Ok(Some(row))
+}
+
+/// The status frame row a hypothesis's belief lives on, for a writer that would
+/// otherwise file on `binary_truth` (the edge-factor wire): the frame its
+/// status reads ([`status_belief_frame`]: `hypothesis_assessment`, or
+/// `research_validity` once promoted), or `None` when `claim` is not a
+/// hypothesis (no `properties.hypothesis_status`) or the viewer cannot read
+/// it. Backlog 4146768d: every BBA on a
+/// hypothesis goes to its status frame, so the one fold its cache, its status
+/// and its promotion read holds all of them. Before this an edge into a
+/// hypothesis landed on `binary_truth`, which then took the claim's cache
+/// (the owner rule's rule 1) while status read the status frame.
+///
+/// # Errors
+/// `DbError::NotFound` when the frame does not exist (a hypothesis is
+/// created bound to it); `DbError::InvalidData` when it is not a
+/// two-hypothesis frame (binary masses would not address it); `DbError`
+/// when a read fails.
+pub async fn hypothesis_filing_frame(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim: uuid::Uuid,
+) -> Result<Option<epigraph_db::FrameRow>, epigraph_db::DbError> {
+    use epigraph_db::FrameRepository;
+    let Some(status) = hypothesis_status_of(&mut *conn, viewer, claim).await? else {
+        return Ok(None);
+    };
+    let target = status_belief_frame(Some(status.as_str()));
+    let Some(row) = FrameRepository::get_by_name(&mut *conn, viewer, target).await? else {
+        return Err(epigraph_db::DbError::NotFound {
+            entity: format!("frame {target}"),
+            id: claim,
+        });
+    };
+    if row.hypotheses.len() != 2 {
+        return Err(epigraph_db::DbError::InvalidData {
+            reason: format!(
+                "claim {claim} is a hypothesis, so its evidence is filed on {target}, but \
+                 {target} has {} hypotheses and this evidence is binary; nothing was written",
                 row.hypotheses.len()
             ),
         });

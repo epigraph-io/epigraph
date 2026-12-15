@@ -130,6 +130,13 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // `triple.rs::index_counts`; one scalar leaves the function.
     ("corpus_stats.rs", "agent_count"),
     ("evidence.rs", "delete"),
+    // Backlog 16f30831 (K9 import), WRITE paths on the caller's stamped
+    // transaction. `import_claim_conn`'s reads (the identity's current holder
+    // in the declared owner group; the written claim read back) only decide
+    // the import they guard; `declare_conn`'s UPDATE is spliced on the
+    // viewer's writable set.
+    ("external_identity.rs", "declare_conn"),
+    ("external_identity.rs", "import_claim_conn"),
     ("mass_function.rs", "list_claim_ids"),
     ("semantic_link.rs", "retract"),
     ("triple.rs", "index_counts"),
@@ -2026,6 +2033,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent_identity.rs",
+        "reconcile_snapshot_document",
+        "READ through migration 424's `epigraph_agent_prompt_stored_frame` SECURITY DEFINER \
+         function, EXECUTE-able by the `epigraph_identity_attestor` role ONLY (PUBLIC and its \
+         owner revoked): the CONNECTION's role is the authorisation, as for `register`, whose \
+         first step it is. Returns the agent_prompt_blobs frame stored under a key the caller \
+         names (the byte comparison with the caller's frame is no access limit; the attestor has \
+         no SELECT on agent_prompt_snapshots to enumerate keys); blobs carry no tenancy column, \
+         so there is nothing for a Viewer to filter.",
+    ),
+    (
+        "agent_identity.rs",
         "prompt_history",
         "READ through migration 161's `epigraph_agent_prompt_history` SECURITY DEFINER function, \
          the only reader of agent_prompt_snapshots / agent_prompt_blobs / agent_succession \
@@ -3760,6 +3778,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `hypothesis_assessment` to `research_validity`, and the definer refuses a session that \
          does not write the claim's owner group (BPF01) or a claim not yet promoted (BPF02). \
          It returns a count, no row. The viewer is spent on the stamp, which the definer reads.",
+    ),
+    (
+        "mass_function.rs",
+        "promote_hypothesis_bbas",
+        "WRITE through migration 422's SECURITY DEFINER `epigraph_promote_hypothesis_bbas` \
+         on the promotion's STAMPED transaction (`AppState::write_as`, or the CLI's maintenance \
+         connection): it moves every BBA of one promoted hypothesis from \
+         `hypothesis_assessment` to `research_validity` in place, and the definer refuses a \
+         session that does not write the claim (BPB01), a claim not yet promoted (BPB02) or a \
+         move that would collide on `research_validity` (BPB04). It returns a count, no row. \
+         The viewer is spent on the stamp, which the definer reads.",
     ),
     (
         "paper.rs",
@@ -6357,6 +6386,24 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "Self::same_tenancy_duplicate",
             "sqlx::query_scalar(SELECT).fetch_optional",
+        ],
+    ),
+    // write (backlog 16f30831, K9 import), all on the caller's stamped
+    // transaction: the transaction-scoped advisory lock that serializes one
+    // identity's imports; the read of its current holder in the declared owner
+    // group (423's row policy and claims' row security hide one the session
+    // cannot read) and the read-back of the claim just written, each only
+    // compared to decide the import; and the two writes, whose WITH CHECK
+    // judges the stamp. The declaration itself (`declare_conn`) is spliced.
+    (
+        "external_identity.rs",
+        "import_claim_conn",
+        &[
+            "ClaimRepository::create_signed_reporting_conn",
+            "ClaimRepository::supersede_act_conn",
+            "sqlx::query(SELECT).execute",
+            "sqlx::query_as(dynamic).fetch_optional",
+            "sqlx::query_as(dynamic).fetch_optional",
         ],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.

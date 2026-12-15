@@ -270,6 +270,7 @@ async fn listed_tool_invoked(
             event_type: Some("tool.invoked".to_string()),
             actor_id: actor.map(|a| a.to_string()),
             limit: Some(500),
+            ..Default::default()
         },
     )
     .await

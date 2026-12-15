@@ -407,8 +407,9 @@ async fn the_app_role_cannot_register_even_with_a_forged_principal(pool: PgPool)
 /// it is a maintenance-owned definer pinned to a search_path. No other role can
 /// act as it, and the only privilege granted to it BY NAME, on any function or
 /// relation in `public`, is that EXECUTE plus, since migration 166, EXECUTE on
-/// `epigraph_role_agent_may_run` and, since migration 360, EXECUTE on
-/// `epigraph_role_owner_may_run` (a catalog sweep, not a hand list).
+/// `epigraph_role_agent_may_run`, since migration 360, EXECUTE on
+/// `epigraph_role_owner_may_run` and, since migration 424, EXECUTE on
+/// `epigraph_agent_prompt_stored_frame` (a catalog sweep, not a hand list).
 ///
 /// NOLOGIN is pinned in the migration TEXT, not on the role: the role is
 /// cluster-wide and operations give it LOGIN on any cluster where the host
@@ -459,6 +460,13 @@ async fn the_attestor_role_holds_registration_and_nothing_else_it_could_abuse(po
     assert_eq!(
         granted,
         vec![
+            // Migration 424: before registering, the writer reads the frame
+            // stored under a key it names, to verify it (the byte comparison
+            // with its own frame saves a transfer and limits nothing). The
+            // attestor can already store a frame under any key and has no
+            // SELECT on agent_prompt_snapshots to learn keys; a second host or
+            // tenant on this role would widen what the read discloses.
+            "epigraph_agent_prompt_stored_frame(bytea,bytea) EXECUTE".to_string(),
             "epigraph_register_agent_identity(bytea,uuid,text,text,text,bytea,jsonb) EXECUTE"
                 .to_string(),
             // Migration 166: the host asks whether a role-attached identity may
@@ -470,7 +478,8 @@ async fn the_attestor_role_holds_registration_and_nothing_else_it_could_abuse(po
             // held. One (role, agent) pair at a time, never the roster.
             "epigraph_role_owner_may_run(uuid,uuid) EXECUTE".to_string(),
         ],
-        "the attestor holds exactly the registration and the two role questions"
+        "the attestor holds exactly the stored-frame read, the registration and the two role \
+         questions"
     );
 
     let member_of: Vec<String> = sqlx::query_scalar(

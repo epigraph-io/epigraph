@@ -1391,7 +1391,8 @@ pub(crate) async fn create_claim_core(
         let provenance_sig: &[u8] = &[];
 
         if let Err(e) = crate::middleware::provenance::record_provenance(
-            &state.db_pool,
+            state,
+            crate::middleware::provenance::ProvenanceSession::Viewer(viewer),
             ctx,
             "claim",
             claim_uuid,
@@ -2327,7 +2328,8 @@ pub async fn update_claim(
     {
         let content_hash = blake3::hash(id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
-            &state.db_pool,
+            &state,
+            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
             &auth,
             "claim",
             id,

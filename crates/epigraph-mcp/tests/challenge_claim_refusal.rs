@@ -306,6 +306,7 @@ async fn listing_a_privatized_claims_challenges_is_no_existence_oracle(pool: PgP
         event_type: Some("claim.challenged".to_string()),
         actor_id: None,
         limit: Some(100),
+        ..Default::default()
     };
     let ev_before = list_events(&server, &stranger_viewer, challenged())
         .await

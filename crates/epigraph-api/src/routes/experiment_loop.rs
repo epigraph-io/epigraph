@@ -801,14 +801,24 @@ pub async fn analyze_result(
         .id;
 
     let masses_json = mass_result.mass_function.masses_to_json();
-    epigraph_db::MassFunctionRepository::store(
+    // Keyed on the analysed RESULT's slot (migration 422, backlog 4146768d):
+    // one row per (agent, result). Under the agent's unslotted key (267's
+    // NULLS NOT DISTINCT unique key) an analysis of a second result by the
+    // same agent replaced the first, so only the last result ever reached
+    // the fold. Keyed on the result, not on the fresh `analyses` row, a
+    // re-analysis of the SAME result replaces its row instead of adding a
+    // copy the fold would count as independent evidence. The E3 observation
+    // slot (backlog a9b886ca) replaces this key when it lands.
+    epigraph_db::MassFunctionRepository::store_in_slot(
         &mut *tx,
         hypothesis_id,
         frame_id,
         Some(author),
+        epigraph_db::BbaSlot::Analysis(result_id),
         &masses_json,
         None,
         Some("error_derived"),
+        None, // source_strength: the fold derives the reliability from the type
         // Untyped on purpose (bc06ec6f): the only type source in scope is the
         // submitter-declared `data_source`, and typing from it would raise the
         // row above the 0.5 unknown-type weight.
@@ -818,6 +828,16 @@ pub async fn analyze_result(
     )
     .await
     .map_err(|e| stamped_write_failed("Failed to store the mass function", e))?;
+
+    // Refold the hypothesis's cache by the owner rule every recompute uses, so
+    // `get_belief` serves the fold that holds this analysis (the status and
+    // the promotion gate fold the same frame). Without it the cache kept
+    // whatever the last other writer folded.
+    epigraph_engine::edge_factor::recompute_claim_cached_belief(&mut tx, &viewer, hypothesis_id)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to refold the hypothesis's belief: {e}"),
+        })?;
 
     // Update statuses
     epigraph_db::ExperimentResultRepository::update_status(&mut *tx, result_id, "complete")
