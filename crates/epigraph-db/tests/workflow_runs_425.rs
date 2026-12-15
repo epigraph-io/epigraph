@@ -294,6 +294,7 @@ async fn report_under(
         variance: 0.0,
         step_executions_written: 0,
         unresolved_step_indices: vec![],
+        outcome_claim_id: None,
     };
     let mut tx = scoped.begin_as(viewer).await.expect("begin_as");
     let id = WorkflowRepository::insert_hierarchical_outcome_report(
