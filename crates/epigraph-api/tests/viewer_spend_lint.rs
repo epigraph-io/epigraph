@@ -1397,11 +1397,44 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "recall_with_context",
         &["recall_with_context_query_embedding"],
     ),
-    // The Rulings Docket write path (backlog f717ae8c) left this directory
-    // for `epigraph-service`'s `rulings_docket::record` (backlog 3ed8be55),
-    // whose doc carries the reasons its gate's and write's unviewed calls had
-    // here (the caller's own write authority, the tenancy reads on the write
-    // transaction, the stamped writes); the handlers pass the viewer to it.
+    // Rulings Docket write path (backlog f717ae8c). gated: `gate` reads the
+    // item through the viewer first (404); `GroupRepository::get_by_id_conn`
+    // then reads the named group on the same `read_as(viewer)` connection
+    // (stamped: row security shows only a group the caller may see, so only a
+    // visible personal group is recognised), and
+    // `ClaimRepository::resolve_visibility_choice` is the caller's OWN write
+    // authority (definers bound to the caller as principal, migration 346).
+    (
+        "rulings_record.rs",
+        "gate",
+        &[
+            "ClaimRepository::resolve_visibility_choice",
+            "GroupRepository::get_by_id_conn",
+        ],
+    ),
+    // stamped: the tenancy of the ruling claim this request just read through
+    // the viewer, on the same write transaction.
+    ("rulings_record.rs", "read_ruling", &["owner_of"]),
+    // untenanted: the caller's own agent row (its key, when no API signer
+    // attests). write: the new claim's label and properties, the
+    // `item -RESOLVED_BY|relates_to-> claim` edge and the caller's `AUTHORED`
+    // edge, on the transaction stamped from the caller after the item was read
+    // through the viewer; the edge trigger and WITH CHECK decide the edges.
+    // stamped: `owner_of` reads the tenancy of the duplicate claim
+    // `create_or_get_signed` just found through the viewer, on the same
+    // transaction, to refuse (409) a match another group owns.
+    (
+        "rulings_record.rs",
+        "write_record",
+        &[
+            "AgentRepository::get_by_id",
+            "ClaimRepository::set_properties_conn",
+            "ClaimRepository::update_labels_conn",
+            "EdgeRepository::create_if_not_exists_signed_conn",
+            "EdgeRepository::create_if_not_exists_signed_conn",
+            "owner_of",
+        ],
+    ),
     // no SQL (embeddings, including `generate_walk_query_embedding`, the
     // pageable request's variant that answers 503 instead of the mock when the
     // service fails). The centroid-dimension probe's `sqlx::query_scalar` left

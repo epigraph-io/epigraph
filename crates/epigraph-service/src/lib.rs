@@ -75,10 +75,6 @@
 //!   context and its parameter and answer types, run by the MCP
 //!   `recall_with_context` and `claim_context` tools and by
 //!   `POST /api/v1/recall/context` (backlog e4437f4d).
-//! * [`rulings_docket`]: the Rulings Docket's read core (the docket list, one
-//!   item, the conflict clusters) and write core (an operator ruling, a
-//!   dossier), run by `epigraph-api`'s docket routes and the MCP docket tools
-//!   (backlog 3ed8be55).
 //! * [`llm`] (feature `llm`): the LLM client factory (`create_llm_client`)
 //!   and the built-in providers, which the API's `genai` route and the
 //!   operator CLI share (backlog 365f85a4).
@@ -120,7 +116,6 @@ pub mod llm;
 pub mod operator_link;
 pub mod recall;
 pub mod recall_context;
-pub mod rulings_docket;
 pub mod themes;
 pub mod workflow_outcome;
 pub mod write_identity;

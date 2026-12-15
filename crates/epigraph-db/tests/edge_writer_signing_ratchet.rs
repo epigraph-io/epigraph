@@ -465,6 +465,12 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     site(
+        "crates/epigraph-api/src/routes/rulings_record.rs",
+        "write_record",
+        2,
+        Signed,
+    ),
+    site(
         "crates/epigraph-api/src/routes/spans.rs",
         "close_span",
         2,
@@ -764,25 +770,6 @@ const REGISTER: &[Site] = &[
     site(
         "crates/epigraph-mcp/src/tools/perspectives.rs",
         "create_perspective",
-        1,
-        Signed,
-    ),
-    // The Rulings Docket record write (the item edge and the caller's
-    // AUTHORED edge), moved from `epigraph-api`'s `routes/rulings_record.rs`
-    // so the MCP docket tools run it too (backlog 3ed8be55); signed with the
-    // front end's key at INSERT.
-    site(
-        "crates/epigraph-service/src/rulings_docket/record.rs",
-        "write_record",
-        2,
-        Signed,
-    ),
-    // The decision item an MCP agent files with its dossier: the caller's
-    // AUTHORED edge on the new item, signed with the front end's key at
-    // INSERT (backlog 3ed8be55).
-    site(
-        "crates/epigraph-service/src/rulings_docket/record.rs",
-        "write_item",
         1,
         Signed,
     ),
