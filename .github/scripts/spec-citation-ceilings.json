@@ -71,7 +71,6 @@
   "crates/epigraph-db/tests/fk_action_guard_ratchet.rs": 4,
   "crates/epigraph-db/tests/mass_function_purge_guard.rs": 12,
   "crates/epigraph-db/tests/no_role_blind_belief_reads.rs": 70,
-  "crates/epigraph-db/tests/no_unscoped_pool.rs": 1,
   "crates/epigraph-db/tests/retired_edges_stay.rs": 5,
   "crates/epigraph-db/tests/retracted_bba_delete_lint.rs": 3,
   "crates/epigraph-db/tests/retracted_bba_kept.rs": 3,

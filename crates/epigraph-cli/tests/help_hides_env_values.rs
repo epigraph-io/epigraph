@@ -122,6 +122,11 @@ const BINS: &[(&str, Option<&str>, &str)] = &[
         "src/bin/hypothesis.rs",
     ),
     (
+        "hypothesis_fold_census",
+        Some(env!("CARGO_BIN_EXE_hypothesis_fold_census")),
+        "src/bin/hypothesis_fold_census.rs",
+    ),
+    (
         "ingest-document",
         Some(env!("CARGO_BIN_EXE_ingest-document")),
         "src/bin/ingest_document.rs",

@@ -2144,3 +2144,142 @@ async fn a_flat_workflow_claims_recorded_run_follows_restrict_and_reverse(pool: 
         "the reversal restores the run with its claim"
     );
 }
+
+/// A `provenance_log` row about `(kind, record)`, written on the harness
+/// superuser; migration 421's stamp gives it the record's pair.
+async fn provenance_row(pool: &PgPool, kind: &str, record: Uuid) -> Uuid {
+    let client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, created_at, updated_at) \
+         VALUES ($1, $2, '95c3f4fc-restrict-client', 'human', ARRAY['claims:write'], \
+                 ARRAY['claims:write'], 'active', now(), now())",
+    )
+    .bind(client)
+    .bind(client.to_string())
+    .execute(pool)
+    .await
+    .expect("an oauth client");
+    sqlx::query_scalar(
+        "INSERT INTO provenance_log \
+           (record_type, record_id, action, submitted_by, principal_id, authorization_chain, \
+            authorization_type, content_hash, provenance_sig, token_jti, scopes_used) \
+         VALUES ($1, $2, 'create', $3, $3, ARRAY['00000000-0000-0000-0000-000000000001'::uuid], \
+                 'auto_policy', '\\x00'::bytea, '\\x'::bytea, gen_random_uuid(), \
+                 ARRAY['claims:write']) RETURNING id",
+    )
+    .bind(kind)
+    .bind(record)
+    .bind(client)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("a provenance row about {kind} {record}: {e}"))
+}
+
+/// Migration 421 (backlog 95c3f4fc): a claim's provenance rows, and those of
+/// its evidence and trace, follow the claim when `restrict-claims` narrows it
+/// and when the reversal restores it. The follow triggers' UPDATEs are rows
+/// the batch's census must account for, or it rolls the batch back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claims_provenance_rows_follow_restrict_and_reverse(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let rows = [
+        provenance_row(&pool, "claim", fx.a).await,
+        provenance_row(&pool, "evidence", fx.ev_a).await,
+        provenance_row(&pool, "trace", fx.trace).await,
+    ];
+    // Every edge on A, whatever the batch does to it: each row must carry its
+    // edge's pair after the batch and after the reversal.
+    let edge_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM edges WHERE source_id = $1 OR target_id = $1")
+            .bind(fx.a)
+            .fetch_all(&pool)
+            .await
+            .expect("A's edges");
+    assert!(edge_ids.contains(&fx.e_ad), "PREMISE: A has edges");
+    let mut edge_rows = Vec::new();
+    for e in &edge_ids {
+        edge_rows.push((*e, provenance_row(&pool, "edge", *e).await));
+    }
+    let edge_pairs = |pool: PgPool, edge_rows: Vec<(Uuid, Uuid)>| async move {
+        let mut out = Vec::new();
+        for (e, p) in edge_rows {
+            let edge: (Uuid, String, Option<Uuid>) = sqlx::query_as(
+                "SELECT owner_group_id, visibility::text, co_owner_group_id FROM edges WHERE id = $1",
+            )
+            .bind(e)
+            .fetch_one(&pool)
+            .await
+            .expect("edge pair");
+            let prov: (Uuid, String, Option<Uuid>) = sqlx::query_as(
+                "SELECT owner_group_id, visibility::text, co_owner_group_id \
+                   FROM provenance_log WHERE id = $1",
+            )
+            .bind(p)
+            .fetch_one(&pool)
+            .await
+            .expect("provenance pair");
+            out.push((e, edge, prov));
+        }
+        out
+    };
+    for (e, edge, prov) in edge_pairs(pool.clone(), edge_rows.clone()).await {
+        assert_eq!(prov, edge, "PREMISE: edge {e}'s row carries its pair");
+    }
+    let before = row(&pool, "claims", fx.a).await;
+    assert_eq!(before.1, "public", "PREMISE: the claim starts public");
+    for p in rows {
+        assert_eq!(
+            row(&pool, "provenance_log", p).await,
+            before,
+            "PREMISE: the row carries its record's pair"
+        );
+    }
+
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(row(&pool, "claims", fx.a).await, grp(fx.target));
+    for p in rows {
+        assert_eq!(
+            row(&pool, "provenance_log", p).await,
+            grp(fx.target),
+            "the provenance row narrows with its record"
+        );
+    }
+    let narrowed = edge_pairs(pool.clone(), edge_rows.clone()).await;
+    assert!(
+        narrowed.iter().any(|(_, edge, _)| edge.1 == "group"),
+        "PREMISE: the batch narrows at least one of A's edges: {narrowed:?}"
+    );
+    for (e, edge, prov) in narrowed {
+        assert_eq!(prov, edge, "edge {e}'s row follows the batch");
+    }
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(row(&pool, "claims", fx.a).await, before);
+    for p in rows {
+        assert_eq!(
+            row(&pool, "provenance_log", p).await,
+            before,
+            "the reversal restores the provenance row with its record"
+        );
+    }
+    for (e, edge, prov) in edge_pairs(pool.clone(), edge_rows).await {
+        assert_eq!(prov, edge, "edge {e}'s row follows the reversal");
+    }
+}

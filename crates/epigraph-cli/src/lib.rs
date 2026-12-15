@@ -46,6 +46,8 @@ pub mod enrichment;
 #[cfg(feature = "db")]
 pub mod evidence_type_backfill;
 #[cfg(feature = "db")]
+pub mod hypothesis_fold_census;
+#[cfg(feature = "db")]
 pub mod k10_retro;
 #[cfg(feature = "genai")]
 pub mod matching_client;

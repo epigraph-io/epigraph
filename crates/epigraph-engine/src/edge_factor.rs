@@ -189,10 +189,11 @@ pub async fn auto_wire_ds_for_edge_with(
     };
 
     let is_intra = edge_source_is_intra(&mut *conn, source_id, target_id).await?;
-    // Edge BBAs all land on the binary_truth frame today (see ensure_binary_frame
-    // below); if a future edge_factor path writes to a different frame, the
-    // per-frame override naturally follows because we look up by frame_id.
-    let frame_row = ensure_binary_frame_row(&mut *conn, viewer).await?;
+    // The frame the BBA lands on: `binary_truth`, except that an edge into a
+    // HYPOTHESIS files on its status frame (backlog 4146768d), and a re-wire
+    // stays on the frame its row already sits on (`edge_bba_frame`). The
+    // per-frame overrides follow, because they are looked up by frame_id.
+    let (frame_row, frame) = edge_bba_frame(&mut *conn, viewer, target_id, Some(edge_id)).await?;
     let frame_id = frame_row.id;
     let intra_factor = edge_intra_locality_factor(&mut *conn, frame_id, profile).await?;
     let EdgeBba {
@@ -201,7 +202,6 @@ pub async fn auto_wire_ds_for_edge_with(
         evidence_type: stored_evidence_type,
         locality_tag,
     } = finish_edge_bba(&restricted, relationship, is_intra, intra_factor, profile)?;
-    let frame = binary_frame()?;
 
     FrameRepository::assign_claim(&mut *conn, target_id, frame_id, Some(0))
         .await
@@ -291,9 +291,70 @@ pub async fn refold_target_after_edge_wires(
     viewer: &epigraph_db::visibility::Viewer,
     target_id: Uuid,
 ) -> Result<bool, String> {
-    let frame_row = ensure_binary_frame_row(&mut *conn, viewer).await?;
-    let frame = binary_frame()?;
-    refold_binary_cache(&mut *conn, viewer, target_id, &frame_row, &frame).await
+    // The frame the target's new edge BBAs are filed on (its status frame for a
+    // hypothesis, backlog 4146768d); a hypothesis whose cache `binary_truth`
+    // still owns (an edge wired before that change) refolds there instead.
+    let (frame_row, frame) = edge_bba_frame(&mut *conn, viewer, target_id, None).await?;
+    if refold_binary_cache(&mut *conn, viewer, target_id, &frame_row, &frame).await? {
+        return Ok(true);
+    }
+    if frame_row.name == BINARY_FRAME_NAME {
+        return Ok(false);
+    }
+    let binary_row = ensure_binary_frame_row(&mut *conn, viewer).await?;
+    refold_binary_cache(&mut *conn, viewer, target_id, &binary_row, &binary_frame()?).await
+}
+
+/// The frame an edge BBA on `target_id` is stored on, with its DS frame
+/// (backlog 4146768d):
+///
+/// 1. when `edge_id` is given and the edge already has a row on the target
+///    (a re-wire; retracted rows included, since a retracted row holds its
+///    key), the frame that row sits on, so a re-wire never adds a second row
+///    for one edge on another frame;
+/// 2. else, for a hypothesis, its status frame
+///    ([`crate::promotion::hypothesis_filing_frame`]), the frame its status,
+///    its promotion and (holding all its inputs) its cache read;
+/// 3. else the canonical `binary_truth` frame.
+async fn edge_bba_frame(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    target_id: Uuid,
+    edge_id: Option<Uuid>,
+) -> Result<(epigraph_db::FrameRow, FrameOfDiscernment), String> {
+    if let Some(edge_id) = edge_id {
+        let held = MassFunctionRepository::edge_slot_frame(&mut *conn, viewer, target_id, edge_id)
+            .await
+            .map_err(|e| format!("edge_slot_frame: {e}"))?;
+        if let Some(held) = held {
+            if let Some(row) = FrameRepository::get_by_id(&mut *conn, viewer, held)
+                .await
+                .map_err(|e| format!("frame get_by_id: {e}"))?
+            {
+                if row.name == BINARY_FRAME_NAME {
+                    return Ok((row, binary_frame()?));
+                }
+                // belief-profile: allow-literal (a binary frame's hypothesis count)
+                if row.hypotheses.len() == 2 {
+                    let frame = FrameOfDiscernment::new(row.name.clone(), row.hypotheses.clone())
+                        .map_err(|e| format!("build frame {}: {e}", row.name))?;
+                    return Ok((row, frame));
+                }
+            }
+        }
+    }
+    if let Some(row) = crate::promotion::hypothesis_filing_frame(&mut *conn, viewer, target_id)
+        .await
+        .map_err(|e| format!("hypothesis filing frame: {e}"))?
+    {
+        let frame = FrameOfDiscernment::new(row.name.clone(), row.hypotheses.clone())
+            .map_err(|e| format!("build frame {}: {e}", row.name))?;
+        return Ok((row, frame));
+    }
+    Ok((
+        ensure_binary_frame_row(&mut *conn, viewer).await?,
+        binary_frame()?,
+    ))
 }
 
 /// The refold half of an edge wire, shared by the immediate wire and
@@ -338,7 +399,8 @@ async fn refold_binary_cache(
         tracing::debug!(
             target = %target_id,
             owner = ?owner,
-            "edge BBA stored; the target's cache is not binary_truth's to refold"
+            frame = %frame_row.name,
+            "edge BBA stored; the target's cache is not this frame's to refold"
         );
         Ok(false)
     }
@@ -1108,6 +1170,11 @@ pub async fn frame_fold_profile(
 #[derive(Debug, Clone, PartialEq)]
 pub struct CombinedBeliefPreview {
     pub belief: f64,
+    /// Belief in the claim's hypothesis being FALSE on the frame: `Bel` of
+    /// every OTHER hypothesis of the frame (on a binary frame, `Bel({1})`
+    /// for a claim at index 0). The hypothesis status and promotion gate read
+    /// it beside [`Self::belief`] from this one fold (backlog 4146768d).
+    pub disbelief: f64,
     pub plausibility: f64,
     pub pignistic_prob: f64,
     pub conflict_k: f64,
@@ -1772,6 +1839,15 @@ async fn preview_of_combined(
 
     let target = FocalElement::positive(BTreeSet::from([hypothesis_index]));
     let bel = measures::belief(combined, &target);
+    let others: BTreeSet<usize> = (0..frame.hypothesis_count())
+        .filter(|i| *i != hypothesis_index)
+        .collect();
+    let disbelief = if others.is_empty() {
+        // belief-profile: allow-literal (Bel of the empty set, zero by definition)
+        0.0
+    } else {
+        measures::belief(combined, &FocalElement::positive(others))
+    };
     let pl = measures::plausibility(combined, &target);
     let betp = measures::pignistic_probability(combined, hypothesis_index);
     let missing = combined.mass_of_missing();
@@ -1810,6 +1886,7 @@ async fn preview_of_combined(
 
     Ok(CombinedBeliefPreview {
         belief: bel,
+        disbelief,
         plausibility: pl,
         pignistic_prob: betp,
         conflict_k: conflict,
