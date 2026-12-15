@@ -3,10 +3,17 @@
 //! owned by the operators' TEAM group.
 //!
 //! * `POST /api/v1/rulings/docket/:item_id/ruling`: an `operator-ruling`
-//!   claim, `properties.ruling = {item_id, choice, note, ruled_at}`, content
-//!   `Ruling on <item_id>: <choice>. <note>`, and the edge
-//!   `item -RESOLVED_BY-> ruling` (the direction `ingest_git` uses:
+//!   claim, `properties.ruling = {item_id, choice, note, ruled_at[,
+//!   option_label]}`, content `Ruling on <item_id>: <choice>. <note>`, and the
+//!   edge `item -RESOLVED_BY-> ruling` (the direction `ingest_git` uses:
 //!   `target -RESOLVED_BY-> PR`).
+//!
+//!   `option_label` (at most 200 characters, optional) is the chosen
+//!   option's label as the operator saw it, so a bare choice still reads
+//!   right after the item's dossier is replaced. It is stored beside the
+//!   ruling and read back, but it is NOT part of the content: a re-submit
+//!   with or without a label matches the same ruling (and, like every
+//!   re-submit, rewrites nothing on it). A blank label is not stored.
 //! * `PUT /api/v1/rulings/docket/:item_id/dossier`: a `ruling-dossier` claim,
 //!   `properties.dossier = {item_id, question, background, options,
 //!   recommendation, cluster[, stakes][, context]}`, content
@@ -109,7 +116,8 @@ pub use core::{
     dossier_content, dossier_digest16, is_docket_item, ruling_content, Dossier, DossierContext,
     DossierInput, DossierOption, DossierRecommendation, PutDossierRequest, PutDossierResponse,
     RecordRulingRequest, RecordRulingResponse, Ruling, MAX_CHOICE_CHARS, MAX_NOTE_BYTES,
-    MAX_RULED_AT_SKEW_SECS, OPERATOR_RULING_LABEL, RELATES_TO, RESOLVED_BY, RULING_DOSSIER_LABEL,
+    MAX_OPTION_LABEL_CHARS, MAX_RULED_AT_SKEW_SECS, OPERATOR_RULING_LABEL, RELATES_TO, RESOLVED_BY,
+    RULING_DOSSIER_LABEL,
 };
 pub use epigraph_service::rulings_docket::DOCKET_LABELS;
 

@@ -63,9 +63,10 @@
 //!
 //! `DocketItem` is `{item_id, content, labels, agent_id, created_at, status,
 //! dossier_claim_id, dossier, current_ruling, ruling_count}`; `Ruling` is
-//! `{claim_id, item_id, choice, note, ruled_at, author_agent_id,
-//! owner_group_id, created_at, is_current}`, its `ruled_at` the value the
-//! order used.
+//! `{claim_id, item_id, choice, note, ruled_at, option_label?,
+//! author_agent_id, owner_group_id, created_at, is_current}`, its `ruled_at`
+//! the value the order used and `option_label` present only when the ruling
+//! was recorded with one.
 //!
 //! # Who sees what
 //!

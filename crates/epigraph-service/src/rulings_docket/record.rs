@@ -45,6 +45,8 @@ pub const RELATES_TO: &str = "relates_to";
 
 /// The longest `choice`, in characters.
 pub const MAX_CHOICE_CHARS: usize = 200;
+/// The longest `option_label`, in characters.
+pub const MAX_OPTION_LABEL_CHARS: usize = 200;
 /// The longest `note`, in bytes.
 pub const MAX_NOTE_BYTES: usize = 20_000;
 
@@ -90,6 +92,12 @@ pub struct RecordRulingRequest {
     /// the historical time.
     #[serde(default)]
     pub ruled_at: Option<String>,
+    /// The chosen option's label as the operator saw it (0..=200
+    /// characters), so the choice still reads right after the dossier is
+    /// replaced. Stored in `properties.ruling` only, never in the content, so
+    /// it does not change which ruling a re-submit matches. Blank is absent.
+    #[serde(default)]
+    pub option_label: Option<String>,
 }
 
 /// A ruling, as the write path returns it (contract (f)).
@@ -100,6 +108,9 @@ pub struct Ruling {
     pub choice: String,
     pub note: String,
     pub ruled_at: String,
+    /// The chosen option's label, when the ruling was recorded with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_label: Option<String>,
     pub author_agent_id: Uuid,
     pub owner_group_id: Uuid,
     pub created_at: DateTime<Utc>,
@@ -306,10 +317,16 @@ pub fn normalize_ruled_at(raw: Option<&str>, now: DateTime<Utc>) -> Result<Strin
     Ok(at.to_rfc3339_opts(SecondsFormat::Micros, true))
 }
 
-/// The bounds of a ruling's `choice` and `note`.
+/// `option_label` as stored: absent when blank.
+#[must_use]
+pub fn option_label_of(label: Option<&str>) -> Option<&str> {
+    label.filter(|l| !l.trim().is_empty())
+}
+
+/// The bounds of a ruling's `choice`, `note` and `option_label`.
 ///
 /// # Errors
-/// [`DocketError::Invalid`] on field `choice` or `note`.
+/// [`DocketError::Invalid`] on field `choice`, `note` or `option_label`.
 pub fn validate_ruling(req: &RecordRulingRequest) -> Result<(), DocketError> {
     let n = req.choice.chars().count();
     if req.choice.trim().is_empty() || n > MAX_CHOICE_CHARS {
@@ -322,6 +339,14 @@ pub fn validate_ruling(req: &RecordRulingRequest) -> Result<(), DocketError> {
         return Err(DocketError::invalid(
             "note",
             format!("note must be at most {MAX_NOTE_BYTES} bytes"),
+        ));
+    }
+    if option_label_of(req.option_label.as_deref())
+        .is_some_and(|l| l.chars().count() > MAX_OPTION_LABEL_CHARS)
+    {
+        return Err(DocketError::invalid(
+            "option_label",
+            format!("option_label must be at most {MAX_OPTION_LABEL_CHARS} characters"),
         ));
     }
     Ok(())
@@ -770,6 +795,7 @@ async fn read_ruling(
         choice: text("choice"),
         note: text("note"),
         ruled_at: text("ruled_at"),
+        option_label: r["option_label"].as_str().map(str::to_string),
         author_agent_id: claim.agent_id.as_uuid(),
         owner_group_id: owner_of(conn, claim_id).await?,
         created_at: claim.created_at,
@@ -826,6 +852,15 @@ pub async fn record_ruling_on(
 ) -> Result<RecordRulingResponse, DocketError> {
     // Re-decided on the write transaction: the gate's read scope is gone.
     require_docket_item(&mut *tx, viewer, item_id).await?;
+    let mut property = serde_json::json!({
+        "item_id": item_id,
+        "choice": request.choice,
+        "note": request.note,
+        "ruled_at": ruled_at,
+    });
+    if let Some(label) = option_label_of(request.option_label.as_deref()) {
+        property["option_label"] = serde_json::Value::from(label);
+    }
     let written = write_record(
         &mut *tx,
         attest,
@@ -836,12 +871,7 @@ pub async fn record_ruling_on(
         ruling_content(item_id, &request.choice, &request.note),
         OPERATOR_RULING_LABEL,
         "ruling",
-        serde_json::json!({
-            "item_id": item_id,
-            "choice": request.choice,
-            "note": request.note,
-            "ruled_at": ruled_at,
-        }),
+        property,
         RESOLVED_BY,
     )
     .await?;
@@ -1548,6 +1578,7 @@ mod tests {
             choice: "é".repeat(MAX_CHOICE_CHARS),
             note: "n".repeat(MAX_NOTE_BYTES),
             ruled_at: None,
+            option_label: Some("é".repeat(MAX_OPTION_LABEL_CHARS)),
         };
         assert!(validate_ruling(&ok).is_ok());
         let mut long = ok.clone();
@@ -1556,9 +1587,15 @@ mod tests {
         let mut blank = ok.clone();
         blank.choice = "  ".to_string();
         assert!(validate_ruling(&blank).is_err());
-        let mut big = ok;
+        let mut big = ok.clone();
         big.note.push('x');
         assert!(validate_ruling(&big).is_err());
+        let mut long_label = ok.clone();
+        long_label.option_label.as_mut().unwrap().push('x');
+        assert!(validate_ruling(&long_label).is_err());
+        let mut blank_label = ok;
+        blank_label.option_label = Some(" ".repeat(MAX_OPTION_LABEL_CHARS + 1));
+        assert!(validate_ruling(&blank_label).is_ok(), "blank is absent");
     }
 
     #[test]

@@ -165,6 +165,9 @@ pub struct Ruling {
     pub choice: String,
     pub note: String,
     pub ruled_at: String,
+    /// The chosen option's label, when the ruling was recorded with one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option_label: Option<String>,
     pub author_agent_id: Uuid,
     pub owner_group_id: Uuid,
     pub created_at: String,
@@ -224,6 +227,8 @@ struct RulingBody {
     note: String,
     #[serde(default)]
     ruled_at: Option<String>,
+    #[serde(default)]
+    option_label: Option<String>,
 }
 
 fn db_failure(handler: &'static str) -> impl FnOnce(DbError) -> DocketError {
@@ -279,6 +284,7 @@ fn rulings_by_item(rows: Vec<DocketCompanionRow>) -> HashMap<Uuid, Vec<Ruling>> 
                 choice: body.choice,
                 note: body.note,
                 ruled_at: ruled_at.to_rfc3339(),
+                option_label: body.option_label,
                 author_agent_id: row.agent_id,
                 owner_group_id: row.owner_group_id,
                 created_at: row.created_at.to_rfc3339(),

@@ -1023,3 +1023,111 @@ async fn repeating_a_superseded_ruling_is_409_but_its_exact_resend_is_200(pool: 
     assert_eq!(status, 409, "the same text ruled again now: {b}");
     assert_eq!(count_edges(&pool, other, "RESOLVED_BY").await, 2);
 }
+
+/// The docket item detail as `agent` reads it.
+async fn docket_item(addr: SocketAddr, agent: Uuid, item: Uuid) -> Value {
+    let (status, body) = send(
+        addr,
+        reqwest::Method::GET,
+        &format!("/api/v1/rulings/docket/{item}"),
+        agent,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// An `option_label` is stored in `properties.ruling` and read back on the
+/// write answer and the docket read, but it is not part of the content; a
+/// blank one is not stored; one over 200 characters is a 400 on its field.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_option_label_is_stored_beside_the_ruling_not_in_its_content(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic labelled").await;
+    label_item(&pool, item, &["decision"]).await;
+
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "a", "note": "n", "option_label": "x".repeat(201)}),
+    )
+    .await;
+    assert_eq!(status, 400, "option_label over 200 characters: {b}");
+    assert_eq!(b["details"]["field"], "option_label", "{b}");
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
+
+    let label = "é".repeat(199) + "Z";
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "a", "note": "labelled", "option_label": label}),
+    )
+    .await;
+    assert_eq!(status, 201, "{b}");
+    assert_eq!(b["ruling"]["option_label"], label.as_str(), "{b}");
+    let id = id_of(&b["ruling"]["claim_id"]);
+    let c = stored(&pool, id).await;
+    assert_eq!(c.content, format!("Ruling on {item}: a. labelled"));
+    assert_eq!(c.properties["ruling"]["option_label"], label.as_str());
+    assert_eq!(c.properties["ruling"]["choice"], "a");
+    let detail = docket_item(addr, w.alice, item).await;
+    assert_eq!(
+        detail["rulings"][0]["option_label"],
+        label.as_str(),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["item"]["current_ruling"]["option_label"],
+        label.as_str(),
+        "{detail}"
+    );
+
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "b", "note": "blank label", "option_label": "  "}),
+    )
+    .await;
+    assert_eq!(status, 201, "{b}");
+    assert!(b["ruling"].get("option_label").is_none(), "{b}");
+    let c = stored(&pool, id_of(&b["ruling"]["claim_id"])).await;
+    assert!(
+        c.properties["ruling"].get("option_label").is_none(),
+        "{:?}",
+        c.properties
+    );
+}
+
+/// A ruling re-submitted with an `option_label` is the SAME ruling (the label
+/// is not in the content, so the dedup key is unchanged): 200, the same
+/// claim, no second claim, and nothing rewritten on it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_ruling_resubmitted_with_an_option_label_is_the_same_ruling(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic relabel").await;
+    label_item(&pool, item, &["decision"]).await;
+    let first = json!({"group_id": w.t, "choice": "a", "note": "n",
+                       "ruled_at": "2026-01-02T03:04:05Z"});
+    let (s1, b1) = rule(addr, w.alice, item, first.clone()).await;
+    assert_eq!(s1, 201, "{b1}");
+    let id = id_of(&b1["ruling"]["claim_id"]);
+    let before = stored(&pool, id).await;
+
+    let mut again = first;
+    again["option_label"] = json!("Option A, as the dossier named it");
+    let (s2, b2) = rule(addr, w.alice, item, again).await;
+    assert_eq!(s2, 200, "{b2}");
+    assert_eq!(b2["was_created"], false, "{b2}");
+    assert_eq!(id_of(&b2["ruling"]["claim_id"]), id);
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 1);
+    assert_eq!(count_edges(&pool, item, "RESOLVED_BY").await, 1);
+    let after = stored(&pool, id).await;
+    assert_eq!(after.content, before.content);
+    assert_eq!(after.properties, before.properties, "nothing rewritten");
+}

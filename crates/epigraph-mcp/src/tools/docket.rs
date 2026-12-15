@@ -288,6 +288,7 @@ pub async fn docket_record_ruling(
         choice: params.choice,
         note: params.note.unwrap_or_default(),
         ruled_at: None,
+        option_label: None,
     };
     record::validate_ruling(&request).map_err(from_docket)?;
     let ruled_at = record::normalize_ruled_at(None, chrono::Utc::now()).map_err(from_docket)?;
