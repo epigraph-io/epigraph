@@ -68,9 +68,21 @@
 //! streak of 403s on `--max-403-streak` distinct items in a row, which is what a
 //! wrong `--group-id` (a group the caller does not write to) looks like.
 //!
-//! Exit status: 0 when every attempted row was created or unchanged; 1 when a
-//! row was refused, failed after retries, or the run stopped early; 2 when the
-//! arguments, the token or the file are unusable (nothing was written).
+//! `--check-items` writes nothing. It reads each row's item once
+//! (`GET /api/v1/rulings/docket/:item_id`, and on a 404 `GET
+//! /api/v1/claims/:item_id` to tell an unreadable item from a claim that is
+//! not a docket item) and reports, by row, what a run would meet: a 404 or a
+//! 400 refusal, an item that already holds ANOTHER dossier (the row would be
+//! written as its newest, so run a history file only for items without one)
+//! or another ruling, and rows the server already holds. Dossiers are
+//! compared as JSON and rulings by choice and note. It cannot predict a 403.
+//!
+//! Exit status: 0 when every attempted row was created or unchanged (with
+//! `--check-items`: every row is new or already present); 1 when a row was
+//! refused, failed after retries, or the run stopped early (with
+//! `--check-items`: a row would be refused, meets another dossier or ruling,
+//! or could not be checked); 2 when the arguments, the token or the file are
+//! unusable (nothing was written).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -161,8 +173,20 @@ struct Args {
     token_file: Option<PathBuf>,
 
     /// Validate the file and print its counts; send nothing (no token needed).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "check_items")]
     dry_run: bool,
+
+    /// Write nothing: read each row's item from the docket (GET
+    /// .../docket/<item_id>, one read per distinct item; needs the token) and
+    /// report, by row, what a run would meet: an item the token cannot read
+    /// (the write would be refused 404), a claim that is not a current docket
+    /// item (400), an item that already holds another dossier (the row would
+    /// become its newest, over a dossier written earlier) or another ruling,
+    /// and rows already present (a run answers them unchanged). Exits 0 when
+    /// every row is new or present, else 1. It cannot predict a 403: a group
+    /// the token does not write, or an item private to a group it only reads.
+    #[arg(long)]
+    check_items: bool,
 
     /// Write at most N dossiers and at most N rulings (the first N of each, in
     /// file order). The whole file is still validated.
@@ -901,9 +925,13 @@ fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
     Some(Duration::from_secs(secs).min(RETRY_AFTER_MAX))
 }
 
-/// Sends one write, retrying a transport error, a 429 or a 5xx; a
+/// Sends one request, retrying a transport error, a 429 or a 5xx; a
 /// `Retry-After` on the refused attempt lengthens the wait before the next.
-async fn send(build: impl Fn() -> reqwest::RequestBuilder) -> Outcome {
+/// `Ok((status, body))` for any other answer; `Err` names the last failure's
+/// class (never its text) once every attempt failed.
+async fn exchange(
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<(StatusCode, String), String> {
     let mut last = String::new();
     let mut asked: Option<Duration> = None;
     for attempt in 1..=ATTEMPTS {
@@ -932,20 +960,28 @@ async fn send(build: impl Fn() -> reqwest::RequestBuilder) -> Outcome {
             asked = retry_after(&resp);
             continue;
         }
-        let body = resp.text().await.unwrap_or_default();
-        if status.is_success() {
-            return match serde_json::from_str::<WriteAck>(&body) {
-                Ok(WriteAck { was_created: true }) => Outcome::Created,
-                Ok(WriteAck { was_created: false }) => Outcome::Unchanged,
-                Err(_) => Outcome::Failed(format!("{} without was_created", status.as_u16())),
-            };
-        }
-        if status == StatusCode::UNAUTHORIZED {
-            return Outcome::Unauthorized(status.as_u16());
-        }
-        return Outcome::Refused(status.as_u16(), error_code(&body));
+        return Ok((status, resp.text().await.unwrap_or_default()));
     }
-    Outcome::Failed(last)
+    Err(last)
+}
+
+/// Sends one write (see [`exchange`]) and classifies its answer.
+async fn send(build: impl Fn() -> reqwest::RequestBuilder) -> Outcome {
+    let (status, body) = match exchange(build).await {
+        Ok(answer) => answer,
+        Err(last) => return Outcome::Failed(last),
+    };
+    if status.is_success() {
+        return match serde_json::from_str::<WriteAck>(&body) {
+            Ok(WriteAck { was_created: true }) => Outcome::Created,
+            Ok(WriteAck { was_created: false }) => Outcome::Unchanged,
+            Err(_) => Outcome::Failed(format!("{} without was_created", status.as_u16())),
+        };
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        return Outcome::Unauthorized(status.as_u16());
+    }
+    Outcome::Refused(status.as_u16(), error_code(&body))
 }
 
 fn report(what: &str, index: usize, item_id: Uuid, outcome: &Outcome) {
@@ -1103,6 +1139,272 @@ async fn import(
     Summary { dossiers, rulings }
 }
 
+// ── --check-items ───────────────────────────────────────────────────────────
+
+/// The parts of `GET /api/v1/rulings/docket/:item_id` the check reads.
+#[derive(Deserialize)]
+struct ItemDetail {
+    #[serde(default)]
+    dossiers: Vec<DossierEntryRead>,
+    #[serde(default)]
+    rulings: Vec<RulingRead>,
+}
+
+#[derive(Deserialize)]
+struct DossierEntryRead {
+    dossier: Value,
+}
+
+#[derive(Deserialize)]
+struct RulingRead {
+    choice: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// What the server holds for one item, as the token reads it.
+enum ItemState {
+    /// A readable, current docket item: its dossiers (each stored dossier
+    /// without its `item_id`, as a PUT body's dossier) and its rulings'
+    /// `(choice, note)`.
+    Docket {
+        dossiers: Vec<Value>,
+        rulings: Vec<(String, String)>,
+    },
+    /// Neither the docket read nor the claim read finds it: a write is
+    /// refused 404.
+    Unreadable,
+    /// The claim reads, but the docket does not list it: a write is refused
+    /// 400.
+    NotDocket,
+    /// A read was answered 401: the token is refused.
+    Unauthorized,
+    /// The check could not tell (transport, 5xx after retries, another
+    /// status, an answer that does not parse).
+    Failed(String),
+}
+
+/// Reads one item: the docket detail, and on a 404 the claim itself, which
+/// tells an unreadable item (404 both) from a claim that is not a docket item.
+async fn item_state(client: &reqwest::Client, api_url: &str, item_id: Uuid) -> ItemState {
+    let api = api_url.trim_end_matches('/');
+    let docket = format!("{api}/api/v1/rulings/docket/{item_id}");
+    match exchange(|| client.get(&docket)).await {
+        Err(why) => ItemState::Failed(why),
+        Ok((status, body)) if status.is_success() => {
+            let Ok(detail) = serde_json::from_str::<ItemDetail>(&body) else {
+                return ItemState::Failed(format!("{} does not parse", status.as_u16()));
+            };
+            ItemState::Docket {
+                dossiers: detail
+                    .dossiers
+                    .into_iter()
+                    .map(|d| {
+                        let mut dossier = d.dossier;
+                        if let Some(map) = dossier.as_object_mut() {
+                            map.remove("item_id");
+                        }
+                        dossier
+                    })
+                    .collect(),
+                rulings: detail
+                    .rulings
+                    .into_iter()
+                    .map(|r| (r.choice, r.note))
+                    .collect(),
+            }
+        }
+        Ok((StatusCode::UNAUTHORIZED, _)) => ItemState::Unauthorized,
+        Ok((StatusCode::NOT_FOUND, _)) => {
+            let claim = format!("{api}/api/v1/claims/{item_id}");
+            match exchange(|| client.get(&claim)).await {
+                Ok((StatusCode::NOT_FOUND, _)) => ItemState::Unreadable,
+                Ok((StatusCode::UNAUTHORIZED, _)) => ItemState::Unauthorized,
+                Ok((status, _)) if status.is_success() => ItemState::NotDocket,
+                Ok((status, _)) => ItemState::Failed(status.as_u16().to_string()),
+                Err(why) => ItemState::Failed(why),
+            }
+        }
+        Ok((status, _)) => ItemState::Failed(status.as_u16().to_string()),
+    }
+}
+
+/// What a run would meet for one row.
+#[derive(Debug, PartialEq, Eq)]
+enum RowCheck {
+    /// Nothing for this row on the server yet, and nothing else either.
+    New,
+    /// The server holds this exact row: a run answers it unchanged.
+    Present,
+    /// The item holds this many OTHER dossiers or rulings.
+    OntoOthers(usize),
+    /// A run would be refused with this status.
+    Refused(u16, &'static str),
+    /// The check could not tell.
+    Failed(String),
+}
+
+/// A row against its item's state; `present` says whether the server holds
+/// this exact row, `others` how many others it holds.
+fn row_check(state: &ItemState, present: impl Fn(&ItemState) -> (bool, usize)) -> RowCheck {
+    match state {
+        ItemState::Unreadable => RowCheck::Refused(404, "not readable with this token"),
+        ItemState::NotDocket => RowCheck::Refused(400, "not a current docket item"),
+        ItemState::Failed(why) => RowCheck::Failed(why.clone()),
+        ItemState::Unauthorized => RowCheck::Failed("401".to_string()),
+        ItemState::Docket { .. } => match present(state) {
+            (true, _) => RowCheck::Present,
+            (false, 0) => RowCheck::New,
+            (false, n) => RowCheck::OntoOthers(n),
+        },
+    }
+}
+
+fn dossier_check(state: &ItemState, row: &DossierRow) -> RowCheck {
+    let mine = serde_json::to_value(&row.dossier).unwrap_or(Value::Null);
+    row_check(state, |s| match s {
+        ItemState::Docket { dossiers, .. } => (dossiers.contains(&mine), dossiers.len()),
+        _ => (false, 0),
+    })
+}
+
+fn ruling_check(state: &ItemState, row: &RulingRow) -> RowCheck {
+    row_check(state, |s| match s {
+        ItemState::Docket { rulings, .. } => (
+            rulings
+                .iter()
+                .any(|(c, n)| *c == row.choice && *n == row.note),
+            rulings.len(),
+        ),
+        _ => (false, 0),
+    })
+}
+
+/// Counts of one row kind's checks.
+#[derive(Default)]
+struct CheckTally {
+    new: usize,
+    present: usize,
+    onto_others: usize,
+    refused: usize,
+    failed: usize,
+}
+
+impl CheckTally {
+    fn record(&mut self, check: &RowCheck) {
+        match check {
+            RowCheck::New => self.new += 1,
+            RowCheck::Present => self.present += 1,
+            RowCheck::OntoOthers(_) => self.onto_others += 1,
+            RowCheck::Refused(..) => self.refused += 1,
+            RowCheck::Failed(_) => self.failed += 1,
+        }
+    }
+
+    fn clean(&self) -> bool {
+        self.onto_others == 0 && self.refused == 0 && self.failed == 0
+    }
+
+    fn line(&self, what: &str, other: &str) -> String {
+        format!(
+            "{what}: {} new, {} already present, {} onto another {other}, {} would be refused, \
+             {} failed",
+            self.new, self.present, self.onto_others, self.refused, self.failed
+        )
+    }
+}
+
+/// One flagged row on stderr: its kind, index and item, never its text.
+fn report_check(what: &str, index: usize, item_id: Uuid, check: &RowCheck, other: &str) {
+    match check {
+        RowCheck::New | RowCheck::Present => {}
+        RowCheck::OntoOthers(n) => {
+            let consequence = if what == "dossiers" {
+                "a run would write this row as its newest"
+            } else {
+                "a run would add one"
+            };
+            eprintln!(
+                "{what}[{index}] item {item_id}: the item already holds {n} other {other}(s); \
+                 {consequence}"
+            );
+        }
+        RowCheck::Refused(status, why) => {
+            eprintln!("{what}[{index}] item {item_id}: a run would be refused {status} ({why})");
+        }
+        RowCheck::Failed(why) => {
+            eprintln!("{what}[{index}] item {item_id}: check failed ({why})");
+        }
+    }
+}
+
+/// `--check-items`: reads each distinct item of the first `limit` dossiers
+/// and rulings once, in file order, and reports what a run would meet. Writes
+/// nothing. True when every row is new or already present.
+async fn check_items(
+    client: &reqwest::Client,
+    api_url: &str,
+    docket: &Docket,
+    limit: Option<usize>,
+) -> bool {
+    let cap = |n: usize| limit.map_or(n, |l| l.min(n));
+    let dossier_rows = &docket.dossiers[..cap(docket.dossiers.len())];
+    let ruling_rows = &docket.rulings[..cap(docket.rulings.len())];
+    let mut order: Vec<Uuid> = Vec::new();
+    for id in dossier_rows
+        .iter()
+        .map(|r| r.item_id)
+        .chain(ruling_rows.iter().map(|r| r.item_id))
+    {
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+
+    let mut states: HashMap<Uuid, ItemState> = HashMap::new();
+    let (mut on_docket, mut unreadable, mut not_docket, mut failed) = (0, 0, 0, 0);
+    for id in &order {
+        let state = item_state(client, api_url, *id).await;
+        match &state {
+            ItemState::Docket { .. } => on_docket += 1,
+            ItemState::Unreadable => unreadable += 1,
+            ItemState::NotDocket => not_docket += 1,
+            ItemState::Failed(_) => failed += 1,
+            ItemState::Unauthorized => {
+                eprintln!(
+                    "item {id}: refused 401; the token is not accepted, so the check stops here"
+                );
+                println!("check-items: nothing was written");
+                return false;
+            }
+        }
+        states.insert(*id, state);
+    }
+
+    let mut dossiers = CheckTally::default();
+    for (i, row) in dossier_rows.iter().enumerate() {
+        let check = dossier_check(&states[&row.item_id], row);
+        report_check("dossiers", i, row.item_id, &check, "dossier");
+        dossiers.record(&check);
+    }
+    let mut rulings = CheckTally::default();
+    for (i, row) in ruling_rows.iter().enumerate() {
+        let check = ruling_check(&states[&row.item_id], row);
+        report_check("rulings", i, row.item_id, &check, "ruling");
+        rulings.record(&check);
+    }
+
+    println!(
+        "items: {} checked, {on_docket} docket items, {unreadable} unreadable, {not_docket} not \
+         docket items, {failed} failed",
+        order.len()
+    );
+    println!("{}", dossiers.line("dossiers", "dossier"));
+    println!("{}", rulings.line("rulings", "ruling"));
+    println!("check-items: nothing was written");
+    dossiers.clean() && rulings.clean()
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
@@ -1162,6 +1464,15 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if args.check_items {
+        let clean = check_items(&client, &args.api_url, &docket, args.limit).await;
+        return if clean {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
 
     let summary = import(
         &client,

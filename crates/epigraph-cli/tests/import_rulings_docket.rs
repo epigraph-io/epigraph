@@ -848,3 +848,267 @@ async fn a_rulings_option_label_and_legacy_ids_reach_the_write_api() {
         .contains("rulings: 3 created, 0 unchanged, 0 refused, 0 failed, 0 not attempted"));
     server.verify().await;
 }
+
+// ── --check-items ───────────────────────────────────────────────────────────
+
+const D1: &str = "00000000-0000-4000-8000-0000000d0001";
+const D2: &str = "00000000-0000-4000-8000-0000000d0002";
+const D3: &str = "00000000-0000-4000-8000-0000000d0003";
+
+fn check_args<'a>(server: &'a str, token: &'a str) -> Vec<&'a str> {
+    let mut args = base_args(server, token);
+    args.push("--check-items");
+    args
+}
+
+/// The docket read's answer for one item: `dossiers` (each a stored
+/// `properties.dossier`, item_id included) and `rulings` (`{choice, note}`).
+fn docket_detail(item_id: &str, dossiers: &[Value], rulings: &[Value]) -> Value {
+    json!({
+        "item": {"item_id": item_id, "content": format!("{TEXT} item"), "status": "open"},
+        "dossiers": dossiers.iter().map(|d| json!({
+            "claim_id": "00000000-0000-4000-8000-0000000c0d01",
+            "created_at": "2026-01-01T00:00:00Z",
+            "dossier": d,
+        })).collect::<Vec<_>>(),
+        "rulings": rulings,
+    })
+}
+
+/// A fixture dossier row as the server stores it: the PUT body's dossier
+/// plus its item_id.
+fn stored_dossier(row: &Value) -> Value {
+    let mut d = dossier_body(row)["dossier"].clone();
+    d["item_id"] = row["item_id"].clone();
+    d
+}
+
+fn stored_ruling(row: &Value) -> Value {
+    json!({"claim_id": "00000000-0000-4000-8000-0000000c0e01", "item_id": row["item_id"],
+           "choice": row["choice"], "note": row["note"], "ruled_at": row["ruled_at"],
+           "is_current": true})
+}
+
+async fn mount_get(server: &MockServer, route: &str, status: u16, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(route.to_string()))
+        .and(header("authorization", bearer().as_str()))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+/// A server on which any write (PUT or POST) is a test failure.
+async fn refuse_writes(server: &MockServer) {
+    for m in ["PUT", "POST"] {
+        Mock::given(method(m))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+}
+
+/// `--check-items` reads each distinct item ONCE and reports, by row, what a
+/// run would meet: an item the token cannot read (404), a claim that is not a
+/// docket item (400: the docket read 404s, the claim read 200s), and an item
+/// that already holds another dossier (the row would become its newest). It
+/// writes nothing and exits 1; no server or file text is quoted.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_items_reports_what_a_run_would_meet_and_writes_nothing() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    refuse_writes(&server).await;
+    let mut other = stored_dossier(&fx["dossiers"][0]);
+    other["question"] = json!(format!("{TEXT}: an older question"));
+    mount_get(
+        &server,
+        &format!("/api/v1/rulings/docket/{D1}"),
+        200,
+        docket_detail(D1, &[other], &[]),
+    )
+    .await;
+    mount_get(
+        &server,
+        &format!("/api/v1/rulings/docket/{D2}"),
+        404,
+        json!({"error": "NotFound"}),
+    )
+    .await;
+    mount_get(
+        &server,
+        &format!("/api/v1/claims/{D2}"),
+        200,
+        json!({"id": D2, "content": TEXT}),
+    )
+    .await;
+    mount_get(
+        &server,
+        &format!("/api/v1/rulings/docket/{D3}"),
+        404,
+        json!({"error": "NotFound"}),
+    )
+    .await;
+    mount_get(
+        &server,
+        &format!("/api/v1/claims/{D3}"),
+        404,
+        json!({"error": "NotFound"}),
+    )
+    .await;
+    let token = token_file();
+    let uri = server.uri();
+
+    let r = run(&check_args(&uri, token.to_str().expect("utf-8")), &[]).await;
+
+    r.assert_private();
+    assert_eq!(r.code, Some(1), "a would-be refusal exits 1");
+    for line in [
+        "items: 3 checked, 1 docket items, 1 unreadable, 1 not docket items, 0 failed",
+        "dossiers: 0 new, 0 already present, 1 onto another dossier, 1 would be refused, 0 failed",
+        "rulings: 1 new, 0 already present, 0 onto another ruling, 2 would be refused, 0 failed",
+        "check-items: nothing was written",
+    ] {
+        assert!(r.stdout.contains(line), "stdout lacks {line:?}");
+    }
+    for line in [
+        format!("dossiers[0] item {D1}: the item already holds 1 other dossier(s); a run would write this row as its newest"),
+        format!("dossiers[1] item {D2}: a run would be refused 400 (not a current docket item)"),
+        format!("rulings[1] item {D2}: a run would be refused 400 (not a current docket item)"),
+        format!("rulings[2] item {D3}: a run would be refused 404 (not readable with this token)"),
+    ] {
+        assert!(r.stderr.contains(&line), "stderr lacks {line:?}");
+    }
+    assert!(
+        !r.stderr.contains("rulings[0]"),
+        "a new ruling is not flagged"
+    );
+    server.verify().await;
+}
+
+/// After an import, every row is already on the server: `--check-items`
+/// reports them present and exits 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_items_after_an_import_finds_every_row_present() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    refuse_writes(&server).await;
+    let d = fx["dossiers"].as_array().expect("dossiers");
+    let rl = fx["rulings"].as_array().expect("rulings");
+    mount_get(
+        &server,
+        &format!("/api/v1/rulings/docket/{D1}"),
+        200,
+        docket_detail(D1, &[stored_dossier(&d[0])], &[stored_ruling(&rl[0])]),
+    )
+    .await;
+    mount_get(
+        &server,
+        &format!("/api/v1/rulings/docket/{D2}"),
+        200,
+        docket_detail(D2, &[stored_dossier(&d[1])], &[stored_ruling(&rl[1])]),
+    )
+    .await;
+    mount_get(
+        &server,
+        &format!("/api/v1/rulings/docket/{D3}"),
+        200,
+        docket_detail(D3, &[], &[stored_ruling(&rl[2])]),
+    )
+    .await;
+    let token = token_file();
+    let uri = server.uri();
+
+    let r = run(&check_args(&uri, token.to_str().expect("utf-8")), &[]).await;
+
+    r.assert_private();
+    assert_eq!(r.code, Some(0), "every row present exits 0");
+    assert!(r
+        .stdout
+        .contains("dossiers: 0 new, 2 already present, 0 onto another dossier"));
+    assert!(r
+        .stdout
+        .contains("rulings: 0 new, 3 already present, 0 onto another ruling"));
+    server.verify().await;
+}
+
+/// `--limit` caps the rows checked, so only their items are read; another
+/// ruling on an item is flagged.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_items_reads_only_the_limited_rows_items() {
+    let server = MockServer::start().await;
+    let other = json!({"choice": "another", "note": TEXT});
+    mount_get(
+        &server,
+        &format!("/api/v1/rulings/docket/{D1}"),
+        200,
+        docket_detail(D1, &[], &[other]),
+    )
+    .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let token = token_file();
+    let uri = server.uri();
+    let mut args = check_args(&uri, token.to_str().expect("utf-8"));
+    args.extend(["--limit", "1"]);
+
+    let r = run(&args, &[]).await;
+
+    r.assert_private();
+    assert_eq!(r.code, Some(1));
+    assert!(r.stdout.contains("items: 1 checked"), "one item read");
+    assert!(
+        r.stdout.contains("dossiers: 1 new"),
+        "one dossier row checked"
+    );
+    assert!(r.stderr.contains(&format!(
+        "rulings[0] item {D1}: the item already holds 1 other ruling(s); a run would add one"
+    )));
+    server.verify().await;
+}
+
+/// `--check-items` needs a token, refuses `--dry-run`, and stops at a 401.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_items_needs_a_token_and_stops_at_a_401() {
+    let silent = silent_server().await;
+    let uri = silent.uri();
+    let r = run(
+        &[
+            "--file",
+            FIXTURE,
+            "--api-url",
+            &uri,
+            "--group-id",
+            GROUP,
+            "--check-items",
+        ],
+        &[],
+    )
+    .await;
+    r.assert_private();
+    assert_eq!(r.code, Some(2));
+    assert!(r.stderr.contains("no token"));
+    let token = token_file();
+    let mut args = check_args(&uri, token.to_str().expect("utf-8"));
+    args.push("--dry-run");
+    let r = run(&args, &[]).await;
+    assert_eq!(r.code, Some(2), "--check-items with --dry-run is refused");
+    silent.verify().await;
+
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({"error": "Unauthorized"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let r = run(&check_args(&uri, token.to_str().expect("utf-8")), &[]).await;
+    r.assert_private();
+    assert_eq!(r.code, Some(1));
+    assert!(r.stderr.contains("the token is not accepted"));
+    server.verify().await;
+}
