@@ -1263,18 +1263,31 @@ mod tests {
         }
     }
 
+    /// `sample()`'s canonical JSON as stored before `stakes` and `context`
+    /// existed. A hard-coded string, not a serialization of `sample()`, so a
+    /// test that compares against it fails if the new fields ever start to
+    /// serialize when absent (which would change every existing digest).
+    const PRE_STAKES_CANONICAL: &str =
+        "{\"background\":\"Synthetic background.\",\"cluster\":null,\
+         \"item_id\":\"00000000-0000-0000-0000-0000000000a1\",\"options\":[{\
+         \"consequence\":\"c\",\"effort\":\"s\",\"follow_up\":\"f\",\"key\":\"a\",\
+         \"label\":\"Option A\"}],\"question\":\"Pick one?\",\"recommendation\":null}";
+
+    /// The digest of `PRE_STAKES_CANONICAL`, computed from the string itself.
+    fn pre_stakes_digest16() -> String {
+        let full: String = epigraph_crypto::ContentHasher::hash(PRE_STAKES_CANONICAL.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        full[..16].to_string()
+    }
+
     /// The canonical form an importer must reproduce: keys sorted
     /// recursively, compact, absent `recommendation` / `cluster` as `null`.
     #[test]
     fn the_dossier_canonical_json_is_fixed() {
         let canonical = epigraph_crypto::to_canonical_json(&sample()).unwrap();
-        assert_eq!(
-            canonical,
-            "{\"background\":\"Synthetic background.\",\"cluster\":null,\
-             \"item_id\":\"00000000-0000-0000-0000-0000000000a1\",\"options\":[{\
-             \"consequence\":\"c\",\"effort\":\"s\",\"follow_up\":\"f\",\"key\":\"a\",\
-             \"label\":\"Option A\"}],\"question\":\"Pick one?\",\"recommendation\":null}"
-        );
+        assert_eq!(canonical, PRE_STAKES_CANONICAL);
         let full: String = epigraph_crypto::ContentHasher::hash(canonical.as_bytes())
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -1316,7 +1329,7 @@ mod tests {
     #[test]
     fn a_dossier_without_stakes_or_context_keeps_its_digest() {
         let item = sample().item_id;
-        let pinned = epigraph_crypto::to_canonical_json(&sample()).unwrap();
+        let pinned_digest = pre_stakes_digest16();
         for extra in [
             serde_json::json!({}),
             serde_json::json!({"stakes": null, "context": []}),
@@ -1327,11 +1340,11 @@ mod tests {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
             let d = dossier_from_input(item, input(v)).unwrap();
-            assert_eq!(epigraph_crypto::to_canonical_json(&d).unwrap(), pinned);
             assert_eq!(
-                dossier_digest16(&d).unwrap(),
-                dossier_digest16(&sample()).unwrap()
+                epigraph_crypto::to_canonical_json(&d).unwrap(),
+                PRE_STAKES_CANONICAL
             );
+            assert_eq!(dossier_digest16(&d).unwrap(), pinned_digest);
         }
     }
 
