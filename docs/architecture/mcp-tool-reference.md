@@ -2155,38 +2155,6 @@ authenticated principal cannot write; this server's own agent on stdio), or
 entry is refused that way. The membership is never restored or created; that
 is an operator action.
 
-## list_workflows
-
-**Before the 2026-12-14 trim.** The served description now carries the
-contract under the final 1,500-character cap; the text it carried before
-that trim (backlog a4fd4332) follows verbatim.
-
-Enumerate every workflow you can read, page by page, with no text filter: the
-exhaustive walk find_workflow and find_workflow_hierarchical (similarity /
-keyword search, which miss workflows whose goal and name lack the query words)
-are not. One entry per hierarchical LINEAGE (store "hierarchical": its head,
-the highest generation you can read, with canonical_name, generation,
-`generations` = how many generations of it you can read, goal, parent_id,
-created_at, truth_value, `retired_at`, `head_deprecated` = deprecate_workflow
-retired the head (its `retired_at` is set; truth_value is belief, not
-lifecycle), and `live_workflow_id` / `live_generation` = the highest
-generation you can read that is not retired, which is the generation
-find_workflow and find_workflow_hierarchical still return when a newer one was
-deprecated, null when none is), ordered by canonical_name; then one entry per
-flat `workflow`-labelled claim (store "flat": workflow_id, content,
-truth_value, labels, is_current), ordered by id. Pass the returned
-`next_cursor` back as `cursor` until it is null; each lineage is listed once
-even if it gains a generation while you page. A walk is not a snapshot: a
-lineage or flat workflow created while you page is missed if it sorts before
-your cursor (by canonical_name, or by its random claim id). By default
-deprecated workflows are left out (a lineage every readable generation of
-which is retired, a flat claim that is not current); a lineage whose head is
-deprecated but which still has a live generation IS listed by default, flagged
-`head_deprecated`. include_deprecated=true lists the deprecated ones too,
-flagged `deprecated`. Group-private workflows are listed only to readers of
-their group. Steps are not included: read a workflow's plan with
-get_workflow_plan.
-
 ## backfill_embeddings
 
 **Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
