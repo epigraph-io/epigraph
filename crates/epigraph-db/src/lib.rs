@@ -145,7 +145,7 @@ pub use repos::{
     DedupRevert, DerivationEvidence, DeviationReasonSummary, DivergenceRepository,
     DuplicateProvenance, EdgeEncryptionRepository, EdgeEncryptionRow, EdgeRepository, EdgeTenancy,
     EmbeddingSeedScope, EntityRepository, EntityRow, EntityTypeEntry, EntityTypeRepository,
-    EpistemicEdgePairRow, EventCursor, EventRepository, EventRow, EvidenceAtTimeRow,
+    EpistemicEdgePairRow, EventCursor, EventQuery, EventRepository, EventRow, EvidenceAtTimeRow,
     EvidenceClaimLink, EvidenceDetailRow, EvidenceDirection, EvidenceEdge, EvidenceEdgeRow,
     EvidenceEncryptionRepository, EvidenceEncryptionRow, EvidenceListFilter, EvidenceListRow,
     EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, EvolveStepResult,
@@ -233,6 +233,10 @@ pub use repos::AtlasMapRepository;
 // Abbreviated claim-id resolution (backlog 30d8b667).
 pub use repos::AtlasServeRepository;
 pub use repos::{id_prefix_bounds, ID_PREFIX_CONTENT_CHARS, MIN_ID_PREFIX_HEX};
+pub use repos::{
+    ClaimImport, ExternalIdMatch, ExternalIdentityRepository, ExternalImport, ExternalRef,
+    IdPrefixKind, IdPrefixRepository,
+};
 // The Atlas leaf node sets (Atlas W3).
 pub use repos::AtlasLeafRepository;
 // The Atlas "by meaning" hierarchy's reads (Atlas W4).

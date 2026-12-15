@@ -117,6 +117,7 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // viewer-stamped SELECTs only.
     ("lint_claim_id_citations", "claims:read"),
     ("resolve_claim_id_prefix", "claims:read"),
+    ("resolve_external_id", "claims:read"),
     ("query_claims_by_methodology", "claims:read"),
     ("query_paper", "claims:read"),
     ("query_undecomposed_claims", "claims:read"),

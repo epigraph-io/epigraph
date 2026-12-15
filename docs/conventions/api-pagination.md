@@ -111,7 +111,15 @@ model for new code:
 
 - `routes/crud.rs::list_evidence` (`GET /api/v1/evidence`).
 - `routes/events.rs::list_events`: `offset` beside its `since` + `after_id`
-  keyset, which is the correct way to poll that endpoint.
+  keyset, which is the correct way to poll that endpoint. The response's
+  `next_cursor` is that keyset at the last event served, and MCP
+  `list_events` takes and returns the same cursor. That `next_cursor`
+  differs from the convention's in type and termination: it is an object,
+  `{since, after_id}`, not an opaque string, and under `since` it is never
+  `null` (an empty page returns the request's own cursor, since a poller
+  keeps polling a live feed). Without `since` it is `null`. A client drains it
+  until a page comes back shorter than `limit`, not until `next_cursor` is
+  `null`.
 - `routes/claims.rs::list_by_labels`: `offset`, kept for compatibility. Prefer
   `after`; the two cannot be combined.
 - `routes/claims_query.rs::list_claims_query`: `offset`, beside `after`.

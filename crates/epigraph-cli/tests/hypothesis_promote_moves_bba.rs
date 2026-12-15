@@ -1,5 +1,7 @@
-//! `hypothesis promote <id>` MOVES the latest `hypothesis_assessment` BBA onto
-//! `research_validity` (backlog 846b808e).
+//! `hypothesis promote <id>` MOVES the `hypothesis_assessment` BBAs onto
+//! `research_validity` (backlog 846b808e). Since migration 422 (backlog
+//! 4146768d) every row moves in place through the definer, not only the
+//! latest one by copy and retire.
 //!
 //! The CLI is the promotion path that actually writes on a cleanly-migrated
 //! schema (it runs on the maintenance connection; the HTTP route's unstamped
@@ -102,7 +104,9 @@ async fn cli_promote_leaves_the_evidence_on_one_binary_frame(pool: PgPool) {
         &masses,
         None,
         Some("error_derived"),
-        None,
+        // Full weight: since 422 the gate reads the fold, which weights an
+        // untyped row with no source_strength at 0.5 (0.8 would fold to 0.4).
+        Some(1.0),
         None,
         "unknown",
         None,
@@ -158,7 +162,9 @@ async fn cli_promote_leaves_the_evidence_on_one_binary_frame(pool: PgPool) {
         "it lives on research_validity"
     );
     assert_eq!(folded[0].masses, masses, "with the source's masses");
-    assert_ne!(folded[0].id, source, "the source row itself is retired");
+    // Since migration 422 the promotion MOVES the row in place (backlog
+    // 4146768d): the same row, now on research_validity, not a copy.
+    assert_eq!(folded[0].id, source, "the source row itself moved");
 }
 
 /// `hypothesis status` on a promoted hypothesis reads the frame its evidence
@@ -185,7 +191,9 @@ async fn cli_status_of_a_promoted_hypothesis_reads_research_validity(pool: PgPoo
                 &masses,
                 None,
                 Some("error_derived"),
-                None,
+                // Full weight: since 422 the gate reads the fold, which weights an
+                // untyped row with no source_strength at 0.5 (0.8 would fold to 0.4).
+                Some(1.0),
                 None,
                 "unknown",
                 None,
@@ -250,7 +258,9 @@ async fn cli_analyze_after_promotion_files_on_research_validity(pool: PgPool) {
         &serde_json::json!({"0": 0.8, "0,1": 0.2}),
         None,
         Some("error_derived"),
-        None,
+        // Full weight: since 422 the gate reads the fold, which weights an
+        // untyped row with no source_strength at 0.5 (0.8 would fold to 0.4).
+        Some(1.0),
         None,
         "unknown",
         None,
@@ -407,7 +417,9 @@ async fn store_assessment(
         &masses,
         None,
         Some("error_derived"),
-        None,
+        // Full weight: since 422 the gate reads the fold, which weights an
+        // untyped row with no source_strength at 0.5 (0.8 would fold to 0.4).
+        Some(1.0),
         None,
         "unknown",
         None,
@@ -595,6 +607,10 @@ async fn cli_refuses_to_promote_a_hypothesis_that_is_not_ready(pool: PgPool) {
     );
     assert!(stderr.contains("not ready"), "{stderr}");
     assert!(
+        !stderr.contains("InsufficientBelief"),
+        "CALIBRATION: refused for the missing analysis, not for its belief: {stderr}"
+    );
+    assert!(
         frame_rows(&pool, claim, rv_frame).await.is_empty(),
         "the refused promotion writes no research_validity row"
     );
@@ -738,5 +754,115 @@ async fn cli_gate_ignores_a_scoped_analysis_that_analyzed_no_experiment(pool: Pg
         out.status.success(),
         "CONTROL: with the analyzes edge the gate passes: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Backlog 4146768d: `experiment analyze` runs by ONE agent on two results of
+/// one active hypothesis are two rows on `hypothesis_assessment`, each on its
+/// result's own `analysis` slot, and both reach the hypothesis's cache. Under
+/// the agent's unslotted key the second analysis replaced the first. A
+/// re-analysis of the SECOND result replaces its row rather than adding a
+/// third that the fold would count as independent evidence (review of
+/// 4146768d: keyed on the fresh `analyses` row, it added one).
+#[sqlx::test(migrations = "../../migrations")]
+async fn cli_repeat_analyses_by_one_agent_are_one_row_per_result(pool: PgPool) {
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "4146768d-cli-repeat").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "4146768d cli repeat analyses").await;
+    let hyp_frame = binary_frame(&pool, "hypothesis_assessment").await;
+    binary_frame(&pool, "research_validity").await;
+    sqlx::query(
+        "UPDATE claims SET properties = coalesce(properties, '{}'::jsonb) \
+                || '{\"hypothesis_status\": \"active\"}'::jsonb WHERE id = $1",
+    )
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("mark the hypothesis active");
+    let url = fixture::database_url_for(&pool).await;
+    let mut results = Vec::new();
+    for _ in 0..2 {
+        let experiment: Uuid = sqlx::query_scalar(
+            "INSERT INTO experiments (hypothesis_id, created_by, status) \
+             VALUES ($1, $2, 'running') RETURNING id",
+        )
+        .bind(claim)
+        .bind(agent)
+        .fetch_one(&pool)
+        .await
+        .expect("seed experiment");
+        let result: Uuid = sqlx::query_scalar(
+            "INSERT INTO experiment_results (experiment_id, data_source, raw_measurements, measurement_count) \
+             VALUES ($1, 'instrument', $2, 2) RETURNING id",
+        )
+        .bind(experiment)
+        .bind(serde_json::json!([
+            {"value": 1.2, "random_error": 0.05, "systematic_error": 0.02},
+            {"value": 1.1, "random_error": 0.05, "systematic_error": 0.02}
+        ]))
+        .fetch_one(&pool)
+        .await
+        .expect("seed result");
+        results.push(result);
+    }
+    // Result 1 once, result 2 twice.
+    for result in [results[0], results[1], results[1]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_experiment"))
+            .args([
+                "analyze",
+                &result.to_string(),
+                "--direction",
+                "supports",
+                "--agent-id",
+                &agent.to_string(),
+                "--scope",
+                "small_sample_size",
+            ])
+            .env("DATABASE_URL", &url)
+            .env("MAINTENANCE_DATABASE_URL", &url)
+            .env("RUST_LOG", "warn")
+            .output()
+            .expect("spawn experiment");
+        assert!(
+            out.status.success(),
+            "experiment analyze exited {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let rows: Vec<(Option<String>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT slot_kind, slot_id FROM mass_functions \
+          WHERE claim_id = $1 AND frame_id = $2 AND source_agent_id = $3 ORDER BY created_at",
+    )
+    .bind(claim)
+    .bind(hyp_frame)
+    .bind(agent)
+    .fetch_all(&pool)
+    .await
+    .expect("read the analyses' BBAs");
+    assert_eq!(
+        rows.len(),
+        2,
+        "one row per analysed result, the repeat replaced its row: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.0.as_deref(), r.1))
+            .collect::<Vec<_>>(),
+        results
+            .iter()
+            .map(|r| (Some("analysis"), Some(*r)))
+            .collect::<Vec<_>>(),
+        "each row is on its result's slot"
+    );
+    let cache_frame: Option<Uuid> =
+        sqlx::query_scalar("SELECT belief_frame_id FROM claims WHERE id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("read the cache");
+    assert_eq!(
+        cache_frame,
+        Some(hyp_frame),
+        "the analyses' fold is the hypothesis's cache"
     );
 }

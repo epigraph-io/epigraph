@@ -330,6 +330,18 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          `behavioral_executions_delete_owner` would hold a delete to the owner group's \
          writers if one were ever added.",
     ),
+    // ---- Migration 421: the provenance ledger. -------------------------------
+    // (UPDATE is covered by `provenance_log_maintenance_update`, the follow
+    // arms' write path; the application role holds no UPDATE.)
+    (
+        "provenance_log",
+        "DELETE",
+        "A provenance row (421) is never deleted: 118 revoked the application's DELETE \
+         grant, and 421's append-only trigger refuses every DELETE whoever issues it. \
+         Under FORCE the absent permissive DELETE policy default-denies every \
+         non-superuser role, and 421's restrictive `provenance_log_delete_owner` would \
+         hold a delete to the owner group's writers if one were ever admitted.",
+    ),
     // ---- Migration 221: hierarchical outcome reports. ----------------------
     // (UPDATE is covered since 363 by `workflow_outcome_reports_maintenance_update`,
     // the follow trigger's write path; the application role holds no UPDATE.)
@@ -507,6 +519,11 @@ const PROTECTED: &[&str] = &[
     "agent_identity_links",
     // Migration 380 (backlog 7849aac6): each principal's own rows only.
     "submit_idempotency_records",
+    // Migration 421 (backlog 95c3f4fc): each row carries its record's tenancy.
+    "provenance_log",
+    // Migration 423 (backlog 16f30831): a row is readable when its record is;
+    // writes are the maintenance-owned sync trigger's and maintenance's only.
+    "external_identifiers",
 ];
 
 // ===========================================================================

@@ -180,7 +180,7 @@ const REDACTED: &[(&[&str], &str)] = &[
     ),
     (&["AG01"], "the agents competence guard trigger"),
     (
-        &["AID03", "AID05", "AID07", "AID08"],
+        &["AID03", "AID05", "AID07", "AID08", "AID11"],
         "agent identity registration; repos/agent_identity.rs names them as SQLSTATE \
          constants but no arm maps them (DbError::QueryFailed); only AID06 is mapped",
     ),
@@ -197,6 +197,11 @@ const REDACTED: &[(&[&str], &str)] = &[
         "the OAuth assertion nonce consumer",
     ),
     (&["AT01"], "the OAuth access-token revoke"),
+    (
+        &["BPB01", "BPB02", "BPB03"],
+        "422's hypothesis BBA move: a session that does not write the claim, a claim \
+         not yet promoted, a missing frame; only BPB04 (a collision) is mapped",
+    ),
     (
         &["BPF01", "BPF02", "BPF03"],
         "the hypothesis factor promotion definer",

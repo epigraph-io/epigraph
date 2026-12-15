@@ -111,6 +111,7 @@ pub mod ctx;
 pub mod dedup_sweep;
 pub mod ds_auto;
 pub mod errors;
+pub mod identifiers;
 pub mod ingest;
 pub mod key_binding;
 pub mod lens;

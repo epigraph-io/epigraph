@@ -190,6 +190,7 @@ async fn world(pool: PgPool, label: &str) -> World {
 
     let (seeding_addr, seeding_shutdown) = spawn_seeding_app(&pool).await;
     analyze_supporting_result(&pool, seeding_addr, owner, claim).await;
+    full_weight(&pool, claim).await;
     let source: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM mass_functions WHERE claim_id = $1 AND frame_id = $2")
             .bind(claim)
@@ -239,6 +240,22 @@ async fn world(pool: PgPool, label: &str) -> World {
         "CALIBRATION: the promotion gate passes for the owner: {s}"
     );
     w
+}
+
+/// Give `claim`'s live BBAs full weight (`source_strength` 1.0). Since
+/// migration 422 (backlog 4146768d) the promotion gate reads the FOLD, which
+/// weights the analyze route's untyped `error_derived` row at 0.5: one
+/// analysis folds to about 0.41, below the 0.6 gate. These tests are about
+/// who may promote and what moves, not about the weight.
+async fn full_weight(pool: &PgPool, claim: Uuid) {
+    sqlx::query(
+        "UPDATE mass_functions SET source_strength = 1.0 \
+          WHERE claim_id = $1 AND retracted_at IS NULL",
+    )
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("give the BBAs full weight");
 }
 
 /// A completed experiment with a scoped, supporting analysis on `claim`, via
@@ -382,13 +399,8 @@ async fn a_group_writer_promotes_on_the_application_role(pool: PgPool) {
             .await
             .expect("research_validity BBAs");
     assert_eq!(moved.len(), 1, "the BBA moved onto research_validity");
-    let source_left: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mass_functions WHERE id = $1)")
-            .bind(w.source_bba)
-            .fetch_one(&w.pool)
-            .await
-            .expect("source BBA");
-    assert!(!source_left, "the source BBA was retired");
+    // Since migration 422 (backlog 4146768d) the row moves in place.
+    assert_eq!(moved, vec![w.source_bba], "the source BBA itself moved");
     assert_eq!(
         factor_frame(&w, w.hyp_factor).await,
         Some(w.rv_frame),

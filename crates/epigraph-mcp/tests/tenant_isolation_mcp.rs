@@ -361,6 +361,7 @@ async fn list_events_hides_an_event_naming_a_private_claim(pool: PgPool) {
             event_type: Some("claim.created".into()),
             actor_id: None,
             limit: Some(100),
+            ..Default::default()
         },
     )
     .await
@@ -400,6 +401,7 @@ async fn list_events_shows_the_owner_its_event_and_keeps_claimless_events(pool: 
                 event_type: Some("claim.created".into()),
                 actor_id: None,
                 limit: Some(100),
+                ..Default::default()
             },
         )
         .await
@@ -419,6 +421,7 @@ async fn list_events_shows_the_owner_its_event_and_keeps_claimless_events(pool: 
                 event_type: Some("agent.registered".into()),
                 actor_id: None,
                 limit: Some(100),
+                ..Default::default()
             },
         )
         .await
@@ -577,6 +580,7 @@ async fn list_events_hides_an_event_whose_payload_names_a_private_claim_under_an
                 event_type: Some("conflict.resolved".into()),
                 actor_id: None,
                 limit: Some(100),
+                ..Default::default()
             },
         )
         .await
@@ -600,6 +604,7 @@ async fn list_events_hides_an_event_whose_payload_names_a_private_claim_under_an
                 event_type: Some("conflict.resolved".into()),
                 actor_id: None,
                 limit: Some(100),
+                ..Default::default()
             },
         )
         .await
@@ -640,6 +645,7 @@ async fn list_events_keeps_an_event_whose_payload_uuid_names_no_claim(pool: PgPo
                 event_type: Some("workflow.created".into()),
                 actor_id: None,
                 limit: Some(100),
+                ..Default::default()
             },
         )
         .await

@@ -1989,10 +1989,16 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
     // adds the table to arm (d)'s derived list, so a re-own carries the rows.
     // The decision is D1's direction: the rows are the claim's own data and
     // can only ever carry the claim's pair.
+    // 33 SINCE MIGRATION 421 (backlog 95c3f4fc), arm (c)'s set unmoved:
+    // `provenance_log_inherit_tenancy` stamps a ledger row with its record's
+    // pair at INSERT (an orphan when the record does not exist), and the six
+    // `<table>_provenance_log_inherit_tenancy` arms (claims, evidence,
+    // reasoning_traces, frames, edges, agents) re-stamp a record's rows when
+    // the record changes its pair.
     assert_eq!(
         rows.len(),
-        26,
-        "expected 26 tenancy triggers — 3 named (claims_require_tenancy, \
+        33,
+        "expected 33 tenancy triggers — 3 named (claims_require_tenancy, \
          edges_tenancy, claims_propagate_tenancy) plus one \
          *_inherit_tenancy per claim-derived tier-A table (16 since migration 354 \
          dropped the harvester tables, and 089's and 173's stamps with them; 17 \
@@ -2002,9 +2008,11 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
          claims_behavioral_executions_inherit_tenancy, plus migration 363's \
          workflow_outcome_reports_inherit_tenancy and \
          workflows_workflow_outcome_reports_inherit_tenancy, plus migration 368's \
-         workflows_edges_inherit_tenancy. Found {}: \
+         workflows_edges_inherit_tenancy, plus migration 421's \
+         provenance_log_inherit_tenancy and its six \
+         <table>_provenance_log_inherit_tenancy follow arms. Found {}: \
          {rows:?}. A different count means migration 070 arm (c)'s table set \
-         moved or a 240, 363 or 368 trigger is gone, which is a D1 change and needs a \
+         moved or a 240, 363, 368 or 421 trigger is gone, which is a D1 change and needs a \
          decision, not a silent edit.",
         rows.len()
     );
@@ -2436,6 +2444,10 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // Paper rows (246, backlog 34864fb5): tier-A since that migration, which
     // FORCEs the table itself; reached through `tier_a` in the test below.
     "papers",
+    // The provenance ledger (421, backlog 95c3f4fc): tier-A since that
+    // migration, which gives each row its record's tenancy and FORCEs the
+    // table itself; reached through `tier_a` in the test below.
+    "provenance_log",
     // Team-group invitations (263, backlog triage T75): FORCEd by the
     // migration that creates them; no tenancy columns, so reached through
     // GROUP_INVITATION_TABLES below.
@@ -2456,6 +2468,11 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // migration that creates them; no tenancy columns, so reached through
     // SUBMIT_IDEMPOTENCY_TABLES below.
     "submit_idempotency_records",
+    // The external-identity crosswalk (423, backlog 16f30831): FORCEd by the
+    // migration that creates it; no tenancy columns (a row is readable when
+    // its record is; `record_group_id` is a key scope), so reached through
+    // EXTERNAL_IDENTIFIER_TABLES below.
+    "external_identifiers",
 ];
 
 /// The ten non-`tier_a` members 079 FORCEs, named so the arithmetic below is
@@ -2583,6 +2600,12 @@ const PAPER_INGEST_RECORD_TABLES: &[&str] = &["paper_ingest_records"];
 /// `owner_group_id` columns, so they do not join `tier_a`.
 const SUBMIT_IDEMPOTENCY_TABLES: &[&str] = &["submit_idempotency_records"];
 
+/// The external-identity crosswalk (423), FORCEd by the migration that creates
+/// it, none of the earlier kinds, and carrying no `visibility` /
+/// `owner_group_id` columns (a row is readable exactly when its record is; its
+/// `record_group_id` is the unique key's scope), so it does not join `tier_a`.
+const EXTERNAL_IDENTIFIER_TABLES: &[&str] = &["external_identifiers"];
+
 /// **D4, locked.** The FORCEd set is exactly 062's `tier_a` ∪ the control
 /// tables ∪ the privatization tables, and it is exactly what the catalog
 /// reports.
@@ -2638,13 +2661,15 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
     // `workflow_outcome_reports` (FORCEd since 221) both tenancy columns.
     // 30 -> 31 (backlog 19eebcc5): migration 420 creates `claim_embeddings`
     // with both tenancy columns and FORCEs it.
+    // 31 -> 32 (backlog 95c3f4fc): migration 421 gives `provenance_log` both
+    // columns (its record's pair) and FORCEs it.
     assert_eq!(
         tier_a.len(),
-        31,
+        32,
         "migration 062's tier_a is 25 relations less the two harvester tables 354 drops, \
          183 adds workflows, 210 the three atlas_map_* tables, 240 \
-         behavioral_executions, 246 papers, 363 workflow_outcome_reports and 420 \
-         claim_embeddings; got {}: \
+         behavioral_executions, 246 papers, 363 workflow_outcome_reports, 420 \
+         claim_embeddings and 421 provenance_log; got {}: \
          {tier_a:?}",
         tier_a.len()
     );
@@ -2667,6 +2692,7 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
         .chain(AGENT_SCOPE_TABLES.iter().map(|s| (*s).to_string()))
         .chain(PAPER_INGEST_RECORD_TABLES.iter().map(|s| (*s).to_string()))
         .chain(SUBMIT_IDEMPOTENCY_TABLES.iter().map(|s| (*s).to_string()))
+        .chain(EXTERNAL_IDENTIFIER_TABLES.iter().map(|s| (*s).to_string()))
         .collect();
     let declared: BTreeSet<String> = FORCE_PROTECTED_SET
         .iter()

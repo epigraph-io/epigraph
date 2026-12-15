@@ -115,6 +115,13 @@ mod tests {
         }
     }
 
+    /// The K9 identifier read (backlog 16f30831) writes nothing. Asserted by
+    /// name for the same reason as the B41 tools above.
+    #[test]
+    fn k9_identifier_read_is_read_scoped() {
+        assert_eq!(required_scope("resolve_external_id"), Some("claims:read"));
+    }
+
     /// The atomicity screen's tools write nothing. Asserted by name for the
     /// same reason as the B41 tools above.
     #[test]
