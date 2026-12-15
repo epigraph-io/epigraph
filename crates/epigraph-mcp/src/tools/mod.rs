@@ -12,7 +12,6 @@ pub mod claim_ids;
 pub mod claims;
 pub mod consolidate;
 pub mod dedup_sweep;
-pub mod docket;
 pub mod ds;
 pub mod ds_auto;
 pub mod edge_mutation;
