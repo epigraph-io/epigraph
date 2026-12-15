@@ -261,7 +261,7 @@ pub async fn docket_put_dossier(
 /// # Errors
 /// `INVALID_REQUEST` for any other caller, for a caller who does not write
 /// the team, and for a repeat of an older ruling; `INVALID_PARAMS` for a bad
-/// choice, note or item. Nothing is written on any refusal.
+/// choice, note, option label or item. Nothing is written on any refusal.
 pub async fn docket_record_ruling(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -288,7 +288,7 @@ pub async fn docket_record_ruling(
         choice: params.choice,
         note: params.note.unwrap_or_default(),
         ruled_at: None,
-        option_label: None,
+        option_label: params.option_label,
         legacy_claim_ids: vec![],
     };
     record::validate_ruling(&request).map_err(from_docket)?;

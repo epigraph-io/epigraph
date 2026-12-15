@@ -4534,8 +4534,13 @@ pub struct DocketRecordRulingParams {
     )]
     pub choice: String,
     #[schemars(
-        description = "The operator's note, at most 20000 bytes. Returns {ruling: {claim_id, item_id, choice, note, ruled_at, author_agent_id, owner_group_id, created_at, is_current}, was_created}."
+        description = "The operator's note, at most 20000 bytes. Returns {ruling: {claim_id, item_id, choice, note, ruled_at, option_label?, author_agent_id, owner_group_id, created_at, is_current}, was_created}."
     )]
     #[serde(default)]
     pub note: Option<String>,
+    #[schemars(
+        description = "Optional: the chosen option's label as shown, at most 200 characters. Stored with the ruling, not in its content: a re-send with a different label is the same ruling."
+    )]
+    #[serde(default)]
+    pub option_label: Option<String>,
 }

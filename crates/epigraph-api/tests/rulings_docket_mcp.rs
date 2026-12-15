@@ -431,18 +431,37 @@ async fn a_ruling_without_operator_authority_is_refused_and_the_operator_rules(p
     );
     assert_eq!(count_edges(&pool, item, "RESOLVED_BY").await, 0, "no edge");
 
-    let out = rule(&server, Some(&auth(hana, ClientType::Human)), ruling)
+    // The operator may name the chosen option's label; it is stored beside
+    // the ruling, not in its content.
+    let mut labelled = ruling;
+    labelled["option_label"] = json!("Path A, as the dossier names it");
+    let out = rule(&server, Some(&auth(hana, ClientType::Human)), labelled)
         .await
         .expect("the human operator rules");
     let answer = tool_json(&out);
     assert_eq!(answer["was_created"], true, "{answer}");
     assert_eq!(answer["ruling"]["author_agent_id"], hana.to_string());
     assert_eq!(answer["ruling"]["owner_group_id"], t.to_string());
+    assert_eq!(
+        answer["ruling"]["option_label"], "Path A, as the dossier names it",
+        "{answer}"
+    );
     assert_eq!(count_labelled(&pool, "operator-ruling").await, 1);
     assert_eq!(count_edges(&pool, item, "RESOLVED_BY").await, 1);
+    let ruling_id = id_of(&answer["ruling"], "claim_id");
+    let content: String = sqlx::query_scalar("SELECT content FROM claims WHERE id = $1")
+        .bind(ruling_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the ruling claim");
+    assert_eq!(content, format!("Ruling on {item}: path-a. synthetic note"));
 
     let (status, detail) = get(&router, &format!("/api/v1/rulings/docket/{item}"), alice).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["item"]["status"], "ruled", "{detail}");
     assert_eq!(detail["item"]["current_ruling"]["choice"], "path-a");
+    assert_eq!(
+        detail["item"]["current_ruling"]["option_label"],
+        "Path A, as the dossier names it"
+    );
 }
