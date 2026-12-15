@@ -163,6 +163,30 @@ pub struct Dossier {
     pub recommendation: Option<Recommendation>,
     #[serde(default)]
     pub cluster: Option<String>,
+    /// What rides on the decision; absent on dossiers filed without it.
+    #[serde(default)]
+    pub stakes: Option<String>,
+    /// The evidence the dossier cites; empty on dossiers filed without it.
+    #[serde(default)]
+    pub context: Vec<DossierContext>,
+}
+
+/// One evidence entry of a dossier's `context`. `claim_id` is kept as text
+/// and parsed where it is linked, so one malformed id cannot fail the page.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct DossierContext {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, rename = "ref")]
+    pub reference: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub claim_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]

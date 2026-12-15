@@ -194,6 +194,15 @@ async fn count_edges(pool: &PgPool, source: Uuid, relationship: &str) -> i64 {
         .unwrap()
 }
 
+async fn count_edges_into(pool: &PgPool, target: Uuid, relationship: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM edges WHERE target_id = $1 AND relationship = $2")
+        .bind(target)
+        .bind(relationship)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 #[derive(sqlx::FromRow, Debug)]
 struct StoredClaim {
     content: String,
@@ -698,6 +707,162 @@ async fn an_edge_refusal_rolls_the_ruling_back(pool: PgPool) {
     assert_eq!(edges_after, edges_before, "no edge written");
 }
 
+/// The first 16 hex of BLAKE3 over the canonical JSON of `dossier`.
+fn digest16(dossier: &Value) -> String {
+    let canonical = epigraph_crypto::to_canonical_json(dossier).unwrap();
+    let mut h = hex::encode(epigraph_crypto::ContentHasher::hash(canonical.as_bytes()));
+    h.truncate(16);
+    h
+}
+
+/// A dossier PUT with `stakes` and `context` stores both and the docket
+/// read returns them; a `context` entry's `claim_id` is stored as given,
+/// even one the caller cannot read. A dossier without them is stored
+/// WITHOUT the two keys (its digest is the one it had before they existed),
+/// and re-sending it with a blank stakes and an empty context is the same
+/// dossier (200, same claim).
+#[sqlx::test(migrations = "../../migrations")]
+async fn stakes_and_context_are_stored_and_read_and_their_absence_keeps_the_digest(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic context item").await;
+    label_item(&pool, item, &["decision"]).await;
+    let cited = Uuid::new_v4(); // no such claim: stored as given
+    let with = json!({
+        "question": "Synthetic question with context?",
+        "background": "b".repeat(2_500),
+        "options": [{"key": "a", "label": "A", "consequence": "c", "effort": "s", "follow_up": "f"}],
+        "recommendation": {"option_key": "a", "rationale": "r"},
+        "cluster": null,
+        "stakes": "Synthetic stakes: a late answer blocks the build.",
+        "context": [
+            {"kind": "graph", "ref": "claim 0000", "title": "Synthetic claim",
+             "excerpt": "Synthetic excerpt.", "why": "It shows the cost.",
+             "claim_id": cited},
+            {"kind": "arch_review", "ref": "docs/synthetic.md", "title": "Synthetic review",
+             "excerpt": "", "why": ""}
+        ]
+    });
+    let (status, b) = put_dossier(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "dossier": with}),
+    )
+    .await;
+    assert_eq!(status, 201, "{b}");
+    let id = id_of(&b["dossier_claim_id"]);
+    let mut expected = with.clone();
+    expected["item_id"] = json!(item.to_string());
+    let c = stored(&pool, id).await;
+    assert_eq!(c.properties["dossier"], expected, "stored as sent");
+    assert_eq!(
+        c.content,
+        format!(
+            "Dossier for {item} ({}): Synthetic question with context?",
+            digest16(&expected)
+        )
+    );
+
+    let (status, read) = send(
+        addr,
+        reqwest::Method::GET,
+        &format!("/api/v1/rulings/docket/{item}"),
+        w.alice,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(
+        read["item"]["dossier"], expected,
+        "the docket read returns them"
+    );
+    assert_eq!(read["dossiers"][0]["dossier"], expected);
+
+    // Without stakes and context: no new keys, the pre-change digest.
+    let plain_item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic plain item").await;
+    label_item(&pool, plain_item, &["decision"]).await;
+    let plain = synthetic_dossier("plain");
+    let (status, b) = put_dossier(
+        addr,
+        w.alice,
+        plain_item,
+        json!({"group_id": w.t, "dossier": plain}),
+    )
+    .await;
+    assert_eq!(status, 201, "{b}");
+    let plain_id = id_of(&b["dossier_claim_id"]);
+    let c = stored(&pool, plain_id).await;
+    let stored_dossier = c.properties["dossier"].as_object().unwrap();
+    assert!(
+        !stored_dossier.contains_key("stakes") && !stored_dossier.contains_key("context"),
+        "{stored_dossier:?}"
+    );
+    let mut expected = plain.clone();
+    expected["item_id"] = json!(plain_item.to_string());
+    assert_eq!(c.properties["dossier"], expected);
+    assert!(c.content.contains(&format!("({})", digest16(&expected))));
+
+    let mut blank = plain.clone();
+    blank["stakes"] = json!(" ");
+    blank["context"] = json!([]);
+    let (status, again) = put_dossier(
+        addr,
+        w.alice,
+        plain_item,
+        json!({"group_id": w.t, "dossier": blank}),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "a blank stakes and empty context is the same dossier: {again}"
+    );
+    assert_eq!(id_of(&again["dossier_claim_id"]), plain_id);
+}
+
+/// An oversize stakes or context, or a context kind outside the five, is a
+/// 400 naming the field, and nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_oversize_stakes_or_context_is_a_400_on_its_field(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic caps item").await;
+    label_item(&pool, item, &["decision"]).await;
+    let entry = |kind: &str| json!({"kind": kind, "ref": "r", "title": "t"});
+    let cases = [
+        ("stakes", json!("s".repeat(4_001)), "dossier.stakes"),
+        (
+            "context",
+            Value::Array(vec![entry("doc"); 21]),
+            "dossier.context",
+        ),
+        (
+            "context",
+            json!([entry("doc"), entry("issue")]),
+            "dossier.context[1].kind",
+        ),
+        (
+            "context",
+            json!([{"kind": "pr", "ref": "r", "title": "t", "excerpt": "e".repeat(2_001)}]),
+            "dossier.context[0].excerpt",
+        ),
+        (
+            "context",
+            json!([{"kind": "pr", "ref": "r".repeat(501), "title": "t"}]),
+            "dossier.context[0].ref",
+        ),
+    ];
+    for (key, value, field) in cases {
+        let mut d = synthetic_dossier("caps");
+        d[key] = value;
+        let (status, b) =
+            put_dossier(addr, w.alice, item, json!({"group_id": w.t, "dossier": d})).await;
+        assert_eq!(status, 400, "{field}: {b}");
+        assert_eq!(b["details"]["field"], field, "{b}");
+    }
+    assert_eq!(count_labelled(&pool, "ruling-dossier").await, 0);
+}
+
 /// A minimal synthetic dossier body (without `item_id`), varied by `q`.
 fn synthetic_dossier(q: &str) -> Value {
     json!({
@@ -866,4 +1031,282 @@ async fn repeating_a_superseded_ruling_is_409_but_its_exact_resend_is_200(pool: 
     .await;
     assert_eq!(status, 409, "the same text ruled again now: {b}");
     assert_eq!(count_edges(&pool, other, "RESOLVED_BY").await, 2);
+}
+
+/// The docket item detail as `agent` reads it.
+async fn docket_item(addr: SocketAddr, agent: Uuid, item: Uuid) -> Value {
+    let (status, body) = send(
+        addr,
+        reqwest::Method::GET,
+        &format!("/api/v1/rulings/docket/{item}"),
+        agent,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// An `option_label` is stored in `properties.ruling` and read back on the
+/// write answer and the docket read, but it is not part of the content; a
+/// blank one is not stored; one over 200 characters is a 400 on its field.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_option_label_is_stored_beside_the_ruling_not_in_its_content(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic labelled").await;
+    label_item(&pool, item, &["decision"]).await;
+
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "a", "note": "n", "option_label": "x".repeat(201)}),
+    )
+    .await;
+    assert_eq!(status, 400, "option_label over 200 characters: {b}");
+    assert_eq!(b["details"]["field"], "option_label", "{b}");
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
+
+    let label = "é".repeat(199) + "Z";
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "a", "note": "labelled", "option_label": label}),
+    )
+    .await;
+    assert_eq!(status, 201, "{b}");
+    assert_eq!(b["ruling"]["option_label"], label.as_str(), "{b}");
+    let id = id_of(&b["ruling"]["claim_id"]);
+    let c = stored(&pool, id).await;
+    assert_eq!(c.content, format!("Ruling on {item}: a. labelled"));
+    assert_eq!(c.properties["ruling"]["option_label"], label.as_str());
+    assert_eq!(c.properties["ruling"]["choice"], "a");
+    let detail = docket_item(addr, w.alice, item).await;
+    assert_eq!(
+        detail["rulings"][0]["option_label"],
+        label.as_str(),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["item"]["current_ruling"]["option_label"],
+        label.as_str(),
+        "{detail}"
+    );
+
+    let (status, b) = rule(
+        addr,
+        w.alice,
+        item,
+        json!({"group_id": w.t, "choice": "b", "note": "blank label", "option_label": "  "}),
+    )
+    .await;
+    assert_eq!(status, 201, "{b}");
+    assert!(b["ruling"].get("option_label").is_none(), "{b}");
+    let c = stored(&pool, id_of(&b["ruling"]["claim_id"])).await;
+    assert!(
+        c.properties["ruling"].get("option_label").is_none(),
+        "{:?}",
+        c.properties
+    );
+}
+
+/// A ruling re-submitted with an `option_label` is the SAME ruling (the label
+/// is not in the content, so the dedup key is unchanged): 200, the same
+/// claim, no second claim, and nothing rewritten on it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_ruling_resubmitted_with_an_option_label_is_the_same_ruling(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic relabel").await;
+    label_item(&pool, item, &["decision"]).await;
+    let first = json!({"group_id": w.t, "choice": "a", "note": "n",
+                       "ruled_at": "2026-01-02T03:04:05Z"});
+    let (s1, b1) = rule(addr, w.alice, item, first.clone()).await;
+    assert_eq!(s1, 201, "{b1}");
+    let id = id_of(&b1["ruling"]["claim_id"]);
+    let before = stored(&pool, id).await;
+
+    let mut again = first;
+    again["option_label"] = json!("Option A, as the dossier named it");
+    let (s2, b2) = rule(addr, w.alice, item, again).await;
+    assert_eq!(s2, 200, "{b2}");
+    assert_eq!(b2["was_created"], false, "{b2}");
+    assert_eq!(id_of(&b2["ruling"]["claim_id"]), id);
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 1);
+    assert_eq!(count_edges(&pool, item, "RESOLVED_BY").await, 1);
+    let after = stored(&pool, id).await;
+    assert_eq!(after.content, before.content);
+    assert_eq!(after.properties, before.properties, "nothing rewritten");
+}
+
+/// `legacy_claim_ids` link the ruling to each legacy claim it restates,
+/// `legacy -derived_from-> ruling` (origin to descendant, the direction the
+/// lineage and PROV-O readers take lowercase `derived_from` in), signed, in
+/// the ruling's transaction; an identical re-submit writes no second edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn legacy_claim_ids_link_the_ruling_to_each_legacy_claim(pool: PgPool) {
+    let (addr, _stop, signer) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic legacy item").await;
+    label_item(&pool, item, &["decision"]).await;
+    let old1 = fixture::seed_public_claim(&pool, w.carol, "rul synthetic legacy one").await;
+    let old2 = fixture::seed_public_claim(&pool, w.carol, "rul synthetic legacy two").await;
+    let body = json!({"group_id": w.t, "choice": "a", "note": "n",
+                      "option_label": "Option A", "legacy_claim_ids": [old1, old2]});
+
+    let (status, b) = rule(addr, w.alice, item, body.clone()).await;
+    assert_eq!(status, 201, "{b}");
+    let id = id_of(&b["ruling"]["claim_id"]);
+    assert_eq!(
+        stored(&pool, id).await.properties["ruling"]["option_label"],
+        "Option A",
+        "a ruling with both fields stores the label and links the legacy claims"
+    );
+    for old in [old1, old2] {
+        let (owner, _, edge_signer, signed) = edge(&pool, old, id, "derived_from").await;
+        assert_eq!(owner, w.t, "a public legacy claim's edge is the team's");
+        assert_eq!(edge_signer, Some(signer));
+        assert!(signed);
+    }
+    assert_eq!(count_edges_into(&pool, id, "derived_from").await, 2);
+    assert_eq!(
+        count_edges(&pool, id, "derived_from").await,
+        0,
+        "nothing runs from the ruling to a legacy claim"
+    );
+
+    let (status, b) = rule(addr, w.alice, item, body).await;
+    assert_eq!(status, 200, "{b}");
+    assert_eq!(id_of(&b["ruling"]["claim_id"]), id);
+    assert_eq!(
+        count_edges_into(&pool, id, "derived_from").await,
+        2,
+        "no second edge"
+    );
+}
+
+/// A ruling recorded WITHOUT legacy ids gains the links when the same ruling
+/// is re-submitted with them (the later linking pass is a re-run): 200, the
+/// same claim, and the edges now exist.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resubmit_with_legacy_claim_ids_links_an_existing_ruling(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic later link").await;
+    label_item(&pool, item, &["decision"]).await;
+    let old = fixture::seed_public_claim(&pool, w.carol, "rul synthetic later legacy").await;
+    let first = json!({"group_id": w.t, "choice": "a", "note": "n",
+                       "ruled_at": "2026-01-02T03:04:05Z"});
+    let (s1, b1) = rule(addr, w.alice, item, first.clone()).await;
+    assert_eq!(s1, 201, "{b1}");
+    let id = id_of(&b1["ruling"]["claim_id"]);
+    assert_eq!(count_edges_into(&pool, id, "derived_from").await, 0);
+
+    let mut again = first;
+    again["legacy_claim_ids"] = json!([old]);
+    let (s2, b2) = rule(addr, w.alice, item, again).await;
+    assert_eq!(s2, 200, "{b2}");
+    assert_eq!(id_of(&b2["ruling"]["claim_id"]), id);
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 1);
+    edge(&pool, old, id, "derived_from").await;
+}
+
+/// A legacy id the caller cannot read (absent, or private to a group it is
+/// not in) is a 400 on `legacy_claim_ids` with the same answer either way; so
+/// are the item itself, a repeated id and more than the cap. Nothing is
+/// written on any refusal. A legacy claim the caller only READS (private to a
+/// group it does not write) cannot be linked: the edge runs FROM the legacy
+/// claim, so the tenancy trigger gives it to that group (co-owned by the
+/// team), which the caller may not write; the 403 leaves no ruling either.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_legacy_id_the_caller_cannot_use_is_refused_with_nothing_written(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic refused legacy").await;
+    label_item(&pool, item, &["decision"]).await;
+    let other = team(&pool, "rul-legacy-other").await;
+    add_member(&pool, other, w.dave, "writer").await;
+    let hidden =
+        fixture::seed_group_claim(&pool, w.dave, other, "rul synthetic hidden legacy").await;
+    let foreign = team(&pool, "rul-legacy-foreign").await;
+    add_member(&pool, foreign, w.dave, "writer").await;
+    add_member(&pool, foreign, w.alice, "reader").await;
+    let read_only =
+        fixture::seed_group_claim(&pool, w.dave, foreign, "rul synthetic read-only legacy").await;
+    let ok = fixture::seed_public_claim(&pool, w.carol, "rul synthetic fine legacy").await;
+    let edges_before: i64 = sqlx::query_scalar("SELECT count(*) FROM edges")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let with =
+        |ids: Value| json!({"group_id": w.t, "choice": "a", "note": "n", "legacy_claim_ids": ids});
+
+    let (s_hidden, b_hidden) = rule(addr, w.alice, item, with(json!([ok, hidden]))).await;
+    assert_eq!(s_hidden, 400, "{b_hidden}");
+    assert_eq!(
+        b_hidden["details"]["field"], "legacy_claim_ids",
+        "{b_hidden}"
+    );
+    let absent = Uuid::new_v4();
+    let (s_absent, b_absent) = rule(addr, w.alice, item, with(json!([absent]))).await;
+    assert_eq!(s_absent, 400, "{b_absent}");
+    assert_eq!(
+        b_hidden["details"]["reason"]
+            .as_str()
+            .unwrap()
+            .replace(&hidden.to_string(), "<id>"),
+        b_absent["details"]["reason"]
+            .as_str()
+            .unwrap()
+            .replace(&absent.to_string(), "<id>"),
+        "an invisible claim and an absent one get the same answer"
+    );
+    for (ids, why) in [
+        (json!([item]), "the item itself"),
+        (json!([ok, ok]), "a repeated id"),
+        (
+            Value::Array((0..21).map(|_| json!(Uuid::new_v4())).collect()),
+            "more than 20",
+        ),
+    ] {
+        let (status, b) = rule(addr, w.alice, item, with(ids)).await;
+        assert_eq!(status, 400, "{why}: {b}");
+        assert_eq!(b["details"]["field"], "legacy_claim_ids", "{why}: {b}");
+    }
+
+    assert_eq!(
+        count_labelled(&pool, "operator-ruling").await,
+        0,
+        "no ruling"
+    );
+    let edges_after: i64 = sqlx::query_scalar("SELECT count(*) FROM edges")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(edges_after, edges_before, "no edge written");
+
+    // The bounds are part of the body, checked before the item: a list over
+    // the cap on an item the caller cannot read is a 400, not a 404.
+    let over_cap = Value::Array((0..21).map(|_| json!(Uuid::new_v4())).collect());
+    let (status, b) = rule(addr, w.alice, hidden, with(over_cap)).await;
+    assert_eq!(status, 400, "{b}");
+    assert_eq!(b["details"]["field"], "legacy_claim_ids", "{b}");
+
+    let (status, b) = rule(addr, w.alice, item, with(json!([ok, read_only]))).await;
+    assert_eq!(
+        status, 403,
+        "a legacy claim in a group the caller only reads: {b}"
+    );
+    assert_eq!(
+        count_labelled(&pool, "operator-ruling").await,
+        0,
+        "the ruling rolled back with the refused edge"
+    );
+    let edges_after: i64 = sqlx::query_scalar("SELECT count(*) FROM edges")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(edges_after, edges_before, "no edge written");
 }

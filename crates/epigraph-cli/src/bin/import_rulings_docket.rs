@@ -23,10 +23,37 @@
 //! dossier: {item_id: uuid, question: string, background: string,
 //!           options: [{key, label, consequence, effort, follow_up}],
 //!           recommendation: {option_key, rationale} | null,
-//!           cluster: string | null}
+//!           cluster: string | null,
+//!           stakes?: string (0..=4000 chars) | null,
+//!           context?: [{kind: graph|code|doc|pr|arch_review,
+//!                       ref: string (1..=500 chars), title: string (1..=500),
+//!                       excerpt?: string (0..=2000), why?: string (0..=500),
+//!                       claim_id?: uuid | null}] (0..=20 entries)}
 //! ruling:  {item_id: uuid, choice: string (1..=200 chars),
-//!           note: string (0..=20000 bytes), ruled_at: RFC 3339}
+//!           note: string (0..=20000 bytes), ruled_at: RFC 3339,
+//!           option_label?: string (0..=200 chars) | null,
+//!           legacy_claim_ids?: [uuid] (0..=20, distinct, not item_id) | null}
 //! ```
+//!
+//! `option_label` is the chosen option's label as the operator saw it; the
+//! server stores it beside the ruling, outside the content, so it does not
+//! change which ruling a re-run matches (and a re-run does not add it to a
+//! ruling already written without it). `legacy_claim_ids` names earlier claims
+//! that recorded the same decision: the server links the ruling to each
+//! (`legacy -derived_from-> ruling`), on a re-run too, so sending the same
+//! rulings again with the ids under the same token adds the links. A row
+//! without the two keys is sent exactly as before they existed, so the command
+//! still works against a server that does not know them.
+//!
+//! `stakes` and `context` are optional. A dossier without them (or with a
+//! blank stakes and an empty context) is sent without the two keys, exactly
+//! as before they existed, so its digest on the server does not change.
+//!
+//! One item may have several dossiers in the file: they are written in file
+//! order, so put the oldest first and the current one last (the newest
+//! written is the item's dossier, the others its history). Two rows with the
+//! same item AND the same dossier are refused: the server would take the
+//! second for a re-submit of the first and keep the order it already has.
 //!
 //! The WHOLE file is validated before anything is written: every bad row is
 //! reported by its kind and index, and a file with any bad row writes nothing.
@@ -41,9 +68,29 @@
 //! streak of 403s on `--max-403-streak` distinct items in a row, which is what a
 //! wrong `--group-id` (a group the caller does not write to) looks like.
 //!
-//! Exit status: 0 when every attempted row was created or unchanged; 1 when a
-//! row was refused, failed after retries, or the run stopped early; 2 when the
-//! arguments, the token or the file are unusable (nothing was written).
+//! `--check-items` writes nothing. It reads the token's agent once (`GET
+//! /api/v1/agents/me`) and each row's item once (`GET
+//! /api/v1/rulings/docket/:item_id`, and on a 404 `GET
+//! /api/v1/claims/:item_id` to tell an unreadable item from a claim that is
+//! not a docket item) and reports, by row, what a run would meet: a 404 or a
+//! 400 refusal, an item that already holds ANOTHER dossier (the row would be
+//! written as its newest, so run a history file only for items without one)
+//! or another ruling, and rows the server already holds. A ruling is present
+//! only when the token's agent wrote one with the same choice and note; one
+//! that only another author wrote is flagged (a run would write a second
+//! copy), and one owned by another group, or superseded by a later ruling and
+//! sent with a different `ruled_at`, is a would-be 409. Dossiers are compared
+//! as JSON only: the docket read names no dossier's author or owner, so a
+//! dossier another token wrote reads as present although a run would write a
+//! second copy, or answer 409 when another group owns it. It cannot predict a
+//! 403 either.
+//!
+//! Exit status: 0 when every attempted row was created or unchanged (with
+//! `--check-items`: every row is new or already present); 1 when a row was
+//! refused, failed after retries, or the run stopped early (with
+//! `--check-items`: a row would be refused, meets another dossier or ruling,
+//! or could not be checked); 2 when the arguments, the token or the file are
+//! unusable (nothing was written).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -62,6 +109,21 @@ use uuid::Uuid;
 const CHOICE_MAX_CHARS: usize = 200;
 /// Longest ruling note the write API accepts, in bytes.
 const NOTE_MAX_BYTES: usize = 20_000;
+/// Longest ruling `option_label` the write API accepts, in characters.
+const OPTION_LABEL_MAX_CHARS: usize = 200;
+/// Most `legacy_claim_ids` the write API accepts on one ruling.
+const LEGACY_IDS_MAX: usize = 20;
+/// Longest dossier `stakes` the write API accepts, in characters.
+const STAKES_MAX_CHARS: usize = 4_000;
+/// Most `context` entries the write API accepts on one dossier.
+const CONTEXT_MAX_ENTRIES: usize = 20;
+/// Longest context `excerpt` the write API accepts, in characters.
+const EXCERPT_MAX_CHARS: usize = 2_000;
+/// Longest context `ref`, `title` or `why` the write API accepts, in
+/// characters.
+const CONTEXT_FIELD_MAX_CHARS: usize = 500;
+/// The context kinds the write API accepts.
+const CONTEXT_KINDS: [&str; 5] = ["graph", "code", "doc", "pr", "arch_review"];
 /// Attempts per row on a transport error, a 429 or a 5xx (the write commits
 /// claim and edge in one transaction, and a re-submit is idempotent, so a
 /// retry cannot write a row twice).
@@ -72,7 +134,8 @@ const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 /// Import a private JSON export of rulings-docket dossiers and rulings through
 /// the rulings write API.
 ///
-/// Dossiers are written first (PUT .../docket/<item_id>/dossier), then rulings
+/// Dossiers are written first (PUT .../docket/<item_id>/dossier), in file
+/// order (several for one item: oldest first, the current one last), then rulings
 /// (POST .../docket/<item_id>/ruling) with their historical ruled_at. The whole
 /// file is validated before any write; a bad row is reported by its index and
 /// field only, never by its text. A re-run is idempotent: rows the server
@@ -118,8 +181,22 @@ struct Args {
     token_file: Option<PathBuf>,
 
     /// Validate the file and print its counts; send nothing (no token needed).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "check_items")]
     dry_run: bool,
+
+    /// Write nothing: read each row's item from the docket (GET
+    /// .../docket/<item_id>, one read per distinct item; needs the token) and
+    /// report, by row, what a run would meet: an item the token cannot read
+    /// (the write would be refused 404), a claim that is not a current docket
+    /// item (400), an item that already holds another dossier (the row would
+    /// become its newest, over a dossier written earlier) or another ruling,
+    /// and rows already present (a run answers them unchanged; a ruling only
+    /// when the token's agent wrote it, for --group-id). Exits 0 when every
+    /// row is new or present, else 1. It cannot predict a 403 (a group the
+    /// token does not write, an item private to a group it only reads), nor a
+    /// dossier another token wrote (it reads as present).
+    #[arg(long)]
+    check_items: bool,
 
     /// Write at most N dossiers and at most N rulings (the first N of each, in
     /// file order). The whole file is still validated.
@@ -152,8 +229,22 @@ struct Recommendation {
     rationale: String,
 }
 
+/// One evidence entry of a dossier's `context`, as the write API takes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ContextEntry {
+    kind: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    title: String,
+    excerpt: String,
+    why: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_id: Option<Uuid>,
+}
+
 /// The dossier body of the PUT: the dossier WITHOUT its `item_id` (the item
-/// is the route's path parameter).
+/// is the route's path parameter). `stakes` and `context` are left out when
+/// absent, so a dossier without them is the body it was before they existed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct DossierBody {
     question: String,
@@ -161,6 +252,10 @@ struct DossierBody {
     options: Vec<DossierOption>,
     recommendation: Option<Recommendation>,
     cluster: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stakes: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    context: Vec<ContextEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +270,9 @@ struct RulingRow {
     choice: String,
     note: String,
     ruled_at: DateTime<FixedOffset>,
+    /// Absent when blank, as the server stores it.
+    option_label: Option<String>,
+    legacy_claim_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Default)]
@@ -228,6 +326,19 @@ impl Problems {
         path: &str,
         fields: &[&str],
     ) -> Option<&'a Map<String, Value>> {
+        self.object_with(v, path, fields, &[])
+    }
+
+    /// `v` as an object with every key of `fields`, any of `optional`, and
+    /// no other; a missing or unknown key is a problem. `None` when `v` is
+    /// not an object.
+    fn object_with<'a>(
+        &mut self,
+        v: &'a Value,
+        path: &str,
+        fields: &[&str],
+        optional: &[&str],
+    ) -> Option<&'a Map<String, Value>> {
         let Value::Object(map) = v else {
             self.push(path, format!("expected an object, found {}", kind(v)));
             return None;
@@ -238,11 +349,38 @@ impl Problems {
             }
         }
         for k in map.keys() {
-            if !fields.contains(&k.as_str()) {
+            if !fields.contains(&k.as_str()) && !optional.contains(&k.as_str()) {
                 self.push(path, format!("unknown field {}", printable_key(k)));
             }
         }
         Some(map)
+    }
+
+    /// The string field `key` of `map`, at most `max` characters and not
+    /// blank unless `may_be_blank`; a problem otherwise (absent fields were
+    /// reported by [`Problems::object`]).
+    fn bounded(
+        &mut self,
+        map: &Map<String, Value>,
+        key: &str,
+        path: &str,
+        max: usize,
+        may_be_blank: bool,
+    ) -> Option<String> {
+        let s = self.string(map, key, path)?;
+        let n = s.chars().count();
+        if !may_be_blank && s.trim().is_empty() {
+            self.push(&format!("{path}.{key}"), "is empty");
+            return None;
+        }
+        if n > max {
+            self.push(
+                &format!("{path}.{key}"),
+                format!("has {n} characters; the limit is {max}"),
+            );
+            return None;
+        }
+        Some(s.to_string())
     }
 
     /// The string field `key` of `map` (absent fields were reported by
@@ -298,6 +436,44 @@ fn validate_option(p: &mut Problems, v: &Value, path: &str) -> Option<DossierOpt
     })
 }
 
+fn validate_context_entry(p: &mut Problems, v: &Value, path: &str) -> Option<ContextEntry> {
+    let map = p.object_with(
+        v,
+        path,
+        &["kind", "ref", "title"],
+        &["excerpt", "why", "claim_id"],
+    )?;
+    let kind = p.string(map, "kind", path);
+    if kind.is_some_and(|k| !CONTEXT_KINDS.contains(&k)) {
+        p.push(
+            &format!("{path}.kind"),
+            format!("must be one of {}", CONTEXT_KINDS.join(", ")),
+        );
+    }
+    let reference = p.bounded(map, "ref", path, CONTEXT_FIELD_MAX_CHARS, false);
+    let title = p.bounded(map, "title", path, CONTEXT_FIELD_MAX_CHARS, false);
+    let excerpt = match map.get("excerpt") {
+        None | Some(Value::Null) => Some(String::new()),
+        Some(_) => p.bounded(map, "excerpt", path, EXCERPT_MAX_CHARS, true),
+    };
+    let why = match map.get("why") {
+        None | Some(Value::Null) => Some(String::new()),
+        Some(_) => p.bounded(map, "why", path, CONTEXT_FIELD_MAX_CHARS, true),
+    };
+    let claim_id = match map.get("claim_id") {
+        None | Some(Value::Null) => Some(None),
+        Some(_) => p.uuid(map, "claim_id", path).map(Some),
+    };
+    Some(ContextEntry {
+        kind: kind.filter(|k| CONTEXT_KINDS.contains(k))?.to_string(),
+        reference: reference?,
+        title: title?,
+        excerpt: excerpt?,
+        why: why?,
+        claim_id: claim_id?,
+    })
+}
+
 fn validate_dossier(p: &mut Problems, v: &Value, path: &str) -> Option<DossierRow> {
     let fields = [
         "item_id",
@@ -307,7 +483,7 @@ fn validate_dossier(p: &mut Problems, v: &Value, path: &str) -> Option<DossierRo
         "recommendation",
         "cluster",
     ];
-    let map = p.object(v, path, &fields)?;
+    let map = p.object_with(v, path, &fields, &["stakes", "context"])?;
     let before = p.0.len();
 
     let item_id = p.uuid(map, "item_id", path);
@@ -392,6 +568,39 @@ fn validate_dossier(p: &mut Problems, v: &Value, path: &str) -> Option<DossierRo
         }
     };
 
+    // A blank stakes is no stakes, as the server stores it.
+    let stakes = match map.get("stakes") {
+        None | Some(Value::Null) => None,
+        Some(_) => p
+            .bounded(map, "stakes", path, STAKES_MAX_CHARS, true)
+            .filter(|s| !s.trim().is_empty()),
+    };
+
+    let mut context = Vec::new();
+    match map.get("context") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(entries)) => {
+            if entries.len() > CONTEXT_MAX_ENTRIES {
+                p.push(
+                    &format!("{path}.context"),
+                    format!(
+                        "has {} entries; the limit is {CONTEXT_MAX_ENTRIES}",
+                        entries.len()
+                    ),
+                );
+            }
+            for (j, entry) in entries.iter().enumerate() {
+                if let Some(e) = validate_context_entry(p, entry, &format!("{path}.context[{j}]")) {
+                    context.push(e);
+                }
+            }
+        }
+        Some(other) => p.push(
+            &format!("{path}.context"),
+            format!("expected an array, found {}", kind(other)),
+        ),
+    }
+
     if p.0.len() > before {
         return None;
     }
@@ -403,12 +612,67 @@ fn validate_dossier(p: &mut Problems, v: &Value, path: &str) -> Option<DossierRo
             options,
             recommendation,
             cluster,
+            stakes,
+            context,
         },
     })
 }
 
+/// A ruling row's optional `legacy_claim_ids`: an array of distinct UUIDs,
+/// none of them the row's own item, at most [`LEGACY_IDS_MAX`].
+fn validate_legacy_ids(
+    p: &mut Problems,
+    map: &Map<String, Value>,
+    item_id: Option<Uuid>,
+    path: &str,
+) -> Vec<Uuid> {
+    let field = format!("{path}.legacy_claim_ids");
+    let entries = match map.get("legacy_claim_ids") {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(Value::Array(a)) => a,
+        Some(other) => {
+            p.push(&field, format!("expected an array, found {}", kind(other)));
+            return Vec::new();
+        }
+    };
+    if entries.len() > LEGACY_IDS_MAX {
+        p.push(
+            &field,
+            format!(
+                "has {} entries; the limit is {LEGACY_IDS_MAX}",
+                entries.len()
+            ),
+        );
+    }
+    let mut ids = Vec::new();
+    let mut seen: HashMap<Uuid, usize> = HashMap::new();
+    for (j, v) in entries.iter().enumerate() {
+        let at = format!("{field}[{j}]");
+        let Some(id) = v.as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+            p.push(&at, "is not a UUID");
+            continue;
+        };
+        if Some(id) == item_id {
+            p.push(
+                &at,
+                "is the ruling's own item; name the earlier ruling claims",
+            );
+        } else if let Some(first) = seen.insert(id, j) {
+            p.push(&at, format!("repeats legacy_claim_ids[{first}]"));
+        } else {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 fn validate_ruling(p: &mut Problems, v: &Value, path: &str) -> Option<RulingRow> {
-    let map = p.object(v, path, &["item_id", "choice", "note", "ruled_at"])?;
+    let map = p.object_with(
+        v,
+        path,
+        &["item_id", "choice", "note", "ruled_at"],
+        &["option_label", "legacy_claim_ids"],
+    )?;
     let before = p.0.len();
 
     let item_id = p.uuid(map, "item_id", path);
@@ -440,6 +704,13 @@ fn validate_ruling(p: &mut Problems, v: &Value, path: &str) -> Option<RulingRow>
                     None
                 }
             });
+    let option_label = match map.get("option_label") {
+        None | Some(Value::Null) => None,
+        Some(_) => p
+            .bounded(map, "option_label", path, OPTION_LABEL_MAX_CHARS, true)
+            .filter(|l| !l.trim().is_empty()),
+    };
+    let legacy_claim_ids = validate_legacy_ids(p, map, item_id, path);
 
     if p.0.len() > before {
         return None;
@@ -449,6 +720,8 @@ fn validate_ruling(p: &mut Problems, v: &Value, path: &str) -> Option<RulingRow>
         choice: choice?.to_string(),
         note: note?.to_string(),
         ruled_at: ruled_at?,
+        option_label,
+        legacy_claim_ids,
     })
 }
 
@@ -487,15 +760,20 @@ fn validate(bytes: &[u8]) -> Result<Docket, Vec<String>> {
     let dossiers = array(&mut p, "dossiers");
     let rulings = array(&mut p, "rulings");
 
-    let mut dossier_seen: HashMap<Uuid, usize> = HashMap::new();
+    // One item may carry several dossiers (its history, oldest first); the
+    // same dossier twice on one item is refused, keyed by its PUT body as the
+    // server keys a re-submit (the dossier's content digest).
+    let mut dossier_seen: HashMap<(Uuid, String), usize> = HashMap::new();
     for (i, v) in dossiers.iter().enumerate() {
         let path = format!("dossiers[{i}]");
         if let Some(row) = validate_dossier(&mut p, v, &path) {
-            if let Some(first) = dossier_seen.insert(row.item_id, i) {
+            let body = serde_json::to_string(&row.dossier).unwrap_or_default();
+            if let Some(first) = dossier_seen.insert((row.item_id, body), i) {
                 p.push(
-                    &format!("{path}.item_id"),
+                    &path,
                     format!(
-                        "repeats the item of dossiers[{first}] (one dossier per item per file)"
+                        "is the same dossier for the same item as dossiers[{first}]; the server \
+                         would take it for a re-submit and not write it again"
                     ),
                 );
             }
@@ -545,6 +823,25 @@ struct RulingPost<'a> {
     choice: &'a str,
     note: &'a str,
     ruled_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    option_label: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[Uuid]>::is_empty")]
+    legacy_claim_ids: &'a [Uuid],
+}
+
+impl<'a> RulingPost<'a> {
+    /// The POST body for `row`, owned by `group_id`, with its historical
+    /// `ruled_at`.
+    fn of(group_id: Uuid, row: &'a RulingRow) -> Self {
+        Self {
+            group_id,
+            choice: &row.choice,
+            note: &row.note,
+            ruled_at: row.ruled_at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            option_label: row.option_label.as_deref(),
+            legacy_claim_ids: &row.legacy_claim_ids,
+        }
+    }
 }
 
 /// The one field of either write's 200/201 body this command reads.
@@ -638,9 +935,13 @@ fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
     Some(Duration::from_secs(secs).min(RETRY_AFTER_MAX))
 }
 
-/// Sends one write, retrying a transport error, a 429 or a 5xx; a
+/// Sends one request, retrying a transport error, a 429 or a 5xx; a
 /// `Retry-After` on the refused attempt lengthens the wait before the next.
-async fn send(build: impl Fn() -> reqwest::RequestBuilder) -> Outcome {
+/// `Ok((status, body))` for any other answer; `Err` names the last failure's
+/// class (never its text) once every attempt failed.
+async fn exchange(
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<(StatusCode, String), String> {
     let mut last = String::new();
     let mut asked: Option<Duration> = None;
     for attempt in 1..=ATTEMPTS {
@@ -669,20 +970,28 @@ async fn send(build: impl Fn() -> reqwest::RequestBuilder) -> Outcome {
             asked = retry_after(&resp);
             continue;
         }
-        let body = resp.text().await.unwrap_or_default();
-        if status.is_success() {
-            return match serde_json::from_str::<WriteAck>(&body) {
-                Ok(WriteAck { was_created: true }) => Outcome::Created,
-                Ok(WriteAck { was_created: false }) => Outcome::Unchanged,
-                Err(_) => Outcome::Failed(format!("{} without was_created", status.as_u16())),
-            };
-        }
-        if status == StatusCode::UNAUTHORIZED {
-            return Outcome::Unauthorized(status.as_u16());
-        }
-        return Outcome::Refused(status.as_u16(), error_code(&body));
+        return Ok((status, resp.text().await.unwrap_or_default()));
     }
-    Outcome::Failed(last)
+    Err(last)
+}
+
+/// Sends one write (see [`exchange`]) and classifies its answer.
+async fn send(build: impl Fn() -> reqwest::RequestBuilder) -> Outcome {
+    let (status, body) = match exchange(build).await {
+        Ok(answer) => answer,
+        Err(last) => return Outcome::Failed(last),
+    };
+    if status.is_success() {
+        return match serde_json::from_str::<WriteAck>(&body) {
+            Ok(WriteAck { was_created: true }) => Outcome::Created,
+            Ok(WriteAck { was_created: false }) => Outcome::Unchanged,
+            Err(_) => Outcome::Failed(format!("{} without was_created", status.as_u16())),
+        };
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        return Outcome::Unauthorized(status.as_u16());
+    }
+    Outcome::Refused(status.as_u16(), error_code(&body))
 }
 
 fn report(what: &str, index: usize, item_id: Uuid, outcome: &Outcome) {
@@ -824,12 +1133,7 @@ async fn import(
 
     for (i, row) in docket.rulings.iter().take(n_rulings).enumerate() {
         let url = format!("{base}/{}/ruling", row.item_id);
-        let body = RulingPost {
-            group_id,
-            choice: &row.choice,
-            note: &row.note,
-            ruled_at: row.ruled_at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-        };
+        let body = RulingPost::of(group_id, row);
         let outcome = send(|| client.post(&url).json(&body)).await;
         report("rulings", i, row.item_id, &outcome);
         rulings.record(&outcome);
@@ -843,6 +1147,348 @@ async fn import(
         }
     }
     Summary { dossiers, rulings }
+}
+
+// ── --check-items ───────────────────────────────────────────────────────────
+
+/// The parts of `GET /api/v1/rulings/docket/:item_id` the check reads.
+#[derive(Deserialize)]
+struct ItemDetail {
+    #[serde(default)]
+    dossiers: Vec<DossierEntryRead>,
+    #[serde(default)]
+    rulings: Vec<RulingRead>,
+}
+
+#[derive(Deserialize)]
+struct DossierEntryRead {
+    dossier: Value,
+}
+
+#[derive(Deserialize)]
+struct RulingRead {
+    choice: String,
+    #[serde(default)]
+    note: String,
+    author_agent_id: Uuid,
+    owner_group_id: Uuid,
+    ruled_at: String,
+    is_current: bool,
+}
+
+/// The parts of `GET /api/v1/agents/me` the check reads.
+#[derive(Deserialize)]
+struct WhoAmI {
+    agent_id: Uuid,
+}
+
+/// What the server holds for one item, as the token reads it.
+enum ItemState {
+    /// A readable, current docket item: its dossiers (each stored dossier
+    /// without its `item_id`, as a PUT body's dossier) and its rulings.
+    Docket {
+        dossiers: Vec<Value>,
+        rulings: Vec<RulingRead>,
+    },
+    /// Neither the docket read nor the claim read finds it: a write is
+    /// refused 404.
+    Unreadable,
+    /// The claim reads, but the docket does not list it: a write is refused
+    /// 400.
+    NotDocket,
+    /// A read was answered 401: the token is refused.
+    Unauthorized,
+    /// The check could not tell (transport, 5xx after retries, another
+    /// status, an answer that does not parse).
+    Failed(String),
+}
+
+/// Reads one item: the docket detail, and on a 404 the claim itself, which
+/// tells an unreadable item (404 both) from a claim that is not a docket item.
+async fn item_state(client: &reqwest::Client, api_url: &str, item_id: Uuid) -> ItemState {
+    let api = api_url.trim_end_matches('/');
+    let docket = format!("{api}/api/v1/rulings/docket/{item_id}");
+    match exchange(|| client.get(&docket)).await {
+        Err(why) => ItemState::Failed(why),
+        Ok((status, body)) if status.is_success() => {
+            let Ok(detail) = serde_json::from_str::<ItemDetail>(&body) else {
+                return ItemState::Failed(format!("{} does not parse", status.as_u16()));
+            };
+            ItemState::Docket {
+                dossiers: detail
+                    .dossiers
+                    .into_iter()
+                    .map(|d| {
+                        let mut dossier = d.dossier;
+                        if let Some(map) = dossier.as_object_mut() {
+                            map.remove("item_id");
+                        }
+                        dossier
+                    })
+                    .collect(),
+                rulings: detail.rulings,
+            }
+        }
+        Ok((StatusCode::UNAUTHORIZED, _)) => ItemState::Unauthorized,
+        Ok((StatusCode::NOT_FOUND, _)) => {
+            let claim = format!("{api}/api/v1/claims/{item_id}");
+            match exchange(|| client.get(&claim)).await {
+                Ok((StatusCode::NOT_FOUND, _)) => ItemState::Unreadable,
+                Ok((StatusCode::UNAUTHORIZED, _)) => ItemState::Unauthorized,
+                Ok((status, _)) if status.is_success() => ItemState::NotDocket,
+                Ok((status, _)) => ItemState::Failed(status.as_u16().to_string()),
+                Err(why) => ItemState::Failed(why),
+            }
+        }
+        Ok((status, _)) => ItemState::Failed(status.as_u16().to_string()),
+    }
+}
+
+/// What a run would meet for one row.
+#[derive(Debug, PartialEq, Eq)]
+enum RowCheck {
+    /// Nothing for this row on the server yet, and nothing else either.
+    New,
+    /// The server holds this exact row: a run answers it unchanged.
+    Present,
+    /// The item holds this many OTHER dossiers or rulings.
+    OntoOthers(usize),
+    /// The item holds this ruling's choice and note, but only under another
+    /// author: a re-submit matches on (content, author), so a run would write
+    /// a second copy under this token. Counted as onto another ruling.
+    OtherAuthor,
+    /// A run would be refused with this status.
+    Refused(u16, &'static str),
+    /// The check could not tell.
+    Failed(String),
+}
+
+/// A row against its item's state; `present` says whether the server holds
+/// this exact row, `others` how many others it holds.
+fn row_check(state: &ItemState, present: impl Fn(&ItemState) -> (bool, usize)) -> RowCheck {
+    match state {
+        ItemState::Unreadable => RowCheck::Refused(404, "not readable with this token"),
+        ItemState::NotDocket => RowCheck::Refused(400, "not a current docket item"),
+        ItemState::Failed(why) => RowCheck::Failed(why.clone()),
+        ItemState::Unauthorized => RowCheck::Failed("401".to_string()),
+        ItemState::Docket { .. } => match present(state) {
+            (true, _) => RowCheck::Present,
+            (false, 0) => RowCheck::New,
+            (false, n) => RowCheck::OntoOthers(n),
+        },
+    }
+}
+
+fn dossier_check(state: &ItemState, row: &DossierRow) -> RowCheck {
+    let mine = serde_json::to_value(&row.dossier).unwrap_or(Value::Null);
+    row_check(state, |s| match s {
+        ItemState::Docket { dossiers, .. } => (dossiers.contains(&mine), dossiers.len()),
+        _ => (false, 0),
+    })
+}
+
+/// One ruling row against its item, as the server would decide a re-submit
+/// by `me` for `group_id`: a stored ruling with the row's choice and note
+/// matches only when `me` wrote it (dedup is on content and author), and is
+/// answered unchanged only when `group_id` owns it (else 409) and it is the
+/// item's current ruling or carries the row's own `ruled_at` (else 409: a
+/// later ruling supersedes it).
+fn ruling_check(state: &ItemState, row: &RulingRow, me: Uuid, group_id: Uuid) -> RowCheck {
+    let ItemState::Docket { rulings, .. } = state else {
+        return row_check(state, |_| (false, 0));
+    };
+    let same_text = |r: &&RulingRead| r.choice == row.choice && r.note == row.note;
+    let Some(mine) = rulings
+        .iter()
+        .filter(same_text)
+        .find(|r| r.author_agent_id == me)
+    else {
+        return if rulings.iter().any(|r| same_text(&r)) {
+            RowCheck::OtherAuthor
+        } else {
+            row_check(state, |_| (false, rulings.len()))
+        };
+    };
+    if mine.owner_group_id != group_id {
+        return RowCheck::Refused(409, "this ruling is already recorded under another group");
+    }
+    let same_instant =
+        DateTime::parse_from_rfc3339(&mine.ruled_at).is_ok_and(|stored| stored == row.ruled_at);
+    if !mine.is_current && !same_instant {
+        return RowCheck::Refused(
+            409,
+            "this ruling is already recorded and a later ruling supersedes it",
+        );
+    }
+    RowCheck::Present
+}
+
+/// Counts of one row kind's checks.
+#[derive(Default)]
+struct CheckTally {
+    new: usize,
+    present: usize,
+    onto_others: usize,
+    refused: usize,
+    failed: usize,
+}
+
+impl CheckTally {
+    fn record(&mut self, check: &RowCheck) {
+        match check {
+            RowCheck::New => self.new += 1,
+            RowCheck::Present => self.present += 1,
+            RowCheck::OntoOthers(_) | RowCheck::OtherAuthor => self.onto_others += 1,
+            RowCheck::Refused(..) => self.refused += 1,
+            RowCheck::Failed(_) => self.failed += 1,
+        }
+    }
+
+    fn clean(&self) -> bool {
+        self.onto_others == 0 && self.refused == 0 && self.failed == 0
+    }
+
+    fn line(&self, what: &str, other: &str) -> String {
+        format!(
+            "{what}: {} new, {} already present, {} onto another {other}, {} would be refused, \
+             {} failed",
+            self.new, self.present, self.onto_others, self.refused, self.failed
+        )
+    }
+}
+
+/// One flagged row on stderr: its kind, index and item, never its text.
+fn report_check(what: &str, index: usize, item_id: Uuid, check: &RowCheck, other: &str) {
+    match check {
+        RowCheck::New | RowCheck::Present => {}
+        RowCheck::OntoOthers(n) => {
+            let consequence = if what == "dossiers" {
+                "a run would write this row as its newest"
+            } else {
+                "a run would add one"
+            };
+            eprintln!(
+                "{what}[{index}] item {item_id}: the item already holds {n} other {other}(s); \
+                 {consequence}"
+            );
+        }
+        RowCheck::OtherAuthor => {
+            eprintln!(
+                "{what}[{index}] item {item_id}: the item holds this {other} under another \
+                 author; a run with this token would write a second copy"
+            );
+        }
+        RowCheck::Refused(status, why) => {
+            eprintln!("{what}[{index}] item {item_id}: a run would be refused {status} ({why})");
+        }
+        RowCheck::Failed(why) => {
+            eprintln!("{what}[{index}] item {item_id}: check failed ({why})");
+        }
+    }
+}
+
+/// `--check-items`: reads each distinct item of the first `limit` dossiers
+/// and rulings once, in file order, and reports what a run would meet. Writes
+/// nothing. True when every row is new or already present.
+async fn check_items(
+    client: &reqwest::Client,
+    api_url: &str,
+    group_id: Uuid,
+    docket: &Docket,
+    limit: Option<usize>,
+) -> bool {
+    // Whose rulings a run would match: a re-submit dedups on (content,
+    // author), so a stored ruling counts as this row only when the token's
+    // agent wrote it.
+    let whoami = format!("{}/api/v1/agents/me", api_url.trim_end_matches('/'));
+    let me = match exchange(|| client.get(&whoami)).await {
+        Ok((status, body)) if status.is_success() => match serde_json::from_str::<WhoAmI>(&body) {
+            Ok(w) => w.agent_id,
+            Err(_) => {
+                eprintln!(
+                    "agents/me: {} does not parse; the check stops here",
+                    status.as_u16()
+                );
+                println!("check-items: nothing was written");
+                return false;
+            }
+        },
+        Ok((StatusCode::UNAUTHORIZED, _)) => {
+            eprintln!("agents/me: refused 401; the token is not accepted, so the check stops here");
+            println!("check-items: nothing was written");
+            return false;
+        }
+        Ok((status, _)) => {
+            eprintln!(
+                "agents/me: answered {}; the token's agent is unknown, so the check stops here",
+                status.as_u16()
+            );
+            println!("check-items: nothing was written");
+            return false;
+        }
+        Err(why) => {
+            eprintln!("agents/me: check failed ({why}); the check stops here");
+            println!("check-items: nothing was written");
+            return false;
+        }
+    };
+
+    let cap = |n: usize| limit.map_or(n, |l| l.min(n));
+    let dossier_rows = &docket.dossiers[..cap(docket.dossiers.len())];
+    let ruling_rows = &docket.rulings[..cap(docket.rulings.len())];
+    let mut order: Vec<Uuid> = Vec::new();
+    for id in dossier_rows
+        .iter()
+        .map(|r| r.item_id)
+        .chain(ruling_rows.iter().map(|r| r.item_id))
+    {
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+
+    let mut states: HashMap<Uuid, ItemState> = HashMap::new();
+    let (mut on_docket, mut unreadable, mut not_docket, mut failed) = (0, 0, 0, 0);
+    for id in &order {
+        let state = item_state(client, api_url, *id).await;
+        match &state {
+            ItemState::Docket { .. } => on_docket += 1,
+            ItemState::Unreadable => unreadable += 1,
+            ItemState::NotDocket => not_docket += 1,
+            ItemState::Failed(_) => failed += 1,
+            ItemState::Unauthorized => {
+                eprintln!(
+                    "item {id}: refused 401; the token is not accepted, so the check stops here"
+                );
+                println!("check-items: nothing was written");
+                return false;
+            }
+        }
+        states.insert(*id, state);
+    }
+
+    let mut dossiers = CheckTally::default();
+    for (i, row) in dossier_rows.iter().enumerate() {
+        let check = dossier_check(&states[&row.item_id], row);
+        report_check("dossiers", i, row.item_id, &check, "dossier");
+        dossiers.record(&check);
+    }
+    let mut rulings = CheckTally::default();
+    for (i, row) in ruling_rows.iter().enumerate() {
+        let check = ruling_check(&states[&row.item_id], row, me, group_id);
+        report_check("rulings", i, row.item_id, &check, "ruling");
+        rulings.record(&check);
+    }
+
+    println!(
+        "items: {} checked, {on_docket} docket items, {unreadable} unreadable, {not_docket} not \
+         docket items, {failed} failed",
+        order.len()
+    );
+    println!("{}", dossiers.line("dossiers", "dossier"));
+    println!("{}", rulings.line("rulings", "ruling"));
+    println!("check-items: nothing was written");
+    dossiers.clean() && rulings.clean()
 }
 
 #[tokio::main]
@@ -904,6 +1550,15 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if args.check_items {
+        let clean = check_items(&client, &args.api_url, args.group_id, &docket, args.limit).await;
+        return if clean {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
 
     let summary = import(
         &client,
@@ -1092,19 +1747,230 @@ mod tests {
         ));
     }
 
+    /// Several dossiers for one item are its history: they are kept, in
+    /// file order. The same dossier twice for one item is refused (the
+    /// server would answer the second as a re-submit of the first and keep
+    /// its order), even with another item's dossier between them.
     #[test]
-    fn a_repeated_dossier_item_and_a_json_syntax_error_are_refused() {
-        let file = serde_json::json!({"dossiers": [dossier(A), dossier(A)], "rulings": []});
-        let problems = validate(file.to_string().as_bytes()).expect_err("invalid");
-        assert!(problems
+    fn history_rows_for_one_item_are_kept_in_file_order_and_an_exact_repeat_is_refused() {
+        let mut newer = dossier(A);
+        newer["question"] = Value::from(format!("{SENTINEL} newer question"));
+        let file = serde_json::json!({"dossiers": [dossier(A), newer, dossier(B)], "rulings": []});
+        let docket = validate(file.to_string().as_bytes()).expect("history is valid");
+        let order: Vec<(Uuid, &str)> = docket
+            .dossiers
             .iter()
-            .any(|p| p.starts_with("dossiers[1].item_id: repeats the item of dossiers[0]")));
+            .map(|d| (d.item_id, d.dossier.question.as_str()))
+            .collect();
+        let a = Uuid::parse_str(A).unwrap();
+        assert_eq!(order[0], (a, format!("{SENTINEL} question").as_str()));
+        assert_eq!(order[1], (a, format!("{SENTINEL} newer question").as_str()));
+        assert_eq!(docket.dossiers.len(), 3);
+
+        let file =
+            serde_json::json!({"dossiers": [dossier(A), dossier(B), dossier(A)], "rulings": []});
+        let problems = validate(file.to_string().as_bytes()).expect_err("an exact repeat");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0]
+            .starts_with("dossiers[2]: is the same dossier for the same item as dossiers[0]"));
+        assert!(!problems[0].contains(SENTINEL));
 
         let broken = format!("{{\"dossiers\": [\"{SENTINEL}\" ");
         let problems = validate(broken.as_bytes()).expect_err("invalid");
         assert_eq!(problems.len(), 1);
         assert!(problems[0].starts_with("file: not valid JSON"));
         assert!(!problems[0].contains(SENTINEL));
+    }
+
+    fn with_context(item: &str) -> Value {
+        let mut d = dossier(item);
+        d["stakes"] = Value::from(format!("{SENTINEL} stakes"));
+        d["context"] = serde_json::json!([
+            {"kind": "graph", "ref": format!("{SENTINEL} ref"), "title": format!("{SENTINEL} t"),
+             "excerpt": format!("{SENTINEL} e"), "why": format!("{SENTINEL} w"),
+             "claim_id": B},
+            {"kind": "arch_review", "ref": "r", "title": "t", "claim_id": null},
+            {"kind": "code", "ref": "r", "title": "t", "excerpt": "", "why": ""}
+        ]);
+        d
+    }
+
+    /// Stakes and context are carried to the PUT body: an entry's missing or
+    /// null excerpt / why is sent blank, a null claim_id is left out.
+    #[test]
+    fn stakes_and_context_are_carried_to_the_put_body() {
+        let file = serde_json::json!({"dossiers": [with_context(A)], "rulings": []});
+        let docket = validate(file.to_string().as_bytes()).expect("valid");
+        let body = serde_json::to_value(&docket.dossiers[0].dossier).expect("serialize");
+        assert_eq!(body["stakes"], format!("{SENTINEL} stakes"));
+        assert_eq!(
+            body["context"],
+            serde_json::json!([
+                {"kind": "graph", "ref": format!("{SENTINEL} ref"), "title": format!("{SENTINEL} t"),
+                 "excerpt": format!("{SENTINEL} e"), "why": format!("{SENTINEL} w"),
+                 "claim_id": B},
+                {"kind": "arch_review", "ref": "r", "title": "t", "excerpt": "", "why": ""},
+                {"kind": "code", "ref": "r", "title": "t", "excerpt": "", "why": ""}
+            ])
+        );
+        // A blank stakes and an empty context are no stakes and no context.
+        let mut blank = dossier(A);
+        blank["stakes"] = Value::from("  ");
+        blank["context"] = serde_json::json!([]);
+        let file = serde_json::json!({"dossiers": [blank], "rulings": []});
+        let docket = validate(file.to_string().as_bytes()).expect("valid");
+        let body = serde_json::to_value(&docket.dossiers[0].dossier).expect("serialize");
+        assert!(
+            body.get("stakes").is_none() && body.get("context").is_none(),
+            "{body}"
+        );
+    }
+
+    /// The caps admit the largest import data measured (500 characters of
+    /// stakes, 16 entries, a 1,000-character excerpt, 256-character ref /
+    /// title / why, a 2,500-character background) and each cap itself.
+    #[test]
+    fn the_caps_admit_the_measured_import_data() {
+        for (stakes, entries, excerpt, field) in [
+            (500, 16, 1_000, 256),
+            (
+                STAKES_MAX_CHARS,
+                CONTEXT_MAX_ENTRIES,
+                EXCERPT_MAX_CHARS,
+                CONTEXT_FIELD_MAX_CHARS,
+            ),
+        ] {
+            let mut d = dossier(A);
+            d["background"] = Value::from("é".repeat(2_500));
+            d["stakes"] = Value::from("é".repeat(stakes));
+            let entry = serde_json::json!({
+                "kind": "doc", "ref": "é".repeat(field), "title": "é".repeat(field),
+                "excerpt": "é".repeat(excerpt), "why": "é".repeat(field)
+            });
+            d["context"] = Value::Array(vec![entry; entries]);
+            let file = serde_json::json!({"dossiers": [d], "rulings": []});
+            validate(file.to_string().as_bytes()).expect("within the caps");
+        }
+    }
+
+    /// Every stakes and context problem is named by its path, and no message
+    /// quotes the file's text.
+    #[test]
+    fn a_bad_stakes_or_context_is_named_and_no_text_is_quoted() {
+        let mut long_stakes = dossier(A);
+        long_stakes["stakes"] = Value::from(SENTINEL.repeat(1 + STAKES_MAX_CHARS / SENTINEL.len()));
+        let mut many = dossier(A);
+        let entry = serde_json::json!({"kind": "pr", "ref": "r", "title": "t"});
+        many["context"] = Value::Array(vec![entry; CONTEXT_MAX_ENTRIES + 1]);
+        let mut bad = dossier(B);
+        bad["context"] = serde_json::json!([
+            {"kind": SENTINEL, "ref": "r", "title": "t"},
+            {"kind": "doc", "ref": " ", "title": "t"},
+            {"kind": "doc", "ref": "r", "title": "t", "excerpt": SENTINEL.repeat(200)},
+            {"kind": "doc", "ref": "r", "title": "t", "claim_id": SENTINEL},
+            {"kind": "doc", "ref": "r", "title": "t", "url": SENTINEL},
+            {"kind": "doc", "title": "t"},
+            SENTINEL
+        ]);
+        let mut not_array = dossier(B);
+        not_array["context"] = Value::from(SENTINEL);
+        let file = serde_json::json!({
+            "dossiers": [long_stakes, many, bad, not_array],
+            "rulings": []
+        });
+        let problems = validate(file.to_string().as_bytes()).expect_err("invalid");
+        for path in [
+            "dossiers[0].stakes: has ",
+            "dossiers[1].context: has 21 entries; the limit is 20",
+            "dossiers[2].context[0].kind: must be one of graph, code, doc, pr, arch_review",
+            "dossiers[2].context[1].ref: is empty",
+            "dossiers[2].context[2].excerpt: has ",
+            "dossiers[2].context[3].claim_id: is not a UUID",
+            "dossiers[2].context[4]: unknown field `url`",
+            "dossiers[2].context[5]: missing field `ref`",
+            "dossiers[2].context[6]: expected an object, found a string",
+            "dossiers[3].context: expected an array, found a string",
+        ] {
+            assert!(
+                problems.iter().any(|p| p.starts_with(path)),
+                "missing {path}: {problems:?}"
+            );
+        }
+        for p in &problems {
+            assert!(!p.contains(SENTINEL), "a problem quotes the file: {p}");
+        }
+    }
+
+    /// A ruling row's optional `option_label` and `legacy_claim_ids` reach
+    /// the POST body; a row without them sends exactly the keys it always did.
+    #[test]
+    fn a_rulings_option_label_and_legacy_ids_reach_the_post_body() {
+        let mut labelled = ruling(A, "a");
+        labelled["option_label"] = Value::from(format!("{SENTINEL} label"));
+        labelled["legacy_claim_ids"] = serde_json::json!([B]);
+        let file = serde_json::json!({"dossiers": [], "rulings": [labelled, ruling(B, "b")]});
+        let docket = validate(file.to_string().as_bytes()).expect("valid");
+        let group = Uuid::nil();
+        let body = |row: &RulingRow| serde_json::to_value(RulingPost::of(group, row)).unwrap();
+        let with = body(&docket.rulings[0]);
+        assert_eq!(with["option_label"], format!("{SENTINEL} label"));
+        assert_eq!(with["legacy_claim_ids"], serde_json::json!([B]));
+        let without = body(&docket.rulings[1]);
+        let keys: Vec<&str> = without
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["choice", "group_id", "note", "ruled_at"]);
+    }
+
+    /// A bad `option_label` or `legacy_claim_ids` is named by row and field,
+    /// and no message quotes the file's text.
+    #[test]
+    fn a_bad_option_label_or_legacy_id_is_named_and_no_text_is_quoted() {
+        let mut long_label = ruling(A, "a");
+        long_label["option_label"] =
+            Value::from(SENTINEL.repeat(1 + OPTION_LABEL_MAX_CHARS / SENTINEL.len()));
+        let mut not_uuid = ruling(A, "b");
+        not_uuid["legacy_claim_ids"] = serde_json::json!([B, SENTINEL]);
+        let mut twice = ruling(A, "c");
+        twice["legacy_claim_ids"] = serde_json::json!([B, B]);
+        let mut the_item = ruling(A, "d");
+        the_item["legacy_claim_ids"] = serde_json::json!([A]);
+        let mut too_many = ruling(A, "e");
+        too_many["legacy_claim_ids"] = Value::Array(
+            (0..=LEGACY_IDS_MAX)
+                .map(|i| Value::from(format!("00000000-0000-4000-8000-{i:012}")))
+                .collect(),
+        );
+        let mut not_array = ruling(A, "f");
+        not_array["legacy_claim_ids"] = Value::from(SENTINEL);
+        let mut label_not_string = ruling(A, "g");
+        label_not_string["option_label"] = serde_json::json!([SENTINEL]);
+        let file = serde_json::json!({
+            "dossiers": [],
+            "rulings": [long_label, not_uuid, twice, the_item, too_many, not_array,
+                        label_not_string]
+        });
+        let problems = validate(file.to_string().as_bytes()).expect_err("invalid");
+        for path in [
+            "rulings[0].option_label: has ",
+            "rulings[1].legacy_claim_ids[1]: is not a UUID",
+            "rulings[2].legacy_claim_ids[1]: repeats",
+            "rulings[3].legacy_claim_ids[0]: is the ruling's own item",
+            "rulings[4].legacy_claim_ids: has 21 entries; the limit is 20",
+            "rulings[5].legacy_claim_ids: expected an array, found a string",
+            "rulings[6].option_label: expected a string, found an array",
+        ] {
+            assert!(
+                problems.iter().any(|p| p.starts_with(path)),
+                "missing {path}: {problems:?}"
+            );
+        }
+        for p in &problems {
+            assert!(!p.contains(SENTINEL), "a problem quotes the file: {p}");
+        }
     }
 
     /// The PUT body is the dossier WITHOUT its item_id (the path carries it).

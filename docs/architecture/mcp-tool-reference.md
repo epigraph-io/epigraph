@@ -1,19 +1,29 @@
-# MCP tool reference: the mechanics behind the long descriptions
+# MCP tool reference: the mechanics behind the tool descriptions
 
-Every client that lists this server's tools pays for every tool description,
-in every session, before it asks anything. So a description carries only the
-caller-visible contract: the inputs and their defaults, what the call writes,
-what it refuses, the response fields, and the wait/queued semantics. The
-mechanics, the edge cases and the history live here, one section per tool.
-Each description that has a section names it at its end
+MCP clients use progressive disclosure: an agent loads a tool's description
+only when it looks that tool up, so a description is not held to a tight
+length. It must be properly descriptive: its first sentence says plainly
+what the tool does, and the rest carries what an agent needs to call it
+correctly: the inputs, how they interact and their defaults, what the call
+writes, what it refuses and with which codes, the response fields and the
+options that change the response's shape, the wait/queued semantics, and
+when to use a neighbouring tool instead. Deeper mechanics, edge cases and
+history (batch names, migration numbers, old bugs) live here, one section
+per tool. Each description that has a section names it at its end
 (`Details: docs/architecture/mcp-tool-reference.md#<tool>`).
 
 The served description is the contract. Where this page and the description
 differ, the description wins and this page is stale.
 `crates/epigraph-mcp/tests/mcp_tool_reference_doc.rs` checks that every
 description pointing here has a section of its name.
-`crates/epigraph-mcp/tests/tool_description_budget.rs` is the size ratchet
-the descriptions are held to.
+`crates/epigraph-mcp/tests/tool_description_budget.rs` holds the descriptions
+to loose backstops against runaway text, 3,000 characters per tool with no
+exceptions and 200,000 in total (operator ruling b5a6b4b5). They are not a
+ratchet and are not lowered toward the measured size. Earlier trims held the
+descriptions to tighter caps (1,500 per tool and 100,000 in total on
+2026-12-14). The usage detail the 2026-12-14 trim took out is back in the
+descriptions; where a description still leaves out part of its pre-trim
+text, the tool's section keeps that text verbatim.
 
 ## ingest_document_inline
 
@@ -733,6 +743,7 @@ refresh_workflow_promotion. A caller that can read none of its steps (no step
 executes edge; a visible thesis, phase or shared operation atom does not
 count, so a plan with no steps is refused to every caller) gets the same
 not-found error as an unknown id, and nothing is written.
+
 ## narrow_claims
 
 Narrows the caller's own claims through the definer
@@ -1958,6 +1969,7 @@ atomicity {sentences, clause_joins, quantities, conjunct_count, note} when the
 text appears to assert several independent things (see
 screen_claim_atomicity); it is a warning only, the claim is written as
 submitted.
+
 ## get_provenance
 
 One provenance read with two response shapes (backlog 20e616ce). The served
@@ -2174,3 +2186,116 @@ deprecated but which still has a live generation IS listed by default, flagged
 flagged `deprecated`. Group-private workflows are listed only to readers of
 their group. Steps are not included: read a workflow's plan with
 get_workflow_plan.
+
+## backfill_embeddings
+
+**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
+shortened the served description; its usage detail is back in the
+description (backlog 979ff4dd), which leaves out only the decision label and
+an aside naming an internal policy document. The text the description
+carried before that trim follows verbatim.
+
+Generate and store the missing claims.embedding vector for current,
+non-telemetry claims that lack one (the is_current AND embedding IS NULL gap
+the CLAUDE.md embedding-policy invariant tracks). Server-side, MCP-executable
+counterpart to the embed_backfill CLI: the embed stage of the
+decomposition-cycle's decompose→embed→cross-source-match pipeline. Selection
+is oldest-first so repeated runs drain the gap monotonically. Params: limit
+(default 200, clamped 1..=2000), dry_run (default false — count candidates
+without writing; safe with no OpenAI key). Returns {candidates, embedded,
+failed, dry_run}. Errors if the server has no OPENAI_API_KEY and dry_run is
+false. Covers every tenant's claims. A claim sealed or superseded between
+selection and store is not given a vector and is counted in failed. Requires
+scope claims:admin over HTTP (it reads and writes across every tenant). MOVED
+(operator decision D9): a request-serving MCP server holds no maintenance
+connection, so the call is refused with nothing written (JSON-RPC -32600,
+data.status=moved, not retryable) and names the operator CLI that runs it on
+the maintenance DSN: embed_backfill.
+
+## link_alternative
+
+**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
+shortened the served description; its usage detail is back in the
+description (backlog 979ff4dd), which leaves out only the migration number.
+The text the description carried before that trim follows verbatim.
+
+Promote two existing claims into a mutually-exclusive alternative_of pair —
+the symmetric edge suggest_alternative_sets tells you to submit but
+link_epistemic/link_hierarchical cannot create — or, with source_type and
+target_type both "workflow", mark two rival workflows reaching the same goal
+(both must be readable and public, and you need authority over claim_a's
+workflow, as add_step does; find_workflow and find_workflow_hierarchical list
+the pair). Direction-agnostic and idempotent on the unordered {claim_a,
+claim_b} pair (migration 042's symmetric index): re-runs return the existing
+edge_id with created=false. Optional target_claim_id (the shared target the
+two claims are rival supporters of) and rationale are validated and stored on
+the edge. Deliberately inert at write time — the belief effect of an
+alternative set flows later through CDST max-plausibility combine over the
+alternative_set view, not a Dempster re-wire here. All-or-nothing, on one
+transaction with the calling agent (your own OAuth agent over HTTP, where a
+caller with no authenticated principal cannot write; this server's own agent
+on stdio)'s write authority: an edge touching a group-private claim you cannot
+read is reported as not found, and one touching a group-private claim owned by
+a group the calling agent cannot write (another agent's private claim) is
+refused with nothing written.
+
+## patch_edge
+
+**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
+shortened the served description; its usage detail is back in the
+description (backlog 979ff4dd), which leaves out only how a mislabelled edge
+was handled before this tool existed. The text the description carried
+before that trim follows verbatim.
+
+Update an existing edge in place: retire it by closing its lifecycle window
+(valid_to) and/or shallow-merge a JSON object into its properties. MCP-native
+wrapper for PATCH /api/v1/edges/:id — before this tool the only way to act on
+a mislabeled edge from MCP was raw OAuth + curl. At least one of valid_to /
+properties is required; properties must be a JSON object (a non-object would
+silently convert the JSONB column to an array via Postgres `||`). valid_to
+accepts an RFC3339 timestamp or the literal "now" (resolved server-side, since
+an MCP client has no wall clock). Retiring is the NON-DESTRUCTIVE correction:
+the row and its audit history survive. Emits edge.updated, plus edge.retired
+when valid_to is set. NOTE: this does not invalidate the Dempster-Shafer mass
+function that edge creation wired onto the target claim — the target's cached
+belief still reflects the retired edge. The update and its events commit
+together, with the calling agent (your own OAuth agent over HTTP, where a
+caller with no authenticated principal cannot write; this server's own agent
+on stdio)'s write authority: an edge the CALLER cannot read, or one owned by a
+group the calling agent cannot write (one touching another agent's private
+claim), reports not found and nothing is written. Over HTTP (authenticated)
+the patch also requires ownership of the edge's SOURCE claim, whose author
+asserted it: you authored that claim, you are its author's operator, or your
+token carries claims:admin; an edge whose source is not a claim needs
+claims:admin. Anyone else is refused with nothing written.
+
+## recompute_beliefs
+
+**Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
+shortened the served description; its usage detail is back in the
+description (backlog 979ff4dd), which leaves out only the decision label.
+The text the description carried before that trim follows verbatim.
+
+Recompute cached claim beliefs (Bel/Pl/BetP/conflict) from current
+mass_functions state. Each claim's cache is written from ONE owner frame,
+chosen among the frames holding the claim's input BBAs (stored combination
+results are not inputs), a frame with an input the cache may fold (every
+source at least as widely readable as the claim) before one without, and then:
+binary_truth if the claim has an input there, else claim_validity, else the
+frame the cache already records (belief_frame_id) while it still holds an
+input, else the frame holding the claim's earliest input (ties by frame id).
+No other frame name plays a part, and no frame is created. The in-server
+sibling of the epigraph-recompute-belief CLI. Target by `claim_ids`
+(explicit), `labels` (e.g. a paper's claim set), or neither (bulk over all
+claims with BBAs, bounded by `limit`). Use after ingest or after editing
+calibration.toml / per-frame overrides so the cached scalars catch up to the
+combine path. Each claim's cache is recomputed in its own transaction;
+claims_recomputed and frame_writes count only claims whose cached belief
+columns (belief, plausibility, pignistic_prob, mass_on_empty, mass_on_missing,
+belief_frame_id) were actually written and committed, and a per-claim failure
+is rolled back and listed in errors. Requires scope claims:admin over HTTP (it
+reads and writes across every tenant). MOVED (operator decision D9): a
+request-serving MCP server holds no maintenance connection, so the call is
+refused with nothing written (JSON-RPC -32600, data.status=moved, not
+retryable) and names the operator CLI that runs it on the maintenance DSN:
+recompute_claim_belief.
