@@ -50,31 +50,15 @@ const POINTED: &[&str] = &[
     "batch_submit_claims",
     // Trimmed under the 2026-12-14 1,500-character cap with no allowlist
     // (backlog a4fd4332, split 4/4; the cap is now a 3,000-character
-    // backstop, ruling b5a6b4b5).
-    "apply_label_dedup",
+    // backstop, ruling b5a6b4b5). Their usage detail is back in the
+    // description (backlog 979ff4dd). A section stays where it still holds
+    // text the description leaves out; a tool whose section held only its
+    // pre-trim text, now fully back, lost the section and its pointer.
     "backfill_embeddings",
-    "check_already_ingested",
-    "countersign_authorship",
-    "export_provenance_prov_o",
-    "find_workflow",
     "link_alternative",
-    "list_workflows",
-    "patch_claim",
     "patch_edge",
-    "plan_label_dedup",
-    "publicize_claims",
     "query_claims",
-    "query_paper",
-    "query_undecomposed_claims",
     "recompute_beliefs",
-    "report_workflow_outcome",
-    "retire_match_candidate",
-    "retract_bba",
-    "set_source_reliability",
-    "submit_bug_report",
-    "unmark_duplicate",
-    "unretract_bba",
-    "update_labels",
 ];
 
 fn doc() -> String {
@@ -186,5 +170,46 @@ fn trimmed_descriptions_keep_the_conditions_of_their_rules() {
     assert!(
         add_step.contains("must read the workflow (and write a group workflow's group)"),
         "add_step must scope its stdio group-write rule to group workflows: {add_step}"
+    );
+}
+
+/// GitHub's heading anchor: lower-case, spaces to `-`, other punctuation
+/// dropped (`_` and `-` kept).
+fn heading_anchor(heading: &str) -> String {
+    heading
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            c if c.is_alphanumeric() || c == '_' || c == '-' => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A section that other sections link to is shared text, not a per-tool
+/// block: removing a tool's section must not take a shared one with it. Every
+/// `](#anchor)` link inside the doc names a heading the doc still has.
+#[test]
+fn every_link_inside_the_doc_resolves() {
+    let d = doc();
+    let anchors: Vec<String> = d
+        .lines()
+        .filter(|l| l.starts_with('#'))
+        .map(|l| heading_anchor(l.trim_start_matches('#')))
+        .collect();
+    let mut seen = 0;
+    for (at, _) in d.match_indices("](#") {
+        let anchor: String = d[at + 3..].chars().take_while(|c| *c != ')').collect();
+        assert!(
+            anchors.contains(&anchor),
+            "{DOC} links to #{anchor}, which no heading in it produces"
+        );
+        seen += 1;
+    }
+    assert!(
+        seen >= 1,
+        "CALIBRATION: expected at least one in-doc link, found {seen}"
     );
 }
