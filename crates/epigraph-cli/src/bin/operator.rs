@@ -24,6 +24,8 @@
 //!   `delete-frames`, `privatization`, and `reown-reverse`, which reverses
 //!   their manifests;
 //! * belief configuration: `frame-belief-profile set`;
+//! * belief-cache repair, undone by `restore_belief_cache --from <wave file>`:
+//!   `clear-belief-cache`;
 //! * repairs with a reverse verb or an audited record:
 //!   `backfill-ingest-markers` / `reverse-ingest-markers`,
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
@@ -84,6 +86,9 @@
 //! held at least one claim (changed since the strip; not fully restored).
 //! `merge-papers` exits 1 when its dry run reports a REFUSED line (the pair may
 //! not be merged; nothing is written).
+//! `clear-belief-cache` exits 3 when a listed claim was missing or held
+//! (`held_not_vacuous`, `held_open_world`): the list is not fully cleared,
+//! though under `--apply` the claims it did clear are committed and recorded.
 //!
 //! Usage:
 //!     epigraph-operator link-retired --agents-file retired.txt --operator <uuid> \
@@ -254,6 +259,10 @@
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
 //!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
 //!         --reason TEXT [--apply]
+//!     epigraph-operator clear-belief-cache --claims claims.txt [--expect-vacuous] \
+//!         [--allow-open-world-loss] \
+//!         [--apply --confirm-count N --wave-out clear-1.jsonl [--wave NAME]]
+//!     restore_belief_cache --from clear-1.jsonl [--dry-run]   (its undo)
 //!     epigraph-operator frame-belief-profile set --frame <uuid> (--json TEXT | --file F) \
 //!         --reason TEXT [--apply --confirm-count N]
 //!         (exit 1: REFUSED when the write did not queue the recompute of every claim folded
@@ -262,14 +271,14 @@
 use clap::{Parser, Subcommand};
 use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
-    self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client, client_scope,
-    client_status, confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation,
-    evidence_edges, factor_audit, frame_belief_profile, group_role, hallucination_screen,
-    hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_papers,
-    paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
-    reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    split_paper, system_agent, team_group, type_retirements, withdraw_claims, workflow_edges,
-    workflow_submitter, write_scopes,
+    self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client,
+    clear_belief_cache, client_scope, client_status, confirmations, custodian, dcr_sweep,
+    default_group, delete_frames, elevation, evidence_edges, factor_audit, frame_belief_profile,
+    group_role, hallucination_screen, hash_agent_duplicates, hide, human, legacy,
+    legacy_dedup_residue, link, merge_papers, paper_correct, passkey, privatization,
+    reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
+    retire_link, reverse, role_agent, role_restore, split_paper, system_agent, team_group,
+    type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -2129,6 +2138,48 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Clear listed claims' cached belief to NULL (backlog b21671de) through
+    /// `clear_claim_belief`, in ONE transaction: each row is locked, its
+    /// before-image read, and the clear's read-back recorded in a
+    /// belief-cache wave file that `restore_belief_cache --from` undoes by
+    /// compare-and-swap. A claim with a non-zero `open_world_mass` is held
+    /// (the clear zeroes it and no wave record carries it) unless
+    /// `--allow-open-world-loss`. With
+    /// `--expect-vacuous`, a cache that is not the explicit vacuous value
+    /// (Bel 0, Pl 1, BetP .5, no missing mass, within 1e-9) is held. The dry
+    /// run (default) runs every statement and rolls back; `--apply` commits
+    /// with one `operator.belief_cache_cleared` audit row. Exit 3: a listed
+    /// claim was missing or held.
+    ClearBeliefCache {
+        /// One claim UUID per line (blank lines and `#` comments ignored);
+        /// only these claims are ever touched.
+        #[arg(long)]
+        claims: PathBuf,
+        /// Hold every claim whose cache is not the explicit vacuous value.
+        #[arg(long)]
+        expect_vacuous: bool,
+        /// Clear a claim with a non-zero `open_world_mass` instead of holding
+        /// it. The restore does not put that value back; each such claim gets
+        /// an `open_world_lost <id> <value>` line, its only record.
+        #[arg(long)]
+        allow_open_world_loss: bool,
+        /// Commit. Needs `--confirm-count` and `--wave-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `cleared` count, repeated back.
+        #[arg(long)]
+        confirm_count: Option<usize>,
+        /// The wave file (the undo record). Must not exist. Every record is
+        /// synced before the COMMIT.
+        #[arg(long)]
+        wave_out: Option<PathBuf>,
+        /// The wave name each record carries.
+        #[arg(long, default_value = "clear-belief-cache")]
+        wave: String,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
     /// Write a frame's `belief_profile` override object (backlog 8773a687)
     /// through the engine's validated writer, refusing the write unless it
     /// queued the recompute of every claim folded on the frame (migration
@@ -3367,6 +3418,33 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout: lock_timeout.clone(),
         };
         merge_papers::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // clear-belief-cache's options, refused before any connection.
+    let clear_belief_cache_opts = if let Command::ClearBeliefCache {
+        claims,
+        expect_vacuous,
+        allow_open_world_loss,
+        apply,
+        confirm_count,
+        wave_out,
+        wave,
+        lock_timeout,
+    } = &cli.command
+    {
+        let o = clear_belief_cache::Options {
+            claims: operator::read_ids_file(claims)?,
+            expect_vacuous: *expect_vacuous,
+            allow_open_world_loss: *allow_open_world_loss,
+            apply: *apply,
+            confirm_count: *confirm_count,
+            wave_out: wave_out.clone(),
+            wave: wave.clone(),
+            lock_timeout: lock_timeout.clone(),
+        };
+        clear_belief_cache::validate(&o)?;
         Some(o)
     } else {
         None
@@ -5170,6 +5248,11 @@ async fn main_inner() -> anyhow::Result<i32> {
             let opts = paper_correct_opts.expect("built above");
             paper_correct::run(&mut conn, &opts, &mut stdout).await?;
             Ok(0)
+        }
+        Command::ClearBeliefCache { .. } => {
+            let opts = clear_belief_cache_opts.expect("built above");
+            let report = clear_belief_cache::run(&mut conn, &opts, &mut stdout).await?;
+            Ok(report.exit_code())
         }
         Command::FrameBeliefProfile { .. } => {
             let opts = frame_belief_profile_opts.expect("built above");
