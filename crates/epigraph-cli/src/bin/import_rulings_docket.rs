@@ -30,8 +30,20 @@
 //!                       excerpt?: string (0..=2000), why?: string (0..=500),
 //!                       claim_id?: uuid | null}] (0..=20 entries)}
 //! ruling:  {item_id: uuid, choice: string (1..=200 chars),
-//!           note: string (0..=20000 bytes), ruled_at: RFC 3339}
+//!           note: string (0..=20000 bytes), ruled_at: RFC 3339,
+//!           option_label?: string (0..=200 chars) | null,
+//!           legacy_claim_ids?: [uuid] (0..=20, distinct, not item_id) | null}
 //! ```
+//!
+//! `option_label` is the chosen option's label as the operator saw it; the
+//! server stores it beside the ruling, outside the content, so it does not
+//! change which ruling a re-run matches (and a re-run does not add it to a
+//! ruling already written without it). `legacy_claim_ids` names earlier claims
+//! that recorded the same decision: the server links the ruling to each
+//! (`ruling -derived_from-> legacy`), on a re-run too, so sending the same
+//! rulings again with the ids under the same token adds the links. A row
+//! without the two keys is sent exactly as before they existed, so the command
+//! still works against a server that does not know them.
 //!
 //! `stakes` and `context` are optional. A dossier without them (or with a
 //! blank stakes and an empty context) is sent without the two keys, exactly
@@ -77,6 +89,10 @@ use uuid::Uuid;
 const CHOICE_MAX_CHARS: usize = 200;
 /// Longest ruling note the write API accepts, in bytes.
 const NOTE_MAX_BYTES: usize = 20_000;
+/// Longest ruling `option_label` the write API accepts, in characters.
+const OPTION_LABEL_MAX_CHARS: usize = 200;
+/// Most `legacy_claim_ids` the write API accepts on one ruling.
+const LEGACY_IDS_MAX: usize = 20;
 /// Longest dossier `stakes` the write API accepts, in characters.
 const STAKES_MAX_CHARS: usize = 4_000;
 /// Most `context` entries the write API accepts on one dossier.
@@ -220,6 +236,9 @@ struct RulingRow {
     choice: String,
     note: String,
     ruled_at: DateTime<FixedOffset>,
+    /// Absent when blank, as the server stores it.
+    option_label: Option<String>,
+    legacy_claim_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Default)]
@@ -565,8 +584,61 @@ fn validate_dossier(p: &mut Problems, v: &Value, path: &str) -> Option<DossierRo
     })
 }
 
+/// A ruling row's optional `legacy_claim_ids`: an array of distinct UUIDs,
+/// none of them the row's own item, at most [`LEGACY_IDS_MAX`].
+fn validate_legacy_ids(
+    p: &mut Problems,
+    map: &Map<String, Value>,
+    item_id: Option<Uuid>,
+    path: &str,
+) -> Vec<Uuid> {
+    let field = format!("{path}.legacy_claim_ids");
+    let entries = match map.get("legacy_claim_ids") {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(Value::Array(a)) => a,
+        Some(other) => {
+            p.push(&field, format!("expected an array, found {}", kind(other)));
+            return Vec::new();
+        }
+    };
+    if entries.len() > LEGACY_IDS_MAX {
+        p.push(
+            &field,
+            format!(
+                "has {} entries; the limit is {LEGACY_IDS_MAX}",
+                entries.len()
+            ),
+        );
+    }
+    let mut ids = Vec::new();
+    let mut seen: HashMap<Uuid, usize> = HashMap::new();
+    for (j, v) in entries.iter().enumerate() {
+        let at = format!("{field}[{j}]");
+        let Some(id) = v.as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+            p.push(&at, "is not a UUID");
+            continue;
+        };
+        if Some(id) == item_id {
+            p.push(
+                &at,
+                "is the ruling's own item; name the earlier ruling claims",
+            );
+        } else if let Some(first) = seen.insert(id, j) {
+            p.push(&at, format!("repeats legacy_claim_ids[{first}]"));
+        } else {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 fn validate_ruling(p: &mut Problems, v: &Value, path: &str) -> Option<RulingRow> {
-    let map = p.object(v, path, &["item_id", "choice", "note", "ruled_at"])?;
+    let map = p.object_with(
+        v,
+        path,
+        &["item_id", "choice", "note", "ruled_at"],
+        &["option_label", "legacy_claim_ids"],
+    )?;
     let before = p.0.len();
 
     let item_id = p.uuid(map, "item_id", path);
@@ -598,6 +670,13 @@ fn validate_ruling(p: &mut Problems, v: &Value, path: &str) -> Option<RulingRow>
                     None
                 }
             });
+    let option_label = match map.get("option_label") {
+        None | Some(Value::Null) => None,
+        Some(_) => p
+            .bounded(map, "option_label", path, OPTION_LABEL_MAX_CHARS, true)
+            .filter(|l| !l.trim().is_empty()),
+    };
+    let legacy_claim_ids = validate_legacy_ids(p, map, item_id, path);
 
     if p.0.len() > before {
         return None;
@@ -607,6 +686,8 @@ fn validate_ruling(p: &mut Problems, v: &Value, path: &str) -> Option<RulingRow>
         choice: choice?.to_string(),
         note: note?.to_string(),
         ruled_at: ruled_at?,
+        option_label,
+        legacy_claim_ids,
     })
 }
 
@@ -708,6 +789,25 @@ struct RulingPost<'a> {
     choice: &'a str,
     note: &'a str,
     ruled_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    option_label: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[Uuid]>::is_empty")]
+    legacy_claim_ids: &'a [Uuid],
+}
+
+impl<'a> RulingPost<'a> {
+    /// The POST body for `row`, owned by `group_id`, with its historical
+    /// `ruled_at`.
+    fn of(group_id: Uuid, row: &'a RulingRow) -> Self {
+        Self {
+            group_id,
+            choice: &row.choice,
+            note: &row.note,
+            ruled_at: row.ruled_at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            option_label: row.option_label.as_deref(),
+            legacy_claim_ids: &row.legacy_claim_ids,
+        }
+    }
 }
 
 /// The one field of either write's 200/201 body this command reads.
@@ -987,12 +1087,7 @@ async fn import(
 
     for (i, row) in docket.rulings.iter().take(n_rulings).enumerate() {
         let url = format!("{base}/{}/ruling", row.item_id);
-        let body = RulingPost {
-            group_id,
-            choice: &row.choice,
-            note: &row.note,
-            ruled_at: row.ruled_at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-        };
+        let body = RulingPost::of(group_id, row);
         let outcome = send(|| client.post(&url).json(&body)).await;
         report("rulings", i, row.item_id, &outcome);
         rulings.record(&outcome);
@@ -1398,6 +1493,78 @@ mod tests {
             "dossiers[2].context[5]: missing field `ref`",
             "dossiers[2].context[6]: expected an object, found a string",
             "dossiers[3].context: expected an array, found a string",
+        ] {
+            assert!(
+                problems.iter().any(|p| p.starts_with(path)),
+                "missing {path}: {problems:?}"
+            );
+        }
+        for p in &problems {
+            assert!(!p.contains(SENTINEL), "a problem quotes the file: {p}");
+        }
+    }
+
+    /// A ruling row's optional `option_label` and `legacy_claim_ids` reach
+    /// the POST body; a row without them sends exactly the keys it always did.
+    #[test]
+    fn a_rulings_option_label_and_legacy_ids_reach_the_post_body() {
+        let mut labelled = ruling(A, "a");
+        labelled["option_label"] = Value::from(format!("{SENTINEL} label"));
+        labelled["legacy_claim_ids"] = serde_json::json!([B]);
+        let file = serde_json::json!({"dossiers": [], "rulings": [labelled, ruling(B, "b")]});
+        let docket = validate(file.to_string().as_bytes()).expect("valid");
+        let group = Uuid::nil();
+        let body = |row: &RulingRow| serde_json::to_value(RulingPost::of(group, row)).unwrap();
+        let with = body(&docket.rulings[0]);
+        assert_eq!(with["option_label"], format!("{SENTINEL} label"));
+        assert_eq!(with["legacy_claim_ids"], serde_json::json!([B]));
+        let without = body(&docket.rulings[1]);
+        let keys: Vec<&str> = without
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["choice", "group_id", "note", "ruled_at"]);
+    }
+
+    /// A bad `option_label` or `legacy_claim_ids` is named by row and field,
+    /// and no message quotes the file's text.
+    #[test]
+    fn a_bad_option_label_or_legacy_id_is_named_and_no_text_is_quoted() {
+        let mut long_label = ruling(A, "a");
+        long_label["option_label"] =
+            Value::from(SENTINEL.repeat(1 + OPTION_LABEL_MAX_CHARS / SENTINEL.len()));
+        let mut not_uuid = ruling(A, "b");
+        not_uuid["legacy_claim_ids"] = serde_json::json!([B, SENTINEL]);
+        let mut twice = ruling(A, "c");
+        twice["legacy_claim_ids"] = serde_json::json!([B, B]);
+        let mut the_item = ruling(A, "d");
+        the_item["legacy_claim_ids"] = serde_json::json!([A]);
+        let mut too_many = ruling(A, "e");
+        too_many["legacy_claim_ids"] = Value::Array(
+            (0..=LEGACY_IDS_MAX)
+                .map(|i| Value::from(format!("00000000-0000-4000-8000-{i:012}")))
+                .collect(),
+        );
+        let mut not_array = ruling(A, "f");
+        not_array["legacy_claim_ids"] = Value::from(SENTINEL);
+        let mut label_not_string = ruling(A, "g");
+        label_not_string["option_label"] = serde_json::json!([SENTINEL]);
+        let file = serde_json::json!({
+            "dossiers": [],
+            "rulings": [long_label, not_uuid, twice, the_item, too_many, not_array,
+                        label_not_string]
+        });
+        let problems = validate(file.to_string().as_bytes()).expect_err("invalid");
+        for path in [
+            "rulings[0].option_label: has ",
+            "rulings[1].legacy_claim_ids[1]: is not a UUID",
+            "rulings[2].legacy_claim_ids[1]: repeats",
+            "rulings[3].legacy_claim_ids[0]: is the ruling's own item",
+            "rulings[4].legacy_claim_ids: has 21 entries; the limit is 20",
+            "rulings[5].legacy_claim_ids: expected an array, found a string",
+            "rulings[6].option_label: expected a string, found an array",
         ] {
             assert!(
                 problems.iter().any(|p| p.starts_with(path)),

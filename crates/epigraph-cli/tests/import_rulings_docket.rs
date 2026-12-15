@@ -795,3 +795,56 @@ async fn a_429_is_retried_after_the_wait_its_retry_after_asks_for() {
     );
     server.verify().await;
 }
+
+/// A ruling row's `option_label` and `legacy_claim_ids` are sent with it; the
+/// other rows' bodies are exactly the bodies they always were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rulings_option_label_and_legacy_ids_reach_the_write_api() {
+    let mut fx = fixture();
+    let legacy = "00000000-0000-4000-8000-0000000e1001";
+    fx["rulings"][0]["option_label"] = json!(format!("{TEXT}: the label shown"));
+    fx["rulings"][0]["legacy_claim_ids"] = json!([legacy]);
+    let file = write_file(&fx);
+    let server = MockServer::start().await;
+    for row in fx["dossiers"].as_array().expect("dossiers") {
+        dossier_mock(row, 201, dossier_ack(true))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let rulings = fx["rulings"].as_array().expect("rulings");
+    let mut labelled = ruling_body(&rulings[0]);
+    labelled["option_label"] = rulings[0]["option_label"].clone();
+    labelled["legacy_claim_ids"] = json!([legacy]);
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/api/v1/rulings/docket/{}/ruling",
+            item(&rulings[0])
+        )))
+        .and(header("authorization", bearer().as_str()))
+        .and(body_json(labelled))
+        .respond_with(ResponseTemplate::new(201).set_body_json(ruling_ack(&rulings[0], true)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for row in &rulings[1..] {
+        ruling_mock(row, 201, ruling_ack(row, true))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let token = token_file();
+    let uri = server.uri();
+    let file_arg = file.to_str().expect("utf-8").to_string();
+    let mut args = base_args(&uri, token.to_str().expect("utf-8"));
+    args[1] = &file_arg;
+
+    let r = run(&args, &[]).await;
+
+    r.assert_private();
+    assert_eq!(r.code, Some(0), "stderr: {}", r.stderr.len());
+    assert!(r
+        .stdout
+        .contains("rulings: 3 created, 0 unchanged, 0 refused, 0 failed, 0 not attempted"));
+    server.verify().await;
+}
