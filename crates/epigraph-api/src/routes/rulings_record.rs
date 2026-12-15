@@ -69,7 +69,11 @@
 //! caller's viewer (404), the item a current docket item, i.e. labelled
 //! `decision`, `decision-needed` or `graph_conflict` (400), `group_id` not a
 //! personal group (400), and the caller a writer of that team, directly or
-//! through its live human (403). The personal-group test reads the `groups`
+//! through its live human (403); then, for a ruling, each `legacy_claim_ids`
+//! entry readable by the caller (400), checked only after the team, so it
+//! tells a caller who may not write the team nothing about those claims.
+//! The bounds of `legacy_claim_ids` (count, repeats, the item itself) are
+//! part of the body check. The personal-group test reads the `groups`
 //! row through the caller's own stamp, so it can only recognise a personal
 //! group the caller can see; another agent's personal group stays invisible
 //! and is answered 403 like any group the caller does not write, which does not
@@ -178,6 +182,7 @@ pub async fn record_ruling(
 ) -> Result<(StatusCode, Json<RecordRulingResponse>), ApiError> {
     let caller = caller_of(&auth)?;
     core::validate_ruling(&request).map_err(from_docket)?;
+    core::validate_legacy_claim_ids(item_id, &request.legacy_claim_ids).map_err(from_docket)?;
     let ruled_at =
         core::normalize_ruled_at(request.ruled_at.as_deref(), Utc::now()).map_err(from_docket)?;
     let grant = gate(&state, &viewer, caller, item_id, request.group_id).await?;

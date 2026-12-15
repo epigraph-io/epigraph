@@ -1144,11 +1144,16 @@ async fn legacy_claim_ids_link_the_ruling_to_each_legacy_claim(pool: PgPool) {
     let old1 = fixture::seed_public_claim(&pool, w.carol, "rul synthetic legacy one").await;
     let old2 = fixture::seed_public_claim(&pool, w.carol, "rul synthetic legacy two").await;
     let body = json!({"group_id": w.t, "choice": "a", "note": "n",
-                      "legacy_claim_ids": [old1, old2]});
+                      "option_label": "Option A", "legacy_claim_ids": [old1, old2]});
 
     let (status, b) = rule(addr, w.alice, item, body.clone()).await;
     assert_eq!(status, 201, "{b}");
     let id = id_of(&b["ruling"]["claim_id"]);
+    assert_eq!(
+        stored(&pool, id).await.properties["ruling"]["option_label"],
+        "Option A",
+        "a ruling with both fields stores the label and links the legacy claims"
+    );
     for old in [old1, old2] {
         let (owner, _, edge_signer, signed) = edge(&pool, id, old, "derived_from").await;
         assert_eq!(owner, w.t, "a public legacy claim's edge is the team's");
@@ -1266,6 +1271,13 @@ async fn a_legacy_id_the_caller_cannot_use_is_refused_with_nothing_written(pool:
         .await
         .unwrap();
     assert_eq!(edges_after, edges_before, "no edge written");
+
+    // The bounds are part of the body, checked before the item: a list over
+    // the cap on an item the caller cannot read is a 400, not a 404.
+    let over_cap = Value::Array((0..21).map(|_| json!(Uuid::new_v4())).collect());
+    let (status, b) = rule(addr, w.alice, hidden, with(over_cap)).await;
+    assert_eq!(status, 400, "{b}");
+    assert_eq!(b["details"]["field"], "legacy_claim_ids", "{b}");
 
     let (status, b) = rule(addr, w.alice, item, with(json!([ok, read_only]))).await;
     assert_eq!(
