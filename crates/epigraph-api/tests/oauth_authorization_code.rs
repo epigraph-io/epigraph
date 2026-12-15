@@ -554,29 +554,106 @@ async fn protected_resource_metadata_points_at_this_as() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["resource"], "https://test.example/mcp");
     assert_eq!(body["authorization_servers"][0], "https://test.example");
-    // scopes_supported MUST advertise only the scopes a connector authorizing
-    // through THIS AS can actually obtain AND use against /mcp. epigraph-mcp's
-    // SCOPE_MAP codomain is {claims:read, claims:write, claims:admin}, but
-    // claims:admin is unreachable here: no register.rs grant path hands it out.
-    //
-    // That premise is STRONGER since PR-02, not weaker: the DCR arm grants
-    // `canonical_scopes::PUBLIC_CLIENT_READ_SCOPES` (read/analysis only), the
-    // `client_type:"agent"` arm now grants NOTHING at all pending admin
-    // approval, and `service`/`human` register pending. claims:admin (and
-    // instance:admin) reach a token only via `bootstrap_clients` or an operator
-    // grant. Advertising claims:admin would (a) name a scope this AS's clients
-    // can never get, and (b) break RFC 8414/9728 subset coherence (the AS doc's
-    // scopes_supported omits it). So the resource doc lists exactly the
-    // connector-reachable /mcp scopes: claims:read + claims:write. It must NOT
-    // advertise claims:admin (unreachable) or analysis:belief (no MCP tool
-    // requires it, not in SCOPE_MAP codomain).
-    let scopes = body["scopes_supported"].as_array().unwrap();
+    // scopes_supported MUST advertise exactly the scopes a connector
+    // authorizing through THIS AS can obtain AND use against /mcp: the
+    // codomain of the tool scope table (`epigraph_service::catalog::SCOPE_MAP`)
+    // less its admin-only scopes. claims:admin is unreachable here: no
+    // register.rs grant path hands it out (it reaches a token only via
+    // `bootstrap_clients` or an operator grant), and advertising it would name
+    // a scope this AS's clients can never get. analysis:belief is not listed:
+    // no MCP tool requires it.
+    let listed = scope_set(&body);
     assert_eq!(
-        scopes,
-        &vec![Value::from("claims:read"), Value::from("claims:write"),],
-        "scopes_supported must be exactly [claims:read, claims:write] — the \
-         connector-reachable /mcp scopes; got: {scopes:?}"
+        listed,
+        mcp_connector_scopes(),
+        "the resource doc's scopes_supported must be the tool scope table's \
+         non-admin codomain; got: {body}"
     );
+}
+
+/// The scope list `doc` advertises, as a set.
+fn scope_set(doc: &Value) -> std::collections::BTreeSet<String> {
+    doc["scopes_supported"]
+        .as_array()
+        .unwrap_or_else(|| panic!("scopes_supported: {doc}"))
+        .iter()
+        .map(|s| s.as_str().expect("a scope string").to_string())
+        .collect()
+}
+
+/// Tool scopes neither metadata document advertises although a connector
+/// could be granted them. `groups:write` carries the group membership acts
+/// (create a team group, invite, accept an invitation), which are the
+/// Person's own decision: a connector that asks for every advertised scope
+/// must not hold them by default. A new tool scope fails the tests below
+/// until it is either advertised or named here.
+const WITHHELD_FROM_CONNECTORS: &[&str] = &["groups:write"];
+
+/// Every scope an MCP tool requires that a connector is offered: the
+/// codomain of `SCOPE_MAP` less the admin-only scopes and
+/// [`WITHHELD_FROM_CONNECTORS`].
+fn mcp_connector_scopes() -> std::collections::BTreeSet<String> {
+    let scopes: std::collections::BTreeSet<String> = epigraph_service::catalog::SCOPE_MAP
+        .iter()
+        .map(|(_, scope)| *scope)
+        .filter(|scope| !epigraph_auth::is_admin_only_scope(scope))
+        .filter(|scope| !WITHHELD_FROM_CONNECTORS.contains(scope))
+        .map(str::to_string)
+        .collect();
+    // CALIBRATION: the table's two scope families are both in it, and every
+    // withheld scope is one the table really requires.
+    assert!(
+        scopes.contains("claims:read") && scopes.contains("groups:read"),
+        "{scopes:?}"
+    );
+    for withheld in WITHHELD_FROM_CONNECTORS {
+        assert!(
+            epigraph_service::catalog::SCOPE_MAP
+                .iter()
+                .any(|(_, scope)| scope == withheld),
+            "CALIBRATION: {withheld} is no tool's scope"
+        );
+    }
+    scopes
+}
+
+/// Backlog 6cb1d860: `list_my_groups` requires `groups:read`, and neither
+/// metadata document advertised it, so a connector that asks for what
+/// `scopes_supported` lists was never granted it and every group tool
+/// answered Forbidden. Both documents advertise every scope an MCP tool
+/// requires (less the admin-only and withheld ones), and the resource doc's list is a
+/// subset of the authorization server's (RFC 9728 / RFC 8414 coherence).
+///
+/// Neither document advertises a scope in [`WITHHELD_FROM_CONNECTORS`].
+///
+/// Red on the old code: both lists lacked groups:read. Red on a list that
+/// advertises groups:write.
+#[tokio::test]
+async fn both_metadata_documents_advertise_every_mcp_tool_scope() {
+    let (status, as_doc) = get_json(app(), "/.well-known/oauth-authorization-server").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, pr_doc) = get_json(app(), "/.well-known/oauth-protected-resource").await;
+    assert_eq!(status, StatusCode::OK);
+    let (as_listed, pr_listed) = (scope_set(&as_doc), scope_set(&pr_doc));
+    let wanted = mcp_connector_scopes();
+    let missing_as: Vec<&String> = wanted.difference(&as_listed).collect();
+    let missing_pr: Vec<&String> = wanted.difference(&pr_listed).collect();
+    assert!(
+        missing_as.is_empty() && missing_pr.is_empty(),
+        "tool scopes not advertised: authorization server {missing_as:?}, \
+         protected resource {missing_pr:?}"
+    );
+    assert!(
+        pr_listed.is_subset(&as_listed),
+        "the resource doc lists {pr_listed:?}, not all in the AS doc's {as_listed:?}"
+    );
+    for withheld in WITHHELD_FROM_CONNECTORS {
+        assert!(
+            !as_listed.contains(*withheld) && !pr_listed.contains(*withheld),
+            "{withheld} is withheld from connectors but advertised: authorization \
+             server {as_listed:?}, protected resource {pr_listed:?}"
+        );
+    }
 }
 
 // ── /.well-known/jwks.json (DB-free) ─────────────────────────────────────────
