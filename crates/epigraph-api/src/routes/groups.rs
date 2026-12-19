@@ -707,14 +707,14 @@ pub struct GroupMembersResponse {
 /// Requires `groups:read` AND live membership, checked before existence as
 /// [`get_group`] does: a non-member, a lapsed member and an id that names no
 /// group all get the same 403. A personal group lists only the caller.
+/// The scope is the `RequireScopeGroupsRead` extractor, which refuses before
+/// the viewer is resolved.
 pub async fn list_members(
+    crate::middleware::bearer::RequireScopeGroupsRead(auth_ctx): crate::middleware::bearer::RequireScopeGroupsRead,
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::middleware::bearer::AuthContext>,
     Path(group_id): Path<Uuid>,
 ) -> Result<Json<GroupMembersResponse>, ApiError> {
-    crate::middleware::scopes::check_scopes(&auth_ctx, &["groups:read"])?;
-
     let agent_id = auth_ctx.agent_id.ok_or(ApiError::Forbidden {
         reason: "token carries no agent principal; re-authenticate to obtain one".to_string(),
     })?;
