@@ -1,5 +1,6 @@
-//! Scan settings shared by the viewer-spliced kNN reads: over `claims` (HNSW)
-//! and over `workflows.goal_embedding` (IVFFlat, [`begin_iterative_ivfflat`]).
+//! Scan settings shared by the viewer-spliced kNN reads: over `claims` and
+//! `evidence` (HNSW) and over `workflows.goal_embedding` (IVFFlat,
+//! [`begin_iterative_ivfflat`]).
 //!
 //! # The two passes
 //!
