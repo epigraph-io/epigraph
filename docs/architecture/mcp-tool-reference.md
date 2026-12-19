@@ -1909,12 +1909,13 @@ authority gate every workflow edit passes (`require_workflow_authority`). The
 UPDATE itself is owner-scoped by migration 237's `workflows_update_owner`, so
 only a writer of the row's owner group matches the row; so is the locking
 read of the value it replaces, taken after the gate. A caller the gate admits
-on another arm (the submitter, its operator or delegate, or the
-audited admin) who does not write that group is refused with nothing written.
-A workflow the caller cannot read is answered as not found. Every admitted
-write records its arm and the before and after markers on the same
-transaction (`workflows.caller_write`, or `workflows.admin_write` for the
-admin arm).
+on another arm (the submitter, its operator or delegate) who does not write
+that group is refused with nothing written. The admin arm is reached only
+after the owner-group-writer arm has failed, so an admin it admits never
+writes the owner group and is always refused: a marker is never set through
+the admin arm. A workflow the caller cannot read is answered as not found.
+Every write that lands records its arm and the before and after markers and
+digests on the same transaction (`workflows.caller_write`).
 
 ## verify_claim
 
