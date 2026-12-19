@@ -8,8 +8,8 @@
 //!   (with the `wfd1` of the plan it marks), replaces and clears it (other
 //!   metadata keys kept; one provenance row per write, whose before value is
 //!   the one replaced); a malformed marker and an unknown id are refused; a
-//!   caller with no authority over the workflow is refused with nothing
-//!   written; and the
+//!   caller with no authority over the workflow is refused by the gate with
+//!   nothing written; and the
 //!   recorded SUBMITTER of a row owned by a group it does not write (admitted
 //!   by the gate's submitter arm) is refused with nothing written instead of
 //!   being told a marker was stored.
@@ -262,7 +262,11 @@ async fn the_owning_team_sets_the_marker(pool: PgPool) {
     )
     .await
     .expect_err("a stranger is refused");
-    assert!(!err.is_empty());
+    assert!(
+        err.contains("does not write the workflow's owner group")
+            && err.contains("Nothing was written"),
+        "refused by the workflow authority gate: {err}"
+    );
     assert!(metadata_of(&pool, wf).await.get("portability").is_none());
 
     // The recorded submitter of a row owned by ANOTHER group it does not

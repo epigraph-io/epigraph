@@ -1,6 +1,6 @@
 //! Backlog 222289f3: the stdio workflow mutation tools (`add_step`,
 //! `delete_step`, `improve_workflow_hierarchy`, `deprecate_workflow`,
-//! `evolve_step`) check the stdio caller's authority over the TARGET lineage,
+//! `evolve_step`, and since backlog 893cb6d6 `set_workflow_portability`) check the stdio caller's authority over the TARGET lineage,
 //! as their HTTP twins check theirs.
 //!
 //! Before this change `tools::workflow_authority::require_workflow_authority`
@@ -37,7 +37,7 @@ use epigraph_mcp::tools::evolve_step::EvolveStepParams;
 use epigraph_mcp::tools::step_ops::{AddStepParams, DeleteStepParams};
 use epigraph_mcp::types::{
     DeprecateWorkflowParams, ImproveWorkflowHierarchyParams, IngestWorkflowParams,
-    LinkHierarchicalParams,
+    LinkHierarchicalParams, SetWorkflowPortabilityParams,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -308,6 +308,23 @@ async fn every_tool(
         Err(e) => Some(e.message.to_string()),
     };
     vec![
+        // First, while the plan is as ingested; clearing needs no plan digest,
+        // so the outcome is the authority rule's alone.
+        (
+            "set_workflow_portability",
+            refused(
+                tools::workflow_hierarchical::set_workflow_portability(
+                    server,
+                    viewer,
+                    SetWorkflowPortabilityParams {
+                        workflow_id: wf.to_string(),
+                        portability: None,
+                    },
+                    auth,
+                )
+                .await,
+            ),
+        ),
         (
             "add_step",
             refused(
@@ -420,9 +437,11 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
         let Some(message) = outcome else {
             unreachable!()
         };
-        // `deprecate_workflow` takes the id as its parameter and echoes it.
+        // `deprecate_workflow` and `set_workflow_portability` take the id as
+        // their parameter and echo it (the unknown-id answer, word for word).
         assert!(
-            *tool == "deprecate_workflow" || !message.contains(&wf.to_string()),
+            matches!(*tool, "deprecate_workflow" | "set_workflow_portability")
+                || !message.contains(&wf.to_string()),
             "{tool}: the refusal must not name the hidden workflow: {message}"
         );
     }
@@ -469,6 +488,7 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
     .expect("caller writes");
     let actions: Vec<&str> = rows.iter().filter_map(|d| d["action"].as_str()).collect();
     for tool in [
+        "set_workflow_portability",
         "add_step",
         "delete_step",
         "evolve_step",
@@ -645,7 +665,8 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
     let outcomes = every_tool(&pool, &member_server, &viewer, name, "revoked", None).await;
     for (tool, message) in all_refused(&outcomes) {
         assert!(
-            tool == "deprecate_workflow" || !message.contains(&wf.to_string()),
+            matches!(tool, "deprecate_workflow" | "set_workflow_portability")
+                || !message.contains(&wf.to_string()),
             "{tool}: the refusal must not name the now-hidden workflow: {message}"
         );
         let expected = match tool {
@@ -658,6 +679,9 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
             // Resolves its target on the caller's view first, and the hidden
             // step reads as absent.
             "evolve_step" => "not found",
+            // Reads the row on the caller's stamp before the gate: the
+            // unknown-id answer.
+            "set_workflow_portability" => "no hierarchical workflow with id",
             _ => "can read",
         };
         assert!(
