@@ -29,10 +29,10 @@ has no code path that checks for the name.
 
 | Class | Pattern | Catches |
 |-------|---------|---------|
-| M1 | `mira-science` (any case) | the `purl.org/mira-science` vocabulary namespace; a run-time fetch of a context or shape from the `MIRA-science` organisation |
+| M1 | `mira-science` (any case, any suffix) | the `purl.org/mira-science` vocabulary namespace, versioned or not; a run-time fetch of a context or shape from the `MIRA-science` organisation |
 | M2 | `mira:` (lowercase, not after a letter, digit, `_`, `.` or `-`) | a MIRA prefixed name (`mira:Claim`) or prefix declaration |
 | M3 | `discoursegraphs.com`, `dg_base` (any case) | the Discourse Graphs base vocabulary MIRA builds on |
-| M4 | `mira-bridge`, `mira_bridge` (any case) | a Cargo or Python dependency on the adapter, an import, a path |
+| M4 | `mira-bridge`, `mira_bridge` (any case, any suffix) | a Cargo or Python dependency on the adapter or on a split-out part of it (`mira-bridge-core`), an import, a path |
 
 The bare word "mira" is not a finding: it is a person's name in an
 `experiments/` fixture, and a word in prose is not a dependency. M2 is

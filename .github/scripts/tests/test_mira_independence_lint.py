@@ -39,6 +39,8 @@ class ScanText(unittest.TestCase):
         self.assertEqual(classes('"@context": "https://purl.org/mira-science/context.jsonld"'), ["M1"])
         # A run-time fetch of the schema from its source organisation.
         self.assertEqual(classes("let url = \"https://raw.githubusercontent.com/MIRA-science/schema/main/mira.shacl\";"), ["M1"])
+        # A versioned or suffixed namespace is still the MIRA vocabulary.
+        self.assertEqual(classes('"@context": "https://purl.org/mira-science-v2/"'), ["M1"])
 
     def test_mira_prefixed_name_is_m2(self):
         self.assertEqual(classes('kind: "mira:Claim"'), ["M2"])
@@ -53,6 +55,10 @@ class ScanText(unittest.TestCase):
         self.assertEqual(classes('mira-bridge = { path = "../mira-bridge" }'), ["M4", "M4"])
         self.assertEqual(classes("from mira_bridge import plan"), ["M4"])
         self.assertEqual(classes('name = "MIRA_Bridge"'), ["M4"])
+        # An adapter split into suffixed packages is still the adapter.
+        self.assertEqual(classes('mira-bridge-core = "0.1"'), ["M4"])
+        self.assertEqual(classes("use mira_bridge_types::Claim;"), ["M4"])
+        self.assertEqual(classes('mira-bridges = "0.1"'), ["M4"])
 
     def test_bare_word_and_look_alikes_pass(self):
         # The only bare "mira" in the tree today is a person's name in a

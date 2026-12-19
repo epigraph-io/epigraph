@@ -11,14 +11,16 @@ docs/architecture/mira-independence.md and CLAUDE.md, "MIRA independence".
 
 Reports, per file and line, and exits 1 on any finding:
   M1 a MIRA vocabulary IRI or source: `mira-science`, which covers the
-     `purl.org/mira-science` namespace and a run-time fetch of a MIRA context
-     or shape from the `MIRA-science` organisation.
+     `purl.org/mira-science` namespace (also a suffixed one such as
+     `mira-science-v2`) and a run-time fetch of a MIRA context or shape from
+     the `MIRA-science` organisation.
   M2 a MIRA prefixed name: lowercase `mira:` not preceded by a letter, digit,
      `_`, `.` or `-` (`mira:Claim`, a `"mira:"` prefix declaration).
   M3 the Discourse Graphs base MIRA builds on: `discoursegraphs.com` or the
      identifier `dg_base`.
-  M4 the adapter package: `mira-bridge` or `mira_bridge` (a Cargo or Python
-     dependency, an import, a path).
+  M4 the adapter package: `mira-bridge` or `mira_bridge`, with any suffix
+     (`mira-bridge-core`, `mira_bridge_types`): a Cargo or Python dependency,
+     an import, a path.
 The bare word "mira" is never a finding: it is a person's name in a fixture
 under experiments/, and a word is not a dependency. M1, M3 and M4 ignore case;
 M2 does not (a CURIE prefix is case-sensitive, and "MIRA:" in prose is not one).
@@ -43,13 +45,13 @@ import sys
 
 PATTERNS = (
     ("M1", "MIRA vocabulary IRI or source (`mira-science`)",
-     re.compile(r"(?<![\w-])mira-science(?![\w-])", re.I)),
+     re.compile(r"(?<![\w-])mira-science", re.I)),
     ("M2", "MIRA prefixed name (`mira:`)",
      re.compile(r"(?<![\w.-])mira:")),
     ("M3", "Discourse Graphs base (`discoursegraphs.com` / `dg_base`)",
      re.compile(r"(?<![\w-])discoursegraphs\.com|\bdg_base\b", re.I)),
     ("M4", "MIRA adapter package (`mira-bridge`)",
-     re.compile(r"(?<![\w-])mira[-_]bridge(?![\w-])", re.I)),
+     re.compile(r"(?<![\w-])mira[-_]bridge", re.I)),
 )
 
 SCOPE_PREFIXES = ("crates/", "migrations/", "tests/engine-integration/", ".sqlx/")
