@@ -2222,6 +2222,31 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "list_workflows",
         &["WorkflowRepository::list_hierarchical_lineage_heads"],
     ),
+    // write: `WorkflowRepository::set_portability` (the row's `metadata` key only, on the
+    // caller's transaction; migration 237's owner-scoped UPDATE policy matches only a writer of
+    // the owner group, and a zero count is refused); opener:
+    // `claim_helper::begin_caller_workflow_tx`; stamped: `WorkflowRepository::stored_portability`
+    // (under the `workflows` forced row security, an unreadable row is not found) and
+    // `WorkflowRepository::lock_stored_portability` (after the gate; the locking read is
+    // owner-scoped by 237 as the UPDATE is); audit: `workflow_authority::record_workflow_write`.
+    (
+        "workflow_hierarchical.rs",
+        "set_workflow_portability",
+        &[
+            "WorkflowRepository::set_portability",
+            "WorkflowRepository::stored_portability",
+            "WorkflowRepository::lock_stored_portability",
+            "claim_helper::begin_caller_workflow_tx",
+            "workflow_authority::record_workflow_write",
+        ],
+    ),
+    // stamped: `WorkflowRepository::stored_portability`, on the run's own viewer-stamped
+    // transaction (`begin_as`) under the `workflows` forced row security.
+    (
+        "workflow_run.rs",
+        "start_workflow_run",
+        &["WorkflowRepository::stored_portability"],
+    ),
     // resolves: `Viewer::resolve`. Raw pool: `Viewer::resolve` reads memberships on
     // `server.pool`.
     ("workflow_ingest.rs", "caller_viewer", &["Viewer::resolve"]),

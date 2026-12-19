@@ -1646,6 +1646,7 @@ pub async fn find_workflow_hierarchical(
             min_truth,
             limit,
             params.resolve_to_latest,
+            None,
         )
         .await
         .map_err(|e| {
@@ -1670,6 +1671,7 @@ pub async fn find_workflow_hierarchical(
             limit,
             min_truth,
             params.resolve_to_latest,
+            None,
         )
         .await
         .map_err(|e| ApiError::InternalError {

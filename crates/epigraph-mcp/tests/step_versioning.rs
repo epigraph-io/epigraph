@@ -430,6 +430,7 @@ async fn find_workflow_hierarchical_frozen_by_default(pool: PgPool) {
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "versioning probe".to_string(),
             limit: Some(5),
             resolve_to_latest: None,
@@ -557,6 +558,7 @@ async fn find_workflow_hierarchical_resolve_walks_lineage(pool: PgPool) {
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "resolve_to_latest target".to_string(),
             limit: Some(5),
             resolve_to_latest: Some(true),
@@ -650,6 +652,7 @@ async fn find_workflow_hierarchical_matches_canonical_name_across_diverged_goals
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "scan norcal architecture rfps".to_string(),
             limit: Some(10),
             resolve_to_latest: None,
@@ -713,6 +716,7 @@ async fn find_workflow_hierarchical_filters_deprecated_via_min_truth(pool: PgPoo
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "rfp monitor test".to_string(),
             limit: Some(10),
             resolve_to_latest: None,
@@ -742,6 +746,7 @@ async fn find_workflow_hierarchical_filters_deprecated_via_min_truth(pool: PgPoo
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "rfp monitor test".to_string(),
             limit: Some(10),
             resolve_to_latest: None,
@@ -809,6 +814,7 @@ async fn search(
         server,
         viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: query.to_string(),
             limit: Some(10),
             resolve_to_latest,
@@ -1193,6 +1199,7 @@ async fn find_workflow_evolved_steps_name_the_current_head_and_flag_retirement(p
         &server,
         &viewer,
         FindWorkflowParams {
+            portability: None,
             goal: "retired step probe".to_string(),
             min_truth: Some(0.0),
             limit: Some(5),

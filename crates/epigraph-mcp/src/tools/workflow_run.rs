@@ -50,7 +50,8 @@ fn run_target(params: &StartWorkflowRunParams) -> Result<RunTarget<'_>, McpError
 /// step refuses.
 ///
 /// # Errors
-/// `invalid_params` for a malformed or ambiguous target, a caller with no
+/// `invalid_params` for a malformed or ambiguous target, a malformed
+/// portability filter or a generation it does not admit, a caller with no
 /// principal (a run belongs to its starter), a lineage with no live
 /// generation the caller reads, and a plan that is not found (exactly
 /// `get_workflow_plan`'s answer); `internal_error` for a server with no
@@ -61,6 +62,8 @@ pub async fn start_workflow_run(
     params: StartWorkflowRunParams,
 ) -> Result<CallToolResult, McpError> {
     let target = run_target(&params)?;
+    let portability =
+        crate::tools::workflow_hierarchical::parse_portability(params.portability.as_deref())?;
     let principal = viewer.principal().ok_or_else(|| {
         invalid_params(
             "start_workflow_run needs an authenticated caller: a run belongs to the principal \
@@ -91,10 +94,44 @@ pub async fn start_workflow_run(
         }
     };
     let not_found = || invalid_params(format!("workflow plan {workflow_id} not found"));
+    let stored = epigraph_db::WorkflowRepository::stored_portability(&mut *tx, workflow_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
     let plan = epigraph_ingest_executor::workflow_plan::frozen_plan(&mut tx, viewer, workflow_id)
         .await
         .map_err(internal_error)?
         .ok_or_else(not_found)?;
+    // The portability filter (backlog 893cb6d6) tests the generation the run
+    // would lock, on the run's own transaction; a live head that fails it is
+    // refused, never swapped for an older generation that passes. The marker
+    // counts only for the plan it was set on: while the `wfd1` stored with it
+    // equals this plan's digest. A plan edited in place since (add_step,
+    // delete_step, a re-pointing cascade) is unmarked until marked again.
+    let digest = plan.digest_echo.as_deref();
+    let effective = stored.effective(digest);
+    if let Some(filter) = portability.as_ref() {
+        if !filter.admits_stored(effective) {
+            let marked = if stored.is_stale(digest) {
+                format!(
+                    "unmarked (host-bound): its {:?} marker does not match the plan you would \
+                     lock (the plan was edited after it was marked, is not wholly readable to \
+                     you, or the marker was stored without a plan digest; this plan's wfd1: \
+                     {}), so the owning team must mark it again",
+                    stored.marker.as_deref().unwrap_or_default(),
+                    digest.unwrap_or("absent")
+                )
+            } else {
+                epigraph_db::PortabilityMarker::of_stored(effective)
+                    .map_or_else(|| "unmarked (host-bound)".to_string(), |m| m.as_stored())
+            };
+            return Err(invalid_params(format!(
+                "workflow {workflow_id} is {marked}, which the portability filter {:?} does not \
+                 admit; no run was started",
+                filter.as_sql_arg()
+            )));
+        }
+    }
     let run = epigraph_db::WorkflowRunRepository::start(
         &mut tx,
         viewer,
@@ -113,6 +150,8 @@ pub async fn start_workflow_run(
         "canonical_name": run.canonical_name,
         "generation": run.generation,
         "wfd1": run.wfd1,
+        "portability": epigraph_db::PortabilityMarker::of_stored(effective)
+            .map(|m| m.as_stored()),
         "plan": plan,
     });
     Ok(CallToolResult::success(vec![ContentBlock::text(

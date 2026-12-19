@@ -725,6 +725,8 @@ pub async fn find_workflow(
     viewer: &epigraph_db::visibility::Viewer,
     params: FindWorkflowParams,
 ) -> Result<CallToolResult, McpError> {
+    // Refuse a malformed portability filter before the embedder round trip.
+    crate::tools::workflow_hierarchical::parse_portability(params.portability.as_deref())?;
     // Generate embedding once — reused for both semantic search and behavioral
     // affinity. Failure here is non-fatal: we still want the ILIKE fallback to
     // run (offline embedders shouldn't blank the whole tool). The post-embed
@@ -756,6 +758,15 @@ async fn find_workflow_post_embed(
 ) -> Result<CallToolResult, McpError> {
     let limit = params.limit.unwrap_or(5).clamp(1, 20);
     let min_truth = params.min_truth.unwrap_or(0.3);
+    // Portability (backlog 893cb6d6): the hierarchical legs filter in SQL, so
+    // the limit is spent on admitted rows; a flat workflow claim has no
+    // marker, so it is host-bound and both flat legs are skipped unless the
+    // filter admits host-bound workflows.
+    let portability =
+        crate::tools::workflow_hierarchical::parse_portability(params.portability.as_deref())?;
+    let flat_admitted = portability
+        .as_ref()
+        .is_none_or(epigraph_db::PortabilityFilter::admits_flat);
 
     // Semantic search over claims.embedding (workflow vectors live on claims,
     // not evidence; evidence.embedding is 100% empty in prod). Scoped to the
@@ -767,7 +778,7 @@ async fn find_workflow_post_embed(
     // application pool only public rows would be found, the caller's own
     // group's workflows included.
     let mut read = server.read_as(viewer, "find_workflow").await?;
-    let semantic_hits = if let Some(pgvec) = pgvec_opt.as_deref() {
+    let semantic_hits = if let Some(pgvec) = pgvec_opt.as_deref().filter(|_| flat_admitted) {
         ClaimRepository::search_by_embedding_scoped(
             &mut read,
             viewer,
@@ -842,6 +853,7 @@ async fn find_workflow_post_embed(
             pgvec,
             min_truth,
             limit * 3,
+            portability.as_ref(),
         )
         .await
         .unwrap_or_else(|e| {
@@ -941,7 +953,7 @@ async fn find_workflow_post_embed(
     // Resolves claim 903e5120.
     let limit_usize = limit as usize;
     let half = (limit_usize / 2).max(1);
-    if results.len() < half {
+    if flat_admitted && results.len() < half {
         let text_hits = ClaimRepository::search_by_label_and_text(
             &mut *read,
             viewer,
@@ -995,6 +1007,7 @@ async fn find_workflow_post_embed(
             limit * 2,
             min_truth,
             false, // frozen steps, not lineage heads — see step_texts_for_hierarchical
+            portability.as_ref(),
         )
         .await
         .unwrap_or_else(|e| {
@@ -1280,6 +1293,8 @@ async fn hierarchical_workflow_result(
         latest_generation,
         // Filled for every hierarchical result by `attach_workflow_references`.
         references: None,
+        portability: epigraph_db::PortabilityMarker::of_metadata(&row.metadata)
+            .map(|m| m.as_stored()),
     })
 }
 
@@ -1380,8 +1395,9 @@ async fn enrich_workflow_result(
         evolved_steps: None,
         latest_generation: None,
         // A flat workflow claim is no `workflows` row, so no workflow
-        // reference names it.
+        // reference names it, and it carries no portability marker.
         references: None,
+        portability: None,
     })
 }
 

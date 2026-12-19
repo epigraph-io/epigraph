@@ -123,6 +123,7 @@ pub mod webhook;
 pub mod workflow;
 pub mod workflow_execution;
 pub mod workflow_outcome_metrics;
+pub mod workflow_portability;
 pub mod workflow_run;
 
 // Re-export all repositories for convenience
@@ -378,6 +379,7 @@ pub use supersede_delta::{EdgeKeyedBba, FactorlessEdge, SupersedeDeltaRepository
 pub use system_agent::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use task::{TaskRepository, TaskRow};
 pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};
+pub use workflow_portability::{PortabilityFilter, PortabilityMarker, StoredPortability};
 pub use workflow_run::{WorkflowRunRepository, WorkflowRunRow};
 
 /// Compare what a write could SEE with what it CHANGED, and refuse loudly when

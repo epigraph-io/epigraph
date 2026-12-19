@@ -193,10 +193,11 @@ async fn embed_backfilled_workflow_is_found_by_embedding_search(pool: PgPool) {
         .await
         .expect("mock embedding");
 
-    let before =
-        WorkflowRepository::find_hierarchical_by_embedding(&pool, &query, 0.99, 0.0, 10, false)
-            .await
-            .expect("search before");
+    let before = WorkflowRepository::find_hierarchical_by_embedding(
+        &pool, &query, 0.99, 0.0, 10, false, None,
+    )
+    .await
+    .expect("search before");
     assert!(
         before.iter().all(|r| r.id != id),
         "premise: a NULL goal_embedding is invisible to embedding search"
@@ -205,10 +206,11 @@ async fn embed_backfilled_workflow_is_found_by_embedding_search(pool: PgPool) {
     let run = run_bin(&pool, &["--allow-mock"]).await;
     assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
 
-    let after =
-        WorkflowRepository::find_hierarchical_by_embedding(&pool, &query, 0.99, 0.0, 10, false)
-            .await
-            .expect("search after");
+    let after = WorkflowRepository::find_hierarchical_by_embedding(
+        &pool, &query, 0.99, 0.0, 10, false, None,
+    )
+    .await
+    .expect("search after");
     assert!(
         after.iter().any(|r| r.id == id),
         "the backfilled goal must embed the same text the write paths embed; stdout: {}",
