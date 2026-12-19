@@ -115,14 +115,16 @@ use std::path::Path;
 ///   target is established by the viewed call(s) before it, and write
 ///   authority is the database's (`WITH CHECK`) and the write-side registers'.
 /// * **untenanted** — the table has no tenancy columns (`agents`, `methods`,
-///   `experiments`, `experiment_results`, `behavioral_executions`,
+///   `behavioral_executions`,
 ///   `match_candidates`, `entities`, `claim_themes`, `graph_cluster_runs`,
 ///   `claim_encryption`, `atlas_layout_runs`, `atlas_layout_regions`,
 ///   `atlas_layout_themes`, `atlas_layout_theme_links`, `atlas_layout_epoch`),
 ///   or the read is the caller's own membership.
 ///   `workflows` left this list with migration 183 (ruling R-74): a row
 ///   carries its plan's tenancy under forced row security, so a `workflows`
-///   read is **stamped**, never untenanted.
+///   read is **stamped**, never untenanted. `experiments` and
+///   `experiment_results` left it with migration 426 (backlog 75d6dd3c) on the
+///   same footing: each row carries its parent's tenancy.
 /// * **stamped** — runs on a connection stamped with this viewer, for an id
 ///   the viewer already read; row security filters it under an application
 ///   role.
@@ -885,7 +887,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // gated (operator ruling R-51: `require_experiment_hypothesis` reads the
     // experiment's hypothesis through the viewer, requires it writable and the
-    // result to belong to `:eid`) then the untenanted result row it named, on
+    // result to belong to `:eid`) then the result row it named (its experiment's tenancy since 426), on
     // the caller's stamped transaction (backlog 30c84267).
     (
         "experiment_loop.rs",
@@ -899,7 +901,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // belong to the named experiment, and that experiment's hypothesis is read
     // through the viewer and required writable, so a hidden hypothesis is the
     // same `result` 404 as a missing result, before anything is written) then
-    // an untenanted read (experiment_results) and writes against it, all on ONE
+    // a read of experiment_results (row-policy filtered since 426) and writes against it, all on ONE
     // stamped transaction, so the edges and the BBA, which take the
     // hypothesis's tenancy, are checked against the caller's writable set. The
     // hypothesis id is the gate's answer, not a second `experiments` read. The
@@ -932,8 +934,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &["EvidenceRepository::create"],
     ),
     // gated (R-51: `require_hypothesis` reads the body's hypothesis through
-    // the viewer and requires it writable) then write: the untenanted
-    // experiment row and its `tests_hypothesis` edge onto that hypothesis, on
+    // the viewer and requires it writable) then write: the experiment row
+    // (its hypothesis's tenancy since migration 426) and its `tests_hypothesis` edge onto that hypothesis, on
     // ONE stamped transaction (backlog 30c84267).
     (
         "experiment_loop.rs",
@@ -943,23 +945,24 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ExperimentRepository::create",
         ],
     ),
-    // gated (R-51: `require_hypothesis`, read access) then untenanted:
-    // experiments carry no tenancy columns; the hypothesis they list under was
-    // read through the viewer first.
+    // gated (R-51: `require_hypothesis`, read access), then read under the
+    // row policy: since migration 426 experiments carry their hypothesis's
+    // tenancy, and the hypothesis they list under was read through the viewer
+    // first.
     (
         "experiment_loop.rs",
         "list_experiments",
         &["ExperimentRepository::get_for_hypothesis"],
     ),
     // gated (R-51: `require_experiment_hypothesis`, write access) then write
-    // on the untenanted experiment row.
+    // on the experiment row (its hypothesis's tenancy since migration 426).
     (
         "experiment_loop.rs",
         "start_experiment",
         &["ExperimentRepository::update_status"],
     ),
     // gated (R-51: `require_experiment_hypothesis`, write access) then writes
-    // on untenanted rows: the result, its `result_of` edge to the experiment,
+    // on rows carrying the hypothesis's tenancy (since migration 426): the result, its `result_of` edge to the experiment,
     // and the experiment's status, on ONE stamped transaction (backlog
     // 30c84267).
     (
@@ -1138,7 +1141,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "sqlx::query_as(SELECT).fetch_one",
         ],
     ),
-    // gated (`content_and_properties`): experiments (untenanted), the frame by
+    // gated (`content_and_properties`): experiments (row-policy filtered since 426), the frame by
     // name, and an EXISTS over the gated claim's analyses, all stamped.
     (
         "hypothesis.rs",
