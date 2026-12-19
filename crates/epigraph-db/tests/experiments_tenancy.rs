@@ -391,6 +391,74 @@ async fn a_session_writes_an_experiment_only_into_a_group_it_writes(pool: PgPool
     }
 }
 
+/// A READER of the owner group (a member whose role does not write) reads the
+/// group's experiments and results but writes none: the row policy's WITH
+/// CHECK is the group's WRITABLE set, not the set it reads.
+///
+/// Verified to fail: with 426's `<t>_tenancy` WITH CHECK changed from
+/// `epigraph_writable_groups()` to `epigraph_session_groups()`, the reader's
+/// experiment insert returns `Ok(1)` instead of 42501.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reader_of_the_owner_group_reads_its_experiments_but_writes_none(pool: PgPool) {
+    let w = world(&pool).await;
+    let (reader_agent, _) = fixture::seed_agent_with_group(&pool, "exp-reader").await;
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'reader')",
+    )
+    .bind(w.group)
+    .bind(reader_agent)
+    .execute(&pool)
+    .await
+    .expect("a reader joins the owner group");
+    let reader = Viewer::resolve(&pool, reader_agent)
+        .await
+        .expect("reader viewer");
+    let (x, r) = seeded_experiment(&pool, w.private_hypothesis, w.author, "reader-reads").await;
+    assert_eq!(
+        read_as(&w, &reader).await,
+        both(&["reader-reads"]),
+        "CALIBRATION: a reader of the owner group reads its private experiment and result, \
+         so a refusal below is the write rule and not an unreadable row"
+    );
+
+    for (sql, id, what) in [
+        (
+            "INSERT INTO experiments (hypothesis_id, created_by, protocol) VALUES ($1, $2, 'r')",
+            w.private_hypothesis,
+            "record an experiment",
+        ),
+        (
+            "INSERT INTO experiment_results (experiment_id, data_source) \
+             VALUES ($1, 'manual') RETURNING $2::uuid",
+            x,
+            "record a result",
+        ),
+        (
+            "UPDATE experiments SET status = 'running' WHERE id = $1 AND $2::uuid IS NOT NULL",
+            x,
+            "edit an experiment",
+        ),
+        (
+            "UPDATE experiment_results SET status = 'complete' \
+             WHERE id = $1 AND $2::uuid IS NOT NULL",
+            r,
+            "edit a result",
+        ),
+    ] {
+        assert_eq!(
+            write_as(&w, &reader, sql, id, reader_agent).await,
+            Err("42501".into()),
+            "a reader of the owner group cannot {what}"
+        );
+        assert_eq!(
+            write_as(&w, &w.member, sql, id, w.author).await,
+            Ok(1),
+            "CALIBRATION: a writer of the owner group can {what}"
+        );
+    }
+}
+
 /// Two result submissions to ONE experiment at once, each as
 /// `submit_results` runs it: insert the result, then set the experiment's
 /// status, in one transaction stamped from a writer. The second waits for the
@@ -594,6 +662,21 @@ async fn the_stamp_is_the_parent_pair_and_a_row_is_never_moved(pool: PgPool) {
         .await,
         Err("42501".into()),
         "an experiment's visibility is its hypothesis's; no application session changes it"
+    );
+    // The same guard (EXP04) on the result table. The writer passes the row
+    // policy (its group owns the row), so only the guard refuses this.
+    assert_eq!(
+        write_as(
+            &w,
+            &w.member,
+            "UPDATE experiment_results SET visibility = 'public' \
+             WHERE id = $1 AND $2::uuid IS NOT NULL",
+            r,
+            w.author,
+        )
+        .await,
+        Err("42501".into()),
+        "a result's visibility is its experiment's; no application session changes it"
     );
 
     for (sql, id) in [
