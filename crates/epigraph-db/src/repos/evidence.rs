@@ -1798,6 +1798,91 @@ impl EvidenceRepository {
         Ok(rows)
     }
 
+    /// The claims whose FIGURE evidence is nearest to an image query vector,
+    /// one row per claim (its best figure), ranked by cosine similarity
+    /// (backlog c5f3bf83, `POST /api/v1/search/sketch`).
+    ///
+    /// [`Self::search_by_embedding`] restricted to `evidence_type = 'figure'`
+    /// and folded to claims: the same viewer predicate on the evidence row AND
+    /// its claim, the same `is_current` exclusion. The figure's image
+    /// (`raw_content`) is not projected; a caller that needs it reads the
+    /// evidence row.
+    ///
+    /// # Candidate pool
+    ///
+    /// The nearest `limit * FIGURE_CANDIDATES_PER_CLAIM` figure rows are
+    /// fetched, then each claim keeps its best one. Ingest attaches at most
+    /// three figures to a claim, so when no claim carries more than
+    /// [`Self::FIGURE_CANDIDATES_PER_CLAIM`] - 1 figures the k-th claim's best
+    /// figure lies inside the pool and the top `limit` claims are exact (up to
+    /// the ANN index's own approximation). A claim with more figures can push
+    /// a lower-ranked claim out of the pool, never reorder the ones returned.
+    ///
+    /// # The query vector's space
+    ///
+    /// The ranking means something only when the query and the stored figure
+    /// vectors come from the same model. A process whose text provider stored
+    /// figure vectors from their CAPTIONS (the OpenAI path in
+    /// `submit_packet`) holds no image-space vectors to compare against; this
+    /// function cannot tell, as no column records a vector's model.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, query_embedding_pgvector))]
+    pub async fn search_figure_claims_by_embedding<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        query_embedding_pgvector: &str,
+        limit: i64,
+    ) -> Result<Vec<FigureClaimSearchResult>, DbError> {
+        let sql = viewer.splice(
+            r#"
+            WITH nearest AS (
+                SELECT
+                    e.id AS evidence_id,
+                    e.claim_id,
+                    c.content,
+                    e.properties ->> 'figure_id' AS figure_id,
+                    e.properties ->> 'caption' AS caption,
+                    1 - (e.embedding <=> $1::vector) AS similarity
+                FROM evidence e
+                JOIN claims c ON c.id = e.claim_id
+                WHERE e.embedding IS NOT NULL
+                  AND e.evidence_type = 'figure'
+                  AND COALESCE(c.is_current, true) = true
+                  /* {VISIBILITY:c} */
+                  /* {VISIBILITY:e} */
+                ORDER BY e.embedding <=> $1::vector
+                LIMIT $3
+            ),
+            best AS (
+                SELECT DISTINCT ON (n.claim_id) n.*
+                FROM nearest n
+                ORDER BY n.claim_id, n.similarity DESC, n.evidence_id
+            )
+            SELECT claim_id, content, evidence_id, figure_id, caption, similarity
+            FROM best
+            ORDER BY similarity DESC, claim_id
+            LIMIT $2
+            "#,
+            4,
+        );
+        let candidates = limit.saturating_mul(Self::FIGURE_CANDIDATES_PER_CLAIM);
+        let mut q = sqlx::query_as::<_, FigureClaimSearchResult>(&sql)
+            .bind(query_embedding_pgvector)
+            .bind(limit)
+            .bind(candidates);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+
+    /// Figure rows fetched per requested claim by
+    /// [`Self::search_figure_claims_by_embedding`] (ingest attaches at most
+    /// three figures to a claim; one more keeps the pool exact for them).
+    pub const FIGURE_CANDIDATES_PER_CLAIM: i64 = 4;
+
     /// Batch create multiple evidence items in a single transaction
     ///
     /// Uses PostgreSQL multi-value INSERT for efficiency. All evidence items are
@@ -1983,6 +2068,20 @@ pub struct EvidenceSearchResult {
     /// this (viewer-filtered) repo read instead of the unfiltered inline query
     /// it used before PR-07.
     pub evidence_type: String,
+    pub similarity: f64,
+}
+
+/// One claim answered by [`EvidenceRepository::search_figure_claims_by_embedding`]:
+/// the claim, its nearest figure evidence row, and that row's similarity.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct FigureClaimSearchResult {
+    pub claim_id: Uuid,
+    pub content: String,
+    pub evidence_id: Uuid,
+    /// `properties->>'figure_id'` of the matched figure (e.g. "Fig. 2a").
+    pub figure_id: Option<String>,
+    /// `properties->>'caption'`, absent when the licence kept none.
+    pub caption: Option<String>,
     pub similarity: f64,
 }
 
