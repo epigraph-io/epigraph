@@ -3184,11 +3184,17 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // `epigraph_bypass()` or `epigraph_definer_bypass()` (the owner). Under a
     // non-member owner, or one without INSERT on the table, every write of a
     // record that declares `properties.external` (an import, a supersession
-    // of such a record) is refused 42501: fail CLOSED (loud). Its DELETE
-    // matches no row and raises nothing, so a record deleted under such an
-    // owner leaves its crosswalk rows behind (quiet). They keep the
-    // identity's key in that owner group, so once the owner is corrected a
-    // new import of it is refused 23505 until they are removed.
+    // of such a record) is refused 42501: fail CLOSED (loud). On 423's body
+    // its DELETE matched no row and raised nothing, so a record deleted (or
+    // updated to declare no identity) under such an owner left its crosswalk
+    // rows behind, holding the identity's key in that owner group. Since 429
+    // (backlog 8d65c171) the body refuses 42501 first, naming its owner,
+    // whenever row security applies to the owner and neither bypass helper
+    // admits the session, so the DELETE, the declaration-dropping UPDATE and
+    // every write fail CLOSED (loud). A BYPASSRLS non-member owner is not
+    // refused: row security never hides the rows from it, so it keeps the
+    // crosswalk correct, with more authority than intended (only this entry
+    // reports it).
     ("epigraph_sync_external_identifiers", 423),
     // 424 (backlog 510d3fe3), the attestor's read of the prompt frame stored
     // under a key it names. It reads the FORCEd `agent_prompt_blobs` through
