@@ -12,6 +12,16 @@
 //! back to a mock vector: either would rank figures against a vector from a
 //! different space and return confident nonsense.
 //!
+//! A process whose DECLARED provider does not own the stored vector columns
+//! (`AppState::may_store_embeddings` is false: Jina today) answers 503 too,
+//! before any embed call, as `routes/mcp_twins.rs::claims_space_embedding_service`
+//! does for recall. Such a process stores no evidence vector, so every figure
+//! vector it could rank was written by another provider, and its own image
+//! vector, though the same dimension, is from a different space. So in the
+//! deployments that exist today (OpenAI or Jina declared) the route answers
+//! 503; a 200 needs a provider that both embeds images and owns the stored
+//! figure vectors, which no provider is yet.
+//!
 //! # What a match means
 //!
 //! The search ranks `evidence.embedding` of `evidence_type = 'figure'` rows.
@@ -50,8 +60,10 @@ const FIGURE_VECTOR_DIM: usize = 1536;
 /// Request body.
 #[derive(Debug, Deserialize)]
 pub struct SketchSearchRequest {
-    /// The image, base64-encoded, optionally as a `data:<mime>;base64,` URI
-    /// (both are what the multimodal provider accepts).
+    /// The image, base64-encoded, optionally as a `data:<mime>;base64,` URI.
+    /// Only the base64 payload is forwarded, so the provider sees the image
+    /// under its own default media type (Jina labels a bare payload
+    /// `image/png`), not the URI's.
     pub image_base64: String,
     /// Claims to return, 1..=[`MAX_SKETCH_LIMIT`]; default
     /// [`DEFAULT_SKETCH_LIMIT`].
@@ -112,8 +124,9 @@ fn validated_payload(image: &str) -> Result<&str, ApiError> {
 /// `POST /api/v1/search/sketch`.
 ///
 /// Requires a Bearer token (it is on the protected router). Answers 400 for a
-/// bad image or limit, before any provider call; 503 when no multimodal
-/// embedding provider is configured or it fails.
+/// bad image or limit, before any provider call; 503 when the declared
+/// provider does not own the stored vectors, when no multimodal embedding
+/// provider is configured, or when it fails.
 pub async fn sketch_search(
     ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
@@ -125,6 +138,13 @@ pub async fn sketch_search(
     }
     let payload = validated_payload(&request.image_base64)?;
 
+    if !state.may_store_embeddings() {
+        return Err(ApiError::ServiceUnavailable {
+            service: "multimodal embedding: this server's embedding provider does not own the \
+                      stored figure vector space, so an image query cannot be ranked against it"
+                .to_string(),
+        });
+    }
     let Some(multimodal) = state.embedding_service().and_then(|s| s.as_multimodal()) else {
         return Err(ApiError::ServiceUnavailable {
             service: "multimodal embedding: no image-capable embedding provider is configured \

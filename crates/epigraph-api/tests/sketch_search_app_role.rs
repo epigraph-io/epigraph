@@ -22,6 +22,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
+use epigraph_api::embedding_restore::EmbeddingProviderKind;
 use epigraph_api::{create_router, ApiConfig, AppState};
 use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_embeddings::{
@@ -44,8 +45,19 @@ const SKETCH: &str = "c2tldGNoLW9mLWEtc2luZS13YXZl";
 const OTHER_IMAGE: &str = "YW4tdW5yZWxhdGVkLWJhci1jaGFydA==";
 const THIRD_IMAGE: &str = "YS10aGlyZC1maWd1cmUtaW1hZ2U=";
 
-/// `AppState` on the application role, with `service` as its embedder.
+/// `AppState` on the application role, with `service` as its embedder and no
+/// declared provider (a test-only shape: `may_store_embeddings` holds).
 async fn app(pool: &PgPool, service: Option<Arc<dyn EmbeddingService>>) -> Router {
+    app_declared(pool, service, None).await
+}
+
+/// [`app`], with `provider` declared as the server's embedding provider, as
+/// the server binary always declares it.
+async fn app_declared(
+    pool: &PgPool,
+    service: Option<Arc<dyn EmbeddingService>>,
+    provider: Option<EmbeddingProviderKind>,
+) -> Router {
     let url = database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -63,6 +75,9 @@ async fn app(pool: &PgPool, service: Option<Arc<dyn EmbeddingService>>) -> Route
     assert!(!privileged, "CALIBRATION: epigraph_app is subject to RLS");
     if let Some(s) = service {
         state = state.with_embedding_service(s);
+    }
+    if let Some(p) = provider {
+        state = state.with_embedding_provider(p);
     }
     create_router(state)
 }
@@ -272,6 +287,37 @@ async fn no_multimodal_provider_is_a_clear_503(pool: PgPool) {
             "{label}: the refusal names the missing provider: {resp}"
         );
     }
+}
+
+/// A server whose DECLARED provider does not own the stored vector columns
+/// (Jina: `may_store_embeddings` is false, so it stores no evidence vector)
+/// holds only figure vectors another provider wrote, from captions. Its own
+/// image vector is from a different space, though the dimensions agree: the
+/// route refuses instead of ranking across spaces, and pays for no embed call.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_provider_that_does_not_own_the_figure_vectors_is_a_503(pool: PgPool) {
+    let (agent, _) = seed_agent_with_group(&pool, "sketch-space").await;
+    let claim = seed_public_claim(&pool, agent, "public figure claim").await;
+    seed_embedded_evidence(&pool, claim, "figure", SKETCH, "Fig. 1").await;
+    let provider = multimodal();
+    let app = app_declared(
+        &pool,
+        Some(provider.clone()),
+        Some(EmbeddingProviderKind::Jina),
+    )
+    .await;
+
+    let (status, resp) = post(&app, &json!({ "image_base64": SKETCH }), Some(agent)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert!(
+        resp.to_string().contains("vector space"),
+        "the refusal names the space mismatch: {resp}"
+    );
+    assert_eq!(
+        provider.image_call_count(),
+        0,
+        "a refused request costs no embed call"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
