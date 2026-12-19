@@ -6403,6 +6403,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
+    // session: as `claim.rs::search_by_embedding_scoped`: the figure-evidence kNN behind the
+    // image query route (backlog c5f3bf83). The two `?.fetch_all` are `build!()` runs of the
+    // viewer-spliced `sql` (`{VISIBILITY:c}` and `{VISIBILITY:e}`, `viewer.group_bind()` bound
+    // inside the macro); the scan helpers are named by path here, hence the `vector_scan::` prefix.
+    (
+        "evidence.rs",
+        "search_figure_claims_by_embedding",
+        &[
+            "?.fetch_all",
+            "?.fetch_all",
+            "vector_scan::begin_exact_vector_scan",
+            "vector_scan::begin_iterative_hnsw",
+        ],
+    ),
     // write: the `FOR UPDATE` row lock before the `{WRITABLE}` update; it returns nothing.
     (
         "evidence.rs",
