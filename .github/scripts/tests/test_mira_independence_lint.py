@@ -9,8 +9,11 @@ Run from the repository root (the `plan` job does):
 MIRA_LINT_ROOT points the live-repository test at another checkout.
 """
 
+import contextlib
 import importlib.util
+import io
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -122,6 +125,7 @@ class InScope(unittest.TestCase):
 class Scan(unittest.TestCase):
     def tree(self, files, git=False):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         for rel, text in files.items():
             path = os.path.join(d, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -131,6 +135,11 @@ class Scan(unittest.TestCase):
             subprocess.run(["git", "-C", d, "init", "-q"], check=True)
             subprocess.run(["git", "-C", d, "add", "-A"], check=True)
         return d
+
+    def run_main(self, root):
+        # Keep the findings the script prints out of the plan job's log.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return lint.main(["lint", "--root", root])
 
     def test_a_planted_term_in_the_core_is_red(self):
         root = self.tree({
@@ -148,7 +157,7 @@ class Scan(unittest.TestCase):
                 ("migrations/300_x.sql", 1, "M1"),
             ],
         )
-        self.assertEqual(lint.main(["lint", "--root", root]), 1)
+        self.assertEqual(self.run_main(root), 1)
 
     def test_the_same_term_outside_the_core_is_green(self):
         root = self.tree({
@@ -157,7 +166,7 @@ class Scan(unittest.TestCase):
             "crates/epigraph-core/src/lib.rs": "// Mira Kestrel\n",
         })
         self.assertEqual(lint.scan(root), [])
-        self.assertEqual(lint.main(["lint", "--root", root]), 0)
+        self.assertEqual(self.run_main(root), 0)
 
     def test_a_git_tree_scans_its_tracked_files(self):
         # In a work tree the files are `git ls-files`: a tracked planted term
