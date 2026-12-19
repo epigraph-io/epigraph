@@ -652,6 +652,29 @@ impl WorkflowRepository {
         Ok(row.map(|(marker, digest)| StoredPortability { marker, digest }))
     }
 
+    /// [`Self::stored_portability`] under a row lock (`FOR UPDATE`), for the
+    /// setter to read the value its UPDATE replaces. Owner-scoped: a locking
+    /// read must pass the table's UPDATE policy as well (237's
+    /// `workflows_update_owner`), so a session that does not WRITE the row's
+    /// owner group reads `None`, takes no lock, and must be refused.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn lock_stored_portability<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<Option<StoredPortability>, DbError> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT metadata->>$2, metadata->>$3 FROM workflows WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .bind(workflow_portability::PORTABILITY_KEY)
+        .bind(workflow_portability::PORTABILITY_DIGEST_KEY)
+        .fetch_optional(executor)
+        .await?;
+        Ok(row.map(|(marker, digest)| StoredPortability { marker, digest }))
+    }
+
     /// Store (`Some((marker, wfd1))`) or clear (`None`) the portability marker
     /// of workflow `id` and the `wfd1` digest of the plan it marks (backlog
     /// 893cb6d6), touching no other `metadata` key. A `metadata` that is not a

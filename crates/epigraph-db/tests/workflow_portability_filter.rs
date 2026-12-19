@@ -18,8 +18,8 @@
 //!   under the filter.
 //! * `the_setter_touches_only_its_key`: `set_portability` stores and clears
 //!   the marker with the `wfd1` digest of its plan and leaves every other key
-//!   (the recorded submitter included); `stored_portability` reads both
-//!   back.
+//!   (the recorded submitter included); `stored_portability` and
+//!   `lock_stored_portability` read both back.
 //!
 //! # Verified to fail
 //!
@@ -383,6 +383,12 @@ async fn the_setter_touches_only_its_key(pool: PgPool) {
     };
     assert_eq!(
         WorkflowRepository::stored_portability(&pool, id)
+            .await
+            .unwrap(),
+        Some(stored.clone())
+    );
+    assert_eq!(
+        WorkflowRepository::lock_stored_portability(&pool, id)
             .await
             .unwrap(),
         Some(stored)

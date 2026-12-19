@@ -1907,8 +1907,9 @@ The tools apply it as follows:
 **Who may set it.** The owning team. The caller must pass the workflow
 authority gate every workflow edit passes (`require_workflow_authority`). The
 UPDATE itself is owner-scoped by migration 237's `workflows_update_owner`, so
-only a writer of the row's owner group matches the row. A caller the gate
-admits on another arm (the submitter, its operator or delegate, or the
+only a writer of the row's owner group matches the row; so is the locking
+read of the value it replaces, taken after the gate. A caller the gate admits
+on another arm (the submitter, its operator or delegate, or the
 audited admin) who does not write that group is refused with nothing written.
 A workflow the caller cannot read is answered as not found. Every admitted
 write records its arm and the before and after markers on the same

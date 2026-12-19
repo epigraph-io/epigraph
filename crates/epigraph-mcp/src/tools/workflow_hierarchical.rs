@@ -443,7 +443,9 @@ pub async fn list_workflows(
 /// for a writer of the row's owner group. A caller the gate admits on another
 /// arm (the submitter, its operator or delegate, the admin) who does not write
 /// that group matches no row and is refused with nothing written, rather than
-/// told a marker was stored.
+/// told a marker was stored. The value it replaces is read under the row lock
+/// after the gate (also owner-scoped), so the audit row's
+/// `portability_before` is the value this UPDATE replaced.
 ///
 /// A marker is stored with the `wfd1` digest of the frozen plan it marks, as
 /// the caller reads it on this transaction, and counts for a run only while
@@ -478,7 +480,9 @@ pub async fn set_workflow_portability(
 
     let missing = move || not_found(workflow_id);
     let missing_answer: &(dyn Fn() -> McpError + Send + Sync) = &missing;
-    let before = epigraph_db::WorkflowRepository::stored_portability(&mut *tx, workflow_id)
+    // Read before the gate only to answer a row the caller cannot read as
+    // not found; the value the write replaces is read under the lock below.
+    epigraph_db::WorkflowRepository::stored_portability(&mut *tx, workflow_id)
         .await
         .map_err(internal_error)?
         .ok_or_else(missing)?;
@@ -499,6 +503,12 @@ pub async fn set_workflow_portability(
              set its portability. Nothing was written."
         ))
     };
+    // After the gate: the locking read is owner-scoped (237), so a caller
+    // that does not write the owner group reads nothing and takes no lock.
+    let before = epigraph_db::WorkflowRepository::lock_stored_portability(&mut *tx, workflow_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_owner)?;
     let digest = match marker.as_ref() {
         None => None,
         Some(_) => Some(

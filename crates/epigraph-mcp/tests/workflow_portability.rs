@@ -6,9 +6,10 @@
 //!
 //! * `the_owning_team_sets_the_marker`: a writer of the owner group stores
 //!   (with the `wfd1` of the plan it marks), replaces and clears it (other
-//!   metadata keys kept; one provenance row per write); a malformed marker
-//!   and an unknown id are refused; a caller with no authority over the
-//!   workflow is refused with nothing written; and the
+//!   metadata keys kept; one provenance row per write, whose before value is
+//!   the one replaced); a malformed marker and an unknown id are refused; a
+//!   caller with no authority over the workflow is refused with nothing
+//!   written; and the
 //!   recorded SUBMITTER of a row owned by a group it does not write (admitted
 //!   by the gate's submitter arm) is refused with nothing written instead of
 //!   being told a marker was stored.
@@ -216,6 +217,28 @@ async fn the_owning_team_sets_the_marker(pool: PgPool) {
     assert!(md.get("portability").is_none(), "{md}");
     assert!(md.get("portability_wfd1").is_none(), "{md}");
     assert_eq!(caller_writes(&pool, wf).await, 3, "one provenance row each");
+    // The audit row's before value is the one its UPDATE replaced.
+    let last: serde_json::Value = sqlx::query_scalar(
+        "SELECT details FROM security_events \
+          WHERE event_type = 'workflows.caller_write' AND details->>'workflow_id' = $1::text \
+          ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(wf)
+    .fetch_one(&pool)
+    .await
+    .expect("the last provenance row");
+    assert_eq!(last["write"]["portability_before"], "host:x", "{last}");
+    assert_eq!(
+        last["write"]["portability_after"],
+        serde_json::Value::Null,
+        "{last}"
+    );
+    assert!(
+        last["write"]["portability_wfd1_before"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("wfd1:")),
+        "{last}"
+    );
 
     for bad in ["host-bound", "Portable", "host:", "anything"] {
         let err = set(&server, &owner_view, &owner_auth, wf, Some(bad))
