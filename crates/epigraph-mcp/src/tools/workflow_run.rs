@@ -50,7 +50,8 @@ fn run_target(params: &StartWorkflowRunParams) -> Result<RunTarget<'_>, McpError
 /// step refuses.
 ///
 /// # Errors
-/// `invalid_params` for a malformed or ambiguous target, a caller with no
+/// `invalid_params` for a malformed or ambiguous target, a malformed
+/// portability filter or a generation it does not admit, a caller with no
 /// principal (a run belongs to its starter), a lineage with no live
 /// generation the caller reads, and a plan that is not found (exactly
 /// `get_workflow_plan`'s answer); `internal_error` for a server with no
@@ -61,6 +62,8 @@ pub async fn start_workflow_run(
     params: StartWorkflowRunParams,
 ) -> Result<CallToolResult, McpError> {
     let target = run_target(&params)?;
+    let portability =
+        crate::tools::workflow_hierarchical::parse_portability(params.portability.as_deref())?;
     let principal = viewer.principal().ok_or_else(|| {
         invalid_params(
             "start_workflow_run needs an authenticated caller: a run belongs to the principal \
@@ -91,6 +94,24 @@ pub async fn start_workflow_run(
         }
     };
     let not_found = || invalid_params(format!("workflow plan {workflow_id} not found"));
+    // The portability filter (backlog 893cb6d6) tests the generation the run
+    // would lock, on the run's own transaction; a live head that fails it is
+    // refused, never swapped for an older generation that passes.
+    let stored = epigraph_db::WorkflowRepository::stored_portability(&mut *tx, workflow_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
+    if let Some(filter) = portability.as_ref() {
+        if !filter.admits_stored(stored.as_deref()) {
+            let marked = epigraph_db::PortabilityMarker::of_stored(stored.as_deref())
+                .map_or_else(|| "unmarked (host-bound)".to_string(), |m| m.as_stored());
+            return Err(invalid_params(format!(
+                "workflow {workflow_id} is {marked}, which the portability filter {:?} does not \
+                 admit; no run was started",
+                filter.as_sql_arg()
+            )));
+        }
+    }
     let plan = epigraph_ingest_executor::workflow_plan::frozen_plan(&mut tx, viewer, workflow_id)
         .await
         .map_err(internal_error)?
@@ -113,6 +134,8 @@ pub async fn start_workflow_run(
         "canonical_name": run.canonical_name,
         "generation": run.generation,
         "wfd1": run.wfd1,
+        "portability": epigraph_db::PortabilityMarker::of_stored(stored.as_deref())
+            .map(|m| m.as_stored()),
         "plan": plan,
     });
     Ok(CallToolResult::success(vec![ContentBlock::text(

@@ -390,6 +390,7 @@ async fn find_hierarchical(
         server,
         viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: query.to_string(),
             limit: None,
             resolve_to_latest: None,
@@ -411,6 +412,7 @@ async fn find_flat_and_hierarchical(
         server,
         viewer,
         FindWorkflowParams {
+            portability: None,
             goal: goal.to_string(),
             min_truth: None,
             limit: None,

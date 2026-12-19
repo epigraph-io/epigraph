@@ -61,6 +61,7 @@ async fn find_workflow_labels_promotable_as_self_reported(pool: PgPool) {
         &server,
         &viewer,
         epigraph_mcp::types::FindWorkflowParams {
+            portability: None,
             goal: phrase.clone(),
             limit: Some(10),
             min_truth: Some(0.0),

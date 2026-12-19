@@ -2429,6 +2429,7 @@ async fn over_mcp_a_declared_generation_is_found_only_by_its_group(pool: PgPool)
                 server,
                 &viewer,
                 epigraph_mcp::types::FindWorkflowHierarchicalParams {
+                    portability: None,
                     query: name.to_string(),
                     limit: Some(50),
                     resolve_to_latest: None,
@@ -3193,6 +3194,7 @@ async fn over_mcp_the_hierarchical_embedding_path_finds_a_declared_generation_on
                 server,
                 &viewer,
                 epigraph_mcp::types::FindWorkflowHierarchicalParams {
+                    portability: None,
                     query: name.to_string(),
                     limit: Some(50),
                     resolve_to_latest: Some(resolve_to_latest),

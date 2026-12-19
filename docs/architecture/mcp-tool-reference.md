@@ -1839,6 +1839,63 @@ Not found when no such workflow exists or when you can see none of its
 executes edges (e.g. a plan whose items are all private to a group you are not
 in; a mixed public/private plan reads with gaps).
 
+## set_workflow_portability
+
+Marks one hierarchical workflow generation as portable or host-bound, so an
+agent harness outside the host product finds only the workflows it can run
+(backlog 893cb6d6).
+
+**The marker.** It is stored in the `workflows` row's `metadata` under
+`portability`:
+
+| Stored value | Meaning |
+|---|---|
+| `"portable"` | the owning team says the generation runs in any agent harness: its steps name no host container path, chat tool or host-only tool |
+| `"host:<name>"` | it needs host `<name>` (1-64 lowercase letters, digits, `.`, `_` or `-`) |
+| absent, or any other value | unmarked: host-bound |
+
+`portability: null` clears the marker. The key is per generation. A new
+generation carries only the metadata its own ingest supplies, so it is
+host-bound until it is marked (its steps may have changed). An ingest whose
+metadata carries the key stores it as given (only a well-formed value
+counts), and that ingest already needs authority over the lineage.
+
+**The filter.** `find_workflow`, `find_workflow_hierarchical`,
+`list_workflows` and `start_workflow_run` take an optional `portability`
+filter, and every reader applies the same rule (in SQL
+`workflow_portability::portability_predicate`, in Rust
+`PortabilityFilter::admits`):
+
+- `"portable"`: rows stored as exactly `"portable"`.
+- `"host:<name>"`: rows stored as exactly that text.
+- `"host-bound"`: every row NOT stored as `"portable"`, unmarked rows included.
+
+The tools apply it as follows:
+
+- A flat workflow claim has no marker, so it is host-bound. `"portable"` and
+  `"host:<name>"` skip the flat legs of `find_workflow` and `list_workflows`.
+- `find_workflow_hierarchical` filters the matched rows in SQL, before the
+  limit. With `resolve_to_latest` it reads the true lineage head first, then
+  drops a head the filter does not admit, so the rows it keeps still say
+  whether they are the head.
+- `list_workflows` tests each lineage on its live generation (the one
+  `start_workflow_run` locks by `canonical_name`), or on the head when no
+  generation is live.
+- `start_workflow_run` refuses, writing nothing, when the generation it would
+  lock does not pass. By `canonical_name` it tests the live head and never
+  substitutes an older generation.
+
+**Who may set it.** The owning team. The caller must pass the workflow
+authority gate every workflow edit passes (`require_workflow_authority`). The
+UPDATE itself is owner-scoped by migration 237's `workflows_update_owner`, so
+only a writer of the row's owner group matches the row. A caller the gate
+admits on another arm (the submitter, its operator or delegate, or the
+audited admin) who does not write that group is refused with nothing written.
+A workflow the caller cannot read is answered as not found. Every admitted
+write records its arm and the before and after markers on the same
+transaction (`workflows.caller_write`, or `workflows.admin_write` for the
+admin arm).
+
 ## verify_claim
 
 **Before the 2026-12-05 trim.** The served description now carries the
