@@ -90,6 +90,9 @@ class InScope(unittest.TestCase):
             ".sqlx/query-abc.json",
             "Cargo.toml",
             "Cargo.lock",
+            # epigraph-engine embeds it with include_str!: the kernel's
+            # evidence-type and methodology vocabulary ships in the binary.
+            "calibration.toml",
         ):
             self.assertTrue(lint.in_scope(rel), rel)
 
@@ -128,10 +131,16 @@ class Scan(unittest.TestCase):
             "crates/epigraph-core/src/lib.rs": "pub fn f() {}\n// mira:Claim\n",
             "migrations/300_x.sql": "-- https://purl.org/mira-science/\n",
             "Cargo.toml": "[dependencies]\nmira-bridge = \"0.1\"\n",
+            "calibration.toml": "[evidence_type_weights]\n\"mira:Evidence\" = 0.8\n",
         })
         self.assertEqual(
             [(rel, n, cls) for rel, n, cls, _ in lint.scan(root)],
-            [("Cargo.toml", 2, "M4"), ("crates/epigraph-core/src/lib.rs", 2, "M2"), ("migrations/300_x.sql", 1, "M1")],
+            [
+                ("Cargo.toml", 2, "M4"),
+                ("calibration.toml", 2, "M2"),
+                ("crates/epigraph-core/src/lib.rs", 2, "M2"),
+                ("migrations/300_x.sql", 1, "M1"),
+            ],
         )
         self.assertEqual(lint.main(["lint", "--root", root]), 1)
 

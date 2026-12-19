@@ -25,8 +25,10 @@ M2 does not (a CURIE prefix is case-sensitive, and "MIRA:" in prose is not one).
 
 Scanned (the shipped core): crates/ (the kernel, the API, the MCP server, the
 CLI, the jobs), migrations/, tests/engine-integration/ (a workspace member),
-.sqlx/ (the query cache built from crates/), and the root Cargo.toml and
-Cargo.lock, where a dependency on the adapter would appear. Not scanned: the
+.sqlx/ (the query cache built from crates/), the root Cargo.toml and
+Cargo.lock, where a dependency on the adapter would appear, and the root
+calibration.toml, the evidence-type and methodology vocabulary that
+epigraph-engine embeds with include_str! and so ships. Not scanned: the
 docs and CLAUDE.md, which state the rule; .github/, which holds this lint and
 its fixtures; experiments/, scripts/, services/ and the other tests/ trees,
 which are not the core.
@@ -51,7 +53,8 @@ PATTERNS = (
 )
 
 SCOPE_PREFIXES = ("crates/", "migrations/", "tests/engine-integration/", ".sqlx/")
-SCOPE_FILES = {"Cargo.toml", "Cargo.lock"}
+# calibration.toml: epigraph-engine embeds it with include_str! (calibration.rs).
+SCOPE_FILES = {"Cargo.toml", "Cargo.lock", "calibration.toml"}
 WALK_SKIP_DIRS = {".git", "target", "node_modules", ".claude"}
 
 
