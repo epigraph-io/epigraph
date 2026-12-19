@@ -408,8 +408,8 @@ async fn a_personal_group_answers_only_the_caller(pool: PgPool) {
     );
     let theirs = roster_as(&pool, &scoped, agent, personal).await;
     assert!(
-        theirs.iter().all(|r| r.0 == agent),
-        "the agent reads at most its own row: {theirs:?}"
+        !theirs.is_empty() && theirs.iter().all(|r| r.0 == agent),
+        "the agent reads its own row and only that: {theirs:?}"
     );
     let n: i64 = fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
         let n: i64 =
