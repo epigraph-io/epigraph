@@ -249,6 +249,79 @@ async fn experiments_and_results_follow_their_hypothesis(pool: PgPool) {
     );
 }
 
+/// The author publicizing its group hypothesis through the real definer, on
+/// the application role under its own stamp: the follow re-stamps the
+/// experiment and result (the row guard admits the follow's frame, not the
+/// app session), so a non-member reads both afterwards.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_app_publicize_of_the_hypothesis_takes_its_experiments_with_it(pool: PgPool) {
+    let w = world(&pool).await;
+    seeded_experiment(&pool, w.private_hypothesis, w.author, "a run").await;
+    assert_eq!(read_as(&w, &w.stranger).await, both(&[]), "private before");
+
+    let v = Viewer::resolve(&pool, w.author)
+        .await
+        .expect("author viewer");
+    let groups = csv(v.group_bind().expect("scoped viewer"));
+    let writable = csv(v.writable_groups());
+    let principal = w.author.to_string();
+    let claims = vec![w.private_hypothesis];
+    let out: Vec<(Uuid, String)> = fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        sqlx::query(
+            "SELECT set_config('epigraph.group_ids', $1, false), \
+                    set_config('epigraph.writable_group_ids', $2, false), \
+                    set_config('epigraph.principal_id', $3, false)",
+        )
+        .bind(&groups)
+        .bind(&writable)
+        .bind(&principal)
+        .execute(&mut *conn)
+        .await
+        .expect("stamp the author");
+        let out = sqlx::query_as(
+            "SELECT claim_id, outcome FROM public.epigraph_publicize_claims($1, 'open it up')",
+        )
+        .bind(&claims)
+        .fetch_all(&mut *conn)
+        .await
+        .expect("publicize on the app role (no EXP04 from the follow)");
+        (conn, out)
+    })
+    .await;
+    assert_eq!(
+        out,
+        vec![(w.private_hypothesis, "publicized".to_string())],
+        "the author publicizes its own group hypothesis"
+    );
+
+    assert_eq!(
+        read_as(&w, &w.stranger).await,
+        both(&["a run"]),
+        "an app-initiated publicize carries the experiment and its result to public"
+    );
+    let pairs: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT visibility, owner_group_id FROM experiments \
+         UNION ALL SELECT visibility, owner_group_id FROM experiment_results",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read pairs");
+    assert_eq!(pairs.len(), 2, "{pairs:?}");
+    assert!(
+        pairs
+            .iter()
+            .all(|(vis, g)| vis == "public" && *g == w.group),
+        "{pairs:?}"
+    );
+}
+
+fn csv(ids: &[Uuid]) -> String {
+    ids.iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_session_writes_an_experiment_only_into_a_group_it_writes(pool: PgPool) {
     let w = world(&pool).await;
