@@ -42,9 +42,17 @@
 --      `experiments_inherit_tenancy` copies the hypothesis claim's pair, and
 --      `experiment_results_inherit_tenancy` the experiment's, over any
 --      declaration (070 arm (c)). A missing parent is 23503. Each locks its
---      parent `FOR SHARE` (114 section 2(e)): a row inserted while its parent
---      is being re-tenanted either waits and takes the new pair, or commits
---      first and is re-stamped by item 4.
+--      parent (114 section 2(e)): a row inserted while its parent is being
+--      re-tenanted either waits and takes the new pair, or commits first and
+--      is re-stamped by item 4. The experiment stamp locks the claim
+--      `FOR SHARE`. The result stamp locks the experiment
+--      `FOR NO KEY UPDATE`, because a result submission then UPDATEs that
+--      experiment's status in the same transaction: under `FOR SHARE` two
+--      concurrent submissions to one experiment each held a share lock the
+--      other's UPDATE waited on (40P01, measured). `FOR NO KEY UPDATE`
+--      conflicts with itself and with the follow's UPDATE but not with the
+--      foreign-key checks, so the second submission waits for the first
+--      (227's and 420's choice for the same shape).
 --   4. The follows (AFTER UPDATE OF the pair, WHEN it is DISTINCT, 240's
 --      shape): `claims_experiments_inherit_tenancy` re-stamps a claim's
 --      experiments, and `experiments_experiment_results_inherit_tenancy` an
@@ -340,6 +348,8 @@ CREATE TRIGGER experiments_inherit_tenancy
     FOR EACH ROW EXECUTE FUNCTION public.epigraph_experiment_inherit_tenancy();
 
 -- The result stamp: the experiment's pair (already its hypothesis's).
+-- FOR NO KEY UPDATE, not FOR SHARE: the submitting transaction UPDATEs this
+-- experiment next (section 1, item 3).
 CREATE OR REPLACE FUNCTION public.epigraph_experiment_result_inherit_tenancy()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
@@ -348,7 +358,7 @@ DECLARE g uuid; v character varying(16);
 BEGIN
     SELECT x.owner_group_id, x.visibility INTO g, v
       FROM public.experiments x WHERE x.id = NEW.experiment_id
-       FOR SHARE;
+       FOR NO KEY UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'epigraph tenancy: experiment_results.experiment_id=% names no '
                         'experiment', NEW.experiment_id

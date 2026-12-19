@@ -391,6 +391,109 @@ async fn a_session_writes_an_experiment_only_into_a_group_it_writes(pool: PgPool
     }
 }
 
+/// Two result submissions to ONE experiment at once, each as
+/// `submit_results` runs it: insert the result, then set the experiment's
+/// status, in one transaction stamped from a writer. The second waits for the
+/// first and both commit.
+///
+/// Verified to fail: with the result stamp's parent lock back to `FOR SHARE`,
+/// each transaction holds a share lock on the experiment that the other's
+/// status UPDATE waits on, and one is aborted with 40P01.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_result_submissions_to_one_experiment_queue_and_do_not_deadlock(pool: PgPool) {
+    use epigraph_db::{ExperimentRepository, ExperimentResultRepository};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let w = world(&pool).await;
+    let (x, _) = seeded_experiment(&pool, w.private_hypothesis, w.author, "queued").await;
+    let raw = serde_json::json!([1.0]);
+
+    let mut a = w.scoped.begin_as(&w.member).await.expect("A's stamped tx");
+    sqlx::query("SET LOCAL lock_timeout = '30s'")
+        .execute(&mut *a)
+        .await
+        .expect("A lock_timeout");
+    ExperimentResultRepository::create(&mut *a, x, "manual", &raw, 1)
+        .await
+        .expect("A: the first result");
+
+    let mut b = w.scoped.begin_as(&w.member).await.expect("B's stamped tx");
+    sqlx::query("SET LOCAL lock_timeout = '30s'")
+        .execute(&mut *b)
+        .await
+        .expect("B lock_timeout");
+    let b_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *b)
+        .await
+        .expect("B's pid");
+
+    let b_done = AtomicBool::new(false);
+    let (raw_ref, done_ref, pool_ref) = (&raw, &b_done, &pool);
+    let second = async move {
+        let out = async {
+            ExperimentResultRepository::create(&mut *b, x, "manual", raw_ref, 1).await?;
+            ExperimentRepository::update_status(&mut *b, x, "collecting").await?;
+            b.commit().await
+        }
+        .await
+        .map_err(|e| e.to_string());
+        done_ref.store(true, Ordering::SeqCst);
+        out
+    };
+    let first = async move {
+        // B either queues behind A's lock (at its insert, or at its status
+        // UPDATE) or has finished; A goes on only once B is in one of those.
+        let mut waited = false;
+        for _ in 0..500 {
+            if done_ref.load(Ordering::SeqCst) {
+                break;
+            }
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                 WHERE pid = $1 AND wait_event_type = 'Lock')",
+            )
+            .bind(b_pid)
+            .fetch_one(pool_ref)
+            .await
+            .expect("read pg_stat_activity");
+            if blocked {
+                waited = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let out = async {
+            ExperimentRepository::update_status(&mut *a, x, "collecting").await?;
+            a.commit().await
+        }
+        .await
+        .map_err(|e| e.to_string());
+        (waited, out)
+    };
+    let ((waited, first), second) =
+        tokio::time::timeout(std::time::Duration::from_secs(90), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("the two submissions finish (no hang)");
+    assert!(
+        waited,
+        "CALIBRATION: the second submission waited on the first's lock"
+    );
+    assert!(
+        first.is_ok() && second.is_ok(),
+        "both submissions commit, neither is a deadlock victim: first {first:?}, \
+         second {second:?}"
+    );
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM experiment_results WHERE experiment_id = $1")
+            .bind(x)
+            .fetch_one(&pool)
+            .await
+            .expect("count results");
+    assert_eq!(n, 3, "the seeded result and both submitted ones");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_edge_onto_a_group_experiment_is_a_group_edge(pool: PgPool) {
     let w = world(&pool).await;
