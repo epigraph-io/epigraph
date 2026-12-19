@@ -3275,7 +3275,8 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
     trigger does not re-meet them.
   - An edge whose other end is a NODE with its own tenancy (the `NODE-TYPES`
     line lists them; at head a workflow, frame, context, perspective,
-    community or reasoning trace) is met with the node's own tuple. The
+    community, reasoning trace, experiment or experiment result) is met with
+    the node's own tuple. The
     trigger and `epigraph_node_tenancy` count such a node as public, so left
     alone an `executes` edge from a source-private workflow would go to the
     target alone: source-only members would lose it, and target-only members
@@ -3288,7 +3289,10 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
     trace, so the batch that moves the trace re-meets it whichever batch
     moves its other end, and an edge from a claim outside the run to a moving
     trace takes the exact meet as well (co-owned, `CO-OWNED-EDGE`; a public
-    one holds the claim, `public-row`).
+    one holds the claim, `public-row`). An experiment of a moving hypothesis
+    and its result (migration 426) follow it the same way: edges onto them,
+    the result-to-experiment edge included, are re-met by the batch that
+    moves the hypothesis, and the reversal restores them with it.
     A later act that re-tenants the claim again (another regroup, a
     restriction, the privatization pipeline's re-meet) puts such an edge back
     on the trigger's meet.
