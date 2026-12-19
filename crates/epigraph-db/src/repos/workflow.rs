@@ -1712,8 +1712,16 @@ impl WorkflowRepository {
     /// A step after a hole whose plan slot is one the caller is shown ANOTHER
     /// step at stays unresolved (backlog a1474e22: the plan `a, x, b, c` with
     /// `x` hidden, shown `a, b, c`; index 2 is `b` in the plan, `c` on
-    /// screen). A resolved slot past a hole tells the caller that the hole is
-    /// a step, which `get_workflow_plan`'s `hidden_count` already counts.
+    /// screen).
+    ///
+    /// What a resolved slot past a hole discloses: the plan slot of a step the
+    /// caller reads, so HOW MANY hidden steps come before it (a caller can
+    /// probe it one report row per index). `get_workflow_plan`'s
+    /// `hidden_count` counts hidden targets of every level in one total, and a
+    /// visible ordinal already bounds the hidden items before it; for a step
+    /// with no ordinal (an `add_step` append, or a step after a hidden
+    /// unindexed chain member: index 3 is `c` in the plan above) the count is
+    /// new to the caller. No hidden claim id, content or tenancy is disclosed.
     ///
     /// On each order's edges (the whole plan's, and the viewer's), a step's
     /// position is provable when (`provable_plan_steps`):
