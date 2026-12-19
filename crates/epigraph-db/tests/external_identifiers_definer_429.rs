@@ -20,7 +20,9 @@
 //! * CONTROLS: from the same session, the head owner (`epigraph_maintenance`),
 //!   a superuser owner (423's path when the maintenance role is absent) and a
 //!   BYPASSRLS owner that is no maintenance member (row security inactive for
-//!   both) still clear the rows;
+//!   both) still clear the rows; and under the non-member owner, a
+//!   maintenance session (which the crosswalk's write policy admits through
+//!   `session_user`) is not refused and clears them too;
 //! * 429's precondition refuses a body it was not written from (55000), and
 //!   `docs/runbooks/429-undo.sql` restores 423's body, is idempotent and
 //!   refuses a later re-statement.
@@ -212,6 +214,51 @@ async fn a_non_member_owner_refuses_instead_of_leaving_crosswalk_rows(pool: PgPo
             "{what}: the refused statement left the crosswalk as it was"
         );
     }
+
+    // CONTROL, same non-member owner: a MAINTENANCE session is admitted by
+    // the crosswalk's write policy (`epigraph_bypass()` asks `session_user`),
+    // so the trigger's DELETE really clears the rows and the guard must not
+    // refuse it. Pins the guard's `epigraph_bypass()` arm: without it, this
+    // correct delete is refused 42501.
+    let maint_session = format!("{session}_m");
+    exec(
+        &mut tx,
+        &format!(
+            "CREATE ROLE {maint_session} NOLOGIN NOSUPERUSER BYPASSRLS INHERIT \
+             IN ROLE epigraph_maintenance, epigraph_app"
+        ),
+    )
+    .await;
+    exec(&mut tx, "SAVEPOINT mnt").await;
+    exec(
+        &mut tx,
+        &format!("SET SESSION AUTHORIZATION {maint_session}"),
+    )
+    .await;
+    let deleted = sqlx::query("DELETE FROM papers WHERE id = $1")
+        .bind(paper)
+        .execute(&mut *tx)
+        .await
+        .unwrap_or_else(|e| {
+            panic!("a maintenance session under a non-member owner is admitted: {e}")
+        });
+    exec(&mut tx, "RESET SESSION AUTHORIZATION").await;
+    assert_eq!(
+        deleted.rows_affected(),
+        1,
+        "maintenance session: the paper went"
+    );
+    assert_eq!(
+        crosswalk_rows(&mut tx, paper).await,
+        0,
+        "maintenance session: its crosswalk row went with it"
+    );
+    exec(&mut tx, "ROLLBACK TO SAVEPOINT mnt").await;
+    assert_eq!(
+        crosswalk_rows(&mut tx, paper).await,
+        1,
+        "CALIBRATION: rolled back for the controls below"
+    );
 
     // CONTROLS, from the same non-maintenance session: the head owner, a
     // superuser owner, and a BYPASSRLS owner that is no maintenance member
