@@ -154,6 +154,69 @@ async fn a_live_member_reads_direct_and_role_derived_members(pool: PgPool) {
     }
 }
 
+/// Each entry carries the name and kind the CALLER's own card read shows
+/// (migration 309's rule, on the caller's stamped connection): the admin reads
+/// its own name and `human` kind (self); a teammate's name is shown by 309's
+/// team arm, but its human evidence is withheld (kind `unknown`), because the
+/// caller is neither that human nor privileged. A card resolved on a
+/// privileged or bypass connection would show the teammate as `human`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_entry_shows_the_name_and_kind_the_callers_card_shows(pool: PgPool) {
+    let t = team(&pool).await;
+    // Profiles as provisioning writes them since 311 ('group', no consent),
+    // so a name shows by the team arm, not by the person's opt-in.
+    for (id, name) in [
+        (t.owner, "Synthetic Owner Name"),
+        (t.writer, "Synthetic Writer Name"),
+    ] {
+        sqlx::query(
+            "UPDATE agents SET display_name = $2, profile_visibility = 'group', \
+                    profile_public_consented_at = NULL WHERE id = $1",
+        )
+        .bind(id)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .expect("name the fixture human");
+    }
+
+    let (status, body) = get_members(&pool, &t.group.to_string(), t.owner, &["groups:read"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = |id: Uuid| {
+        body["members"]
+            .as_array()
+            .expect("members")
+            .iter()
+            .find(|m| m["agent_id"] == id.to_string())
+            .unwrap_or_else(|| panic!("{id} listed in {body}"))
+            .clone()
+    };
+    let own = entry(t.owner);
+    assert_eq!(own["display_name"], "Synthetic Owner Name", "self: {own}");
+    assert_eq!(
+        own["kind"], "human",
+        "self sees its own human evidence: {own}"
+    );
+    let writer = entry(t.writer);
+    assert_eq!(
+        writer["display_name"], "Synthetic Writer Name",
+        "a teammate is named by 309's team arm: {writer}"
+    );
+    assert_eq!(
+        writer["kind"], "unknown",
+        "a teammate's human evidence is withheld from a non-privileged caller: {writer}"
+    );
+    for m in body["members"].as_array().expect("members") {
+        let since = m["since"]
+            .as_str()
+            .unwrap_or_else(|| panic!("since in {m}"));
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(since).is_ok(),
+            "since is a timestamp: {m}"
+        );
+    }
+}
+
 /// A stranger, the lapsed member and an id that names no group get the same
 /// 403 with the same body, so the route discloses neither membership nor
 /// existence. A token without `groups:read` is refused before any read.
