@@ -94,17 +94,37 @@ pub async fn start_workflow_run(
         }
     };
     let not_found = || invalid_params(format!("workflow plan {workflow_id} not found"));
-    // The portability filter (backlog 893cb6d6) tests the generation the run
-    // would lock, on the run's own transaction; a live head that fails it is
-    // refused, never swapped for an older generation that passes.
     let stored = epigraph_db::WorkflowRepository::stored_portability(&mut *tx, workflow_id)
         .await
         .map_err(internal_error)?
         .ok_or_else(not_found)?;
+    let plan = epigraph_ingest_executor::workflow_plan::frozen_plan(&mut tx, viewer, workflow_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
+    // The portability filter (backlog 893cb6d6) tests the generation the run
+    // would lock, on the run's own transaction; a live head that fails it is
+    // refused, never swapped for an older generation that passes. The marker
+    // counts only for the plan it was set on: while the `wfd1` stored with it
+    // equals this plan's digest. A plan edited in place since (add_step,
+    // delete_step, a re-pointing cascade) is unmarked until marked again.
+    let digest = plan.digest_echo.as_deref();
+    let effective = stored.effective(digest);
     if let Some(filter) = portability.as_ref() {
-        if !filter.admits_stored(stored.as_deref()) {
-            let marked = epigraph_db::PortabilityMarker::of_stored(stored.as_deref())
-                .map_or_else(|| "unmarked (host-bound)".to_string(), |m| m.as_stored());
+        if !filter.admits_stored(effective) {
+            let marked = if stored.is_stale(digest) {
+                format!(
+                    "unmarked (host-bound): its {:?} marker does not match the plan you would \
+                     lock (the plan was edited after it was marked, is not wholly readable to \
+                     you, or the marker was stored without a plan digest; this plan's wfd1: \
+                     {}), so the owning team must mark it again",
+                    stored.marker.as_deref().unwrap_or_default(),
+                    digest.unwrap_or("absent")
+                )
+            } else {
+                epigraph_db::PortabilityMarker::of_stored(effective)
+                    .map_or_else(|| "unmarked (host-bound)".to_string(), |m| m.as_stored())
+            };
             return Err(invalid_params(format!(
                 "workflow {workflow_id} is {marked}, which the portability filter {:?} does not \
                  admit; no run was started",
@@ -112,10 +132,6 @@ pub async fn start_workflow_run(
             )));
         }
     }
-    let plan = epigraph_ingest_executor::workflow_plan::frozen_plan(&mut tx, viewer, workflow_id)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(not_found)?;
     let run = epigraph_db::WorkflowRunRepository::start(
         &mut tx,
         viewer,
@@ -134,7 +150,7 @@ pub async fn start_workflow_run(
         "canonical_name": run.canonical_name,
         "generation": run.generation,
         "wfd1": run.wfd1,
-        "portability": epigraph_db::PortabilityMarker::of_stored(stored.as_deref())
+        "portability": epigraph_db::PortabilityMarker::of_stored(effective)
             .map(|m| m.as_stored()),
         "plan": plan,
     });

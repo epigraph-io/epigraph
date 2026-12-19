@@ -1424,7 +1424,7 @@ pub struct StartWorkflowRunParams {
     pub canonical_name: Option<String>,
 
     #[schemars(
-        description = "Refuse to start, writing nothing, unless the generation to lock passes this portability filter (\"portable\", \"host:<name>\" or \"host-bound\"; unmarked counts as host-bound). With canonical_name the live head is tested; an older generation is never substituted."
+        description = "Refuse to start, writing nothing, unless the generation to lock passes this portability filter (\"portable\", \"host:<name>\" or \"host-bound\"; unmarked counts as host-bound). With canonical_name the live head is tested; an older generation is never substituted. A marker counts only while this plan has the wfd1 it was set on; a plan edited since is unmarked."
     )]
     #[serde(default)]
     pub portability: Option<String>,
@@ -1438,7 +1438,7 @@ pub struct SetWorkflowPortabilityParams {
     pub workflow_id: String,
 
     #[schemars(
-        description = "\"portable\" (runs in any agent harness: its steps name no host container path, chat tool or host-only tool) or \"host:<name>\" (needs that host), or null to clear the marker (unmarked is host-bound)."
+        description = "\"portable\" (runs in any agent harness: its steps name no host container path, chat tool or host-only tool) or \"host:<name>\" (needs that host), or null to clear the marker (unmarked is host-bound). A marker is bound to the plan's current wfd1."
     )]
     #[serde(default)]
     pub portability: Option<String>,

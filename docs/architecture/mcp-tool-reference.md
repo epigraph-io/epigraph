@@ -1854,11 +1854,25 @@ agent harness outside the host product finds only the workflows it can run
 | `"host:<name>"` | it needs host `<name>` (1-64 lowercase letters, digits, `.`, `_` or `-`) |
 | absent, or any other value | unmarked: host-bound |
 
-`portability: null` clears the marker. The key is per generation. A new
-generation carries only the metadata its own ingest supplies, so it is
-host-bound until it is marked (its steps may have changed). An ingest whose
-metadata carries the key stores it as given (only a well-formed value
-counts), and that ingest already needs authority over the lineage.
+`portability: null` clears the marker (and its digest). A new generation
+carries only the metadata its own ingest supplies, so it is host-bound until
+it is marked.
+
+**Bound to the plan.** A generation's plan can change in place after it is
+marked: `add_step` and `delete_step` edit the head generation's `executes`
+edges, and a supersede, dedup or merge cascade can re-point one onto another
+claim. Whoever makes that edit may not be able to clear the marker (the
+UPDATE is owner-scoped), so the marker is bound to the plan instead. The
+setter stores, beside it, the `wfd1` digest of the frozen plan as the caller
+reads it (`portability_wfd1`, as `get_workflow_plan`'s `digest_echo`
+computes it), and refuses to mark a plan that has no digest (an item the
+caller cannot read, an unindexed or retracted `executes` edge, a `plan_index`
+gap or duplicate). `start_workflow_run` counts the marker only while the plan
+it locks has that digest; otherwise the generation is unmarked (host-bound)
+there until its owning team marks it again. A marker an ingest stored
+without a digest is likewise unmarked for a run. That ingest already needed
+authority over the lineage: migration 183's INSERT policy requires the row's
+owner group to be one the ingester writes.
 
 **The filter.** `find_workflow`, `find_workflow_hierarchical`,
 `list_workflows` and `start_workflow_run` take an optional `portability`
@@ -1883,7 +1897,12 @@ The tools apply it as follows:
   generation is live.
 - `start_workflow_run` refuses, writing nothing, when the generation it would
   lock does not pass. By `canonical_name` it tests the live head and never
-  substitutes an older generation.
+  substitutes an older generation. It tests the marker that counts for the
+  plan it locks (above), so it is the authoritative check.
+- The finders (`find_workflow`, `find_workflow_hierarchical`,
+  `list_workflows`) test the stored marker text alone: SQL cannot compute
+  `wfd1`. A finder can therefore list a generation whose plan changed after it
+  was marked; `start_workflow_run` then refuses it under `"portable"`.
 
 **Who may set it.** The owning team. The caller must pass the workflow
 authority gate every workflow edit passes (`require_workflow_authority`). The

@@ -445,10 +445,18 @@ pub async fn list_workflows(
 /// that group matches no row and is refused with nothing written, rather than
 /// told a marker was stored.
 ///
+/// A marker is stored with the `wfd1` digest of the frozen plan it marks, as
+/// the caller reads it on this transaction, and counts for a run only while
+/// the plan still has that digest (see `epigraph_db::StoredPortability`). A
+/// plan with no digest (an item the caller cannot read, an unindexed or
+/// retracted edge, a gap or a duplicate `plan_index`) cannot be marked.
+/// Clearing needs no digest.
+///
 /// # Errors
 /// `invalid_params` for a malformed id or marker, a workflow the caller
-/// cannot read (answered as not found), a refusal of the gate, and a caller
-/// that does not write the owner group; `internal_error` for a database fault.
+/// cannot read (answered as not found), a refusal of the gate, a caller that
+/// does not write the owner group, and a plan with no digest to mark;
+/// `internal_error` for a database fault.
 pub async fn set_workflow_portability(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -485,15 +493,38 @@ pub async fn set_workflow_portability(
         missing_answer,
     )
     .await?;
-    let matched =
-        epigraph_db::WorkflowRepository::set_portability(&mut *tx, workflow_id, marker.as_ref())
-            .await
-            .map_err(internal_error)?;
-    if matched == 0 {
-        return Err(crate::errors::invalid_params(format!(
+    let not_owner = || {
+        crate::errors::invalid_params(format!(
             "{TOOL}: only a writer of workflow {workflow_id}'s owner group (its owning team) can \
              set its portability. Nothing was written."
-        )));
+        ))
+    };
+    let digest = match marker.as_ref() {
+        None => None,
+        Some(_) => Some(
+            epigraph_ingest_executor::workflow_plan::frozen_plan(&mut tx, viewer, workflow_id)
+                .await
+                .map_err(internal_error)?
+                .and_then(|plan| plan.digest_echo)
+                .ok_or_else(|| {
+                    crate::errors::invalid_params(format!(
+                        "{TOOL}: workflow {workflow_id}'s plan has no wfd1 digest as you read it \
+                         (an item you cannot read, an unindexed or retracted executes edge, or \
+                         a gap or duplicate in its plan_index), so a marker could not be bound \
+                         to it. Nothing was written."
+                    ))
+                })?,
+        ),
+    };
+    let matched = epigraph_db::WorkflowRepository::set_portability(
+        &mut *tx,
+        workflow_id,
+        marker.as_ref().zip(digest.as_deref()),
+    )
+    .await
+    .map_err(internal_error)?;
+    if matched == 0 {
+        return Err(not_owner());
     }
     let after = marker
         .as_ref()
@@ -506,8 +537,10 @@ pub async fn set_workflow_portability(
         workflow_id,
         grant,
         serde_json::json!({
-            "portability_before": before,
+            "portability_before": before.marker,
+            "portability_wfd1_before": before.digest,
             "portability_after": after,
+            "portability_wfd1_after": digest,
         }),
     )
     .await?;
@@ -516,7 +549,8 @@ pub async fn set_workflow_portability(
     success_json(&serde_json::json!({
         "workflow_id": workflow_id,
         "portability": after,
-        "previous_portability": portability_field(before.as_deref()),
+        "wfd1": digest,
+        "previous_portability": portability_field(before.marker.as_deref()),
     }))
 }
 

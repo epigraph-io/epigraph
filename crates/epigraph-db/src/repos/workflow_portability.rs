@@ -11,16 +11,37 @@
 //! * absent (or any other value): UNMARKED, treated as host-bound. Nothing is
 //!   portable until its owning team says so.
 //!
-//! The marker is per GENERATION: a new generation carries only the metadata
-//! its own ingest supplies, so a lineage's next generation is host-bound
-//! until it is marked again (its steps may have changed).
+//! The marker is bound to the PLAN it was set on, not only to the row. A
+//! generation's plan can change in place after it is marked: `add_step` and
+//! `delete_step` edit the head generation's `executes` edges, and a
+//! supersede, dedup or merge cascade can re-point one onto another claim. The
+//! editor need not be able to clear the marker (237's UPDATE policy is
+//! owner-scoped), so clearing on edit cannot keep it true. Instead
+//! `set_workflow_portability` stores, beside the marker, the `wfd1` digest of
+//! the frozen plan it marked ([`PORTABILITY_DIGEST_KEY`]), and refuses to mark
+//! a plan that has no digest. `start_workflow_run`, which locks a plan, counts
+//! the marker only while that digest equals the digest of the plan it locks
+//! ([`StoredPortability::effective`]); otherwise the generation is unmarked
+//! (host-bound) until its owning team marks it again. A marker stored without
+//! a digest (one an ingest supplied) is therefore unmarked for a run.
 //!
-//! Every reader tests the marker with the same rule, in SQL through
-//! [`portability_predicate`] and in Rust through [`PortabilityFilter::admits`],
-//! so a filtered page and a filtered row agree.
+//! A new generation carries only the metadata its own ingest supplies, so a
+//! lineage's next generation is host-bound until it is marked again.
+//!
+//! The finders (`find_workflow`, `find_workflow_hierarchical`,
+//! `list_workflows`) test the stored marker text alone, with the same rule in
+//! SQL through [`portability_predicate`] and in Rust through
+//! [`PortabilityFilter::admits`], so a filtered page and a filtered row agree.
+//! SQL cannot compute `wfd1`, so a finder can list a generation whose plan
+//! changed after it was marked; `start_workflow_run` is the check that
+//! decides what a harness runs.
 
 /// The `workflows.metadata` key the marker is stored under.
 pub const PORTABILITY_KEY: &str = "portability";
+
+/// The `workflows.metadata` key the `wfd1` digest of the marked plan is
+/// stored under, beside [`PORTABILITY_KEY`].
+pub const PORTABILITY_DIGEST_KEY: &str = "portability_wfd1";
 
 /// The stored value of a portable generation.
 pub const PORTABLE: &str = "portable";
@@ -112,6 +133,39 @@ impl PortabilityMarker {
         marker.map_or(serde_json::Value::Null, |m| {
             serde_json::Value::String(m.as_stored())
         })
+    }
+}
+
+/// A row's stored marker text and the `wfd1` digest of the plan it was set
+/// on, as `workflows.metadata` carries them (either may be absent).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredPortability {
+    /// `metadata->>'portability'`.
+    pub marker: Option<String>,
+    /// `metadata->>'portability_wfd1'`.
+    pub digest: Option<String>,
+}
+
+impl StoredPortability {
+    /// The marker text that counts for a run of the plan whose `wfd1` is
+    /// `plan_digest`: the stored marker only while a digest was stored with
+    /// it and equals `plan_digest`. A plan changed since it was marked, a plan
+    /// with no digest, and a marker stored without one are all unmarked
+    /// (`None`, host-bound).
+    #[must_use]
+    pub fn effective(&self, plan_digest: Option<&str>) -> Option<&str> {
+        match (self.digest.as_deref(), plan_digest) {
+            (Some(stored), Some(plan)) if stored == plan => self.marker.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// A well-formed stored marker whose plan digest does not match
+    /// `plan_digest`: marked, but not for this plan.
+    #[must_use]
+    pub fn is_stale(&self, plan_digest: Option<&str>) -> bool {
+        PortabilityMarker::of_stored(self.marker.as_deref()).is_some()
+            && self.effective(plan_digest).is_none()
     }
 }
 
@@ -264,6 +318,29 @@ mod tests {
         assert!(PortabilityFilter::parse("host").is_err());
         assert_eq!(PortabilityFilter::parse_opt(Some("  ")), Ok(None));
         assert_eq!(PortabilityFilter::parse_opt(None), Ok(None));
+    }
+
+    #[test]
+    fn a_marker_counts_only_for_the_plan_it_was_set_on() {
+        let marked = StoredPortability {
+            marker: Some("portable".into()),
+            digest: Some("wfd1:aa".into()),
+        };
+        assert_eq!(marked.effective(Some("wfd1:aa")), Some("portable"));
+        assert!(!marked.is_stale(Some("wfd1:aa")));
+        for other in [Some("wfd1:bb"), None] {
+            assert_eq!(marked.effective(other), None, "{other:?}");
+            assert!(marked.is_stale(other), "{other:?}");
+        }
+        let undigested = StoredPortability {
+            marker: Some("portable".into()),
+            digest: None,
+        };
+        assert_eq!(undigested.effective(Some("wfd1:aa")), None);
+        assert!(undigested.is_stale(Some("wfd1:aa")));
+        let unmarked = StoredPortability::default();
+        assert_eq!(unmarked.effective(Some("wfd1:aa")), None);
+        assert!(!unmarked.is_stale(Some("wfd1:aa")));
     }
 
     #[test]

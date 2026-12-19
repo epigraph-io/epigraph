@@ -5450,11 +5450,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "workflow.rs",
         "stored_portability",
-        "READ of `workflows` only: one `metadata->>'portability'` scalar by primary key (backlog \
-         893cb6d6), asked by `set_workflow_portability` and `start_workflow_run` (MCP) on the \
-         act's own caller-stamped transaction, so 183's `workflows_read` row security bounds it: \
-         a hidden row reads `None`, the same answer as a missing one (both answer not-found). A \
-         viewer predicate would restate the policy; no content leaves.",
+        "READ of `workflows` only: the `metadata` portability marker and its plan digest by \
+         primary key (backlog 893cb6d6), asked by `set_workflow_portability` and \
+         `start_workflow_run` (MCP) on the act's own caller-stamped transaction, so 183's \
+         `workflows_read` row security bounds it: a hidden row reads `None`, the same answer as a \
+         missing one (both answer not-found). A viewer predicate would restate the policy; no \
+         content leaves.",
     ),
     (
         "workflow.rs",

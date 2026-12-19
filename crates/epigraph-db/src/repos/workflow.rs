@@ -13,7 +13,9 @@ use crate::repos::claim::{ClaimRepository, LineageHead};
 use crate::repos::vector_scan::{
     begin_exact_vector_scan, begin_iterative_ivfflat, exact_retry_or_first_pass,
 };
-use crate::repos::workflow_portability::{self, portability_predicate, PortabilityFilter};
+use crate::repos::workflow_portability::{
+    self, portability_predicate, PortabilityFilter, StoredPortability,
+};
 
 /// Workflow recall result (semantic or text search).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -627,31 +629,33 @@ impl WorkflowRepository {
         Ok(done.rows_affected())
     }
 
-    /// The stored `portability` marker text of workflow `id` (backlog
-    /// 893cb6d6): `None` when the connection's stamp reads no such row,
-    /// `Some(None)` when the row is unmarked. Viewer-less: `workflows` row
-    /// security decides what the stamp reads, so run it on a viewer-stamped
-    /// transaction.
+    /// The stored portability of workflow `id` (backlog 893cb6d6): its
+    /// marker text and the `wfd1` digest of the plan it was set on. `None`
+    /// when the connection's stamp reads no such row; a row that is unmarked
+    /// reads a [`StoredPortability`] with both fields `None`. Viewer-less:
+    /// `workflows` row security decides what the stamp reads, so run it on a
+    /// viewer-stamped transaction.
     ///
     /// # Errors
     /// Returns `DbError` if the query fails.
     pub async fn stored_portability<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-    ) -> Result<Option<Option<String>>, DbError> {
-        let row: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT metadata->>$2 FROM workflows WHERE id = $1")
+    ) -> Result<Option<StoredPortability>, DbError> {
+        let row: Option<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT metadata->>$2, metadata->>$3 FROM workflows WHERE id = $1")
                 .bind(id)
                 .bind(workflow_portability::PORTABILITY_KEY)
+                .bind(workflow_portability::PORTABILITY_DIGEST_KEY)
                 .fetch_optional(executor)
                 .await?;
-        Ok(row.map(|(v,)| v))
+        Ok(row.map(|(marker, digest)| StoredPortability { marker, digest }))
     }
 
-    /// Store (`Some`) or clear (`None`) the portability marker of workflow
-    /// `id` (backlog 893cb6d6), touching no other `metadata` key. A
-    /// `metadata` that is not a JSON object becomes `{}` first, as in
-    /// [`Self::record_submitter`].
+    /// Store (`Some((marker, wfd1))`) or clear (`None`) the portability marker
+    /// of workflow `id` and the `wfd1` digest of the plan it marks (backlog
+    /// 893cb6d6), touching no other `metadata` key. A `metadata` that is not a
+    /// JSON object becomes `{}` first, as in [`Self::record_submitter`].
     ///
     /// Returns the rows it matched. An UPDATE of a `workflows` row is
     /// owner-scoped (237's `workflows_update_owner`): only a session that
@@ -664,24 +668,25 @@ impl WorkflowRepository {
     pub async fn set_portability<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-        marker: Option<&crate::repos::workflow_portability::PortabilityMarker>,
+        marker: Option<(&crate::repos::workflow_portability::PortabilityMarker, &str)>,
     ) -> Result<u64, DbError> {
         let done = sqlx::query(
             "UPDATE workflows \
                 SET metadata = CASE \
                         WHEN $3::text IS NULL THEN \
-                            CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata - $2 \
+                            CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata - $2 - $4 \
                                  ELSE '{}'::jsonb END \
-                        ELSE jsonb_set( \
-                            CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata \
-                                 ELSE '{}'::jsonb END, \
-                            ARRAY[$2], to_jsonb($3::text)) \
+                        ELSE (CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata \
+                                   ELSE '{}'::jsonb END) \
+                             || jsonb_build_object($2, $3::text, $4, $5::text) \
                     END \
               WHERE id = $1",
         )
         .bind(id)
         .bind(workflow_portability::PORTABILITY_KEY)
-        .bind(marker.map(|m| m.as_stored()))
+        .bind(marker.map(|(m, _)| m.as_stored()))
+        .bind(workflow_portability::PORTABILITY_DIGEST_KEY)
+        .bind(marker.map(|(_, digest)| digest))
         .execute(executor)
         .await?;
         Ok(done.rows_affected())

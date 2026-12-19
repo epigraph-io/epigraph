@@ -17,7 +17,9 @@
 //!   when none is live), reports that generation's marker, and pages full
 //!   under the filter.
 //! * `the_setter_touches_only_its_key`: `set_portability` stores and clears
-//!   the key and leaves every other key (the recorded submitter included).
+//!   the marker with the `wfd1` digest of its plan and leaves every other key
+//!   (the recorded submitter included); `stored_portability` reads both
+//!   back.
 //!
 //! # Verified to fail
 //!
@@ -30,7 +32,7 @@
 //! `the_lineage_listing_tests_the_live_generation`.
 
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{PortabilityFilter, PortabilityMarker, WorkflowRepository};
+use epigraph_db::{PortabilityFilter, PortabilityMarker, StoredPortability, WorkflowRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -357,11 +359,11 @@ async fn the_setter_touches_only_its_key(pool: PgPool) {
         WorkflowRepository::stored_portability(&pool, id)
             .await
             .unwrap(),
-        Some(None)
+        Some(StoredPortability::default())
     );
     let host = PortabilityMarker::parse("host:x").unwrap();
     assert_eq!(
-        WorkflowRepository::set_portability(&pool, id, Some(&host))
+        WorkflowRepository::set_portability(&pool, id, Some((&host, "wfd1:aa")))
             .await
             .unwrap(),
         1
@@ -372,13 +374,18 @@ async fn the_setter_touches_only_its_key(pool: PgPool) {
             "epigraph_submitted_by": submitter.to_string(),
             "use_count": 4,
             "portability": "host:x",
+            "portability_wfd1": "wfd1:aa",
         })
     );
+    let stored = StoredPortability {
+        marker: Some("host:x".to_string()),
+        digest: Some("wfd1:aa".to_string()),
+    };
     assert_eq!(
         WorkflowRepository::stored_portability(&pool, id)
             .await
             .unwrap(),
-        Some(Some("host:x".to_string()))
+        Some(stored)
     );
     WorkflowRepository::set_portability(&pool, id, None)
         .await
@@ -386,21 +393,28 @@ async fn the_setter_touches_only_its_key(pool: PgPool) {
     assert_eq!(
         read(pool.clone()).await,
         serde_json::json!({ "epigraph_submitted_by": submitter.to_string(), "use_count": 4 }),
-        "clearing removes the key and nothing else"
+        "clearing removes the marker and its digest and nothing else"
     );
 
     // A `metadata` that is not an object becomes one.
     let odd = row(&pool, "ps-b", 0, serde_json::json!(null)).await;
-    WorkflowRepository::set_portability(&pool, odd, Some(&PortabilityMarker::Portable))
-        .await
-        .unwrap();
+    WorkflowRepository::set_portability(
+        &pool,
+        odd,
+        Some((&PortabilityMarker::Portable, "wfd1:bb")),
+    )
+    .await
+    .unwrap();
     let stored: serde_json::Value =
         sqlx::query_scalar("SELECT metadata FROM workflows WHERE id = $1")
             .bind(odd)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(stored, serde_json::json!({ "portability": "portable" }));
+    assert_eq!(
+        stored,
+        serde_json::json!({ "portability": "portable", "portability_wfd1": "wfd1:bb" })
+    );
 
     assert_eq!(
         WorkflowRepository::set_portability(&pool, Uuid::new_v4(), None)
