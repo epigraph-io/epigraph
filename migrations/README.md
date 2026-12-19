@@ -7142,6 +7142,23 @@ the commit that closes it. No block is open.
   `docs/runbooks/425-undo.sql` (roll the binary back FIRST; drops the table, the index and both
   columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
   hierarchical report row).
+- **429**: `external_identifiers_definer_guard` (backlog 8d65c171). Under an owner that is not a
+  member of `epigraph_maintenance` (a tenancy backfill re-own under the wrong owner), 423's
+  `epigraph_sync_external_identifiers` was refused 42501 on every write of a declared record, but
+  its DELETE half matched no row of the FORCEd `external_identifiers` and raised nothing: a record
+  deleted, or updated to declare no identity (key removed, `null`, `[]`), committed with its
+  crosswalk rows left behind, still holding the identity's key in the owner group. Re-states the
+  function (md5 precondition on 423's body, 55000 otherwise; owner and ACL unchanged) with one
+  guard before any branch: while row security applies to the owner on the crosswalk and neither
+  `epigraph_bypass()` nor `epigraph_definer_bypass()` admits the session, the trigger refuses
+  42501 naming the function and its owner (never the record). A superuser or BYPASSRLS owner (423's
+  path when the maintenance role is absent) and the maintenance owner run as before. Pinned by
+  `epigraph-db/tests/external_identifiers_definer_429.rs` (a non-member owner holding every grant
+  is refused on a DELETE and on both declaration-dropping UPDATEs, the crosswalk unchanged; the
+  maintenance, superuser and BYPASSRLS owners still clear the rows; the precondition; the undo).
+  Undo: `docs/runbooks/429-undo.sql` (restores 423's body; md5 precondition, 55000 on a later
+  re-statement). **Deploy order:** migrate, then any binary (no binary depends on it).
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
