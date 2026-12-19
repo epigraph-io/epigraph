@@ -7142,6 +7142,25 @@ the commit that closes it. No block is open.
   `docs/runbooks/425-undo.sql` (roll the binary back FIRST; drops the table, the index and both
   columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
   hierarchical report row).
+- **427**: `group_member_roster` (backlog a73da110). No agent-facing surface listed anyone else's
+  membership: `GET /api/v1/groups/:id` counts explicit rows only, and the one roster with
+  role-derived members (165's `epigraph_group_role_roster`) is maintenance-only. Adds the SECURITY
+  DEFINER `epigraph_group_member_roster(group) RETURNS TABLE (agent_id, role, source, since)`:
+  `direct` rows are 273's `epigraph_group_live_roster` (lapsed rows excluded, `since` =
+  `joined_at`); `role-derived` rows are every agent 249's `epigraph_role_derived_memberships(agent,
+  now())` answers the group for, enumerated only from live bindings of the group, holders whose
+  assignment is live now, and (when the binding admits agents) their live-linked or allowlisted
+  agents. A personal group answers only the caller's rows. It answers only when the session
+  principal is a live member of the group (236's bound `epigraph_live_memberships`) AND the
+  stamp holds it, or on a maintenance or superuser session; otherwise no row, as for an unknown
+  id. NEW to the application role: the derived members of one's own group (165 section 4 kept
+  only the UNBOUND helpers maintenance-only; they are unchanged). `ROWS 20 COST 100`; path
+  `pg_catalog, pg_temp`; owner `epigraph_maintenance`, EXECUTE to `epigraph_app` only. Registered
+  in `tenancy_backfill.rs` (`DEFERRED_DEFINER_FUNCTIONS`, `OPERATOR_FUNCTION_GRANTS`). Called by
+  MCP `list_group_members` and `GET /api/v1/groups/:id/members` (`groups:read`). Pinned by
+  `epigraph-db/tests/group_member_roster_427.rs`. Undo: `docs/runbooks/427-undo.sql` (roll the
+  binaries back first). **Deploy order:** migrate first (the binaries get 42883 without it).
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
