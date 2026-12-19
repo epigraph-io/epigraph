@@ -83,6 +83,18 @@ more than one of them needs goes into `epigraph-service`, never into
 the composition-target exception and the ratchet that enforces it are in
 `docs/architecture/crate-layering.md`.
 
+## MIRA independence
+
+EpiGraph never depends on MIRA: the kernel, the API, the MCP server and the
+migrations name no MIRA IRI or term (`purl.org/mira-science`, a `mira:`
+prefixed name, the Discourse Graphs `dg_base`), never fetch a MIRA context or
+shape at run time, and never depend on the `mira-bridge` adapter. A MIRA
+adapter lives in its own package and talks to EpiGraph only through the public
+REST and MCP API and the native grammar; never add a MIRA-keyed table, column,
+label, route or tool to the core. `.github/scripts/mira-independence-lint.py`
+fails CI's `plan` job on a finding; its scope and patterns are in
+`docs/architecture/mira-independence.md`.
+
 ## Retiring backlog items
 
 Filing an item backed only by static reading or testimony? Label it `backlog-candidate`; see
