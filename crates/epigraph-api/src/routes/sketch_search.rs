@@ -166,7 +166,7 @@ pub async fn sketch_search(
         }
     })?;
     let rows = epigraph_db::EvidenceRepository::search_figure_claims_by_embedding(
-        &mut *read,
+        &mut read,
         &viewer,
         &embedding_str,
         i64::from(limit),

@@ -1826,11 +1826,24 @@ impl EvidenceRepository {
     /// `submit_packet`) holds no image-space vectors to compare against; this
     /// function cannot tell, as no column records a vector's model.
     ///
+    /// # Iterative HNSW scan, then exact
+    ///
+    /// Run as `ClaimRepository::search_by_embedding_scoped` runs (`vector_scan`
+    /// module doc): an iterative HNSW scan sized to the candidate pool, and an
+    /// exact retry when the answer comes back short, each in a transaction
+    /// rolled back. A plain scan of `idx_evidence_embedding` yields at most
+    /// `hnsw.ef_search` rows BEFORE the figure-type, `is_current` and
+    /// visibility filters run, so on a corpus where figures are a small share
+    /// of embedded evidence the answer would come back short or empty.
+    ///
+    /// Takes a connection rather than an executor because the settings need
+    /// a transaction (a savepoint on a caller's own transaction).
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer, query_embedding_pgvector))]
-    pub async fn search_figure_claims_by_embedding<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    #[instrument(skip(conn, viewer, query_embedding_pgvector))]
+    pub async fn search_figure_claims_by_embedding(
+        conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         query_embedding_pgvector: &str,
         limit: i64,
@@ -1868,14 +1881,37 @@ impl EvidenceRepository {
             4,
         );
         let candidates = limit.saturating_mul(Self::FIGURE_CANDIDATES_PER_CLAIM);
-        let mut q = sqlx::query_as::<_, FigureClaimSearchResult>(&sql)
-            .bind(query_embedding_pgvector)
-            .bind(limit)
-            .bind(candidates);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
+        // A macro, not a closure: a query borrowing its captures, held across
+        // `.await`, makes the future not `Send`.
+        macro_rules! build {
+            () => {{
+                let mut q = sqlx::query_as::<_, FigureClaimSearchResult>(&sql)
+                    .bind(query_embedding_pgvector)
+                    .bind(limit)
+                    .bind(candidates);
+                if let Some(g) = viewer.group_bind() {
+                    q = q.bind(g);
+                }
+                q
+            }};
         }
-        Ok(q.fetch_all(executor).await?)
+
+        let mut tx =
+            crate::repos::vector_scan::begin_iterative_hnsw(&mut *conn, candidates).await?;
+        let fetched = build!().fetch_all(&mut *tx).await;
+        tx.rollback().await?;
+        let rows = fetched?;
+        if (rows.len() as i64) < limit {
+            let mut tx = crate::repos::vector_scan::begin_exact_vector_scan(&mut *conn).await?;
+            let retried = build!().fetch_all(&mut *tx).await;
+            tx.rollback().await?;
+            return crate::repos::vector_scan::exact_retry_or_first_pass(
+                retried,
+                rows,
+                "search_figure_claims_by_embedding",
+            );
+        }
+        Ok(rows)
     }
 
     /// Figure rows fetched per requested claim by
