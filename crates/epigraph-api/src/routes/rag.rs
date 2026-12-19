@@ -497,7 +497,8 @@ pub async fn search_evidence(
 
     // Acquired AFTER `generate_query_embedding`, for the reason `rag_context`
     // states above: that call leaves the process, this handler runs exactly one
-    // statement, and a connection held across the wait buys nothing.
+    // read (an iterative kNN pass and, when that comes back short, its exact
+    // retry, back to back), and a connection held across the wait buys nothing.
     let mut read = state.read_as(&viewer).await.map_err(|e| {
         tracing::error!(
             target: "tenancy.scoped_read",
@@ -511,7 +512,7 @@ pub async fn search_evidence(
     })?;
 
     let rows = epigraph_db::EvidenceRepository::search_by_embedding(
-        &mut *read,
+        &mut read,
         &viewer,
         &embedding_str,
         limit,
