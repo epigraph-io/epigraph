@@ -4152,7 +4152,10 @@ restart.
   order agrees with the order the caller's own rows give (the definer masks claims, not
   edges, so a hidden edge between visible steps may refuse a slot but never move one). A
   hidden unindexed step inside a plan's chain (an `add_step` insert another group owns) no
-  longer shifts the visible steps after it onto its slot. Owned by `epigraph_maintenance` (registered in
+  longer shifts the visible steps after it onto its slot. Since backlog 6f634609 (no new
+  migration) a step the caller cannot read is a hole in that list rather than its end, and a
+  readable step after a hole resolves at its plan slot when that slot is past every slot the
+  caller is shown (a public step appended after ordinals re-owned into a group). Owned by `epigraph_maintenance` (registered in
   `epigraph-tenancy-backfill verify`: fails OPEN under another owner), EXECUTE revoked from
   PUBLIC, granted to `epigraph_app`. Pinned by
   `epigraph-mcp/tests/hierarchical_outcome_stamped_reads.rs` (app role: the hidden chain

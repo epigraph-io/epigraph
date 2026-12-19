@@ -811,20 +811,28 @@ async fn a_hidden_step_of_another_plan_does_not_cut_this_plans_list(pool: PgPool
     assert!(unresolved(&json).is_empty(), "{json}");
 }
 
-/// The other residual the old rule documented: hidden ORDINAL steps after
-/// every visible ordinal one, followed by a visible unindexed step. The
-/// stranger reads ordinals `0` (no gap) and the unindexed step, which it used
-/// to list at slot 1; plan order puts it at slot 2, after the hidden one.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_hidden_trailing_ordinal_does_not_shift_a_visible_unindexed_step(pool: PgPool) {
-    let server = app_role_server(&pool).await;
-    let (author, group) = fixture::seed_agent_with_group(&pool, "stamped-outcome-tail-a").await;
-    let (stranger, _) = fixture::seed_agent_with_group(&pool, "stamped-outcome-tail-s").await;
+struct HiddenTail {
+    workflow_id: Uuid,
+    /// The public step at ordinal 0.
+    first: Uuid,
+    /// The public, unindexed step appended after the re-owned one.
+    appended: Uuid,
+    stranger: Viewer,
+}
+
+/// A public plan whose last indexed step (ordinal 1) was re-owned into a
+/// group after ingest, followed by a public step appended without an ordinal
+/// (`add_step` withholds `plan_index` on a plan with a non-public `executes`
+/// edge). Plan order is `[first, reowned, appended]`; a stranger reads
+/// `first` and `appended` only.
+async fn seed_hidden_tail(pool: &PgPool, name: &str) -> HiddenTail {
+    let (author, group) = fixture::seed_agent_with_group(pool, &format!("{name}-a")).await;
+    let (stranger, _) = fixture::seed_agent_with_group(pool, &format!("{name}-s")).await;
     let workflow_id = Uuid::new_v4();
     epigraph_db::WorkflowRepository::insert_root(
-        &pool,
+        pool,
         workflow_id,
-        "stamped-outcome-tail",
+        name,
         0,
         "A public plan whose last indexed step was re-owned.",
         None,
@@ -834,35 +842,88 @@ async fn a_hidden_trailing_ordinal_does_not_shift_a_visible_unindexed_step(pool:
     .await
     .expect("insert workflow root");
     let first =
-        fixture::seed_public_claim(&pool, author, &format!("tail first {workflow_id}")).await;
-    set_level(&pool, first, 2).await;
-    executes(&pool, workflow_id, first, Some(0)).await;
+        fixture::seed_public_claim(pool, author, &format!("tail first {workflow_id}")).await;
+    set_level(pool, first, 2).await;
+    executes(pool, workflow_id, first, Some(0)).await;
     let reowned =
-        fixture::seed_group_claim(&pool, author, group, &format!("tail reowned {workflow_id}"))
+        fixture::seed_group_claim(pool, author, group, &format!("tail reowned {workflow_id}"))
             .await;
-    set_level(&pool, reowned, 2).await;
-    executes(&pool, workflow_id, reowned, Some(1)).await;
+    set_level(pool, reowned, 2).await;
+    executes(pool, workflow_id, reowned, Some(1)).await;
     let appended =
-        fixture::seed_public_claim(&pool, author, &format!("tail appended {workflow_id}")).await;
-    set_level(&pool, appended, 2).await;
-    executes(&pool, workflow_id, appended, None).await;
+        fixture::seed_public_claim(pool, author, &format!("tail appended {workflow_id}")).await;
+    set_level(pool, appended, 2).await;
+    executes(pool, workflow_id, appended, None).await;
     assert_eq!(
-        executes_shape(&pool, workflow_id, reowned).await,
+        executes_shape(pool, workflow_id, reowned).await,
         ("group".to_string(), Some("1".to_string()))
     );
+    assert_eq!(
+        executes_shape(pool, workflow_id, appended).await,
+        ("public".to_string(), None)
+    );
+    HiddenTail {
+        workflow_id,
+        first,
+        appended,
+        stranger: Viewer::resolve(pool, stranger).await.expect("stranger"),
+    }
+}
 
-    let stranger = Viewer::resolve(&pool, stranger).await.expect("stranger");
-    let json = report(&server, &stranger, workflow_id, &[0, 1]).await;
+/// The other residual the old rule documented: hidden ORDINAL steps after
+/// every visible ordinal one, followed by a visible unindexed step. The
+/// stranger reads ordinals `0` (no gap) and the unindexed step, which it used
+/// to list at slot 1; plan order puts it at slot 2, after the hidden one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_hidden_trailing_ordinal_does_not_shift_a_visible_unindexed_step(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let w = seed_hidden_tail(&pool, "stamped-outcome-tail").await;
+
+    let json = report(&server, &w.stranger, w.workflow_id, &[0, 1]).await;
 
     assert_eq!(
-        rows(&pool, workflow_id).await,
+        rows(&pool, w.workflow_id).await,
         vec![
-            ("planned 0".to_string(), Some(first)),
+            ("planned 0".to_string(), Some(w.first)),
             ("planned 1".to_string(), None),
         ],
         "slot 1 is the hidden re-owned step, not the appended one: {json}"
     );
     assert_eq!(unresolved(&json), vec![1], "{json}");
+}
+
+/// Backlog 6f634609: the same plan, reported at the appended step's PLAN slot
+/// (2). The stranger reads that step, and slot 2 is past every slot it is
+/// shown, so the index can only mean the plan slot: it resolves to the
+/// appended step. The hidden slot 1 stays unresolved, with the warning an
+/// out-of-range index gets, and no hidden id is named.
+///
+/// RED before the fix: the provable list stopped at the first masked step, so
+/// index 2 was out of range (NULL `step_claim_id`, `unresolved == [1, 2]`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_visible_unindexed_step_after_a_hidden_trailing_ordinal_resolves_at_its_plan_slot(
+    pool: PgPool,
+) {
+    let server = app_role_server(&pool).await;
+    let w = seed_hidden_tail(&pool, "stamped-outcome-tail-slot").await;
+
+    let json = report(&server, &w.stranger, w.workflow_id, &[0, 1, 2]).await;
+
+    assert_eq!(
+        rows(&pool, w.workflow_id).await,
+        vec![
+            ("planned 0".to_string(), Some(w.first)),
+            ("planned 1".to_string(), None),
+            ("planned 2".to_string(), Some(w.appended)),
+        ],
+        "the appended step is plan slot 2: {json}"
+    );
+    assert_eq!(unresolved(&json), vec![1], "{json}");
+    assert_eq!(
+        json["warning"].as_str(),
+        epigraph_mcp::tools::workflow_hierarchical::unresolved_steps_warning(&[1]).as_deref(),
+        "a hidden step and an absent one get the same warning: {json}"
+    );
 }
 
 // ── A hidden EDGE between steps the reporter reads ──────────────────────────

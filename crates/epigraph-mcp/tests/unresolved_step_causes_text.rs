@@ -1,14 +1,13 @@
 //! Every text that explains an unresolved `step_index` names all THREE causes.
 //!
-//! Backlog 0f35c13b: `WorkflowRepository::plan_step_claim_ids` returns only
-//! the plan prefix whose positions the reporter can PROVE, so a step the
+//! Backlog 0f35c13b: `WorkflowRepository::plan_step_claim_ids` resolves only
+//! the plan slots whose step the reporter can be credited with, so a step the
 //! reporter can read is also reported unresolved when its position cannot be
-//! established: an ORDINAL step after a gap in the ordinals the reporter can
-//! read, or an unordered step when the reporter reads no ordinal edge (nor,
-//! for a plan written before the ordinal, a phase edge) of the plan. (An
-//! unordered step after HIDDEN TRAILING ordinals is not one of these: it is
-//! listed, on the wrong index; that resolution gap is backlog 6f634609 and
-//! is not closed here.) The tool
+//! established: a slot past a gap in the WHOLE plan's ordinals, or a plan slot
+//! after a step hidden from the reporter where the reporter is shown a
+//! different step. (A step after HIDDEN TRAILING ordinals resolves at its plan
+//! slot, past every slot the reporter is shown, backlog 6f634609; the slot it
+//! is shown at stays unresolved.) The tool
 //! description, the warning in the response, and the warning both transports
 //! log named only "out of range" and "not visible", which sends a reporter who
 //! CAN open the step looking for the wrong problem.

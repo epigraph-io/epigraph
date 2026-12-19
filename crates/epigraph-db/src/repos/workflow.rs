@@ -1653,13 +1653,14 @@ impl WorkflowRepository {
         Ok(resolved)
     }
 
-    /// The workflow's level-2 step claims whose PLAN POSITION `viewer` can
-    /// establish, in plan order: the lookup an outcome report maps each
+    /// The workflow's level-2 step claims by PLAN SLOT, as far as `viewer`
+    /// may be credited with them: the lookup an outcome report maps each
     /// `step_index` through, shared by the MCP tool and the HTTP route so step
-    /// N is one step on both transports. Element N is step N of the plan as a
-    /// reader of EVERY row orders it AND the step `viewer` is shown at slot N;
-    /// the list stops at the first slot where the two differ, or that `viewer`
-    /// cannot read, or whose position the rule below cannot prove.
+    /// N is one step on both transports. Element N is `Some(step)` only when
+    /// `step` is step N of the plan as a reader of EVERY row orders it, and
+    /// `viewer` is not shown a DIFFERENT step at slot N (see "Which slots
+    /// resolve" below); `None` (and every slot past the end) is a slot the
+    /// report leaves unresolved.
     ///
     /// Same order as [`Self::resolve_steps_to_heads`] (the `step_follows`
     /// chain, over the `plan_index` order, `created_at` only for edges that
@@ -1693,9 +1694,26 @@ impl WorkflowRepository {
     /// back unmasked and can reorder the whole-plan chain, while the viewer is
     /// shown the order its OWN edges give (`resolve_steps_to_heads*`). So the
     /// caller's own order is computed too, exactly as those readers compute it
-    /// (`viewer_plan_order`), and only the slots on which the two orders agree
-    /// are listed (`common_plan_prefix`): every listed slot is both the true
-    /// step and the step the caller sees there.
+    /// (`order_by_step_follows` over its own steps and pairs), and a slot is
+    /// listed only where the two do not conflict (`plan_report_slots`).
+    ///
+    /// # Which slots resolve
+    ///
+    /// Walking the whole plan's order slot by slot, a step the caller cannot
+    /// read is a hole (`None`) and moves nothing. Every step it CAN read must
+    /// be the next step of the order it is shown; the first one that is not
+    /// ends the list. Such a step at slot N then resolves when either
+    ///
+    /// * no hole comes before it, so it is also the step shown at slot N; or
+    /// * N is past every slot the caller is shown, so the index cannot name a
+    ///   step it was shown, only the plan slot (backlog 6f634609: a public
+    ///   step appended after ordinals re-owned into a group).
+    ///
+    /// A step after a hole whose plan slot is one the caller is shown ANOTHER
+    /// step at stays unresolved (backlog a1474e22: the plan `a, x, b, c` with
+    /// `x` hidden, shown `a, b, c`; index 2 is `b` in the plan, `c` on
+    /// screen). A resolved slot past a hole tells the caller that the hole is
+    /// a step, which `get_workflow_plan`'s `hidden_count` already counts.
     ///
     /// On each order's edges (the whole plan's, and the viewer's), a step's
     /// position is provable when (`provable_plan_steps`):
@@ -1709,10 +1727,9 @@ impl WorkflowRepository {
     ///   plan they follow is anchored: at least one ordinal edge, or (a plan
     ///   written before the ordinal) a level-1 phase edge.
     ///
-    /// A step that is not listed is reported by the callers like an
-    /// out-of-range index (NULL `step_claim_id`, disclosed as unresolved). The
-    /// two are deliberately indistinguishable: the difference is the existence
-    /// of a step the caller cannot see. A hidden PHASE moves no step, so it no
+    /// A slot that does not resolve is reported by the callers like an
+    /// out-of-range index (NULL `step_claim_id`, disclosed as unresolved), with
+    /// the same warning. A hidden PHASE moves no step, so it no
     /// longer cuts the list; a hidden step of ANOTHER plan (a step shared by
     /// two generations carries the other one's `step_follows` edges) is not a
     /// target of this plan and is ignored.
@@ -1724,7 +1741,7 @@ impl WorkflowRepository {
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         workflow_id: Uuid,
-    ) -> Result<Vec<Uuid>, DbError> {
+    ) -> Result<Vec<Option<Uuid>>, DbError> {
         // Every level, not only steps: the phases' ordinals are part of the
         // sequence a gap is detected in. The same two predicates, and the same
         // order key, as every plan-order reader.
@@ -1776,13 +1793,14 @@ impl WorkflowRepository {
         if visible.is_empty() {
             return Ok(Vec::new());
         }
-        // The caller's own order: what `resolve_steps_to_heads*` shows it.
+        // The caller's own order: what `resolve_steps_to_heads*` and
+        // `get_workflow_plan`'s `chain_order` show it, uncut.
         let follows = step_follows_among(&mut *conn, viewer, &visible).await?;
-        let shown = viewer_plan_order(&rows, &visible, &follows);
+        let shown = Self::order_by_step_follows(&visible, &follows);
         // The whole plan's order, masked to the caller's steps.
         let skeleton = Self::plan_step_skeleton(&mut *conn, workflow_id, &visible).await?;
-        let whole = visible_plan_prefix(&skeleton, &visible);
-        Ok(common_plan_prefix(&whole, &shown))
+        let whole = whole_plan_slots(&skeleton, &visible);
+        Ok(plan_report_slots(&whole, &shown))
     }
 
     /// Migration 259's `epigraph_plan_step_skeleton(workflow, visible)`: the
@@ -4099,15 +4117,16 @@ struct SkeletonRow {
     successors: Vec<i32>,
 }
 
-/// The steps of the WHOLE plan `skeleton` describes, in plan order
+/// The steps of the WHOLE plan `skeleton` describes, by plan slot
 /// ([`provable_plan_steps`], then [`WorkflowRepository::order_by_step_follows`]
-/// over every step), up to the first one that is not in `visible`.
+/// over every step), up to the first one whose position is not provable: the
+/// claim id where it is in `visible`, `None` for a step the caller cannot read.
 ///
 /// The ordering runs on synthetic ids made from the tokens, so a masked claim
 /// is a distinct member of the chain that can never be confused with a real
 /// id; only a token that carries a visible claim id maps back.
 #[must_use]
-fn visible_plan_prefix(skeleton: &[SkeletonRow], visible: &[Uuid]) -> Vec<Uuid> {
+fn whole_plan_slots(skeleton: &[SkeletonRow], visible: &[Uuid]) -> Vec<Option<Uuid>> {
     let synthetic = |token: i32| Uuid::from_u128(u128::from(token.unsigned_abs()));
     let rows: Vec<(Uuid, Option<String>, Option<i32>)> = skeleton
         .iter()
@@ -4137,47 +4156,39 @@ fn visible_plan_prefix(skeleton: &[SkeletonRow], visible: &[Uuid]) -> Vec<Uuid> 
     let visible: std::collections::HashSet<Uuid> = visible.iter().copied().collect();
     WorkflowRepository::order_by_step_follows(&steps, &follows)
         .into_iter()
-        .map_while(|t| {
-            if !provable.contains(&t) {
-                return None;
-            }
-            claim_of.get(&t).copied().filter(|id| visible.contains(id))
-        })
+        .take_while(|t| provable.contains(t))
+        .map(|t| claim_of.get(&t).copied().filter(|id| visible.contains(id)))
         .collect()
 }
 
-/// The plan order `viewer` is shown, cut at the first step whose position
-/// its own rows do not prove: `rows` are the `executes` targets it reads
-/// (`(claim id, level text, plan_index)`, every level, in plan-index order),
-/// `steps` their level-2 ids in that order, `follows` the `step_follows`
-/// pairs among them it reads. The chain is
-/// [`WorkflowRepository::order_by_step_follows`], as in
-/// `resolve_steps_to_heads*`, so element N is the step shown at slot N.
+/// The report slots of one plan: `whole` is the whole plan's order by slot
+/// ([`whole_plan_slots`], `None` for a step the caller cannot read), `shown`
+/// the order the caller is shown (its own steps and `step_follows` pairs,
+/// [`WorkflowRepository::order_by_step_follows`]). See "Which slots resolve"
+/// on [`WorkflowRepository::plan_step_claim_ids`]: a hole moves nothing, the
+/// readable steps must come in the order `shown` lists them (the first that
+/// does not ends the list), and a readable step after a hole resolves only on
+/// a slot past every slot in `shown`. Trailing holes are dropped.
 #[must_use]
-fn viewer_plan_order(
-    rows: &[(Uuid, Option<String>, Option<i32>)],
-    steps: &[Uuid],
-    follows: &[(Uuid, Uuid)],
-) -> Vec<Uuid> {
-    let provable: std::collections::HashSet<Uuid> = provable_plan_steps(rows).into_iter().collect();
-    WorkflowRepository::order_by_step_follows(steps, follows)
-        .into_iter()
-        .take_while(|id| provable.contains(id))
-        .collect()
-}
-
-/// The longest common prefix of the whole plan's order (`whole`, from
-/// [`visible_plan_prefix`]) and the order the caller is shown (`shown`, from
-/// [`viewer_plan_order`]): the slots on which the true step and the shown step
-/// are the same claim. See [`WorkflowRepository::plan_step_claim_ids`].
-#[must_use]
-fn common_plan_prefix(whole: &[Uuid], shown: &[Uuid]) -> Vec<Uuid> {
-    whole
-        .iter()
-        .zip(shown)
-        .take_while(|(w, v)| w == v)
-        .map(|(w, _)| *w)
-        .collect()
+fn plan_report_slots(whole: &[Option<Uuid>], shown: &[Uuid]) -> Vec<Option<Uuid>> {
+    let mut slots = Vec::with_capacity(whole.len());
+    let mut readable = 0usize;
+    for (slot, step) in whole.iter().enumerate() {
+        let Some(id) = step else {
+            slots.push(None);
+            continue;
+        };
+        if shown.get(readable) != Some(id) {
+            break;
+        }
+        readable += 1;
+        // `readable == slot + 1`: no hole before it, so `shown[slot]` is it.
+        slots.push((readable == slot + 1 || slot >= shown.len()).then_some(*id));
+    }
+    while slots.last() == Some(&None) {
+        slots.pop();
+    }
+    slots
 }
 
 /// The `step_follows` pairs `(source, target)` with BOTH ends in `ids` that
@@ -4527,11 +4538,18 @@ mod tests {
         }
     }
 
+    /// `Some` for every id: a whole plan the caller reads entirely.
+    fn all(v: &[Uuid]) -> Vec<Option<Uuid>> {
+        v.iter().copied().map(Some).collect()
+    }
+
     /// Backlog a1474e22: `[a, b, c]` indexed and visible, `x` unindexed and
-    /// masked, chained `a -> x -> b -> c`. Plan order is `[a, x, b, c]`, so
-    /// the caller's list is `[a]`: `b` is NOT its step 1.
+    /// masked, chained `a -> x -> b -> c`. Plan order is `[a, x, b, c]`; the
+    /// caller is shown `[a, b, c]`. Slot 1 is the hole, slot 2 is `b` in the
+    /// plan but `c` on screen, so it stays unresolved; slot 3 is past every
+    /// slot shown and can only be the plan's `c`.
     #[test]
-    fn a_masked_unindexed_chain_member_cuts_the_list() {
+    fn a_masked_unindexed_chain_member_leaves_no_slot_to_a_shifted_step() {
         let v = ids(3);
         let (a, b, c) = (v[0], v[1], v[2]);
         let skeleton = [
@@ -4540,12 +4558,80 @@ mod tests {
             sk(3, Some(c), 2, Some(2), &[]),
             sk(4, None, 2, None, &[2]),
         ];
-        assert_eq!(visible_plan_prefix(&skeleton, &v), vec![a]);
+        let whole = whole_plan_slots(&skeleton, &v);
+        assert_eq!(whole, vec![Some(a), None, Some(b), Some(c)]);
+        assert_eq!(
+            plan_report_slots(&whole, &[a, b, c]),
+            vec![Some(a), None, None, Some(c)]
+        );
         // A caller that reads `x` too gets the whole chain in plan order.
         let x = Uuid::new_v4();
-        let mut all = skeleton.clone();
-        all[3].claim_id = Some(x);
-        assert_eq!(visible_plan_prefix(&all, &[a, b, c, x]), vec![a, x, b, c]);
+        let mut every = skeleton.clone();
+        every[3].claim_id = Some(x);
+        let whole = whole_plan_slots(&every, &[a, b, c, x]);
+        assert_eq!(whole, all(&[a, x, b, c]));
+        assert_eq!(plan_report_slots(&whole, &[a, x, b, c]), whole);
+    }
+
+    /// Backlog 6f634609: `first` (ordinal 0) visible, `reowned` (ordinal 1)
+    /// masked, `appended` visible and unindexed. The caller is shown
+    /// `[first, appended]`; plan slot 2, past both, is `appended`.
+    #[test]
+    fn a_visible_step_after_a_masked_trailing_ordinal_resolves_at_its_plan_slot() {
+        let v = ids(2);
+        let (first, appended) = (v[0], v[1]);
+        let skeleton = [
+            sk(1, Some(first), 2, Some(0), &[]),
+            sk(2, None, 2, Some(1), &[]),
+            sk(3, Some(appended), 2, None, &[]),
+        ];
+        let whole = whole_plan_slots(&skeleton, &v);
+        assert_eq!(whole, vec![Some(first), None, Some(appended)]);
+        assert_eq!(
+            plan_report_slots(&whole, &[first, appended]),
+            vec![Some(first), None, Some(appended)]
+        );
+        // The same plan chained as `add_step` writes it (`first -> reowned ->
+        // appended`, the pairs into the masked step hidden from the caller,
+        // which reads no pair at all).
+        let chained = [
+            sk(1, Some(first), 2, Some(0), &[2]),
+            sk(2, None, 2, Some(1), &[3]),
+            sk(3, Some(appended), 2, None, &[]),
+        ];
+        let whole = whole_plan_slots(&chained, &v);
+        assert_eq!(whole, vec![Some(first), None, Some(appended)]);
+        assert_eq!(
+            plan_report_slots(&whole, &[first, appended]),
+            vec![Some(first), None, Some(appended)]
+        );
+    }
+
+    /// Two visible steps appended after a masked one: plan slot 2 is `a2`,
+    /// but the caller is shown `a3` at slot 2, so slot 2 stays unresolved;
+    /// slot 3 is past every slot shown.
+    #[test]
+    fn a_plan_slot_the_caller_is_shown_another_step_at_does_not_resolve() {
+        let v = ids(3);
+        let (first, a2, a3) = (v[0], v[1], v[2]);
+        let whole = vec![Some(first), None, Some(a2), Some(a3)];
+        assert_eq!(
+            plan_report_slots(&whole, &[first, a2, a3]),
+            vec![Some(first), None, None, Some(a3)]
+        );
+    }
+
+    /// Trailing holes add no slot, and a plan that starts with a hole
+    /// resolves a step after it only past every shown slot.
+    #[test]
+    fn holes_alone_resolve_nothing() {
+        let v = ids(1);
+        assert_eq!(plan_report_slots(&[Some(v[0]), None, None], &v), all(&v));
+        assert_eq!(
+            plan_report_slots(&[None, None, Some(v[0])], &v),
+            vec![None, None, Some(v[0])]
+        );
+        assert!(plan_report_slots(&[None, None], &[]).is_empty());
     }
 
     /// A masked PHASE moves no step: the steps after it keep their slots.
@@ -4557,7 +4643,7 @@ mod tests {
             sk(2, Some(v[0]), 2, Some(1), &[3]),
             sk(3, Some(v[1]), 2, Some(2), &[]),
         ];
-        assert_eq!(visible_plan_prefix(&skeleton, &v), v);
+        assert_eq!(whole_plan_slots(&skeleton, &v), all(&v));
     }
 
     /// An ordinal gap on the WHOLE plan (an edge deleted from it) still stops
@@ -4569,7 +4655,7 @@ mod tests {
             sk(1, Some(v[0]), 2, Some(0), &[]),
             sk(2, Some(v[1]), 2, Some(2), &[]),
         ];
-        assert_eq!(visible_plan_prefix(&skeleton, &v), vec![v[0]]);
+        assert_eq!(whole_plan_slots(&skeleton, &v), vec![Some(v[0])]);
     }
 
     /// A token is only an id inside one result: a claim id the skeleton
@@ -4581,12 +4667,7 @@ mod tests {
             sk(1, Some(v[0]), 2, Some(0), &[]),
             sk(2, Some(v[1]), 2, Some(1), &[]),
         ];
-        assert_eq!(visible_plan_prefix(&skeleton, &v[..1]), vec![v[0]]);
-    }
-
-    /// `(id, level, plan_index)` rows for [`viewer_plan_order`].
-    fn vrow(id: Uuid, level: i64, plan_index: Option<i32>) -> (Uuid, Option<String>, Option<i32>) {
-        (id, Some(level.to_string()), plan_index)
+        assert_eq!(whole_plan_slots(&skeleton, &v[..1]), vec![Some(v[0]), None]);
     }
 
     /// A hidden `step_follows` edge `c -> a` between steps the caller reads
@@ -4603,17 +4684,12 @@ mod tests {
             sk(3, Some(c), 2, Some(2), &[1]),
             sk(4, Some(y), 2, None, &[2]),
         ];
-        let whole = visible_plan_prefix(&skeleton, &v);
-        assert_eq!(whole, vec![a, b, c, y]);
-        let rows = [
-            vrow(a, 2, Some(0)),
-            vrow(b, 2, Some(1)),
-            vrow(c, 2, Some(2)),
-            vrow(y, 2, None),
-        ];
-        let shown = viewer_plan_order(&rows, &[a, b, c, y], &[(a, y), (y, b), (b, c)]);
+        let whole = whole_plan_slots(&skeleton, &v);
+        assert_eq!(whole, all(&[a, b, c, y]));
+        let shown =
+            WorkflowRepository::order_by_step_follows(&[a, b, c, y], &[(a, y), (y, b), (b, c)]);
         assert_eq!(shown, vec![a, y, b, c]);
-        assert_eq!(common_plan_prefix(&whole, &shown), vec![a]);
+        assert_eq!(plan_report_slots(&whole, &shown), vec![Some(a)]);
     }
 
     /// A hidden edge `a -> c` that the visible chain `a -> y -> b -> c`
@@ -4632,22 +4708,21 @@ mod tests {
             sk(3, Some(c), 2, Some(2), &[]),
             sk(4, Some(y), 2, None, &[2]),
         ];
-        let whole = visible_plan_prefix(&skeleton, &v);
-        let rows = [
-            vrow(a, 2, Some(0)),
-            vrow(b, 2, Some(1)),
-            vrow(c, 2, Some(2)),
-            vrow(y, 2, None),
-        ];
-        let shown = viewer_plan_order(&rows, &[a, b, c, y], &[(a, y), (y, b), (b, c)]);
+        let whole = whole_plan_slots(&skeleton, &v);
+        let shown =
+            WorkflowRepository::order_by_step_follows(&[a, b, c, y], &[(a, y), (y, b), (b, c)]);
         assert_eq!(shown, vec![a, y, b, c]);
-        assert_eq!(whole, vec![a, y, b, c], "the implied edge is reduced away");
-        assert_eq!(common_plan_prefix(&whole, &shown), vec![a, y, b, c]);
+        assert_eq!(
+            whole,
+            all(&[a, y, b, c]),
+            "the implied edge is reduced away"
+        );
+        assert_eq!(plan_report_slots(&whole, &shown), all(&[a, y, b, c]));
     }
 
     /// A hidden second `executes` edge onto `b` (ordinal 3) makes the whole
     /// plan number `a, b, c, b`; the caller reads `a, b, c`. Its index 3 must
-    /// not resolve.
+    /// not resolve: `b` is not the caller's next step there.
     #[test]
     fn a_hidden_duplicate_executes_edge_adds_no_slot() {
         let v = ids(3);
@@ -4658,25 +4733,25 @@ mod tests {
             sk(3, Some(c), 2, Some(2), &[]),
             sk(2, Some(b), 2, Some(3), &[]),
         ];
-        let whole = visible_plan_prefix(&skeleton, &v);
-        assert_eq!(whole, vec![a, b, c, b]);
-        let rows = [
-            vrow(a, 2, Some(0)),
-            vrow(b, 2, Some(1)),
-            vrow(c, 2, Some(2)),
-        ];
-        let shown = viewer_plan_order(&rows, &v, &[]);
-        assert_eq!(common_plan_prefix(&whole, &shown), vec![a, b, c]);
+        let whole = whole_plan_slots(&skeleton, &v);
+        assert_eq!(whole, all(&[a, b, c, b]));
+        assert_eq!(plan_report_slots(&whole, &v), all(&[a, b, c]));
     }
 
-    /// The caller's own order still stops at the first step its own rows do
-    /// not prove (an ordinal gap), so the common prefix does too.
+    /// The caller reads ordinals 0 and 2 of a plan whose ordinal 1 is hidden:
+    /// it is shown `[s0, s2]`. Plan slot 1 is the hole; plan slot 2, past
+    /// both shown slots, is `s2`.
     #[test]
-    fn the_callers_own_gap_still_cuts_the_common_prefix() {
+    fn a_hidden_middle_ordinal_leaves_a_hole_not_a_shift() {
         let v = ids(2);
-        let rows = [vrow(v[0], 2, Some(0)), vrow(v[1], 2, Some(2))];
-        assert_eq!(viewer_plan_order(&rows, &v, &[]), vec![v[0]]);
-        assert_eq!(common_plan_prefix(&v, &[v[0]]), vec![v[0]]);
+        let skeleton = [
+            sk(1, Some(v[0]), 2, Some(0), &[]),
+            sk(2, None, 2, Some(1), &[]),
+            sk(3, Some(v[1]), 2, Some(2), &[]),
+        ];
+        let whole = whole_plan_slots(&skeleton, &v);
+        assert_eq!(whole, vec![Some(v[0]), None, Some(v[1])]);
+        assert_eq!(plan_report_slots(&whole, &v), whole);
     }
 
     /// `add_step(position = 1)` into `[a, b, c]`: the insert `x` is unindexed,

@@ -198,7 +198,7 @@ async fn a_deleted_step_leaves_every_plan_reader_and_its_claim_alone(pool: PgPoo
         epigraph_db::WorkflowRepository::plan_step_claim_ids(&mut conn, &viewer, wf)
             .await
             .expect("plan_step_claim_ids"),
-        [a, c],
+        [Some(a), Some(c)],
         "the outcome reports' step_index mapping agrees with the readers, past the hole"
     );
     let plan = epigraph_ingest_executor::workflow_plan::frozen_plan(&mut conn, &viewer, wf)
@@ -298,7 +298,7 @@ async fn replacing_the_last_step_keeps_every_step_attributable(pool: PgPool) {
         epigraph_db::WorkflowRepository::plan_step_claim_ids(&mut conn, &viewer, wf)
             .await
             .expect("plan_step_claim_ids"),
-        [a, b, x],
+        [Some(a), Some(b), Some(x)],
         "the appended step is attributable in the outcome reports"
     );
 }
@@ -370,7 +370,10 @@ async fn placed_and_attributed(
     let placed = ordered_steps(&mut conn, wf).await.expect("ordered_steps");
     let attributed = epigraph_db::WorkflowRepository::plan_step_claim_ids(&mut conn, viewer, wf)
         .await
-        .expect("plan_step_claim_ids");
+        .expect("plan_step_claim_ids")
+        .into_iter()
+        .collect::<Option<Vec<Uuid>>>()
+        .expect("every slot of a public plan resolves");
     (placed, attributed)
 }
 

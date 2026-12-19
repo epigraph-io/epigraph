@@ -1989,7 +1989,7 @@ pub async fn report_hierarchical_outcome(
     let mut unresolved: Vec<usize> = Vec::new();
     if let Some(ref step_execs) = request.step_executions {
         for step_exec in step_execs {
-            let step_claim_id = step_claim_ids.get(step_exec.step_index).copied();
+            let step_claim_id = step_claim_ids.get(step_exec.step_index).copied().flatten();
             if step_claim_id.is_none() {
                 unresolved.push(step_exec.step_index);
             }

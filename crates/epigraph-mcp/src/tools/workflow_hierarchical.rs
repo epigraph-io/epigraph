@@ -893,7 +893,7 @@ pub async fn do_report_hierarchical_outcome_as(
     let goal_embedding_pgvec = goal_embedding.map(epigraph_db::pgvector_literal);
     let mut unresolved: Vec<usize> = Vec::new();
     for step_exec in step_executions {
-        let step_claim_id = step_claim_ids.get(step_exec.step_index).copied();
+        let step_claim_id = step_claim_ids.get(step_exec.step_index).copied().flatten();
         if step_claim_id.is_none() {
             unresolved.push(step_exec.step_index);
         }

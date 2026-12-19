@@ -214,7 +214,11 @@ async fn an_inserted_step_is_at_its_position_for_every_plan_order_reader(pool: P
         epigraph_db::WorkflowRepository::plan_step_claim_ids(&mut tx, &viewer, workflow_id)
             .await
             .expect("plan_step_claim_ids");
-    assert_eq!(planned, want_ids, "plan_step_claim_ids");
+    assert_eq!(
+        planned,
+        want_ids.iter().copied().map(Some).collect::<Vec<_>>(),
+        "plan_step_claim_ids"
+    );
     drop(tx);
 
     // `resolve_step_claim` (evolve_step / update_with_evidence by name+index).
