@@ -851,6 +851,13 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// each must afterwards carry its record's pair (with an edge's co-owner).
 /// An orphan row (`tenancy_basis = 'orphan'`) has no record and no follow
 /// moves it. The provenance half is a no-op before 421.
+///
+/// Since migration 426 (backlog 75d6dd3c) an `experiments` row carries its
+/// hypothesis claim's pair and an `experiment_results` row its experiment's;
+/// 426's follow triggers re-stamp a claim's experiments, and an experiment's
+/// results, when the parent's pair changes. The snapshot names the experiments
+/// of the parents and their results, and each must afterwards carry its
+/// parent's pair. The experiment halves are a no-op before 426.
 #[derive(Debug, Default)]
 pub struct RunsFollow {
     /// Run id -> `(owner_group_id, visibility)` before the batch's first write.
@@ -861,6 +868,12 @@ pub struct RunsFollow {
     /// Provenance row id -> `(owner_group_id, visibility, co_owner_group_id)`
     /// before the batch's first write; empty before migration 421.
     provenance_before: BTreeMap<Uuid, ProvenancePair>,
+    /// Experiment id -> `(owner_group_id, visibility)` before the batch's
+    /// first write; empty before migration 426.
+    experiments_before: BTreeMap<Uuid, (Uuid, String)>,
+    /// Experiment result id -> `(owner_group_id, visibility)` before the
+    /// batch's first write; empty before migration 426.
+    experiment_results_before: BTreeMap<Uuid, (Uuid, String)>,
 }
 
 /// A `provenance_log` row's `(owner_group_id, visibility, co_owner_group_id)`.
@@ -957,6 +970,31 @@ impl RunsFollow {
             } else {
                 Vec::new()
             };
+        // 426: a claim's experiments and their results follow the claim.
+        let (experiments, experiment_results): (Vec<(Uuid, Uuid, String)>, Vec<_>) =
+            if has_column(conn, "experiments", "owner_group_id").await? {
+                let experiments = sqlx::query_as(
+                    "SELECT id, owner_group_id, visibility::text FROM experiments \
+                      WHERE hypothesis_id = ANY($1)",
+                )
+                .bind(parents)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the experiments of the batch's parents")?;
+                let results: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+                    "SELECT r.id, r.owner_group_id, r.visibility::text \
+                       FROM experiment_results r \
+                       JOIN experiments x ON x.id = r.experiment_id \
+                      WHERE x.hypothesis_id = ANY($1)",
+                )
+                .bind(parents)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the experiment results of the batch's parents")?;
+                (experiments, results)
+            } else {
+                (Vec::new(), Vec::new())
+            };
         Ok(Some(Self {
             before: rows.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
             reports_before: reports.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
@@ -964,14 +1002,20 @@ impl RunsFollow {
                 .into_iter()
                 .map(|(id, g, v, co)| (id, (g, v, co)))
                 .collect(),
+            experiments_before: experiments
+                .into_iter()
+                .map(|(id, g, v)| (id, (g, v)))
+                .collect(),
+            experiment_results_before: experiment_results
+                .into_iter()
+                .map(|(id, g, v)| (id, (g, v)))
+                .collect(),
         }))
     }
 
-    /// Add the runs and reports whose pair changed to
-    /// `expected["behavioral_executions"]` and
-    /// `expected["workflow_outcome_reports"]` (one UPDATE each), and return
-    /// one violation per run or report that does not now carry its parent's
-    /// pair.
+    /// Add the runs, reports, provenance rows, experiments and experiment
+    /// results whose pair changed to `expected[<table>]` (one UPDATE each), and
+    /// return one violation per row that does not now carry its parent's pair.
     ///
     /// # Errors
     /// A query fails.
@@ -1000,7 +1044,7 @@ impl RunsFollow {
                 &self.before,
                 rows,
                 "behavioral_executions",
-                "the run",
+                ("the run", "its workflow"),
                 "240",
                 expected,
                 &mut v,
@@ -1023,7 +1067,7 @@ impl RunsFollow {
                 &self.reports_before,
                 rows,
                 "workflow_outcome_reports",
-                "the report",
+                ("the report", "its workflow"),
                 "363",
                 expected,
                 &mut v,
@@ -1057,18 +1101,65 @@ impl RunsFollow {
                 expected.entry("provenance_log".to_string()).or_default().1 += changed;
             }
         }
+        if !self.experiments_before.is_empty() {
+            let ids: Vec<Uuid> = self.experiments_before.keys().copied().collect();
+            let rows: Vec<RowAndParentPair> = sqlx::query_as(
+                "SELECT x.id, x.owner_group_id, x.visibility::text, \
+                        c.owner_group_id, c.visibility::text \
+                   FROM experiments x \
+                   LEFT JOIN claims c ON c.id = x.hypothesis_id \
+                  WHERE x.id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .context("re-reading the experiments of the batch's parents")?;
+            tally(
+                &self.experiments_before,
+                rows,
+                "experiments",
+                ("the experiment", "its hypothesis"),
+                "426",
+                expected,
+                &mut v,
+            );
+        }
+        if !self.experiment_results_before.is_empty() {
+            let ids: Vec<Uuid> = self.experiment_results_before.keys().copied().collect();
+            let rows: Vec<RowAndParentPair> = sqlx::query_as(
+                "SELECT r.id, r.owner_group_id, r.visibility::text, \
+                        x.owner_group_id, x.visibility::text \
+                   FROM experiment_results r \
+                   LEFT JOIN experiments x ON x.id = r.experiment_id \
+                  WHERE r.id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .context("re-reading the experiment results of the batch's parents")?;
+            tally(
+                &self.experiment_results_before,
+                rows,
+                "experiment_results",
+                ("the result", "its experiment"),
+                "426",
+                expected,
+                &mut v,
+            );
+        }
         Ok(v)
     }
 }
 
 /// One half of [`RunsFollow::expect_into`]: count the rows of `table` whose
 /// pair moved since `before` into `expected[table]`'s updates, and push a
-/// violation for each that does not carry its parent's pair now.
+/// violation for each that does not carry its parent's pair now. `what` and
+/// `parent` name the row and its parent in that violation.
 fn tally(
     before: &BTreeMap<Uuid, (Uuid, String)>,
     rows: Vec<RowAndParentPair>,
     table: &str,
-    what: &str,
+    (what, parent): (&str, &str),
     migration: &str,
     expected: &mut BTreeMap<String, (i64, i64, i64)>,
     v: &mut Vec<String>,
@@ -1081,7 +1172,7 @@ fn tally(
         if let (Some(pg), Some(pv)) = (pg, pv) {
             if (pg, pv.as_str()) != (g, vis.as_str()) {
                 v.push(format!(
-                    "{table} {id}: {what} carries ({vis}, {g}) but its workflow is ({pv}, \
+                    "{table} {id}: {what} carries ({vis}, {g}) but {parent} is ({pv}, \
                      {pg}); migration {migration}'s follow trigger did not re-stamp it"
                 ));
             }
