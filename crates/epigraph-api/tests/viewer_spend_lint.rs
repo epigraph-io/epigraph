@@ -945,7 +945,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ExperimentRepository::create",
         ],
     ),
-    // gated (R-51: `require_hypothesis`, read access), then read under the
+    // gated (`require_hypothesis`, read access), then read under the
     // row policy: since migration 426 experiments carry their hypothesis's
     // tenancy, and the hypothesis they list under was read through the viewer
     // first.
