@@ -23,7 +23,8 @@
 //!
 //! * `EvidenceRepository::{get_by_id, get_by_claim, provided_for_claim_as_of,
 //!   detail_by_id, by_relationship_for_claim, list_filtered, count_filtered,
-//!   search_by_embedding, source_urls_by_claim_ids}` and
+//!   search_by_embedding, search_figure_claims_by_embedding,
+//!   source_urls_by_claim_ids}` and
 //!   `GraphViewRepository::subgraph_evidence` —
 //!   every HTTP route and MCP tool that returns evidence content reaches it
 //!   through one of these, with the request's `Viewer`
@@ -88,6 +89,9 @@ struct Fx {
     stranger: Uuid,
     claim: Uuid,
     hidden: Uuid,
+    /// A hidden FIGURE row, on its own public claim, for the figure-only read
+    /// (`search_figure_claims_by_embedding`), which never returns `hidden`.
+    hidden_figure: Uuid,
 }
 
 fn vec_literal(x: f32) -> String {
@@ -153,12 +157,36 @@ async fn seed(pool: &PgPool) -> Fx {
     .execute(pool)
     .await
     .expect("leave the edge public");
+    // No caption and no image: migration 349 refuses either without a paper
+    // whose licence permits retention. The vector is what the read ranks.
+    let figure_claim =
+        fixture::seed_public_claim(pool, owner, "a public claim with a hidden figure").await;
+    let hidden_figure = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO evidence (id, claim_id, evidence_type, content_hash, properties, embedding) \
+         VALUES ($1, $2, 'figure', $3, $4, $5::vector)",
+    )
+    .bind(hidden_figure)
+    .bind(figure_claim)
+    .bind(hidden_figure.as_bytes().repeat(2))
+    .bind(serde_json::json!({ "type": "figure", "figure_id": SENTINEL }))
+    .bind(vec_literal(0.01))
+    .execute(pool)
+    .await
+    .expect("seed figure evidence");
+    sqlx::query("UPDATE evidence SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(hidden_figure)
+        .bind(owner_group)
+        .execute(pool)
+        .await
+        .expect("hide figure evidence");
     Fx {
         owner_group,
         owner,
         stranger,
         claim,
         hidden,
+        hidden_figure,
     }
 }
 
@@ -235,6 +263,19 @@ async fn probe(conn: &mut PgConnection, viewer: &Viewer, fx: &Fx) -> BTreeMap<&'
             .expect("search_by_embedding")
             .iter()
             .any(|r| r.id == h),
+    );
+    seen.insert(
+        "EvidenceRepository::search_figure_claims_by_embedding",
+        EvidenceRepository::search_figure_claims_by_embedding(
+            &mut *conn,
+            viewer,
+            &vec_literal(0.01),
+            50,
+        )
+        .await
+        .expect("search_figure_claims_by_embedding")
+        .iter()
+        .any(|r| r.evidence_id == fx.hidden_figure),
     );
     seen.insert(
         "EvidenceRepository::source_urls_by_claim_ids",
