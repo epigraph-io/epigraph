@@ -424,6 +424,11 @@ require_scope_extractor!(RequireScopeWebhooksWrite, "webhooks:write");
 // body parsing, so a scope failure is 403 rather than 422 (issue #128).
 require_scope_extractor!(RequireScopeGroupsWrite, "groups:write");
 require_scope_extractor!(RequireScopeGroupsAdmin, "groups:admin");
+// `groups:read` gates the member list (`GET /api/v1/groups/:id/members`,
+// migration 427), checked alongside a live membership in the group. An
+// extractor, not an inline `check_scopes`, so the inline-scope ratchet
+// (`tests/inline_scope_check_ratchet.rs`) does not grow.
+require_scope_extractor!(RequireScopeGroupsRead, "groups:read");
 
 /// An authenticated caller whose token names an `agents.id`. **No scope check.**
 ///

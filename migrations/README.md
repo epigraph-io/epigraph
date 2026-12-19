@@ -7142,6 +7142,44 @@ the commit that closes it. No block is open.
   `docs/runbooks/425-undo.sql` (roll the binary back FIRST; drops the table, the index and both
   columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
   hierarchical report row).
+- **427**: `group_member_roster` (backlog a73da110). No agent-facing surface listed anyone else's
+  membership: `GET /api/v1/groups/:id` counts explicit rows only, and the one roster with
+  role-derived members (165's `epigraph_group_role_roster`) is maintenance-only. Adds the SECURITY
+  DEFINER `epigraph_group_member_roster(group) RETURNS TABLE (agent_id, role, source, since)`:
+  `direct` rows are 273's `epigraph_group_live_roster` (lapsed rows excluded, `since` =
+  `joined_at`); `role-derived` rows are every agent 249's `epigraph_role_derived_memberships(agent,
+  now())` answers the group for, enumerated only from live bindings of the group, holders whose
+  assignment is live now, and (when the binding admits agents) their live-linked or allowlisted
+  agents. A personal group answers only the caller's rows. It answers only when the session
+  principal is a live member of the group (236's bound `epigraph_live_memberships`) AND the
+  stamp holds it, or on a maintenance or superuser session; otherwise no row, as for an unknown
+  id. NEW to the application role: the derived members of one's own group (165 section 4 kept
+  only the UNBOUND helpers maintenance-only; they are unchanged), and through a derived row's
+  `since` (the later of the binding's creation and the holder's assignment start) the instant a
+  holder's role assignment went live when it postdates the binding. `ROWS 20 COST 100`; path
+  `pg_catalog, pg_temp`; owner `epigraph_maintenance`, EXECUTE to `epigraph_app` only. Registered
+  in `tenancy_backfill.rs` (`DEFERRED_DEFINER_FUNCTIONS`, `OPERATOR_FUNCTION_GRANTS`). Called by
+  MCP `list_group_members` and `GET /api/v1/groups/:id/members` (`groups:read`). Pinned by
+  `epigraph-db/tests/group_member_roster_427.rs`. Undo: `docs/runbooks/427-undo.sql` (roll the
+  binaries back first). **Deploy order:** migrate first (the binaries get 42883 without it).
+  **Applied to throwaway databases only, NOT to any deployed database.**
+- **429**: `external_identifiers_definer_guard` (backlog 8d65c171). Under an owner that is not a
+  member of `epigraph_maintenance` (a tenancy backfill re-own under the wrong owner), 423's
+  `epigraph_sync_external_identifiers` was refused 42501 on every write of a declared record, but
+  its DELETE half matched no row of the FORCEd `external_identifiers` and raised nothing: a record
+  deleted, or updated to declare no identity (key removed, `null`, `[]`), committed with its
+  crosswalk rows left behind, still holding the identity's key in the owner group. Re-states the
+  function (md5 precondition on 423's body, 55000 otherwise; owner and ACL unchanged) with one
+  guard before any branch: while row security applies to the owner on the crosswalk and neither
+  `epigraph_bypass()` nor `epigraph_definer_bypass()` admits the session, the trigger refuses
+  42501 naming the function and its owner (never the record). A superuser or BYPASSRLS owner (423's
+  path when the maintenance role is absent) and the maintenance owner run as before. Pinned by
+  `epigraph-db/tests/external_identifiers_definer_429.rs` (a non-member owner holding every grant
+  is refused on a DELETE and on both declaration-dropping UPDATEs, the crosswalk unchanged; the
+  maintenance, superuser and BYPASSRLS owners still clear the rows; the precondition; the undo).
+  Undo: `docs/runbooks/429-undo.sql` (restores 423's body; md5 precondition, 55000 on a later
+  re-statement). **Deploy order:** migrate, then any binary (no binary depends on it).
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

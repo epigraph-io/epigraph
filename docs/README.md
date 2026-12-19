@@ -29,7 +29,8 @@ added here with a line saying what it is for.
 
 - [`architecture/`](architecture/): living design notes for how the system
   is built (noun-claims and verb-edges, edge provenance, memory features,
-  the proposed per-space embedding store).
+  the proposed per-space embedding store, crate layering, and MIRA
+  independence: the core never depends on MIRA).
   A doc with a `**Status:**` line at its top says there whether it is
   canonical or informational; one without that line (the memory-features
   design) makes no claim to match the current code.
@@ -43,6 +44,9 @@ added here with a line saying what it is for.
   records give the reasoning, from the surviving pull request bodies and
   specs, for invariant-setting changes made before the commit protocol
   (2026-05-31), each tied to the `CLAUDE.md` rule it grounds.
+- [`social-graph/`](social-graph/DESIGN.md): the proposed design for person and
+  organisation agents, typed relationship ties between them, their privacy
+  rules and social traversal. A draft for operator sign-off; not implemented.
 - [`tenancy/`](tenancy/): the multi-user tenancy plan, its completion plan
   and handoff record, and follow-up notes. Historical working documents;
   [`tenancy.md`](tenancy.md) is the current reference.

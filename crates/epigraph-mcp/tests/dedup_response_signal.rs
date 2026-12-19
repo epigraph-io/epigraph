@@ -333,3 +333,100 @@ async fn batch_dedup_lists_only_inputs_the_entry_supplied(pool: PgPool) {
         "{json}"
     );
 }
+
+/// A content-hash hit whose `evidence_data` repeats evidence the same tenancy
+/// already attached to the claim (backlog 24719c37). The per-owner evidence
+/// de-duplication refuses that row, and `submit_claim` answered with an opaque
+/// INTERNAL_ERROR, the deduplicated block's `dataset` / `evidence_data`
+/// "applied" never reached. It must be a named refusal that names the claim
+/// and writes nothing: with a dataset (the case the item reports) and as a
+/// plain identical resubmit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_content_hash_hit_repeating_its_evidence_data_is_refused_by_name(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let content = "24719c37: a resubmit repeating its evidence_data must be refused by name";
+    let evidence = "24719c37 evidence body, filed once";
+
+    let first = first_text(
+        &epigraph_mcp::tools::claims::submit_claim(
+            &server,
+            &viewer,
+            submit(content, evidence, &["dup-ev-a"]),
+            None,
+        )
+        .await
+        .expect("first submit"),
+    );
+    let claim_id = first["claim_id"].as_str().expect("claim_id").to_string();
+
+    let counts = || async {
+        let row: (i64, i64, Vec<String>) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM evidence e WHERE e.claim_id = c.id), \
+                    (SELECT COUNT(*) FROM reasoning_traces t WHERE t.claim_id = c.id), \
+                    c.labels \
+               FROM claims c WHERE c.content = $1",
+        )
+        .bind(content)
+        .fetch_one(&pool)
+        .await
+        .expect("measure the claim");
+        row
+    };
+    let (ev_before, traces_before, _) = counts().await;
+    assert_eq!(
+        ev_before, 1,
+        "calibration: the first submit wrote one evidence row"
+    );
+
+    let mut with_dataset = submit(content, evidence, &["dup-ev-b"]);
+    with_dataset.dataset = Some(
+        serde_json::from_value(serde_json::json!({
+            "root_uri": "s3://lab-runs/24719c37/run-0001",
+            "manifest_hash":
+                "blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            "file_count": 3,
+            "total_bytes": 4096
+        }))
+        .expect("a valid dataset"),
+    );
+    let plain = submit(content, evidence, &["dup-ev-c"]);
+
+    for (case, params) in [("with a dataset", with_dataset), ("plain", plain)] {
+        let err = epigraph_mcp::tools::claims::submit_claim(&server, &viewer, params, None)
+            .await
+            .expect_err("a resubmit repeating its evidence_data must be refused");
+        assert_ne!(
+            err.code,
+            rmcp::model::ErrorCode::INTERNAL_ERROR,
+            "{case}: an evidence_data duplicate answered an opaque internal error: {err:?}"
+        );
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{case}: {err:?}"
+        );
+        assert!(
+            err.message.contains(&claim_id) && err.message.contains("evidence_data"),
+            "{case}: the refusal must name the claim and the input to change: {err:?}"
+        );
+        let data = err.data.as_ref().expect("refusal data");
+        assert_eq!(
+            data["rule"], "evidence_data_already_on_claim",
+            "{case}: {data}"
+        );
+        assert_eq!(data["claim_id"], claim_id.as_str(), "{case}: {data}");
+
+        // MEASURED: nothing was written, labels included.
+        let (ev, traces, labels) = counts().await;
+        assert_eq!(ev, ev_before, "{case}: an evidence row was written");
+        assert_eq!(
+            traces, traces_before,
+            "{case}: a reasoning trace was written"
+        );
+        assert!(
+            !labels.contains(&"dup-ev-b".to_string()) && !labels.contains(&"dup-ev-c".to_string()),
+            "{case}: the refused call's labels were merged: {labels:?}"
+        );
+    }
+}

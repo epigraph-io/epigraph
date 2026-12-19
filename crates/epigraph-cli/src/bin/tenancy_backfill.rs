@@ -3184,11 +3184,17 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // `epigraph_bypass()` or `epigraph_definer_bypass()` (the owner). Under a
     // non-member owner, or one without INSERT on the table, every write of a
     // record that declares `properties.external` (an import, a supersession
-    // of such a record) is refused 42501: fail CLOSED (loud). Its DELETE
-    // matches no row and raises nothing, so a record deleted under such an
-    // owner leaves its crosswalk rows behind (quiet). They keep the
-    // identity's key in that owner group, so once the owner is corrected a
-    // new import of it is refused 23505 until they are removed.
+    // of such a record) is refused 42501: fail CLOSED (loud). On 423's body
+    // its DELETE matched no row and raised nothing, so a record deleted (or
+    // updated to declare no identity) under such an owner left its crosswalk
+    // rows behind, holding the identity's key in that owner group. Since 429
+    // (backlog 8d65c171) the body refuses 42501 first, naming its owner,
+    // whenever row security applies to the owner and neither bypass helper
+    // admits the session, so the DELETE, the declaration-dropping UPDATE and
+    // every write fail CLOSED (loud). A BYPASSRLS non-member owner is not
+    // refused: row security never hides the rows from it, so it keeps the
+    // crosswalk correct, with more authority than intended (only this entry
+    // reports it).
     ("epigraph_sync_external_identifiers", 423),
     // 424 (backlog 510d3fe3), the attestor's read of the prompt frame stored
     // under a key it names. It reads the FORCEd `agent_prompt_blobs` through
@@ -3198,6 +3204,14 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // every key that already holds a different frame: fail CLOSED (loud), but
     // with a misleading "read it again" reason, which this entry reports.
     ("epigraph_agent_prompt_stored_frame", 424),
+    // 427 (backlog a73da110), one group's live roster, direct and
+    // role-derived, answered to a live member of the group. Its reads of the
+    // FORCEd `group_memberships`, `groups`, `group_role_bindings` and
+    // `role_assignments` are admitted by `epigraph_definer_bypass()` (the
+    // owner), and it executes 123's, 165's/249's and 273's maintenance-only
+    // helpers as their owner. Under a non-member owner those calls are refused
+    // 42501: every roster read errors, fail CLOSED (loud).
+    ("epigraph_group_member_roster", 427),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4649,6 +4663,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_group_live_roster",
         "public.epigraph_group_live_roster(uuid)",
+        true,
+    ),
+    // 427: `GET /api/v1/groups/:id/members` and MCP `list_group_members`
+    // call it on the caller's stamped request connection; without the grant
+    // both are 42501 (a 500), still refused.
+    (
+        "epigraph_group_member_roster",
+        "public.epigraph_group_member_roster(uuid)",
         true,
     ),
     // 309: the human-identity disclosure session wrappers, called on the

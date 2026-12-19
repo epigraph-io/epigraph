@@ -324,6 +324,7 @@ const EXTRACTORS: &[(&str, &str)] = &[
     ("RequireScopeWebhooksWrite", "webhooks:write"),
     ("RequireScopeGroupsWrite", "groups:write"),
     ("RequireScopeGroupsAdmin", "groups:admin"),
+    ("RequireScopeGroupsRead", "groups:read"),
 ];
 
 fn src_dir() -> PathBuf {
