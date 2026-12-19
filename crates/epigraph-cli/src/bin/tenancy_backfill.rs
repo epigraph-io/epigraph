@@ -3204,6 +3204,14 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // every key that already holds a different frame: fail CLOSED (loud), but
     // with a misleading "read it again" reason, which this entry reports.
     ("epigraph_agent_prompt_stored_frame", 424),
+    // 427 (backlog a73da110), one group's live roster, direct and
+    // role-derived, answered to a live member of the group. Its reads of the
+    // FORCEd `group_memberships`, `groups`, `group_role_bindings` and
+    // `role_assignments` are admitted by `epigraph_definer_bypass()` (the
+    // owner), and it executes 123's, 165's/249's and 273's maintenance-only
+    // helpers as their owner. Under a non-member owner those calls are refused
+    // 42501: every roster read errors, fail CLOSED (loud).
+    ("epigraph_group_member_roster", 427),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4655,6 +4663,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_group_live_roster",
         "public.epigraph_group_live_roster(uuid)",
+        true,
+    ),
+    // 427: `GET /api/v1/groups/:id/members` and MCP `list_group_members`
+    // call it on the caller's stamped request connection; without the grant
+    // both are 42501 (a 500), still refused.
+    (
+        "epigraph_group_member_roster",
+        "public.epigraph_group_member_roster(uuid)",
         true,
     ),
     // 309: the human-identity disclosure session wrappers, called on the

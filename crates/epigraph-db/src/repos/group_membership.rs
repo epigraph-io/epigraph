@@ -2,6 +2,7 @@
 
 use crate::errors::DbError;
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 use tracing::instrument;
 use uuid::Uuid;
@@ -17,6 +18,36 @@ pub struct MembershipRow {
     pub role: String,
     pub joined_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// One row of a group's LIVE roster (migration 427's
+/// `epigraph_group_member_roster`): a member, the role it holds, and whether
+/// it holds it by a `group_memberships` row (`direct`) or through a role
+/// binding (`role-derived`, migration 165).
+#[derive(Debug, Clone, FromRow, PartialEq, Eq)]
+pub struct LiveRosterRow {
+    pub agent_id: Uuid,
+    pub role: String,
+    /// `direct` or `role-derived`.
+    pub source: String,
+    /// `direct`: the row's `joined_at`. `role-derived`: the later of the
+    /// binding's creation and the start of the holder's live assignment.
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// One entry of the member list `GET /api/v1/groups/:id/members` and MCP
+/// `list_group_members` return: a [`LiveRosterRow`] with the agent's name and
+/// kind as its agent-lookup card shows them to the caller
+/// ([`crate::AgentLookupRepository::cards_without_counts`], migration 309's
+/// disclosure rule: an unnamed human reads under its `oauth:` placeholder).
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupMemberEntry {
+    pub agent_id: Uuid,
+    pub display_name: Option<String>,
+    pub kind: crate::AgentKind,
+    pub role: String,
+    pub source: String,
+    pub since: Option<DateTime<Utc>>,
 }
 
 /// Outcome of [`GroupMembershipRepository::revoke_member_unless_last_admin`].
@@ -642,6 +673,86 @@ impl GroupMembershipRepository {
         .await?;
 
         Ok(rows)
+    }
+
+    /// The LIVE roster of a group, direct and role-derived members with their
+    /// roles (migration 427's `epigraph_group_member_roster`), on the caller's
+    /// stamped connection.
+    ///
+    /// The definer answers only when the connection's principal is a live
+    /// member of the group and its stamp holds the group (or on a maintenance
+    /// or superuser session); otherwise, and for an id that names no group,
+    /// it returns no row. A personal group answers only the caller's rows.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn))]
+    pub async fn live_roster_conn(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+    ) -> Result<Vec<LiveRosterRow>, DbError> {
+        let rows: Vec<LiveRosterRow> = sqlx::query_as(
+            "SELECT agent_id, role, source, since \
+               FROM public.epigraph_group_member_roster($1)",
+        )
+        .bind(group_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows)
+    }
+
+    /// The member list of `group_id` for `caller`, as both surfaces serve it
+    /// (`GET /api/v1/groups/:id/members`, MCP `list_group_members`; backlog
+    /// a73da110), on a connection stamped from `caller`'s own viewer.
+    ///
+    /// `None` when `caller` is not a LIVE member of the group
+    /// ([`Self::is_member_conn`]: a lapsed row is not, a role-derived member
+    /// is), decided BEFORE anything else is read, so an id that names no group
+    /// and a group the caller is not in answer the same `None`. Otherwise the
+    /// [`Self::live_roster_conn`] rows, each with the agent's name and kind
+    /// from its card.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if a read fails.
+    pub async fn list_members_for_caller_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        group_id: Uuid,
+        caller: Uuid,
+    ) -> Result<Option<Vec<GroupMemberEntry>>, DbError> {
+        if !Self::is_member_conn(conn, group_id, caller).await? {
+            return Ok(None);
+        }
+        let rows = Self::live_roster_conn(conn, group_id).await?;
+        let mut ids: Vec<Uuid> = rows.iter().map(|r| r.agent_id).collect();
+        ids.dedup();
+        let pool = usize::try_from(crate::repos::agent_lookup::CANDIDATE_POOL).unwrap_or(200);
+        let mut cards = std::collections::HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(pool) {
+            for card in
+                crate::AgentLookupRepository::cards_without_counts(conn, viewer, chunk).await?
+            {
+                cards.insert(card.id, (card.display_name, card.kind));
+            }
+        }
+        Ok(Some(
+            rows.into_iter()
+                .map(|r| {
+                    let (display_name, kind) = cards
+                        .get(&r.agent_id)
+                        .cloned()
+                        .unwrap_or((None, crate::AgentKind::Unknown));
+                    GroupMemberEntry {
+                        agent_id: r.agent_id,
+                        display_name,
+                        kind,
+                        role: r.role,
+                        source: r.source,
+                        since: r.since,
+                    }
+                })
+                .collect(),
+        ))
     }
 
     /// Whether `agent_id` is a LIVE member of a group: see
