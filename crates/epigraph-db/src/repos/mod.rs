@@ -356,7 +356,9 @@ pub use edge_signature::{
 pub use evidence_encryption::{EvidenceEncryptionRepository, EvidenceEncryptionRow};
 pub use group::{GroupRepository, GroupRow};
 pub use group_key_epoch::{GroupKeyEpochRepository, KeyEpochRow, RotateOutcome};
-pub use group_membership::{GroupMembershipRepository, MembershipRow, RevokeOutcome};
+pub use group_membership::{
+    GroupMemberEntry, GroupMembershipRepository, LiveRosterRow, MembershipRow, RevokeOutcome,
+};
 pub use instance_admin::{InstanceAdminRepository, InstanceAdminRow};
 pub use job::{JobRepository, JobRow, JobTxError, ReapedRow, StrandedPlanRow};
 pub use match_features::{MatchFeatureRepository, PairFeatureRow};

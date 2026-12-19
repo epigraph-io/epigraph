@@ -3264,6 +3264,15 @@ pub struct CreateTeamGroupParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ListMyGroupsParams {}
 
+/// `list_group_members` (migration 427).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListGroupMembersParams {
+    #[schemars(
+        description = "UUID of a group you are a live member of (see list_my_groups). Any other id, a group you are not in or one that does not exist, is reported as not found."
+    )]
+    pub group_id: String,
+}
+
 /// `invite_to_group` (migration 263).
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct InviteToGroupParams {
