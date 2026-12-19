@@ -1,14 +1,16 @@
 //! `EvidenceRepository::search_figure_claims_by_embedding` (backlog c5f3bf83)
-//! on the HNSW index, and its `is_current` exclusion.
+//! on the HNSW index, its `is_current` exclusion, and its CLAIM-side viewer
+//! predicate on a privileged pool.
 //!
-//! The tenancy arms (a group-private claim's figure, a hidden figure row) are
-//! pinned by `epigraph-api/tests/sketch_search_app_role.rs` and
-//! `hidden_evidence_read_probe.rs`.
+//! The other tenancy arms are pinned elsewhere: a hidden figure row on a
+//! public claim by `hidden_evidence_read_probe.rs`, and a group-private
+//! claim's figure on the app role (RLS live) by
+//! `epigraph-api/tests/sketch_search_app_role.rs`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-use epigraph_db::EvidenceRepository;
+use epigraph_db::{EvidenceRepository, Viewer};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -164,5 +166,67 @@ async fn a_figure_of_a_retired_claim_is_not_returned(pool: PgPool) {
         claims,
         vec![live],
         "only the current claim answers (calibration: it is found at all)"
+    );
+}
+
+/// A PUBLIC figure row on a group-private claim, read on the superuser pool
+/// (RLS bypassed): only the in-query claim predicate keeps the claim's
+/// content from a non-member. A new evidence row inherits its claim's tenancy
+/// (migration 070) and a claim re-own propagates to its evidence, so the
+/// fixture hides the claim, re-publishes the figure row on its own, and
+/// asserts that state before the read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_figure_of_a_private_claim_is_withheld_from_a_stranger(pool: PgPool) {
+    let (owner, group) = fixture::seed_agent_with_group(&pool, "figure-claim-owner").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "figure-claim-stranger").await;
+    let claim = fixture::seed_public_claim(&pool, owner, "a private figure claim").await;
+    let figure = seed_evidence(&pool, claim, "figure", &vec_angle(0.0)).await;
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("hide the claim");
+    // The re-own propagates to the claim's evidence (`epigraph_propagate_tenancy`);
+    // re-publish the figure row alone, so only the claim is private.
+    sqlx::query("UPDATE evidence SET visibility = 'public', owner_group_id = $2 WHERE id = $1")
+        .bind(figure)
+        .bind(fixture::world_group(&pool).await)
+        .execute(&pool)
+        .await
+        .expect("re-publish the figure row");
+    let (claim_vis, evidence_vis): (String, String) = sqlx::query_as(
+        "SELECT c.visibility::text, e.visibility::text \
+           FROM evidence e JOIN claims c ON c.id = e.claim_id WHERE e.id = $1",
+    )
+    .bind(figure)
+    .fetch_one(&pool)
+    .await
+    .expect("read the tenancy back");
+    assert_eq!(
+        (claim_vis.as_str(), evidence_vis.as_str()),
+        ("group", "public"),
+        "CALIBRATION: a public figure row on a group-private claim"
+    );
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    let owner_viewer = Viewer::resolve(&pool, owner).await.expect("resolve");
+    let stranger_viewer = Viewer::resolve(&pool, stranger).await.expect("resolve");
+    let mut found = Vec::new();
+    for viewer in [&owner_viewer, &stranger_viewer] {
+        let hits = EvidenceRepository::search_figure_claims_by_embedding(
+            &mut conn,
+            viewer,
+            &vec_angle(0.0),
+            10,
+        )
+        .await
+        .expect("figure search");
+        found.push(hits.iter().any(|h| h.claim_id == claim));
+    }
+    assert!(found[0], "CALIBRATION: the owner finds its claim's figure");
+    assert!(
+        !found[1],
+        "a stranger must not read a private claim through its public figure"
     );
 }
