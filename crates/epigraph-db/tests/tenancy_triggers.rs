@@ -1046,14 +1046,20 @@ async fn every_tenancy_trigger_is_enabled(pool: PgPool) {
     // `<table>_provenance_log_inherit_tenancy` arms re-stamp a record's rows
     // when the record (claim, evidence, trace, frame, edge, agent) changes its
     // pair.
+    //
+    // 37 SINCE MIGRATION 426 (backlog 75d6dd3c): the two experiment stamps
+    // (`experiments_inherit_tenancy`, `experiment_results_inherit_tenancy`)
+    // and the two follows (`claims_experiments_inherit_tenancy`,
+    // `experiments_experiment_results_inherit_tenancy`).
     assert_eq!(
-        armed, 33,
-        "expected 33 tenancy triggers (3 named + 17 claim-derived inheritors + \
+        armed, 37,
+        "expected 37 tenancy triggers (3 named + 17 claim-derived inheritors + \
          migration 240's three workflow→run inheritors + migration 363's two \
          workflow→report inheritors + migration 368's workflow→edge re-meet + \
-         migration 421's ledger stamp and its six record→ledger arms); \
+         migration 421's ledger stamp and its six record→ledger arms + \
+         migration 426's two experiment stamps and two parent→row follows); \
          found {armed}. A changed count means arm (c)'s table set moved, or a \
-         240, 363, 368 or 421 trigger is gone."
+         240, 363, 368, 421 or 426 trigger is gone."
     );
 }
 

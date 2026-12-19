@@ -7142,6 +7142,38 @@ the commit that closes it. No block is open.
   `docs/runbooks/425-undo.sql` (roll the binary back FIRST; drops the table, the index and both
   columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
   hierarchical report row).
+- **426**: `experiments_tenancy` (backlog 75d6dd3c, first slice of the NRS T1 umbrella).
+  `experiments` and `experiment_results` had no tenancy and no row security, so every
+  application session read every experiment's protocol and every result's measurements,
+  a group-private hypothesis's included, and `epigraph_node_tenancy` met an `experiment` or
+  `experiment_result` edge endpoint as ('public', world). Adds `owner_group_id` and
+  `visibility` to both (062's tier-A shape and constraint names, NOT NULL, no default). The
+  backfill gives each experiment its hypothesis claim's pair and each result its experiment's;
+  it refuses (EXP01) a migrator that cannot read every row and (EXP02) any row it cannot derive.
+  BEFORE INSERT definers stamp the parent's pair over any declaration (a missing parent is
+  23503); AFTER UPDATE follows on `claims` and `experiments` re-stamp the children when the
+  parent's pair changes; a row guard refuses re-pointing a row to another parent (EXP03) and a
+  visibility change outside a privileged writer (EXP04); 115's owner guard is installed. Row
+  security ENABLEd and FORCEd in 077's tier-A shape (read: public or a session group; write:
+  a writable group), 115's owner-delete rule, 126's refusal-only elevated arms (class T-PLAN).
+  `epigraph_node_tenancy` (405's body, md5-guarded) gains `experiment` and
+  `experiment_result` arms, and a one-time re-meet (258 section 4's statement) narrows the
+  existing edges with a group-private experiment or result endpoint (held when they would need
+  three groups, skipped when an endpoint dangles; NOTICE with the counts). `entity_types`
+  marks both types `columns`; 069's `experiments` `tenancy_exempt` row is deleted.
+  `experiment_entities` is NOT changed (an instance-wide registry with no derivable owner; its
+  class needs a ruling with `entities`), nor is `epigraph_propagate_tenancy`; an experiment's
+  non-claim edges are not re-met when its hypothesis is later re-tenanted. Registered in
+  `state.rs` (`FORCE_PROTECTED_SET` and the marker-gated `TENANCY_TRIGGERS_426` boot check),
+  `docs/runbooks/079-undo.sql`, the tenancy ratchets, the tenancy backfill CLI's endpoint and
+  definer registers, and the operator CLI's `tables::RunsFollow` census (without it every
+  restrict, reown, regroup, hide or reverse batch over a hypothesis with an experiment rolls
+  back). Pinned by `epigraph-db/tests/experiments_tenancy.rs`. Undo: `docs/runbooks/426-undo.sql`
+  (roll the binary back FIRST; run it before 405's undo, since it restores 405's oracle body).
+  Before deploying, measure the live schema of both tables (023 was applied out of band) and
+  the count of rows whose parent is missing. **Deploy order:** migrate, then the binary (an
+  older operator binary refuses batches over hypotheses with experiments). **Applied to
+  throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

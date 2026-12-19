@@ -1,0 +1,615 @@
+//! Migration 426 (backlog 75d6dd3c, NRS T1 first slice): `experiments`
+//! carries the tenancy of its hypothesis claim and `experiment_results` the
+//! tenancy of its experiment, under FORCEd row security, measured AS the
+//! application role under real stamps.
+//!
+//! An experiment's row holds its protocol and method choice; a result's row
+//! its raw and processed measurements. Before 426 neither table had tenancy or
+//! row security (069 ledgered `experiments` in `tenancy_exempt`), so ANY
+//! application session read every experiment and result of every hypothesis,
+//! group-private ones included, and an edge onto one met it as public.
+//!
+//! * A non-member, stamped or unstamped, reads no experiment or result of a
+//!   group hypothesis; a member reads them; everyone reads a public one's.
+//! * Both follow the hypothesis: narrowing the claim hides them, restoring it
+//!   shows them again.
+//! * A session writes an experiment or result only into a group it writes
+//!   (the routes' hypothesis write gate), never re-points one and never
+//!   changes its visibility; the row's pair is its parent's whatever the
+//!   writer declared.
+//! * An edge onto a group experiment or result is a group edge, at write time
+//!   and (for an edge written before 426) after the migration's re-meet.
+//!
+//! # Verified to fail
+//!
+//! The first four tests and the edge test name no column 426 adds, so they
+//! run on a pre-426 schema. With `migrations/426_experiments_tenancy.sql` moved
+//! out of the directory: `a_non_member_reads_no_experiment_of_a_group_hypothesis`
+//! fails on the unstamped read (it reads all four protocols),
+//! `experiments_and_results_follow_their_hypothesis` on the first
+//! post-narrowing read, `a_session_writes_an_experiment_only_into_a_group_it_writes`
+//! on the stranger's insert (`Ok(1)`, not 42501), and
+//! `an_edge_onto_a_group_experiment_is_a_group_edge` on the result edge's
+//! visibility (`public`). With the two follow triggers dropped, the follow test
+//! fails the same way; with the `epigraph_node_tenancy` arms reverted, the edge
+//! test does.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+struct World {
+    scoped: ScopedPool,
+    /// An UNSTAMPED `epigraph_app` session: the raw application DSN.
+    plain: PgPool,
+    member: Viewer,
+    stranger: Viewer,
+    author: Uuid,
+    group: Uuid,
+    private_hypothesis: Uuid,
+    public_hypothesis: Uuid,
+}
+
+async fn world(pool: &PgPool) -> World {
+    let (m, g) = fixture::seed_agent_with_group(pool, "exp-member").await;
+    let (s, _) = fixture::seed_agent_with_group(pool, "exp-stranger").await;
+    let private_hypothesis = fixture::seed_group_claim(pool, m, g, "exp private hypothesis").await;
+    // A public hypothesis OWNED by the member's group (public claims written
+    // by an agent belong to its group; the stranger reads but does not write it).
+    let public_hypothesis = fixture::seed_group_claim(pool, m, g, "exp public hypothesis").await;
+    set_claim_visibility(pool, public_hypothesis, "public").await;
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    World {
+        scoped,
+        plain: fixture::downgraded_pool(pool, "epigraph_app").await,
+        member: Viewer::resolve(pool, m).await.expect("member viewer"),
+        stranger: Viewer::resolve(pool, s).await.expect("stranger viewer"),
+        author: m,
+        group: g,
+        private_hypothesis,
+        public_hypothesis,
+    }
+}
+
+/// Set a claim's visibility on the harness superuser, as a maintenance
+/// re-tenant does (a widening through the declassification switch 238 reads).
+async fn set_claim_visibility(pool: &PgPool, claim: Uuid, visibility: &str) {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT set_config('epigraph.allow_declassify', 'yes', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("allow declassify");
+    sqlx::query("UPDATE claims SET visibility = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(visibility)
+        .execute(&mut *tx)
+        .await
+        .expect("re-tenant the claim");
+    tx.commit().await.expect("commit");
+}
+
+/// One experiment on `hypothesis` with `protocol`, and one result of it whose
+/// `data_source` is `manual`, written on the harness superuser with no tenancy
+/// columns named (the shape every writer in the tree uses). Returns
+/// `(experiment, result)`.
+async fn seeded_experiment(
+    pool: &PgPool,
+    hypothesis: Uuid,
+    author: Uuid,
+    protocol: &str,
+) -> (Uuid, Uuid) {
+    let x: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(hypothesis)
+    .bind(author)
+    .bind(protocol)
+    .fetch_one(pool)
+    .await
+    .expect("seed experiment");
+    let r: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source, raw_measurements) \
+         VALUES ($1, 'manual', jsonb_build_array($2::text)) RETURNING id",
+    )
+    .bind(x)
+    .bind(protocol)
+    .fetch_one(pool)
+    .await
+    .expect("seed result");
+    (x, r)
+}
+
+/// The protocols of the experiments, and the first raw measurement of the
+/// results, that `conn` reads, each sorted.
+async fn read_on(conn: &mut sqlx::PgConnection) -> (Vec<String>, Vec<String>) {
+    let xs: Vec<String> = sqlx::query_scalar("SELECT protocol FROM experiments ORDER BY protocol")
+        .fetch_all(&mut *conn)
+        .await
+        .expect("read experiments");
+    let rs: Vec<String> =
+        sqlx::query_scalar("SELECT raw_measurements->>0 FROM experiment_results ORDER BY 1")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("read experiment_results");
+    (xs, rs)
+}
+
+async fn read_as(w: &World, viewer: &Viewer) -> (Vec<String>, Vec<String>) {
+    let mut read = w.scoped.read_as(viewer).await.expect("stamped read");
+    let out = read_on(&mut read).await;
+    read.commit().await.expect("close read");
+    out
+}
+
+async fn read_unstamped(w: &World) -> (Vec<String>, Vec<String>) {
+    let mut conn = w.plain.acquire().await.expect("unstamped connection");
+    read_on(&mut conn).await
+}
+
+fn both(v: &[&str]) -> (Vec<String>, Vec<String>) {
+    let s: Vec<String> = v.iter().map(|s| (*s).to_string()).collect();
+    (s.clone(), s)
+}
+
+/// `Err(SQLSTATE)` or `Ok(rows affected)` of `sql` (binding `id`, then
+/// `author`) on a transaction stamped from `viewer`, rolled back.
+async fn write_as(
+    w: &World,
+    viewer: &Viewer,
+    sql: &str,
+    id: Uuid,
+    author: Uuid,
+) -> Result<u64, String> {
+    let mut tx = w.scoped.begin_as(viewer).await.expect("stamped tx");
+    let r = sqlx::query(sql)
+        .bind(id)
+        .bind(author)
+        .execute(&mut *tx)
+        .await
+        .map(|r| r.rows_affected())
+        .map_err(|e| {
+            e.as_database_error()
+                .and_then(|d| d.code().map(|c| c.to_string()))
+                .unwrap_or_else(|| e.to_string())
+        });
+    drop(tx);
+    r
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_non_member_reads_no_experiment_of_a_group_hypothesis(pool: PgPool) {
+    let w = world(&pool).await;
+    seeded_experiment(&pool, w.private_hypothesis, w.author, "b private").await;
+    seeded_experiment(&pool, w.public_hypothesis, w.author, "a public").await;
+
+    assert_eq!(
+        read_unstamped(&w).await,
+        both(&["a public"]),
+        "an unstamped application session (the raw application DSN) must read the experiments \
+         and results of public hypotheses only"
+    );
+    assert_eq!(
+        read_as(&w, &w.stranger).await,
+        both(&["a public"]),
+        "a stamped non-member must read no experiment or result of a group hypothesis"
+    );
+    assert_eq!(
+        read_as(&w, &w.member).await,
+        both(&["a public", "b private"]),
+        "a member of the owner group reads its group's experiments and every public one"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn experiments_and_results_follow_their_hypothesis(pool: PgPool) {
+    let w = world(&pool).await;
+    seeded_experiment(&pool, w.public_hypothesis, w.author, "a run").await;
+    assert_eq!(
+        read_as(&w, &w.stranger).await,
+        both(&["a run"]),
+        "public before"
+    );
+
+    // restrict-claims / the privatization batch: a maintenance write on the
+    // CLAIM; nothing touches the experiment or its result directly.
+    set_claim_visibility(&pool, w.public_hypothesis, "group").await;
+    assert_eq!(
+        read_unstamped(&w).await,
+        both(&[]),
+        "after its hypothesis is narrowed, neither row stays readable to an unstamped session"
+    );
+    assert_eq!(
+        read_as(&w, &w.stranger).await,
+        both(&[]),
+        "after its hypothesis is narrowed, neither row stays readable to a non-member"
+    );
+    assert_eq!(
+        read_as(&w, &w.member).await,
+        both(&["a run"]),
+        "the member still reads both"
+    );
+
+    // The privatization RESTORE.
+    set_claim_visibility(&pool, w.public_hypothesis, "public").await;
+    assert_eq!(
+        read_as(&w, &w.stranger).await,
+        both(&["a run"]),
+        "a restored hypothesis's experiment and result are public again"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_session_writes_an_experiment_only_into_a_group_it_writes(pool: PgPool) {
+    let w = world(&pool).await;
+    let stranger = w.stranger.principal().expect("stranger principal");
+    let insert = "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+                  VALUES ($1, $2, 'p')";
+    assert_eq!(
+        write_as(&w, &w.member, insert, w.private_hypothesis, w.author).await,
+        Ok(1),
+        "a writer of the owner group records an experiment on its private hypothesis"
+    );
+    assert_eq!(
+        write_as(&w, &w.member, insert, w.public_hypothesis, w.author).await,
+        Ok(1),
+        "and on its public one"
+    );
+    assert_eq!(
+        write_as(&w, &w.stranger, insert, w.private_hypothesis, stranger).await,
+        Err("42501".into()),
+        "a stranger cannot record an experiment on a hypothesis it does not read"
+    );
+    assert_eq!(
+        write_as(&w, &w.stranger, insert, w.public_hypothesis, stranger).await,
+        Err("42501".into()),
+        "a READER of a public hypothesis outside its owner group cannot record an experiment \
+         on it either: the routes' hypothesis write gate, now the row's own rule"
+    );
+
+    let (x, r) = seeded_experiment(&pool, w.public_hypothesis, w.author, "seeded").await;
+    for (sql, id) in [
+        (
+            "UPDATE experiments SET status = 'running' WHERE id = $1 AND $2::uuid IS NOT NULL",
+            x,
+        ),
+        (
+            "UPDATE experiment_results SET status = 'complete' \
+             WHERE id = $1 AND $2::uuid IS NOT NULL",
+            r,
+        ),
+    ] {
+        assert_eq!(
+            write_as(&w, &w.stranger, sql, id, stranger).await,
+            Err("42501".into()),
+            "a non-writer cannot edit a public experiment or result it reads: {sql}"
+        );
+        assert_eq!(
+            write_as(&w, &w.member, sql, id, w.author).await,
+            Ok(1),
+            "a writer of the owner group edits it: {sql}"
+        );
+    }
+    for (sql, id) in [
+        (
+            "DELETE FROM experiment_results WHERE id = $1 AND $2::uuid IS NOT NULL",
+            r,
+        ),
+        (
+            "DELETE FROM experiments WHERE id = $1 AND $2::uuid IS NOT NULL",
+            x,
+        ),
+    ] {
+        assert_eq!(
+            write_as(&w, &w.stranger, sql, id, stranger).await,
+            Ok(0),
+            "a non-writer deletes nothing: {sql}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_onto_a_group_experiment_is_a_group_edge(pool: PgPool) {
+    let w = world(&pool).await;
+    let (x, r) = seeded_experiment(&pool, w.private_hypothesis, w.author, "edge").await;
+    // The CLI's `result_of` edge (bin/experiment.rs): neither end is a claim.
+    let (vis, owner): (String, Uuid) = sqlx::query_as(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'experiment_result', $2, 'experiment', 'result_of') \
+         RETURNING visibility::text, owner_group_id",
+    )
+    .bind(r)
+    .bind(x)
+    .fetch_one(&pool)
+    .await
+    .expect("result_of edge");
+    assert_eq!(
+        (vis.as_str(), owner),
+        ("group", w.group),
+        "an edge between a private experiment and its result takes their group, never \
+         ('public', world)"
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM edges WHERE relationship = 'result_of'")
+        .fetch_one(&w.plain)
+        .await
+        .expect("unstamped edge read");
+    assert_eq!(
+        n, 0,
+        "an unstamped session reads no edge of a private experiment"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_stamp_is_the_parent_pair_and_a_row_is_never_moved(pool: PgPool) {
+    let w = world(&pool).await;
+    let world_group = fixture::world_group(&pool).await;
+    // A writer that DECLARES ('public', world) gets its parent's pair.
+    let (x, vis, owner): (Uuid, String, Uuid) = sqlx::query_as(
+        "INSERT INTO experiments (hypothesis_id, created_by, visibility, owner_group_id) \
+         VALUES ($1, $2, 'public', $3) RETURNING id, visibility::text, owner_group_id",
+    )
+    .bind(w.private_hypothesis)
+    .bind(w.author)
+    .bind(world_group)
+    .fetch_one(&pool)
+    .await
+    .expect("stamped experiment insert");
+    assert_eq!(
+        (vis.as_str(), owner),
+        ("group", w.group),
+        "the hypothesis's pair"
+    );
+    let (r, vis, owner): (Uuid, String, Uuid) = sqlx::query_as(
+        "INSERT INTO experiment_results (experiment_id, data_source, visibility, owner_group_id) \
+         VALUES ($1, 'manual', 'public', $2) RETURNING id, visibility::text, owner_group_id",
+    )
+    .bind(x)
+    .bind(world_group)
+    .fetch_one(&pool)
+    .await
+    .expect("stamped result insert");
+    assert_eq!(
+        (vis.as_str(), owner),
+        ("group", w.group),
+        "the experiment's pair"
+    );
+
+    let code = |e: sqlx::Error| {
+        e.as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string()))
+    };
+    // Not even the harness superuser re-points a row: it would keep its old
+    // parent's pair.
+    let repoint = sqlx::query("UPDATE experiments SET hypothesis_id = $2 WHERE id = $1")
+        .bind(x)
+        .bind(w.public_hypothesis)
+        .execute(&pool)
+        .await
+        .expect_err("an experiment is never re-pointed");
+    assert_eq!(code(repoint), Some("42501".into()));
+    let (x2, _) = seeded_experiment(&pool, w.public_hypothesis, w.author, "other").await;
+    let repoint = sqlx::query("UPDATE experiment_results SET experiment_id = $2 WHERE id = $1")
+        .bind(r)
+        .bind(x2)
+        .execute(&pool)
+        .await
+        .expect_err("a result is never re-pointed");
+    assert_eq!(code(repoint), Some("42501".into()));
+
+    // A writer of the owner group cannot widen its own private experiment.
+    assert_eq!(
+        write_as(
+            &w,
+            &w.member,
+            "UPDATE experiments SET visibility = 'public' WHERE id = $1 AND $2::uuid IS NOT NULL",
+            x,
+            w.author,
+        )
+        .await,
+        Err("42501".into()),
+        "an experiment's visibility is its hypothesis's; no application session changes it"
+    );
+
+    for (sql, id) in [
+        (
+            "INSERT INTO experiments (hypothesis_id, created_by) VALUES ($1, $2)",
+            Uuid::new_v4(),
+        ),
+        (
+            "INSERT INTO experiment_results (experiment_id, data_source) \
+             VALUES ($1, 'manual') RETURNING $2::uuid",
+            Uuid::new_v4(),
+        ),
+    ] {
+        let err = sqlx::query(sql)
+            .bind(id)
+            .bind(w.author)
+            .execute(&pool)
+            .await
+            .expect_err("a row of no parent is refused");
+        assert_eq!(code(err), Some("23503".into()), "{sql}");
+    }
+}
+
+/// The migrations up to and including `version`.
+fn migrator_through(version: i64) -> sqlx::migrate::Migrator {
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= version)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    }
+}
+
+async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    migrator.run(&mut *conn).await.expect("migrate");
+    sqlx::query("RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("RESET ALL");
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_backfill_takes_each_parents_pair_and_re_meets_the_edges(pool: PgPool) {
+    migrate(&pool, &migrator_through(425)).await;
+    let (m, g) = fixture::seed_agent_with_group(&pool, "exp-bf").await;
+    let private_h = fixture::seed_group_claim(&pool, m, g, "bf private").await;
+    let public_h = fixture::seed_public_claim(&pool, m, "bf public").await;
+    let (px, pr) = seeded_experiment(&pool, private_h, m, "bf private run").await;
+    let (qx, qr) = seeded_experiment(&pool, public_h, m, "bf public run").await;
+    let mut edges = Vec::new();
+    for (s, t) in [(pr, px), (qr, qx)] {
+        let e: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'experiment_result', $2, 'experiment', 'result_of') RETURNING id",
+        )
+        .bind(s)
+        .bind(t)
+        .fetch_one(&pool)
+        .await
+        .expect("pre-426 edge");
+        edges.push(e);
+    }
+    let pre: String = sqlx::query_scalar("SELECT visibility::text FROM edges WHERE id = $1")
+        .bind(edges[0])
+        .fetch_one(&pool)
+        .await
+        .expect("pre-426 edge pair");
+    assert_eq!(
+        pre, "public",
+        "CALIBRATION: below 426 a private experiment's edge is public"
+    );
+
+    migrate(&pool, &MIGRATOR).await;
+
+    let world_group = fixture::world_group(&pool).await;
+    let pair = |table: &'static str, id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let (v, o): (String, Uuid) = sqlx::query_as(&format!(
+                "SELECT visibility::text, owner_group_id FROM {table} WHERE id = $1"
+            ))
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("pair");
+            (v, o)
+        }
+    };
+    let grp = ("group".to_string(), g);
+    let publ = ("public".to_string(), world_group);
+    assert_eq!(pair("experiments", px).await, grp);
+    assert_eq!(pair("experiment_results", pr).await, grp);
+    assert_eq!(pair("experiments", qx).await, publ);
+    assert_eq!(pair("experiment_results", qr).await, publ);
+    assert_eq!(
+        pair("edges", edges[0]).await,
+        grp,
+        "the private experiment's edge is re-met into its group"
+    );
+    assert_eq!(
+        pair("edges", edges[1]).await,
+        publ,
+        "the public one's is left as it was"
+    );
+}
+
+/// The `public` catalog by name: relations with their row-security flags,
+/// functions (definition md5, owner, ACL), policies, triggers, constraints,
+/// the two tables' columns, the entity-type tiers and the exemption registry.
+async fn catalog(pool: &PgPool) -> std::collections::BTreeSet<String> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT 'rel ' || c.relname || ' ' || c.relkind::text || ' ' \
+                || c.relrowsecurity::text || ' ' || c.relforcerowsecurity::text \
+           FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT 'col ' || a.attrelid::regclass::text || '.' || a.attname || ' ' \
+                || format_type(a.atttypid, a.atttypmod) || ' ' || a.attnotnull::text \
+           FROM pg_attribute a \
+          WHERE a.attrelid IN ('public.experiments'::regclass, \
+                               'public.experiment_results'::regclass) \
+            AND a.attnum > 0 AND NOT a.attisdropped \
+         UNION ALL \
+         SELECT 'fn ' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ') ' \
+                || CASE WHEN p.prokind IN ('f', 'p') THEN md5(pg_get_functiondef(p.oid)) \
+                        ELSE md5(p.prosrc) END \
+                || ' ' || p.proowner::regrole::text || ' ' \
+                || COALESCE(p.proacl::text, '-') \
+           FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT 'pol ' || c.relname || '.' || pol.polname || ' ' || pol.polcmd::text || ' ' \
+                || COALESCE(pg_get_expr(pol.polqual, pol.polrelid), '-') || ' ' \
+                || COALESCE(pg_get_expr(pol.polwithcheck, pol.polrelid), '-') \
+           FROM pg_policy pol JOIN pg_class c ON c.oid = pol.polrelid \
+          WHERE c.relnamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT 'trg ' || c.relname || '.' || t.tgname || ' ' || pg_get_triggerdef(t.oid) \
+           FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+          WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT 'con ' || c.relname || '.' || k.conname || ' ' || pg_get_constraintdef(k.oid) \
+           FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid \
+          WHERE c.relnamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT 'tier ' || type_name || ' ' || tenancy_tier FROM entity_types \
+         UNION ALL \
+         SELECT 'exempt ' || table_name || ' ' || md5(reason || residual || reviewed_by) \
+           FROM tenancy_exempt",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("catalog");
+    rows.into_iter().collect()
+}
+
+/// `docs/runbooks/426-undo.sql` returns the catalog exactly to the one below
+/// 426 (069's registry row and 405's oracle restored), and a second run
+/// changes nothing.
+#[sqlx::test(migrations = false)]
+async fn the_426_undo_returns_the_catalog_below_426(pool: PgPool) {
+    migrate(&pool, &migrator_through(425)).await;
+    let before = catalog(&pool).await;
+    migrate(&pool, &migrator_through(426)).await;
+    let through = catalog(&pool).await;
+    assert!(
+        through
+            .difference(&before)
+            .any(|e| e.starts_with("pol experiments.experiments_tenancy ")),
+        "CALIBRATION: 426 adds the tenancy policy"
+    );
+
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/426-undo.sql"),
+    )
+    .expect("426-undo.sql");
+    for run in ["first", "second"] {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
+        let after = catalog(&pool).await;
+        assert_eq!(
+            after.symmetric_difference(&before).collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "after the {run} run the catalog is exactly the one below 426"
+        );
+    }
+}

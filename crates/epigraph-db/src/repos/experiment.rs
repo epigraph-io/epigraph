@@ -108,9 +108,11 @@ impl ExperimentRepository {
     /// the group that owns it (`claims.owner_group_id`), the two facts the
     /// experiment routes' hypothesis gate decides on (operator ruling R-51).
     ///
-    /// `experiments` and `experiment_results` carry no tenancy columns; what
-    /// an experiment belongs to is its hypothesis claim, so the claim is the
-    /// row the viewer's predicate filters. With `result_id`, the result must
+    /// What an experiment belongs to is its hypothesis claim, so the claim is
+    /// the row the viewer's predicate filters. (Since migration 426 the
+    /// `experiments` and `experiment_results` rows also carry that claim's
+    /// tenancy under FORCEd row security, so the row policy agrees with this
+    /// gate.) With `result_id`, the result must
     /// also belong to this experiment.
     ///
     /// `None` when the experiment does not exist, when its hypothesis is not
