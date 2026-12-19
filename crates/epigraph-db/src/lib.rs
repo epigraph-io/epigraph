@@ -223,6 +223,7 @@ pub use repos::{
     AUTHORED_EXPLICIT_KEY, AUTHORED_INGESTED_BY_KEY, AUTHORED_NAME_KEY, AUTHORED_PENDING_KEY,
     AUTHORED_REPLACES_KEY, AUTHORED_REPLACES_KEY_RESERVED,
 };
+pub use repos::{PortabilityFilter, PortabilityMarker};
 pub use repos::{RoleAssignmentRepository, RoleAssignmentRow};
 pub use repos::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use repos::{CLIENT_ALLOWLIST_BINDING, HUMAN_OPERATOR_BINDING, LIVE_LINK_BINDING};
