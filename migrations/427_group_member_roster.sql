@@ -73,7 +73,14 @@
 -- function is bound: it answers one group, only to a live member of it, the
 -- bar 236, 273 and 346 hold every application-callable membership read to.
 -- What a member learns is who else is a member of its own group and at which
--- role; it does not learn which role, binding or assignment derives a member.
+-- role. It is not told which role, binding or assignment derives a member,
+-- but a derived row's `since` (section 2) is the later of the binding's
+-- creation and the start of the holder's live assignment, so when a holder
+-- was assigned the role after the binding existed, `since` IS that
+-- assignment's `valid_from` (and the same instant shows on the holder's
+-- derived agents). That is when the holder became a member, the fact a
+-- direct row's `joined_at` states too; the binding's creation alone would
+-- date the membership before it began.
 -- 165's two unbound helpers stay maintenance-only and unchanged.
 --
 -- The principal setting and the stamp are transports, not authority

@@ -7154,7 +7154,9 @@ the commit that closes it. No block is open.
   principal is a live member of the group (236's bound `epigraph_live_memberships`) AND the
   stamp holds it, or on a maintenance or superuser session; otherwise no row, as for an unknown
   id. NEW to the application role: the derived members of one's own group (165 section 4 kept
-  only the UNBOUND helpers maintenance-only; they are unchanged). `ROWS 20 COST 100`; path
+  only the UNBOUND helpers maintenance-only; they are unchanged), and through a derived row's
+  `since` (the later of the binding's creation and the holder's assignment start) the instant a
+  holder's role assignment went live when it postdates the binding. `ROWS 20 COST 100`; path
   `pg_catalog, pg_temp`; owner `epigraph_maintenance`, EXECUTE to `epigraph_app` only. Registered
   in `tenancy_backfill.rs` (`DEFERRED_DEFINER_FUNCTIONS`, `OPERATOR_FUNCTION_GRANTS`). Called by
   MCP `list_group_members` and `GET /api/v1/groups/:id/members` (`groups:read`). Pinned by
