@@ -3275,7 +3275,8 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
     trigger does not re-meet them.
   - An edge whose other end is a NODE with its own tenancy (the `NODE-TYPES`
     line lists them; at head a workflow, frame, context, perspective,
-    community or reasoning trace) is met with the node's own tuple. The
+    community, reasoning trace, experiment or experiment result) is met with
+    the node's own tuple. The
     trigger and `epigraph_node_tenancy` count such a node as public, so left
     alone an `executes` edge from a source-private workflow would go to the
     target alone: source-only members would lose it, and target-only members
@@ -3288,7 +3289,10 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
     trace, so the batch that moves the trace re-meets it whichever batch
     moves its other end, and an edge from a claim outside the run to a moving
     trace takes the exact meet as well (co-owned, `CO-OWNED-EDGE`; a public
-    one holds the claim, `public-row`).
+    one holds the claim, `public-row`). An experiment of a moving hypothesis
+    and its result (migration 426) follow it the same way: edges onto them,
+    the result-to-experiment edge included, are re-met by the batch that
+    moves the hypothesis, and the reversal restores them with it.
     A later act that re-tenants the claim again (another regroup, a
     restriction, the privatization pipeline's re-meet) puts such an edge back
     on the trigger's meet.
@@ -5284,6 +5288,7 @@ here. Each migration's header is authoritative and holds its full undo.
 | 355 | Declares `papers.abstract_text` (`text`, nullable) and `papers.properties` (`jsonb NOT NULL DEFAULT '{}'`), with `epigraph_app` INSERT (not UPDATE) on both, as a deployed database already carries them. No order against the binaries. Where both columns already exist it runs no ALTER TABLE; where their INSERT grants exist too (255 ran after the columns appeared) it changes nothing, and where they do not it adds `epigraph_app` INSERT on them. A column that already exists with a different definition is left as it is, without a warning; only the end-state comparison below shows it. **After migrating**, the end-state catalog comparison should show no `papers` column or column-ACL difference from a fresh migrate. No undo: reversing it would mean dropping the columns, which destroys their data on a deployed database. |
 | 359 | The three `*_require_tenancy` trigger bodies' caller-reachable refusals carry a refusal code (`TEN03`–`TEN06`): 216's bodies re-stated with only the RAISE text changed (and row ids moved from the message to DETAIL) and every SQLSTATE kept. No order against the binaries: an older binary answers them as before; this change's binary answers each 400 with its code (a coded `23503` is an input refusal, an uncoded one keeps the foreign-key answer). **Precondition** (`55000`, nothing changed): each body must still be 216's (`md5(prosrc)` `f7b1d866f389d2ab9d92c214c3bdd91c` claims, `e2bfce6d72f7ddc4fdbe887239b0e130` derived, `892f65582789246ab3aeaf29213957a2` root); **measure first** that the deployed database's three bodies carry those md5s, and a database where one was re-stated otherwise needs a reconciling migration instead. Undo: `docs/runbooks/359-undo.sql` (re-states 216's bodies; refuses over a body a later migration re-stated). |
 | 410 | **Binding order.** Install the `delete-frames` built with 410 together with it: an older binary's `DELETE FROM frames` is refused 42501 over 410 and a 410 binary finds no definer before it (both roll back, nothing written). Moves DELETE on `frames` from the maintenance role to `epigraph_frame_purger`, the NOLOGIN owner of `epigraph_custodial_delete_frames`, which deletes only for a live `role:platform-custodian` and writes a `platform.frames_deleted` row. Needs a superuser migration login and the maintenance role (it refuses otherwise, nothing changed). `epigraph-tenancy-backfill verify` re-checks the owner, the revoke, the role's attributes, memberships and isolation, and reports a missing definer while 410 is recorded applied. Undo: `docs/runbooks/410-undo.sql`. |
+| 426 | `experiments` and `experiment_results` carry their hypothesis claim's tenancy (`owner_group_id`, `visibility`; a result takes its experiment's) under FORCEd row security, and follow the claim when it is re-tenanted; `epigraph_node_tenancy` meets an experiment or result edge endpoint with its own row, and a one-time re-meet narrows the existing edges onto group-private ones. Apply as the maintenance role or a superuser (`EXP01` otherwise, when either table holds rows). **Measure first:** the live schema of both tables (023 was applied out of band) and the rows whose parent is missing, which make it refuse (`EXP02`, nothing changed); `epigraph_node_tenancy` must still have 405's body (`55000` otherwise). **Migrate before, or with,** the binary built with it: that binary lists both tables in `FORCE_PROTECTED_SET` and requires 426's triggers at boot once 426's functions exist, and its operator CLIs account for the re-stamped experiments; an older operator CLI rolls back a batch that re-tenants a hypothesis with experiments. Undo: `docs/runbooks/426-undo.sql` after rolling the binary back, and before 405's undo. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.
