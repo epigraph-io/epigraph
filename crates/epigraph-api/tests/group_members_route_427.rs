@@ -1,0 +1,215 @@
+#![cfg(feature = "db")]
+//! `GET /api/v1/groups/:id/members` (migration 427, backlog a73da110) on the
+//! APPLICATION ROLE: a live member of a group reads its direct and
+//! role-derived members with their roles; a non-member, a lapsed member and
+//! an id that names no group get the SAME 403 body; the route needs
+//! `groups:read`.
+//!
+//! Both pools of the `AppState` are `epigraph_app` (no BYPASSRLS), as in
+//! production. Fixtures are seeded on the superuser `#[sqlx::test]` pool.
+
+use axum::{
+    body::Body,
+    http::{header, Method, Request, StatusCode},
+};
+use epigraph_api::{create_router, ApiConfig, AppState};
+use epigraph_db::{ScopedPool, SessionGucMode};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+mod viewer_fixture;
+
+const ROLE: &str = "role:group-members-route-test";
+
+async fn app_role_router(pool: &PgPool) -> axum::Router {
+    let url = viewer_fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
+    let mut state = AppState::with_db(raw, ApiConfig::default());
+    state.scoped = Some(scoped);
+    create_router(state)
+}
+
+fn token_with_scopes(agent_id: Uuid, scopes: &[&str]) -> String {
+    let secret = std::env::var("EPIGRAPH_JWT_SECRET")
+        .unwrap_or_else(|_| "epigraph-dev-secret-change-in-production!!".to_string());
+    let cfg = epigraph_api::oauth::JwtConfig::from_secret(secret.as_bytes());
+    let (t, _jti) = cfg
+        .issue_access_token(
+            Uuid::new_v4(),
+            scopes.iter().map(|s| s.to_string()).collect(),
+            "agent",
+            None,
+            Some(agent_id),
+            chrono::Duration::minutes(60),
+            epigraph_auth::AccessTokenBinding::NONE,
+        )
+        .expect("test JWT issued");
+    t
+}
+
+async fn get_members(
+    pool: &PgPool,
+    group: &str,
+    as_agent: Uuid,
+    scopes: &[&str],
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/groups/{group}/members"))
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", token_with_scopes(as_agent, scopes)),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = app_role_router(pool).await.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn members(v: &Value) -> Vec<(Uuid, String, String)> {
+    let mut out: Vec<(Uuid, String, String)> = v["members"]
+        .as_array()
+        .unwrap_or_else(|| panic!("members in {v}"))
+        .iter()
+        .map(|m| {
+            for field in ["display_name", "kind", "since"] {
+                assert!(m.get(field).is_some(), "{field} in {m}");
+            }
+            (
+                m["agent_id"]
+                    .as_str()
+                    .expect("agent_id")
+                    .parse()
+                    .expect("uuid"),
+                m["role"].as_str().expect("role").to_string(),
+                m["source"].as_str().expect("source").to_string(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+struct Team {
+    group: Uuid,
+    owner: Uuid,
+    writer: Uuid,
+    lapsed: Uuid,
+    derived: Uuid,
+}
+
+/// A verb-made team: `owner` (admin), `writer`, `lapsed` (an unrevoked
+/// writer row whose registration was revoked) and `derived` (no row; a
+/// writer through a live assignment of a role bound to the group).
+async fn team(pool: &PgPool) -> Team {
+    let (owner, _) = viewer_fixture::seed_human_operator(pool, "gmr-owner").await;
+    let (writer, _) = viewer_fixture::seed_human_operator(pool, "gmr-writer").await;
+    let (lapsed, _) = viewer_fixture::seed_human_operator(pool, "gmr-lapsed").await;
+    let (derived, _) = viewer_fixture::seed_human_operator(pool, "gmr-derived").await;
+    let group = viewer_fixture::verb_team_group(pool, "Synthetic Members Team", owner).await;
+    viewer_fixture::verb_team_group_add(pool, group, writer, "writer").await;
+    viewer_fixture::verb_team_group_add(pool, group, lapsed, "writer").await;
+    viewer_fixture::bind_new_role_to_group(pool, ROLE, group, "writer", false).await;
+    viewer_fixture::grant_role_now(pool, ROLE, derived).await;
+    viewer_fixture::revoke_human_operator(pool, lapsed).await;
+    Team {
+        group,
+        owner,
+        writer,
+        lapsed,
+        derived,
+    }
+}
+
+/// The admin and the role-derived member each read the same list: the two
+/// live direct rows and the derived writer, never the lapsed row. Red before
+/// the route existed (the GET was unrouted: 405) and red without 427.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_member_reads_direct_and_role_derived_members(pool: PgPool) {
+    let t = team(&pool).await;
+    let mut want = vec![
+        (t.owner, "admin".to_string(), "direct".to_string()),
+        (t.writer, "writer".to_string(), "direct".to_string()),
+        (t.derived, "writer".to_string(), "role-derived".to_string()),
+    ];
+    want.sort();
+    for (who, caller) in [("the admin", t.owner), ("the derived member", t.derived)] {
+        let (status, body) =
+            get_members(&pool, &t.group.to_string(), caller, &["groups:read"]).await;
+        assert_eq!(status, StatusCode::OK, "{who}: {body}");
+        assert_eq!(body["group_id"], t.group.to_string(), "{who}");
+        assert_eq!(members(&body), want, "{who}: the live roster");
+    }
+}
+
+/// A stranger, the lapsed member and an id that names no group get the same
+/// 403 with the same body, so the route discloses neither membership nor
+/// existence. A token without `groups:read` is refused before any read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_non_member_a_lapsed_member_and_an_unknown_id_get_the_same_403(pool: PgPool) {
+    let t = team(&pool).await;
+    let (stranger, _) = viewer_fixture::seed_human_operator(&pool, "gmr-stranger").await;
+    let (status, _) = get_members(&pool, &t.group.to_string(), t.owner, &["groups:read"]).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "POSITIVE CONTROL: the admin reads it"
+    );
+
+    let mut bodies = Vec::new();
+    for (who, caller, group) in [
+        ("a stranger", stranger, t.group),
+        ("the lapsed member", t.lapsed, t.group),
+        ("an unknown id", t.owner, Uuid::new_v4()),
+    ] {
+        let (status, body) = get_members(&pool, &group.to_string(), caller, &["groups:read"]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {body}");
+        bodies.push((who, body));
+    }
+    for (who, body) in &bodies[1..] {
+        assert_eq!(
+            body, &bodies[0].1,
+            "{who} answers exactly as {}",
+            bodies[0].0
+        );
+    }
+
+    let (status, body) = get_members(&pool, &t.group.to_string(), t.owner, &["claims:read"]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no groups:read: {body}");
+}
+
+/// A personal group lists only the caller, though a linked agent holds an
+/// acting row in it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_personal_group_lists_only_the_caller(pool: PgPool) {
+    let (human, personal) = viewer_fixture::seed_human_operator(&pool, "gmr-personal").await;
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "gmr-personal-agent").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    epigraph_db::AgentRepository::link_operator(&mut conn, agent, human)
+        .await
+        .expect("link the agent");
+    drop(conn);
+    assert!(
+        viewer_fixture::has_unrevoked_row(&pool, personal, agent).await,
+        "PREMISE: the agent holds an acting row in the personal group"
+    );
+    let (status, body) = get_members(&pool, &personal.to_string(), human, &["groups:read"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed = members(&body);
+    assert!(
+        !listed.is_empty() && listed.iter().all(|m| m.0 == human),
+        "only the caller: {listed:?}"
+    );
+}

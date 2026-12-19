@@ -836,7 +836,12 @@ pub fn create_router_with_extensions(
         // mandatory AuthContext with no further wiring.
         .route("/api/v1/groups", post(groups::create_group))
         .route("/api/v1/groups/:id", get(groups::get_group))
-        .route("/api/v1/groups/:id/members", post(groups::add_member))
+        // GET is the live member list (migration 427, backlog a73da110):
+        // `groups:read` and live membership, refused exactly as `get_group`.
+        .route(
+            "/api/v1/groups/:id/members",
+            post(groups::add_member).get(groups::list_members),
+        )
         .route(
             "/api/v1/groups/:id/members/:agent_id",
             delete(groups::remove_member),
