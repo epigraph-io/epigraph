@@ -872,3 +872,57 @@ async fn the_426_undo_returns_the_catalog_below_426(pool: PgPool) {
         );
     }
 }
+
+/// `docs/runbooks/426-undo.sql` refuses (55000, nothing changed) when a later
+/// migration has re-stated `epigraph_node_tenancy`: restoring 405's body over
+/// it would silently drop that migration's arm.
+///
+/// Verified to fail: without the undo's prosrc md5 check, the undo applies
+/// over the re-stated oracle and replaces it.
+#[sqlx::test(migrations = false)]
+async fn the_426_undo_refuses_an_oracle_a_later_migration_re_stated(pool: PgPool) {
+    migrate(&pool, &migrator_through(426)).await;
+    let def: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('public.epigraph_node_tenancy(uuid, text)'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the oracle's definition");
+    // A later migration's re-statement: the same function with one more line.
+    let restated = def.replacen("BEGIN", "BEGIN\n    -- a later migration's arm", 1);
+    assert_ne!(
+        restated, def,
+        "CALIBRATION: the re-statement changes the body"
+    );
+    sqlx::raw_sql(&restated)
+        .execute(&pool)
+        .await
+        .expect("re-state the oracle");
+    let before = catalog(&pool).await;
+
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/426-undo.sql"),
+    )
+    .expect("426-undo.sql");
+    let mut conn = pool.acquire().await.expect("undo connection");
+    let err = sqlx::raw_sql(&undo)
+        .execute(&mut *conn)
+        .await
+        .expect_err("the undo refuses a re-stated oracle");
+    assert_eq!(
+        err.as_database_error()
+            .and_then(|d| d.code().map(|c| c.to_string())),
+        Some("55000".into()),
+        "{err}"
+    );
+    let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+    drop(conn);
+    assert_eq!(
+        catalog(&pool)
+            .await
+            .symmetric_difference(&before)
+            .collect::<Vec<_>>(),
+        Vec::<&String>::new(),
+        "the refused undo changed nothing"
+    );
+}

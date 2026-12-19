@@ -33,10 +33,30 @@
 --     table that is not FORCEd is a no-op.
 --
 -- ORDER: run it before 405's undo (this file restores 405's oracle body).
+-- It REFUSES (55000, nothing changed) unless `epigraph_node_tenancy` is
+-- 426's body or the 405 body it restores: a later migration that re-stated
+-- the oracle (another arm) must be undone first, or restoring 405's body here
+-- would silently drop that arm and its edges would meet as public. Idempotent:
+-- a second run finds 405's body and changes nothing.
 -- ===================================================================
 
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+
+DO $$
+DECLARE v_node text;
+BEGIN
+    SELECT md5(p.prosrc) INTO v_node FROM pg_catalog.pg_proc p
+     WHERE p.oid = 'public.epigraph_node_tenancy(uuid, text)'::regprocedure;
+    -- 426's body, or 405's (a second run).
+    IF v_node IS DISTINCT FROM '97241dbf3627cd87e3192465e7a84b51'
+       AND v_node IS DISTINCT FROM 'c93127fbae664606bfa2cdd5485dd22b' THEN
+        RAISE EXCEPTION '426-undo: epigraph_node_tenancy (prosrc md5 %) is neither 426''s '
+                        'body nor 405''s: a later migration re-stated it. Undo that '
+                        'migration first; nothing was changed', v_node
+              USING ERRCODE = '55000';
+    END IF;
+END $$;
 
 DROP TRIGGER IF EXISTS claims_experiments_inherit_tenancy ON public.claims;
 DROP TRIGGER IF EXISTS experiments_inherit_tenancy ON public.experiments;
