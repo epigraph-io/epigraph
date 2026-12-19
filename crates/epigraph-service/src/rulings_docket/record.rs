@@ -492,10 +492,14 @@ pub fn dossier_from_input(item_id: Uuid, input: DossierInput) -> Result<Dossier,
     })
 }
 
-/// Whether `labels` make a claim a docket item.
+/// Whether `labels` make a claim a docket item: ANY of [`DOCKET_LABELS`],
+/// and not [`OPERATOR_RULING_LABEL`]. A ruling claim is never an item, even
+/// one that also carries a docket label, which is the rule the docket read
+/// applies (`epigraph_db::repos::rulings_docket::RULING_LABEL`).
 #[must_use]
 pub fn is_docket_item(labels: &[String]) -> bool {
     labels.iter().any(|l| DOCKET_LABELS.contains(&l.as_str()))
+        && !labels.iter().any(|l| l == OPERATOR_RULING_LABEL)
 }
 
 // =============================================================================
@@ -526,7 +530,8 @@ pub async fn require_docket_item(
         return Err(DocketError::invalid(
             "item_id",
             format!(
-                "claim {item_id} is not a docket item (a current claim labelled one of {})",
+                "claim {item_id} is not a docket item (a current claim labelled one of {} \
+                 and not {OPERATOR_RULING_LABEL})",
                 DOCKET_LABELS.join(", ")
             ),
         ));
@@ -1719,7 +1724,28 @@ mod tests {
     fn a_docket_item_carries_any_docket_label() {
         assert!(is_docket_item(&["x".into(), "graph_conflict".into()]));
         assert!(is_docket_item(&["decision-needed".into()]));
+        assert!(is_docket_item(&[
+            "decision-needed".into(),
+            "resolved".into()
+        ]));
         assert!(!is_docket_item(&["backlog".into()]));
+    }
+
+    #[test]
+    fn a_ruling_claim_is_never_a_docket_item() {
+        assert!(!is_docket_item(&[
+            "decision".into(),
+            OPERATOR_RULING_LABEL.into()
+        ]));
+        assert!(!is_docket_item(&[OPERATOR_RULING_LABEL.into()]));
+    }
+
+    #[test]
+    fn the_gate_and_the_read_name_the_same_ruling_label() {
+        assert_eq!(
+            OPERATOR_RULING_LABEL,
+            epigraph_db::repos::rulings_docket::RULING_LABEL
+        );
     }
 
     fn decision() -> DecisionDossier {

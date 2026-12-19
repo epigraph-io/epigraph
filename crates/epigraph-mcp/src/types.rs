@@ -4504,7 +4504,7 @@ pub struct LabelDedupIndexViewParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DocketListParams {
     #[schemars(
-        description = "open (default), ruled, moot or all. The status comes from the item's current ruling: none is open, the choice `moot` is moot, any other is ruled."
+        description = "open (default), ruled, moot, resolved or all. The status comes from the item's current ruling: the choice `moot` is moot, any other is ruled; with no ruling, an item labelled resolved is resolved, else open."
     )]
     #[serde(default)]
     pub status: Option<String>,

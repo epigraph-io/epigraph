@@ -420,7 +420,8 @@ async fn personal_group_is_400_and_a_non_writer_is_403_with_nothing_written(pool
 }
 
 /// An unreadable item is a 404; a readable claim that is not a docket item
-/// (no docket label, or no longer current) is a 400; claims:write is required.
+/// (no docket label, a ruling record that also carries one, or no longer
+/// current) is a 400; claims:write is required.
 #[sqlx::test(migrations = "../../migrations")]
 async fn unreadable_is_404_non_docket_is_400_and_the_scope_is_required(pool: PgPool) {
     let (addr, _stop, _) = spawn(&pool).await;
@@ -431,6 +432,9 @@ async fn unreadable_is_404_non_docket_is_400_and_the_scope_is_required(pool: PgP
     label_item(&pool, hidden, &["decision"]).await;
     let plain = fixture::seed_public_claim(&pool, w.carol, "rul synthetic plain").await;
     label_item(&pool, plain, &["backlog"]).await;
+    let ruling_record =
+        fixture::seed_public_claim(&pool, w.carol, "rul synthetic ruling record").await;
+    label_item(&pool, ruling_record, &["decision", "operator-ruling"]).await;
     let retired = fixture::seed_public_claim(&pool, w.carol, "rul synthetic retired").await;
     label_item(&pool, retired, &["decision"]).await;
     sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
@@ -448,12 +452,16 @@ async fn unreadable_is_404_non_docket_is_400_and_the_scope_is_required(pool: PgP
     assert_eq!(status, 400, "{b}");
     let (status, b) = rule(addr, w.alice, retired, body.clone()).await;
     assert_eq!(status, 400, "{b}");
+    let (status, b) = rule(addr, w.alice, ruling_record, body.clone()).await;
+    assert_eq!(status, 400, "a ruling record is not a docket item: {b}");
     // The dossier route shares the gate: 404 unreadable, 400 not a docket item.
     let dossier = json!({"group_id": w.t, "dossier": synthetic_dossier("gate")});
     let (status, b) = put_dossier(addr, w.alice, hidden, dossier.clone()).await;
     assert_eq!(status, 404, "dossier on an unreadable item: {b}");
-    let (status, b) = put_dossier(addr, w.alice, plain, dossier).await;
+    let (status, b) = put_dossier(addr, w.alice, plain, dossier.clone()).await;
     assert_eq!(status, 400, "dossier on a non-docket item: {b}");
+    let (status, b) = put_dossier(addr, w.alice, ruling_record, dossier).await;
+    assert_eq!(status, 400, "dossier on a ruling record: {b}");
     assert_eq!(count_labelled(&pool, "ruling-dossier").await, 0);
 
     let docket = fixture::seed_public_claim(&pool, w.carol, "rul synthetic scoped").await;
@@ -501,7 +509,11 @@ async fn unreadable_is_404_non_docket_is_400_and_the_scope_is_required(pool: PgP
     )
     .await;
     assert_eq!(status, 400, "ruled_at in the future: {b}");
-    assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
+    assert_eq!(
+        count_labelled(&pool, "operator-ruling").await,
+        1,
+        "nothing written: the one claim so labelled is the seeded ruling record"
+    );
 }
 
 /// An identical re-submit by the same caller returns the same claim with
