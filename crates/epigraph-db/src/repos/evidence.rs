@@ -2,6 +2,9 @@
 
 use crate::errors::DbError;
 use crate::repos::edge_signature::EdgeSigningKey;
+use crate::repos::vector_scan::{
+    begin_exact_vector_scan, begin_iterative_hnsw, exact_retry_or_first_pass,
+};
 use crate::repos::EdgeRepository;
 use epigraph_core::edge::relationships;
 use epigraph_core::{AgentId, ClaimId, Evidence, EvidenceId, EvidenceType};
@@ -1756,11 +1759,27 @@ impl EvidenceRepository {
     /// populates `supersedes = $old` to record lineage, so filtering on
     /// `supersedes IS NULL` would drop the replacement.
     ///
+    /// # Iterative HNSW scan, then exact (backlogs b00aa40e, 28b79b1e)
+    ///
+    /// Run as `ClaimRepository::nearest_by_embedding` runs: an iterative HNSW
+    /// scan ([`begin_iterative_hnsw`]) over `idx_evidence_embedding`, retried
+    /// as an exact scan when it comes back short
+    /// ([`exact_retry_or_first_pass`]; `vector_scan` module doc), each in a
+    /// transaction rolled back so the settings never reach the caller's later
+    /// reads. The visibility predicates (the evidence row's and its claim's)
+    /// run after the index scan, so a plain scan yielded at most
+    /// `hnsw.ef_search` rows before them: evidence the viewer cannot read,
+    /// nearer the query than its own, emptied the viewer's page, and the
+    /// shortfall told the viewer that hidden evidence sits near its query.
+    ///
+    /// Takes a connection rather than an executor because the settings need
+    /// a transaction (a savepoint on a caller's own transaction).
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer, query_embedding_pgvector))]
-    pub async fn search_by_embedding<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    #[instrument(skip(conn, viewer, query_embedding_pgvector))]
+    pub async fn search_by_embedding(
+        conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         query_embedding_pgvector: &str,
         limit: i64,
@@ -1787,13 +1806,29 @@ impl EvidenceRepository {
             "#,
             3,
         );
-        let mut q = sqlx::query_as::<_, EvidenceSearchResult>(&sql)
-            .bind(query_embedding_pgvector)
-            .bind(limit);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
+        // A macro, not a closure: see `ClaimRepository::search_by_embedding_scoped`.
+        macro_rules! build {
+            () => {{
+                let mut q = sqlx::query_as::<_, EvidenceSearchResult>(&sql)
+                    .bind(query_embedding_pgvector)
+                    .bind(limit);
+                if let Some(g) = viewer.group_bind() {
+                    q = q.bind(g);
+                }
+                q
+            }};
         }
-        let rows = q.fetch_all(executor).await?;
+
+        let mut tx = begin_iterative_hnsw(&mut *conn, limit).await?;
+        let fetched = build!().fetch_all(&mut *tx).await;
+        tx.rollback().await?;
+        let rows = fetched?;
+        if (rows.len() as i64) < limit {
+            let mut tx = begin_exact_vector_scan(&mut *conn).await?;
+            let retried = build!().fetch_all(&mut *tx).await;
+            tx.rollback().await?;
+            return exact_retry_or_first_pass(retried, rows, "evidence_search_by_embedding");
+        }
 
         Ok(rows)
     }
