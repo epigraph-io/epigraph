@@ -1811,12 +1811,17 @@ impl EvidenceRepository {
     /// # Candidate pool
     ///
     /// The nearest `limit * FIGURE_CANDIDATES_PER_CLAIM` figure rows are
-    /// fetched, then each claim keeps its best one. Ingest attaches at most
-    /// three figures to a claim, so when no claim carries more than
-    /// [`Self::FIGURE_CANDIDATES_PER_CLAIM`] - 1 figures the k-th claim's best
-    /// figure lies inside the pool and the top `limit` claims are exact (up to
-    /// the ANN index's own approximation). A claim with more figures can push
-    /// a lower-ranked claim out of the pool, never reorder the ones returned.
+    /// fetched, then each claim keeps its best one. When no claim carries more
+    /// than [`Self::FIGURE_CANDIDATES_PER_CLAIM`] - 1 figures, the k-th claim's
+    /// best figure lies inside the pool and the top `limit` claims are exact
+    /// (up to the ANN index's own approximation). The `ingest_literature` CLI
+    /// attaches at most three figures to a claim, but `submit_packet` takes
+    /// any number, so a claim with more can push a lower-ranked claim out of
+    /// the pool (never reorder the ones returned). The answer then comes back
+    /// short, and the exact retry below scans again for the same short
+    /// answer; it also runs whenever the viewer can read fewer than `limit`
+    /// figure claims. Its cost on a production-sized evidence table is
+    /// unmeasured.
     ///
     /// # The query vector's space
     ///
@@ -1915,8 +1920,9 @@ impl EvidenceRepository {
     }
 
     /// Figure rows fetched per requested claim by
-    /// [`Self::search_figure_claims_by_embedding`] (ingest attaches at most
-    /// three figures to a claim; one more keeps the pool exact for them).
+    /// [`Self::search_figure_claims_by_embedding`] (the `ingest_literature`
+    /// CLI attaches at most three figures to a claim; one more keeps the pool
+    /// exact for those, not for a `submit_packet` claim with more).
     pub const FIGURE_CANDIDATES_PER_CLAIM: i64 = 4;
 
     /// Batch create multiple evidence items in a single transaction
