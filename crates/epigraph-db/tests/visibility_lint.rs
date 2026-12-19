@@ -6390,6 +6390,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_scalar(INSERT).fetch_one",
         ],
     ),
+    // session: as `claim.rs::search_by_embedding_scoped`: the evidence kNN behind
+    // `GET /api/v1/search/evidence` (backlogs b00aa40e, 28b79b1e).
+    (
+        "evidence.rs",
+        "search_by_embedding",
+        &[
+            "?.fetch_all",
+            "?.fetch_all",
+            "begin_exact_vector_scan",
+            "begin_iterative_hnsw",
+        ],
+    ),
     // write: the `FOR UPDATE` row lock before the `{WRITABLE}` update; it returns nothing.
     (
         "evidence.rs",
