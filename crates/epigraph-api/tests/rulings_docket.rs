@@ -17,6 +17,12 @@
 //!   newest first, and the list names the same dossier as the detail;
 //! * a superseded item, and a claim with no docket label, are neither listed
 //!   nor served by the detail (404);
+//! * a claim labelled `operator-ruling` is a ruling record, never an item,
+//!   even with a docket label: not listed under any status or in a cluster,
+//!   and the detail answers 404;
+//! * an item labelled `resolved` with no ruling is `resolved`: off the `open`
+//!   list, on `resolved` and `all`, served by the detail; a ruling on it
+//!   outranks the label;
 //! * `label` filters to one docket label; a bad `status`, `label` or `after`
 //!   is a 400;
 //! * keyset paging under a status filter visits each item once, across the
@@ -820,6 +826,95 @@ async fn the_docket_derives_status_current_ruling_and_dossier(pool: PgPool) {
     ];
     want_open.sort();
     assert_eq!(cluster_shape(&open_clusters), want_open, "open clusters");
+}
+
+/// A ruling record carrying a docket label is not an item; a `resolved` item
+/// is off the open list but still an item, and a ruling outranks the label.
+#[sqlx::test(migrations = "../../migrations")]
+async fn ruling_records_are_not_items_and_resolved_items_leave_the_open_list(pool: PgPool) {
+    let w = world(&pool).await;
+    let open = w.item(&pool, &["decision-needed"], 1, true).await;
+    let record = w
+        .item(&pool, &["decision", "operator-ruling"], 2, true)
+        .await;
+    let record_conflict = w
+        .item(&pool, &["graph_conflict", "operator-ruling"], 3, true)
+        .await;
+    let resolved = w
+        .item(&pool, &["decision-needed", "backlog", "resolved"], 4, true)
+        .await;
+    let resolved_ruled = w.item(&pool, &["decision", "resolved"], 5, true).await;
+    let resolved_conflict = w
+        .item(&pool, &["graph_conflict", "resolved"], 6, true)
+        .await;
+    w.ruling(
+        &pool,
+        Uuid::new_v4(),
+        &s(resolved_ruled),
+        "option-a",
+        Some(w.at(20)),
+        20,
+        true,
+    )
+    .await;
+    // A companion naming the record must not bring it back.
+    w.dossier(&pool, &s(record), None, 21).await;
+    let st = app_role_state(&pool).await;
+    let m = w.member;
+
+    assert_eq!(status_ids(&st, m, "open").await, vec![s(open)], "open");
+    assert_eq!(
+        status_ids(&st, m, "resolved").await,
+        vec![s(resolved_conflict), s(resolved)],
+        "resolved: no ruling and the label"
+    );
+    assert_eq!(
+        status_ids(&st, m, "ruled").await,
+        vec![s(resolved_ruled)],
+        "a ruling outranks the resolved label"
+    );
+    assert_eq!(status_ids(&st, m, "moot").await, Vec::<String>::new());
+    let all = get_ok(&st, m, &format!("{DOCKET}?status=all")).await;
+    assert_eq!(
+        ids(&all["items"]),
+        vec![
+            s(resolved_conflict),
+            s(resolved_ruled),
+            s(resolved),
+            s(open)
+        ],
+        "all: neither ruling record is listed"
+    );
+    assert_eq!(by_id(&all["items"], resolved)["status"], json!("resolved"));
+    assert_eq!(
+        by_id(&all["items"], resolved_ruled)["status"],
+        json!("ruled")
+    );
+
+    let detail = get_ok(&st, m, &format!("{DOCKET}/{resolved}")).await;
+    assert_eq!(detail["item"]["status"], json!("resolved"));
+    for missing in [record, record_conflict] {
+        let (status, body) = get(&st, m, &format!("{DOCKET}/{missing}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{missing}: {body}");
+    }
+
+    let clusters = get_ok(&st, m, CLUSTERS).await;
+    assert_eq!(
+        cluster_shape(&clusters),
+        vec![(s(resolved_conflict), vec![s(resolved_conflict)])],
+        "clusters: the resolved conflict item, not the ruling record"
+    );
+    let open_clusters = get_ok(&st, m, &format!("{CLUSTERS}?status=open")).await;
+    assert_eq!(cluster_shape(&open_clusters), Vec::new());
+    let resolved_clusters = get_ok(&st, m, &format!("{CLUSTERS}?status=resolved")).await;
+    assert_eq!(
+        cluster_shape(&resolved_clusters),
+        vec![(s(resolved_conflict), vec![s(resolved_conflict)])]
+    );
+}
+
+async fn status_ids(st: &AppState, agent: Uuid, status: &str) -> Vec<String> {
+    ids(&get_ok(st, agent, &format!("{DOCKET}?status={status}")).await["items"])
 }
 
 fn cluster_shape(body: &Value) -> Vec<(String, Vec<String>)> {

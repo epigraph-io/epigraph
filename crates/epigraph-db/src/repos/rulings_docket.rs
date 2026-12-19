@@ -4,8 +4,9 @@
 //! Three row sources, each one spliced statement on the caller's stamped
 //! connection:
 //!
-//! * **docket items**: current claims carrying ANY of [`DOCKET_LABELS`], in
-//!   `(created_at DESC, id DESC)` order, keyset-paged by a [`KeysetPosition`];
+//! * **docket items**: current claims carrying ANY of [`DOCKET_LABELS`] and
+//!   not [`RULING_LABEL`], in `(created_at DESC, id DESC)` order, keyset-paged
+//!   by a [`KeysetPosition`];
 //! * **rulings**: current claims labelled [`RULING_LABEL`] whose
 //!   `properties.ruling.item_id` names one of a set of items;
 //! * **dossiers**: current claims labelled [`DOSSIER_LABEL`] whose
@@ -29,8 +30,16 @@ pub const DOCKET_LABELS: [&str; 3] = ["decision", "decision-needed", "graph_conf
 /// The label of a docket item that may belong to a conflict cluster.
 pub const CONFLICT_LABEL: &str = "graph_conflict";
 
-/// The label of a ruling claim.
+/// The label of a ruling claim. A claim carrying it is a record of a ruling,
+/// never a docket item, whatever docket label it also carries: the rulings
+/// filed before the docket existed are labelled `decision` as well, and
+/// listing them would put every past ruling back on the docket as open work.
 pub const RULING_LABEL: &str = "operator-ruling";
+
+/// The label that marks a docket item's question as answered by work rather
+/// than by a ruling (`resolve_backlog_item` adds it). The read derives the
+/// `resolved` status from it; it does not hide the item.
+pub const RESOLVED_LABEL: &str = "resolved";
 
 /// The label of a dossier claim.
 pub const DOSSIER_LABEL: &str = "ruling-dossier";
@@ -62,8 +71,9 @@ pub struct DocketCompanionRow {
 pub struct RulingsDocketRepository;
 
 impl RulingsDocketRepository {
-    /// Up to `limit` current docket items carrying ANY of `labels`, strictly
-    /// after `after` in `(created_at DESC, id DESC)` order.
+    /// Up to `limit` current docket items carrying ANY of `labels` (and not
+    /// [`RULING_LABEL`]), strictly after `after` in `(created_at DESC, id
+    /// DESC)` order.
     ///
     /// `labels` must be a non-empty subset of [`DOCKET_LABELS`]; the caller
     /// passes all three, or the one a `label` filter names.
@@ -89,19 +99,21 @@ impl RulingsDocketRepository {
                    c.agent_id, c.created_at
             FROM claims c
             WHERE c.labels && $1::text[]
+              AND NOT c.labels @> ARRAY[$5::text]
               AND COALESCE(c.is_current, true)
               AND ($2::timestamptz IS NULL OR (c.created_at, c.id) < ($2::timestamptz, $3::uuid))
               /* {VISIBILITY:c} */
             ORDER BY c.created_at DESC, c.id DESC
             LIMIT $4
             "#,
-            5,
+            6,
         );
         let mut q = sqlx::query_as::<_, DocketItemRow>(&sql)
             .bind(labels)
             .bind(after.map(|a| a.created_at))
             .bind(after.map(|a| a.id))
-            .bind(limit);
+            .bind(limit)
+            .bind(RULING_LABEL);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
@@ -109,7 +121,8 @@ impl RulingsDocketRepository {
     }
 
     /// The docket item `id`: `None` when it is absent, hidden from `viewer`,
-    /// superseded, or carries none of [`DOCKET_LABELS`].
+    /// superseded, carries none of [`DOCKET_LABELS`], or carries
+    /// [`RULING_LABEL`].
     ///
     /// # Errors
     /// `DbError::QueryFailed` on a database failure.
@@ -125,15 +138,17 @@ impl RulingsDocketRepository {
             FROM claims c
             WHERE c.id = $1
               AND c.labels && $2::text[]
+              AND NOT c.labels @> ARRAY[$3::text]
               AND COALESCE(c.is_current, true)
               /* {VISIBILITY:c} */
             "#,
-            3,
+            4,
         );
         let labels: Vec<String> = DOCKET_LABELS.iter().map(|s| (*s).to_string()).collect();
         let mut q = sqlx::query_as::<_, DocketItemRow>(&sql)
             .bind(id)
-            .bind(labels);
+            .bind(labels)
+            .bind(RULING_LABEL);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

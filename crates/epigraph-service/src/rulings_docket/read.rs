@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::repos::rulings_docket::{
     DocketCompanionRow, DocketItemRow, RulingsDocketRepository, CONFLICT_LABEL, DOCKET_LABELS,
+    RESOLVED_LABEL,
 };
 use epigraph_db::visibility::Viewer;
 use epigraph_db::DbError;
@@ -46,13 +47,17 @@ pub const RULED_AT_SKEW: chrono::Duration = chrono::Duration::minutes(5);
 /// The choice that makes a ruled item `moot`.
 pub const MOOT_CHOICE: &str = "moot";
 
-/// An item's status, derived from its current ruling.
+/// An item's status, derived from its current ruling, else from its own
+/// labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DocketStatus {
     Open,
     Ruled,
     Moot,
+    /// No ruling, but the item carries [`RESOLVED_LABEL`]: its question was
+    /// answered by work. A ruling outranks it.
+    Resolved,
 }
 
 /// The `status` filter of a list.
@@ -65,7 +70,8 @@ pub enum StatusFilter {
 }
 
 impl StatusFilter {
-    /// `open`, `ruled`, `moot` or `all`; absent or blank is `default`.
+    /// `open`, `ruled`, `moot`, `resolved` or `all`; absent or blank is
+    /// `default`.
     ///
     /// # Errors
     /// [`DocketError::Invalid`] on field `status` for any other value.
@@ -75,10 +81,11 @@ impl StatusFilter {
             Some("open") => Ok(Self::Only(DocketStatus::Open)),
             Some("ruled") => Ok(Self::Only(DocketStatus::Ruled)),
             Some("moot") => Ok(Self::Only(DocketStatus::Moot)),
+            Some("resolved") => Ok(Self::Only(DocketStatus::Resolved)),
             Some("all") => Ok(Self::All),
             Some(_) => Err(DocketError::invalid(
                 "status",
-                "must be one of open, ruled, moot, all",
+                "must be one of open, ruled, moot, resolved, all",
             )),
         }
     }
@@ -334,8 +341,12 @@ fn dossiers_by_item(rows: Vec<DocketCompanionRow>) -> HashMap<Uuid, Vec<DossierE
         .collect()
 }
 
-fn status_of(rulings: &[Ruling]) -> DocketStatus {
+/// The status of an item with `labels` and `rulings` (current first): its
+/// current ruling decides; with none, [`RESOLVED_LABEL`] makes it `resolved`,
+/// else it is `open`.
+fn status_of(labels: &[String], rulings: &[Ruling]) -> DocketStatus {
     match rulings.first() {
+        None if labels.iter().any(|l| l == RESOLVED_LABEL) => DocketStatus::Resolved,
         None => DocketStatus::Open,
         Some(r) if r.choice == MOOT_CHOICE => DocketStatus::Moot,
         Some(_) => DocketStatus::Ruled,
@@ -348,13 +359,14 @@ fn docket_item(
     dossiers: Option<&Vec<DossierEntry>>,
 ) -> DocketItem {
     let newest = dossiers.and_then(|d| d.first());
+    let status = status_of(&row.labels, rulings);
     DocketItem {
         item_id: row.id,
         content: row.content,
         labels: row.labels,
         agent_id: row.agent_id,
         created_at: row.created_at.to_rfc3339(),
-        status: status_of(rulings),
+        status,
         dossier_claim_id: newest.map(|d| d.claim_id),
         dossier: newest.map(|d| d.dossier.clone()),
         current_ruling: rulings.first().cloned(),
@@ -414,7 +426,7 @@ pub async fn list_docket_on(
         );
         for row in rows {
             let rs = rulings.remove(&row.id).unwrap_or_default();
-            if status.admits(status_of(&rs)) {
+            if status.admits(status_of(&row.labels, &rs)) {
                 kept.push((row, rs));
                 if kept.len() > page_len {
                     break;
@@ -525,7 +537,7 @@ pub async fn clusters_on(
         );
         for row in rows {
             let rs = rulings.remove(&row.id).unwrap_or_default();
-            if status.admits(status_of(&rs)) {
+            if status.admits(status_of(&row.labels, &rs)) {
                 kept.push((row, rs));
             }
         }

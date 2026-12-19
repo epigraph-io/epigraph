@@ -1,12 +1,15 @@
 //! The Rulings Docket read API (backlog f717ae8c, wave 1 of 4): the open,
-//! ruled and moot decision items, each with its dossier and its rulings, and
+//! ruled, moot and resolved decision items, each with its dossier and its rulings, and
 //! the conflict clusters. It writes nothing.
 //!
 //! # The data it reads (the shared contract of the four waves)
 //!
 //! * **Docket item**: a CURRENT claim carrying ANY of the labels `decision`,
-//!   `decision-needed`, `graph_conflict`. (`GET /api/v1/claims/by-labels` is
-//!   AND-only, so it cannot list them.) Nothing is ever written on the item.
+//!   `decision-needed`, `graph_conflict`, and NOT the label `operator-ruling`.
+//!   (`GET /api/v1/claims/by-labels` is AND-only, so it cannot list them.) A
+//!   claim labelled `operator-ruling` is a record of a ruling, not a question,
+//!   whatever else it carries: the list never shows it and the detail answers
+//!   it 404. Nothing is ever written on the item.
 //! * **Dossier**: a separate current claim labelled `ruling-dossier`, owned by
 //!   the owning team group with team visibility, whose `properties.dossier` is
 //!   [`Dossier`]: `{item_id, question, background, options: [{key, label,
@@ -25,7 +28,11 @@
 //!   `ruled_at` after the filing is not a time a ruling was made; honouring
 //!   it would let a ruling outrank every ruling filed before that date.
 //! * **Status**: `moot` when the current ruling's choice is the literal
-//!   `moot`, `ruled` when there is a current ruling, else `open`.
+//!   `moot`, `ruled` when there is a current ruling; with no ruling,
+//!   `resolved` when the item carries the label `resolved` (its question was
+//!   answered by work, e.g. `resolve_backlog_item`), else `open`. A ruling
+//!   outranks the label. A resolved item is still an item: the detail serves
+//!   it and a ruling may be recorded on it.
 //! * **Conflict cluster**: the `graph_conflict` items grouped by their
 //!   dossier's `cluster`. An item with no dossier, or a null or blank
 //!   `cluster`, is a singleton cluster keyed by its item id. Named clusters
@@ -44,7 +51,8 @@
 //!
 //! # Routes
 //!
-//! * `GET /api/v1/rulings/docket?status=open|ruled|moot|all` (default `open`)
+//! * `GET /api/v1/rulings/docket?status=open|ruled|moot|resolved|all`
+//!   (default `open`)
 //!   `&label=decision|decision-needed|graph_conflict` (optional)
 //!   `&limit=` (default 20, max 100) `&after=` (the previous page's
 //!   `next_cursor`) answers `200 {items: [DocketItem], next_cursor}`, items
@@ -54,7 +62,7 @@
 //!   rulings: [Ruling], dossiers: [{claim_id, created_at, dossier}]}`: every
 //!   ruling, the current one first and the rest newest first; every dossier,
 //!   newest first. `404` when the claim is absent, not visible, superseded, or
-//!   not a docket item.
+//!   not a docket item (including a claim labelled `operator-ruling`).
 //! * `GET /api/v1/rulings/clusters?status=...` (default `all`) answers
 //!   `200 {clusters: [{cluster, items: [DocketItem]}]}`: the `graph_conflict`
 //!   items that pass the status filter, grouped, clusters in ascending key
@@ -73,7 +81,8 @@
 //! Every read runs on the caller's viewer-stamped connection
 //! ([`crate::AppState::read_as`]). A caller outside the owning team sees the
 //! items it can read with no dossier and no rulings, so every item is `open`
-//! to it and every conflict item is a singleton cluster.
+//! (or `resolved`, from the item's own label) to it and every conflict item
+//! is a singleton cluster.
 //!
 //! # Paging under a status filter
 //!
@@ -111,7 +120,7 @@ use crate::state::AppState;
 /// Query of `GET /api/v1/rulings/docket`.
 #[derive(Debug, Default, Deserialize)]
 pub struct DocketQuery {
-    /// `open` (default), `ruled`, `moot` or `all`.
+    /// `open` (default), `ruled`, `moot`, `resolved` or `all`.
     #[serde(default)]
     pub status: Option<String>,
     /// One docket label; absent lists items carrying any of them.
@@ -125,7 +134,7 @@ pub struct DocketQuery {
 /// Query of `GET /api/v1/rulings/clusters`.
 #[derive(Debug, Default, Deserialize)]
 pub struct ClustersQuery {
-    /// `all` (default), `open`, `ruled` or `moot`.
+    /// `all` (default), `open`, `ruled`, `moot` or `resolved`.
     #[serde(default)]
     pub status: Option<String>,
 }

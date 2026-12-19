@@ -59,6 +59,11 @@
   font-style: italic;
 }
 
+.status-badge--resolved {
+  border-color: var(--support);
+  font-style: italic;
+}
+
 .label-chip {
   display: inline-block;
   padding: 0 0.4rem;

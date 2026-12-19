@@ -28,14 +28,16 @@ pub enum DocketStatus {
     Open,
     Ruled,
     Moot,
+    Resolved,
     All,
 }
 
 impl DocketStatus {
-    pub const TABS: [DocketStatus; 4] = [
+    pub const TABS: [DocketStatus; 5] = [
         DocketStatus::Open,
         DocketStatus::Ruled,
         DocketStatus::Moot,
+        DocketStatus::Resolved,
         DocketStatus::All,
     ];
 
@@ -44,6 +46,7 @@ impl DocketStatus {
             DocketStatus::Open => "open",
             DocketStatus::Ruled => "ruled",
             DocketStatus::Moot => "moot",
+            DocketStatus::Resolved => "resolved",
             DocketStatus::All => "all",
         }
     }
@@ -53,11 +56,12 @@ impl DocketStatus {
             DocketStatus::Open => "Open",
             DocketStatus::Ruled => "Ruled",
             DocketStatus::Moot => "Moot",
+            DocketStatus::Resolved => "Resolved",
             DocketStatus::All => "All",
         }
     }
 
-    /// Only the contract's four values; anything else is `None`.
+    /// Only the contract's five values; anything else is `None`.
     pub fn parse(raw: &str) -> Option<Self> {
         Self::TABS.into_iter().find(|s| s.as_str() == raw.trim())
     }
