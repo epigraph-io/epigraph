@@ -106,7 +106,7 @@ impl ExperimentRepository {
 
     /// The hypothesis an experiment tests, read through `viewer`: its id and
     /// the group that owns it (`claims.owner_group_id`), the two facts the
-    /// experiment routes' hypothesis gate decides on (operator ruling R-51).
+    /// experiment routes' hypothesis gate decides on.
     ///
     /// What an experiment belongs to is its hypothesis claim, so the claim is
     /// the row the viewer's predicate filters. (Since migration 426 the
