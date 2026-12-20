@@ -15,7 +15,11 @@
 -- and 391 had no way to see that caller. So a principal that supersedes a
 -- claim it writes could, by raw SQL in that same transaction (399's
 -- declaration is a self-settable setting), add a second act edge from ANY
--- agent, crediting it with a restatement it never wrote.
+-- agent, crediting it with a restatement it never wrote. Arms (b) (the
+-- principal itself) and (c) (an agent it operates) also admitted an
+-- act-marked edge before arm (e) was reached, whatever the act: the stamped
+-- server on the borrow, or any group writer onto another agent's successor in
+-- a later transaction, could credit itself (or its agent) with the act.
 --
 -- The database now records who retired the predecessor. Migration 398's
 -- `epigraph_claims_retirement_record_guard()` stamps `retired_by` (and
@@ -36,7 +40,14 @@
 -- One `CREATE OR REPLACE` of 391's function (signature unchanged, so both of
 -- 391's triggers, `edges_authored_source_guard` and
 -- `edges_authored_source_guard_update`, are untouched and keep firing it):
--- 391's body with one delta, marked `432:`. Arm (e) additionally requires
+-- 391's body with two deltas, each marked `432:`.
+--
+-- (1) Arms (b) and (c) no longer admit an act-marked edge (`properties ?
+-- 'supersede_act'`), as arm (d) already did not: on an application session an
+-- act edge is admitted by arm (e) or refused. Every other `AUTHORED` edge they
+-- admitted, they still admit.
+--
+-- (2) Arm (e) additionally requires
 -- that the predecessor's typed retirement record was written in THIS
 -- transaction (`p.retired_at = now()`) and names the edge's source as the
 -- retirer (`p.retired_by = NEW.source_id`). A NULL `retired_by` (a
@@ -55,13 +66,20 @@
 -- A later migration that re-bodies this function starts from THIS body; the
 -- precondition below refuses to run over any other one.
 --
--- KNOWN LIMIT: `retired_by` is the database's word only as far as the borrow
--- setting it reads is: `epigraph.borrow_actor_id` is a custom setting, which
--- a holder of the application DSN can set (pool.rs, `BORROW_ACTOR_GUC`).
--- Such a session can make itself the recorded retirer of a claim it writes
--- under any agent's id, and 389's claims trigger then binds that agent for
--- the act's other writes. A definer-recorded borrow actor in place of the
--- setting closes this; it is separate work.
+-- KNOWN LIMIT (open; not closed here): `retired_by` is only as trustworthy
+-- as the borrow setting 398 reads. `epigraph.borrow_actor_id` is a custom
+-- setting that any holder of the application DSN can set (pool.rs,
+-- `BORROW_ACTOR_GUC`). A session that SETS it to some agent V around its
+-- retiring UPDATE of a claim it writes, and CLEARS it again before inserting
+-- the successor, has V recorded as the retirer (398), inserts the successor
+-- as itself (so 389's claims trigger never binds V, and V needs no membership
+-- anywhere), and then writes the act edge from V, which arm (e) admits. So an
+-- application-DSN holder can still credit an arbitrary agent with a
+-- supersession it never performed. What this migration does guarantee is that
+-- the act edge is from the agent the database recorded as the retirer in this
+-- transaction. Closing the gap needs 398's `retired_by` and arm (e) to read a
+-- definer-recorded borrow actor instead of the self-settable setting; that is
+-- separate, later work.
 --
 -- ===================================================================
 -- 3. EXISTING ROWS AND DEPLOY
@@ -109,7 +127,7 @@ BEGIN
     END IF;
 END $$;
 
--- 391's guard body; delta: the `432:` lines of arm (e).
+-- 391's guard body; deltas: the `432:` lines of arms (b), (c) and (e).
 CREATE OR REPLACE FUNCTION public.epigraph_edges_authored_source_guard()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER
@@ -127,13 +145,18 @@ BEGIN
     END IF;
     v_principal := public.epigraph_principal_id();
     IF NEW.source_type = 'agent' THEN
-        -- (b) the writer itself.
-        IF NEW.source_id = v_principal THEN
+        -- (b) the writer itself, by an edge that is no act edge.
+        IF NEW.source_id = v_principal
+           -- 432: an act edge is judged by arm (e) alone.
+           AND NOT COALESCE(NEW.properties ? 'supersede_act', false) THEN
             RETURN NEW;
         END IF;
-        -- (c) an agent the writer operates through a live binding.
+        -- (c) an agent the writer operates through a live binding, by an
+        -- edge that is no act edge.
         IF v_principal IS NOT NULL
-           AND public.epigraph_human_of(NEW.source_id, true) = v_principal THEN
+           AND public.epigraph_human_of(NEW.source_id, true) = v_principal
+           -- 432: an act edge is judged by arm (e) alone.
+           AND NOT COALESCE(NEW.properties ? 'supersede_act', false) THEN
             RETURN NEW;
         END IF;
         IF NEW.target_type = 'claim' THEN
@@ -183,8 +206,8 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION public.epigraph_edges_authored_source_guard() FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_edges_authored_source_guard() IS
-    'Migration 391 (backlog 5fb527c4), arm (e) tightened by 432 (backlog 29e5a7dc): an '
+    'Migration 391 (backlog 5fb527c4), act edges tightened by 432 (backlog 29e5a7dc): an '
     'application session inserts or re-points an AUTHORED edge only from its principal, an '
-    'agent it operates, the target claim''s own author, or as a supersession''s act edge from '
-    'the predecessor''s retirer recorded in this transaction; AUT02 (42501) otherwise. See the '
-    'migration headers.';
+    'agent it operates, or the target claim''s own author (none of them an act edge), or as a '
+    'supersession''s act edge from the predecessor''s retirer recorded in this transaction; '
+    'AUT02 (42501) otherwise. See the migration headers.';

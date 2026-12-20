@@ -31,7 +31,12 @@
 //! `a_third_agents_act_edge_in_a_legitimate_supersede_is_refused` and
 //! `an_act_edge_from_an_earlier_retirer_is_refused` write the act edges they
 //! must refuse; the last stays red with the retirer comparison alone (no
-//! `retired_at` check).
+//! `retired_at` check). Red with arms (b) and (c) admitting an act edge (432's
+//! first delta held out): `the_stamped_principals_act_edge_on_a_borrow_is_refused`,
+//! `a_principals_act_edge_onto_another_agents_successor_is_refused`,
+//! `an_operated_agents_act_edge_on_its_humans_supersede_is_refused` and the
+//! principal-sourced control of
+//! `a_supersede_act_lands_on_a_borrowed_stamp_inside_a_savepoint`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -365,12 +370,26 @@ async fn a_supersede_act_lands_on_a_borrowed_stamp_inside_a_savepoint(pool: PgPo
         "the database recorded the borrow's caller as the retirer"
     );
 
-    // CONTROL: a later transaction cannot hang another act edge on it.
+    // CONTROL: a later transaction cannot hang another act edge on it, from a
+    // third agent or from the session's own principal (the stamped server,
+    // which 391's arm (b) admitted before 432 sent every act edge to arm e).
     let (q, _) = fixture::seed_agent_with_group(&pool, "aut-late-actor").await;
     let r = insert(&mut app, (q, "agent"), new_id, "AUTHORED", act_marker()).await;
     assert_aut02(
         &r,
         "an act edge onto a successor an earlier transaction wrote",
+    );
+    let r = insert(
+        &mut app,
+        (server, "agent"),
+        new_id,
+        "AUTHORED",
+        act_marker(),
+    )
+    .await;
+    assert_aut02(
+        &r,
+        "the principal's own act edge onto a successor an earlier transaction wrote",
     );
     // CONTROL: nor onto a fresh claim that supersedes nothing.
     let r = {
@@ -474,6 +493,177 @@ async fn an_act_edge_from_an_agent_the_retire_did_not_record_is_refused(pool: Pg
         .await
         .expect("read back");
     assert!(current, "nothing landed: the predecessor is still current");
+}
+
+/// On the `claims:admin` borrow (the server's stamp, the admin named by
+/// `stamp_borrow_actor` and recorded as the retirer), a SECOND act-marked
+/// `AUTHORED` edge onto the successor from the stamped server itself, in the
+/// act's own transaction, is refused AUT02: the server is the principal but
+/// not the recorded retirer, so it restated nothing.
+///
+/// Red on 432's first body: arm (b) (source = principal) admitted the edge
+/// before arm (e) compared it with the recorded retirer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_stamped_principals_act_edge_on_a_borrow_is_refused(pool: PgPool) {
+    let (server, g) = fixture::seed_agent_with_group(&pool, "aut-b-server").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "aut-b-author").await;
+    let (admin, _) = fixture::seed_agent_with_group(&pool, "aut-b-admin").await;
+    let old = fixture::seed_group_claim(&pool, author, g, "a claim the admin restates").await;
+
+    let mut app = session(&pool, "epigraph_app", Some(server), &[g]).await;
+    let (forged, recorded, own) = {
+        let mut tx = app.begin().await.expect("begin");
+        epigraph_db::stamp_borrow_actor(&mut tx, admin)
+            .await
+            .expect("the borrow names its caller");
+        let (new_id, _) = ClaimRepository::supersede_act_conn(
+            &mut tx,
+            None,
+            ClaimId::from_uuid(old),
+            "the claim, restated by the admin",
+            TruthValue::clamped(0.6),
+            "restated",
+            SupersedeActor::new(admin, SupersedeTool::SupersedeClaim),
+        )
+        .await
+        .expect("PREMISE: the borrowed act lands");
+        let recorded: Option<Uuid> =
+            sqlx::query_scalar("SELECT retired_by FROM claims WHERE id = $1")
+                .bind(old)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("read the retirement record");
+        let own: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM edges WHERE target_id = $1 AND source_id = $2 \
+                AND relationship = 'AUTHORED' AND properties ? 'supersede_act'",
+        )
+        .bind(new_id)
+        .bind(admin)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count the act's edge");
+        declare_act(&mut tx).await;
+        let forged = insert(&mut tx, (server, "agent"), new_id, "AUTHORED", act_marker()).await;
+        tx.rollback().await.expect("rollback");
+        (forged, recorded, own)
+    };
+    release(app).await;
+    assert_eq!(
+        recorded,
+        Some(admin),
+        "PREMISE: the admin is the recorded retirer"
+    );
+    assert_eq!(own, 1, "PREMISE: the act's own edge is from the admin");
+    assert_aut02(
+        &forged,
+        "an act edge from the stamped principal, not the recorded retirer",
+    );
+}
+
+/// After Q's committed supersede (Q is the recorded retirer), a group writer
+/// P hangs an act-marked `AUTHORED` edge from ITSELF onto Q's successor in a
+/// later transaction: refused AUT02. CONTROL: P's plain `AUTHORED` edge onto
+/// a claim it is no author of stays what arm (b) has always admitted.
+///
+/// Red on 432's first body: arm (b) admitted the principal's act edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_principals_act_edge_onto_another_agents_successor_is_refused(pool: PgPool) {
+    let (q, g) = fixture::seed_agent_with_group(&pool, "aut-own-q").await;
+    let (p, _) = fixture::seed_agent_with_group(&pool, "aut-own-p").await;
+    let old = fixture::seed_group_claim(&pool, q, g, "a claim Q restates").await;
+
+    let mut as_q = session(&pool, "epigraph_app", Some(q), &[g]).await;
+    let successor = {
+        let mut tx = as_q.begin().await.expect("begin");
+        let (successor, _) = ClaimRepository::supersede_act_conn(
+            &mut tx,
+            None,
+            ClaimId::from_uuid(old),
+            "the claim, restated by Q",
+            TruthValue::clamped(0.6),
+            "restated",
+            SupersedeActor::new(q, SupersedeTool::SupersedeClaim),
+        )
+        .await
+        .expect("PREMISE: Q's act lands");
+        tx.commit().await.expect("commit");
+        successor
+    };
+    release(as_q).await;
+    assert_eq!(
+        retired_by(&pool, old).await,
+        Some(q),
+        "PREMISE: Q retired it"
+    );
+
+    let mut as_p = session(&pool, "epigraph_app", Some(p), &[g]).await;
+    let forged = {
+        let mut tx = as_p.begin().await.expect("begin");
+        declare_act(&mut tx).await;
+        let r = insert(&mut tx, (p, "agent"), successor, "AUTHORED", act_marker()).await;
+        tx.rollback().await.expect("rollback");
+        r
+    };
+    let plain = insert(&mut as_p, (p, "agent"), successor, "AUTHORED", none()).await;
+    release(as_p).await;
+    assert_aut02(&forged, "the principal's act edge onto Q's successor");
+    assert_written(&plain, "CONTROL: the principal's own plain AUTHORED edge");
+}
+
+/// A human principal supersedes a claim (it is the recorded retirer), then,
+/// in the act's own transaction, writes a second act-marked `AUTHORED` edge
+/// onto the successor from the agent it operates through a live binding:
+/// refused AUT02, since that agent restated nothing. CONTROL: the same agent's
+/// plain `AUTHORED` edge is admitted by arm (c), as before.
+///
+/// Red on 432's first body: arm (c) admitted the operated agent's act edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agents_act_edge_on_its_humans_supersede_is_refused(pool: PgPool) {
+    let (human, hg) = fixture::seed_human_operator(&pool, "aut-op-human").await;
+    let (bot, _) = fixture::seed_agent_with_group(&pool, "aut-op-bot").await;
+    let old = fixture::seed_group_claim(&pool, human, hg, "a claim the human restates").await;
+    link(&pool, bot, human).await;
+
+    let mut as_human = session(&pool, "epigraph_app", Some(human), &[hg]).await;
+    let (forged, plain, recorded) = {
+        let mut tx = as_human.begin().await.expect("begin");
+        let (successor, _) = ClaimRepository::supersede_act_conn(
+            &mut tx,
+            None,
+            ClaimId::from_uuid(old),
+            "the claim, restated by the human",
+            TruthValue::clamped(0.6),
+            "restated",
+            SupersedeActor::new(human, SupersedeTool::SupersedeClaim),
+        )
+        .await
+        .expect("PREMISE: the human's act lands");
+        let recorded: Option<Uuid> =
+            sqlx::query_scalar("SELECT retired_by FROM claims WHERE id = $1")
+                .bind(old)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("read the retirement record");
+        declare_act(&mut tx).await;
+        let forged = insert(&mut tx, (bot, "agent"), successor, "AUTHORED", act_marker()).await;
+        let plain = insert(&mut tx, (bot, "agent"), successor, "AUTHORED", none()).await;
+        tx.rollback().await.expect("rollback");
+        (forged, plain, recorded)
+    };
+    release(as_human).await;
+    assert_eq!(
+        recorded,
+        Some(human),
+        "PREMISE: the human is the recorded retirer"
+    );
+    assert_aut02(
+        &forged,
+        "the operated agent's act edge on the human's supersede",
+    );
+    assert_written(
+        &plain,
+        "CONTROL: the operated agent's plain AUTHORED edge (arm c)",
+    );
 }
 
 /// Backlog 29e5a7dc, the reproduction (rolled back): on fresh agents, a
@@ -619,7 +809,9 @@ async fn an_act_edge_from_an_earlier_retirer_is_refused(pool: PgPool) {
 }
 
 /// In one transaction on `conn` (rolled back): retire `predecessor` first
-/// when `retire_here`, INSERT a successor of it authored by `principal` in
+/// when `retire_here` (writing the typed retirement record, as the supersede
+/// act's retiring statement does, so 398 records the principal as the
+/// retirer), INSERT a successor of it authored by `principal` in
 /// `group`, then an `AUTHORED` edge from `source` onto it carrying the act
 /// `marker`.
 async fn act_onto_a_fresh_successor(
@@ -631,12 +823,15 @@ async fn act_onto_a_fresh_successor(
 ) -> Result<Uuid, sqlx::Error> {
     let mut tx = conn.begin().await.expect("begin");
     if retire_here {
-        let n = sqlx::query("UPDATE claims SET is_current = false WHERE id = $1 AND is_current")
-            .bind(predecessor)
-            .execute(&mut *tx)
-            .await
-            .expect("retire the predecessor in this transaction")
-            .rows_affected();
+        let n = sqlx::query(
+            "UPDATE claims SET is_current = false, retired_kind = 'revision' \
+              WHERE id = $1 AND is_current",
+        )
+        .bind(predecessor)
+        .execute(&mut *tx)
+        .await
+        .expect("retire the predecessor in this transaction")
+        .rows_affected();
         assert_eq!(n, 1, "PREMISE: the principal retires its own claim");
     }
     let successor: Uuid = sqlx::query_scalar(
@@ -677,8 +872,11 @@ async fn act_onto_a_fresh_successor(
 /// earlier supersede leaves one) cannot hang an act-marked `AUTHORED` edge
 /// from another agent on it, and the custodial marker (written only on the
 /// maintenance session) is not admitted on an application session, even in
-/// the transaction that retired the predecessor. CONTROL:
-/// the same successor gets the principal's own act edge (arm b).
+/// the transaction that retired the predecessor. Nor can it hang its OWN
+/// act edge on the stale successor: since 432 an act edge is judged by arm
+/// (e) alone, never by arm (b). CONTROL: a successor of the claim retired in
+/// this transaction gets the principal's own act edge (arm e, the principal
+/// being the recorded retirer).
 ///
 /// Red on the first 391 (arm e checked only that the predecessor is not
 /// current, and any `supersede_act` value): the forged act edge was written.
@@ -710,7 +908,16 @@ async fn an_act_edge_onto_a_successor_of_an_earlier_retire_is_refused(pool: PgPo
     assert_aut02(&r, "the custodial marker on an application session");
     let r =
         act_onto_a_fresh_successor(&mut app, (p, pg), (retired, false), p, "supersede_claim").await;
-    assert_written(&r, "(b) the principal's own act edge");
+    assert_aut02(
+        &r,
+        "the principal's own act edge onto a successor of an old retire",
+    );
+    let r =
+        act_onto_a_fresh_successor(&mut app, (p, pg), (current, true), p, "supersede_claim").await;
+    assert_written(
+        &r,
+        "(e) the principal's own act edge in the act that retired it",
+    );
     release(app).await;
 }
 
@@ -958,18 +1165,21 @@ async fn guard_md5(pool: &PgPool) -> Option<String> {
 
 /// 391's body of the guard (`prosrc` md5), the one migration 432 re-states.
 const MD5_391: &str = "761d5fdc1b78f6018c709ff587b60940";
+/// 432's body of the guard (`prosrc` md5): what a later re-body gates on, and
+/// one of the two bodies the 432 undo accepts.
+const MD5_432: &str = "411aa3196f72ea6ba991de0db94ea8c2";
 const MIGRATION_432: &str =
     include_str!("../../../migrations/432_supersede_act_source_is_the_retirer.sql");
 const UNDO_432: &str = include_str!("../../../docs/runbooks/432-undo.sql");
 
-/// Migration 432's precondition: applied over any body but 391's (a foreign
-/// re-body, or 432's own on a re-run) it refuses 55000 with the body left as
-/// it was; over 391's body it applies. CONTROL: the migrated head is not 391's
-/// body (432 applied).
+/// Migration 432's precondition: applied over any body but 391's (432's own on
+/// a re-run, or a foreign re-body) it refuses 55000 with the body left as it
+/// was; over 391's body (restored by the 432 undo) it applies. PREMISE: the migrated head is 432's
+/// body (`MD5_432`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_432_refuses_to_run_over_a_body_other_than_391s(pool: PgPool) {
     let head = guard_md5(&pool).await.expect("the guard exists");
-    assert_ne!(head, MD5_391, "PREMISE: 432 re-bodied the guard at head");
+    assert_eq!(head, MD5_432, "PREMISE: 432's body is the guard at head");
 
     // Over its own body (a re-run): refused, unchanged.
     let r = sqlx::raw_sql(MIGRATION_432).execute(&pool).await;
@@ -978,6 +1188,18 @@ async fn migration_432_refuses_to_run_over_a_body_other_than_391s(pool: PgPool) 
         message_of(&r).starts_with("432: "),
         "the refusal is 432's: {r:?}"
     );
+    assert_eq!(guard_md5(&pool).await.as_deref(), Some(head.as_str()));
+
+    // Over 391's body (restored by the undo): applied, back to the head body.
+    sqlx::raw_sql(UNDO_432)
+        .execute(&pool)
+        .await
+        .expect("restore 391's body");
+    assert_eq!(guard_md5(&pool).await.as_deref(), Some(MD5_391));
+    sqlx::raw_sql(MIGRATION_432)
+        .execute(&pool)
+        .await
+        .expect("432 applies over 391's body");
     assert_eq!(guard_md5(&pool).await.as_deref(), Some(head.as_str()));
 
     // Over a foreign body: refused, the foreign body kept.
@@ -1001,18 +1223,6 @@ async fn migration_432_refuses_to_run_over_a_body_other_than_391s(pool: PgPool) 
         Some(foreign.as_str()),
         "nothing was changed"
     );
-
-    // Over 391's body (restored by the undo): applied, back to the head body.
-    sqlx::raw_sql(UNDO_432)
-        .execute(&pool)
-        .await
-        .expect("restore 391's body");
-    assert_eq!(guard_md5(&pool).await.as_deref(), Some(MD5_391));
-    sqlx::raw_sql(MIGRATION_432)
-        .execute(&pool)
-        .await
-        .expect("432 applies over 391's body");
-    assert_eq!(guard_md5(&pool).await.as_deref(), Some(head.as_str()));
 }
 
 /// The 432 undo restores 391's body byte for byte (twice is a no-op), after

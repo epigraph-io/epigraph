@@ -6269,7 +6269,8 @@ the commit that closes it. No block is open.
   reservation of the `supersede_act` key. Known gap: a principal superseding a claim it writes
   can, by raw SQL in that transaction, write the act edge from any agent; a recorded,
   definer-written borrow actor is the follow-up that replaces (e) (5fb527c4 stays open; 432
-  binds (e)'s source to the predecessor's recorded retirer). Otherwise
+  binds (e)'s source to the predecessor's recorded retirer and sends every act edge to (e), and
+  the borrow setting it trusts is still open). Otherwise
   `AUT02` (42501; `refusal_codes.rs`, `Answer::Guard(Authority)`: REST 403, MCP the coded text),
   naming only the principal and the source. The claim is read as the caller, so a claim it cannot
   see is never compared. Existing rows are untouched; to measure edges a generic
@@ -7146,23 +7147,34 @@ the commit that closes it. No block is open.
 - **432**: `supersede_act_source_is_the_retirer` (backlog 29e5a7dc, the REMAINING of 5fb527c4).
   Re-bodies 391's `epigraph_edges_authored_source_guard()` (one `CREATE OR REPLACE`, signature
   unchanged, so both 391 triggers keep firing it; md5-gated on 391's `prosrc`
-  `761d5fdc1b78f6018c709ff587b60940`, refused 55000 over any other body, a re-run included). The
-  one delta is in arm (e), a supersession's act edge: besides 391's conditions, the predecessor's
+  `761d5fdc1b78f6018c709ff587b60940`, refused 55000 over any other body, a re-run included). Two
+  deltas. First, arms (b) (the principal itself) and (c) (an agent it operates) no longer admit an
+  act-marked edge (`properties ? 'supersede_act'`), as arm (d) already did not, so on an
+  application session every act edge is judged by arm (e) alone. Second, in arm (e), a
+  supersession's act edge: besides 391's conditions, the predecessor's
   typed retirement record must have been written in THIS transaction (`p.retired_at = now()`)
   and name the edge's source as its retirer (`p.retired_by = NEW.source_id`). 398's guard stamps
   both on an application session from the borrow's caller (`epigraph.borrow_actor_id`, set by
   `epigraph_db::stamp_borrow_actor`) or else the principal, and the supersede act writes the
   record (`retired_kind = 'revision'`) in its retiring statement, so every application act path
   (the caller's own stamp, and the MCP `claims:admin` borrow, which names its caller) writes its
-  act edge from the recorded retirer. Closes 391's known gap: a principal superseding a claim it
-  writes can no longer add a second act edge from another agent in that transaction, and a
-  second successor of a claim retired earlier cannot carry an act edge from that earlier
-  retirer. A predecessor retired with no typed record (`retired_by` NULL) admits no act edge.
+  act edge from the recorded retirer. What it guarantees: on an application session a supersede
+  act edge is written only from the agent the database recorded as the predecessor's retirer in
+  that transaction. A second act edge from a third agent, from the stamped principal on the
+  borrow, or from an agent the principal operates is refused; so is an act edge onto another
+  agent's successor in a later transaction, and one onto a second successor of a claim retired
+  earlier. A predecessor retired with no typed record (`retired_by` NULL) admits no act edge.
   Every other arm, AUT02 (42501) and the function's shape are 391's; arm (a) still admits the
-  custodial supersede on the maintenance session. Known limit: the borrow setting is a custom
-  setting the application DSN can set, so a session can make any agent the recorded retirer of a
-  claim it writes; a definer-recorded borrow actor in its place is separate work. A later
-  re-body of this function gates on 432's `prosrc` md5 `8b8485f3a880b43f77037e9c7ddfe13f`.
+  custodial supersede on the maintenance session. **Known limit (open, 29e5a7dc stays open):** the
+  recorded retirer is only as trustworthy as the borrow setting 398 reads, a custom setting any
+  holder of the application DSN can set. A session that sets it to some agent around its retiring
+  UPDATE of a claim it writes and clears it before inserting the successor has that agent recorded
+  as the retirer, is never bound to it by 389 (the successor is inserted as itself, and the agent
+  needs no membership), and then writes the act edge from it, which arm (e) admits. So an
+  application-DSN holder can still credit an arbitrary agent with a supersession; closing that
+  needs 398's `retired_by` and arm (e) to read a definer-recorded borrow actor, which is later
+  work. A later re-body of this function gates on 432's `prosrc` md5
+  `411aa3196f72ea6ba991de0db94ea8c2`.
   Existing rows are untouched; to measure act edges written before 432 that it would have
   refused: `SELECT count(*) FROM edges e JOIN claims s ON s.id = e.target_id JOIN claims p ON
   p.id = s.supersedes WHERE e.relationship = 'AUTHORED' AND e.source_type = 'agent' AND
@@ -7171,7 +7183,9 @@ the commit that closes it. No block is open.
   wrote its record). Pinned by
   `epigraph-db/tests/authored_source_guard.rs` (an unborrowed act naming another actor, the
   third agent's edge in a legitimate act, an earlier retirer's edge onto a second successor, the
-  borrow's caller admitted, the precondition over a foreign body and a re-run, the undo twice);
+  borrow's caller admitted, the stamped principal's and an operated agent's act edges refused, a
+  principal's act edge onto another agent's successor refused, the precondition over a foreign
+  body and a re-run, the undo twice);
   `supersede_borrow_binds_the_caller.rs` pins the unborrowed refusal as AUT02, not a binding
   refusal. Undo: `docs/runbooks/432-undo.sql` (restores 391's body; run it before
   `391-undo.sql`). **Deploy order:** binary first. Apply 432 only while every running API and MCP
