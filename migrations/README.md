@@ -7145,7 +7145,11 @@ the commit that closes it. No block is open.
 - **433**: `claim_versions` is frozen history. Its only writer was the HTTP supersede route,
   which added a successor snapshot (`created_by` = the acting agent) under a SAVEPOINT; the MCP
   supersede and every other act wrote none, and the act's `AUTHORED` edge onto the successor
-  (391's guard binds its source to the writer) already records the actor on every transport.
+  (written from the act's `SupersedeActor`; 391's arm (e) admits it on the application's
+  reservation of the `supersede_act` key, not on a source check, the gap 5fb527c4 keeps open)
+  plus the predecessor's `retired_by` (398, the session principal) already record the actor on
+  every transport. The version row's `created_by` was an application-supplied value too, so the
+  freeze loses no database-vouched record.
   Adds `epigraph_claim_versions_frozen()` (SECURITY INVOKER, search_path pinned, EXECUTE revoked
   from PUBLIC) and the `BEFORE INSERT` trigger `claim_versions_frozen`: a privileged session
   (`epigraph_bypass()`) or a maintenance-owned definer frame (`epigraph_definer_bypass()`, 391's

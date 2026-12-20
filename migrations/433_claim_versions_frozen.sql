@@ -13,9 +13,15 @@
 -- partial, transport-dependent record of supersessions.
 --
 -- The actor of a supersession is recorded, on every transport, by the act's
--- `AUTHORED` edge onto the successor (`supersede_act_conn`), whose source
--- migration 391's guard binds to the writer, and the predecessor's
--- `retired_by` (398). The version row added nothing those two do not hold.
+-- `AUTHORED` edge onto the successor (`supersede_act_conn`, from its
+-- `SupersedeActor`), and by the predecessor's `retired_by`, which 398's guard
+-- stamps with the session principal. 391's guard admits the act edge under its
+-- arm (e) on the application's reservation of the `supersede_act` key, not on
+-- a check of the edge's source (the known gap 391 records; backlog 5fb527c4
+-- stays open for it). The version row's `created_by` was likewise an
+-- application-supplied value the database never checked, so freezing the table
+-- loses no record the database vouched for: the version row added nothing the
+-- act edge and `retired_by` do not hold.
 -- The operator ruled to freeze the table and keep its existing rows as
 -- history; the route stops writing it in the same change.
 --

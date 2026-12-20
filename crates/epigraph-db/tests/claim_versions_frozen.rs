@@ -1,9 +1,10 @@
 //! Migration 433: `claim_versions` is frozen history.
 //!
 //! No application session adds a row any more. A supersession's actor is
-//! recorded by the act's `AUTHORED` edge (migration 391's guard makes that
-//! edge's source the writer), so the version row the HTTP supersede used to
-//! add is gone, and the table keeps the rows it already has.
+//! recorded by the act's `AUTHORED` edge (written from the act's
+//! `SupersedeActor`) and by the predecessor's `retired_by` (398), so the
+//! version row the HTTP supersede used to add is gone, and the table keeps the
+//! rows it already has.
 //!
 //! Two layers, each pinned on its own:
 //!

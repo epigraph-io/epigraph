@@ -388,9 +388,13 @@ async fn a_writers_supersede_records_the_writer_as_the_successors_author_edge(po
 /// Backlog 1a54283d (ruling R-85 (b)), over HTTP on the application role:
 /// the agent that PERFORMED the act (W), not the author the successor
 /// inherits (H), is the act's recorded actor. Since migration 433
-/// `claim_versions` is frozen history, so the route writes NO version row
-/// (the table is unchanged, for the successor and overall) and the actor is
-/// the successor's `AUTHORED` act edge from W alone.
+/// `claim_versions` is frozen history: no version row is added (the table is
+/// unchanged, for the successor and overall) and the actor is the successor's
+/// `AUTHORED` act edge from W alone. Either layer alone yields that outcome
+/// (the route no longer writes the row, and 433 refuses an application INSERT),
+/// so this test pins the outcome; `viewer_spend_lint` and `visibility_lint`
+/// pin the route's deletion (their `ClaimVersionRepository::create` entries are
+/// gone, and a restored call or repo fn turns them red).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_writers_supersede_writes_no_version_row_and_records_the_writer_as_authored(
     pool: PgPool,
