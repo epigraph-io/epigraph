@@ -7142,6 +7142,26 @@ the commit that closes it. No block is open.
   `docs/runbooks/425-undo.sql` (roll the binary back FIRST; drops the table, the index and both
   columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
   hierarchical report row).
+- **433**: `claim_versions` is frozen history. Its only writer was the HTTP supersede route,
+  which added a successor snapshot (`created_by` = the acting agent) under a SAVEPOINT; the MCP
+  supersede and every other act wrote none, and the act's `AUTHORED` edge onto the successor
+  (391's guard binds its source to the writer) already records the actor on every transport.
+  Adds `epigraph_claim_versions_frozen()` (SECURITY INVOKER, search_path pinned, EXECUTE revoked
+  from PUBLIC) and the `BEFORE INSERT` trigger `claim_versions_frozen`: a privileged session
+  (`epigraph_bypass()`) or a maintenance-owned definer frame (`epigraph_definer_bypass()`, 391's
+  precedent) is admitted, anything else refused `CVF01` (42501; registered in
+  `refusal_codes.rs::REGISTRY` as an authority guard). Revokes INSERT on the table from
+  `epigraph_app` (guarded on the role); SELECT and UPDATE stay. The privilege check runs before
+  the trigger, so while the REVOKE holds an application INSERT is refused `permission denied`;
+  the trigger is the durable guard should a later blanket grant restore INSERT. UPDATEs (seal and
+  unseal, tenancy propagation, the operator re-own, regroup and restrict) and existing rows are
+  untouched. The supersede route no longer writes the row, and `ClaimVersionRepository` keeps
+  only `list_by_claim`. Pinned by `epigraph-db/tests/claim_versions_frozen.rs` (both layers, the
+  privileged arms, readability under row security, the UPDATEs, the undo) and
+  `epigraph-api/tests/own_claim_authority_http.rs`. Undo: `docs/runbooks/433-undo.sql` (drops the
+  trigger and function, re-grants INSERT; md5 precondition on 433's body). **Deploy order:**
+  either. A binary from before 433 has its version INSERT refused inside its savepoint (a logged
+  warning) and the supersession still commits.
 
 ## `-- no-transaction` migrations
 

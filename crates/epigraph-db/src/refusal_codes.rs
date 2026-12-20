@@ -153,6 +153,13 @@ pub const AGENT_SCOPE_REFUSED: &str = "AGS01";
 /// authority refusal ([`Answer::Guard`]).
 pub const AUTHORED_SOURCE_REFUSED: &str = "AUT02";
 
+/// `CVF01: ` as `42501` (migration 433): `claim_versions` is frozen history,
+/// and an application session inserted a row (possible only once a later
+/// grant restores the INSERT privilege 433 revokes; until then the privilege
+/// check refuses first). Raised by a trigger, so it is answered for every
+/// caller as an authority refusal ([`Answer::Guard`]).
+pub const CLAIM_VERSIONS_FROZEN: &str = "CVF01";
+
 /// `AGS02: ` (migrations 356 and 370, SQLSTATE `55000`): the agent-scope
 /// guard and maintenance verbs refuse a scope row (a human or role node as
 /// the agent, a back-dated `valid_from`, a role attachment that is not live).
@@ -380,6 +387,9 @@ pub const REGISTRY: &[RefusalCode] = &[
     // Migration 391: an AUTHORED edge from an agent the session does not
     // write as, by any statement. Only as 42501.
     in_42501(AUTHORED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
+    // Migration 433: an INSERT into the frozen `claim_versions`, by any
+    // statement. Only as 42501.
+    in_42501(CLAIM_VERSIONS_FROZEN, Answer::Guard(RefusalKind::Authority)),
     // Migrations 356 and 370: the agent-scope guard's refusal, answered by
     // the operator CLI that calls the maintenance verbs (`agent-scopes`).
     prefix(AGENT_SCOPE_GUARD_REFUSED, Answer::Route),
