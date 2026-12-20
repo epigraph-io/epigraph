@@ -1,5 +1,6 @@
-//! Who may perform a claim-retiring ACT: `supersede` and `mark_duplicate`
-//! (batch OA1, operator decision D1).
+//! Who may perform a claim ACT: `supersede`, `mark_duplicate`, `retract` and
+//! the other claim-control verbs (batch OA1, operator decision D1; ownership
+//! P1, backlog 2e2c3ec3: control is the claim's OWNER GROUP, never its author).
 //!
 //! D1 splits a retirement in two. The ACT (retire the claim, insert its
 //! replacement or point it at its canonical) is the caller's own write, so it
@@ -29,9 +30,16 @@
 //! the database agree, and the refusal carries a name instead of a raw row
 //! security error. Authorship alone admits nothing: an author whose membership
 //! in the owning group was revoked, or downgraded to `reader`, no longer
-//! writes that claim, and must not be able to retire or rewrite it. The
-//! [`ClaimActArm::Author`] label only says which of the two write-capable
-//! callers asked.
+//! writes that claim, and must not be able to retire or rewrite it, and a
+//! live writer of the owning group controls the claim whoever wrote it.
+//!
+//! Some acts need more than a writer: retiring a claim as retracted needs an
+//! ADMIN of the owning group. [`claim_act_arm_at`] takes the control the
+//! caller holds over the owning group (the transport reads it from the live
+//! membership on the act's own transaction) and the level the act requires,
+//! and answers [`ClaimActArm::GroupWriter`] / [`ClaimActArm::GroupAdmin`];
+//! [`not_claim_admin_message`] is the refusal of a writer where an admin is
+//! required.
 //!
 //! Every non-admin act then runs on a transaction stamped with the CALLER's
 //! viewer, the one the gate read ran on. Only [`ClaimActArm::Admin`] may act
@@ -45,6 +53,21 @@ use uuid::Uuid;
 /// next to `"error": "not_owner"` (the edge write contract of migration 120
 /// uses the same key with its own rules).
 pub const NOT_CLAIM_WRITER_RULE: &str = "not_claim_writer";
+
+/// The rule name a claim act carries when it needs an ADMIN of the owning
+/// group and the caller is only a writer there (and lacks `claims:admin`).
+pub const NOT_CLAIM_ADMIN_RULE: &str = "not_claim_admin";
+
+/// The control a caller holds over a claim's owning group, as the transport
+/// read it from the live membership: a `Writer` may edit, an `Admin` may also
+/// retire. Ordered: `Admin` satisfies a `Writer` requirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GroupControl {
+    /// A live `writer` (direct or role-derived) of the owning group.
+    Writer,
+    /// A live direct `admin` of the owning group.
+    Admin,
+}
 
 /// The two facts the decision reads about the target claim, as the caller's
 /// viewer returned them.
@@ -61,11 +84,12 @@ pub struct ClaimActTarget {
 pub enum ClaimActArm {
     /// The token holds `claims:admin`: any claim the caller can read.
     Admin,
-    /// The caller writes the group that owns the claim AND is its author.
-    Author,
-    /// The caller writes the group that owns the claim (`admin` or `writer`)
-    /// and did not author it.
+    /// The caller writes the group that owns the claim (`admin` or `writer`),
+    /// whoever authored it, and the act needs no more than a writer.
     GroupWriter,
+    /// The caller is an admin of the group that owns the claim, and the act
+    /// needs one.
+    GroupAdmin,
 }
 
 impl ClaimActArm {
@@ -74,24 +98,26 @@ impl ClaimActArm {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Admin => "claims_admin",
-            Self::Author => "author",
             Self::GroupWriter => "group_writer",
+            Self::GroupAdmin => "group_admin",
         }
     }
 }
 
-/// May this authenticated caller perform a claim act on `target`?
+/// May this authenticated caller perform a writer-level claim act on
+/// `target`?
 ///
-/// `viewer_principal` and `writable_groups` come from the caller's resolved
-/// viewer (`Viewer::principal()` and `Viewer::writable_groups()`), never from
-/// the token alone: group membership is live state, and a token's scopes say
-/// nothing about it.
+/// `writable_groups` comes from the caller's resolved viewer
+/// (`Viewer::writable_groups()`), never from the token alone: group membership
+/// is live state, and a token's scopes say nothing about it.
+/// `_viewer_principal` is no longer consulted (authorship admits nothing) and
+/// is kept so the HTTP twin's call sites stay unchanged.
 ///
 /// [`ClaimActArm::Admin`] for a `claims:admin` token; otherwise `None` unless
 /// `writable_groups` holds the claim's owning group, and then
-/// [`ClaimActArm::Author`] or [`ClaimActArm::GroupWriter`]. A transport must
-/// not add arms of its own: any admission here that is not `Admin` is one the
-/// caller's own stamp can carry out, and the transport runs it on that stamp.
+/// [`ClaimActArm::GroupWriter`]. A transport must not add arms of its own: any
+/// admission here that is not `Admin` is one the caller's own stamp can carry
+/// out, and the transport runs it on that stamp.
 ///
 /// There is deliberately no arm comparing the token's `owner_id` or
 /// `client_id` with the claim's author. Those are `oauth_clients.id` values
@@ -100,20 +126,40 @@ impl ClaimActArm {
 #[must_use]
 pub fn claim_act_arm(
     auth: &AuthContext,
-    viewer_principal: Option<Uuid>,
+    _viewer_principal: Option<Uuid>,
     writable_groups: &[Uuid],
     target: ClaimActTarget,
+) -> Option<ClaimActArm> {
+    let control = writable_groups
+        .contains(&target.owner_group)
+        .then_some(GroupControl::Writer);
+    claim_act_arm_at(auth, control, GroupControl::Writer)
+}
+
+/// May this authenticated caller, holding `control` over the claim's owning
+/// group, perform an act that requires `required`?
+///
+/// [`ClaimActArm::Admin`] for a `claims:admin` token whatever it holds; else
+/// [`ClaimActArm::GroupAdmin`] when the act requires an admin and the caller
+/// is one, [`ClaimActArm::GroupWriter`] when the act requires a writer and the
+/// caller holds at least that; else `None`. `control` is the live membership
+/// the transport read on the act's own transaction (authorship is not part of
+/// it).
+#[must_use]
+pub fn claim_act_arm_at(
+    auth: &AuthContext,
+    control: Option<GroupControl>,
+    required: GroupControl,
 ) -> Option<ClaimActArm> {
     if auth.has_scope("claims:admin") {
         return Some(ClaimActArm::Admin);
     }
-    if !writable_groups.contains(&target.owner_group) {
-        return None;
-    }
-    if viewer_principal == Some(target.author) {
-        Some(ClaimActArm::Author)
-    } else {
-        Some(ClaimActArm::GroupWriter)
+    match (control, required) {
+        (Some(held), GroupControl::Writer) if held >= GroupControl::Writer => {
+            Some(ClaimActArm::GroupWriter)
+        }
+        (Some(GroupControl::Admin), GroupControl::Admin) => Some(ClaimActArm::GroupAdmin),
+        _ => None,
     }
 }
 
@@ -124,6 +170,17 @@ pub fn not_claim_writer_message(claim_id: Uuid, action: &str) -> String {
         "cannot {action} claim {claim_id}: the caller holds no admin or writer membership in \
          the group that owns it (authorship alone is not write authority) and lacks \
          claims:admin; nothing was written"
+    )
+}
+
+/// The human-readable refusal for a claim act that needs an ADMIN of the
+/// owning group, asked by a caller that is at most a writer there.
+#[must_use]
+pub fn not_claim_admin_message(claim_id: Uuid, action: &str) -> String {
+    format!(
+        "cannot {action} claim {claim_id}: this act needs an admin of the group that owns it, \
+         the caller holds no admin membership there (a writer may edit the claim but not \
+         retire it) and lacks claims:admin; nothing was written"
     )
 }
 
@@ -413,14 +470,52 @@ mod tests {
         assert_eq!(refused, None);
     }
 
+    /// The author who writes the owning group is admitted as a writer of it,
+    /// no differently from any other writer: authorship is not an arm.
     #[test]
-    fn the_author_who_writes_the_owning_group_is_admitted_without_claims_admin() {
+    fn the_author_who_writes_the_owning_group_is_admitted_as_its_writer() {
         let t = target();
         let a = auth(Uuid::new_v4(), Some(Uuid::new_v4()), &["claims:write"]);
         assert_eq!(
             claim_act_arm(&a, Some(t.author), &[t.owner_group], t),
-            Some(ClaimActArm::Author)
+            Some(ClaimActArm::GroupWriter)
         );
+    }
+
+    /// An act that needs an admin admits only an admin of the owning group
+    /// (or `claims:admin`); a writer, or nothing, is refused. A writer-level
+    /// act admits either level.
+    #[test]
+    fn an_admin_level_act_needs_a_group_admin_or_claims_admin() {
+        use GroupControl::{Admin, Writer};
+        let w = auth(Uuid::new_v4(), Some(Uuid::new_v4()), &["claims:write"]);
+        assert_eq!(claim_act_arm_at(&w, Some(Writer), Admin), None);
+        assert_eq!(claim_act_arm_at(&w, None, Admin), None);
+        assert_eq!(
+            claim_act_arm_at(&w, Some(Admin), Admin),
+            Some(ClaimActArm::GroupAdmin)
+        );
+        assert_eq!(
+            claim_act_arm_at(&w, Some(Writer), Writer),
+            Some(ClaimActArm::GroupWriter)
+        );
+        assert_eq!(
+            claim_act_arm_at(&w, Some(Admin), Writer),
+            Some(ClaimActArm::GroupWriter)
+        );
+        assert_eq!(claim_act_arm_at(&w, None, Writer), None);
+        let a = auth(Uuid::new_v4(), Some(Uuid::new_v4()), &["claims:admin"]);
+        assert_eq!(claim_act_arm_at(&a, None, Admin), Some(ClaimActArm::Admin));
+    }
+
+    #[test]
+    fn the_admin_refusal_names_the_claim_and_the_missing_authority() {
+        let id = Uuid::new_v4();
+        let m = not_claim_admin_message(id, "retract");
+        assert!(m.contains(&id.to_string()), "{m}");
+        assert!(m.contains("admin of the group"), "{m}");
+        assert!(m.contains("claims:admin"), "{m}");
+        assert!(m.contains("nothing was written"), "{m}");
     }
 
     /// Authorship is not write authority: an author whose membership in the
