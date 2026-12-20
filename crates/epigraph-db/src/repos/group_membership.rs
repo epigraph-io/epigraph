@@ -34,6 +34,51 @@ pub enum RevokeOutcome {
     LastAdmin,
 }
 
+/// Which kind of write a claim-control gate is asked about
+/// ([`GroupMembershipRepository::owner_group_control_conn`]).
+///
+/// The two differ by exactly one source of authority: migration 392's
+/// operated-agent grant, which the database admits for a claim's LABELS and
+/// belief and refuses (`OPW01`) for every other column. A gate must not admit
+/// what the database refuses, nor refuse what it admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlVerb {
+    /// The claim's content: its properties, trace, or an act that retires it
+    /// (supersede, dedup, retract). Direct and role-derived memberships only.
+    Content,
+    /// The claim's labels (`update_labels`, a label merge, the `resolved`
+    /// label). Also admitted through migration 392's operator-team grant.
+    Label,
+}
+
+/// The control a principal holds over a claim's owner group: "teams own"
+/// (ownership P1). Ordered: an [`Control::Admin`] also holds
+/// [`Control::Writer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Control {
+    /// A live writer of the owner group: may patch, relabel, supersede, dedup.
+    Writer,
+    /// A live admin of the owner group: may also retire (withdraw) its claims.
+    Admin,
+}
+
+impl Control {
+    /// Whether `held` satisfies a gate that requires `self`.
+    #[must_use]
+    pub fn admits(self, held: Option<Self>) -> bool {
+        held.is_some_and(|h| h >= self)
+    }
+
+    /// A stable label for logs and refusal texts.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Writer => "writer",
+            Self::Admin => "admin",
+        }
+    }
+}
+
 /// Repository for GroupMembership operations
 pub struct GroupMembershipRepository;
 
@@ -946,6 +991,93 @@ impl GroupMembershipRepository {
         .await?)
     }
 
+    /// Whether `agent_id` holds a live `admin` membership of `group_id`, on
+    /// `conn`: [`Self::get_member_role_conn`]'s strongest live role is
+    /// `admin`. A member derived from a role binding (migration 165) is never
+    /// an admin (`middleware::group_authz::require_group_admin_conn` in the
+    /// API reads the same answer), so a role-bound team's admins are its direct
+    /// admin rows.
+    ///
+    /// As for [`Self::agent_writes_group_conn`], `conn` must be stamped with
+    /// `agent_id` as its principal (migration 236); for any other agent the
+    /// answer is `false`.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn agent_admins_group_conn(
+        conn: &mut sqlx::PgConnection,
+        agent_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<bool, DbError> {
+        Ok(Self::get_member_role_conn(&mut *conn, group_id, agent_id)
+            .await?
+            .as_deref()
+            == Some("admin"))
+    }
+
+    /// The control `agent_id` holds over `owner_group`, a claim's owner group,
+    /// for a write of kind `verb`: the ONE membership answer every claim-control
+    /// gate asks ("teams own, writers get credit"; authorship confers nothing).
+    /// Read on `conn`, which must be the act's own transaction, stamped from
+    /// `agent_id`'s viewer (`agent_id` is the session principal), so the gate
+    /// and the write the database then checks see the same state.
+    ///
+    /// * [`Control::Admin`]: a live `admin` membership
+    ///   ([`Self::agent_admins_group_conn`]'s answer) AND the session's stamp
+    ///   writes the group ([`Self::session_can_write_group_conn`]), so an admin
+    ///   is always also a writer, and a membership granted after the stamp is
+    ///   not counted (the write would be refused by row security).
+    /// * [`Control::Writer`] for [`ControlVerb::Content`]: a live `admin` or
+    ///   `writer` membership, direct or role-derived
+    ///   ([`Self::agent_writes_group_conn`]), AND the stamp writes the group:
+    ///   exactly what `claims_tenancy`'s `WITH CHECK` admits.
+    /// * [`Control::Writer`] for [`ControlVerb::Label`]: the above, OR the
+    ///   group is one of the session principal's operator's teams that
+    ///   migration 392 admits a label write in
+    ///   (`epigraph_session_operator_teams(NULL)`, the classes its claims
+    ///   UPDATE policy passes). Asked only when `agent_id` IS the session
+    ///   principal, since that definer answers for the principal alone.
+    /// * A privileged session (`epigraph_bypass()`: the maintenance login or
+    ///   a superuser harness) is [`Control::Admin`] everywhere: row security
+    ///   admits its every write, so a gate refusing it would refuse what the
+    ///   database admits. The application role never is one.
+    /// * `None` otherwise. The world and seed groups are memberless, so their
+    ///   claims give `None` to every application session.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn owner_group_control_conn(
+        conn: &mut sqlx::PgConnection,
+        agent_id: Uuid,
+        owner_group: Uuid,
+        verb: ControlVerb,
+    ) -> Result<Option<Control>, DbError> {
+        let (bypass, role, stamp_writes, operator_team): (bool, Option<String>, bool, bool) =
+            sqlx::query_as(
+                "SELECT public.epigraph_bypass(), \
+                        (SELECT m.role FROM public.epigraph_live_memberships($1) m \
+                          WHERE m.group_id = $2 \
+                          ORDER BY CASE m.role WHEN 'admin' THEN 0 WHEN 'writer' THEN 1 \
+                                   ELSE 2 END \
+                          LIMIT 1), \
+                        $2 = ANY(public.epigraph_writable_groups()::uuid[]), \
+                        CASE WHEN $3 AND $1 = public.epigraph_principal_id() \
+                             THEN $2 = ANY(public.epigraph_session_operator_teams(NULL::text[])) \
+                             ELSE false END",
+            )
+            .bind(agent_id)
+            .bind(owner_group)
+            .bind(verb == ControlVerb::Label)
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(control_from(
+            bypass,
+            role.as_deref(),
+            stamp_writes,
+            operator_team,
+        ))
+    }
+
     /// The TEAM groups `agent_id` writes right now, on `conn`: every group of
     /// a live `writer` / `admin` membership (direct, or derived from a role
     /// binding: the same live-membership definer [`Self::list_live_for_agent`]
@@ -1131,5 +1263,65 @@ impl GroupMembershipRepository {
         .fetch_one(&mut *conn)
         .await?;
         Ok(admits)
+    }
+}
+
+/// [`GroupMembershipRepository::owner_group_control_conn`]'s decision over the
+/// four facts its one statement reads (kept pure so the rule is unit-tested).
+fn control_from(
+    bypass: bool,
+    role: Option<&str>,
+    stamp_writes: bool,
+    operator_team: bool,
+) -> Option<Control> {
+    if bypass {
+        return Some(Control::Admin);
+    }
+    match role {
+        Some("admin") if stamp_writes => Some(Control::Admin),
+        Some("admin" | "writer") if stamp_writes => Some(Control::Writer),
+        _ if operator_team => Some(Control::Writer),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::{control_from, Control};
+
+    #[test]
+    fn control_follows_the_live_role_and_the_stamp() {
+        assert_eq!(
+            control_from(false, Some("admin"), true, false),
+            Some(Control::Admin)
+        );
+        assert_eq!(
+            control_from(false, Some("writer"), true, false),
+            Some(Control::Writer)
+        );
+        assert_eq!(control_from(false, Some("reader"), true, false), None);
+        assert_eq!(control_from(false, None, true, false), None);
+        // A live membership the stamp does not carry is no control.
+        assert_eq!(control_from(false, Some("admin"), false, false), None);
+        assert_eq!(control_from(false, Some("writer"), false, false), None);
+        // 392's operator-team grant: a writer for labels, never an admin.
+        assert_eq!(
+            control_from(false, None, false, true),
+            Some(Control::Writer)
+        );
+        assert_eq!(
+            control_from(false, Some("reader"), false, true),
+            Some(Control::Writer)
+        );
+        assert_eq!(control_from(true, None, false, false), Some(Control::Admin));
+    }
+
+    #[test]
+    fn an_admin_also_holds_writer() {
+        assert!(Control::Writer.admits(Some(Control::Admin)));
+        assert!(Control::Writer.admits(Some(Control::Writer)));
+        assert!(!Control::Admin.admits(Some(Control::Writer)));
+        assert!(!Control::Writer.admits(None));
+        assert!(Control::Admin.admits(Some(Control::Admin)));
     }
 }
