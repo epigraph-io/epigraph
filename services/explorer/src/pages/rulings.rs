@@ -1,9 +1,9 @@
 //! `/rulings`: the Rulings Docket, read-only (backlog f717ae8c, read views).
 //!
 //! - `/rulings?status=open|ruled|moot|resolved|all&label=&after=` lists docket items
-//!   (current claims labelled `decision`, `decision-needed` or
-//!   `graph_conflict`) in one tab, newest page first, keyset-paged like
-//!   `/recalls`;
+//!   (the API decides which claims are items: see `epigraph-api`
+//!   `routes/rulings_docket.rs`; this page never filters them itself) in
+//!   one tab, newest page first, keyset-paged like `/recalls`;
 //! - `/rulings/item/{id}` shows one item's dossier (question, background,
 //!   stakes, options with consequence / effort / follow-up, recommendation,
 //!   and the evidence context, each entry linked to its claim page when it

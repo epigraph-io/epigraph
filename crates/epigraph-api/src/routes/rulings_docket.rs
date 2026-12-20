@@ -4,12 +4,21 @@
 //!
 //! # The data it reads (the shared contract of the four waves)
 //!
-//! * **Docket item**: a CURRENT claim carrying ANY of the labels `decision`,
-//!   `decision-needed`, `graph_conflict`, and NOT the label `operator-ruling`.
-//!   (`GET /api/v1/claims/by-labels` is AND-only, so it cannot list them.) A
-//!   claim labelled `operator-ruling` is a record of a ruling, not a question,
-//!   whatever else it carries: the list never shows it and the detail answers
-//!   it 404. Nothing is ever written on the item.
+//! * **Docket item** (operator ruling on backlog 5ac26a10, part c): a CURRENT
+//!   claim the caller reads that is NOT labelled `operator-ruling` and NOT
+//!   labelled `decision-record`, and that carries `docket`, or carries BOTH
+//!   `decision` and `backlog`, or carries `decision-needed` or
+//!   `graph_conflict`, or has a dossier, or has a ruling (each as defined
+//!   below, and readable by the caller). A claim labelled `decision` alone is
+//!   a record of a decision already taken, not a question, until a dossier or
+//!   a ruling puts it on the docket; a ruled item stays listed through its
+//!   ruling. A claim labelled `operator-ruling` (a record of a ruling) or
+//!   `decision-record` is never an item, whatever else it carries: the list
+//!   never shows it and the detail answers it 404. The one implementation is
+//!   `epigraph_db::repos::rulings_docket::item_predicate`, which the list, the
+//!   detail, the clusters and the record gate all run. (`GET
+//!   /api/v1/claims/by-labels` is AND-only, so it cannot list them.) Nothing
+//!   is ever written on the item.
 //! * **Dossier**: a separate current claim labelled `ruling-dossier`, owned by
 //!   the owning team group with team visibility, whose `properties.dossier` is
 //!   [`Dossier`]: `{item_id, question, background, options: [{key, label,
@@ -53,7 +62,8 @@
 //!
 //! * `GET /api/v1/rulings/docket?status=open|ruled|moot|resolved|all`
 //!   (default `open`)
-//!   `&label=decision|decision-needed|graph_conflict` (optional)
+//!   `&label=decision|decision-needed|graph_conflict` (optional: only the
+//!   docket items that also carry that label)
 //!   `&limit=` (default 20, max 100) `&after=` (the previous page's
 //!   `next_cursor`) answers `200 {items: [DocketItem], next_cursor}`, items
 //!   newest first (`created_at DESC, id DESC`). `next_cursor` is `null` on the
@@ -64,9 +74,9 @@
 //!   newest first. `404` when the claim is absent, not visible, superseded, or
 //!   not a docket item (including a claim labelled `operator-ruling`).
 //! * `GET /api/v1/rulings/clusters?status=...` (default `all`) answers
-//!   `200 {clusters: [{cluster, items: [DocketItem]}]}`: the `graph_conflict`
-//!   items that pass the status filter, grouped, clusters in ascending key
-//!   order and items newest first within one. A cluster with no item left
+//!   `200 {clusters: [{cluster, items: [DocketItem]}]}`: the docket items
+//!   labelled `graph_conflict` that pass the status filter, grouped,
+//!   clusters in ascending key order and items newest first within one. A cluster with no item left
 //!   after the filter is omitted.
 //!
 //! `DocketItem` is `{item_id, content, labels, agent_id, created_at, status,
@@ -82,7 +92,8 @@
 //! ([`crate::AppState::read_as`]). A caller outside the owning team sees the
 //! items it can read with no dossier and no rulings, so every item is `open`
 //! (or `resolved`, from the item's own label) to it and every conflict item
-//! is a singleton cluster.
+//! is a singleton cluster. A `decision`-only claim that is an item only by a
+//! dossier or a ruling the caller cannot read is not an item to that caller.
 //!
 //! # Paging under a status filter
 //!

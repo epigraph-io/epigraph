@@ -394,7 +394,7 @@ async fn personal_group_is_400_and_a_non_writer_is_403_with_nothing_written(pool
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic gate item").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let ruling = |g: Uuid| json!({"group_id": g, "choice": "a", "note": "n"});
     let dossier = |g: Uuid| json!({"group_id": g, "dossier": {"question": "q?"}});
 
@@ -429,14 +429,14 @@ async fn unreadable_is_404_non_docket_is_400_and_the_scope_is_required(pool: PgP
     let other = team(&pool, "rul-other-team").await;
     add_member(&pool, other, w.dave, "writer").await;
     let hidden = fixture::seed_group_claim(&pool, w.dave, other, "rul synthetic hidden").await;
-    label_item(&pool, hidden, &["decision"]).await;
+    label_item(&pool, hidden, &["decision", "backlog"]).await;
     let plain = fixture::seed_public_claim(&pool, w.carol, "rul synthetic plain").await;
     label_item(&pool, plain, &["backlog"]).await;
     let ruling_record =
         fixture::seed_public_claim(&pool, w.carol, "rul synthetic ruling record").await;
     label_item(&pool, ruling_record, &["decision", "operator-ruling"]).await;
     let retired = fixture::seed_public_claim(&pool, w.carol, "rul synthetic retired").await;
-    label_item(&pool, retired, &["decision"]).await;
+    label_item(&pool, retired, &["decision", "backlog"]).await;
     sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
         .bind(retired)
         .execute(&pool)
@@ -465,7 +465,7 @@ async fn unreadable_is_404_non_docket_is_400_and_the_scope_is_required(pool: PgP
     assert_eq!(count_labelled(&pool, "ruling-dossier").await, 0);
 
     let docket = fixture::seed_public_claim(&pool, w.carol, "rul synthetic scoped").await;
-    label_item(&pool, docket, &["decision"]).await;
+    label_item(&pool, docket, &["decision", "backlog"]).await;
     let read_only = common::mint_token_with_agent(&["claims:read"], w.alice);
     let (status, b) = send_with(
         addr,
@@ -523,7 +523,7 @@ async fn an_identical_resubmit_is_idempotent(pool: PgPool) {
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic idem").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let body = json!({"group_id": w.t, "choice": "b", "note": "same"});
 
     let (s1, b1) = rule(addr, w.alice, item, body.clone()).await;
@@ -544,7 +544,7 @@ async fn a_historical_ruled_at_is_stored_and_orders_currency(pool: PgPool) {
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic history").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
 
     let (status, body) = rule(
         addr,
@@ -692,7 +692,7 @@ async fn an_edge_refusal_rolls_the_ruling_back(pool: PgPool) {
     add_member(&pool, foreign, w.dave, "writer").await;
     add_member(&pool, foreign, w.alice, "reader").await;
     let item = fixture::seed_group_claim(&pool, w.dave, foreign, "rul synthetic foreign").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let edges_before: i64 = sqlx::query_scalar("SELECT count(*) FROM edges")
         .fetch_one(&pool)
         .await
@@ -738,7 +738,7 @@ async fn stakes_and_context_are_stored_and_read_and_their_absence_keeps_the_dige
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic context item").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let cited = Uuid::new_v4(); // no such claim: stored as given
     let with = json!({
         "question": "Synthetic question with context?",
@@ -793,7 +793,7 @@ async fn stakes_and_context_are_stored_and_read_and_their_absence_keeps_the_dige
 
     // Without stakes and context: no new keys, the pre-change digest.
     let plain_item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic plain item").await;
-    label_item(&pool, plain_item, &["decision"]).await;
+    label_item(&pool, plain_item, &["decision", "backlog"]).await;
     let plain = synthetic_dossier("plain");
     let (status, b) = put_dossier(
         addr,
@@ -839,7 +839,7 @@ async fn an_oversize_stakes_or_context_is_a_400_on_its_field(pool: PgPool) {
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic caps item").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let entry = |kind: &str| json!({"kind": kind, "ref": "r", "title": "t"});
     let cases = [
         ("stakes", json!("s".repeat(4_001)), "dossier.stakes"),
@@ -894,7 +894,7 @@ async fn a_resubmit_matching_a_retired_record_is_409(pool: PgPool) {
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic retire").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let retire = |id: Uuid| {
         let pool = pool.clone();
         async move {
@@ -984,7 +984,7 @@ async fn repeating_a_superseded_ruling_is_409_but_its_exact_resend_is_200(pool: 
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic repeat").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let rule_now = |choice: &'static str| {
         rule(
             addr,
@@ -1015,7 +1015,7 @@ async fn repeating_a_superseded_ruling_is_409_but_its_exact_resend_is_200(pool: 
 
     // History with explicit times, as an import writes it.
     let other = fixture::seed_public_claim(&pool, w.carol, "rul synthetic resend").await;
-    label_item(&pool, other, &["decision"]).await;
+    label_item(&pool, other, &["decision", "backlog"]).await;
     let a_t1 =
         json!({"group_id": w.t, "choice": "a", "note": "", "ruled_at": "2025-01-01T00:00:00Z"});
     let (status, b) = rule(addr, w.alice, other, a_t1.clone()).await;
@@ -1067,7 +1067,7 @@ async fn an_option_label_is_stored_beside_the_ruling_not_in_its_content(pool: Pg
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic labelled").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
 
     let (status, b) = rule(
         addr,
@@ -1132,7 +1132,7 @@ async fn a_ruling_resubmitted_with_an_option_label_is_the_same_ruling(pool: PgPo
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic relabel").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let first = json!({"group_id": w.t, "choice": "a", "note": "n",
                        "ruled_at": "2026-01-02T03:04:05Z"});
     let (s1, b1) = rule(addr, w.alice, item, first.clone()).await;
@@ -1162,7 +1162,7 @@ async fn legacy_claim_ids_link_the_ruling_to_each_legacy_claim(pool: PgPool) {
     let (addr, _stop, signer) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic legacy item").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let old1 = fixture::seed_public_claim(&pool, w.carol, "rul synthetic legacy one").await;
     let old2 = fixture::seed_public_claim(&pool, w.carol, "rul synthetic legacy two").await;
     let body = json!({"group_id": w.t, "choice": "a", "note": "n",
@@ -1207,7 +1207,7 @@ async fn a_resubmit_with_legacy_claim_ids_links_an_existing_ruling(pool: PgPool)
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic later link").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let old = fixture::seed_public_claim(&pool, w.carol, "rul synthetic later legacy").await;
     let first = json!({"group_id": w.t, "choice": "a", "note": "n",
                        "ruled_at": "2026-01-02T03:04:05Z"});
@@ -1237,7 +1237,7 @@ async fn a_legacy_id_the_caller_cannot_use_is_refused_with_nothing_written(pool:
     let (addr, _stop, _) = spawn(&pool).await;
     let w = world(&pool).await;
     let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic refused legacy").await;
-    label_item(&pool, item, &["decision"]).await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
     let other = team(&pool, "rul-legacy-other").await;
     add_member(&pool, other, w.dave, "writer").await;
     let hidden =
@@ -1321,4 +1321,114 @@ async fn a_legacy_id_the_caller_cannot_use_is_refused_with_nothing_written(pool:
         .await
         .unwrap();
     assert_eq!(edges_after, edges_before, "no edge written");
+}
+
+/// The record gate runs the docket read's own predicate (operator ruling on
+/// backlog 5ac26a10, part c). A `decision`-only claim is a RECORD of a
+/// decision already taken: a ruling on it is a 400 until a dossier puts it on
+/// the docket, and the dossier is allowed (dossier eligibility stays broad)
+/// and writes no label on the item. Once ruled, the ruling alone keeps it an
+/// item. `decision-record` refuses a ruling whatever else the claim carries,
+/// even after a dossier (which it still takes, as before); `docket` alone
+/// admits a ruling; a PUBLIC dossier look-alike promotes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_decision_record_takes_a_ruling_only_once_a_dossier_puts_it_on_the_docket(pool: PgPool) {
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let record = fixture::seed_public_claim(&pool, w.carol, "rul synthetic decision record").await;
+    label_item(&pool, record, &["decision"]).await;
+    let explicit_record =
+        fixture::seed_public_claim(&pool, w.carol, "rul synthetic explicit record").await;
+    label_item(
+        &pool,
+        explicit_record,
+        &["decision-record", "decision", "backlog"],
+    )
+    .await;
+    let docket_only = fixture::seed_public_claim(&pool, w.carol, "rul synthetic docket").await;
+    label_item(&pool, docket_only, &["docket"]).await;
+    let forged_target =
+        fixture::seed_public_claim(&pool, w.carol, "rul synthetic forged target").await;
+    label_item(&pool, forged_target, &["decision"]).await;
+    // dave (in no team) files a PUBLIC claim shaped like a dossier for it.
+    let forged = fixture::seed_public_claim(&pool, w.dave, "rul synthetic forged dossier").await;
+    sqlx::query("UPDATE claims SET labels = $2, properties = $3 WHERE id = $1")
+        .bind(forged)
+        .bind(vec!["ruling-dossier".to_string()])
+        .bind(json!({"dossier": {"item_id": forged_target.to_string(),
+                                 "question": "Synthetic forged?"}}))
+        .execute(&pool)
+        .await
+        .expect("forge a public dossier");
+    let body = |note: &str| json!({"group_id": w.t, "choice": "a", "note": note});
+    let dossier = json!({"group_id": w.t, "dossier": synthetic_dossier("promote")});
+
+    // A bare record and an explicit one take no ruling.
+    let (status, b) = rule(addr, w.alice, record, body("n")).await;
+    assert_eq!(
+        status, 400,
+        "a decision-only record is not a docket item: {b}"
+    );
+    assert!(
+        b.to_string().contains("not a docket item"),
+        "the non-docket 400: {b}"
+    );
+    let (status, b) = rule(addr, w.alice, explicit_record, body("n")).await;
+    assert_eq!(status, 400, "a decision-record is never a docket item: {b}");
+    let (status, b) = put_dossier(addr, w.alice, explicit_record, dossier.clone()).await;
+    assert_eq!(status, 201, "a decision-record still takes a dossier: {b}");
+    let (status, b) = rule(addr, w.alice, explicit_record, body("after")).await;
+    assert_eq!(
+        status, 400,
+        "a dossier never makes a decision-record a docket item: {b}"
+    );
+    let (status, b) = rule(addr, w.alice, forged_target, body("n")).await;
+    assert_eq!(
+        status, 400,
+        "a public dossier look-alike promotes nothing: {b}"
+    );
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
+    assert_eq!(count_edges(&pool, record, "relates_to").await, 0);
+
+    // `docket` alone admits a ruling.
+    let (status, b) = rule(addr, w.alice, docket_only, body("n")).await;
+    assert_eq!(status, 201, "a docket-labelled claim is a docket item: {b}");
+
+    // The dossier on the bare record is allowed and touches nothing on it.
+    let before = item_state(&pool, record).await;
+    let (status, b) = put_dossier(addr, w.alice, record, dossier).await;
+    assert_eq!(
+        status, 201,
+        "a dossier may go on a decision-only claim: {b}"
+    );
+    let dossier_id = id_of(&b["dossier_claim_id"]);
+    assert_eq!(
+        item_state(&pool, record).await,
+        before,
+        "the dossier writes no label on the item"
+    );
+    let detail = docket_item(addr, w.alice, record).await;
+    assert_eq!(detail["item"]["status"], json!("open"), "{detail}");
+    assert_eq!(
+        detail["item"]["dossier_claim_id"],
+        json!(dossier_id.to_string())
+    );
+
+    // Now on the docket, it takes the operator's ruling.
+    let (status, b) = rule(addr, w.alice, record, body("first")).await;
+    assert_eq!(status, 201, "the dossier put it on the docket: {b}");
+
+    // With its dossier retired, its ruling alone keeps it an item.
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(dossier_id)
+        .execute(&pool)
+        .await
+        .expect("retire the dossier");
+    let (status, b) = rule(addr, w.alice, record, body("second")).await;
+    assert_eq!(status, 201, "a ruled item stays a docket item: {b}");
+    let detail = docket_item(addr, w.alice, record).await;
+    assert_eq!(detail["item"]["status"], json!("ruled"), "{detail}");
+    assert_eq!(detail["item"]["dossier"], Value::Null, "{detail}");
+    assert_eq!(detail["item"]["ruling_count"], json!(2), "{detail}");
+    assert_eq!(item_state(&pool, record).await, before, "still untouched");
 }
