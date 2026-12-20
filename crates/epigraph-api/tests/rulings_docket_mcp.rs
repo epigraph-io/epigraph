@@ -157,6 +157,53 @@ async fn rule(
     docket::docket_record_ruling(server, &viewer, params, caller).await
 }
 
+/// `docket_put_dossier` as `caller`.
+async fn put_dossier(
+    server: &EpiGraphMcpFull,
+    caller: &AuthContext,
+    args: Value,
+) -> Result<rmcp::model::CallToolResult, rmcp::model::ErrorData> {
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(server, Some(caller))
+        .await
+        .expect("the MCP viewer");
+    let params = serde_json::from_value(args).expect("dossier params");
+    docket::docket_put_dossier(server, &viewer, params, Some(caller)).await
+}
+
+/// `docket_list` with `status: all` as `caller`.
+async fn list_all(server: &EpiGraphMcpFull, caller: &AuthContext) -> Value {
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(server, Some(caller))
+        .await
+        .expect("the MCP viewer");
+    tool_json(
+        &docket::docket_list(
+            server,
+            &viewer,
+            serde_json::from_value(json!({"status": "all"})).unwrap(),
+        )
+        .await
+        .expect("docket_list"),
+    )
+}
+
+/// Give `claim` exactly `labels`.
+async fn set_labels(pool: &PgPool, claim: Uuid, labels: &[&str]) {
+    sqlx::query("UPDATE claims SET labels = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(labels.iter().map(|l| (*l).to_string()).collect::<Vec<_>>())
+        .execute(pool)
+        .await
+        .expect("label the claim");
+}
+
+async fn labels_of(pool: &PgPool, claim: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT labels FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("the claim's labels")
+}
+
 async fn get(router: &Router, path: &str, agent: Uuid) -> (StatusCode, Value) {
     let token = common::mint_token_with_agent(&["claims:read"], agent);
     let req = Request::builder()
@@ -464,4 +511,104 @@ async fn a_ruling_without_operator_authority_is_refused_and_the_operator_rules(p
         detail["item"]["current_ruling"]["option_label"],
         "Path A, as the dossier names it"
     );
+}
+
+/// Over MCP as over HTTP (operator ruling on backlog 5ac26a10, part c): a
+/// `decision`-only claim another agent wrote is a record, so docket_list does
+/// not show it and the operator's ruling on it is refused; docket_put_dossier
+/// on it succeeds, adds no label to it, and puts it on the docket, where the
+/// operator rules it. A `decision-record` claim takes neither a dossier nor a
+/// ruling.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dossier_puts_a_decision_only_claim_on_the_mcp_docket(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let t = team(&pool, "dkt-team").await;
+    let (alice, _) = fixture::seed_agent_with_group(&pool, "dkt-alice").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "dkt-carol").await;
+    let (hana, _) = fixture::seed_human_operator(&pool, "dkt-hana").await;
+    add_member(&pool, t, alice, "writer").await;
+    add_member(&pool, t, hana, "writer").await;
+    let evidence = fixture::seed_public_claim(&pool, alice, "dkt synthetic evidence").await;
+    let question = fixture::seed_public_claim(&pool, carol, "dkt synthetic decision-only").await;
+    set_labels(&pool, question, &["decision"]).await;
+    let record = fixture::seed_public_claim(&pool, carol, "dkt synthetic decision record").await;
+    set_labels(&pool, record, &["decision-record", "decision", "backlog"]).await;
+    let alice_token = auth(alice, ClientType::Agent);
+    let hana_token = auth(hana, ClientType::Human);
+    let listed = |page: &Value, id: Uuid| {
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .any(|i| i["item_id"] == id.to_string())
+    };
+
+    let page = list_all(&server, &alice_token).await;
+    assert!(!listed(&page, question), "a decision-only record: {page}");
+    assert!(!listed(&page, record), "a decision-record: {page}");
+    for target in [question, record] {
+        let (code, msg) = refusal(
+            rule(
+                &server,
+                Some(&hana_token),
+                json!({"item_id": target, "group_id": t, "choice": "path-a"}),
+            )
+            .await,
+        );
+        assert_eq!(code, ErrorCode::INVALID_PARAMS, "{target}: {msg}");
+        assert!(msg.contains("not a docket item"), "{target}: {msg}");
+    }
+    let (code, msg) = refusal(
+        put_dossier(
+            &server,
+            &alice_token,
+            json!({"item_id": record, "group_id": t, "dossier": dossier(evidence)}),
+        )
+        .await,
+    );
+    assert_eq!(code, ErrorCode::INVALID_PARAMS, "a decision-record: {msg}");
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
+    assert_eq!(count_labelled(&pool, "ruling-dossier").await, 0);
+
+    // The dossier: allowed on the decision-only claim, no label added.
+    let filed = tool_json(
+        &put_dossier(
+            &server,
+            &alice_token,
+            json!({"item_id": question, "group_id": t, "dossier": dossier(evidence)}),
+        )
+        .await
+        .expect("a dossier on a decision-only claim"),
+    );
+    assert_eq!(filed["was_created"], true, "{filed}");
+    assert_eq!(
+        labels_of(&pool, question).await,
+        vec!["decision".to_string()],
+        "docket_put_dossier adds no label to another agent's claim"
+    );
+    let page = list_all(&server, &alice_token).await;
+    assert!(listed(&page, question), "the dossier put it on: {page}");
+    let (status, http_page) = get(&router, "/api/v1/rulings/docket?status=all", alice).await;
+    assert_eq!(status, StatusCode::OK, "{http_page}");
+    assert_eq!(page, http_page, "docket_list is the HTTP docket page");
+
+    // ... where the operator rules it.
+    let answer = tool_json(
+        &rule(
+            &server,
+            Some(&hana_token),
+            json!({"item_id": question, "group_id": t, "choice": "path-a"}),
+        )
+        .await
+        .expect("the operator rules the promoted item"),
+    );
+    assert_eq!(answer["was_created"], true, "{answer}");
+    let (status, detail) = get(
+        &router,
+        &format!("/api/v1/rulings/docket/{question}"),
+        alice,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["item"]["status"], "ruled", "{detail}");
 }

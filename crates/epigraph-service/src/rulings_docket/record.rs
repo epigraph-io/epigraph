@@ -32,6 +32,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use epigraph_db::repos::rulings_docket::{
+    RulingsDocketRepository, DECISION_RECORD_LABEL, DOCKET_LABEL,
+};
+
 use super::{DocketError, DOCKET_LABELS};
 
 /// The label every ruling claim carries.
@@ -67,7 +71,9 @@ pub const MAX_RULED_AT_SKEW_SECS: i64 = 300;
 const PERSONAL_DID_PREFIX: &str = "did:epigraph:personal:";
 
 /// The labels of a decision item an agent files with its dossier
-/// ([`file_item_on`]): a backlog item, and a docket item by `decision`.
+/// ([`file_item_on`]): a backlog item, and a docket item by `decision` AND
+/// `backlog` together (term 2 of the docket predicate,
+/// `epigraph_db::repos::rulings_docket::item_predicate`).
 pub const DECISION_ITEM_LABELS: [&str; 2] = ["backlog", "decision"];
 
 /// The longest decision item text, in bytes.
@@ -492,14 +498,73 @@ pub fn dossier_from_input(item_id: Uuid, input: DossierInput) -> Result<Dossier,
     })
 }
 
-/// Whether `labels` make a claim a docket item: ANY of [`DOCKET_LABELS`],
-/// and not [`OPERATOR_RULING_LABEL`]. A ruling claim is never an item, even
-/// one that also carries a docket label, which is the rule the docket read
-/// applies (`epigraph_db::repos::rulings_docket::RULING_LABEL`).
+/// Whether `labels` let a dossier be filed on a current claim: ANY of
+/// [`DOCKET_LABELS`] (`decision`, `decision-needed`, `graph_conflict`) or
+/// [`DOCKET_LABEL`], and neither [`OPERATOR_RULING_LABEL`] nor
+/// [`DECISION_RECORD_LABEL`].
+///
+/// Deliberately broader than the docket itself: a `decision`-only claim is
+/// not a docket item (it reads as a record of a decision already taken), but
+/// it may take a dossier, and the dossier is what puts a real question
+/// without `backlog` on the docket. A dossier never writes a label on the
+/// item. A ruling claim or a decision record takes no dossier, since no
+/// dossier could make either an item.
 #[must_use]
-pub fn is_docket_item(labels: &[String]) -> bool {
-    labels.iter().any(|l| DOCKET_LABELS.contains(&l.as_str()))
-        && !labels.iter().any(|l| l == OPERATOR_RULING_LABEL)
+pub fn is_dossier_eligible(labels: &[String]) -> bool {
+    labels
+        .iter()
+        .any(|l| DOCKET_LABELS.contains(&l.as_str()) || l == DOCKET_LABEL)
+        && !labels
+            .iter()
+            .any(|l| l == OPERATOR_RULING_LABEL || l == DECISION_RECORD_LABEL)
+}
+
+/// What a write gate admits the item for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocketWrite {
+    /// A ruling: the item must be a docket item ([`require_docket_item`]).
+    Ruling,
+    /// A dossier: the item must take one ([`require_dossier_target`]).
+    Dossier,
+}
+
+/// The claim's text for a refused item, naming the docket predicate.
+const NOT_A_DOCKET_ITEM: &str =
+    "a current claim, not labelled operator-ruling or decision-record, \
+     that carries docket, or both decision and backlog, or decision-needed or graph_conflict, or \
+     has a dossier or a ruling you can read";
+
+/// Read the claim through `viewer`: 404 when it cannot be read, else its
+/// currency and labels.
+async fn readable_item(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    item_id: Uuid,
+) -> Result<(bool, Vec<String>), DocketError> {
+    match ClaimRepository::get_by_id_with_labels(&mut *conn, viewer, ClaimId::from_uuid(item_id))
+        .await?
+    {
+        Some((item, labels)) => Ok((item.is_current, labels)),
+        None => Err(DocketError::NotFound {
+            entity: "claim".to_string(),
+            id: item_id.to_string(),
+        }),
+    }
+}
+
+/// Whether `item_id` is a docket item to `viewer`, by the docket read's own
+/// predicate (`RulingsDocketRepository::item_by_id`), so the list, the item
+/// read and the record gate cannot disagree.
+async fn passes_docket_predicate(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    item_id: Uuid,
+) -> Result<bool, DocketError> {
+    Ok(
+        RulingsDocketRepository::item_by_id(&mut *conn, viewer, item_id)
+            .await?
+            .is_some(),
+    )
 }
 
 // =============================================================================
@@ -507,7 +572,8 @@ pub fn is_docket_item(labels: &[String]) -> bool {
 // =============================================================================
 
 /// Read the item through `viewer`: 404 when it cannot be read, 400 when it is
-/// not a current docket item.
+/// not a docket item (`epigraph_db::repos::rulings_docket::item_predicate`,
+/// the predicate the docket read runs).
 ///
 /// # Errors
 /// [`DocketError::NotFound`], [`DocketError::Invalid`], or the read's
@@ -517,31 +583,51 @@ pub async fn require_docket_item(
     viewer: &Viewer,
     item_id: Uuid,
 ) -> Result<(), DocketError> {
-    let Some((item, labels)) =
-        ClaimRepository::get_by_id_with_labels(&mut *conn, viewer, ClaimId::from_uuid(item_id))
-            .await?
-    else {
-        return Err(DocketError::NotFound {
-            entity: "claim".to_string(),
-            id: item_id.to_string(),
-        });
-    };
-    if !item.is_current || !is_docket_item(&labels) {
+    readable_item(&mut *conn, viewer, item_id).await?;
+    if !passes_docket_predicate(&mut *conn, viewer, item_id).await? {
         return Err(DocketError::invalid(
             "item_id",
-            format!(
-                "claim {item_id} is not a docket item (a current claim labelled one of {} \
-                 and not {OPERATOR_RULING_LABEL})",
-                DOCKET_LABELS.join(", ")
-            ),
+            format!("claim {item_id} is not a docket item ({NOT_A_DOCKET_ITEM})"),
         ));
     }
     Ok(())
 }
 
-/// The read-only gate, on `read` (stamped with `viewer`): the item, then the
-/// team. Returns the D-V3 grant when the caller writes the team through its
-/// live human.
+/// Read the item through `viewer`: 404 when it cannot be read, 400 when it
+/// takes no dossier. A current claim takes one when its labels are
+/// [`is_dossier_eligible`], or when it is already a docket item (a `docket`
+/// item, or one on the docket by an earlier dossier or ruling).
+///
+/// # Errors
+/// [`DocketError::NotFound`], [`DocketError::Invalid`], or the read's
+/// [`DocketError::Db`].
+pub async fn require_dossier_target(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    item_id: Uuid,
+) -> Result<(), DocketError> {
+    let (is_current, labels) = readable_item(&mut *conn, viewer, item_id).await?;
+    if is_current
+        && (is_dossier_eligible(&labels)
+            || passes_docket_predicate(&mut *conn, viewer, item_id).await?)
+    {
+        return Ok(());
+    }
+    Err(DocketError::invalid(
+        "item_id",
+        format!(
+            "claim {item_id} takes no dossier: it must be a current claim labelled one of {}, \
+             {DOCKET_LABEL}, and not {OPERATOR_RULING_LABEL} or {DECISION_RECORD_LABEL}, or \
+             already a docket item ({NOT_A_DOCKET_ITEM})",
+            DOCKET_LABELS.join(", ")
+        ),
+    ))
+}
+
+/// The read-only gate, on `read` (stamped with `viewer`): the item, for
+/// `write` ([`require_docket_item`] for a ruling, [`require_dossier_target`]
+/// for a dossier), then the team. Returns the D-V3 grant when the caller
+/// writes the team through its live human.
 ///
 /// The item is read through the viewer first (404). The named group's row is
 /// read on the same stamped connection, where row security shows only a
@@ -552,17 +638,21 @@ pub async fn require_docket_item(
 /// migration 346).
 ///
 /// # Errors
-/// As [`require_docket_item`]; [`DocketError::Invalid`] on `group_id` for a
-/// visible personal group; [`DocketError::Forbidden`] when the caller does
-/// not write the team.
+/// As [`require_docket_item`] or [`require_dossier_target`];
+/// [`DocketError::Invalid`] on `group_id` for a visible personal group;
+/// [`DocketError::Forbidden`] when the caller does not write the team.
 pub async fn gate(
     read: &mut PgConnection,
     viewer: &Viewer,
     caller: Uuid,
     item_id: Uuid,
     group_id: Uuid,
+    write: DocketWrite,
 ) -> Result<Option<epigraph_db::TeamWriteGrant>, DocketError> {
-    require_docket_item(&mut *read, viewer, item_id).await?;
+    match write {
+        DocketWrite::Ruling => require_docket_item(&mut *read, viewer, item_id).await?,
+        DocketWrite::Dossier => require_dossier_target(&mut *read, viewer, item_id).await?,
+    }
     team_gate(read, caller, group_id).await
 }
 
@@ -1027,7 +1117,7 @@ pub async fn record_ruling_on(
 /// `group_id`. The caller commits.
 ///
 /// # Errors
-/// As [`require_docket_item`] (re-decided on `tx`); [`DocketError::Conflict`]
+/// As [`require_dossier_target`] (re-decided on `tx`); [`DocketError::Conflict`]
 /// for a matched record that is not this item's dossier;
 /// [`DocketError::WriteRefused`] for a write the database refused.
 pub async fn put_dossier_on(
@@ -1040,7 +1130,7 @@ pub async fn put_dossier_on(
 ) -> Result<PutDossierResponse, DocketError> {
     let item_id = dossier.item_id;
     let content = dossier_content(dossier)?;
-    require_docket_item(&mut *tx, viewer, item_id).await?;
+    require_dossier_target(&mut *tx, viewer, item_id).await?;
     let property = serde_json::to_value(dossier)
         .map_err(|e| DocketError::Internal(format!("could not serialize the dossier: {e}")))?;
     let written = write_record(
@@ -1374,12 +1464,11 @@ async fn write_item(
         .map_err(write_error("edge"))?;
     } else {
         // The same adoption rule as a record's: live, owned by the team asked
-        // for, and already a docket item; else 409 with nothing written.
-        let labels = ClaimRepository::get_by_id_with_labels(&mut *tx, viewer, row.id)
-            .await?
-            .map(|(_, labels)| labels)
-            .unwrap_or_default();
-        if !row.is_current || !is_docket_item(&labels) || owner_of(&mut *tx, item_id).await? != team
+        // for, and still a docket item (the docket read's own predicate); else
+        // 409 with nothing written.
+        if !row.is_current
+            || !passes_docket_predicate(&mut *tx, viewer, item_id).await?
+            || owner_of(&mut *tx, item_id).await? != team
         {
             return Err(DocketError::Conflict(format!(
                 "you already authored claim {item_id} with this text, and it is not a current \
@@ -1720,24 +1809,94 @@ mod tests {
         assert!(validate_ruling(&blank_label).is_ok(), "blank is absent");
     }
 
-    #[test]
-    fn a_docket_item_carries_any_docket_label() {
-        assert!(is_docket_item(&["x".into(), "graph_conflict".into()]));
-        assert!(is_docket_item(&["decision-needed".into()]));
-        assert!(is_docket_item(&[
-            "decision-needed".into(),
-            "resolved".into()
-        ]));
-        assert!(!is_docket_item(&["backlog".into()]));
+    fn labels(ls: &[&str]) -> Vec<String> {
+        ls.iter().map(|l| (*l).to_string()).collect()
     }
 
     #[test]
-    fn a_ruling_claim_is_never_a_docket_item() {
-        assert!(!is_docket_item(&[
-            "decision".into(),
-            OPERATOR_RULING_LABEL.into()
-        ]));
-        assert!(!is_docket_item(&[OPERATOR_RULING_LABEL.into()]));
+    fn a_dossier_may_go_on_any_question_labelled_claim() {
+        // Broader than the docket: a decision-only claim is not an item, but
+        // a dossier is how a real question without `backlog` gets on it.
+        assert!(is_dossier_eligible(&labels(&["decision"])));
+        assert!(is_dossier_eligible(&labels(&["x", "graph_conflict"])));
+        assert!(is_dossier_eligible(&labels(&[
+            "decision-needed",
+            "resolved"
+        ])));
+        assert!(is_dossier_eligible(&labels(&["decision", "backlog"])));
+        assert!(is_dossier_eligible(&labels(&[DOCKET_LABEL])));
+        assert!(!is_dossier_eligible(&labels(&["backlog"])));
+        assert!(!is_dossier_eligible(&labels(&[])));
+    }
+
+    #[test]
+    fn a_ruling_claim_or_a_decision_record_takes_no_dossier() {
+        assert!(!is_dossier_eligible(&labels(&[
+            "decision",
+            OPERATOR_RULING_LABEL
+        ])));
+        assert!(!is_dossier_eligible(&labels(&[OPERATOR_RULING_LABEL])));
+        assert!(!is_dossier_eligible(&labels(&[
+            "decision",
+            "backlog",
+            DECISION_RECORD_LABEL
+        ])));
+        assert!(!is_dossier_eligible(&labels(&[
+            DOCKET_LABEL,
+            DECISION_RECORD_LABEL
+        ])));
+    }
+
+    #[test]
+    fn filed_decision_items_pass_the_docket_predicate_by_their_labels() {
+        // `docket_file_item_with_dossier` files with these labels; they must be
+        // term 2 of the docket predicate (decision AND backlog), so a filed
+        // item is listed and can be ruled on.
+        let filed = labels(&DECISION_ITEM_LABELS);
+        assert!(filed.iter().any(|l| l == "decision"));
+        assert!(filed
+            .iter()
+            .any(|l| l == epigraph_db::repos::rulings_docket::BACKLOG_LABEL));
+        let predicate = epigraph_db::repos::rulings_docket::item_predicate();
+        assert!(
+            predicate.contains("c.labels @> ARRAY['decision', 'backlog']::text[]"),
+            "{predicate}"
+        );
+        assert!(is_dossier_eligible(&filed));
+    }
+
+    #[test]
+    fn the_docket_predicate_excludes_records_and_admits_each_term() {
+        let p = epigraph_db::repos::rulings_docket::item_predicate();
+        // The exclusions, before any term.
+        assert!(
+            p.contains("AND NOT c.labels && ARRAY['operator-ruling', 'decision-record']::text[]"),
+            "{p}"
+        );
+        // Terms 1 and 3; `decision` is NOT among them on its own.
+        assert!(
+            p.contains("(c.labels && ARRAY['docket', 'decision-needed', 'graph_conflict']::text[]"),
+            "{p}"
+        );
+        // Terms 4 and 5: group-visible, current companions, viewer-spliced.
+        for (alias, label, key) in [
+            ("d", RULING_DOSSIER_LABEL, "dossier"),
+            ("r", OPERATOR_RULING_LABEL, "ruling"),
+        ] {
+            assert!(
+                p.contains(&format!("{alias}.labels @> ARRAY['{label}']::text[]")),
+                "{p}"
+            );
+            assert!(p.contains(&format!("{alias}.visibility = 'group'")), "{p}");
+            assert!(
+                p.contains(&format!(
+                    "lower({alias}.properties -> '{key}' ->> 'item_id') = c.id::text"
+                )),
+                "{p}"
+            );
+            assert!(p.contains(&format!("/* {{VISIBILITY:{alias}}} */")), "{p}");
+        }
+        assert!(p.contains("/* {VISIBILITY:c} */"), "{p}");
     }
 
     #[test]
@@ -1745,6 +1904,10 @@ mod tests {
         assert_eq!(
             OPERATOR_RULING_LABEL,
             epigraph_db::repos::rulings_docket::RULING_LABEL
+        );
+        assert_eq!(
+            RULING_DOSSIER_LABEL,
+            epigraph_db::repos::rulings_docket::DOSSIER_LABEL
         );
     }
 
