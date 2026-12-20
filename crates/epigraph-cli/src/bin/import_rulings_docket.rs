@@ -1,8 +1,10 @@
 //! `import_rulings_docket`: loads a JSON export of rulings-docket dossiers and
 //! rulings into EpiGraph through the rulings write API (backlog f717ae8c).
 //!
-//! The Rulings Docket lists the claims labelled `decision`, `decision-needed`
-//! or `graph_conflict`. Each item can carry a DOSSIER (a companion claim
+//! The Rulings Docket lists its items (current claims, not labelled
+//! `operator-ruling` or `decision-record`, that carry `docket`, or both
+//! `decision` and `backlog`, or `decision-needed` or `graph_conflict`, or have
+//! a dossier or a ruling; `epigraph-api` `routes/rulings_docket.rs`). Each item can carry a DOSSIER (a companion claim
 //! labelled `ruling-dossier`) and RULINGS (claims labelled `operator-ruling`),
 //! both owned by the operators' TEAM group. This command imports dossiers and
 //! rulings that already exist outside the graph, through the same two routes

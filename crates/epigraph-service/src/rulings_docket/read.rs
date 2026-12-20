@@ -245,16 +245,18 @@ fn db_failure(handler: &'static str) -> impl FnOnce(DbError) -> DocketError {
     }
 }
 
-/// The docket labels a `label` filter names: one of them, or all three when
-/// absent or blank.
+/// The `label` filter: one of [`DOCKET_LABELS`], which narrows the list to
+/// the docket items that also carry it, or `None` (absent or blank) for every
+/// docket item. The filter never widens the docket: an item is still one only
+/// by `epigraph_db::repos::rulings_docket::item_predicate`.
 ///
 /// # Errors
-/// [`DocketError::Invalid`] on field `label` for a label that is not a docket
-/// label.
-pub fn parse_label(raw: Option<&str>) -> Result<Vec<String>, DocketError> {
+/// [`DocketError::Invalid`] on field `label` for a label that is not one of
+/// [`DOCKET_LABELS`].
+pub fn parse_label(raw: Option<&str>) -> Result<Option<String>, DocketError> {
     match raw.map(str::trim) {
-        None | Some("") => Ok(DOCKET_LABELS.iter().map(|s| (*s).to_string()).collect()),
-        Some(l) if DOCKET_LABELS.contains(&l) => Ok(vec![l.to_string()]),
+        None | Some("") => Ok(None),
+        Some(l) if DOCKET_LABELS.contains(&l) => Ok(Some(l.to_string())),
         Some(_) => Err(DocketError::invalid(
             "label",
             format!("must be one of {}", DOCKET_LABELS.join(", ")),
@@ -400,7 +402,7 @@ pub async fn list_docket_on(
     handler: &'static str,
 ) -> Result<DocketPage, DocketError> {
     let status = StatusFilter::parse(status, StatusFilter::Only(DocketStatus::Open))?;
-    let labels = parse_label(label)?;
+    let label = parse_label(label)?;
     let limit = limit.max(1);
     let page_len = usize::try_from(limit).unwrap_or(1);
     // `all` keeps every item read, so it needs only the one-past-the-page
@@ -413,9 +415,10 @@ pub async fn list_docket_on(
 
     let mut kept: Vec<(DocketItemRow, Vec<Ruling>)> = Vec::new();
     loop {
-        let rows = RulingsDocketRepository::items_page(&mut *read, viewer, &labels, after, batch)
-            .await
-            .map_err(db_failure(handler))?;
+        let rows =
+            RulingsDocketRepository::items_page(&mut *read, viewer, label.as_deref(), after, batch)
+                .await
+                .map_err(db_failure(handler))?;
         let exhausted = i64::try_from(rows.len()).unwrap_or(i64::MAX) < batch;
         after = rows.last().map(cursor_of).or(after);
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
@@ -505,8 +508,8 @@ pub async fn docket_item_on(
     })
 }
 
-/// The `graph_conflict` items that pass `status` (default `all`), grouped by
-/// cluster, on `read` (stamped with `viewer`).
+/// The docket items labelled `graph_conflict` (the docket predicate, narrowed
+/// to that label) that pass `status` (default `all`), grouped by cluster, on `read` (stamped with `viewer`).
 ///
 /// # Errors
 /// [`DocketError::Invalid`] for a bad filter; [`DocketError::Internal`] for a
@@ -518,15 +521,19 @@ pub async fn clusters_on(
     handler: &'static str,
 ) -> Result<ClustersResponse, DocketError> {
     let status = StatusFilter::parse(status, StatusFilter::All)?;
-    let labels = vec![CONFLICT_LABEL.to_string()];
 
     let mut kept: Vec<(DocketItemRow, Vec<Ruling>)> = Vec::new();
     let mut after: Option<KeysetPosition> = None;
     loop {
-        let rows =
-            RulingsDocketRepository::items_page(&mut *read, viewer, &labels, after, CLUSTER_BATCH)
-                .await
-                .map_err(db_failure(handler))?;
+        let rows = RulingsDocketRepository::items_page(
+            &mut *read,
+            viewer,
+            Some(CONFLICT_LABEL),
+            after,
+            CLUSTER_BATCH,
+        )
+        .await
+        .map_err(db_failure(handler))?;
         let exhausted = i64::try_from(rows.len()).unwrap_or(i64::MAX) < CLUSTER_BATCH;
         after = rows.last().map(cursor_of).or(after);
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();

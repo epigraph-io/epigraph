@@ -68,9 +68,23 @@
 //!
 //! `claims:write` (401/403, the `RequireScopeWrite` extractor, before the
 //! body is read), the body (400), the item readable through the
-//! caller's viewer (404), the item a current docket item, i.e. labelled
-//! `decision`, `decision-needed` or `graph_conflict` (400), `group_id` not a
-//! personal group (400), and the caller a writer of that team, directly or
+//! caller's viewer (404), then the item itself (400):
+//!
+//! * for a RULING, the item must be a docket item by the docket read's own
+//!   predicate (`epigraph_db::repos::rulings_docket::item_predicate`; see
+//!   `routes/rulings_docket.rs`): a current claim, not labelled
+//!   `operator-ruling` or `decision-record`, that carries `docket`, or both
+//!   `decision` and `backlog`, or `decision-needed` or `graph_conflict`, or
+//!   has a dossier or a ruling the caller reads. A `decision`-only record is
+//!   refused until a dossier puts it on the docket;
+//! * for a DOSSIER, the item must be a current claim labelled `decision`,
+//!   `decision-needed`, `graph_conflict` or `docket` and not
+//!   `operator-ruling` (`core::is_dossier_eligible`). This is broader than
+//!   the docket on purpose: the dossier is what promotes a real `decision`
+//!   question without `backlog`. A `decision-record` claim still takes a
+//!   dossier, which never lists it. No label is ever written on the item;
+//!
+//! then `group_id` not a personal group (400), and the caller a writer of that team, directly or
 //! through its live human (403); then, for a ruling, each `legacy_claim_ids`
 //! entry readable by the caller (400), checked only after the team, so it
 //! tells a caller who may not write the team nothing about those claims.
@@ -131,11 +145,11 @@ use epigraph_service::rulings_docket::record as core;
 use uuid::Uuid;
 
 pub use core::{
-    dossier_content, dossier_digest16, is_docket_item, ruling_content, Dossier, DossierContext,
-    DossierInput, DossierOption, DossierRecommendation, PutDossierRequest, PutDossierResponse,
-    RecordRulingRequest, RecordRulingResponse, Ruling, MAX_CHOICE_CHARS, MAX_NOTE_BYTES,
-    MAX_OPTION_LABEL_CHARS, MAX_RULED_AT_SKEW_SECS, OPERATOR_RULING_LABEL, RELATES_TO, RESOLVED_BY,
-    RULING_DOSSIER_LABEL,
+    dossier_content, dossier_digest16, is_dossier_eligible, ruling_content, DocketWrite, Dossier,
+    DossierContext, DossierInput, DossierOption, DossierRecommendation, PutDossierRequest,
+    PutDossierResponse, RecordRulingRequest, RecordRulingResponse, Ruling, MAX_CHOICE_CHARS,
+    MAX_NOTE_BYTES, MAX_OPTION_LABEL_CHARS, MAX_RULED_AT_SKEW_SECS, OPERATOR_RULING_LABEL,
+    RELATES_TO, RESOLVED_BY, RULING_DOSSIER_LABEL,
 };
 pub use epigraph_service::rulings_docket::DOCKET_LABELS;
 
@@ -154,18 +168,19 @@ fn caller_of(auth: &AuthContext) -> Result<Uuid, ApiError> {
     })
 }
 
-/// The read-only gate on the caller's stamped read: the item, then the team.
-/// Returns the D-V3 grant when the caller writes the team through its live
-/// human.
+/// The read-only gate on the caller's stamped read: the item (for `write`),
+/// then the team. Returns the D-V3 grant when the caller writes the team
+/// through its live human.
 async fn gate(
     state: &AppState,
     viewer: &epigraph_db::Viewer,
     caller: Uuid,
     item_id: Uuid,
     group_id: Uuid,
+    write: DocketWrite,
 ) -> Result<Option<epigraph_db::TeamWriteGrant>, ApiError> {
     let mut read = state.read_as(viewer).await?;
-    core::gate(&mut read, viewer, caller, item_id, group_id)
+    core::gate(&mut read, viewer, caller, item_id, group_id, write)
         .await
         .map_err(from_docket)
 }
@@ -187,7 +202,15 @@ pub async fn record_ruling(
     core::validate_legacy_claim_ids(item_id, &request.legacy_claim_ids).map_err(from_docket)?;
     let ruled_at =
         core::normalize_ruled_at(request.ruled_at.as_deref(), Utc::now()).map_err(from_docket)?;
-    let grant = gate(&state, &viewer, caller, item_id, request.group_id).await?;
+    let grant = gate(
+        &state,
+        &viewer,
+        caller,
+        item_id,
+        request.group_id,
+        DocketWrite::Ruling,
+    )
+    .await?;
     let granted = grant.as_ref().and_then(|g| viewer.with_team_write_grant(g));
     let viewer = granted.as_ref().unwrap_or(&viewer);
 
@@ -229,7 +252,15 @@ pub async fn put_dossier(
 ) -> Result<(StatusCode, Json<PutDossierResponse>), ApiError> {
     let caller = caller_of(&auth)?;
     let dossier = core::dossier_from_input(item_id, request.dossier).map_err(from_docket)?;
-    let grant = gate(&state, &viewer, caller, item_id, request.group_id).await?;
+    let grant = gate(
+        &state,
+        &viewer,
+        caller,
+        item_id,
+        request.group_id,
+        DocketWrite::Dossier,
+    )
+    .await?;
     let granted = grant.as_ref().and_then(|g| viewer.with_team_write_grant(g));
     let viewer = granted.as_ref().unwrap_or(&viewer);
 

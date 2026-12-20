@@ -105,8 +105,8 @@ pub struct DocketPage {
     pub next_cursor: Option<String>,
 }
 
-/// One docket item: a current claim labelled `decision`, `decision-needed`
-/// or `graph_conflict`, with its newest dossier and current ruling.
+/// One docket item, as the API's docket predicate selects it (`epigraph-api`
+/// `routes/rulings_docket.rs`), with its newest dossier and current ruling.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct DocketItem {
     pub item_id: Uuid,

@@ -414,14 +414,17 @@ struct Docket {
 }
 
 async fn docket(pool: &PgPool, w: &World) -> Docket {
-    let i1 = w.item(pool, &["decision"], 1, true).await;
+    // `decision` alone is a decision RECORD; with `backlog` it is an open
+    // decision (the docket predicate's term 2), so I1 is an item to every
+    // viewer, not only to one who reads its dossier.
+    let i1 = w.item(pool, &["decision", "backlog"], 1, true).await;
     let i2 = w.item(pool, &["decision-needed", "backlog"], 2, true).await;
     let i3 = w.item(pool, &["graph_conflict"], 3, true).await;
     let i4 = w.item(pool, &["graph_conflict"], 4, true).await;
     let i5 = w.item(pool, &["graph_conflict", "decision"], 5, true).await;
     let i6 = w.item(pool, &["graph_conflict"], 6, true).await;
     let i7 = w.item(pool, &["graph_conflict"], 7, true).await;
-    let stale_item = w.item(pool, &["decision"], 8, false).await;
+    let stale_item = w.item(pool, &["decision", "backlog"], 8, false).await;
     let not_docket = w.item(pool, &["backlog"], 9, true).await;
 
     // I1: open, its dossier filed with an UPPER-CASE item id.
@@ -913,6 +916,144 @@ async fn ruling_records_are_not_items_and_resolved_items_leave_the_open_list(poo
     );
 }
 
+/// The docket lists real decisions, not records of decisions already taken
+/// (operator ruling on backlog 5ac26a10, part c): a `decision`-only claim is
+/// a record and is not listed; `decision` + `backlog`, `docket`, a dossier or
+/// a ruling puts a claim on the docket; `decision-record` keeps it off
+/// whatever else it carries. A dossier or ruling counts only when the viewer
+/// reads it, and a PUBLIC look-alike never counts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn records_of_decisions_are_off_the_docket_and_open_decisions_are_on_it(pool: PgPool) {
+    let w = world(&pool).await;
+    let record = w.item(&pool, &["decision"], 1, true).await;
+    let open_backlog = w.item(&pool, &["decision", "backlog"], 2, true).await;
+    let with_dossier = w.item(&pool, &["decision"], 3, true).await;
+    let decision_record = w
+        .item(&pool, &["decision-record", "decision", "backlog"], 4, true)
+        .await;
+    let record_with_dossier = w
+        .item(&pool, &["decision-record", "decision"], 5, true)
+        .await;
+    let with_ruling = w.item(&pool, &["decision"], 6, true).await;
+    let docket_only = w.item(&pool, &["docket"], 7, true).await;
+    let forged_only = w.item(&pool, &["decision"], 8, true).await;
+    let conflict_record = w
+        .item(&pool, &["graph_conflict", "decision-record"], 9, true)
+        .await;
+    let retired_with_dossier = w.item(&pool, &["decision"], 10, false).await;
+
+    // The dossier is filed with an UPPER-CASE item id, as the read joins it.
+    w.dossier(&pool, &s(with_dossier).to_uppercase(), None, 20)
+        .await;
+    w.dossier(&pool, &s(record_with_dossier), None, 21).await;
+    w.dossier(&pool, &s(retired_with_dossier), None, 22).await;
+    w.ruling(
+        &pool,
+        Uuid::new_v4(),
+        &s(with_ruling),
+        "option-a",
+        Some(w.at(23)),
+        23,
+        true,
+    )
+    .await;
+    // A PUBLIC ruling- and dossier-shaped pair any `claims:write` caller could
+    // file: neither may put `forged_only` on the docket.
+    w.forged(
+        &pool,
+        w.outsider,
+        &["operator-ruling"],
+        json!({"ruling": {"item_id": s(forged_only), "choice": "option-a",
+                          "note": "synthetic forged"}}),
+        "public",
+        w.world,
+        24,
+    )
+    .await;
+    w.forged(
+        &pool,
+        w.outsider,
+        &["ruling-dossier"],
+        json!({"dossier": {"item_id": s(forged_only), "question": "synthetic forged"}}),
+        "public",
+        w.world,
+        25,
+    )
+    .await;
+    let st = app_role_state(&pool).await;
+    let m = w.member;
+
+    let all = get_ok(&st, m, &format!("{DOCKET}?status=all")).await;
+    assert_eq!(
+        ids(&all["items"]),
+        vec![
+            s(docket_only),
+            s(with_ruling),
+            s(with_dossier),
+            s(open_backlog)
+        ],
+        "all: the open decisions, the docket item, and the decision records a \
+         dossier or a ruling put on the docket; no bare record, no \
+         decision-record, no forged companion, nothing retired"
+    );
+    assert_eq!(
+        status_ids(&st, m, "open").await,
+        vec![s(docket_only), s(with_dossier), s(open_backlog)],
+        "open"
+    );
+    assert_eq!(
+        status_ids(&st, m, "ruled").await,
+        vec![s(with_ruling)],
+        "a ruling keeps a decision-only claim listed, as ruled"
+    );
+    assert_eq!(
+        by_id(&all["items"], with_dossier)["dossier"]["question"],
+        json!("synthetic question 20")
+    );
+    let decisions = get_ok(&st, m, &format!("{DOCKET}?status=all&label=decision")).await;
+    assert_eq!(
+        ids(&decisions["items"]),
+        vec![s(with_ruling), s(with_dossier), s(open_backlog)],
+        "the label filter narrows the docket; it never widens it to records"
+    );
+
+    for listed in [open_backlog, with_dossier, with_ruling, docket_only] {
+        let (status, body) = get(&st, m, &format!("{DOCKET}/{listed}")).await;
+        assert_eq!(status, StatusCode::OK, "{listed}: {body}");
+    }
+    for unlisted in [
+        record,
+        decision_record,
+        record_with_dossier,
+        forged_only,
+        conflict_record,
+        retired_with_dossier,
+    ] {
+        let (status, body) = get(&st, m, &format!("{DOCKET}/{unlisted}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unlisted}: {body}");
+    }
+    let clusters = get_ok(&st, m, CLUSTERS).await;
+    assert_eq!(
+        cluster_shape(&clusters),
+        Vec::<(String, Vec<String>)>::new(),
+        "a graph_conflict decision-record is not a conflict item"
+    );
+
+    // The outsider reads none of the team's companions, so the claims on the
+    // docket only by a dossier or a ruling are records to it.
+    let o = w.outsider;
+    let outsider_all = get_ok(&st, o, &format!("{DOCKET}?status=all")).await;
+    assert_eq!(
+        ids(&outsider_all["items"]),
+        vec![s(docket_only), s(open_backlog)],
+        "the outsider: only the items its own reads make items"
+    );
+    for hidden in [with_dossier, with_ruling] {
+        let (status, body) = get(&st, o, &format!("{DOCKET}/{hidden}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "outsider {hidden}: {body}");
+    }
+}
+
 async fn status_ids(st: &AppState, agent: Uuid, status: &str) -> Vec<String> {
     ids(&get_ok(st, agent, &format!("{DOCKET}?status={status}")).await["items"])
 }
@@ -970,7 +1111,7 @@ async fn the_cursor_walk_visits_each_item_once_across_scan_batches(pool: PgPool)
     let newest = i64::try_from(total - 1).unwrap();
     let mut seeded = Vec::new();
     for n in 0..i64::try_from(total).unwrap() {
-        let id = w.item(&pool, &["decision"], n, true).await;
+        let id = w.item(&pool, &["decision", "backlog"], n, true).await;
         if n == newest || n == 1 {
             w.ruling(
                 &pool,

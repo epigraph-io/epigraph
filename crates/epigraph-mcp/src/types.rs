@@ -4509,7 +4509,7 @@ pub struct DocketListParams {
     #[serde(default)]
     pub status: Option<String>,
     #[schemars(
-        description = "Only items with this label: decision, decision-needed or graph_conflict. Absent: items with any of them."
+        description = "Only the docket items that also carry this label: decision, decision-needed or graph_conflict. Absent: every docket item."
     )]
     #[serde(default)]
     pub label: Option<String>,
@@ -4551,7 +4551,7 @@ pub struct DocketFileItemWithDossierParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DocketPutDossierParams {
     #[schemars(
-        description = "The docket item's claim id (a current claim labelled decision, decision-needed or graph_conflict that you can read)."
+        description = "The claim id: a current claim you can read labelled decision, decision-needed, graph_conflict or docket, and not operator-ruling."
     )]
     pub item_id: String,
     #[schemars(
