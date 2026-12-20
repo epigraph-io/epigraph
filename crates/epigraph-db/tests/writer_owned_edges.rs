@@ -1335,8 +1335,10 @@ async fn the_legacy_reown_follows_an_attributable_signer_only(pool: PgPool) {
 ///   * `api_keyed`: an API key provisioned as an attested `signing` row of an
 ///     agent under another name (`edge_signer` step 1), whose HTTP edges all
 ///     recorded a NULL writer, so neither its name nor a foreign writer group
-///     gives it away: recognised because it holds a signing row, signs, and
-///     authors no claim. Its row is ROTATED: a rotated key's edges remain.
+///     gives it away: recognised because it holds a signing row and signs
+///     (since migration 430 whatever it is credited with;
+///     `owner_group_control_guards.rs` pins a holder credited with a claim).
+///     Its row is ROTATED: a rotated key's edges remain.
 ///
 /// Both identifying rows are the caller's PRIVATE rows, as an agent's writes
 /// are by default: the lookup reads every row, not the public ones only.
@@ -1481,7 +1483,7 @@ async fn the_legacy_reown_never_follows_a_server_signer_whatever_the_list(pool: 
             "api_signer_name": [api_named],
             "signed_anothers_claim": [mcp],
             "signed_anothers_edge": [api_unnamed],
-            "signing_key_no_claim": [api_keyed],
+            "signing_key_holder": [api_keyed],
         }),
         "the event names each excluded signer under the arm that excluded it"
     );

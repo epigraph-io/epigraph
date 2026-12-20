@@ -7143,18 +7143,22 @@ the commit that closes it. No block is open.
   columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
   hierarchical report row).
 - **430**: `owner_group_control_guards` (umbrella backlog 2e2c3ec3: control follows the owner
-  group, the writer is credited). Re-states `epigraph_share_claims_with_team` (406's body),
-  md5-gated on that body (55000 over any other): the author arm (`claims.agent_id = caller` or a
-  live admin of the home group, `refused_not_author`) becomes a live writer or admin of the home
-  group, which `refused_not_private` already requires to own the claim (`refused_not_writer`): a
-  writer shares a claim another member wrote, and an author with no write membership of the
-  group is refused. `refused_not_human`, `refused_not_private`, `refused_sealed`,
-  `refused_not_team_writer`, the 370 door, the moves and re-meets and 406's paper widening are
-  unchanged; the audit row keeps `migration` 354. No row is rewritten; `epigraph_narrow_claims`
-  (396) is not changed. Pinned by `epigraph-db/tests/owner_group_control_guards.rs` (the share
-  arms on the app role, the precondition, the undo). Undo: `docs/runbooks/430-undo.sql`
-  (re-states 406's body; guarded; run it before 406-undo). **Deploy order:** either; the binary
-  built with it words both outcome names.
+  group, the writer is credited). Re-states two definers, each md5-gated on its current body
+  (55000 over any other). `epigraph_share_claims_with_team` (406's body): the author arm
+  (`claims.agent_id = caller` or a live admin of the home group, `refused_not_author`) becomes a
+  live writer or admin of the home group, which `refused_not_private` already requires to own the
+  claim (`refused_not_writer`): a writer shares a claim another member wrote, and an author with
+  no write membership of the group is refused. `refused_not_human`, `refused_not_private`,
+  `refused_sealed`, `refused_not_team_writer`, the 370 door, the moves and re-meets and 406's
+  paper widening are unchanged; the audit row keeps `migration` 354.
+  `epigraph_reown_legacy_edges_to_signer` (253's body): arm (d) excludes every attested `signing`
+  key holder that signed an edge, whatever claims it is credited with (it used to skip a holder
+  credited with any claim); the audit key `signing_key_no_claim` is renamed `signing_key_holder`.
+  No row is rewritten; `epigraph_narrow_claims` (396) is not changed. Pinned by
+  `epigraph-db/tests/owner_group_control_guards.rs` (the share arms on the app role, the reown
+  exclusion, both preconditions, the undo). Undo: `docs/runbooks/430-undo.sql` (re-states 406's
+  and 253's bodies; guarded; run it before 406-undo or the unguarded 253-undo). **Deploy order:**
+  either; the binary built with it words both outcome names.
 
 ## `-- no-transaction` migrations
 

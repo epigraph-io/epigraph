@@ -1,6 +1,6 @@
-//! Migration 430: the share-with-team guard that keyed control on authorship
-//! now keys it on the owning group (umbrella backlog 2e2c3ec3, "teams own,
-//! writers get credit").
+//! Migration 430: two database guards that keyed control on authorship now key
+//! it on the owning group (umbrella backlog 2e2c3ec3, "teams own, writers get
+//! credit").
 //!
 //! * SHARE. `epigraph_share_claims_with_team` admitted a private claim only
 //!   when the caller WROTE it or is an admin of its home group
@@ -10,7 +10,12 @@
 //!   an author that is not a live writer of that group is refused
 //!   (`refused_not_writer`). The operated-agent refusal (`refused_not_human`)
 //!   and the private-to-home rule (`refused_not_private`) are unchanged.
-//! * The re-statement refuses (55000, nothing changed) over a body other
+//! * REOWN. `epigraph_reown_legacy_edges_to_signer`'s arm (d) excluded a
+//!   signing-key holder only while it had authored NO claim, so a server
+//!   signer credited with one claim lost its exclusion and its legacy edges
+//!   were re-owned to its group. Every attested signing-key holder that
+//!   signed an edge is now excluded, whatever it authored.
+//! * Each re-statement refuses (55000, nothing changed) over a body other
 //!   than the one it was written from, and `docs/runbooks/430-undo.sql`
 //!   returns the catalog to the one below 430.
 //!
@@ -23,6 +28,8 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 const SHARE: &str = "public.epigraph_share_claims_with_team(uuid[], uuid, text)";
+const REOWN: &str = "public.epigraph_reown_legacy_edges_to_signer(integer, uuid[])";
+const WORLD: Uuid = Uuid::nil();
 
 /// The SQLSTATE of an error, or its text.
 fn code(e: &sqlx::Error) -> String {
@@ -247,7 +254,127 @@ async fn an_operated_agent_is_still_refused_not_human_on_share(pool: PgPool) {
 }
 
 // ===========================================================================
-// 2. Precondition and undo
+// 2. Reown arm (d): a signing-key holder stays excluded whatever it authored
+// ===========================================================================
+
+async fn sign_edge(pool: &PgPool, edge: Uuid, signer: Uuid) {
+    sqlx::query(
+        "UPDATE edges SET signature = decode(repeat('ab', 64), 'hex'), signer_id = $2 \
+          WHERE id = $1",
+    )
+    .bind(edge)
+    .bind(signer)
+    .execute(pool)
+    .await
+    .expect("sign (privileged)");
+}
+
+/// An attested `signing` key row for `agent`, written privileged as a
+/// maintenance session would (161's guard refuses it to the app role).
+async fn signing_row(pool: &PgPool, agent: Uuid, byte: &str) {
+    sqlx::query(
+        "INSERT INTO agent_keys (agent_id, public_key, key_type, status) \
+         VALUES ($1, decode(repeat($2, 32), 'hex'), 'signing', 'active')",
+    )
+    .bind(agent)
+    .bind(byte)
+    .execute(pool)
+    .await
+    .expect("signing row (privileged)");
+}
+
+async fn reown(pool: &PgPool) -> Result<i64, String> {
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        set_gucs(&mut conn, "", "", "").await;
+        let r: Result<i64, String> = sqlx::query_scalar(
+            "SELECT public.epigraph_reown_legacy_edges_to_signer(100, ARRAY[]::uuid[])",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| code(&e));
+        (conn, r)
+    })
+    .await
+}
+
+async fn edge_owner(pool: &PgPool, edge: Uuid) -> (Uuid, Option<Uuid>) {
+    sqlx::query_as("SELECT owner_group_id, writer_group_id FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(pool)
+        .await
+        .expect("edge")
+}
+
+/// The red case. S holds an attested signing row and signs a legacy edge,
+/// and it is CREDITED with one claim (raw INSERT: the stdio supersede shape
+/// that credits the server's write identity is not on main yet). No other
+/// arm names S: its display name is not the API signer's, its claim is
+/// unsigned (so it signed no claim another agent wrote), and its edges carry
+/// no recorded writer. Before 430 arm (d) skipped S because it had authored a
+/// claim, and the run re-owned S's edge to S's personal group; now S stays
+/// excluded and its edge world-owned.
+///
+/// Controls: a genuine signer G (no signing row) that signs its own legacy
+/// edge is still followed, so the exclusion is not vacuous; and a signing-key
+/// holder K with no claim (253's shape) is still excluded.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_server_signer_that_authored_a_claim_keeps_its_reown_exclusion(pool: PgPool) {
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let (s, _) = fixture::seed_agent_with_group(&pool, "server-signer").await;
+    let (k, _) = fixture::seed_agent_with_group(&pool, "keyed-signer").await;
+    let (g, g_home) = fixture::seed_agent_with_group(&pool, "genuine-signer").await;
+    signing_row(&pool, s, "c1").await;
+    signing_row(&pool, k, "c2").await;
+    let credited = fixture::seed_public_claim(&pool, s, "a claim credited to the server").await;
+    let a = fixture::seed_public_claim(&pool, author, "public A").await;
+    let b = fixture::seed_public_claim(&pool, author, "public B").await;
+
+    let by_s = fixture::seed_edge(&pool, a, b).await;
+    let by_k = fixture::seed_edge(&pool, b, a).await;
+    let by_g = fixture::seed_edge(&pool, a, credited).await;
+    for (edge, signer) in [(by_s, s), (by_k, k), (by_g, g)] {
+        sign_edge(&pool, edge, signer).await;
+        assert_eq!(
+            edge_owner(&pool, edge).await,
+            (WORLD, None),
+            "CALIBRATION: a legacy-shaped world edge with no recorded writer"
+        );
+    }
+
+    assert_eq!(reown(&pool).await, Ok(1), "only the genuine signer's edge");
+    assert_eq!(
+        edge_owner(&pool, by_g).await,
+        (g_home, Some(g_home)),
+        "the control: a signer with no signing row is still followed"
+    );
+    assert_eq!(
+        edge_owner(&pool, by_s).await,
+        (WORLD, None),
+        "a signing-key holder credited with a claim is never followed"
+    );
+    assert_eq!(
+        edge_owner(&pool, by_k).await,
+        (WORLD, None),
+        "a signing-key holder with no claim is never followed (253's shape)"
+    );
+    let audit: serde_json::Value = sqlx::query_scalar(
+        "SELECT details FROM security_events WHERE event_type = 'edges.legacy_signer_reown'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("one audit row");
+    let mut keyed = vec![s, k];
+    keyed.sort();
+    assert_eq!(
+        audit["auto_excluded"]["signing_key_holder"],
+        serde_json::json!(keyed),
+        "the audit names both signing-key holders under arm (d): {audit}"
+    );
+    assert_eq!(audit["migration"], serde_json::json!(430));
+}
+
+// ===========================================================================
+// 3. Preconditions and undo
 // ===========================================================================
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -311,19 +438,34 @@ async fn forge(pool: &PgPool, signature: &str) {
 }
 
 /// 430 refuses (55000) over a share body that is not 406's, and changes
-/// nothing: the foreign body is kept.
+/// nothing: the foreign share body and 253's reown body are both kept.
 #[sqlx::test(migrations = false)]
 async fn precondition_refuses_over_a_foreign_share_body(pool: PgPool) {
-    migrate(&pool, &up_to(429)).await;
-    forge(&pool, SHARE).await;
-    let before = body_md5(&pool, SHARE).await;
+    precondition_refuses_over_a_foreign_body(&pool, SHARE).await;
+}
+
+/// 430 refuses (55000) over a reown body that is not 253's, and changes
+/// nothing.
+#[sqlx::test(migrations = false)]
+async fn precondition_refuses_over_a_foreign_reown_body(pool: PgPool) {
+    precondition_refuses_over_a_foreign_body(&pool, REOWN).await;
+}
+
+async fn precondition_refuses_over_a_foreign_body(pool: &PgPool, forged: &str) {
+    migrate(pool, &up_to(429)).await;
+    forge(pool, forged).await;
+    let before = (body_md5(pool, SHARE).await, body_md5(pool, REOWN).await);
     let err = sqlx::raw_sql(&repo_file("migrations/430_owner_group_control_guards.sql"))
-        .execute(&pool)
+        .execute(pool)
         .await
         .expect_err("430 refuses a foreign body");
     assert_eq!(code(&err), "55000", "{err:?}");
     assert!(format!("{err:?}").contains("430"), "{err:?}");
-    assert_eq!(body_md5(&pool, SHARE).await, before, "nothing was changed");
+    assert_eq!(
+        (body_md5(pool, SHARE).await, body_md5(pool, REOWN).await),
+        before,
+        "nothing was changed"
+    );
 }
 
 /// The `public` catalog by name: relations, functions (whole definition,
@@ -359,19 +501,19 @@ async fn catalog(pool: &PgPool) -> std::collections::BTreeSet<String> {
 }
 
 /// `docs/runbooks/430-undo.sql` returns the catalog to the one below 430
-/// (406's share body byte for byte, with owner and ACL), and a
+/// (406's share and 253's reown byte for byte, with owner and ACL), and a
 /// second run changes nothing. Migrated through 430 only, so a later
 /// migration's objects are not in the diff.
 #[sqlx::test(migrations = false)]
 async fn the_430_undo_returns_the_catalog_below_430(pool: PgPool) {
     migrate(&pool, &up_to(429)).await;
     let before = catalog(&pool).await;
-    let below = body_md5(&pool, SHARE).await;
+    let below = (body_md5(&pool, SHARE).await, body_md5(&pool, REOWN).await);
     migrate(&pool, &up_to(430)).await;
-    assert_ne!(
-        body_md5(&pool, SHARE).await,
-        below,
-        "CALIBRATION: 430 re-bodied the share function"
+    let through = (body_md5(&pool, SHARE).await, body_md5(&pool, REOWN).await);
+    assert!(
+        through.0 != below.0 && through.1 != below.1,
+        "CALIBRATION: 430 re-bodied both functions"
     );
     let undo = repo_file("docs/runbooks/430-undo.sql");
     for run in ["first", "second"] {
@@ -394,7 +536,7 @@ async fn the_430_undo_returns_the_catalog_below_430(pool: PgPool) {
 async fn the_430_undo_refuses_over_a_foreign_body(pool: PgPool) {
     migrate(&pool, &up_to(430)).await;
     forge(&pool, SHARE).await;
-    let before = body_md5(&pool, SHARE).await;
+    let before = (body_md5(&pool, SHARE).await, body_md5(&pool, REOWN).await);
     // On a dedicated connection: the refused runbook leaves its explicit
     // transaction aborted there, and the ROLLBACK closes it.
     let mut conn = pool.acquire().await.expect("acquire");
@@ -408,5 +550,9 @@ async fn the_430_undo_refuses_over_a_foreign_body(pool: PgPool) {
         .expect("rollback");
     drop(conn);
     assert_eq!(code(&err), "55000", "{err:?}");
-    assert_eq!(body_md5(&pool, SHARE).await, before, "nothing was changed");
+    assert_eq!(
+        (body_md5(&pool, SHARE).await, body_md5(&pool, REOWN).await),
+        before,
+        "nothing was changed"
+    );
 }

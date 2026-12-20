@@ -1,5 +1,5 @@
--- 430: the share-with-team guard that keyed control on authorship keys it on
--- the owning group (umbrella backlog 2e2c3ec3: teams own, writers get credit).
+-- 430: two database guards that keyed control on authorship key it on the
+-- owning group (umbrella backlog 2e2c3ec3: teams own, writers get credit).
 --
 -- ===================================================================
 -- 0. WHY
@@ -9,13 +9,20 @@
 -- (`claims.agent_id`), and the credit confers no control (operator rulings
 -- e434cc31 and 9d35d59c: supersede, dedup, evolve, edits and labels need a
 -- live WRITER of the owner group; retire, withdraw and deprecate need its
--- ADMIN). The share definer still reads the credit as control:
+-- ADMIN). Two definers still read the credit as control:
 --
 --   * SHARE. `epigraph_share_claims_with_team` (406's body) refused a private
 --     claim `refused_not_author` unless the caller WROTE it or is an admin of
 --     the caller's home group. So a live writer of the group that owns the
 --     claim could not share a claim another member wrote, and an author with
 --     no write membership of the group (a reader) could move it out.
+--   * REOWN. Arm (d) of `epigraph_reown_legacy_edges_to_signer` (253's body)
+--     excluded an attested signing-key holder only while it was credited with
+--     NO claim. Once a server signer is credited with one claim (a write the
+--     server makes under its own identity), the operator-run legacy re-own
+--     stops excluding it and re-owns every world-owned edge it signed to the
+--     server agent's group, with that group's patch, retract and delete
+--     authority over edges other agents wrote.
 --
 -- ===================================================================
 -- 1. WHAT THIS FILE CHANGES
@@ -40,6 +47,14 @@
 --      `refused_sealed`, `refused_not_team_writer` (the target by the
 --      caller's OWN writer membership), the 370 agent-scope door, the moves,
 --      the re-meets, 406's paper widening and every other statement.
+--   2. REOWN (re-states 253's body; delta only): arm (d) drops `AND NOT
+--      EXISTS (SELECT 1 FROM public.claims c WHERE c.agent_id = k.agent_id)`,
+--      so every attested `signing` key holder that signed an edge is
+--      excluded, whatever it is credited with. 253's header calls this the
+--      safe direction: a wrongly excluded signer's legacy edges stay
+--      world-owned, which every legacy edge already is. The audit row's
+--      per-arm key `signing_key_no_claim` is renamed `signing_key_holder`,
+--      and `migration` says 430. No role is added to `system_agents`.
 --
 -- ===================================================================
 -- 2. WHAT IT DOES NOT CHANGE (stated)
@@ -55,36 +70,41 @@
 -- 3. PRECONDITION, DEPLOY AND UNDO
 -- ===================================================================
 --
--- GUARD: re-state only over 406's share body (md5 of `prosrc`); a
--- re-statement that landed in between fails it loudly (55000, nothing
--- changed) instead of being silently reverted. A later file that re-states
--- it must start from this file's body.
+-- GUARD: re-state only over 406's share body and 253's reown body (md5 of
+-- `prosrc`); a re-statement that landed in between fails it loudly (55000,
+-- nothing changed) instead of being silently reverted. A later file that
+-- re-states either must start from this file's body.
 --
 -- Deploy: either order. A binary without the new outcome name answers it
 -- through its generic refusal text (an authority refusal, as before); the
 -- binary built with this file also keeps the old name's text for a database
--- below 430.
+-- below 430. No binary calls the reown function (operator-run only).
 --
--- Undo: `docs/runbooks/430-undo.sql` re-states 406's body (owner and ACL
--- kept); it refuses unless the body is 430's or already 406's. Run it BEFORE
--- `docs/runbooks/406-undo.sql`, which refuses a body that is not 406's.
+-- Undo: `docs/runbooks/430-undo.sql` re-states 406's and 253's bodies (owner
+-- and ACL kept); it refuses unless each body is 430's or already its
+-- predecessor's. Run it BEFORE any older undo of these functions:
+-- `docs/runbooks/253-undo.sql` has no body guard, and run over 430 it would
+-- restore 120's body, dropping all four exclusion arms.
 
 SET LOCAL lock_timeout = '3s';
 
 DO $$
-DECLARE v_share text;
+DECLARE v_share text; v_reown text;
 BEGIN
     SELECT md5(p.prosrc) INTO v_share FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_share_claims_with_team(uuid[], uuid, text)');
-    IF v_share IS DISTINCT FROM '7f03444bdae4226e4a2ea8d5fe5e9882' THEN
-        RAISE EXCEPTION '430: epigraph_share_claims_with_team (prosrc md5 %) is not the body '
-                        'this file was written from (406''s); re-state the merged body in a '
-                        'later migration instead; nothing was changed',
-                        COALESCE(v_share, '(absent)')
+    SELECT md5(p.prosrc) INTO v_reown FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('public.epigraph_reown_legacy_edges_to_signer(integer, uuid[])');
+    IF v_share IS DISTINCT FROM '7f03444bdae4226e4a2ea8d5fe5e9882'
+       OR v_reown IS DISTINCT FROM '14e5c346d7e41cbb3d16efec2fc05638' THEN
+        RAISE EXCEPTION '430: epigraph_share_claims_with_team (prosrc md5 %) or '
+                        'epigraph_reown_legacy_edges_to_signer (prosrc md5 %) is not the body '
+                        'this file was written from (406''s, 253''s); re-state the merged '
+                        'bodies in a later migration instead; nothing was changed',
+                        COALESCE(v_share, '(absent)'), COALESCE(v_reown, '(absent)')
             USING ERRCODE = '55000';
     END IF;
 END $$;
-
 
 -- ===================================================================
 -- 1. SHARE: 406's epigraph_share_claims_with_team; delta = the owner-group
@@ -303,14 +323,128 @@ END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_share_claims_with_team(uuid[], uuid, text) FROM PUBLIC;
 
 -- ===================================================================
--- 2. OWNERSHIP AND GRANTS (CREATE OR REPLACE keeps them; re-asserted)
+-- 2. REOWN: 253's epigraph_reown_legacy_edges_to_signer; delta = arm (d)
+--    without its no-claim clause, and the audit row's `signing_key_holder`
+--    key and `migration`.
+-- ===================================================================
+
+CREATE OR REPLACE FUNCTION public.epigraph_reown_legacy_edges_to_signer(
+    p_limit integer, p_exclude_signers uuid[])
+RETURNS bigint
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    v_n bigint;
+    v_named uuid[];
+    v_claim uuid[];
+    v_edge uuid[];
+    v_key uuid[];
+    v_auto uuid[];
+BEGIN
+    IF p_exclude_signers IS NULL THEN
+        RAISE EXCEPTION 'RLE01: p_exclude_signers is mandatory; pass every non-author signing '
+            'key (an empty array only when there is none); nothing was re-owned'
+            USING ERRCODE = '22004';
+    END IF;
+    -- 253: the server signers, looked up (header section 2), arm by arm so
+    -- the audit row can name them.
+    -- (a) the API's registered edge signer.
+    SELECT COALESCE(array_agg(a.id ORDER BY a.id), '{}'::uuid[]) INTO v_named
+      FROM public.agents a
+     WHERE a.display_name = 'epigraph-api-signer';
+    -- (b) signed a claim another agent authored.
+    SELECT COALESCE(array_agg(DISTINCT c.signer_id ORDER BY c.signer_id), '{}'::uuid[])
+      INTO v_claim
+      FROM public.claims c
+     WHERE c.signer_id IS NOT NULL
+       AND c.signer_id <> c.agent_id;
+    -- (c) signed an edge another writer recorded.
+    SELECT COALESCE(array_agg(DISTINCT x.signer_id ORDER BY x.signer_id), '{}'::uuid[])
+      INTO v_edge
+      FROM (SELECT DISTINCT e.signer_id, e.writer_group_id
+              FROM public.edges e
+             WHERE e.signer_id IS NOT NULL
+               AND e.writer_group_id IS NOT NULL
+               AND e.writer_group_id <> '00000000-0000-0000-0000-000000000000'::uuid) x
+     WHERE x.writer_group_id IS DISTINCT FROM COALESCE(
+             (SELECT o.operator_group_id
+                FROM public.epigraph_operator_of_author(x.signer_id) o
+               ORDER BY o.retired, o.operator_id LIMIT 1),
+             (SELECT g.id FROM public.groups g
+               WHERE g.did_key = 'did:epigraph:personal:' || x.signer_id::text
+                 AND g.kind = 'personal'
+                 AND g.created_by_agent_id = x.signer_id));
+    -- (d) a signing-key holder that signs edges, whatever claims it is
+    -- credited with (430).
+    SELECT COALESCE(array_agg(DISTINCT k.agent_id ORDER BY k.agent_id), '{}'::uuid[])
+      INTO v_key
+      FROM public.agent_keys k
+     WHERE lower(btrim(k.key_type)) = 'signing'
+       AND EXISTS (SELECT 1 FROM public.edges e WHERE e.signer_id = k.agent_id);
+    v_auto := ARRAY(SELECT DISTINCT u.id
+                      FROM unnest(v_named || v_claim || v_edge || v_key) u(id)
+                     ORDER BY u.id);
+    WITH base AS (
+        SELECT e.id,
+               COALESCE(
+                 (SELECT o.operator_group_id
+                    FROM public.epigraph_operator_of_author(e.signer_id) o
+                   ORDER BY o.retired, o.operator_id LIMIT 1),
+                 (SELECT g.id FROM public.groups g
+                   WHERE g.did_key = 'did:epigraph:personal:' || e.signer_id::text
+                     AND g.kind = 'personal'
+                     AND g.created_by_agent_id = e.signer_id)) AS w
+          FROM public.edges e
+          CROSS JOIN LATERAL public.epigraph_node_tenancy(e.source_id, e.source_type) s
+          CROSS JOIN LATERAL public.epigraph_node_tenancy(e.target_id, e.target_type) t
+         WHERE e.visibility = 'public'
+           AND e.owner_group_id = '00000000-0000-0000-0000-000000000000'::uuid
+           AND e.signer_id IS NOT NULL
+           AND e.signer_id <> ALL (p_exclude_signers)
+           AND e.signer_id <> ALL (v_auto)
+           AND public.epigraph_edge_writer_scope(e.source_type, e.target_type)
+           AND s.v = 'public' AND t.v = 'public'
+    ), cand AS (
+        SELECT b.id, b.w FROM base b
+         WHERE b.w IS NOT NULL
+         ORDER BY b.id
+         LIMIT p_limit
+    )
+    UPDATE public.edges e
+       SET owner_group_id = cand.w, writer_group_id = cand.w
+      FROM cand
+     WHERE e.id = cand.id;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    IF v_n > 0 THEN
+        INSERT INTO public.security_events (event_type, agent_id, success, details)
+        VALUES ('edges.legacy_signer_reown', NULL, true,
+                jsonb_build_object('rows', v_n, 'limit', p_limit,
+                                   'excluded_signers', cardinality(p_exclude_signers),
+                                   'auto_excluded_signers', cardinality(v_auto),
+                                   'auto_excluded', jsonb_build_object(
+                                       'api_signer_name', to_jsonb(v_named),
+                                       'signed_anothers_claim', to_jsonb(v_claim),
+                                       'signed_anothers_edge', to_jsonb(v_edge),
+                                       'signing_key_holder', to_jsonb(v_key)),
+                                   'migration', 430));
+    END IF;
+    RETURN v_n;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_reown_legacy_edges_to_signer(integer, uuid[]) FROM PUBLIC;
+
+-- ===================================================================
+-- 3. OWNERSHIP AND GRANTS (CREATE OR REPLACE keeps them; re-asserted)
 -- ===================================================================
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_maintenance') THEN
         EXECUTE 'ALTER FUNCTION public.epigraph_share_claims_with_team(uuid[], uuid, text) '
                 'OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_reown_legacy_edges_to_signer(integer, uuid[]) '
+                'OWNER TO epigraph_maintenance';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_reown_legacy_edges_to_signer('
+                'integer, uuid[]) TO epigraph_maintenance';
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 430 body stays '
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 430 bodies stay '
                      'owned by the migrating role. Run `epigraph-tenancy-backfill verify` '
                      'before deploying.';
     END IF;
