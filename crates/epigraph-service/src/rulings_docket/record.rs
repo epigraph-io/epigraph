@@ -1900,7 +1900,9 @@ mod tests {
             );
             assert!(p.contains(&format!("/* {{VISIBILITY:{alias}}} */")), "{p}");
         }
-        assert!(p.contains("/* {VISIBILITY:c} */"), "{p}");
+        // The item's own visibility is the caller's: each splicing read
+        // carries `/* {VISIBILITY:c} */` in its own body (visibility_lint).
+        assert!(!p.contains("VISIBILITY:c"), "{p}");
     }
 
     #[test]
