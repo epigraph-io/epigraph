@@ -7185,10 +7185,10 @@ the commit that closes it. No block is open.
   third agent's edge in a legitimate act, an earlier retirer's edge onto a second successor, the
   borrow's caller admitted, the stamped principal's and an operated agent's act edges refused, a
   principal's act edge onto another agent's successor refused, the precondition over a foreign
-  body and a re-run, the undo twice);
+  body and a re-run, the undo twice and its refusal over a later body);
   `supersede_borrow_binds_the_caller.rs` pins the unborrowed refusal as AUT02, not a binding
-  refusal. Undo: `docs/runbooks/432-undo.sql` (restores 391's body; run it before
-  `391-undo.sql`). **Deploy order:** binary first. Apply 432 only while every running API and MCP
+  refusal. Undo: `docs/runbooks/432-undo.sql` (restores 391's body; md5-gated on 432's or 391's
+  body, refused 55000 over a later re-body, so undo that first; run it before `391-undo.sql`). **Deploy order:** binary first. Apply 432 only while every running API and MCP
   binary includes #1323 "feat(db): write the typed retirement record on every retire path" (before
   it the supersede act wrote no record, so `retired_by` is NULL and 432 refuses every supersede).
   Pre-check, must be 0: `SELECT count(*) FROM edges e JOIN claims s ON s.id = e.target_id JOIN

@@ -1254,3 +1254,44 @@ async fn the_432_undo_restores_391s_body_and_is_idempotent(pool: PgPool) {
     assert_written(&forged, "391's arm (e) admits the third agent's edge again");
     assert_eq!(own, 1, "the act's own edge still lands");
 }
+
+/// The 432 undo's precondition: over a body that is neither 432's nor 391's
+/// (a later re-body of the guard) it refuses 55000 and leaves that body as it
+/// was, so it never silently drops a later migration's delta.
+///
+/// Red on the first 432-undo, which re-bodied the guard unconditionally.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_432_undo_refuses_over_a_later_body(pool: PgPool) {
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION public.epigraph_edges_authored_source_guard() \
+         RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER \
+         SET search_path = pg_catalog, pg_temp AS $$ BEGIN RETURN NEW; END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("install a later body");
+    let later = guard_md5(&pool).await.expect("the later body");
+    let r = {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let r = sqlx::raw_sql(UNDO_432).execute(&mut *conn).await;
+        if r.is_err() {
+            // The script's own BEGIN is left open by the refusal, as psql
+            // would leave it; end it so the pooled connection is usable.
+            sqlx::query("ROLLBACK")
+                .execute(&mut *conn)
+                .await
+                .expect("ROLLBACK");
+        }
+        r
+    };
+    assert_eq!(code_of(&r).as_deref(), Some("55000"), "a later body: {r:?}");
+    assert!(
+        message_of(&r).starts_with("432-undo: "),
+        "the refusal is the undo's: {r:?}"
+    );
+    assert_eq!(
+        guard_md5(&pool).await.as_deref(),
+        Some(later.as_str()),
+        "nothing was changed"
+    );
+}

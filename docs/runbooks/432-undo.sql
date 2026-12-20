@@ -4,9 +4,10 @@
 -- transaction, on the migration (superuser) DSN.
 --
 -- READ FIRST. Once undone, arm (e) of the `AUTHORED` source guard no longer
--- compares the act edge's source: a principal that supersedes a claim it
--- writes can again, by raw SQL in that transaction, write a second act edge
--- from any agent (migration 432's header, section 1). A 432 binary writes the
+-- compares the act edge's source, and arms (b) and (c) again admit an act
+-- edge from the principal or an agent it operates: a principal that
+-- supersedes a claim it writes can again, by raw SQL in that transaction,
+-- write a second act edge from any agent (migration 432's header, section 1). A 432 binary writes the
 -- same act edges either way, so no binary rollback is needed.
 --
 -- WHAT IT DOES
@@ -16,7 +17,10 @@
 --   Both of 391's triggers are untouched.
 --
 -- ORDER: newest first. Run this BEFORE `391-undo.sql`, which drops the
--- function and both triggers.
+-- function and both triggers, and AFTER the undo of any later migration that
+-- re-bodies this function: the precondition below refuses (55000, nothing
+-- changed) unless the body is 432's (md5 411aa3196f72ea6ba991de0db94ea8c2)
+-- or already 391's (a re-run).
 --
 -- WHAT IT LEAVES: 432's `_sqlx_migrations` row, and every edge written while
 -- 432 was in force. Re-introducing the rule is a NEW migration, never a
@@ -24,6 +28,24 @@
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+
+-- Precondition: the body is 432's, or already 391's (a re-run). Any other
+-- body means a LATER migration re-stated it, and restoring 391's would
+-- silently drop that migration's delta: undo it first.
+DO $$
+DECLARE
+    v_found text;
+BEGIN
+    SELECT md5(p.prosrc) INTO v_found FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('public.epigraph_edges_authored_source_guard()');
+    IF v_found IS NULL OR v_found NOT IN ('411aa3196f72ea6ba991de0db94ea8c2',   -- 432's
+                                          '761d5fdc1b78f6018c709ff587b60940') THEN -- 391's
+        RAISE EXCEPTION '432-undo: public.epigraph_edges_authored_source_guard() has md5 %, '
+                        'neither 432''s body nor 391''s. A later migration re-stated it; undo '
+                        'that one first (nothing was changed)', COALESCE(v_found, '(absent)')
+            USING ERRCODE = '55000';
+    END IF;
+END $$;
 
 -- Migration 391's body, verbatim.
 CREATE OR REPLACE FUNCTION public.epigraph_edges_authored_source_guard()
