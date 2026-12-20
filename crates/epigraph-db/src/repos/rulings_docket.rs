@@ -113,8 +113,11 @@ pub struct DocketCompanionRow {
 
 /// The docket-item predicate over the claim alias `c`, with its two
 /// companion subqueries (`d`, `r`): the ONE definition of a docket item (see
-/// the module doc). Every `{VISIBILITY}` marker in a statement splices to the
-/// same bind, so the caller binds the viewer's groups once.
+/// the module doc). It carries the companions' `{VISIBILITY}` markers; the
+/// caller's statement carries the `c` marker itself, so every function that
+/// splices names its own read's visibility (`visibility_lint`). Every marker
+/// in a statement splices to the same bind, so the caller binds the viewer's
+/// groups once.
 ///
 /// The companion subqueries copy [`RulingsDocketRepository::rulings_for`]'s
 /// filter exactly (label, `visibility = 'group'`, current, an object body,
@@ -145,8 +148,7 @@ pub fn item_predicate() -> String {
                          AND COALESCE(r.is_current, true)
                          AND jsonb_typeof(r.properties -> 'ruling') = 'object'
                          AND lower(r.properties -> 'ruling' ->> 'item_id') = c.id::text
-                         /* {{VISIBILITY:r}} */))
-              /* {{VISIBILITY:c}} */"#
+                         /* {{VISIBILITY:r}} */))"#
     )
 }
 
@@ -183,6 +185,7 @@ impl RulingsDocketRepository {
             WHERE {predicate}
               AND ($1::text IS NULL OR c.labels @> ARRAY[$1::text])
               AND ($2::timestamptz IS NULL OR (c.created_at, c.id) < ($2::timestamptz, $3::uuid))
+              /* {{VISIBILITY:c}} */
             ORDER BY c.created_at DESC, c.id DESC
             LIMIT $4
             "#,
@@ -219,6 +222,7 @@ impl RulingsDocketRepository {
             FROM claims c
             WHERE c.id = $1
               AND {predicate}
+              /* {{VISIBILITY:c}} */
             "#,
                 predicate = item_predicate()
             ),
