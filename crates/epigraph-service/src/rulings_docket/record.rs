@@ -32,9 +32,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use epigraph_db::repos::rulings_docket::{
-    RulingsDocketRepository, DECISION_RECORD_LABEL, DOCKET_LABEL,
-};
+use epigraph_db::repos::rulings_docket::{RulingsDocketRepository, DOCKET_LABEL};
 
 use super::{DocketError, DOCKET_LABELS};
 
@@ -500,23 +498,25 @@ pub fn dossier_from_input(item_id: Uuid, input: DossierInput) -> Result<Dossier,
 
 /// Whether `labels` let a dossier be filed on a current claim: ANY of
 /// [`DOCKET_LABELS`] (`decision`, `decision-needed`, `graph_conflict`) or
-/// [`DOCKET_LABEL`], and neither [`OPERATOR_RULING_LABEL`] nor
-/// [`DECISION_RECORD_LABEL`].
+/// [`DOCKET_LABEL`], and not [`OPERATOR_RULING_LABEL`].
 ///
 /// Deliberately broader than the docket itself: a `decision`-only claim is
 /// not a docket item (it reads as a record of a decision already taken), but
 /// it may take a dossier, and the dossier is what puts a real question
 /// without `backlog` on the docket. A dossier never writes a label on the
-/// item. A ruling claim or a decision record takes no dossier, since no
-/// dossier could make either an item.
+/// item. A claim labelled `decision-record` still takes one, as it did before
+/// the docket predicate existed, but the dossier never lists it: the docket
+/// excludes [`DECISION_RECORD_LABEL`] before any term. Every docket item
+/// passes this check (each carries one of these labels), so it needs no
+/// database read.
+///
+/// [`DECISION_RECORD_LABEL`]: epigraph_db::repos::rulings_docket::DECISION_RECORD_LABEL
 #[must_use]
 pub fn is_dossier_eligible(labels: &[String]) -> bool {
     labels
         .iter()
         .any(|l| DOCKET_LABELS.contains(&l.as_str()) || l == DOCKET_LABEL)
-        && !labels
-            .iter()
-            .any(|l| l == OPERATOR_RULING_LABEL || l == DECISION_RECORD_LABEL)
+        && !labels.iter().any(|l| l == OPERATOR_RULING_LABEL)
 }
 
 /// What a write gate admits the item for.
@@ -595,8 +595,7 @@ pub async fn require_docket_item(
 
 /// Read the item through `viewer`: 404 when it cannot be read, 400 when it
 /// takes no dossier. A current claim takes one when its labels are
-/// [`is_dossier_eligible`], or when it is already a docket item (a `docket`
-/// item, or one on the docket by an earlier dossier or ruling).
+/// [`is_dossier_eligible`].
 ///
 /// # Errors
 /// [`DocketError::NotFound`], [`DocketError::Invalid`], or the read's
@@ -607,18 +606,14 @@ pub async fn require_dossier_target(
     item_id: Uuid,
 ) -> Result<(), DocketError> {
     let (is_current, labels) = readable_item(&mut *conn, viewer, item_id).await?;
-    if is_current
-        && (is_dossier_eligible(&labels)
-            || passes_docket_predicate(&mut *conn, viewer, item_id).await?)
-    {
+    if is_current && is_dossier_eligible(&labels) {
         return Ok(());
     }
     Err(DocketError::invalid(
         "item_id",
         format!(
             "claim {item_id} takes no dossier: it must be a current claim labelled one of {}, \
-             {DOCKET_LABEL}, and not {OPERATOR_RULING_LABEL} or {DECISION_RECORD_LABEL}, or \
-             already a docket item ({NOT_A_DOCKET_ITEM})",
+             {DOCKET_LABEL}, and not {OPERATOR_RULING_LABEL}",
             DOCKET_LABELS.join(", ")
         ),
     ))
@@ -1483,6 +1478,7 @@ async fn write_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epigraph_db::repos::rulings_docket::DECISION_RECORD_LABEL;
 
     fn sample() -> Dossier {
         Dossier {
@@ -1830,21 +1826,29 @@ mod tests {
     }
 
     #[test]
-    fn a_ruling_claim_or_a_decision_record_takes_no_dossier() {
+    fn a_ruling_claim_takes_no_dossier() {
         assert!(!is_dossier_eligible(&labels(&[
             "decision",
             OPERATOR_RULING_LABEL
         ])));
         assert!(!is_dossier_eligible(&labels(&[OPERATOR_RULING_LABEL])));
-        assert!(!is_dossier_eligible(&labels(&[
+    }
+
+    #[test]
+    fn a_decision_record_still_takes_a_dossier_that_never_lists_it() {
+        // Dossier eligibility is unchanged for it; the docket predicate
+        // excludes `decision-record` before any term, dossier included.
+        assert!(is_dossier_eligible(&labels(&[
             "decision",
             "backlog",
             DECISION_RECORD_LABEL
         ])));
-        assert!(!is_dossier_eligible(&labels(&[
-            DOCKET_LABEL,
-            DECISION_RECORD_LABEL
-        ])));
+        let p = epigraph_db::repos::rulings_docket::item_predicate();
+        let exclusion = p
+            .find("AND NOT c.labels && ARRAY['operator-ruling', 'decision-record']::text[]")
+            .expect("the exclusion");
+        let dossier_term = p.find("SELECT 1 FROM claims d").expect("the dossier term");
+        assert!(exclusion < dossier_term, "{p}");
     }
 
     #[test]

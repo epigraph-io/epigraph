@@ -1328,9 +1328,9 @@ async fn a_legacy_id_the_caller_cannot_use_is_refused_with_nothing_written(pool:
 /// decision already taken: a ruling on it is a 400 until a dossier puts it on
 /// the docket, and the dossier is allowed (dossier eligibility stays broad)
 /// and writes no label on the item. Once ruled, the ruling alone keeps it an
-/// item. `decision-record` refuses both writes whatever else the claim
-/// carries; `docket` alone admits a ruling; a PUBLIC dossier look-alike
-/// promotes nothing.
+/// item. `decision-record` refuses a ruling whatever else the claim carries,
+/// even after a dossier (which it still takes, as before); `docket` alone
+/// admits a ruling; a PUBLIC dossier look-alike promotes nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_decision_record_takes_a_ruling_only_once_a_dossier_puts_it_on_the_docket(pool: PgPool) {
     let (addr, _stop, _) = spawn(&pool).await;
@@ -1376,7 +1376,12 @@ async fn a_decision_record_takes_a_ruling_only_once_a_dossier_puts_it_on_the_doc
     let (status, b) = rule(addr, w.alice, explicit_record, body("n")).await;
     assert_eq!(status, 400, "a decision-record is never a docket item: {b}");
     let (status, b) = put_dossier(addr, w.alice, explicit_record, dossier.clone()).await;
-    assert_eq!(status, 400, "a decision-record takes no dossier: {b}");
+    assert_eq!(status, 201, "a decision-record still takes a dossier: {b}");
+    let (status, b) = rule(addr, w.alice, explicit_record, body("after")).await;
+    assert_eq!(
+        status, 400,
+        "a dossier never makes a decision-record a docket item: {b}"
+    );
     let (status, b) = rule(addr, w.alice, forged_target, body("n")).await;
     assert_eq!(
         status, 400,

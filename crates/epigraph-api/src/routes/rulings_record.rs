@@ -79,10 +79,10 @@
 //!   refused until a dossier puts it on the docket;
 //! * for a DOSSIER, the item must be a current claim labelled `decision`,
 //!   `decision-needed`, `graph_conflict` or `docket` and not
-//!   `operator-ruling` or `decision-record` (`core::is_dossier_eligible`), or
-//!   already a docket item. This is broader than the docket on purpose: the
-//!   dossier is what promotes a real `decision` question without `backlog`.
-//!   No label is ever written on the item;
+//!   `operator-ruling` (`core::is_dossier_eligible`). This is broader than
+//!   the docket on purpose: the dossier is what promotes a real `decision`
+//!   question without `backlog`. A `decision-record` claim still takes a
+//!   dossier, which never lists it. No label is ever written on the item;
 //!
 //! then `group_id` not a personal group (400), and the caller a writer of that team, directly or
 //! through its live human (403); then, for a ruling, each `legacy_claim_ids`

@@ -4551,7 +4551,7 @@ pub struct DocketFileItemWithDossierParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DocketPutDossierParams {
     #[schemars(
-        description = "The claim id: a current claim you can read labelled decision, decision-needed, graph_conflict or docket and not operator-ruling or decision-record, or one already on the docket."
+        description = "The claim id: a current claim you can read labelled decision, decision-needed, graph_conflict or docket, and not operator-ruling."
     )]
     pub item_id: String,
     #[schemars(

@@ -517,8 +517,8 @@ async fn a_ruling_without_operator_authority_is_refused_and_the_operator_rules(p
 /// `decision`-only claim another agent wrote is a record, so docket_list does
 /// not show it and the operator's ruling on it is refused; docket_put_dossier
 /// on it succeeds, adds no label to it, and puts it on the docket, where the
-/// operator rules it. A `decision-record` claim takes neither a dossier nor a
-/// ruling.
+/// operator rules it. A `decision-record` claim still takes a dossier, but
+/// stays off the docket and takes no ruling.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_dossier_puts_a_decision_only_claim_on_the_mcp_docket(pool: PgPool) {
     let (router, server) = surfaces(&pool).await;
@@ -558,17 +558,32 @@ async fn a_dossier_puts_a_decision_only_claim_on_the_mcp_docket(pool: PgPool) {
         assert_eq!(code, ErrorCode::INVALID_PARAMS, "{target}: {msg}");
         assert!(msg.contains("not a docket item"), "{target}: {msg}");
     }
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
+
+    // A decision-record takes a dossier, which never lists it or admits a
+    // ruling.
+    put_dossier(
+        &server,
+        &alice_token,
+        json!({"item_id": record, "group_id": t, "dossier": dossier(evidence)}),
+    )
+    .await
+    .expect("a dossier on a decision-record");
+    assert!(
+        !listed(&list_all(&server, &alice_token).await, record),
+        "a dossier never lists a decision-record"
+    );
     let (code, msg) = refusal(
-        put_dossier(
+        rule(
             &server,
-            &alice_token,
-            json!({"item_id": record, "group_id": t, "dossier": dossier(evidence)}),
+            Some(&hana_token),
+            json!({"item_id": record, "group_id": t, "choice": "path-a"}),
         )
         .await,
     );
     assert_eq!(code, ErrorCode::INVALID_PARAMS, "a decision-record: {msg}");
+    assert!(msg.contains("not a docket item"), "{msg}");
     assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
-    assert_eq!(count_labelled(&pool, "ruling-dossier").await, 0);
 
     // The dossier: allowed on the decision-only claim, no label added.
     let filed = tool_json(
