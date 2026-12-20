@@ -135,10 +135,28 @@ type Outcomes = Vec<(Uuid, String)>;
 /// `agent` shares `claims` with `team` on the application role, stamped as
 /// itself.
 async fn share(pool: &PgPool, agent: Uuid, claims: &[Uuid], team: Uuid) -> Outcomes {
+    share_stamped(pool, agent, claims, team, None).await
+}
+
+/// As `share`, but with the session's readable and writable group GUCs set
+/// to `gucs` when given (a self-stamping session), rather than resolved from
+/// the agent's live memberships.
+async fn share_stamped(
+    pool: &PgPool,
+    agent: Uuid,
+    claims: &[Uuid],
+    team: Uuid,
+    gucs: Option<(String, String)>,
+) -> Outcomes {
     let p = pool.clone();
     let claims = claims.to_vec();
     fixture::as_role(pool, "epigraph_app", |mut conn| async move {
-        stamp(&mut conn, &p, agent).await;
+        match gucs {
+            None => stamp(&mut conn, &p, agent).await,
+            Some((groups, writable)) => {
+                set_gucs(&mut conn, &groups, &writable, &agent.to_string()).await
+            }
+        }
         let out: Outcomes = sqlx::query_as(
             "SELECT claim_id, outcome \
                FROM public.epigraph_share_claims_with_team($1, $2, 'share the draft')",
@@ -201,7 +219,9 @@ async fn a_non_writer_author_is_refused_share_of_its_own_claim(pool: PgPool) {
 
 /// Controls on the same fixture shape: the home group's ADMIN still shares a
 /// claim another agent wrote (unchanged), and a refusal of one id refuses the
-/// whole call (all or nothing), so the admitted id does not move either.
+/// whole call (all or nothing): in a call that mixes a claim the admin may
+/// share with a refused one, the shareable claim is classified `share` and
+/// does not move either.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_home_admin_still_shares_and_a_refusal_moves_nothing(pool: PgPool) {
     let (a, home) = principal_with_home(&pool, "home-admin", "admin").await;
@@ -213,18 +233,46 @@ async fn the_home_admin_still_shares_and_a_refusal_moves_nothing(pool: PgPool) {
         vec![(theirs, "shared".to_string())]
     );
 
-    let (r, r_home) = principal_with_home(&pool, "home-reader", "reader").await;
-    let r_team = team_with_writer(&pool, r).await;
-    let mine = fixture::seed_group_claim(&pool, r, r_home, "R's draft").await;
-    let public = fixture::seed_public_claim(&pool, r, "R's public claim").await;
-    let out = share(&pool, r, &[mine, public], r_team).await;
+    let held = fixture::seed_group_claim(&pool, x, home, "X's second draft in A's home").await;
+    let public = fixture::seed_public_claim(&pool, x, "X's public claim").await;
+    let out = share(&pool, a, &[held, public], team).await;
     let mut want = vec![
-        (mine, "refused_not_writer".to_string()),
+        (held, "share".to_string()),
         (public, "refused_not_private".to_string()),
     ];
     want.sort();
     assert_eq!(out, want);
-    assert_eq!(owner_of(&pool, mine).await, ("group".to_string(), r_home));
+    assert_eq!(
+        owner_of(&pool, held).await,
+        ("group".to_string(), home),
+        "the shareable claim stays in the home group when the call is refused"
+    );
+}
+
+/// The "live" in "live writer": W's writer row in its home group H is
+/// revoked. A session that still stamps H as readable (the group GUCs are
+/// self-settable) can read the claim, so the refusal rests on the membership
+/// being live, not on readability: it is `refused_not_writer`, and nothing
+/// moves.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revoked_home_writer_is_refused_share(pool: PgPool) {
+    let (w, home) = principal_with_home(&pool, "revoked-writer", "writer").await;
+    let (x, _) = fixture::seed_agent_with_group(&pool, "other-writer").await;
+    let team = team_with_writer(&pool, w).await;
+    let theirs = fixture::seed_group_claim(&pool, x, home, "X's draft in W's home").await;
+    sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(home)
+    .bind(w)
+    .execute(&pool)
+    .await
+    .expect("revoke W's home writer row");
+
+    let gucs = (csv(&[home, team]), csv(&[team]));
+    let out = share_stamped(&pool, w, &[theirs], team, Some(gucs)).await;
+    assert_eq!(out, vec![(theirs, "refused_not_writer".to_string())]);
+    assert_eq!(owner_of(&pool, theirs).await, ("group".to_string(), home));
 }
 
 /// Unchanged by 430: an operated agent is refused `refused_not_human` on a
@@ -531,12 +579,23 @@ async fn the_430_undo_returns_the_catalog_below_430(pool: PgPool) {
 }
 
 /// The undo refuses (55000, nothing changed) when a later re-statement
-/// replaced a 430 body, rather than reverting it blind.
+/// replaced 430's share body, rather than reverting it blind.
 #[sqlx::test(migrations = false)]
-async fn the_430_undo_refuses_over_a_foreign_body(pool: PgPool) {
-    migrate(&pool, &up_to(430)).await;
-    forge(&pool, SHARE).await;
-    let before = (body_md5(&pool, SHARE).await, body_md5(&pool, REOWN).await);
+async fn the_430_undo_refuses_over_a_foreign_share_body(pool: PgPool) {
+    the_430_undo_refuses_over_a_foreign_body(&pool, SHARE).await;
+}
+
+/// The same for 430's reown body: the undo runs before the unguarded
+/// 253-undo, so a blind revert would discard a later reown re-statement.
+#[sqlx::test(migrations = false)]
+async fn the_430_undo_refuses_over_a_foreign_reown_body(pool: PgPool) {
+    the_430_undo_refuses_over_a_foreign_body(&pool, REOWN).await;
+}
+
+async fn the_430_undo_refuses_over_a_foreign_body(pool: &PgPool, forged: &str) {
+    migrate(pool, &up_to(430)).await;
+    forge(pool, forged).await;
+    let before = (body_md5(pool, SHARE).await, body_md5(pool, REOWN).await);
     // On a dedicated connection: the refused runbook leaves its explicit
     // transaction aborted there, and the ROLLBACK closes it.
     let mut conn = pool.acquire().await.expect("acquire");
@@ -551,7 +610,7 @@ async fn the_430_undo_refuses_over_a_foreign_body(pool: PgPool) {
     drop(conn);
     assert_eq!(code(&err), "55000", "{err:?}");
     assert_eq!(
-        (body_md5(&pool, SHARE).await, body_md5(&pool, REOWN).await),
+        (body_md5(pool, SHARE).await, body_md5(pool, REOWN).await),
         before,
         "nothing was changed"
     );
