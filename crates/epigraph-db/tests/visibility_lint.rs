@@ -4279,13 +4279,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     // `WITH CHECK` against the connection's stamp, not an in-query predicate.
     // SQL unchanged in every one.
     (
-        "claim_version.rs",
-        "create",
-        "INSERT INTO `claim_versions` (RLS, FORCEd). Widened so HTTP supersede records the \
-         version inside its viewer-stamped transaction under a SAVEPOINT; on the raw pool the \
-         unstamped INSERT was refused on every configuration and the 201 went out with no row.",
-    ),
-    (
         "behavioral_execution.rs",
         "create",
         "INSERT INTO `behavioral_executions`, whose row takes its workflow's tenancy at INSERT \

@@ -447,59 +447,10 @@ pub async fn supersede_claim(
     let now = Utc::now();
     let new_claim_id = ClaimId::from_uuid(new_uuid);
 
-    // 8. Record version history for the new claim, on the same transaction and
-    //    under a SAVEPOINT. Supplementary: a failure is logged and rolled back
-    //    to the savepoint, and the supersession still commits. The savepoint is
-    //    what makes "supplementary" true inside a transaction; unsavepointed, a
-    //    refused INSERT would abort the transaction and PostgreSQL would answer
-    //    the COMMIT with a silent ROLLBACK. It used to run on the raw pool after
-    //    the commit, where `claim_versions`' row security refused it on config A
-    //    and the 201 went out with no version row.
-    #[cfg(feature = "db")]
-    {
-        use epigraph_db::repos::claim_version::ClaimVersionRow;
-        use epigraph_db::ClaimVersionRepository;
-        use sqlx::Acquire as _;
-
-        // BOTH statements under the savepoint, the read included: a failed
-        // statement aborts the enclosing transaction whether it read or wrote.
-        let mut sp = tx.begin().await.map_err(|e| ApiError::DatabaseError {
-            message: format!("Failed to open a savepoint: {e}"),
-        })?;
-        let recorded = match ClaimVersionRepository::latest_version_number(
-            &mut *sp, &viewer, claim_id,
-        )
-        .await
-        {
-            Ok(latest) => {
-                // The version was created by the agent that performed the
-                // act, not by the author the replacement inherits (backlog
-                // 1a54283d, ruling R-85).
-                let version_row = ClaimVersionRow {
-                    id: uuid::Uuid::new_v4(),
-                    claim_id: new_uuid,
-                    version_number: latest + 1,
-                    content: request.content.clone(),
-                    truth_value: request.truth_value,
-                    created_by: Some(acting_agent),
-                    created_at: now,
-                };
-                ClaimVersionRepository::create(&mut *sp, &version_row).await
-            }
-            Err(e) => Err(e),
-        };
-        match recorded {
-            Ok(_) => sp.commit().await.map_err(|e| ApiError::DatabaseError {
-                message: format!("Failed to release the savepoint: {e}"),
-            })?,
-            Err(e) => {
-                tracing::warn!("Failed to record claim version: {e}");
-                sp.rollback().await.map_err(|e| ApiError::DatabaseError {
-                    message: format!("Failed to roll back the savepoint: {e}"),
-                })?;
-            }
-        }
-    }
+    // 8. No version row: `claim_versions` is frozen history (migration 433;
+    //    the application role holds no INSERT and a trigger refuses CVF01).
+    //    The record of who performed the act is the `AUTHORED` edge onto the
+    //    successor, written above from `SupersedeActor`, on every transport.
 
     // The administrative cascade's trigger, and its administrative session,
     // acquired BEFORE the act commits. With none (not configured, or not
