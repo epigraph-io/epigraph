@@ -37,12 +37,13 @@ pub async fn supersede_claim(
     // The act's edges are attested at INSERT with the server's key (backlog
     // `dae795f8`), resolved before the act's transaction opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, caller, _, borrowed) = begin_claim_act(
+    let (mut tx, actor, caller, borrowed) = begin_claim_act(
         server,
         viewer,
         auth,
         old,
         None,
+        epigraph_db::Control::Writer,
         "supersede_claim",
         "supersede",
     )
@@ -410,68 +411,74 @@ pub struct BorrowedStamp {
 }
 
 /// The gate read, the authority decision and the stamped transaction a claim
-/// act (`supersede_claim`, `mark_duplicate`) runs on. Returns that transaction,
-/// the principal it is stamped as, the CALLER's write identity (the agent
-/// that called; it differs from the stamp only on the `claims:admin` borrow of
-/// this server's agent, step 3 below), the operator-link admission, and, on
-/// that borrow only, the [`BorrowedStamp`].
+/// act (`supersede_claim`, `mark_duplicate`, `unmark_duplicate`,
+/// `retract_claim`) runs on. Returns that transaction, the principal it is
+/// stamped as, the CALLER's write identity (the agent that called; it differs
+/// from the stamp only on the `claims:admin` borrow of this server's agent,
+/// step 3 below), and, on that borrow only, the [`BorrowedStamp`].
 ///
-/// # Authenticated callers (batch OA1, operator decision D1)
-///
-/// The scope is `claims:write` (`scope_map`); this is the per-claim rule.
+/// One rule on both transports (ownership P1, "teams own, writers get
+/// credit"): a claim is controlled by its OWNER GROUP, and the caller is
+/// admitted by its live membership there, never by authorship, an operator
+/// link or a delegation.
 ///
 /// 1. `claim` (and `canonical`, the dedup's target) are read through the
-///    CALLER's viewer on a transaction stamped with that viewer. A claim it
-///    cannot read is `claim <id> not found`, the same text a missing id gets,
-///    so nothing here is an existence oracle. Both are read before either is
-///    judged, so a refusal never concerns a claim the caller cannot see.
-/// 2. [`epigraph_auth::claim_act::claim_act_arm`] (shared with HTTP): a
-///    `claims:admin` holder, or a caller whose viewer WRITES the claim's owning
-///    group (its author or not). Authorship alone admits nothing, and no
-///    transport-specific arm is added here. Otherwise the named refusal
-///    [`crate::errors::claim_not_writer`]. The same rule is then applied to
-///    `canonical`: brief (a) asks write authority over the target claim(s),
-///    and the cascade that follows re-points OTHER writers' edges and BBAs
-///    onto the canonical with administrative authority, so a `claims:write`
-///    caller may only choose a canonical it could write itself.
-/// 3. THE STAMP. Every non-admin act runs on the caller's own stamped
-///    transaction, the one step 1 read on (D1: "the act keeps the CALLER's
-///    authority"), so the authority read and the write see the same state,
-///    and the cascade deferral is attributed to the caller. A `claims:admin`
-///    caller that writes the owning group does the same. Only a `claims:admin`
-///    caller on a claim it does NOT write acts on a transaction stamped from
-///    this server's own agent: that is how the tool worked before batch OA1,
-///    when `claims:admin` was its scope. No other admission may borrow the
-///    server agent's stamp, because that would hand a `claims:write` caller
-///    the server agent's write authority over the group; the borrow is
-///    granted only by `EpiGraphMcpFull::admin_borrowed_server_identity`, which
-///    re-checks `claims:admin` on the token AND a live `claims:admin` grant on
-///    the token's client record (migration 111's `ADM02` predicate). Either way the database decides the write: a
-///    stamp that cannot write the row is refused and nothing commits. On the
-///    borrow, `supersede_claim` answers that refusal with
-///    [`BORROW_SERVER_CANNOT_WRITE_GROUP`] ([`borrowed_supersede_refusal`]).
-///    The borrow lends the server agent's ROW-LEVEL reach only: the borrowed
-///    transaction names the caller ([`epigraph_db::stamp_borrow_actor`]), and
-///    once the operator binding is armed the claims trigger binds THAT agent
-///    in place of the stamp (migration 389, backlog 199f9c76): a caller bound
-///    to no human is refused `OPL01`, and one whose human does not write the
-///    owning group `OPL02`, however the server agent is bound.
+///    CALLER's viewer on a transaction stamped with the caller's write
+///    identity. A claim it cannot read is `claim <id> not found`, the same
+///    text a missing id gets, so nothing here is an existence oracle. Both are
+///    read before either is judged, so a refusal never concerns a claim the
+///    caller cannot see.
+/// 2. [`crate::tools::claims::require_owner_or_admin`] on that transaction:
+///    the caller must hold `need` in the claim's owning group (a writer for
+///    supersede, dedup and un-mark; an ADMIN for a retraction, which retires
+///    the claim), answered by `GroupMembershipRepository::
+///    owner_group_control_conn` on the live membership; or, over HTTP, hold
+///    `claims:admin`. Otherwise the named refusal
+///    [`crate::errors::claim_not_writer`] (or
+///    [`crate::errors::claim_not_admin`] for a writer asked for an admin
+///    act). The same rule, at WRITER, is then applied to `canonical`: the
+///    cascade that follows re-points OTHER writers' edges and BBAs onto the
+///    canonical with administrative authority, so a caller may only choose a
+///    canonical it could write itself.
+/// 3. THE STAMP. Every act a membership admitted runs on the caller's own
+///    stamped transaction, the one step 2 read on (D1: "the act keeps the
+///    CALLER's authority"), so the authority read and the write see the same
+///    state, and the cascade deferral is attributed to the caller. A
+///    `claims:admin` caller that writes the owning group does the same. Only a
+///    `claims:admin` caller on a claim it does NOT write acts on a transaction
+///    stamped from this server's own agent: that is how the tool worked
+///    before batch OA1, when `claims:admin` was its scope. No other admission
+///    may borrow the server agent's stamp, because that would hand a
+///    `claims:write` caller the server agent's write authority over the group;
+///    the borrow is granted only by
+///    `EpiGraphMcpFull::admin_borrowed_server_identity`, which re-checks
+///    `claims:admin` on the token AND a live `claims:admin` grant on the
+///    token's client record (migration 111's `ADM02` predicate). Either way
+///    the database decides the write: a stamp that cannot write the row is
+///    refused and nothing commits. On the borrow, `supersede_claim` answers
+///    that refusal with [`BORROW_SERVER_CANNOT_WRITE_GROUP`]
+///    ([`borrowed_supersede_refusal`]). The borrow lends the server agent's
+///    ROW-LEVEL reach only: the borrowed transaction names the caller
+///    ([`epigraph_db::stamp_borrow_actor`]), and once the operator binding is
+///    armed the claims trigger binds THAT agent in place of the stamp
+///    (migration 389, backlog 199f9c76): a caller bound to no human is refused
+///    `OPL01`, and one whose human does not write the owning group `OPL02`,
+///    however the server agent is bound.
 ///
-/// The caller's own stamp is its WRITE IDENTITY (batch H-b, D1):
-/// `EpiGraphMcpFull::write_identity(auth, viewer)`, which also refuses a
-/// principal-less caller the listener did not opt in to writes (batch HTTP-id)
-/// and a viewer whose principal is not the token's.
-///
-/// # stdio (no `AuthContext`)
-///
-/// The write identity's stdio answer (the server agent), the read through
-/// `viewer`, and `require_owner_or_admin`'s stdio arms.
+/// The caller's stamp is its WRITE IDENTITY (batch H-b, D1):
+/// `EpiGraphMcpFull::write_identity(auth, viewer)`: the caller's own agent
+/// over HTTP (refused for a principal-less caller the listener did not opt in
+/// to writes, and for a viewer whose principal is not the token's), this
+/// server's own agent on stdio, which is then admitted by ITS membership of
+/// the owning group like any other caller.
+#[allow(clippy::too_many_arguments)]
 async fn begin_claim_act<'p>(
     server: &'p EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     auth: Option<&epigraph_auth::AuthContext>,
     claim: uuid::Uuid,
     canonical: Option<uuid::Uuid>,
+    need: epigraph_db::Control,
     tool: &'static str,
     action: &str,
 ) -> Result<
@@ -479,41 +486,16 @@ async fn begin_claim_act<'p>(
         epigraph_db::ScopedTx<'p>,
         uuid::Uuid,
         uuid::Uuid,
-        Option<LinkAdmission>,
         Option<BorrowedStamp>,
     ),
     McpError,
 > {
+    use crate::tools::claims::{require_owner_or_admin, ControlAsk, OwnershipGrant};
     let not_found = |id: uuid::Uuid| invalid_params(format!("claim {id} not found"));
 
-    // The write identity (batch H-b, D1): the caller's own agent over HTTP,
-    // refused for a principal-less caller without write scopes; the server's
-    // own agent on stdio.
     let caller = server.write_identity(auth, viewer).await?;
-
-    let Some(token) = auth else {
-        let mut tx = crate::claim_helper::begin_author_stamped_tx(server, caller, tool).await?;
-        let (claim_author, _) = ClaimRepository::write_target_of(&mut *tx, viewer, claim)
-            .await
-            .map_err(internal_error)?
-            .ok_or_else(|| not_found(claim))?;
-        let grant = crate::tools::claims::require_owner_or_admin(
-            server,
-            &mut tx,
-            auth,
-            caller,
-            claim_author,
-        )
-        .await?;
-        let link = grant.is_link().then_some(LinkAdmission {
-            caller,
-            author: claim_author,
-        });
-        return Ok((tx, caller.agent_id(), caller.agent_id(), link, None));
-    };
-
     let mut caller_tx = crate::claim_helper::begin_author_stamped_tx(server, caller, tool).await?;
-    let (author, owner_group) = ClaimRepository::write_target_of(&mut *caller_tx, viewer, claim)
+    let (_, owner_group) = ClaimRepository::write_target_of(&mut *caller_tx, viewer, claim)
         .await
         .map_err(internal_error)?
         .ok_or_else(|| not_found(claim))?;
@@ -523,53 +505,54 @@ async fn begin_claim_act<'p>(
             ClaimRepository::write_target_of(&mut *caller_tx, viewer, other)
                 .await
                 .map_err(internal_error)?
-                .ok_or_else(|| not_found(other))?,
+                .ok_or_else(|| not_found(other))?
+                .1,
         )),
         None => None,
     };
 
-    let target = epigraph_auth::claim_act::ClaimActTarget {
-        author,
-        owner_group,
-    };
-    let Some(arm) = epigraph_auth::claim_act::claim_act_arm(
-        token,
-        viewer.principal(),
-        viewer.writable_groups(),
-        target,
-    ) else {
-        return Err(crate::errors::claim_not_writer(claim, action));
-    };
-    if let Some((other, (other_author, other_group))) = canonical_target {
-        let other_target = epigraph_auth::claim_act::ClaimActTarget {
-            author: other_author,
-            owner_group: other_group,
-        };
-        if epigraph_auth::claim_act::claim_act_arm(
-            token,
-            viewer.principal(),
-            viewer.writable_groups(),
-            other_target,
+    let grant = require_owner_or_admin(
+        &mut caller_tx,
+        auth,
+        caller,
+        ControlAsk {
+            claim,
+            owner_group,
+            verb: epigraph_db::ControlVerb::Content,
+            need,
+            action,
+        },
+    )
+    .await?;
+    if let Some((other, other_group)) = canonical_target {
+        require_owner_or_admin(
+            &mut caller_tx,
+            auth,
+            caller,
+            ControlAsk {
+                claim: other,
+                owner_group: other_group,
+                verb: epigraph_db::ControlVerb::Content,
+                need: epigraph_db::Control::Writer,
+                action: "mark a duplicate onto",
+            },
         )
-        .is_none()
-        {
-            return Err(crate::errors::claim_not_writer(
-                other,
-                "mark a duplicate onto",
-            ));
-        }
+        .await?;
     }
-    tracing::info!(tool, claim = %claim, arm = arm.as_str(), "claim act admitted");
+    tracing::info!(tool, claim = %claim, grant = ?grant, "claim act admitted");
 
-    if viewer.writable_groups().contains(&owner_group) {
-        return Ok((caller_tx, caller.agent_id(), caller.agent_id(), None, None));
+    if matches!(grant, OwnershipGrant::OwnerGroup(_))
+        || viewer.writable_groups().contains(&owner_group)
+    {
+        return Ok((caller_tx, caller.agent_id(), caller.agent_id(), None));
     }
-    if arm != epigraph_auth::claim_act::ClaimActArm::Admin {
-        // Not reachable through `claim_act_arm` (a non-admin arm requires the
-        // owning group in a Scoped viewer's writable set). Refused rather than falling through to the server
-        // agent's stamp below, which only `claims:admin` may borrow.
+    let Some(token) = auth else {
+        // Not reachable: `require_owner_or_admin` admits a caller without a
+        // membership only through an HTTP token's `claims:admin`. Refused
+        // rather than falling through to the server agent's stamp below,
+        // which only `claims:admin` may borrow.
         return Err(crate::errors::claim_not_writer(claim, action));
-    }
+    };
     // The borrow re-checks the token's client record (111's ADM02 predicate)
     // on the caller's own transaction, then that transaction is rolled back:
     // it read, and wrote nothing.
@@ -593,50 +576,8 @@ async fn begin_claim_act<'p>(
         tx,
         server_agent.agent_id(),
         caller.agent_id(),
-        None,
         Some(BorrowedStamp { owner_group }),
     ))
-}
-
-/// A claim act admitted through an operator link (`OwnershipGrant::is_link`):
-/// the caller and the claim author it was admitted over. Returned by
-/// [`begin_claim_act`] so an act that commits on ANOTHER transaction than the
-/// gate's (the un-mark, on the administrative connection) can decide the
-/// admission again there, under the link lock ([`LinkRecheck`]). An act that
-/// commits on the transaction `begin_claim_act` returns needs nothing more:
-/// the gate already read the link on it, under the lock.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LinkAdmission {
-    caller: crate::write_identity::WriteIdentity,
-    author: uuid::Uuid,
-}
-
-/// [`LinkAdmission`] decided again on the un-mark's own (administrative)
-/// transaction, before its act: `require_owner_or_admin` on that transaction,
-/// whose link arms take the link lock (backlog 9a5bc055). The un-mark's gate
-/// ran on the caller's transaction and rolled it back, which released the lock;
-/// without this a link retire committed between that gate and the un-mark's
-/// commit did not stop the un-mark.
-struct LinkRecheck<'a> {
-    server: &'a EpiGraphMcpFull,
-    auth: Option<&'a epigraph_auth::AuthContext>,
-    link: LinkAdmission,
-}
-
-#[async_trait::async_trait]
-impl admin_cascade::UnmarkPrecondition for LinkRecheck<'_> {
-    async fn check(&self, tx: &mut sqlx::PgConnection) -> Result<(), String> {
-        crate::tools::claims::require_owner_or_admin(
-            self.server,
-            tx,
-            self.auth,
-            self.link.caller,
-            self.link.author,
-        )
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("{}; nothing was changed", e.message))
-    }
 }
 
 pub async fn mark_duplicate(
@@ -672,7 +613,11 @@ pub async fn mark_duplicate(
 ///    write authority (the act writes nothing on it); the act refuses it
 ///    unless it is current and public or written by the stamp (FA04).
 /// 2. The retracted claim's gate, authority and stamp are
-///    [`begin_claim_act`]'s, as for `supersede_claim`.
+///    [`begin_claim_act`]'s, at ADMIN: a retraction retires the claim, so it
+///    needs an admin of the claim's owning group (or `claims:admin`, through
+///    the audited borrow); a writer there is refused
+///    [`crate::errors::claim_not_admin`]. The HTTP twin keeps its own rule
+///    for now.
 /// 3. The act, then the cascade (cause `retraction`): deferred with the act
 ///    when this server holds no maintenance connection, applied on it
 ///    otherwise, and filtered to the caller.
@@ -708,12 +653,15 @@ pub async fn retract_claim(
     }
 
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, _, _, _) = begin_claim_act(
+    // A retraction RETIRES the claim: it needs an ADMIN of the owning group
+    // (or `claims:admin`), not a writer (ownership P1).
+    let (mut tx, actor, _, _) = begin_claim_act(
         server,
         viewer,
         auth,
         claim,
         None,
+        epigraph_db::Control::Admin,
         "retract_claim",
         "retract",
     )
@@ -805,10 +753,8 @@ fn retract_refusal(claim: uuid::Uuid, e: epigraph_db::DbError) -> McpError {
 /// and nothing else: the caller's authority over both claims, read through
 /// the caller ([`begin_claim_act`]). The transaction it opens is rolled back.
 /// Returns the principal the act would be stamped as (the caller, or this
-/// server's agent on a `claims:admin` borrow) and, for a grant through an
-/// operator link, the [`LinkAdmission`] to decide again on the transaction
-/// that commits. [`mark_duplicates_onto`] asks it for every duplicate before
-/// it opens its one transaction.
+/// server's agent on a `claims:admin` borrow). [`mark_duplicates_onto`] asks
+/// it for every duplicate before it opens its one transaction.
 async fn mark_duplicate_preflight(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -816,19 +762,20 @@ async fn mark_duplicate_preflight(
     dup: uuid::Uuid,
     canon: uuid::Uuid,
     tool: &'static str,
-) -> Result<(uuid::Uuid, Option<LinkAdmission>), McpError> {
-    let (tx, actor, _, link, _) = begin_claim_act(
+) -> Result<uuid::Uuid, McpError> {
+    let (tx, actor, _, _) = begin_claim_act(
         server,
         viewer,
         auth,
         dup,
         Some(canon),
+        epigraph_db::Control::Writer,
         tool,
         "mark as a duplicate",
     )
     .await?;
     drop(tx);
-    Ok((actor, link))
+    Ok(actor)
 }
 
 /// Several dedup acts onto ONE canonical, all or nothing
@@ -877,11 +824,8 @@ pub(crate) async fn mark_duplicates_onto(
 
     // 1. Every gate, before anything is written; each names its stamp.
     let mut stamp: Option<uuid::Uuid> = None;
-    let mut links: Vec<LinkAdmission> = Vec::new();
     for dup in dups {
-        let (actor, link) =
-            mark_duplicate_preflight(server, viewer, auth, *dup, canon, tool).await?;
-        links.extend(link);
+        let actor = mark_duplicate_preflight(server, viewer, auth, *dup, canon, tool).await?;
         match stamp {
             None => stamp = Some(actor),
             Some(s) if s == actor => {}
@@ -900,12 +844,13 @@ pub(crate) async fn mark_duplicates_onto(
     // 2. The one transaction. The identity edges are attested at INSERT with
     // the server's key (backlog `dae795f8`), resolved before it opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, _, _, _) = begin_claim_act(
+    let (mut tx, actor, _, _) = begin_claim_act(
         server,
         viewer,
         auth,
         first,
         Some(canon),
+        epigraph_db::Control::Writer,
         tool,
         "mark as a duplicate",
     )
@@ -915,21 +860,6 @@ pub(crate) async fn mark_duplicates_onto(
             "{tool}: the write identity for claim {first} changed while the call ran (a \
              membership change); nothing was written. Retry."
         )));
-    }
-    // Every grant the gates made through an operator link is decided again
-    // HERE, on the transaction that commits the marks, whose link arms take
-    // the link lock (backlog 9a5bc055): each gate ran on its own transaction
-    // and rolled it back, which released the lock, so a link retired since
-    // then must still refuse the batch before anything is written.
-    for link in &links {
-        crate::tools::claims::require_owner_or_admin(
-            server,
-            &mut tx,
-            auth,
-            link.caller,
-            link.author,
-        )
-        .await?;
     }
     let n = dups.len();
     let rolled_back = |e: epigraph_db::DbError| dedup_rollback_error(n, e);
@@ -1043,12 +973,13 @@ pub(crate) async fn mark_duplicate_pair(
     // The identity edge is attested at INSERT with the server's key (backlog
     // `dae795f8`), resolved before the act's transaction opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, _, _, _) = begin_claim_act(
+    let (mut tx, actor, _, _) = begin_claim_act(
         server,
         viewer,
         auth,
         dup,
         Some(canon),
+        epigraph_db::Control::Writer,
         tool,
         "mark as a duplicate",
     )
@@ -1150,9 +1081,6 @@ pub(crate) struct UnmarkGate {
     author: uuid::Uuid,
     content: String,
     actor: uuid::Uuid,
-    /// Set when the gate admitted the caller through an operator link: the
-    /// un-mark decides it again on its own transaction ([`LinkRecheck`]).
-    link: Option<LinkAdmission>,
 }
 
 /// Every check `unmark_duplicate` makes before it writes, and nothing else:
@@ -1216,12 +1144,13 @@ pub(crate) async fn unmark_gate(
              written"
         )));
     }
-    let (mut tx, actor, _, link, _) = begin_claim_act(
+    let (mut tx, actor, _, _) = begin_claim_act(
         server,
         viewer,
         auth,
         dup,
         Some(canonical),
+        epigraph_db::Control::Writer,
         "unmark_duplicate",
         "un-mark as a duplicate",
     )
@@ -1243,12 +1172,13 @@ pub(crate) async fn unmark_gate(
     // The same gate over each claim that replaced the canonical: the reversal
     // moves the duplicate's rows off it as off the canonical.
     for replacement in chain.iter().flat_map(|c| c.iter().skip(1)) {
-        let (mut tx, _, _, _, _) = begin_claim_act(
+        let (mut tx, _, _, _) = begin_claim_act(
             server,
             viewer,
             auth,
             dup,
             Some(*replacement),
+            epigraph_db::Control::Writer,
             "unmark_duplicate",
             "un-mark as a duplicate",
         )
@@ -1274,7 +1204,6 @@ pub(crate) async fn unmark_gate(
         author,
         content,
         actor,
-        link,
     })
 }
 
@@ -1312,7 +1241,6 @@ pub(crate) async fn unmark_duplicate_expecting(
         author,
         content,
         actor,
-        link,
     } = unmark_gate(server, viewer, auth, dup, expected).await?;
     let chain =
         chain.map_err(|why| invalid_params(format!("claim {dup} {why}; nothing was written")))?;
@@ -1331,7 +1259,6 @@ pub(crate) async fn unmark_duplicate_expecting(
         dup,
         Some(canonical),
     );
-    let recheck = link.map(|link| LinkRecheck { server, auth, link });
     let (conn, admin_viewer) = session.split();
     let (outcome, belief_cascade) = admin_cascade::apply_unmark_checked(
         conn,
@@ -1341,9 +1268,7 @@ pub(crate) async fn unmark_duplicate_expecting(
         dup,
         canonical,
         Some(&chain),
-        recheck
-            .as_ref()
-            .map(|r| r as &dyn admin_cascade::UnmarkPrecondition),
+        None,
     )
     .await
     .map_err(unmark_refusal)?;

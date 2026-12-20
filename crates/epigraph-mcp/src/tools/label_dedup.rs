@@ -82,17 +82,19 @@
 //! public claims included, and the engine has no notion of an owner. So:
 //!
 //! * every member of a cluster unit (the survivor included, written or not),
-//!   and every target of any other unit, must be the write identity's own:
-//!   its author, an agent of the author's operator, or (HTTP) a
-//!   `claims:admin` caller. A server with no declared signer cannot decide
-//!   that for another agent's claim, and undecided is not owned
-//!   (`CROSS_OWNER_MEMBER` for a member, `TARGET_NOT_OWNED` for a target);
+//!   and every target of any other unit, must be controlled by the write
+//!   identity: a live writer of the claim's OWNER GROUP (content for a
+//!   member, labels for a target, so migration 392's operator-team label
+//!   grant counts for a target), or (HTTP) a `claims:admin` caller
+//!   (`CROSS_OWNER_MEMBER` for a member, `TARGET_NOT_OWNED` for a target).
+//!   Authorship, an operator link or a delegation admits nothing;
 //! * a cluster whose members have more than ONE owner is never marked,
 //!   WHATEVER the caller's grant, however it was joined (a shared id, or one
 //!   owner's revision label naming another's claim): it fails
 //!   `CROSS_OWNER_MEMBER` and is listed in `review` for a human
-//!   ([`cross_owner`]; a claim's owner is its author's operator, else the
-//!   author);
+//!   ([`cross_owner`]; a claim's owner is its owner group, so two authors'
+//!   claims in one group are one owner and one author's claims in two groups
+//!   are two);
 //! * a mark is the caller's own act, so a `claims:admin` caller still cannot
 //!   mark inside a group it cannot write.
 //!
@@ -124,7 +126,7 @@ use uuid::Uuid;
 use crate::caller_authority::CallerAuthority;
 use crate::errors::{db_caller_error, internal_error, McpError};
 use crate::server::EpiGraphMcpFull;
-use crate::tools::claims::OwnershipGrant;
+use crate::tools::claims::{ControlAsk, OwnershipGrant};
 use crate::types::{
     ApplyLabelDedupParams, LabelDedupIndexViewParams, PlanLabelDedupParams, ProbeLabelDedupParams,
     RevertLabelDedupParams,
@@ -677,7 +679,6 @@ async fn read_family(
     let mut read = scoped.read_as(viewer).await.map_err(db_caller_error)?;
     let snapshot_at = Utc::now();
     let mut out = Vec::with_capacity(specs.len());
-    let mut owners = OwnerCache::default();
     let mut foreign = Vec::new();
     for spec in specs {
         let rows = ClaimRepository::list_all_by_labels_ordered_by_id(
@@ -702,7 +703,7 @@ async fn read_family(
             // Only the canonical's own owner's duplicates feed the plan: a
             // stranger who marked a claim onto a public member must not move
             // its dates (a far deadline would hold off its close-out).
-            if is_foreign_duplicate(&mut owners, &mut read, &d).await? {
+            if is_foreign_duplicate(&d) {
                 foreign.push(json!({"canonical": d.canonical, "id": d.id}));
                 continue;
             }
@@ -868,34 +869,30 @@ fn other_targets(unit: &WriteUnit, members: &[Uuid]) -> Vec<Uuid> {
 }
 
 /// Why the claims `ids` are not ONE owner's, or `None` when they are. A
-/// claim's owner is its author's operator, or the author itself when it has
-/// none: an operator's own claims and its agents' claims, and two agents of
-/// one operator, are one owner. Decided for EVERY caller, `claims:admin`
-/// included (A7, decision D4): label dedup never marks across owners, however
-/// the cluster was joined (a shared id or one owner's revision label); such a
-/// unit is left for a human (`review`). The ONE check behind `unit_check` and
-/// apply, read on `conn`.
+/// claim's owner is its OWNER GROUP (`claims.owner_group_id`; teams own,
+/// writers get credit): two authors' claims in one group are one owner, and
+/// one author's claims in two groups are two. Decided for EVERY caller,
+/// `claims:admin` included (A7, decision D4): label dedup never marks across
+/// owners, however the cluster was joined (a shared id or one owner's
+/// revision label); such a unit is left for a human (`review`). The ONE
+/// check behind `unit_check` and apply, read on `conn`.
 async fn cross_owner(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     ids: &[Uuid],
 ) -> Result<Option<String>, McpError> {
     let mut first: Option<(Uuid, Uuid)> = None;
-    let mut owners = OwnerCache::default();
     for id in ids {
         // An unreadable member is not a cross-owner verdict: the ownership
         // check refuses it on its own.
-        let Some((author, _)) = ClaimRepository::write_target_of(&mut *conn, viewer, *id)
+        let Some((_, owner)) = ClaimRepository::write_target_of(&mut *conn, viewer, *id)
             .await
             .map_err(db_caller_error)?
         else {
             continue;
         };
-        let owner = owners.owner_of(&mut *conn, author).await?;
         match first {
             None => first = Some((*id, owner)),
-            // The owner ids stay out of the text: an operator link is not
-            // something a reader of these claims may otherwise learn.
             Some((other, other_owner)) if other_owner != owner => {
                 return Ok(Some(format!(
                     "claims {other} and {id} have different owners; label dedup never marks \
@@ -908,73 +905,74 @@ async fn cross_owner(
     Ok(None)
 }
 
-/// A claim author's owner (its operator, else itself), read once per author.
-#[derive(Default)]
-struct OwnerCache(BTreeMap<Uuid, Uuid>);
-
-impl OwnerCache {
-    async fn owner_of(
-        &mut self,
-        conn: &mut sqlx::PgConnection,
-        author: Uuid,
-    ) -> Result<Uuid, McpError> {
-        if let Some(owner) = self.0.get(&author) {
-            return Ok(*owner);
-        }
-        let owner = epigraph_db::AgentRepository::operator_of_author(&mut *conn, author)
-            .await
-            .map_err(internal_error)?
-            .map_or(author, |o| o.operator_id);
-        self.0.insert(author, owner);
-        Ok(owner)
-    }
+/// Whether `d` is owned by another group than its canonical. The ONE owner
+/// rule behind the plan's `coverage.foreign_duplicates_ignored` and the index
+/// view's, so the two cannot drift apart: a stranger who marked a claim onto
+/// a public member must not move its dates.
+fn is_foreign_duplicate(d: &epigraph_db::MarkedDuplicateRow) -> bool {
+    d.owner_group_id != d.canonical_owner_group_id
 }
 
-/// Whether `d`'s author has another owner than its canonical's author. The
-/// ONE owner rule behind the plan's `coverage.foreign_duplicates_ignored` and
-/// the index view's, so the two cannot drift apart: a stranger who marked a
-/// claim onto a public member must not move its dates.
-async fn is_foreign_duplicate(
-    owners: &mut OwnerCache,
-    conn: &mut sqlx::PgConnection,
-    d: &epigraph_db::MarkedDuplicateRow,
-) -> Result<bool, McpError> {
-    Ok(owners.owner_of(&mut *conn, d.agent_id).await?
-        != owners.owner_of(&mut *conn, d.canonical_agent_id).await?)
-}
-
-/// Why the write identity does not own claim `id`, or `None` when it does:
-/// its author, an agent of the author's operator, or (HTTP) a `claims:admin`
-/// caller. The ONE check behind `unit_check`, apply's `CROSS_OWNER_MEMBER` /
-/// `TARGET_NOT_OWNED` and probe's downgrade, so prediction and enforcement
-/// cannot drift apart. The author is read on `conn` (apply: the unit's own
-/// stamped transaction).
-async fn member_not_owned(
-    server: &EpiGraphMcpFull,
+/// The write identity's control of claim `id` for a write of kind `verb`
+/// (`Ok` with the grant and the claim's owner group), or why it has none
+/// (`Err` with the reason): a live writer of the claim's owner group, or
+/// (HTTP) a `claims:admin` caller ([`crate::tools::claims::
+/// require_owner_or_admin`], at WRITER). The ONE check behind `unit_check`,
+/// apply's `CROSS_OWNER_MEMBER` / `TARGET_NOT_OWNED` and probe's downgrade,
+/// so prediction and enforcement cannot drift apart. Read on `conn` (apply:
+/// the unit's own stamped transaction).
+async fn claim_control(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     auth: Option<&epigraph_auth::AuthContext>,
     caller: crate::write_identity::WriteIdentity,
     id: Uuid,
-) -> Result<Option<String>, McpError> {
-    let Some((author, _group)) = ClaimRepository::write_target_of(&mut *conn, viewer, id)
+    verb: epigraph_db::ControlVerb,
+) -> Result<Result<(OwnershipGrant, Uuid), String>, McpError> {
+    let Some((_, owner_group)) = ClaimRepository::write_target_of(&mut *conn, viewer, id)
         .await
         .map_err(db_caller_error)?
     else {
-        return Ok(Some(format!("claim {id} is not readable by this identity")));
+        return Ok(Err(format!("claim {id} is not readable by this identity")));
+    };
+    let action = match verb {
+        epigraph_db::ControlVerb::Content => "mark as a duplicate",
+        epigraph_db::ControlVerb::Label => "relabel",
     };
     Ok(
-        match crate::tools::claims::require_owner_or_admin(server, &mut *conn, auth, caller, author)
-            .await
+        match crate::tools::claims::require_owner_or_admin(
+            &mut *conn,
+            auth,
+            caller,
+            ControlAsk {
+                claim: id,
+                owner_group,
+                verb,
+                need: epigraph_db::Control::Writer,
+                action,
+            },
+        )
+        .await
         {
-            Ok(OwnershipGrant::UndeclaredSigner) => Some(format!(
-                "claim {id} is authored by agent {author}; this server has no declared signer, \
-                 so whether it may act for that agent is undecided"
-            )),
-            Ok(_) => None,
-            Err(e) => Some(format!("claim {id}: {}", e.message)),
+            Ok(grant) => Ok((grant, owner_group)),
+            Err(e) => Err(format!("claim {id}: {}", e.message)),
         },
     )
+}
+
+/// Why the write identity does not control claim `id` for `verb`, or `None`
+/// when it does ([`claim_control`]).
+async fn member_not_owned(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    auth: Option<&epigraph_auth::AuthContext>,
+    caller: crate::write_identity::WriteIdentity,
+    id: Uuid,
+    verb: epigraph_db::ControlVerb,
+) -> Result<Option<String>, McpError> {
+    Ok(claim_control(conn, viewer, auth, caller, id, verb)
+        .await?
+        .err())
 }
 
 /// How [`canonical_refusal`] reads whether the canonical is still current.
@@ -1051,8 +1049,10 @@ async fn canonical_refusal(
 
 /// Predict, per write target, whether the write identity may write it: the
 /// ownership check every target takes (A4), the same non-writing gates
-/// `update_labels` runs (ownership over HTTP, the retirement-label gate, the
-/// owner group in the writer's set or the admin path). Row-security refusals
+/// `update_labels` runs (the write identity's label control of the claim's
+/// owner group, retirement labels included, and the owner group in the
+/// writer's set or the admin path). `resolved_gate` reports that gate for a
+/// write that touches a retirement label. Row-security refusals
 /// the database alone decides (an operator binding, a revoked membership raced
 /// in) are not modelled; apply reports those per unit.
 ///
@@ -1144,7 +1144,15 @@ async fn write_check(
         let unit_ids: &[Uuid] = members.get(&unit.unit).map_or(&[], Vec::as_slice);
         let mut member_checks = Vec::new();
         for id in unit_ids {
-            let why = member_not_owned(server, &mut read, viewer, auth, caller, *id).await?;
+            let why = member_not_owned(
+                &mut read,
+                viewer,
+                auth,
+                caller,
+                *id,
+                epigraph_db::ControlVerb::Content,
+            )
+            .await?;
             applies &= why.is_none();
             member_checks.push(json!({"claim_id": id, "owned": why.is_none(), "reason": why}));
         }
@@ -1184,7 +1192,7 @@ async fn write_check(
             let target = ClaimRepository::write_target_of(&mut *read, viewer, w.claim_id)
                 .await
                 .map_err(db_caller_error)?;
-            let Some((author, group)) = target else {
+            let Some((_, group)) = target else {
                 applies = false;
                 out.push(json!({
                     "unit": unit.unit, "claim_id": w.claim_id, "writable": false,
@@ -1192,44 +1200,36 @@ async fn write_check(
                 }));
                 continue;
             };
-            let mut reason: Option<String> =
-                member_not_owned(server, &mut read, viewer, auth, caller, w.claim_id)
-                    .await?
-                    .map(|why| format!("not_owner: {why}"));
-            let owned = reason.is_none();
-            let grant = CallerAuthority::of(auth)
-                .must_own(server, &mut read, caller, author)
-                .await
-                .ok()
-                .flatten();
+            // One gate for every label write, the retirement labels included
+            // (`resolved` and the profile's closed label need a WRITER, like
+            // any other label): the write identity's control of the owner
+            // group for labels.
+            let (mut reason, grant) = match claim_control(
+                &mut read,
+                viewer,
+                auth,
+                caller,
+                w.claim_id,
+                epigraph_db::ControlVerb::Label,
+            )
+            .await?
+            {
+                Ok((grant, _)) => (None, Some(grant)),
+                Err(why) => (Some(format!("not_owner: {why}")), None),
+            };
+            let owned = grant.is_some();
             let touches = w
                 .add
                 .iter()
                 .chain(&w.remove)
                 .any(|l| l == crate::tools::claims::RETIREMENT_LABEL || retirement.contains(l));
-            let (gate, retire_grant) = if touches {
-                match crate::tools::claims::require_owner_or_admin(
-                    server, &mut read, auth, caller, author,
-                )
-                .await
-                {
-                    Ok(OwnershipGrant::UndeclaredSigner) => {
-                        reason.get_or_insert_with(|| {
-                            "the retirement label needs a decided owner".to_string()
-                        });
-                        ("refused", None)
-                    }
-                    Ok(g) => ("ok", Some(g)),
-                    Err(e) => {
-                        reason.get_or_insert_with(|| format!("retirement gate: {}", e.message));
-                        ("refused", None)
-                    }
-                }
-            } else {
-                ("n/a", None)
+            let gate = match (touches, owned) {
+                (false, _) => "n/a",
+                (true, true) => "ok",
+                (true, false) => "refused",
             };
-            let admin_path =
-                crate::tools::admin_write::takes_admin_path(grant.or(retire_grant), viewer, group);
+            let admin_path = grant
+                .is_some_and(|g| crate::tools::admin_write::takes_admin_path(g, viewer, group));
             let group_writable = viewer.writable_groups().contains(&group) || admin_path;
             if !group_writable {
                 reason.get_or_insert_with(|| {
@@ -1395,7 +1395,6 @@ pub async fn apply_label_dedup(
         viewer,
         auth,
         caller,
-        retirement: retirement_labels(&prepared.profile),
         run_tag: &prepared.run_tag,
         plan_hash: &plan.plan_hash,
     };
@@ -1454,7 +1453,6 @@ struct UnitContext<'a> {
     viewer: &'a epigraph_db::visibility::Viewer,
     auth: Option<&'a epigraph_auth::AuthContext>,
     caller: crate::write_identity::WriteIdentity,
-    retirement: Vec<String>,
     run_tag: &'a str,
     plan_hash: &'a str,
 }
@@ -1527,7 +1525,16 @@ async fn apply_unit(
         });
     }
     for id in members {
-        if let Some(why) = member_not_owned(server, &mut tx, viewer, auth, caller, *id).await? {
+        if let Some(why) = member_not_owned(
+            &mut tx,
+            viewer,
+            auth,
+            caller,
+            *id,
+            epigraph_db::ControlVerb::Content,
+        )
+        .await?
+        {
             return Err(refusal(
                 codes::CROSS_OWNER_MEMBER,
                 format!(
@@ -1540,7 +1547,16 @@ async fn apply_unit(
         }
     }
     for id in other_targets(unit, members) {
-        if let Some(why) = member_not_owned(server, &mut tx, viewer, auth, caller, id).await? {
+        if let Some(why) = member_not_owned(
+            &mut tx,
+            viewer,
+            auth,
+            caller,
+            id,
+            epigraph_db::ControlVerb::Label,
+        )
+        .await?
+        {
             return Err(refusal(
                 codes::TARGET_NOT_OWNED,
                 format!(
@@ -1642,15 +1658,7 @@ async fn apply_unit(
             )
         })?;
         let out = crate::tools::claims::relabel_claim(
-            server,
-            &mut tx,
-            viewer,
-            auth,
-            caller,
-            w.claim_id,
-            &w.add,
-            &w.remove,
-            &ctx.retirement,
+            &mut tx, viewer, auth, caller, w.claim_id, &w.add, &w.remove,
         )
         .await?;
         admin_path |= out.admin_path;
@@ -1801,7 +1809,17 @@ async fn review_foreign_matches(
     for v in verdicts.iter_mut().filter(|v| skips(v)) {
         let Some(id) = v.matched_id else { continue };
         let why = match &caller {
-            Ok(c) => member_not_owned(server, &mut read, viewer, auth, *c, id).await?,
+            Ok(c) => {
+                member_not_owned(
+                    &mut read,
+                    viewer,
+                    auth,
+                    *c,
+                    id,
+                    epigraph_db::ControlVerb::Content,
+                )
+                .await?
+            }
             Err(e) => Some(format!("no write identity: {}", e.message)),
         };
         if let Some(why) = why {
@@ -1923,15 +1941,7 @@ pub async fn revert_label_dedup(
                 crate::claim_helper::begin_author_stamped_tx(server, caller, "revert_label_dedup")
                     .await?;
             crate::tools::claims::relabel_claim(
-                server,
-                &mut tx,
-                viewer,
-                auth,
-                caller,
-                w.claim_id,
-                &w.add,
-                &w.remove,
-                &[],
+                &mut tx, viewer, auth, caller, w.claim_id, &w.add, &w.remove,
             )
             .await?;
             tx.commit().await.map_err(internal_error)
@@ -2078,11 +2088,10 @@ pub async fn label_dedup_index_view(
     let truncated = dups.rows.len() > max.effective || dups.chain_truncated;
     // The plan's owner rule, after the cap (so `truncated` keeps its meaning).
     let same_owner_only = params.same_owner_only.unwrap_or(true);
-    let mut owners = OwnerCache::default();
     let mut kept = Vec::with_capacity(dups.rows.len().min(max.effective));
     let mut foreign = Vec::new();
     for d in dups.rows.iter().take(max.effective) {
-        if same_owner_only && is_foreign_duplicate(&mut owners, &mut read, d).await? {
+        if same_owner_only && is_foreign_duplicate(d) {
             foreign.push(json!({"canonical": d.canonical, "id": d.id}));
         } else {
             kept.push(d);

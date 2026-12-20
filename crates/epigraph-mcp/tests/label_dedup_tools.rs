@@ -1503,16 +1503,20 @@ async fn the_plan_hash_covers_the_profile_hash(pool: PgPool) {
 
 // ── Unit atomicity ──────────────────────────────────────────────────────────
 
-/// Over HTTP: the caller owns the survivor and one loser; a stranger owns the
-/// other loser. The cluster unit fails as a whole (the survivor gets no carry
-/// labels, the owned loser is not retired), the plan's write_check predicted
-/// the refusal, and a later unit (a close-out) still commits. A refusal after
-/// an earlier write of the unit landed is
-/// `a_row_security_refusal_mid_unit_rolls_back_the_survivor_on_stdio`.
+/// Over HTTP, on the application role: the caller's group owns the survivor
+/// and one loser; a stranger's group owns the other loser. The cluster unit
+/// fails as a whole (the survivor gets no carry labels, the owned loser is not
+/// retired), the plan's write_check predicted the refusal, and a later unit (a
+/// close-out) still commits. A refusal after an earlier write of the unit
+/// landed is `a_row_security_refusal_mid_unit_rolls_back_the_survivor_on_stdio`.
+///
+/// On the application role because the member check is a membership answer:
+/// on a superuser harness every session is privileged and controls every
+/// group, so the stranger's claim would read as owned.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_mixed_owner_cluster_goes_to_review_and_later_units_continue(pool: PgPool) {
     let bytes = profile_bytes();
-    let server = superuser_server(&pool, config(None, None, 5000)).await;
+    let (server, _, _, _) = app_role_server(&pool, config(None, None, 5000)).await;
     let (caller, auth, viewer) = seed_caller(&pool, &["claims:write"]).await;
     let caller_group = personal_group_of(&pool, caller).await;
     let (stranger, stranger_group) = fixture::seed_agent_with_group(&pool, "item-other").await;
@@ -5710,4 +5714,224 @@ async fn a_revert_label_write_the_claims_group_refuses_is_the_named_refusal(pool
         sorted(s(&[FAMILY])),
         "calibration: the own-group revert landed"
     );
+}
+
+// ── Ownership P1: a claim's owner is its OWNER GROUP ────────────────────────
+//
+// Backlog 2e2c3ec3 ("teams own, writers get credit"): label dedup's owner
+// rule (`cross_owner`, and the member check every cluster member takes)
+// compares claims' owner groups, not their authors or the authors' operators.
+// On the APPLICATION ROLE over HTTP, with human callers, unarmed and armed.
+//
+// Verified to fail on the tree before the re-key: the two-author cluster was
+// `review` with `CROSS_OWNER_MEMBER` (two unlinked authors were two owners,
+// and the caller, author of neither, owned neither member), and the
+// one-author two-group cluster applied (one author was one owner).
+
+/// A human's OAuth token over `agent`, its graph agent.
+fn human_token(agent: Uuid) -> epigraph_auth::AuthContext {
+    epigraph_auth::AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(Uuid::new_v4()),
+        client_type: epigraph_auth::ClientType::Human,
+        scopes: vec!["claims:read".into(), "claims:write".into()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+async fn arm_operator_binding(pool: &PgPool) {
+    sqlx::query("INSERT INTO operator_binding_arming DEFAULT VALUES")
+        .execute(pool)
+        .await
+        .expect("arm the operator binding");
+}
+
+/// Two claims in ONE owner group by two authors linked to no one (two
+/// humans): one owner. A third writer of the group, author of neither, plans
+/// the cluster as applicable and applies it: the loser is marked onto the
+/// survivor.
+async fn two_authors_in_one_group_are_one_owner(pool: PgPool, armed: bool) {
+    let (server, _, _, _) = app_role_server(&pool, config(None, None, 5000)).await;
+    let (adm, _) = fixture::seed_human_operator(&pool, "ldo-one-admin").await;
+    let (a, _) = fixture::seed_human_operator(&pool, "ldo-one-a").await;
+    let (b, _) = fixture::seed_human_operator(&pool, "ldo-one-b").await;
+    let (w, _) = fixture::seed_human_operator(&pool, "ldo-one-w").await;
+    let team = fixture::verb_team_group(&pool, "Synthetic dedup team", adm).await;
+    for agent in [a, b, w] {
+        fixture::verb_team_group_add(&pool, team, agent, "writer").await;
+    }
+    if armed {
+        arm_operator_binding(&pool).await;
+    }
+    let first = seed(
+        &pool,
+        a,
+        team,
+        "public",
+        PUMP_A,
+        &[FAMILY],
+        "2026-10-01T00:00:00Z",
+    )
+    .await;
+    let second = seed(
+        &pool,
+        b,
+        team,
+        "public",
+        PUMP_B,
+        &[FAMILY],
+        "2026-09-01T00:00:00Z",
+    )
+    .await;
+    let auth = human_token(w);
+    let viewer = Viewer::resolve(&pool, w).await.expect("viewer");
+    let p = plan_params_json(&profile_bytes(), ALL);
+    let plan = plan_ok(&server, &viewer, p.clone(), Some(&auth)).await;
+    let survivor: Uuid = plan["clusters"][0]["survivor"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("PREMISE: one cluster: {plan}"));
+    let loser = if survivor == first { second } else { first };
+    let unit = format!("cluster:{survivor}");
+    let check = unit_check(&plan, &unit);
+    assert_eq!(check["review"], false, "armed={armed}: one owner: {plan}");
+    assert_eq!(check["cross_owner"], Value::Null, "armed={armed}: {plan}");
+    assert_eq!(
+        check["applies"], true,
+        "armed={armed}: a writer of the group may dedup it: {plan}"
+    );
+
+    let out = apply_ok(
+        &server,
+        &viewer,
+        apply_params(&p, &plan_hash(&plan)),
+        Some(&auth),
+    )
+    .await;
+    assert_eq!(result_for(&out, &unit)["ok"], true, "armed={armed}: {out}");
+    assert!(
+        is_marked_onto(&pool, loser, survivor).await,
+        "armed={armed}: the loser is marked onto the survivor"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_authors_in_one_owner_group_are_one_owner_unarmed(pool: PgPool) {
+    two_authors_in_one_group_are_one_owner(pool, false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_authors_in_one_owner_group_are_one_owner_armed(pool: PgPool) {
+    two_authors_in_one_group_are_one_owner(pool, true).await;
+}
+
+/// One author's claims in TWO owner groups: two owners, whatever the caller
+/// (here that author, a writer of both groups). The cluster is `review`
+/// (`CROSS_OWNER_MEMBER`), nothing of it lands, and a later unit (a
+/// close-out in one of the groups) still commits: the positive control.
+async fn one_author_in_two_groups_is_two_owners(pool: PgPool, armed: bool) {
+    let (server, _, _, _) = app_role_server(&pool, config(None, None, 5000)).await;
+    let (a, _) = fixture::seed_human_operator(&pool, "ldo-two-a").await;
+    let first_team = fixture::verb_team_group(&pool, "Synthetic dedup team one", a).await;
+    let second_team = fixture::verb_team_group(&pool, "Synthetic dedup team two", a).await;
+    if armed {
+        arm_operator_binding(&pool).await;
+    }
+    let first = seed(
+        &pool,
+        a,
+        first_team,
+        "public",
+        PUMP_A,
+        &[FAMILY],
+        "2026-10-01T00:00:00Z",
+    )
+    .await;
+    let second = seed(
+        &pool,
+        a,
+        second_team,
+        "public",
+        PUMP_B,
+        &[FAMILY],
+        "2026-09-01T00:00:00Z",
+    )
+    .await;
+    let fence = seed(
+        &pool,
+        a,
+        first_team,
+        "public",
+        FENCE,
+        &[FAMILY],
+        "2026-07-01T00:00:00Z",
+    )
+    .await;
+    let before = snapshot(&pool, &[first, second]).await;
+    let auth = human_token(a);
+    let viewer = Viewer::resolve(&pool, a).await.expect("viewer");
+    let p = plan_params_json(&profile_bytes(), ALL);
+    let plan = plan_ok(&server, &viewer, p.clone(), Some(&auth)).await;
+    let survivor = plan["clusters"][0]["survivor"]
+        .as_str()
+        .unwrap_or_else(|| panic!("PREMISE: one cluster: {plan}"))
+        .to_string();
+    let unit = format!("cluster:{survivor}");
+    let check = unit_check(&plan, &unit);
+    assert_eq!(check["review"], true, "armed={armed}: two owners: {plan}");
+    assert_eq!(check["applies"], false, "armed={armed}: {plan}");
+    for m in check["members"].as_array().expect("members") {
+        assert_eq!(
+            m["owned"], true,
+            "armed={armed}: PREMISE: the author writes both groups, so only the owner \
+             rule refuses: {plan}"
+        );
+    }
+
+    let out = apply_ok(
+        &server,
+        &viewer,
+        apply_params(&p, &plan_hash(&plan)),
+        Some(&auth),
+    )
+    .await;
+    let cluster = result_for(&out, &unit);
+    assert_eq!(cluster["ok"], false, "armed={armed}: {out}");
+    assert_eq!(
+        cluster["code"], "CROSS_OWNER_MEMBER",
+        "armed={armed}: {out}"
+    );
+    assert!(in_review(&out, &unit), "armed={armed}: {out}");
+    assert_eq!(
+        snapshot(&pool, &[first, second]).await,
+        before,
+        "armed={armed}: nothing of the cluster landed"
+    );
+    assert_eq!(
+        result_for(&out, &format!("closeout:{fence}"))["ok"],
+        true,
+        "armed={armed}: POSITIVE CONTROL: the close-out commits: {out}"
+    );
+    assert!(
+        labels_of(&pool, fence)
+            .await
+            .contains(&"resolved".to_string()),
+        "armed={armed}: the close-out wrote"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_author_in_two_owner_groups_is_two_owners_unarmed(pool: PgPool) {
+    one_author_in_two_groups_is_two_owners(pool, false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_author_in_two_owner_groups_is_two_owners_armed(pool: PgPool) {
+    one_author_in_two_groups_is_two_owners(pool, true).await;
 }

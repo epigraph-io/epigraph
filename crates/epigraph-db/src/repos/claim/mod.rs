@@ -484,9 +484,14 @@ pub struct MarkedDuplicateRow {
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// The duplicate's author.
     pub agent_id: Uuid,
-    /// The canonical's author, so a caller can tell a duplicate of another
-    /// owner from one of the canonical's own.
+    /// The canonical's author.
     pub canonical_agent_id: Uuid,
+    /// The duplicate's owning group (`claims.owner_group_id`).
+    pub owner_group_id: Uuid,
+    /// The canonical's owning group, so a caller can tell a duplicate of
+    /// another owner from one of the canonical's own (claims are owned by
+    /// their owner group, not their author).
+    pub canonical_owner_group_id: Uuid,
 }
 
 /// The deepest chain [`ClaimRepository::marked_duplicates_of`] follows.
@@ -515,6 +520,8 @@ struct MarkedDuplicateWalkRow {
     created_at: Option<chrono::DateTime<chrono::Utc>>,
     agent_id: Option<Uuid>,
     canonical_agent_id: Option<Uuid>,
+    owner_group_id: Option<Uuid>,
+    canonical_owner_group_id: Option<Uuid>,
 }
 
 /// Result row for [`ClaimRepository::search_by_embedding`].
