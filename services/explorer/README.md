@@ -136,9 +136,13 @@ and served from this origin like every other asset, so the CSP stays
 
 ### Rulings Docket
 
-`/rulings` lists the docket: current claims labelled `decision`,
-`decision-needed` or `graph_conflict`, in an Open, Ruled, Moot or All tab,
-optionally narrowed to one of those labels, 25 per page with an Older link;
+`/rulings` lists the docket: current claims, not labelled `operator-ruling`
+or `decision-record`, that carry `docket`, or both `decision` and `backlog`,
+or `decision-needed` or `graph_conflict`, or have a dossier or a ruling (the
+API's definition; a `decision`-only claim is a record until a dossier or a
+ruling puts it on the docket), in an Open, Ruled, Moot or All tab,
+optionally narrowed to the items carrying `decision`, `decision-needed` or
+`graph_conflict`, 25 per page with an Older link;
 each row shows its dossier's recommended option.
 `/rulings/item/{id}` shows one item's dossier (question, background, stakes,
 the options with their consequence, effort and follow-up, the recommendation
