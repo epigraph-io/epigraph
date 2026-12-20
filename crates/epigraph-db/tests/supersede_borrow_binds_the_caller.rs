@@ -287,16 +287,27 @@ async fn a_borrow_whose_caller_is_in_scope_lands(pool: PgPool) {
 }
 
 /// With no borrow named, the trigger binds the principal exactly as 185
-/// does: on V's stamp, the act recording the unbound U as its caller lands
-/// (only the stamp is checked). This is the pre-389 behaviour every
-/// non-borrowed write keeps.
+/// does: on V's stamp, the act recording V as its caller lands (only the
+/// stamp is checked). This is the pre-389 behaviour every non-borrowed write
+/// keeps. An act claiming the unbound U as its caller with no borrow named is
+/// refused by migration 432, not by the binding: the claims trigger bound V
+/// and admitted the successor, and only the act edge from U, an agent other
+/// than the retirer the database recorded (V), is refused `AUT02`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn with_no_borrow_named_the_stamp_is_bound_as_before(pool: PgPool) {
     let w = world(&pool).await;
     let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
     arm(&pool).await;
 
-    let new = supersede_on_stamp(&pool, Some(w.v), w.g, w.u, false, old)
+    let r = supersede_on_stamp(&pool, Some(w.v), w.g, w.u, false, old).await;
+    assert!(
+        matches!(&r, Err(epigraph_db::DbError::Refused { message, .. })
+                 if message.starts_with("AUT02: ")),
+        "an unborrowed act naming U is refused at its act edge, not by the binding: {r:?}"
+    );
+    assert!(is_current(&pool, old).await, "nothing landed");
+
+    let new = supersede_on_stamp(&pool, Some(w.v), w.g, w.v, false, old)
         .await
         .unwrap_or_else(|e| panic!("V is bound and writes the group: {e:?}"));
     assert_eq!(author_of(&pool, new).await, w.x, "the author is inherited");
