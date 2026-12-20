@@ -2743,7 +2743,8 @@ async fn a_delegate_fills_its_operators_planless_row_through_the_rerun_gate(pool
 // the operator's group (an acting link needs it). Either must stop a workflow
 // write that is in flight: the act must not commit after the end of the link
 // committed. The race is made deterministic as the claim gate's race test
-// (`epigraph-mcp/tests/owner_gate_link_retire_race_app_role.rs`) makes it: a
+// made it (`epigraph-mcp/tests/owner_gate_link_retire_race_app_role.rs`,
+// removed with ownership P1, which deleted the claim gates' link arms): a
 // second session (the harness superuser) ends the link and holds that
 // transaction OPEN, so the act's gate starts while the link still reads as
 // acting; the hold commits once the act has finished or is waiting on a lock;

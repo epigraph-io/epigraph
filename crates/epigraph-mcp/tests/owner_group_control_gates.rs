@@ -19,7 +19,9 @@
 //!   operator writes the group, which is migration 392's grant;
 //! * (e) `retract_claim` refuses a plain writer of the owner group by the coded
 //!   `not_claim_admin` refusal, and admits an admin of it and a `claims:admin`
-//!   caller (on the audited borrow of the server agent's stamp).
+//!   caller (on the audited borrow of the server agent's stamp);
+//! * a world-owned claim is no one's to control (the world group is
+//!   memberless), its author included; `claims:admin` still retires it.
 //!
 //! # Verified to fail
 //!
@@ -761,5 +763,64 @@ async fn claims_admin_retracts_through_the_audited_borrow(pool: PgPool) {
         retirement(&pool, c).await,
         (false, Some("retraction".to_string())),
         "the claims:admin retraction landed"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// World-owned claims
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The world group is memberless, so an owner-group gate does not make every
+/// agent the owner of a world-owned claim (most pre-tenancy claims are): no
+/// one controls one, its AUTHOR included, over HTTP and over stdio, and each
+/// verb is refused by the coded refusal with nothing written. CALIBRATION:
+/// `claims:admin` retires one on the audited admin path, so the refusals are
+/// the gate's and not the fixture's. Before P1 the author arm admitted the
+/// author here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn world_owned_claims_are_no_ones_to_control(pool: PgPool) {
+    let (server, me) = app_role_server(&pool).await;
+    let world = fixture::world_group(&pool).await;
+    let (a, _) = fixture::seed_human_operator(&pool, "ogg-world-author").await;
+    let auth = human(a, &["claims:read", "claims:write"]);
+    assert_gate_refuses(
+        &pool,
+        &server,
+        a,
+        Some(&auth),
+        a,
+        world,
+        &ALL_VERBS,
+        "HTTP author of a world-owned claim",
+    )
+    .await;
+    assert_gate_refuses(
+        &pool,
+        &server,
+        me,
+        None,
+        me,
+        world,
+        &ALL_VERBS,
+        "stdio author of a world-owned claim",
+    )
+    .await;
+
+    let (ca, _) = fixture::seed_human_operator(&pool, "ogg-world-claims-admin").await;
+    let token = human(ca, &["claims:read", "claims:write", "claims:admin"]);
+    seed_admin_grant(&pool, &token).await;
+    let c = claim_of(&pool, a, world, "a world-owned item").await;
+    call(
+        &server,
+        &viewer(&pool, ca).await,
+        Some(&token),
+        Verb::UpdateLabelsResolved,
+        c,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("CALIBRATION: claims:admin retires a world-owned claim: {e:?}"));
+    assert!(
+        state(&pool, c).await.0.contains(&"resolved".to_string()),
+        "the claims:admin retirement landed"
     );
 }

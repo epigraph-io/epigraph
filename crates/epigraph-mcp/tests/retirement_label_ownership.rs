@@ -1,42 +1,148 @@
-//! The `resolved`-label ownership gate on `update_labels` / `patch_claim`
-//! (issue #374).
+//! The label gate on `update_labels` / `patch_claim` (issue #374), on the
+//! APPLICATION ROLE.
 //!
-//! `resolve_backlog_item`, `supersede_claim` and `mark_duplicate` all run
-//! `require_owner_or_admin`; `update_labels` and `patch_claim` ran nothing,
-//! while reaching the same observable end state — a claim carrying `resolved`
+//! `resolve_backlog_item`, `supersede_claim` and `mark_duplicate` all run the
+//! ownership gate; `update_labels` and `patch_claim` once ran nothing, while
+//! reaching the same observable end state: a claim carrying `resolved`
 //! disappears from `query_claims_by_label(labels=["backlog"],
-//! exclude_labels=["resolved"])` whether or not the caller owned it, and
+//! exclude_labels=["resolved"])` whether or not the caller controlled it, and
 //! without the resolution claim the gated verb exists to create.
 //!
-//! What these tests pin:
+//! Since ownership P1 (backlog 2e2c3ec3, "teams own, writers get credit") the
+//! gate is CONTROL OF THE CLAIM'S OWNER GROUP for the whole mutation, every
+//! label alike, on every transport: a live writer of the owning group (for a
+//! label, also through migration 392's operator-team grant), or `claims:admin`
+//! over HTTP on the audited admin path. What these tests pin:
 //!
-//! * with an `AuthContext` (HTTP), adding OR removing `resolved` on a claim the
-//!   principal neither owns nor has `claims:admin` for is refused, and nothing
-//!   is written;
-//! * `claims:admin` still passes;
-//! * over HTTP every OTHER label now needs ownership too (batch H-b review):
-//!   `update_labels` gates the whole mutation, as `patch_claim` and
-//!   `PATCH /api/v1/claims/:id/labels` already did, so a foreign principal's
-//!   free label is refused; on stdio free labels stay ungated, the scope
-//!   control for cross-agent taxonomy maintenance;
-//! * with `auth = None` (stdio) the retirement label takes the ownership rule
-//!   since batch H-b (#374's stdio half): the author, or an agent linked to
-//!   the author's operator (#503). A declared stdio signer that shares no
-//!   operator with the author is refused, and so is a per-process random
-//!   signer on anything it did not author (its arm admits on undecidable
-//!   ownership, which the retirement label no longer accepts). The old
-//!   carve-out existed because a model-bumped fleet agent could not reach its
-//!   predecessor's items; #503's operator arms are what reach them now.
+//! * over HTTP, adding OR removing `resolved`, any other label, and a patch
+//!   that touches no label at all, on a claim whose owning group the caller
+//!   does not write, are refused by the gate's coded `not_claim_writer`
+//!   refusal, and nothing is written;
+//! * `claims:admin` passes, and its write lands (on the application role, so
+//!   the landing is not the superuser harness's);
+//! * over stdio the same refusal holds for the server's own agent, with a
+//!   declared or a generated signer and for free labels too: the stdio
+//!   carve-outs of batch H-b (free labels ungated, an undeclared signer's
+//!   undecidable ownership) and #503's operator arms are gone, because the
+//!   owner group decides and a signer's provenance or an operator link to the
+//!   author is no membership;
+//! * CALIBRATION, the same server admits a claim whose owning group its agent
+//!   writes, authored by another agent (a writer is not required to be the
+//!   author).
+//!
+//! Both of the server's pools are downgraded to `epigraph_app`: on the
+//! superuser harness a `BYPASSRLS` session controls every group, so a refusal
+//! here would not be observable there. Seeding runs on the superuser pool.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+use epigraph_auth::{AuthContext, ClientType};
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_mcp::errors::McpError;
+use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::types::{PatchClaimParams, UpdateLabelsParams};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 mod common;
-use common::{build_scoped_test_server, seed_claim_with_labels};
+use common::{
+    build_scoped_test_server, build_scoped_test_server_generated_signer, personal_group_of,
+};
+
+async fn app_role_pools(pool: &PgPool) -> (PgPool, ScopedPool) {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: every refusal here is vacuous"
+    );
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    (plain, scoped)
+}
+
+/// A declared-signer server on the application role, and its agent.
+async fn app_role_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
+    let (plain, scoped) = app_role_pools(pool).await;
+    let server = build_scoped_test_server(plain, scoped);
+    let agent = server.server_agent_id().await.expect("server agent");
+    (server, agent)
+}
+
+/// The same with a per-process GENERATED signer (no `--agent-key` /
+/// `--agent-model`).
+async fn app_role_server_generated(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
+    let (plain, scoped) = app_role_pools(pool).await;
+    let server = build_scoped_test_server_generated_signer(plain, scoped);
+    let agent = server.server_agent_id().await.expect("server agent");
+    (server, agent)
+}
+
+/// An OAuth caller with its own personal group: `(agent, token, viewer)`.
+async fn http_caller(pool: &PgPool, label: &str, scopes: &[&str]) -> (Uuid, AuthContext, Viewer) {
+    let (agent, _) = fixture::seed_agent_with_group(pool, label).await;
+    let auth = AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(Uuid::new_v4()),
+        client_type: ClientType::Human,
+        scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
+    let viewer = Viewer::resolve(pool, agent).await.expect("caller viewer");
+    (agent, auth, viewer)
+}
+
+/// A PUBLIC claim authored by `author`, owned by `group`, with `labels`:
+/// public so every caller can read it and a refusal is the gate's, never the
+/// not-found answer.
+async fn claim_in(
+    pool: &PgPool,
+    author: Uuid,
+    group: Uuid,
+    content: &str,
+    labels: &[&str],
+) -> Uuid {
+    let id = Uuid::new_v4();
+    let hash: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, labels) \
+         VALUES ($1, $2, $3, 0.5, $4, true, 'public', $5, $6)",
+    )
+    .bind(id)
+    .bind(format!("{content} {id}"))
+    .bind(&hash)
+    .bind(author)
+    .bind(group)
+    .bind(labels.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
+/// A public claim authored by a stranger and owned by the stranger's personal
+/// group, which no caller here writes.
+async fn foreign_claim(pool: &PgPool, content: &str, labels: &[&str]) -> Uuid {
+    let (stranger, group) =
+        fixture::seed_agent_with_group(pool, &format!("stranger-{}", Uuid::new_v4())).await;
+    claim_in(pool, stranger, group, content, labels).await
+}
 
 async fn labels_of(pool: &PgPool, claim_id: Uuid) -> Vec<String> {
     let (labels,): (Vec<String>,) =
@@ -48,450 +154,6 @@ async fn labels_of(pool: &PgPool, claim_id: Uuid) -> Vec<String> {
     labels
 }
 
-/// The bypass the reporter actually exercised: an HTTP `claims:write` token
-/// retiring a claim owned by someone else.
-#[sqlx::test(migrations = "../../migrations")]
-async fn update_labels_adding_resolved_to_a_foreign_claim_is_refused(pool: PgPool) {
-    let claim = seed_claim_with_labels(&pool, "someone else's backlog item", &["backlog"]).await;
-    // Scoped: these tools now write on author-stamped transactions, and a
-    // server with no `ScopedPool` refuses them by name rather than writing on
-    // the unstamped pool, where the tier-A `WITH CHECK` refuses the `claims`
-    // UPDATE with 42501.
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-    let (_caller, caller_auth, caller_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
-
-    let err = epigraph_mcp::tools::claims::update_labels(
-        &server,
-        &caller_viewer,
-        UpdateLabelsParams {
-            claim_id: claim.to_string(),
-            add: vec!["resolved".into()],
-            remove: vec![],
-        },
-        Some(&caller_auth),
-    )
-    .await
-    .expect_err("a non-owner without claims:admin must not be able to retire a claim");
-
-    let msg = err.message.to_string();
-    assert!(
-        msg.contains("claims:admin") || msg.contains("ownership"),
-        "denial must cite the required permission, got: {msg:?}"
-    );
-
-    let labels = labels_of(&pool, claim).await;
-    assert!(
-        !labels.contains(&"resolved".to_string()),
-        "refused call must not have written the label: {labels:?}"
-    );
-}
-
-/// Removing `resolved` un-retires a claim, which is the same authority as
-/// retiring it — so the gate covers both directions.
-#[sqlx::test(migrations = "../../migrations")]
-async fn update_labels_removing_resolved_from_a_foreign_claim_is_refused(pool: PgPool) {
-    let claim = seed_claim_with_labels(
-        &pool,
-        "someone else's retired item",
-        &["backlog", "resolved"],
-    )
-    .await;
-    // Scoped: these tools now write on author-stamped transactions, and a
-    // server with no `ScopedPool` refuses them by name rather than writing on
-    // the unstamped pool, where the tier-A `WITH CHECK` refuses the `claims`
-    // UPDATE with 42501.
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-    let (_caller, caller_auth, caller_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
-
-    epigraph_mcp::tools::claims::update_labels(
-        &server,
-        &caller_viewer,
-        UpdateLabelsParams {
-            claim_id: claim.to_string(),
-            add: vec![],
-            remove: vec!["resolved".into()],
-        },
-        Some(&caller_auth),
-    )
-    .await
-    .expect_err("un-retiring a foreign claim must be refused too");
-
-    let labels = labels_of(&pool, claim).await;
-    assert!(
-        labels.contains(&"resolved".to_string()),
-        "refused call must not have removed the label: {labels:?}"
-    );
-}
-
-/// `patch_claim` accepts `add_labels` too, so an ungated twin would just move
-/// the bypass one tool over. Also asserts the non-label halves of the patch did
-/// not land — a gate that refuses after writing `properties` is not a gate.
-#[sqlx::test(migrations = "../../migrations")]
-async fn patch_claim_adding_resolved_to_a_foreign_claim_is_refused(pool: PgPool) {
-    let claim = seed_claim_with_labels(&pool, "patch_claim bypass subject", &["backlog"]).await;
-    // Scoped: these tools now write on author-stamped transactions, and a
-    // server with no `ScopedPool` refuses them by name rather than writing on
-    // the unstamped pool, where the tier-A `WITH CHECK` refuses the `claims`
-    // UPDATE with 42501.
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-    let (_caller, caller_auth, caller_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
-
-    epigraph_mcp::tools::claims::patch_claim(
-        &server,
-        &caller_viewer,
-        PatchClaimParams {
-            claim_id: claim.to_string(),
-            trace_id: None,
-            properties: Some(serde_json::json!({"retired_by": "not-the-owner"})),
-            add_labels: vec!["resolved".into()],
-            remove_labels: vec![],
-        },
-        Some(&caller_auth),
-    )
-    .await
-    .expect_err("patch_claim must enforce the same gate as update_labels");
-
-    let labels = labels_of(&pool, claim).await;
-    assert!(
-        !labels.contains(&"resolved".to_string()),
-        "refused patch must not have written the label: {labels:?}"
-    );
-
-    let (props,): (serde_json::Value,) =
-        sqlx::query_as("SELECT COALESCE(properties, '{}'::jsonb) FROM claims WHERE id = $1")
-            .bind(claim)
-            .fetch_one(&pool)
-            .await
-            .expect("read properties");
-    assert!(
-        props.get("retired_by").is_none(),
-        "the gate must run BEFORE the patch transaction; got {props}"
-    );
-}
-
-/// `claims:admin` satisfies issue #374's retirement AUTHZ gate on a foreign
-/// claim — the gate must admit the sanctioned cross-agent route.
-///
-/// # What this arm does and does NOT measure, and why the name changed
-///
-/// It was called `update_labels_admin_scope_may_retire_a_foreign_claim`, which
-/// reads as a claim about the WRITE landing. That half is **vacuous here**:
-/// `#[sqlx::test]` connects as `epigraph` — superuser, `BYPASSRLS`, owner of
-/// every protected table — so `claims_tenancy`'s `WITH CHECK` filters nothing on
-/// this pool and the `UPDATE claims` succeeds whatever the policies say. It would
-/// pass identically on a tree where the write is refused, which is precisely the
-/// vacuity three reviewers of PR #494 raised.
-///
-/// What it legitimately pins is the AUTHZ half, which is the subject of #374 and
-/// is real on any role: `gate_retirement_label` must let a `claims:admin` caller
-/// through where it refuses a `claims:write` one, and the `expect` below fails if
-/// the gate ever starts refusing admin. The label read-back is kept because it
-/// distinguishes "the gate let the call through" from "the call returned Ok and
-/// did nothing".
-///
-/// The TENANCY half — whether the write actually lands once the orphan
-/// `claims_privacy` policy is gone — is measured on the non-bypassing
-/// `epigraph_app` role by
-/// `epigraph-db/tests/tool_write_tables_require_a_stamp.rs::
-/// relabelling_a_foreign_groups_claim_is_refused_on_a_stamped_app_session`, and
-/// the answer there is that it is REFUSED. That is a registered residual of the
-/// tenancy model, not of this gate; see that file's header for the operational
-/// consequence (epiclaw's scheduled agents retire cross-agent backlog items
-/// through exactly this call).
-#[sqlx::test(migrations = "../../migrations")]
-async fn update_labels_admin_scope_passes_the_retirement_authz_gate(pool: PgPool) {
-    let claim = seed_claim_with_labels(&pool, "admin-retired item", &["backlog"]).await;
-    // Scoped: these tools now write on author-stamped transactions, and a
-    // server with no `ScopedPool` refuses them by name rather than writing on
-    // the unstamped pool, where the tier-A `WITH CHECK` refuses the `claims`
-    // UPDATE with 42501.
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-    let (admin_auth, admin_viewer) = common::server_admin(&server).await;
-    // A live claims:admin grant on the token's client record: the foreign
-    // claim's group is not the admin's, so the write takes the audited admin
-    // path (batch H-b, D2), which re-checks exactly this record.
-    common::seed_admin_grant(&pool, &admin_auth).await;
-
-    epigraph_mcp::tools::claims::update_labels(
-        &server,
-        &admin_viewer,
-        UpdateLabelsParams {
-            claim_id: claim.to_string(),
-            add: vec!["resolved".into()],
-            remove: vec![],
-        },
-        Some(&admin_auth),
-    )
-    .await
-    .expect(
-        "the #374 retirement gate must ADMIT a claims:admin caller on a foreign claim. This \
-         assertion is about the gate only — the write half is vacuous on this BYPASSRLS harness \
-         connection; see this arm's doc.",
-    );
-
-    let labels = labels_of(&pool, claim).await;
-    assert!(labels.contains(&"resolved".to_string()), "{labels:?}");
-}
-
-/// Batch H-b review (authority-attack, medium), measured on config A: MCP
-/// `update_labels` ran no ownership check for any label but `resolved`, while
-/// `patch_claim` with the identical labels and HTTP `PATCH /labels` did. With
-/// D1 a team writer's stamp reaches a colleague's team-owned claim, so the
-/// teammate relabelled it (`labels={wontfix}`) where `patch_claim` refused. The
-/// whole mutation is now gated on the authenticated transport. This arm PASSED
-/// by design before the change (it was the "ungated" scope control) and now
-/// pins the refusal; the stdio scope control below keeps the other half.
-#[sqlx::test(migrations = "../../migrations")]
-async fn update_labels_gates_every_label_for_a_foreign_principal_over_http(pool: PgPool) {
-    let claim =
-        seed_claim_with_labels(&pool, "cross-agent taxonomy maintenance", &["backlog"]).await;
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-    let (_caller, caller_auth, caller_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
-
-    let err = epigraph_mcp::tools::claims::update_labels(
-        &server,
-        &caller_viewer,
-        UpdateLabelsParams {
-            claim_id: claim.to_string(),
-            add: vec!["wontfix".into()],
-            remove: vec!["backlog".into()],
-        },
-        Some(&caller_auth),
-    )
-    .await
-    .expect_err("over HTTP a free label on another agent's claim needs ownership too");
-    assert!(err.message.contains("is owned by agent"), "{}", err.message);
-    let labels = labels_of(&pool, claim).await;
-    assert_eq!(labels, vec!["backlog".to_string()], "nothing written");
-}
-
-/// Scope control, the half that stays: on stdio every label but `resolved` is
-/// still ungated (the batch H-b bar freezes stdio free labels), which is the
-/// cross-agent taxonomy maintenance the reporter described as legitimate.
-#[sqlx::test(migrations = "../../migrations")]
-async fn update_labels_leaves_non_retirement_labels_ungated_on_stdio(pool: PgPool) {
-    let claim =
-        seed_claim_with_labels(&pool, "cross-agent taxonomy maintenance", &["backlog"]).await;
-    let viewer = fixture::public_viewer(&pool).await;
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-
-    epigraph_mcp::tools::claims::update_labels(
-        &server,
-        &viewer,
-        UpdateLabelsParams {
-            claim_id: claim.to_string(),
-            add: vec!["telemetry".into()],
-            remove: vec!["backlog".into()],
-        },
-        None,
-    )
-    .await
-    .expect("free-form label maintenance stays ungated on stdio");
-
-    let labels = labels_of(&pool, claim).await;
-    assert!(labels.contains(&"telemetry".to_string()), "{labels:?}");
-    assert!(!labels.contains(&"backlog".to_string()), "{labels:?}");
-}
-
-/// #374's stdio half, closed in batch H-b. A declared stdio signer (the fleet's
-/// shape: `EPIGRAPH_AGENT_MODEL`, `select_signer` rung 1) adding `resolved` to a
-/// claim by an agent it shares no operator with is REFUSED and writes nothing.
-/// This arm was `update_labels_still_permits_resolved_on_the_unauthenticated_stdio_path`,
-/// which pinned the opposite; it FAILS on the tree before the change (the gate
-/// returned `Ok` for `auth = None`).
-#[sqlx::test(migrations = "../../migrations")]
-async fn update_labels_refuses_resolved_on_a_foreign_claim_over_stdio(pool: PgPool) {
-    let claim = seed_claim_with_labels(&pool, "someone else's stdio item", &["backlog"]).await;
-    let viewer = fixture::public_viewer(&pool).await;
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-
-    let err = stdio_retire(&server, &viewer, claim)
-        .await
-        .expect_err("a declared stdio signer must not retire a foreign agent's claim");
-    assert!(
-        err.message.contains("declared signer identity"),
-        "the refusal must be the ownership rule's: {}",
-        err.message
-    );
-    let labels = labels_of(&pool, claim).await;
-    assert!(!labels.contains(&"resolved".to_string()), "{labels:?}");
-}
-
-/// The stdio arms the normal ownership rule ADMITS: the server's own claim, and
-/// (#503) a claim by another agent linked to the same operator — the model-bump
-/// case the old carve-out existed for. The calibration for the refusal above.
-#[sqlx::test(migrations = "../../migrations")]
-async fn update_labels_admits_resolved_for_the_author_and_a_same_operator_sibling_over_stdio(
-    pool: PgPool,
-) {
-    let viewer = fixture::public_viewer(&pool).await;
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-    let me = server.server_agent_id().await.expect("server agent");
-
-    let mine = common::seed_claim_with_labels(&pool, "my own stdio item", &["backlog"]).await;
-    sqlx::query("UPDATE claims SET agent_id = $2 WHERE id = $1")
-        .bind(mine)
-        .bind(me)
-        .execute(&pool)
-        .await
-        .expect("author the claim as the server agent");
-    stdio_retire(&server, &viewer, mine)
-        .await
-        .expect("the author retires its own item over stdio");
-    assert!(labels_of(&pool, mine)
-        .await
-        .contains(&"resolved".to_string()));
-
-    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
-    let (sibling, _) = fixture::seed_agent_with_group(&pool, "sibling").await;
-    for agent in [me, sibling] {
-        let mut conn = pool.acquire().await.expect("acquire");
-        epigraph_db::AgentRepository::link_operator(&mut conn, agent, operator)
-            .await
-            .expect("link on the privileged harness connection");
-    }
-    let theirs =
-        common::seed_claim_with_labels(&pool, "a sibling's stdio item", &["backlog"]).await;
-    sqlx::query("UPDATE claims SET agent_id = $2 WHERE id = $1")
-        .bind(theirs)
-        .bind(sibling)
-        .execute(&pool)
-        .await
-        .expect("author the claim as the sibling");
-    stdio_retire(&server, &viewer, theirs)
-        .await
-        .expect("an agent under the same operator retires its sibling's item over stdio");
-    assert!(labels_of(&pool, theirs)
-        .await
-        .contains(&"resolved".to_string()));
-}
-
-/// Batch H-b review (authority-attack, low), measured on config B: a stdio
-/// server with no `--agent-key` / `--agent-model` added `resolved` to a
-/// FOREIGN claim, because `require_owner_or_admin`'s undeclared-signer arm
-/// admits on UNDECIDABLE ownership. That is #374's hole on the one transport
-/// the stdio half was meant to close, so the retirement gate refuses that arm.
-/// This arm was `an_undeclared_stdio_signer_may_still_retire`, which pinned the
-/// opposite. Calibration: the same server still retires the claims it
-/// authored (the author arm runs first).
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_undeclared_stdio_signer_cannot_retire_a_claim_it_did_not_author(pool: PgPool) {
-    let claim = seed_claim_with_labels(&pool, "undeclared-signer item", &["backlog"]).await;
-    let viewer = fixture::public_viewer(&pool).await;
-    let server = common::build_scoped_test_server_generated_signer(
-        pool.clone(),
-        fixture::scoped_pool(&pool).await,
-    );
-    let err = stdio_retire(&server, &viewer, claim)
-        .await
-        .expect_err("undecidable ownership does not retire another agent's item");
-    assert!(
-        err.message.contains("no declared signer"),
-        "{}",
-        err.message
-    );
-    assert!(!labels_of(&pool, claim)
-        .await
-        .contains(&"resolved".to_string()));
-
-    let me = server.server_agent_id().await.expect("server agent");
-    let mine =
-        seed_claim_with_labels(&pool, "the undeclared signer's own item", &["backlog"]).await;
-    sqlx::query("UPDATE claims SET agent_id = $2 WHERE id = $1")
-        .bind(mine)
-        .bind(me)
-        .execute(&pool)
-        .await
-        .expect("author the claim as this server's generated agent");
-    stdio_retire(&server, &viewer, mine)
-        .await
-        .expect("the author arm still admits the server's own item");
-    assert!(labels_of(&pool, mine)
-        .await
-        .contains(&"resolved".to_string()));
-}
-
-async fn stdio_retire(
-    server: &epigraph_mcp::EpiGraphMcpFull,
-    viewer: &epigraph_db::visibility::Viewer,
-    claim: Uuid,
-) -> Result<rmcp::model::CallToolResult, epigraph_mcp::errors::McpError> {
-    epigraph_mcp::tools::claims::update_labels(
-        server,
-        viewer,
-        UpdateLabelsParams {
-            claim_id: claim.to_string(),
-            add: vec!["resolved".into()],
-            remove: vec![],
-        },
-        None,
-    )
-    .await
-}
-
-/// Batch H-a review (atomicity-authz): on the authenticated transport the WHOLE
-/// patch, not just the retirement label, needs claims:admin or ownership, as
-/// `PATCH /api/v1/claims/:id` does. The write runs under the SERVER agent's
-/// stamp, so without this a caller that could merely read a claim could rewrite
-/// its properties with the server's write authority. A patch that touches no
-/// label at all is the discriminating case: the retirement gate never fires on
-/// it.
-#[sqlx::test(migrations = "../../migrations")]
-async fn patch_claim_without_labels_on_a_foreign_claim_is_refused_over_http(pool: PgPool) {
-    let claim = seed_claim_with_labels(&pool, "patch_claim property subject", &["topic"]).await;
-    let viewer = fixture::public_viewer(&pool).await;
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-    let (admin_auth, admin_viewer) = common::server_admin(&server).await;
-    // A live claims:admin grant on the token's client record: the foreign
-    // claim's group is not the admin's, so the write takes the audited admin
-    // path (batch H-b, D2), which re-checks exactly this record.
-    common::seed_admin_grant(&pool, &admin_auth).await;
-    let (_caller, caller_auth, caller_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
-    let patch = |value: &str| PatchClaimParams {
-        claim_id: claim.to_string(),
-        trace_id: None,
-        properties: Some(serde_json::json!({ "patched_by": value })),
-        add_labels: vec![],
-        remove_labels: vec![],
-    };
-
-    epigraph_mcp::tools::claims::patch_claim(
-        &server,
-        &caller_viewer,
-        patch("a-reader-not-the-owner"),
-        Some(&caller_auth),
-    )
-    .await
-    .expect_err("an authenticated non-owner without claims:admin must not patch the claim");
-    assert!(
-        properties_of(&pool, claim)
-            .await
-            .get("patched_by")
-            .is_none(),
-        "the refused patch must not have written"
-    );
-
-    // Calibration: claims:admin passes the same gate, so the refusal above is
-    // the ownership check and not a fixture accident.
-    epigraph_mcp::tools::claims::patch_claim(
-        &server,
-        &admin_viewer,
-        patch("admin"),
-        Some(&admin_auth),
-    )
-    .await
-    .expect("claims:admin may patch another agent's claim");
-    assert_eq!(
-        properties_of(&pool, claim).await.get("patched_by"),
-        Some(&serde_json::json!("admin"))
-    );
-
-    // And stdio (no AuthContext) is unchanged: the #374 stdio half stays open.
-    epigraph_mcp::tools::claims::patch_claim(&server, &viewer, patch("stdio"), None)
-        .await
-        .expect("the unauthenticated stdio path is not gated here");
-}
-
 async fn properties_of(pool: &PgPool, claim_id: Uuid) -> serde_json::Value {
     let (props,): (serde_json::Value,) =
         sqlx::query_as("SELECT COALESCE(properties, '{}'::jsonb) FROM claims WHERE id = $1")
@@ -500,4 +162,367 @@ async fn properties_of(pool: &PgPool, claim_id: Uuid) -> serde_json::Value {
             .await
             .expect("read properties");
     props
+}
+
+/// `err` is the gate's coded `not_claim_writer` refusal for `claim`.
+fn assert_not_claim_writer(err: &McpError, claim: Uuid, who: &str) {
+    let data = err
+        .data
+        .as_ref()
+        .unwrap_or_else(|| panic!("{who}: a coded refusal carries data: {err:?}"));
+    assert_eq!(data["error"], "not_owner", "{who}: {err:?}");
+    assert_eq!(data["rule"], "not_claim_writer", "{who}: {err:?}");
+    assert_eq!(data["claim_id"], claim.to_string(), "{who}: {err:?}");
+    assert!(
+        err.message.contains("claims:admin"),
+        "{who}: the refusal names the scope that would admit it: {}",
+        err.message
+    );
+}
+
+async fn relabel(
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    claim: Uuid,
+    add: &[&str],
+    remove: &[&str],
+    auth: Option<&AuthContext>,
+) -> Result<rmcp::model::CallToolResult, McpError> {
+    epigraph_mcp::tools::claims::update_labels(
+        server,
+        viewer,
+        UpdateLabelsParams {
+            claim_id: claim.to_string(),
+            add: add.iter().map(|s| (*s).to_string()).collect(),
+            remove: remove.iter().map(|s| (*s).to_string()).collect(),
+        },
+        auth,
+    )
+    .await
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HTTP
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The bypass the reporter actually exercised: an HTTP `claims:write` token
+/// retiring a claim whose owning group it does not write.
+#[sqlx::test(migrations = "../../migrations")]
+async fn update_labels_adding_resolved_to_a_foreign_claim_is_refused(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let claim = foreign_claim(&pool, "someone else's backlog item", &["backlog"]).await;
+    let (_, auth, viewer) = http_caller(&pool, "rlo-add", &["claims:write"]).await;
+
+    let err = relabel(&server, &viewer, claim, &["resolved"], &[], Some(&auth))
+        .await
+        .expect_err("a caller outside the owning group must not retire the claim");
+    assert_not_claim_writer(&err, claim, "HTTP add resolved");
+    assert_eq!(labels_of(&pool, claim).await, vec!["backlog".to_string()]);
+}
+
+/// Removing `resolved` un-retires a claim, which is the same authority as
+/// retiring it, so the gate covers both directions.
+#[sqlx::test(migrations = "../../migrations")]
+async fn update_labels_removing_resolved_from_a_foreign_claim_is_refused(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let claim = foreign_claim(
+        &pool,
+        "someone else's retired item",
+        &["backlog", "resolved"],
+    )
+    .await;
+    let (_, auth, viewer) = http_caller(&pool, "rlo-remove", &["claims:write"]).await;
+
+    let err = relabel(&server, &viewer, claim, &[], &["resolved"], Some(&auth))
+        .await
+        .expect_err("un-retiring a foreign claim must be refused too");
+    assert_not_claim_writer(&err, claim, "HTTP remove resolved");
+    assert!(labels_of(&pool, claim)
+        .await
+        .contains(&"resolved".to_string()));
+}
+
+/// `patch_claim` accepts `add_labels` too, so an ungated twin would just move
+/// the bypass one tool over. Also asserts the non-label half of the patch did
+/// not land: a gate that refuses after writing `properties` is not a gate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn patch_claim_adding_resolved_to_a_foreign_claim_is_refused(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let claim = foreign_claim(&pool, "patch_claim bypass subject", &["backlog"]).await;
+    let (_, auth, viewer) = http_caller(&pool, "rlo-patch", &["claims:write"]).await;
+
+    let err = epigraph_mcp::tools::claims::patch_claim(
+        &server,
+        &viewer,
+        PatchClaimParams {
+            claim_id: claim.to_string(),
+            trace_id: None,
+            properties: Some(serde_json::json!({"retired_by": "not-the-owner"})),
+            add_labels: vec!["resolved".into()],
+            remove_labels: vec![],
+        },
+        Some(&auth),
+    )
+    .await
+    .expect_err("patch_claim must enforce the same gate as update_labels");
+    assert_not_claim_writer(&err, claim, "HTTP patch resolved");
+    assert_eq!(labels_of(&pool, claim).await, vec!["backlog".to_string()]);
+    assert!(
+        properties_of(&pool, claim)
+            .await
+            .get("retired_by")
+            .is_none(),
+        "the gate must run BEFORE the patch is written"
+    );
+}
+
+/// `claims:admin` passes the gate on a claim whose group it does not write,
+/// and the label LANDS: the write takes the audited admin path, which
+/// re-checks the live grant on the token's client record. On the application
+/// role, so the landing is the admin path's and not a `BYPASSRLS` session's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn update_labels_admin_scope_passes_the_owner_group_gate(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let claim = foreign_claim(&pool, "admin-retired item", &["backlog"]).await;
+    let (admin_auth, admin_viewer) = common::server_admin(&server).await;
+    common::seed_admin_grant(&pool, &admin_auth).await;
+
+    let out = relabel(
+        &server,
+        &admin_viewer,
+        claim,
+        &["resolved"],
+        &[],
+        Some(&admin_auth),
+    )
+    .await
+    .expect("claims:admin passes the owner-group gate on a foreign claim");
+    let text = out
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .expect("a text block");
+    let body: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(body["admin_path"], true, "{body}");
+    assert!(labels_of(&pool, claim)
+        .await
+        .contains(&"resolved".to_string()));
+}
+
+/// Every label is gated over HTTP, not only `resolved` (batch H-b review): a
+/// free label on a claim whose owning group the caller does not write.
+#[sqlx::test(migrations = "../../migrations")]
+async fn update_labels_gates_every_label_for_a_foreign_principal_over_http(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let claim = foreign_claim(&pool, "cross-group taxonomy maintenance", &["backlog"]).await;
+    let (_, auth, viewer) = http_caller(&pool, "rlo-free", &["claims:write"]).await;
+
+    let err = relabel(
+        &server,
+        &viewer,
+        claim,
+        &["wontfix"],
+        &["backlog"],
+        Some(&auth),
+    )
+    .await
+    .expect_err("over HTTP a free label on a foreign claim needs owner-group control");
+    assert_not_claim_writer(&err, claim, "HTTP free label");
+    assert_eq!(labels_of(&pool, claim).await, vec!["backlog".to_string()]);
+}
+
+/// Batch H-a review (atomicity-authz): the WHOLE patch needs control, not
+/// just its labels. A patch that touches no label at all is the
+/// discriminating case. Calibration: `claims:admin` passes the same gate.
+/// Over stdio the same patch from the server's own agent, which does not
+/// write the group either, is refused too (ownership P1: before it the stdio
+/// patch was ungated here).
+#[sqlx::test(migrations = "../../migrations")]
+async fn patch_claim_without_labels_on_a_foreign_claim_is_refused_on_both_transports(pool: PgPool) {
+    let (server, me) = app_role_server(&pool).await;
+    let claim = foreign_claim(&pool, "patch_claim property subject", &["topic"]).await;
+    let (admin_auth, admin_viewer) = common::server_admin(&server).await;
+    common::seed_admin_grant(&pool, &admin_auth).await;
+    let (_, auth, viewer) = http_caller(&pool, "rlo-props", &["claims:write"]).await;
+    let patch = |value: &str| PatchClaimParams {
+        claim_id: claim.to_string(),
+        trace_id: None,
+        properties: Some(serde_json::json!({ "patched_by": value })),
+        add_labels: vec![],
+        remove_labels: vec![],
+    };
+
+    let err = epigraph_mcp::tools::claims::patch_claim(
+        &server,
+        &viewer,
+        patch("a-reader-not-the-owner"),
+        Some(&auth),
+    )
+    .await
+    .expect_err("a caller outside the owning group without claims:admin must not patch");
+    assert_not_claim_writer(&err, claim, "HTTP properties patch");
+
+    let me_viewer = Viewer::resolve(&pool, me).await.expect("server viewer");
+    let err = epigraph_mcp::tools::claims::patch_claim(&server, &me_viewer, patch("stdio"), None)
+        .await
+        .expect_err("the server's agent does not write the group either");
+    assert_not_claim_writer(&err, claim, "stdio properties patch");
+    assert!(
+        properties_of(&pool, claim)
+            .await
+            .get("patched_by")
+            .is_none(),
+        "the refused patches must not have written"
+    );
+
+    epigraph_mcp::tools::claims::patch_claim(
+        &server,
+        &admin_viewer,
+        patch("admin"),
+        Some(&admin_auth),
+    )
+    .await
+    .expect("CALIBRATION: claims:admin may patch the foreign claim");
+    assert_eq!(
+        properties_of(&pool, claim).await.get("patched_by"),
+        Some(&serde_json::json!("admin"))
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// stdio
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// #374's stdio half, by the owner-group rule: a declared stdio signer adding
+/// `resolved` to a claim whose owning group its agent does not write is
+/// refused and writes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn update_labels_refuses_resolved_on_a_foreign_claim_over_stdio(pool: PgPool) {
+    let (server, me) = app_role_server(&pool).await;
+    let claim = foreign_claim(&pool, "someone else's stdio item", &["backlog"]).await;
+    let viewer = Viewer::resolve(&pool, me).await.expect("server viewer");
+
+    let err = relabel(&server, &viewer, claim, &["resolved"], &[], None)
+        .await
+        .expect_err("a declared stdio signer must not retire a foreign group's claim");
+    assert_not_claim_writer(&err, claim, "stdio resolved");
+    assert_eq!(labels_of(&pool, claim).await, vec!["backlog".to_string()]);
+}
+
+/// Ownership P1 closes batch H-b's stdio carve-out for free labels: a free
+/// label on a foreign group's claim is refused over stdio too. Before P1 this
+/// was `update_labels_leaves_non_retirement_labels_ungated_on_stdio`, which
+/// pinned the opposite. CALIBRATION: the same relabel on a claim owned by the
+/// server agent's group, authored by another agent, lands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn update_labels_gates_free_labels_on_stdio_too(pool: PgPool) {
+    let (server, me) = app_role_server(&pool).await;
+    let viewer = Viewer::resolve(&pool, me).await.expect("server viewer");
+    let claim = foreign_claim(&pool, "cross-group taxonomy maintenance", &["backlog"]).await;
+
+    let err = relabel(&server, &viewer, claim, &["telemetry"], &["backlog"], None)
+        .await
+        .expect_err("a free label on a foreign group's claim is gated on stdio too");
+    assert_not_claim_writer(&err, claim, "stdio free label");
+    assert_eq!(labels_of(&pool, claim).await, vec!["backlog".to_string()]);
+
+    let (other, _) = fixture::seed_agent_with_group(&pool, "rlo-other-author").await;
+    let mine = claim_in(
+        &pool,
+        other,
+        personal_group_of(&pool, me).await,
+        "another agent's item in my group",
+        &["backlog"],
+    )
+    .await;
+    relabel(&server, &viewer, mine, &["telemetry"], &["backlog"], None)
+        .await
+        .expect("CALIBRATION: a writer of the owning group relabels it over stdio");
+    assert_eq!(labels_of(&pool, mine).await, vec!["telemetry".to_string()]);
+}
+
+/// What the stdio gate admits and refuses, keyed on the owner group: the
+/// server agent retires an item in its own group that ANOTHER agent authored
+/// (a writer, not the author), and is refused an item its operator-linked
+/// SIBLING wrote into the sibling's own group. Before P1 this was
+/// `update_labels_admits_resolved_for_the_author_and_a_same_operator_sibling_over_stdio`:
+/// #503's sibling arm admitted the second; an operator link to the author is
+/// no membership of the group that owns the claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn update_labels_resolved_over_stdio_follows_the_owner_group_not_the_author(pool: PgPool) {
+    let (server, me) = app_role_server(&pool).await;
+    let my_group = personal_group_of(&pool, me).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "rlo-operator").await;
+    let (sibling, sibling_group) = fixture::seed_agent_with_group(&pool, "rlo-sibling").await;
+    for agent in [me, sibling] {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, agent, operator)
+            .await
+            .expect("link on the privileged harness connection");
+    }
+    let viewer = Viewer::resolve(&pool, me).await.expect("server viewer");
+
+    let mine = claim_in(
+        &pool,
+        sibling,
+        my_group,
+        "a sibling's item in my group",
+        &["backlog"],
+    )
+    .await;
+    relabel(&server, &viewer, mine, &["resolved"], &[], None)
+        .await
+        .expect("a writer of the owning group retires an item it did not author");
+    assert!(labels_of(&pool, mine)
+        .await
+        .contains(&"resolved".to_string()));
+
+    let theirs = claim_in(
+        &pool,
+        sibling,
+        sibling_group,
+        "a sibling's item in its own group",
+        &["backlog"],
+    )
+    .await;
+    let err = relabel(&server, &viewer, theirs, &["resolved"], &[], None)
+        .await
+        .expect_err("an operator link to the author is no control of the author's group");
+    assert_not_claim_writer(&err, theirs, "stdio sibling");
+    assert_eq!(labels_of(&pool, theirs).await, vec!["backlog".to_string()]);
+}
+
+/// A GENERATED stdio signer (the per-process key of a server with no declared
+/// signer) is refused `resolved` on a claim whose group its agent does not
+/// write, by the same coded refusal: before P1 it was refused by a special
+/// arm for undecidable ownership ("no declared signer"). CALIBRATION: an item
+/// in its own group, authored by another agent, lands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_generated_stdio_signer_is_refused_a_claim_outside_its_groups(pool: PgPool) {
+    let (server, me) = app_role_server_generated(&pool).await;
+    let viewer = Viewer::resolve(&pool, me).await.expect("server viewer");
+    let claim = foreign_claim(&pool, "generated-signer item", &["backlog"]).await;
+
+    let err = relabel(&server, &viewer, claim, &["resolved"], &[], None)
+        .await
+        .expect_err("a generated signer does not control a foreign group's claim");
+    assert_not_claim_writer(&err, claim, "generated signer");
+    assert_eq!(labels_of(&pool, claim).await, vec!["backlog".to_string()]);
+
+    let (other, _) = fixture::seed_agent_with_group(&pool, "rlo-gen-other").await;
+    let mine = claim_in(
+        &pool,
+        other,
+        personal_group_of(&pool, me).await,
+        "an item in the generated signer's group",
+        &["backlog"],
+    )
+    .await;
+    relabel(&server, &viewer, mine, &["resolved"], &[], None)
+        .await
+        .expect("CALIBRATION: the generated signer's agent writes its own group");
+    assert!(labels_of(&pool, mine)
+        .await
+        .contains(&"resolved".to_string()));
 }
