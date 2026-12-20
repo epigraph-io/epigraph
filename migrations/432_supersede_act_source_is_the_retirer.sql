@@ -70,9 +70,14 @@
 -- The guard judges writes only; no row changes. A supersede act edge written
 -- before 432 whose source is not its predecessor's `retired_by` is the one
 -- this migration would have refused; migrations/README.md (432) gives the
--- query. Deploy order: either. Every act path of the current binary writes
--- the act edge from the recorded retirer, so applying 432 refuses only a
--- hand-written act edge.
+-- query. Deploy order: apply 432 only while every running API and MCP
+-- binary includes #1323 "feat(db): write the typed retirement record on
+-- every retire path": before it, the supersede act wrote no record, so its
+-- predecessor's `retired_by` is NULL and 432 would refuse every supersede.
+-- Pre-check: no `supersede_claim` act edge written since the last binary
+-- deploy has a predecessor with a NULL `retired_by` (the README gives the
+-- query). With such a binary every act path writes the act edge from the
+-- recorded retirer, so applying 432 refuses only a hand-written act edge.
 --
 -- ===================================================================
 -- UNDO: docs/runbooks/432-undo.sql restores 391's body byte for byte (and
