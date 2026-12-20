@@ -17,9 +17,10 @@
 //! * `write_identity`'s `Some(auth)` arm returning `self.agent_id()` fails
 //!   `an_authenticated_submit_claim_is_authored_and_owned_by_the_caller` and
 //!   `an_authenticated_memorize_is_authored_by_the_caller`;
-//! * dropping `require_owner_or_admin`'s `caller_agent == target_agent_id` arm
-//!   on the HTTP branch fails
-//!   `the_callers_own_claim_passes_the_gate_by_agent_id_not_by_client_id`;
+//! * keying the gate on the token's `client_id` instead of `agent_id` fails
+//!   `the_callers_own_claim_passes_the_gate_by_agent_id_not_by_client_id`
+//!   (since ownership P1 the gate asks whether `agent_id` writes the claim's
+//!   owning group);
 //! * naming the author on the evidence row fails
 //!   `evidence_names_the_server_as_signer_not_the_caller`.
 
@@ -54,6 +55,20 @@ fn caller_token(agent: Uuid, scopes: &[&str]) -> AuthContext {
         admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
         delegated_by: None,
     }
+}
+
+/// A server whose pools are `epigraph_app`, so the gate's owner-group answer
+/// is the production one (a superuser session controls every group).
+async fn app_role_server(pool: &PgPool) -> epigraph_mcp::EpiGraphMcpFull {
+    let url = fixture::database_url_for(pool).await;
+    let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
+        &url,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
+    build_scoped_test_server(fixture::downgraded_pool(pool, "epigraph_app").await, scoped)
 }
 
 fn submit(content: &str) -> SubmitClaimParams {
@@ -236,7 +251,9 @@ async fn a_viewer_for_another_principal_is_refused_and_writes_nothing(pool: PgPo
 /// and `update_labels +resolved` refused its OWN backlog item.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_callers_own_claim_passes_the_gate_by_agent_id_not_by_client_id(pool: PgPool) {
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // On the application role: a superuser session controls every group, so
+    // the gate would admit whatever it keyed on.
+    let server = app_role_server(&pool).await;
     let (caller, _) = fixture::seed_agent_with_group(&pool, "d1-gate").await;
     let viewer = Viewer::resolve(&pool, caller).await.expect("caller viewer");
     let token = caller_token(caller, &["claims:read", "claims:write"]);
@@ -261,7 +278,7 @@ async fn the_callers_own_claim_passes_the_gate_by_agent_id_not_by_client_id(pool
         Some(&token),
     )
     .await
-    .expect("the author's own patch_claim must pass require_owner_or_admin");
+    .expect("the caller's patch of a claim its own group owns passes the gate");
 
     tools::claims::update_labels(
         &server,
@@ -286,9 +303,14 @@ async fn the_callers_own_claim_passes_the_gate_by_agent_id_not_by_client_id(pool
     assert!(labels.iter().any(|l| l == "resolved"), "label landed");
 }
 
+/// A caller that does not write the claim's owning group, without
+/// `claims:admin`, is refused by the gate's coded refusal with nothing
+/// written. On the application role: since ownership P1 the gate asks the
+/// owner group's membership on the caller's own session, and a superuser
+/// (`BYPASSRLS`) session controls every group.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_foreign_claim_is_still_refused_over_http(pool: PgPool) {
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let server = app_role_server(&pool).await;
     let (caller, _) = fixture::seed_agent_with_group(&pool, "d1-stranger").await;
     let (owner, _) = fixture::seed_agent_with_group(&pool, "d1-owner").await;
     let claim = fixture::seed_public_claim(&pool, owner, "D1: someone else's claim").await;
@@ -308,8 +330,12 @@ async fn a_foreign_claim_is_still_refused_over_http(pool: PgPool) {
         Some(&token),
     )
     .await
-    .expect_err("not the author, not its operator, no claims:admin");
-    assert!(err.message.contains("cannot retire it"), "{}", err.message);
+    .expect_err("no writer of the owning group, no claims:admin");
+    assert_eq!(
+        err.data.as_ref().map(|d| d["rule"].clone()),
+        Some(serde_json::json!("not_claim_writer")),
+        "the gate's coded refusal: {err:?}"
+    );
     let props: serde_json::Value =
         sqlx::query_scalar("SELECT COALESCE(properties, '{}'::jsonb) FROM claims WHERE id = $1")
             .bind(claim)

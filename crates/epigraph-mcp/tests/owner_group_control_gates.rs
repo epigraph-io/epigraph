@@ -775,8 +775,9 @@ async fn claims_admin_retracts_through_the_audited_borrow(pool: PgPool) {
 /// one controls one, its AUTHOR included, over HTTP and over stdio, and each
 /// verb is refused by the coded refusal with nothing written. CALIBRATION:
 /// `claims:admin` retires one on the audited admin path, so the refusals are
-/// the gate's and not the fixture's. Before P1 the author arm admitted the
-/// author here.
+/// the gate's and not the fixture's. Before P1 the author arm passed the
+/// author through the gate here, and the database's row security, not a
+/// coded gate refusal, was what turned the act away.
 #[sqlx::test(migrations = "../../migrations")]
 async fn world_owned_claims_are_no_ones_to_control(pool: PgPool) {
     let (server, me) = app_role_server(&pool).await;
