@@ -454,7 +454,13 @@ async fn an_act_edge_from_an_agent_the_retire_did_not_record_is_refused(pool: Pg
             SupersedeActor::new(other, SupersedeTool::SupersedeClaim),
         )
         .await;
-        tx.rollback().await.expect("rollback");
+        // Commit what the act wrote if it landed, so the read-back below
+        // sees the result; a refused act aborted the transaction.
+        if r.is_ok() {
+            tx.commit().await.expect("commit");
+        } else {
+            tx.rollback().await.expect("rollback");
+        }
         r
     };
     assert_act_refused_aut02(
