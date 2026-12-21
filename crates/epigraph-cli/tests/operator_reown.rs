@@ -3488,3 +3488,237 @@ async fn the_dry_run_census_counts_writer_owned_rows_as_staying(pool: PgPool) {
         );
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ownership P3 (backlog 3d02368f): eligibility never follows a successor's credit
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The supersede act on a privileged (maintenance) session, `actor` writing
+/// the successor through `tool`: the shape `custodial-supersede` and the
+/// supersede routes leave. Returns the successor.
+async fn supersede_as(
+    pool: &PgPool,
+    claim: Uuid,
+    actor: Uuid,
+    tool: epigraph_db::SupersedeTool,
+) -> Uuid {
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        let (new, _) = epigraph_db::ClaimRepository::supersede_act_conn(
+            &mut tx,
+            None,
+            epigraph_core::ClaimId::from_uuid(claim),
+            "a restatement of another author's world claim",
+            epigraph_core::TruthValue::new(0.6).expect("truth"),
+            "eligibility pin",
+            epigraph_db::SupersedeActor::new(actor, tool),
+        )
+        .await
+        .expect("the act");
+        tx.commit().await.expect("commit");
+        (conn, new)
+    })
+    .await
+}
+
+/// Since P3 a supersede successor is credited to its writer. A WORLD-owned
+/// successor of the UNLINKED author's claim, written by the operator itself
+/// (the custodial shape) or by the operator's linked agent, is therefore
+/// credited to the operator's side, but it is still the unlinked author's
+/// claim restated: neither `reown-claims` nor `hide-evidence` may select it,
+/// because eligibility is keyed on the author of the supersede chain's root,
+/// never on the successor's credit.
+///
+/// CONTROL (pre-P3 selections are identical): a successor with no supersede
+/// act edge (the `evolve_step` shape, writer-authored before P3) credited to
+/// the linked agent is still eligible to both verbs, as it was before.
+///
+/// Red if eligibility reads `claims.agent_id`: `hide-evidence` takes the
+/// operator's successor (`author == operator`) and `reown-claims` the linked
+/// agent's (its link names the operator).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_world_successor_credited_to_the_operator_is_not_reown_or_hide_eligible(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let by_operator = supersede_as(
+        &pool,
+        fx.c_unlinked,
+        fx.operator,
+        epigraph_db::SupersedeTool::CustodialSupersede,
+    )
+    .await;
+    let second = claim(&pool, fx.unlinked, WORLD, "unlinked author, second").await;
+    let by_actor = supersede_as(
+        &pool,
+        second,
+        fx.actor,
+        epigraph_db::SupersedeTool::SupersedeClaim,
+    )
+    .await;
+    let third = claim(&pool, fx.unlinked, WORLD, "unlinked author, third").await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(third)
+        .execute(&pool)
+        .await
+        .expect("retire the evolved predecessor");
+    let evolved = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             supersedes, owner_group_id, visibility) \
+         VALUES ($1, 'an evolve-shaped successor', $2, 0.7, $3, true, $4, $5, 'public')",
+    )
+    .bind(evolved)
+    .bind(h32(evolved))
+    .bind(fx.actor)
+    .bind(third)
+    .bind(WORLD)
+    .execute(&pool)
+    .await
+    .expect("seed an evolve-shaped successor (no act edge)");
+    let credited: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, agent_id FROM claims WHERE id = ANY($1) ORDER BY id")
+            .bind(vec![by_operator, by_actor])
+            .fetch_all(&pool)
+            .await
+            .expect("credits");
+    let mut want = vec![(by_operator, fx.operator), (by_actor, fx.actor)];
+    want.sort();
+    assert_eq!(credited, want, "CALIBRATION: credited to their writers");
+    for s in [by_operator, by_actor, evolved] {
+        let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+            .bind(s)
+            .fetch_one(&pool)
+            .await
+            .expect("owner");
+        assert_eq!(owner, WORLD, "CALIBRATION: world-owned");
+    }
+
+    let dir = scratch_dir();
+    let claims = dir.join("p3-claims.txt");
+    std::fs::write(&claims, format!("{by_operator}\n{by_actor}\n{evolved}\n")).unwrap();
+    let op = fx.operator.to_string();
+    let mf = dir.join("p3.jsonl");
+    let r = run_op(
+        &pool,
+        &[
+            "reown-claims",
+            "--claims-file",
+            claims.to_str().unwrap(),
+            "--operator",
+            &op,
+            "--derived",
+            "follow-claim",
+            "--manifest-out",
+            mf.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let o = &r.stdout;
+    for s in [by_operator, by_actor] {
+        assert!(
+            o.contains(&format!(
+                "HELD\t{s}\tauthor {} has no operator link",
+                fx.unlinked
+            )),
+            "reown-claims holds a successor by its chain root's author: {}",
+            r.show()
+        );
+    }
+    assert!(
+        o.contains("PLAN: 3 requested, 1 eligible, 2 held"),
+        "CONTROL: the evolve-shaped successor is eligible as before: {}",
+        r.show()
+    );
+
+    let h = run_op(
+        &pool,
+        &[
+            "hide-evidence",
+            "--claims-file",
+            claims.to_str().unwrap(),
+            "--operator",
+            &op,
+            "--hide-evidence-type",
+            "testimony",
+        ],
+    )
+    .await;
+    assert_eq!(h.code, 0, "{}", h.show());
+    for s in [by_operator, by_actor] {
+        assert!(
+            h.stdout.contains(&format!("HELD\t{s}\tneither owned")),
+            "hide-evidence holds a successor by its chain root's author: {}",
+            h.show()
+        );
+    }
+    assert!(
+        !h.stdout.contains(&format!("HELD\t{evolved}\t")),
+        "CONTROL: the evolve-shaped successor is in scope as before: {}",
+        h.show()
+    );
+}
+
+/// `reown-linked`'s selection (`reown_linked::candidates`, the A9 pin of
+/// ownership P3): a claim is a linked author's legacy claim when the author of
+/// its supersede chain's root is linked to the operator and the claim sits in
+/// that author's own personal group. A successor's credit never selects it:
+///
+/// * Y (linked) restating unlinked X's personal-group claim leaves a successor
+///   credited to Y in X's group: NOT selected (X is linked to no one).
+/// * unlinked Z restating linked X2's personal-group claim leaves a successor
+///   credited to Z in X2's group: selected, as it was when the successor was
+///   credited to X2 (pre-P3 selections are identical).
+/// * CALIBRATION: Y's own claim in Y's personal group is selected.
+///
+/// Red when the selection keys on `claims.agent_id` after P3: Z's successor
+/// is missed. (Mutation: drop the personal-group predicate and Y's successor
+/// in X's group is selected.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn reown_linked_selects_by_the_chain_roots_author_not_the_successors_credit(pool: PgPool) {
+    let (operator, _) = fixture::seed_human_operator(&pool, "p3-linked-operator").await;
+    let (y, y_group) = fixture::seed_agent_with_group(&pool, "p3-linked-y").await;
+    let (x, x_group) = fixture::seed_agent_with_group(&pool, "p3-unlinked-x").await;
+    let (x2, x2_group) = fixture::seed_agent_with_group(&pool, "p3-linked-x2").await;
+    let (z, _) = fixture::seed_agent_with_group(&pool, "p3-unlinked-z").await;
+    for agent in [y, x2] {
+        sqlx::query("SELECT * FROM epigraph_link_operator($1, $2)")
+            .bind(agent)
+            .bind(operator)
+            .execute(&pool)
+            .await
+            .expect("live link");
+    }
+    let cy = claim(&pool, y, y_group, "Y's own legacy claim").await;
+    let cx = claim(&pool, x, x_group, "unlinked X's claim").await;
+    let cx2 = claim(&pool, x2, x2_group, "linked X2's claim").await;
+    let by_y = supersede_as(&pool, cx, y, epigraph_db::SupersedeTool::SupersedeClaim).await;
+    let by_z = supersede_as(&pool, cx2, z, epigraph_db::SupersedeTool::SupersedeClaim).await;
+    let credited: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, agent_id, owner_group_id FROM claims WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(vec![by_y, by_z])
+    .fetch_all(&pool)
+    .await
+    .expect("successors");
+    let mut want = vec![(by_y, y, x_group), (by_z, z, x2_group)];
+    want.sort();
+    assert_eq!(
+        credited, want,
+        "CALIBRATION: credited to the writer, owned by the predecessor's group"
+    );
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    let got = epigraph_cli::operator::reown_linked::candidates(
+        &mut conn,
+        operator,
+        epigraph_cli::operator::reown_linked::LegacyOwner::Operator,
+    )
+    .await
+    .expect("candidates");
+    let mut want = vec![cy, cx2, by_z];
+    want.sort();
+    assert_eq!(
+        got, want,
+        "the linked authors' legacy lineages, by the chain root's author"
+    );
+}

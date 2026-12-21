@@ -60,10 +60,43 @@ pub const WRITER_COLUMNS: &[(&str, Option<&str>)] = &[
     ("claim_embeddings", None),
 ];
 
+/// The ORIGIN author of the claim whose id is the SQL expression `$id`: the
+/// author of its supersede chain's root (ownership P3, backlog 3d02368f).
+///
+/// Since P3 a supersede successor is credited to the agent that WROTE it, so
+/// its `claims.agent_id` no longer says whose legacy claim it restates. The
+/// operator CLI selects claims for maintenance moves (re-own, hide, seed
+/// re-own, keep-writer) by whose claim it is, and credit must never select a
+/// claim for such a move, so these verbs key on this instead: starting at
+/// the claim, step to its `supersedes` predecessor while the CURRENT claim
+/// carries a supersede act's `AUTHORED` edge (the reserved
+/// `supersede_act` marker, which migration 399 lets only the act write), and
+/// take the last claim's `agent_id`. A claim with no act edge (an ordinary
+/// claim, an `evolve_step` successor, which was writer-authored before P3)
+/// is its own origin, so every pre-P3 selection is unchanged: a pre-P3
+/// successor, which carries an act edge, inherited its predecessor's author,
+/// and walking it back reaches that same author.
+macro_rules! origin_author_of {
+    ($id:literal) => {
+        concat!(
+            "(WITH RECURSIVE ch(id, agent_id, supersedes, step) AS (",
+            "SELECT k.id, k.agent_id, k.supersedes, 0 FROM claims k WHERE k.id = ",
+            $id,
+            " UNION ALL SELECT p.id, p.agent_id, p.supersedes, ch.step + 1 FROM ch ",
+            "JOIN claims p ON p.id = ch.supersedes WHERE ch.step < 10000 AND EXISTS (",
+            "SELECT 1 FROM edges x WHERE x.relationship = 'AUTHORED' ",
+            "AND x.source_type = 'agent' AND x.target_type = 'claim' ",
+            "AND x.target_id = ch.id AND x.properties ? 'supersede_act')) ",
+            "SELECT ch.agent_id FROM ch ORDER BY ch.step DESC LIMIT 1)"
+        )
+    };
+}
+pub(crate) use origin_author_of;
+
 /// The writer of an edge (alias `e`), as this tool's `--derived keep-writer`
-/// mode, its spill report and `restrict-claims` read one: the author of the
-/// edge's SOURCE claim; NULL when the source is not a claim (the row is then
-/// unattributed and follows the claim).
+/// mode, its spill report and `restrict-claims` read one: the ORIGIN author
+/// (`origin_author_of`) of the edge's SOURCE claim; NULL when the source is
+/// not a claim (the row is then unattributed and follows the claim).
 ///
 /// Not `edges.signer_id` (ruling R-49): that is the agent whose key ATTESTED
 /// the edge. Every edge an MCP server or the API writes is attested by that
@@ -72,8 +105,11 @@ pub const WRITER_COLUMNS: &[(&str, Option<&str>)] = &[
 /// nothing. Since migration 120 the author record is `edges.writer_group_id`
 /// (a group, set from the writing session), and a re-own never rewrites a
 /// public edge, so this reading no longer decides where any edge lands.
-pub const EDGE_WRITER_SQL: &str = "(SELECT wc.agent_id FROM claims wc \
-      WHERE e.source_type = 'claim' AND wc.id = e.source_id)";
+pub const EDGE_WRITER_SQL: &str = concat!(
+    "CASE WHEN e.source_type = 'claim' THEN ",
+    origin_author_of!("e.source_id"),
+    " END"
+);
 
 /// How a table hangs off a claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,7 +438,14 @@ pub type Snapshot = BTreeMap<RowKey, Attached>;
 #[derive(Clone, Debug)]
 pub struct ClaimRow {
     pub id: Uuid,
+    /// `claims.agent_id`: who is CREDITED with the claim (since ownership P3,
+    /// a supersede successor's writer).
     pub author: Uuid,
+    /// The author of the claim's supersede chain's root
+    /// (`origin_author_of`): whose claim it is for every selection this
+    /// tool makes. Equal to `author` for every claim that is not a supersede
+    /// successor written by someone else.
+    pub origin_author: Uuid,
     pub owner: Uuid,
     pub visibility: String,
 }
@@ -415,9 +458,10 @@ pub async fn fetch_claims(
     for_update: bool,
 ) -> anyhow::Result<Vec<ClaimRow>> {
     let sql = format!(
-        "SELECT id, agent_id, owner_group_id, visibility::text FROM claims \
-          WHERE id = ANY($1) ORDER BY id{}",
-        if for_update { " FOR UPDATE" } else { "" }
+        "SELECT c.id, c.agent_id, c.owner_group_id, c.visibility::text, {} FROM claims c \
+          WHERE c.id = ANY($1) ORDER BY c.id{}",
+        origin_author_of!("c.id"),
+        if for_update { " FOR UPDATE OF c" } else { "" }
     );
     let rows = sqlx::query(&sql).bind(ids).fetch_all(&mut *conn).await?;
     Ok(rows
@@ -427,6 +471,7 @@ pub async fn fetch_claims(
             author: r.get(1),
             owner: r.get(2),
             visibility: r.get(3),
+            origin_author: r.get(4),
         })
         .collect())
 }
