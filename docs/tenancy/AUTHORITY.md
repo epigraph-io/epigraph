@@ -119,7 +119,7 @@ A claim INSERT passes every one of these; none widens another.
    Installed disarmed; it can only narrow.
 5. `role_agent_write_check` (`epigraph_role_agent_write_check`, 166): an
    agent with a live attachment in `role_agents` writes only while its own
-   human holds the role (`ROL01`).
+   human holds the role (`ROL01`), checked on the acting (stamped) agent only (434 dropped the row arm; README 434).
 
 `claims_block_widening` refuses a group-to-public widening without `epigraph.allow_declassify`.
 `epigraph_candidate_state_guard` (417): a stamped principal decides a candidate once (`CND04`).
