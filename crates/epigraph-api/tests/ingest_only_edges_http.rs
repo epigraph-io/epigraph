@@ -19,8 +19,8 @@
 //!   by the document ingest. Refused for every caller, the paper's own
 //!   authors included.
 //! * `POST /api/v1/claims/:id/provenance` (claim -ATTRIBUTED_TO-> author,
-//!   author -AUTHORED-> claim) only by the claim's filer or its operator, and
-//!   only for authors the caller is or operates.
+//!   author -AUTHORED-> claim) only by a live writer of the claim's owning
+//!   group (ownership P1), and only for authors the caller is or operates.
 //!
 //! Every refusal writes nothing (the edge count is measured), and every
 //! refusal has an accepted positive control. All names are invented.
@@ -610,20 +610,46 @@ async fn agent_count(pool: &PgPool) -> i64 {
         .expect("count agents")
 }
 
+/// A PUBLIC claim authored by `agent` and OWNED by `group`. The provenance
+/// route admits a live writer of the claim's owning group (ownership P1), so
+/// a claim the memberless world group owns admits no one; these tests give the
+/// claim to its author's own group.
+async fn public_claim_owned_by(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let hash: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, $2, $3, 0.8, $4, true, 'public', $5)",
+    )
+    .bind(id)
+    .bind(content)
+    .bind(&hash)
+    .bind(agent)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
 /// The provenance route writes `claim -ATTRIBUTED_TO-> author` and
 /// `author -AUTHORED-> claim`, world-owned. A stranger (with or without write
-/// scopes) cannot attach authors to someone else's claim; the claim's own
-/// filer cannot attach a third party it does not operate (there is no
-/// document to record that person's authorship on), nor name another agent as
-/// the ingestion agent. Every refusal writes no edge and creates no agent.
-/// CONTROL: a human attaches, to its own claim, an author node it operates
-/// and itself as the ingestion agent.
+/// scopes) that does not write the claim's owning group cannot attach authors
+/// to it (`not_claim_writer`); a writer of that group cannot attach a third
+/// party it does not operate (there is no document to record that person's
+/// authorship on), nor name another agent as the ingestion agent. Every
+/// refusal writes no edge and creates no agent. CONTROL: a human attaches, to
+/// a claim its group owns, an author node it operates and itself as the
+/// ingestion agent.
 #[sqlx::test(migrations = "../../migrations")]
-async fn provenance_is_attached_only_by_the_filer_for_authors_it_speaks_for(pool: PgPool) {
+async fn provenance_is_attached_only_by_an_owner_group_writer_for_authors_it_speaks_for(
+    pool: PgPool,
+) {
     let state = app_role_state(&pool).await;
     let (stranger, _) = viewer_fixture::seed_agent_with_group(&pool, "prov-stranger").await;
-    let (human, _) = viewer_fixture::seed_human_operator(&pool, "prov-human").await;
-    let victim = viewer_fixture::seed_public_claim(&pool, human, "the human's claim").await;
+    let (human, human_group) = viewer_fixture::seed_human_operator(&pool, "prov-human").await;
+    let victim = public_claim_owned_by(&pool, human, human_group, "the human's claim").await;
     let write = ["claims:write", "edges:write"];
     let third_party = json!({"authors": [{"name": "Orsolya Quennell"}]});
 
@@ -642,7 +668,7 @@ async fn provenance_is_attached_only_by_the_filer_for_authors_it_speaks_for(pool
             victim,
             third_party.clone(),
             StatusCode::FORBIDDEN,
-            "filer",
+            "not_claim_writer",
         ),
         (
             human,
@@ -726,8 +752,8 @@ async fn provenance_is_attached_only_by_the_filer_for_authors_it_speaks_for(pool
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_provenance_organization_node_is_seed_derived(pool: PgPool) {
     let state = app_role_state(&pool).await;
-    let (human, _) = viewer_fixture::seed_human_operator(&pool, "org-human").await;
-    let claim = viewer_fixture::seed_public_claim(&pool, human, "the human's org claim").await;
+    let (human, human_group) = viewer_fixture::seed_human_operator(&pool, "org-human").await;
+    let claim = public_claim_owned_by(&pool, human, human_group, "the human's org claim").await;
     let name = "Brannoch Elsworth";
     let node: Uuid = sqlx::query_scalar(
         "INSERT INTO agents (public_key, display_name) VALUES ($1, $2) RETURNING id",
