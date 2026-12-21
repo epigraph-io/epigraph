@@ -7142,6 +7142,23 @@ the commit that closes it. No block is open.
   `docs/runbooks/425-undo.sql` (roll the binary back FIRST; drops the table, the index and both
   columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
   hierarchical report row).
+- **434**: `drop_claims_role_agent_author_arm` (ownership program, backlog 2e2c3ec3, unit R3).
+  166's row trigger `claims_role_agent_author` (BEFORE UPDATE OR DELETE on `claims`) ran
+  `epigraph_role_agent_write_check()` on the claim's AUTHOR whoever was stamped, so while a role
+  had no live holder every claim credited to one of its attached agents was frozen for EVERY
+  application principal: the owner group's writers could not correct, relabel, retire or delete
+  it. Per an operator ruling (control follows the owner group; the writer is the author), drops
+  that trigger and nothing else. KEPT: the function itself (not re-bodied; shared by the FOR EACH
+  STATEMENT `role_agent_write_check` on every app-writable table, `claims` included, which still
+  refuses the ACTING attached agent ROL01 in its gap), and the operator-binding path's author
+  check on an INSERT, a re-open and a re-attribution. Precondition: a trigger of that name that
+  does not execute 166's function is refused (55000); postcondition: the statement arm on
+  `claims` must still be installed (55000). `docs/tenancy/authority-snapshot.txt` loses the
+  `trigger | claims | claims_role_agent_author` line. Pinned by
+  `epigraph-db/tests/role_attached_agents.rs` (another owner-group writer edits, relabels,
+  retires and deletes a gap role agent's claim; the agent itself is still refused ROL01; the
+  undo). Undo: `docs/runbooks/434-undo.sql` (re-creates 166's trigger verbatim; run it before
+  `166-undo.sql`). **Deploy order:** migrate only; no binary depends on it.
 
 ## `-- no-transaction` migrations
 

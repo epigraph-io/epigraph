@@ -119,7 +119,12 @@ A claim INSERT passes every one of these; none widens another.
    Installed disarmed; it can only narrow.
 5. `role_agent_write_check` (`epigraph_role_agent_write_check`, 166): an
    agent with a live attachment in `role_agents` writes only while its own
-   human holds the role (`ROL01`).
+   human holds the role (`ROL01`). The statement trigger checks the ACTING
+   (stamped) agent on every app-writable table; the operator-binding path
+   (item 3) checks the author of an insert, a re-open or a re-attribution.
+   No row arm checks the author of an UPDATE or DELETE (dropped by 434): in
+   a holder gap, another writer of the owner group may change a claim
+   credited to an attached agent.
 
 `claims_block_widening` refuses a group-to-public widening without `epigraph.allow_declassify`.
 `epigraph_candidate_state_guard` (417): a stamped principal decides a candidate once (`CND04`).
