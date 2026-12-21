@@ -371,50 +371,57 @@ async fn the_author_retracts_its_claim_and_the_replay_makes_it_inert(pool: PgPoo
     );
 }
 
-/// A `reader` of the owning group can read X but may not retire it: the named
-/// refusal, and nothing written. A `writer` who did not author it may.
+/// A `reader` of the owning group can read X but may not retire it:
+/// `not_claim_writer`. A `writer` who did not author it may edit it but not
+/// retire it: retiring needs an ADMIN of the owning group (ownership P1),
+/// `not_claim_admin`. An admin of the group who did not author it retracts.
+/// Each refusal writes nothing.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_reader_is_refused_by_name_and_a_writer_may_retract(pool: PgPool) {
+async fn a_reader_and_a_writer_are_refused_by_name_and_an_admin_may_retract(pool: PgPool) {
     let state = app_role_state(&pool).await;
     let (h, hg) = seed_agent_with_group(&pool, "retract-http-human").await;
     let (w, _) = seed_agent_with_group(&pool, "retract-http-writer").await;
     let (rd, _) = seed_agent_with_group(&pool, "retract-http-reader").await;
+    let (ad, _) = seed_agent_with_group(&pool, "retract-http-admin").await;
     add_member(&pool, hg, w, "writer").await;
     add_member(&pool, hg, rd, "reader").await;
+    add_member(&pool, hg, ad, "admin").await;
     let x = claim_of(&pool, h, hg, "group", "the group's finding").await;
     let y = claim_of(&pool, h, hg, "group", "the group's retraction").await;
 
-    let err = retract_claim(
-        ViewerExtractor(viewer(&pool, rd).await),
-        State(state.clone()),
-        human(rd, &["claims:write"]),
-        Path(x),
-        body(y),
-    )
-    .await
-    .expect_err("a reader is refused");
-    let (status, b) = rendered(err).await;
-    assert_eq!(status, 403, "{b}");
-    assert_eq!(b["error"], "not_owner", "{b}");
-    assert_eq!(b["rule"], "not_claim_writer", "{b}");
-    assert_eq!(b["claim_id"], x.to_string(), "{b}");
-    assert_eq!(record(&pool, x).await, untouched());
-    assert!(edges_of(&pool, x).await.is_empty(), "nothing was written");
+    for (caller, rule) in [(rd, "not_claim_writer"), (w, "not_claim_admin")] {
+        let err = retract_claim(
+            ViewerExtractor(viewer(&pool, caller).await),
+            State(state.clone()),
+            human(caller, &["claims:write"]),
+            Path(x),
+            body(y),
+        )
+        .await
+        .expect_err("refused");
+        let (status, b) = rendered(err).await;
+        assert_eq!(status, 403, "{rule}: {b}");
+        assert_eq!(b["error"], "not_owner", "{rule}: {b}");
+        assert_eq!(b["rule"], rule, "{b}");
+        assert_eq!(b["claim_id"], x.to_string(), "{rule}: {b}");
+        assert_eq!(record(&pool, x).await, untouched());
+        assert!(edges_of(&pool, x).await.is_empty(), "nothing was written");
+    }
 
     let _ = retract_claim(
-        ViewerExtractor(viewer(&pool, w).await),
+        ViewerExtractor(viewer(&pool, ad).await),
         State(state.clone()),
-        human(w, &["claims:write"]),
+        human(ad, &["claims:write"]),
         Path(x),
         body(y),
     )
     .await
-    .expect("a writer of the owning group retracts");
+    .expect("an admin of the owning group retracts");
     let (current, _, kind, into, by, _) = record(&pool, x).await;
     assert_eq!(
         (current, kind.as_deref(), into, by),
-        (false, Some("retraction"), Some(y), Some(w)),
-        "retired_by is the writer that acted, not the author"
+        (false, Some("retraction"), Some(y), Some(ad)),
+        "retired_by is the admin that acted, not the author"
     );
 }
 
