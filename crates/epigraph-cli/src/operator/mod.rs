@@ -342,6 +342,7 @@ pub mod role_restore;
 pub mod split_paper;
 pub mod system_agent;
 pub mod tables;
+pub mod team_authority_reader;
 pub mod team_group;
 pub mod type_retirements;
 pub mod withdraw_claims;

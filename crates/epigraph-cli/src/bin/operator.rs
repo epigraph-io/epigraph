@@ -277,8 +277,9 @@ use epigraph_cli::operator::{
     group_role, hallucination_screen, hash_agent_duplicates, hide, human, legacy,
     legacy_dedup_residue, link, merge_papers, paper_correct, passkey, privatization,
     reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
-    retire_link, reverse, role_agent, role_restore, split_paper, system_agent, team_group,
-    type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
+    retire_link, reverse, role_agent, role_restore, split_paper, system_agent,
+    team_authority_reader, team_group, type_retirements, withdraw_claims, workflow_edges,
+    workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -917,6 +918,38 @@ enum Command {
     /// a revoked allowance, and NOT-ALLOWED (exit 1) when no allowance row
     /// names the client.
     RevokeAuthorBindingClient {
+        /// The OAuth client (`oauth_clients.id`).
+        #[arg(long)]
+        client: Uuid,
+        /// Recorded on the row and in the audit row.
+        #[arg(long)]
+        reason: String,
+        /// Commit. Without it, the call and its audit row roll back.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Register ONE active `service` OAuth client's agent as a team-authority
+    /// reader (migration 431): it may then ask `GET /api/v1/groups/:id/
+    /// authority/:agent_id` about any group (with the `groups:authority`
+    /// scope). The client must have minted at least once and be its agent's
+    /// only non-revoked client; the agent must be unlinked, no human operator
+    /// and no system agent. Idempotent for a live registration.
+    RegisterTeamAuthorityReader {
+        /// The OAuth client (`oauth_clients.id`, a `service` client).
+        #[arg(long)]
+        client: Uuid,
+        /// Recorded on the registry row and in the audit row.
+        #[arg(long)]
+        reason: String,
+        /// Commit. Without it, the call and its audit row roll back.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Revoke a client's team-authority reader registration. Final for that
+    /// client: mint a new client to register again. Prints ALREADY-REVOKED
+    /// (exit 0) for a revoked registration, and NOT-REGISTERED (exit 1) when
+    /// no registration names the client.
+    RevokeTeamAuthorityReader {
         /// The OAuth client (`oauth_clients.id`).
         #[arg(long)]
         client: Uuid,
@@ -4531,6 +4564,40 @@ async fn main_inner() -> anyhow::Result<i32> {
             } else {
                 0
             })
+        }
+        Command::RegisterTeamAuthorityReader {
+            client,
+            reason,
+            apply,
+        } => {
+            let outcome =
+                team_authority_reader::register(&mut conn, client, &reason, apply).await?;
+            println!("{}", team_authority_reader::describe(&outcome, apply));
+            if !apply {
+                println!("DRY RUN: the registration and its audit row were rolled back.");
+            }
+            Ok(0)
+        }
+        Command::RevokeTeamAuthorityReader {
+            client,
+            reason,
+            apply,
+        } => {
+            let outcome = team_authority_reader::revoke(&mut conn, client, &reason, apply).await?;
+            println!(
+                "{}",
+                team_authority_reader::describe_revoke(client, &outcome, apply)
+            );
+            if !apply {
+                println!("DRY RUN: the revocation and its audit row were rolled back.");
+            }
+            Ok(
+                if outcome == team_authority_reader::RevokeOutcome::NotRegistered {
+                    1
+                } else {
+                    0
+                },
+            )
         }
         Command::Link {
             agent,
