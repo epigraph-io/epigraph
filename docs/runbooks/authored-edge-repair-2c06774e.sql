@@ -39,8 +39,10 @@
 --      The apply refuses (55000, nothing written) unless the fingerprint it
 --      is given equals the one it computes: an apply without a dry run, or
 --      after the graph changed since the dry run, does nothing. Repaired rows
---      stay in the fingerprint (from the backup table), so every batch takes
---      the SAME fingerprint. Re-run until the NOTICE says 0 remaining.
+--      stay in the fingerprint (from the backup table), and no row's
+--      resolution depends on which batch it falls in (see THE RESOLUTION), so
+--      every batch takes the SAME fingerprint. Re-run until the NOTICE says 0
+--      remaining.
 --   3. Dry run again: every repairable row reads `done`, and the in-force
 --      census of moved edges is 0. The `unknown` rows remain, documented.
 --
@@ -93,9 +95,15 @@
 --
 -- THE RESOLUTION (what an apply does with the row).
 --   restore      retire the moved edge and insert its replacement on the
---                original claim;
+--                original claim; ONE per (source, original): when several
+--                moved edges of one agent go back to the same claim, the
+--                lowest edge id restores (or the one an earlier batch already
+--                restored) and the others are retire_only, whatever the
+--                batch size;
 --   retire_only  the source already holds another in-force AUTHORED edge on
---                the original claim: retire the moved edge, insert nothing;
+--                the original claim (not another moved edge, and not a
+--                replacement this repair wrote), or a sibling moved edge
+--                restores it: retire the moved edge, insert nothing;
 --   ambiguous    two or more candidates survive the author preference;
 --   no_original  cause `unknown`;
 --   dangling     an endpoint (source, moved target or original) no longer
@@ -183,6 +191,36 @@ BEGIN
     IF v_batch !~ '^[1-9][0-9]{0,5}$' THEN
         RAISE EXCEPTION 'authored repair: authored_repair.batch must be a whole number from 1 to 999999, not %', v_batch
             USING ERRCODE = '22023';
+    END IF;
+END $$;
+
+-- 0. What earlier apply batches did (session-local; empty before the first
+-- apply). Read here, before the census, so the census can rank a pending row
+-- against the repairs already made: the backup table may not exist yet (the
+-- dry run creates nothing), and a query cannot name a table that may not
+-- exist.
+CREATE TEMP TABLE authored_repair_prior (
+    edge_id             uuid PRIMARY KEY,
+    source_id           uuid NOT NULL,
+    moved_target_id     uuid NOT NULL,
+    edge_created_at     timestamptz NOT NULL,
+    signed              boolean NOT NULL,
+    arm                 text NOT NULL,
+    cause               text NOT NULL,
+    hops                integer,
+    original_id         uuid NOT NULL,
+    author_match        boolean,
+    resolution          text NOT NULL,
+    replacement_edge_id uuid
+) ON COMMIT DROP;
+DO $$
+BEGIN
+    IF to_regclass('ops_backup.authored_edge_repair_2c06774e') IS NOT NULL THEN
+        INSERT INTO authored_repair_prior
+        SELECT k.edge_id, k.source_id, k.moved_target_id, k.edge_created_at, k.signed,
+               k.arm, k.cause, k.hops, k.original_id, k.author_match, k.resolution,
+               k.replacement_edge_id
+          FROM ops_backup.authored_edge_repair_2c06774e k;
     END IF;
 END $$;
 
@@ -289,9 +327,11 @@ chosen AS (
      WHERE (p.n_author = 1 AND c.node_author = m.source_id)
         OR (p.n_author = 0 AND p.n_all = 1)
 ),
-target_newer AS (
+staged AS (
+    -- Every resolution that depends on the row alone. `clean` and `reserved`
+    -- rows are restorable; which of them restores is decided per
+    -- (source, original) below.
     SELECT m.edge_id, m.source_id, m.moved_target_id, m.edge_created_at, m.signed,
-           'target_newer'::text AS arm,
            COALESCE(ch.first_kind,
                     (SELECT CASE WHEN count(DISTINCT c.first_kind) = 1
                                  THEN min(c.first_kind) ELSE 'unknown' END
@@ -304,23 +344,59 @@ target_newer AS (
                WHEN NOT (public.validate_edge_reference(m.source_id, 'agent')
                          AND public.validate_edge_reference(m.moved_target_id, 'claim')
                          AND public.validate_edge_reference(ch.original_id, 'claim')) THEN 'dangling'
+               -- The source already holds an AUTHORED edge on the original
+               -- that is neither another moved edge nor a replacement an
+               -- earlier batch of this repair wrote (counting that one would
+               -- turn a reserved_marker sibling into retire_only between
+               -- batches and change the fingerprint).
                WHEN EXISTS (SELECT 1 FROM public.edges o
                              WHERE o.source_id = m.source_id AND o.source_type = 'agent'
                                AND o.target_id = ch.original_id AND o.target_type = 'claim'
                                AND o.relationship = 'AUTHORED'
                                AND (o.valid_to IS NULL OR o.valid_to > now())
                                AND o.id <> m.edge_id
-                               AND NOT EXISTS (SELECT 1 FROM moved mm WHERE mm.edge_id = o.id))
+                               AND NOT EXISTS (SELECT 1 FROM moved mm WHERE mm.edge_id = o.id)
+                               AND NOT EXISTS (SELECT 1 FROM authored_repair_prior pr
+                                                WHERE pr.replacement_edge_id = o.id))
                     THEN 'retire_only'
                WHEN m.properties ?| ARRAY['dedup', 'created_claim', 'ingest_authors',
                                           'ingested_by', 'replaces_author', 'ingest_written']
                     OR EXISTS (SELECT 1 FROM unnest(m.labels) l WHERE l LIKE 'epigraph:%')
-                    THEN 'reserved_marker'
-               ELSE 'restore'
-           END AS resolution
+                    THEN 'reserved'
+               ELSE 'clean'
+           END AS stage
       FROM moved m
       JOIN pick p ON p.edge_id = m.edge_id
       LEFT JOIN chosen ch ON ch.edge_id = m.edge_id
+),
+restorer AS (
+    -- One replacement per (source, original). A row an earlier batch
+    -- restored keeps that role; otherwise the clean row with the lowest edge
+    -- id restores and its siblings retire only. Batches take rows in edge-id
+    -- order, so the restoring row is applied no later than its siblings, and
+    -- a row's resolution is the same whatever the batch size and however many
+    -- batches already ran: every batch takes the dry run's fingerprint.
+    SELECT DISTINCT ON (x.source_id, x.original_id)
+           x.source_id, x.original_id, x.edge_id
+      FROM (SELECT s.source_id, s.original_id, s.edge_id, 1 AS rank_
+              FROM staged s WHERE s.stage = 'clean'
+            UNION ALL
+            SELECT pr.source_id, pr.original_id, pr.edge_id, 0
+              FROM authored_repair_prior pr WHERE pr.resolution = 'restore') x
+     ORDER BY x.source_id, x.original_id, x.rank_, x.edge_id
+),
+target_newer AS (
+    SELECT s.edge_id, s.source_id, s.moved_target_id, s.edge_created_at, s.signed,
+           'target_newer'::text AS arm,
+           s.cause, s.hops, s.original_id, s.author_match,
+           CASE s.stage
+               WHEN 'clean' THEN CASE WHEN r.edge_id = s.edge_id THEN 'restore'
+                                      ELSE 'retire_only' END
+               WHEN 'reserved' THEN 'reserved_marker'
+               ELSE s.stage
+           END AS resolution
+      FROM staged s
+      LEFT JOIN restorer r ON r.source_id = s.source_id AND r.original_id = s.original_id
 ),
 older_survivor AS (
     SELECT b.edge_id, b.source_id, b.moved_target_id, b.edge_created_at, b.signed,
@@ -364,16 +440,11 @@ SELECT o.*, 'pending'::text AS state FROM older_survivor o;
 
 -- Rows an earlier apply batch repaired: their moved edge is retired, so the
 -- census above no longer sees them; the backup table does.
-DO $$
-BEGIN
-    IF to_regclass('ops_backup.authored_edge_repair_2c06774e') IS NOT NULL THEN
-        INSERT INTO authored_repair_census
-        SELECT k.edge_id, k.source_id, k.moved_target_id, k.edge_created_at, k.signed,
-               k.arm, k.cause, k.hops, k.original_id, k.author_match, k.resolution, 'done'
-          FROM ops_backup.authored_edge_repair_2c06774e k
-         WHERE NOT EXISTS (SELECT 1 FROM authored_repair_census c WHERE c.edge_id = k.edge_id);
-    END IF;
-END $$;
+INSERT INTO authored_repair_census
+SELECT k.edge_id, k.source_id, k.moved_target_id, k.edge_created_at, k.signed,
+       k.arm, k.cause, k.hops, k.original_id, k.author_match, k.resolution, 'done'
+  FROM authored_repair_prior k
+ WHERE NOT EXISTS (SELECT 1 FROM authored_repair_census c WHERE c.edge_id = k.edge_id);
 
 -- 2. Report, and (apply only) one batch.
 DO $$

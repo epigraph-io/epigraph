@@ -1026,3 +1026,87 @@ async fn the_replacement_takes_the_tenancy_a_fresh_insert_derives(pool: PgPool) 
     assert_eq!(tenancy(&pool, r_grp).await, want_grp);
     assert!(!publicly_readable(&pool, r_grp).await);
 }
+
+/// Two moved edges of one agent that go back to the same claim: one restores
+/// and one retires only, decided by edge id, so an apply one row per batch
+/// takes the dry run's fingerprint on every batch and writes one replacement;
+/// a reserved-marker sibling stays reported throughout.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_shared_original_resolves_the_same_in_every_batch(pool: PgPool) {
+    let (a, _) = fixture::seed_agent_with_group(&pool, "authored-repair-sa").await;
+    let (b, _) = fixture::seed_agent_with_group(&pool, "authored-repair-sb").await;
+    let none = serde_json::json!({});
+    let h = |n: i64| format!("now() - interval '{n} hours'");
+    let x = claim(&pool, a, &h(100), None, true, none.clone()).await;
+    let e1 = authored(&pool, a, x, &h(99)).await;
+    let e2 = authored(&pool, a, x, &h(98)).await;
+    let x1 = claim(&pool, b, &h(50), Some(x), true, none.clone()).await;
+    retire(&pool, x).await;
+    move_edge(&pool, e1, x1).await;
+    move_edge(&pool, e2, x1).await;
+    // A third, carrying an ingest-only label, is reported and never copied;
+    // the replacement the first batch writes must not turn it into a
+    // retire-only row between batches.
+    let e_marked = declared_edge(
+        &pool,
+        "epigraph.ingest_written_edge",
+        (a, "agent"),
+        x1,
+        "AUTHORED",
+        &h(97),
+        none.clone(),
+        &["epigraph:ingest_written"],
+    )
+    .await;
+    let (low, high) = if e1 < e2 { (e1, e2) } else { (e2, e1) };
+    let expected = BTreeMap::from([
+        (
+            e_marked,
+            listed("target_newer", "supersede", "reserved_marker", Some(x)),
+        ),
+        (low, listed("target_newer", "supersede", "restore", Some(x))),
+        (
+            high,
+            listed("target_newer", "supersede", "retire_only", Some(x)),
+        ),
+    ]);
+
+    let (dry, fp) = run(&pool, &[]).await.expect("dry run");
+    assert_eq!(dry, expected, "the dry run's census");
+    let fp = fp.expect("fingerprint");
+    for batch in 1..=2 {
+        let (rows, batch_fp) = run(
+            &pool,
+            &[("apply", "on"), ("census", fp.as_str()), ("batch", "1")],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("batch {batch} with the dry run's fingerprint: {e}"));
+        assert_eq!(batch_fp.as_deref(), Some(fp.as_str()), "batch {batch}");
+        let done = rows.values().filter(|l| l.state == "done").count();
+        assert_eq!(done, batch, "after batch {batch}");
+    }
+    let mut want = expected.clone();
+    for (id, l) in want.iter_mut() {
+        if *id != e_marked {
+            l.state = "done".into();
+        }
+    }
+    let (again, again_fp) = run(&pool, &[]).await.expect("dry run after");
+    assert_eq!(again, want);
+    assert_eq!(again_fp.as_deref(), Some(fp.as_str()));
+    assert_eq!(
+        in_force_authored(&pool, a, x).await.len(),
+        1,
+        "the agent's credit on X is restored once"
+    );
+    let left_on_x1: Vec<String> = in_force_authored(&pool, a, x1)
+        .await
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        left_on_x1,
+        vec![e_marked.to_string()],
+        "only the reported row stays on X1"
+    );
+}
