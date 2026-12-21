@@ -3343,6 +3343,26 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "group_membership.rs",
+        "agent_admins_group_conn",
+        "READ of NO table directly: whether ONE named agent holds a live admin membership of ONE \
+         group, through `get_member_role_conn`'s read of `group_memberships` (no `visibility`, \
+         no `owner_group_id`: nothing a Viewer predicate could filter). It answers a question \
+         about the CALLER of an act, returns one boolean and no row; as for \
+         agent_writes_group_conn, `conn` must be stamped with `agent_id` as its principal.",
+    ),
+    (
+        "group_membership.rs",
+        "owner_group_control_conn",
+        "READ of NO table directly: the control ONE named agent holds over ONE claim's owner \
+         group, from migration 077's `epigraph_live_memberships` definer (the read \
+         `Viewer::resolve` is built from), the stamped `epigraph_writable_groups()` GUC and \
+         migration 392's `epigraph_session_operator_teams` definer. It answers the claim-control \
+         gate's question about the CALLER (`require_owner_or_admin`), on the act's own stamped \
+         transaction; a spliced viewer would ask about the wrong row set, and the answer is one \
+         `Option<Control>`, no row of anyone else.",
+    ),
+    (
+        "group_membership.rs",
         "live_team_writer_groups_conn",
         "READ of the CALLER's own live writer/admin memberships (migration 077's \
          `epigraph_live_memberships` definer, the read `Viewer::resolve` is built from) joined \
