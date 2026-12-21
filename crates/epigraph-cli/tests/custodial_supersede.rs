@@ -145,7 +145,8 @@ async fn supersede(pool: &PgPool, claim: &str, assignment: &str, actor: &str, ap
 
 /// Armed, on the maintenance DSN: a corpus claim by a RETIRED-linked author
 /// and one by an UNLINKED author are each revised once. The successor is
-/// world/public under the inherited author, one `supersedes` edge links it,
+/// world/public, credited to the custodian who wrote it (ownership P3: the
+/// writer is the author), one `supersedes` edge links it,
 /// one `platform.custodial_act` names the assignment, and one `supersede`
 /// cascade deferral is recorded per revision; once the deferred-cascade
 /// replay has run (SPEC section 3.1: the custodial act's edge migration is
@@ -153,8 +154,8 @@ async fn supersede(pool: &PgPool, claim: &str, assignment: &str, actor: &str, ap
 /// follows the successor while a `contradicts` edge stays on the
 /// predecessor. A dry run writes nothing. An assignment of another holder, an ended one and one
 /// not yet begun are CUS04 with nothing written; a claim the world group
-/// does not own is refused (exit 1) without `--allow-owned` and revised, under
-/// its own author and group, with it.
+/// does not own is refused (exit 1) without `--allow-owned` and revised, in
+/// its own group and by the custodian, with it.
 ///
 /// Verified to fail: the cascade deferral not recorded -> no deferral row,
 /// and the replay leaves the strengthening edge on the predecessor; the act
@@ -245,12 +246,12 @@ async fn custodial_supersede_replaces_the_hand_sql(pool: PgPool) {
     let new = successor.0;
     assert_eq!(
         (successor.1, successor.2, successor.3.as_str(), successor.4),
-        (legacy, WORLD, "public", true),
-        "world/public, the inherited author, current"
+        (a, WORLD, "public", true),
+        "world/public, credited to the custodian who wrote it, current"
     );
     assert!(!current(&pool, c_ret).await, "the predecessor is retired");
-    // Backlog 73085534 (ruling R-23): the custodian who restated the claim is
-    // recorded as the successor's AUTHORED edge, in the act's transaction.
+    // Backlog 73085534: the custodian who restated the claim is recorded as
+    // the successor's AUTHORED edge, in the act's transaction.
     let authored: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
         "SELECT source_id, COALESCE(properties, '{}'::jsonb) FROM edges \
           WHERE relationship = 'AUTHORED' AND source_type = 'agent' AND target_id = $1",
@@ -265,7 +266,7 @@ async fn custodial_supersede_replaces_the_hand_sql(pool: PgPool) {
             a,
             serde_json::json!({"tool": "custodial-supersede", "was_created": true, "supersede_act": "custodial-supersede"})
         )],
-        "the acting custodian, not the inherited author, authored the restatement"
+        "the acting custodian authored the restatement"
     );
     let supersedes_edges: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM edges WHERE relationship = 'supersedes' \
@@ -325,8 +326,8 @@ async fn custodial_supersede_replaces_the_hand_sql(pool: PgPool) {
             unl_successor.2.as_str(),
             unl_successor.3
         ),
-        (unlinked, WORLD, "public", true),
-        "the unlinked author's successor: its author, world/public, current"
+        (a, WORLD, "public", true),
+        "the unlinked author's successor: the custodian's, world/public, current"
     );
 
     // Not platform corpus: refused without --allow-owned, revised with it
@@ -351,7 +352,7 @@ async fn custodial_supersede_replaces_the_hand_sql(pool: PgPool) {
     assert_eq!(
         own_successor,
         (a, a_group, true),
-        "the owned claim's successor keeps its author and its group"
+        "the owned claim's successor is the custodian's and keeps its group"
     );
 
     // An ENDED assignment, and one not yet begun: CUS04, nothing written.
@@ -1371,4 +1372,74 @@ async fn a_custodial_supersede_embeds_its_successor(pool: PgPool) {
     drop(session);
     scoped.inner().close().await;
     drop_login(&pool, &maint_role).await;
+}
+
+/// The writer is the author (ownership P3, backlog 3d02368f) through the real
+/// binary on an ARMED database: the custodian A revises a world corpus claim
+/// by an UNLINKED legacy author. The successor is authored by A (the actor
+/// who wrote it) and stays world-owned, the predecessor keeps its legacy
+/// author, the act edge names A, and the custodial act's record names both:
+/// `writer` A and `predecessor_author` the legacy author.
+///
+/// Red at the pre-P3 contract: the successor inherits the legacy author (and the
+/// verb's own invariant check rolls back any successor whose author differs).
+#[sqlx::test(migrations = "../../migrations")]
+async fn writer_is_author_a_custodial_successor_is_authored_by_the_custodian(pool: PgPool) {
+    let (a, _) = fixture::seed_human_operator(&pool, "wia-custodian-a").await;
+    let (legacy, _) = fixture::seed_agent_with_group(&pool, "wia-unlinked-legacy").await;
+    let c = insert_claim(&pool, legacy, WORLD).await;
+    let ia = fixture::make_custodian(&pool, a).await;
+    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query("SELECT * FROM public.epigraph_arm_operator_binding()")
+            .execute(&mut *conn)
+            .await
+            .expect("arm");
+        (conn, ())
+    })
+    .await;
+
+    let run = supersede(&pool, &c.to_string(), &ia.to_string(), &a.to_string(), true).await;
+    assert_eq!(run.code, 0, "{}", run.show());
+    let (new, author, owner): (Uuid, Uuid, Uuid) =
+        sqlx::query_as("SELECT id, agent_id, owner_group_id FROM claims WHERE supersedes = $1")
+            .bind(c)
+            .fetch_one(&pool)
+            .await
+            .expect("one successor");
+    assert_eq!(author, a, "the successor is authored by the custodian A");
+    assert_eq!(owner, WORLD, "the successor stays world-owned");
+    let predecessor: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(c)
+        .fetch_one(&pool)
+        .await
+        .expect("the predecessor");
+    assert_eq!(predecessor, legacy, "the predecessor keeps its own author");
+    let actors: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT source_id FROM edges WHERE relationship = 'AUTHORED' \
+            AND source_type = 'agent' AND target_id = $1 AND properties ? 'supersede_act'",
+    )
+    .bind(new)
+    .fetch_all(&pool)
+    .await
+    .expect("act edges");
+    assert_eq!(actors, vec![a], "the act edge names A");
+    let recorded: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT details->'details'->>'writer', details->'details'->>'predecessor_author', \
+                details->'details'->>'author' \
+           FROM security_events WHERE event_type = 'platform.custodial_act'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("one custodial act");
+    assert_eq!(
+        recorded,
+        (Some(a.to_string()), Some(legacy.to_string()), None),
+        "the act records the writer and the predecessor's author, and no ambiguous `author`"
+    );
+    assert!(
+        run.stdout
+            .contains(&format!("\tauthor={a}\tpredecessor_author={legacy}\t")),
+        "{}",
+        run.show()
+    );
 }

@@ -162,9 +162,12 @@ async fn supersede_claim_embeds_the_replacement_on_the_app_role(pool: PgPool) {
     assert_eq!(body["embedded"], true, "the response reports it: {body}");
 }
 
-/// A writer of the claim's group supersedes a claim ANOTHER agent authored.
-/// The replacement keeps that author, who does not write the group; the
-/// vector must be stored on the stamp that wrote the row, the caller's.
+/// A writer of the claim's group supersedes a claim ANOTHER agent authored,
+/// one that does not write the group. Since ownership P3 the replacement is
+/// credited to the writer (the predecessor keeps the foreign author); the
+/// vector must be stored on the stamp that wrote the row, the caller's, never
+/// on the predecessor author's, which could not write the group the
+/// replacement lives in.
 #[sqlx::test(migrations = "../../migrations")]
 async fn supersede_claim_of_a_foreign_authors_claim_embeds_on_the_writers_stamp(pool: PgPool) {
     let (server, _) = app_role_server(&pool, 0xE2).await;
@@ -182,7 +185,7 @@ async fn supersede_claim_of_a_foreign_authors_claim_embeds_on_the_writers_stamp(
     .expect("membership");
     assert!(
         !author_writes,
-        "calibration: the inherited author is no member of the claim's group"
+        "calibration: the predecessor's author is no member of the claim's group"
     );
 
     let r = supersede_claim(
@@ -202,8 +205,8 @@ async fn supersede_claim_of_a_foreign_authors_claim_embeds_on_the_writers_stamp(
         .await
         .expect("replacement");
     assert_eq!(
-        new_author, author,
-        "calibration: the replacement inherits the foreign author"
+        new_author, caller,
+        "calibration: the replacement is credited to its writer, not the foreign author"
     );
     assert_eq!(
         current_and_embedded(&pool, new_id).await,

@@ -2101,7 +2101,10 @@ trimmed to fit the description budget:
 
 Create a new claim that supersedes an existing one (semantic versioning).
 Old claim's is_current flips to false; new claim's supersedes column points
-at the old. NEW CLAIM INHERITS THE OLD CLAIM'S agent_id. NEW CLAIM INHERITS
+at the old. THE NEW CLAIM IS CREDITED TO ITS WRITER (agent_id = the calling
+agent; on a claims:admin borrow the caller, never this server's agent) and
+stays in the old claim's owner group; the old claim keeps its author. NEW
+CLAIM INHERITS
 THE OLD CLAIM'S LABELS, except near-duplicate (the novelty gate's flag on
 the old submission); properties are not carried. WHO MAY: scope
 claims:write, and the caller must WRITE the group that owns the claim (admin

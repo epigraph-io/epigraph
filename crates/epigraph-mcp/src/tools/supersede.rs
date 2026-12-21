@@ -68,11 +68,12 @@ pub async fn supersede_claim(
     // writer's edge is the administrative cascade's job below.
     let truth = TruthValue::clamped(truth_value);
     //
-    // The replacement keeps the retired claim's author; the CALLER is recorded
-    // as its `AUTHORED` edge (backlog 73085534, ruling R-23), the #600
-    // convention for a claim authored by someone other than the agent that
-    // called. Not the borrowed server stamp: crediting the server agent would
-    // misattribute the act exactly as the inherited author did.
+    // The replacement is credited to the CALLER, the agent that wrote it
+    // (ownership P3, backlog 3d02368f: the writer is the author), and the
+    // caller is also recorded as its `AUTHORED` edge (backlog 73085534). It
+    // stays in the retired claim's owner group. Not the borrowed server
+    // stamp: an admin's borrow credits the calling admin, never the server
+    // agent whose transaction it borrows.
     let (new_id, old_id) = ClaimRepository::supersede_act_conn(
         &mut tx,
         Some(edge_key),
@@ -127,8 +128,9 @@ pub async fn supersede_claim(
     // best-effort (CLAUDE.md's write-path rule; backlog 7628ab2c): without a
     // vector it is invisible to recall. Stored on a connection stamped as
     // `actor`, the principal whose transaction just INSERTed the row (and so
-    // provably writes its owner group), not the inherited author, who may no
-    // longer write the group the claim lives in.
+    // provably writes its owner group) and, since ownership P3, the
+    // replacement's author. The retired claim's author may no longer write
+    // the group the claim lives in.
     let embedded = crate::claim_helper::embed_claim_author_stamped(
         server,
         actor,

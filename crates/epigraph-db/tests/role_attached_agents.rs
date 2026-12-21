@@ -4125,3 +4125,62 @@ async fn the_360_undo_restores_the_catalog_below_360(pool: PgPool) {
     let r = owner_may_run_on(&pool, ATTESTOR, None, Some(node), Some(Uuid::new_v4())).await;
     assert_eq!(code_of(&r).as_deref(), Some(UNDEFINED_FUNCTION), "{r:?}");
 }
+
+/// The supersede act, as a privileged (maintenance) session runs it, with
+/// `actor` as the agent that wrote the successor. Returns the successor.
+async fn supersede_as(pool: &PgPool, claim: Uuid, actor: Uuid) -> Uuid {
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        let (new, _) = epigraph_db::ClaimRepository::supersede_act_conn(
+            &mut tx,
+            None,
+            epigraph_core::ClaimId::from_uuid(claim),
+            "a restatement by an agent that only supersedes",
+            epigraph_core::TruthValue::new(0.6).expect("truth"),
+            "writer-is-author pin",
+            epigraph_db::SupersedeActor::new(actor, epigraph_db::SupersedeTool::SupersedeClaim),
+        )
+        .await
+        .expect("the act");
+        tx.commit().await.expect("commit");
+        (conn, new)
+    })
+    .await
+}
+
+/// Ownership P3 pins (backlog 3d02368f) on 161's AID05 and 248's
+/// register-first rule: an identity whose ONLY writes are supersedes is, once
+/// successors are credited to their writer, an identity that has AUTHORED
+/// claims. So the host's registration refuses to adopt it `AID05` (it is not
+/// an EpiClaw identity to adopt), and 248's attach no longer refuses it
+/// `ROL03` (the attachment is not what refuses it; AID05 does).
+///
+/// Red at the pre-P3 contract: the successor was credited to the predecessor's
+/// author, the writer authored nothing, so the attach was refused `ROL03` and
+/// the registration adopted it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_identity_whose_only_writes_are_supersedes_is_an_author_to_aid05_and_248(pool: PgPool) {
+    seed_role(&pool, ROLE).await;
+    let (author, a_group) = fixture::seed_agent_with_group(&pool, "p3-pin-author").await;
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "p3-pin-supersede-only").await;
+    let c = insert_claim(&pool, author, a_group)
+        .await
+        .expect("seed the author's claim");
+    let new = supersede_as(&pool, c, writer).await;
+    let credited: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(new)
+        .fetch_one(&pool)
+        .await
+        .expect("the successor");
+    assert_eq!(credited, writer, "the successor is credited to its writer");
+
+    let adopted = try_adopt(&pool, writer).await;
+    assert_eq!(
+        code_of(&adopted).as_deref(),
+        Some("AID05"),
+        "the registration refuses an unregistered identity credited with a successor: {adopted:?}"
+    );
+    try_attach(&pool, ROLE, writer)
+        .await
+        .expect("248: an identity that authored claims unregistered is attached as before");
+}

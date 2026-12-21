@@ -347,10 +347,11 @@ async fn authored_into(pool: &PgPool, claim: Uuid) -> Vec<(Uuid, String, serde_j
     .expect("read AUTHORED edges")
 }
 
-/// Backlog 73085534 (ruling R-23), over HTTP on the application role: a group
-/// writer W supersedes the human H's claim. The successor keeps H as its
-/// author, and W, the agent that performed the act, is recorded by exactly one
-/// `AUTHORED` edge to the successor, written with the act.
+/// Backlog 73085534, over HTTP on the application role: a group writer W
+/// supersedes the human H's claim. The successor is credited to W (ownership
+/// P3: the writer is the author), and W, the agent that performed the act, is
+/// recorded by exactly one `AUTHORED` edge to the successor, written with the
+/// act.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_writers_supersede_records_the_writer_as_the_successors_author_edge(pool: PgPool) {
     let state = app_role_state(&pool).await;
@@ -374,7 +375,10 @@ async fn a_writers_supersede_records_the_writer_as_the_successors_author_edge(po
         .fetch_one(&pool)
         .await
         .expect("the successor");
-    assert_eq!(author, h, "the successor inherits the predecessor's author");
+    assert_eq!(
+        author, w,
+        "the successor is credited to its writer W, not H"
+    );
     assert_eq!(
         authored_into(&pool, new).await,
         vec![(
@@ -388,8 +392,9 @@ async fn a_writers_supersede_records_the_writer_as_the_successors_author_edge(po
 
 /// Backlog 1a54283d (ruling R-85 (b)), over HTTP on the application role: the
 /// version-history row the supersede route writes for the successor names
-/// the agent that PERFORMED the act (`claim_versions.created_by` = W), not the
-/// author the successor inherits (H). The row is supplementary (a refused
+/// the agent that PERFORMED the act (`claim_versions.created_by` = W), which
+/// since ownership P3 is also the successor's author, never the predecessor's
+/// author H. The row is supplementary (a refused
 /// insert is logged and the act still commits), so its existence and its
 /// creator are asserted, not only the act's success.
 #[sqlx::test(migrations = "../../migrations")]
@@ -415,7 +420,10 @@ async fn a_writers_supersede_records_the_writer_as_the_version_rows_creator(pool
         .fetch_one(&pool)
         .await
         .expect("the successor");
-    assert_eq!(author, h, "the successor inherits the predecessor's author");
+    assert_eq!(
+        author, w,
+        "the successor is credited to its writer W, not H"
+    );
     let rows: Vec<(Option<Uuid>, String)> =
         sqlx::query_as("SELECT created_by, content FROM claim_versions WHERE claim_id = $1")
             .bind(new)
@@ -426,7 +434,7 @@ async fn a_writers_supersede_records_the_writer_as_the_version_rows_creator(pool
         rows,
         vec![(Some(w), format!("a correction of {c}"))],
         "one version row for the successor, created by the acting writer W, not the \
-         inherited author H"
+         predecessor's author H"
     );
 }
 
@@ -502,15 +510,22 @@ async fn http_supersede(
     .map(|(_, Json(resp))| resp.new_claim_id)
 }
 
-/// The supersede landed: the successor `new` of `old` keeps `author`, its one
-/// act edge names `caller`, and `old` is retired.
+/// The supersede landed: the successor `new` of `old` is credited to `caller`
+/// (ownership P3: the writer is the author), its one act edge names `caller`,
+/// and `old` is retired and keeps `author`.
 async fn assert_landed_for(pool: &PgPool, new: Uuid, old: Uuid, author: Uuid, caller: Uuid) {
-    let inherited: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+    let credited: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
         .bind(new)
         .fetch_one(pool)
         .await
         .expect("the successor");
-    assert_eq!(inherited, author, "the successor inherits the author");
+    assert_eq!(credited, caller, "the successor is credited to the caller");
+    let predecessor: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(old)
+        .fetch_one(pool)
+        .await
+        .expect("the predecessor");
+    assert_eq!(predecessor, author, "the predecessor keeps its author");
     let actors: Vec<Uuid> = authored_into(pool, new)
         .await
         .into_iter()
@@ -529,7 +544,8 @@ async fn successors(pool: &PgPool, claim: Uuid) -> i64 {
 }
 
 /// R-85 (a) over HTTP, armed: B's agent Y restates A's agent X's claim. It
-/// lands; the successor keeps X and its act edge names Y.
+/// lands; the successor is credited to Y (X keeps its claim) and its act edge
+/// names Y.
 ///
 /// Red before migration 185: the database refuses the act (OPL02: X belongs
 /// to A, not to Y's human).
@@ -543,8 +559,8 @@ async fn an_armed_supersede_of_another_humans_agent_is_bound_on_the_caller(pool:
 }
 
 /// R-85 (a) over HTTP, armed: A's agent X restates the unlinked legacy
-/// identity L's claim. It lands; the successor keeps L and its act edge names
-/// X.
+/// identity L's claim. It lands; the successor is credited to X (L keeps its
+/// claim) and its act edge names X.
 ///
 /// Red before migration 185: the database refuses the act (OPL01: L is bound
 /// to no human).
@@ -561,7 +577,7 @@ async fn an_armed_supersede_of_an_unbound_legacy_author_is_bound_on_the_caller(p
 /// holds a `writer` membership of A's group, so the route's act authority
 /// admits it, but U is bound to no human: its supersede of X's claim is
 /// refused by the database's writer binding (OPL01), and nothing is written.
-/// A transport that stamped the act as the inherited author, or ran it on a
+/// A transport that stamped the act as the predecessor's author, or ran it on a
 /// privileged session, would land it.
 ///
 /// CONTROL: once U is linked to A (X's own human), the same supersede lands
@@ -791,4 +807,59 @@ async fn claims_admin_passes_the_rule_and_the_database_still_decides(pool: PgPoo
         "claims:admin passed the per-claim rule; the refusal is the database's: {body}"
     );
     assert!(is_current(&pool, c).await, "nothing was written");
+}
+
+/// The writer is the author (ownership P3, backlog 3d02368f) over HTTP on the
+/// application role: a group writer W supersedes the human H's claim. The
+/// successor is AUTHORED by W; H's claim keeps H; the act edge names W,
+/// agreeing with the author; the successor stays in H's group (ownership is
+/// not credit).
+///
+/// Red at the pre-P3 contract: the successor inherits H.
+#[sqlx::test(migrations = "../../migrations")]
+async fn writer_is_author_a_group_writers_http_successor_is_authored_by_the_writer(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (h, hg) = seed_agent_with_group(&pool, "wia-http-human").await;
+    let (w, _) = seed_agent_with_group(&pool, "wia-http-writer").await;
+    add_member(&pool, hg, w, "writer").await;
+    let c = claim_of(&pool, h, hg, "group", "the group's claim").await;
+
+    let (_, Json(resp)) = supersede_claim(
+        ViewerExtractor(viewer(&pool, w).await),
+        State(state.clone()),
+        human(w, &["claims:write"]),
+        Path(c),
+        supersede_body(c),
+    )
+    .await
+    .expect("a writer of the owning group supersedes");
+    let new = resp.new_claim_id;
+    let author_and_owner = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT agent_id, owner_group_id FROM claims WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("the claim")
+        }
+    };
+    assert_eq!(
+        author_and_owner(new).await,
+        (w, hg),
+        "the successor is authored by W, not H, and stays in H's group"
+    );
+    assert_eq!(
+        author_and_owner(c).await,
+        (h, hg),
+        "the predecessor keeps its own author"
+    );
+    let actors: Vec<Uuid> = authored_into(&pool, new)
+        .await
+        .into_iter()
+        .map(|(source, _, _)| source)
+        .collect();
+    assert_eq!(actors, vec![w], "the act edge names W");
 }

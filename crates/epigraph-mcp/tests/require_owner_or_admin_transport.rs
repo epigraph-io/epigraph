@@ -198,13 +198,23 @@ async fn a_generated_signer_is_refused_every_claim_act_outside_its_groups(pool: 
     assert_eq!(labels(&pool, item).await, vec!["backlog".to_string()]);
 }
 
-/// Backlog 73085534 (ruling R-23) on the no-`AuthContext` (stdio) arm: the
-/// act runs as this server's write identity, so that agent is recorded as the
-/// successor's `AUTHORED` edge (exactly one, with the #600 properties), while
-/// the successor keeps the retired claim's author. The server's agent writes
-/// the claim's owning group and did not author the claim (ownership P1).
+/// Ownership P3 (backlog 3d02368f; the actor record of 73085534) on the
+/// no-`AuthContext` (stdio) arm: the act runs as this server's write identity,
+/// so the successor is CREDITED to that agent and that agent is its one
+/// `AUTHORED` edge (the #600 properties). The server's agent writes the
+/// claim's owning group and did not author the claim (ownership P1), so the
+/// predecessor keeps its own author.
+///
+/// The server's write identity is now an identity credited with a claim, and
+/// it must keep its exclusion from the legacy signer re-own (430's arm (d),
+/// which no longer reads credit): given an attested signing row and a signed
+/// legacy world edge, the re-own leaves that edge world-owned. (Mutation: 253's
+/// arm (d), which excluded a signing-key holder only while it was credited
+/// with NO claim, re-owns the edge to the server agent's group.)
+///
+/// Red at the pre-P3 contract: the successor kept the predecessor's author.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_stdio_supersede_records_the_servers_write_identity_as_the_actor(pool: PgPool) {
+async fn a_stdio_supersede_is_credited_to_the_servers_write_identity(pool: PgPool) {
     let (server, server_agent) = app_role_server(&pool, true).await;
     let (foreign_agent, _) = fixture::seed_agent_with_group(&pool, "rooa-actor-author").await;
     // Another agent's claim in a group the server's agent WRITES: a writer of
@@ -239,8 +249,17 @@ async fn a_stdio_supersede_records_the_servers_write_identity_as_the_actor(pool:
         .await
         .expect("the successor");
     assert_eq!(
-        author, foreign_agent,
-        "the successor inherits the predecessor's author"
+        author, server_agent,
+        "the successor is credited to the server's write identity"
+    );
+    let predecessor: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(foreign_claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the predecessor");
+    assert_eq!(
+        predecessor, foreign_agent,
+        "the predecessor keeps its author"
     );
     let authored: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
         "SELECT source_id, source_type, COALESCE(properties, '{}'::jsonb) FROM edges \
@@ -258,6 +277,65 @@ async fn a_stdio_supersede_records_the_servers_write_identity_as_the_actor(pool:
             serde_json::json!({"tool": "supersede_claim", "was_created": true, "supersede_act": "supersede_claim"}),
         )],
         "the server's write identity performed the act and is recorded"
+    );
+
+    // The credited server identity keeps its legacy re-own exclusion.
+    sqlx::query(
+        "INSERT INTO agent_keys (agent_id, public_key, key_type, status) \
+         VALUES ($1, decode(repeat('c7', 32), 'hex'), 'signing', 'active')",
+    )
+    .bind(server_agent)
+    .execute(&pool)
+    .await
+    .expect("an attested signing row (privileged)");
+    let a = fixture::seed_public_claim(&pool, foreign_agent, "a legacy edge's source").await;
+    let b = fixture::seed_public_claim(&pool, foreign_agent, "a legacy edge's target").await;
+    let edge = fixture::seed_edge(&pool, a, b).await;
+    sqlx::query(
+        "UPDATE edges SET signature = decode(repeat('ab', 64), 'hex'), signer_id = $2 \
+          WHERE id = $1",
+    )
+    .bind(edge)
+    .bind(server_agent)
+    .execute(&pool)
+    .await
+    .expect("the server signs the legacy edge (privileged)");
+    let owner_of_edge = |pool: PgPool| async move {
+        sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
+            "SELECT owner_group_id, writer_group_id FROM edges WHERE id = $1",
+        )
+        .bind(edge)
+        .fetch_one(&pool)
+        .await
+        .expect("edge")
+    };
+    assert_eq!(
+        owner_of_edge(pool.clone()).await,
+        (Uuid::nil(), None),
+        "CALIBRATION: a legacy-shaped world edge with no recorded writer"
+    );
+    let _reowned: i64 = fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query(
+            "SELECT set_config('epigraph.group_ids', '', false), \
+                    set_config('epigraph.writable_group_ids', '', false), \
+                    set_config('epigraph.principal_id', '', false)",
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("an unstamped maintenance session");
+        let n: i64 = sqlx::query_scalar(
+            "SELECT public.epigraph_reown_legacy_edges_to_signer(100, ARRAY[]::uuid[])",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("the legacy signer re-own");
+        (conn, n)
+    })
+    .await;
+    assert_eq!(
+        owner_of_edge(pool.clone()).await,
+        (Uuid::nil(), None),
+        "a credited server signer stays excluded from the legacy re-own"
     );
 }
 

@@ -270,8 +270,9 @@ impl EpiGraphMcpFull {
     /// The key this server attests the edges it INSERTS with (rulings R-49,
     /// R-50): its signer, recorded as `edges.signer_id` =
     /// [`Self::signer_agent_id`]. The signer is never the edge's author: an
-    /// edge's author is its source claim's (`backfill_factors::EDGE_QUERY`,
-    /// the operator's `EDGE_WRITER_SQL`).
+    /// edge's author is its source claim's (`backfill_factors::EDGE_QUERY`;
+    /// the operator's `EDGE_WRITER_SQL` reads the source claim's origin
+    /// author).
     ///
     /// # Errors
     ///
@@ -1533,7 +1534,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Create a new claim that supersedes an existing one: the old claim's is_current flips to false and the new claim's supersedes points at it. NEW CLAIM INHERITS THE OLD CLAIM'S agent_id. NEW CLAIM INHERITS THE OLD CLAIM'S LABELS, except near-duplicate; properties are not carried. WHO MAY: scope claims:write and WRITE the group that owns the claim (authorship is not enough), or claims:admin. A claim you cannot read is reported as not found; one you can read but may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\" and nothing written. The retirement and the new claim commit together under the caller's own authority; a claims:admin caller on a claim it does not write borrows this server's agent's authority only while its token's client record still grants claims:admin (otherwise ADM02, nothing written). The cascade onto other writers' edges and BBAs is administrative: cascade.status=\"deferred\", applied by the replay timer. dependents lists each current claim the retired claim supports or corroborates that you can read, through an edge you can read, read before the cascade; belief_cascade.targets names only those the cascade repairs. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim. Details: docs/architecture/mcp-tool-reference.md#supersede_claim"
+        description = "Create a new claim that supersedes an existing one: the old claim's is_current flips to false and the new claim's supersedes points at it. THE NEW CLAIM IS CREDITED TO ITS WRITER (agent_id = the calling agent; on a claims:admin borrow the caller, never this server's agent) and stays in the old claim's owner group; the old claim keeps its author. NEW CLAIM INHERITS THE OLD CLAIM'S LABELS, except near-duplicate; properties are not carried. WHO MAY: scope claims:write and WRITE the group that owns the claim (authorship is not enough), or claims:admin. A claim you cannot read is reported as not found; one you can read but may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\" and nothing written. The retirement and the new claim commit together under the caller's own authority; a claims:admin caller on a claim it does not write borrows this server's agent's authority only while its token's client record still grants claims:admin (otherwise ADM02, nothing written). The cascade onto other writers' edges and BBAs is administrative: cascade.status=\"deferred\", applied by the replay timer. dependents lists each current claim the retired claim supports or corroborates that you can read, through an edge you can read, read before the cascade; belief_cascade.targets names only those the cascade repairs. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim. Details: docs/architecture/mcp-tool-reference.md#supersede_claim"
     )]
     async fn supersede_claim(
         &self,

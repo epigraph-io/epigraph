@@ -360,7 +360,10 @@ async fn an_opl02_supersede_is_a_coded_invalid_request(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .expect("successor");
-    assert_eq!(author, s.x, "CONTROL: the successor keeps X");
+    assert_eq!(
+        author, z,
+        "CONTROL: the successor is credited to its writer Z (ownership P3)"
+    );
 }
 
 /// K5 / addendum (c2), the realistic refusal: a `claims:admin` caller borrows
