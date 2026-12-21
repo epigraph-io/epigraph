@@ -320,11 +320,13 @@ pub async fn add_step(
 /// generations may share, is not written (backlog 99f6dd92; see
 /// `epigraph_ingest_executor::delete_step`).
 ///
-/// Same stamp as [`add_step`], the caller's own. The retirement runs through
-/// migration 364's definer `epigraph_retire_plan_members`, which admits a
-/// session that writes the `workflows` row's owner group, or the owner or
-/// co-owner group of each membership edge; anyone else is `StepNotWritable`,
-/// and nothing is written. The `step_follows` edge that then links the
+/// Same stamp as [`add_step`], the caller's own. Removing a step is a
+/// retirement: the workflow gate requires a live ADMIN of the workflow's
+/// owner group (`DELETE_STEP_NEEDS`), and the retirement runs through the
+/// definer `epigraph_retire_plan_members` (re-bodied by migration 435), which
+/// re-checks exactly that: a live ADMIN of the `workflows` row's owner group,
+/// or a privileged session. Anyone else is refused (`WFO05`, surfaced as
+/// `StepNotWritable`), and nothing is written. The `step_follows` edge that then links the
 /// step's neighbours is an ordinary INSERT on that stamp, signed by this
 /// server's key.
 pub async fn delete_step(

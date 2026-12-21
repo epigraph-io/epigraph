@@ -1759,7 +1759,9 @@ contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included. Its workflow authority rules (the
 submitter, operator and delegate arms) are superseded by ownership P1: the
 workflow's owner group controls it ("Submitter and authority" under
-ingest_workflow).
+ingest_workflow). So is its executes adoption rule (a step "that the caller
+or the workflow's submitter wrote"): a step outside the plan's lineage is
+adopted only by a live writer of the step claim's owner group.
 
 Create a cross-tier structural edge between two existing claims
 (decomposes_to, section_follows, or continues_argument), or a workflow

@@ -576,10 +576,11 @@ async fn remove_follows_pair(
 ///
 /// Since migration 413 a PUBLIC plan's `executes` edge is owned by the plan's
 /// group, so row security admits its INSERT only from a session that writes
-/// that group. A caller the workflow gate admits by identity (the plan's
-/// submitter, the submitter's operator, a delegate live-linked to either, the
-/// audited admin arm) need not write it (operator ruling 2026-12-06, option
-/// 1). So when the plan is public, owned by a real group, and the session's
+/// that group. Since ownership P1 the workflow gate admits only a writer of
+/// the plan's owner group or the audited admin arm, and the admin arm need
+/// not write that group (operator ruling 2026-12-06, option 1); the recorded
+/// submitter, its operator and their delegates are no arm. So when the plan
+/// is public, owned by a real group, and the session's
 /// row security would refuse an edge in that group
 /// (`GroupMembershipRepository::session_admits_group_write_conn`: not a
 /// privileged session, and the stamp does not write it), the edge goes
