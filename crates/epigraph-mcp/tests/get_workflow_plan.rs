@@ -34,6 +34,15 @@ fn uuid_of(v: &Value) -> Uuid {
     v.as_str().expect("uuid string").parse().expect("uuid")
 }
 
+/// The stored `workflows` row's owner group, read by the harness superuser.
+async fn row_owner(pool: &PgPool, wf: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT owner_group_id FROM workflows WHERE id = $1")
+        .bind(wf)
+        .fetch_one(pool)
+        .await
+        .expect("harness: the workflows row's owner group")
+}
+
 async fn ingest_vectors(
     server: &epigraph_mcp::EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -86,7 +95,8 @@ fn assert_items_are_the_vectors(p: &Value) {
 }
 
 /// Another caller reads the public plan through the tool: the vectors' items,
-/// order and digest, and the ingesting caller as the recorded submitter.
+/// order and digest, the ingesting caller as the recorded submitter, and the
+/// `workflows` row's stored owner group as `owner_group_id`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_tool_reads_the_vector_plan_and_digest(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -100,6 +110,10 @@ async fn the_tool_reads_the_vector_plan_and_digest(pool: PgPool) {
     assert_eq!(p["hidden_count"], json!(0));
     assert_eq!(p["unindexed_edges"], json!(0));
     assert_eq!(p["submitter"], json!(owner.to_string()));
+
+    // The `workflows` row's owner group, as stored, outside the digest above.
+    let stored = row_owner(&pool, wf).await;
+    assert_eq!(p["owner_group_id"], json!(stored.to_string()), "{p}");
 }
 
 /// `deprecate_workflow` writes the kill switch: the row reads `retired` (its
@@ -148,7 +162,9 @@ async fn a_deprecated_workflow_reads_retired_with_its_frozen_items(pool: PgPool)
 
 /// A caller who can see none of the plan's `executes` edges gets not-found,
 /// and the error names no claim and quotes no content. Calibrated by a member
-/// of the plan's group reading it through the same tool.
+/// of the plan's group reading it through the same tool; that member's plan
+/// reports the row's owner group, which is not the items' group (only the
+/// claims were restricted), with the vectors' digest.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_caller_who_sees_no_edge_gets_not_found_and_nothing_else(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -202,6 +218,12 @@ async fn a_caller_who_sees_no_edge_gets_not_found_and_nothing_else(pool: PgPool)
         .unwrap()
         .iter()
         .all(|i| i["owner_group_id"] == json!(g.to_string())));
+    // Only the claims moved: the row keeps its own owner group, and the plan
+    // reports the ROW's, not the items' G.
+    let stored = row_owner(&pool, wf).await;
+    assert_ne!(stored, g, "calibration: the row did not move");
+    assert_eq!(p["owner_group_id"], json!(stored.to_string()), "{p}");
+    assert_eq!(p["digest_echo"], vectors()["ingest"]["wfd1"]);
 }
 
 /// The body's `chain_order`, insisting on an array of claim ids.

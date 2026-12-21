@@ -445,6 +445,76 @@ async fn a_public_plan_reports_public_items_and_their_stored_owner(pool: PgPool)
     }
 }
 
+/// The stored `workflows` row's owner group, read by the harness superuser.
+async fn row_owner(pool: &PgPool, workflow_id: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT owner_group_id FROM workflows WHERE id = $1")
+        .bind(workflow_id)
+        .fetch_one(pool)
+        .await
+        .expect("harness: the workflows row's owner group")
+}
+
+/// The plan carries the `workflows` ROW's owner group (`owner_group_id` at the
+/// top level), which a pinned-workflow resolver checks against the team it
+/// pinned. It is the row's, not an item's, and it follows the row:
+///
+/// 1. the plan is ingested public into the curator's group and only its
+///    CLAIMS are restricted to G (the row stays where it was), so the row's
+///    owner group differs from every item's (calibrated);
+/// 2. the plan half of the restriction then moves the row into G, and the
+///    plan reports G.
+///
+/// Both times the field is outside the digest: the echo still equals the
+/// independently computed `wfd1`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_plan_carries_the_workflow_rows_owner_group_outside_the_digest(pool: PgPool) {
+    let (curator, curator_own) =
+        fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "workflow-plan-writer").await;
+    let (reader, _) = fixture::seed_agent_with_group(&pool, "workflow-plan-reader").await;
+    let g = team_group(&pool, writer, "workflow-plan role group").await;
+    add_member(&pool, g, reader, "reader").await;
+    let api = Api::prod_shaped(&pool).await;
+    let wf = api
+        .ingest(
+            &token(curator, WRITE_SCOPES),
+            &public_in(extraction(), curator_own),
+        )
+        .await;
+    let claims: Vec<Uuid> = vector_plan()
+        .iter()
+        .map(|i| uuid_of(&i["claim_id"]))
+        .collect();
+    let mut conn = pool.acquire().await.expect("acquire");
+    let moved = PrivatizationRepository::restrict_claims_conn(&mut conn, &claims, g)
+        .await
+        .expect("restrict the claims");
+    assert_eq!(moved.len(), claims.len(), "every claim moved");
+
+    let stored = row_owner(&pool, wf).await;
+    assert_eq!(stored, curator_own, "calibration: the row stays put");
+    let p = api.plan(&token(reader, READ_SCOPES), wf).await;
+    assert_items_are_the_vectors(&p);
+    assert_eq!(p["owner_group_id"], json!(stored.to_string()), "{p}");
+    for item in p["items"].as_array().unwrap() {
+        assert_eq!(
+            item["owner_group_id"],
+            json!(g.to_string()),
+            "calibration: every item is in G, not the row's group: {item}"
+        );
+    }
+    assert_eq!(p["digest_echo"], vectors()["ingest"]["wfd1"]);
+
+    PrivatizationRepository::restrict_plan_workflows_conn(&mut conn, &moved, g)
+        .await
+        .expect("restrict the plan's row");
+    drop(conn);
+    assert_eq!(row_owner(&pool, wf).await, g, "calibration: the row moved");
+    let p = api.plan(&token(reader, READ_SCOPES), wf).await;
+    assert_eq!(p["owner_group_id"], json!(g.to_string()), "{p}");
+    assert_eq!(p["digest_echo"], vectors()["ingest"]["wfd1"]);
+}
+
 /// A non-member sees no `executes` edge of a G-private plan, so it has no plan
 /// to read: 404, with no claim id and no content in the body. (The exact
 /// number of hidden items is not countable on an RLS-bound connection: each
