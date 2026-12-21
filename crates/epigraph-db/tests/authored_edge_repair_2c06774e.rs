@@ -56,23 +56,41 @@ async fn claim(
     current: bool,
     properties: serde_json::Value,
 ) -> Uuid {
+    claim_owned(pool, agent, at, supersedes, current, properties, None).await
+}
+
+/// [`claim`] with its tenancy: public and world-owned for `None`, otherwise
+/// `visibility = 'group'` owned by the given group.
+async fn claim_owned(
+    pool: &PgPool,
+    agent: Uuid,
+    at: &str,
+    supersedes: Option<Uuid>,
+    current: bool,
+    properties: serde_json::Value,
+    group: Option<Uuid>,
+) -> Uuid {
     let id = Uuid::new_v4();
     let hash: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
-    let world = fixture::world_group(pool).await;
+    let (visibility, owner) = match group {
+        Some(g) => ("group", g),
+        None => ("public", fixture::world_group(pool).await),
+    };
     sqlx::query(&format!(
         "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
                              visibility, owner_group_id, supersedes, properties, created_at, \
                              updated_at) \
-         VALUES ($1, $2, $3, 0.6, $4, $5, 'public', $6, $7, $8, {at}, {at})"
+         VALUES ($1, $2, $3, 0.6, $4, $5, $9, $6, $7, $8, {at}, {at})"
     ))
     .bind(id)
     .bind(format!("authored repair claim {id}"))
     .bind(&hash)
     .bind(agent)
     .bind(current)
-    .bind(world)
+    .bind(owner)
     .bind(supersedes)
     .bind(properties)
+    .bind(visibility)
     .execute(pool)
     .await
     .unwrap_or_else(|e| panic!("seed claim at {at}: {e}"));
@@ -836,4 +854,175 @@ async fn the_runbooks_refuse_an_rls_role_and_a_mistyped_flag(pool: PgPool) {
     assert_eq!(edge_table(&pool).await, before);
     assert!(!backup_exists(&pool).await);
     assert!(!f.expected.is_empty());
+}
+
+/// `(visibility, owner, co-owner, declared owner, declared co-owner)` of an
+/// edge.
+type Tenancy = (String, Uuid, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+
+async fn tenancy(pool: &PgPool, edge: Uuid) -> Tenancy {
+    let r = sqlx::query(
+        "SELECT visibility::text AS v, owner_group_id, co_owner_group_id, \
+                declared_owner_group_id, declared_co_owner_group_id \
+           FROM edges WHERE id = $1",
+    )
+    .bind(edge)
+    .fetch_one(pool)
+    .await
+    .expect("edge tenancy");
+    (
+        r.get("v"),
+        r.get("owner_group_id"),
+        r.get("co_owner_group_id"),
+        r.get("declared_owner_group_id"),
+        r.get("declared_co_owner_group_id"),
+    )
+}
+
+/// The tenancy a fresh `source -> target` AUTHORED INSERT derives, read inside
+/// a transaction that is rolled back.
+async fn fresh_tenancy(pool: &PgPool, source: Uuid, target: Uuid) -> Tenancy {
+    let mut tx = pool.begin().await.expect("begin");
+    let r = sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'agent', $2, 'claim', 'AUTHORED') \
+         RETURNING visibility::text AS v, owner_group_id, co_owner_group_id, \
+                   declared_owner_group_id, declared_co_owner_group_id",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("fresh edge");
+    let t = (
+        r.get("v"),
+        r.get("owner_group_id"),
+        r.get("co_owner_group_id"),
+        r.get("declared_owner_group_id"),
+        r.get("declared_co_owner_group_id"),
+    );
+    tx.rollback().await.expect("rollback");
+    t
+}
+
+/// Whether the anonymous public viewer can read the edge.
+async fn publicly_readable(pool: &PgPool, edge: Uuid) -> bool {
+    let viewer = fixture::public_viewer(pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    EdgeSignatureRepository::verify_conn(&mut conn, &viewer, edge)
+        .await
+        .expect("verify")
+        .is_some()
+}
+
+async fn apply_all(pool: &PgPool, fp: &str) -> BTreeMap<Uuid, Listed> {
+    run(pool, &[("apply", "on"), ("census", fp), ("batch", "100")])
+        .await
+        .expect("apply")
+        .0
+}
+
+/// The replacement takes the tenancy a fresh INSERT of the edge on the
+/// original claim derives, never the moved row's tuple: a public original
+/// whose group-private successor took the edge gets its credit back in public,
+/// a recorded declaration survives, and a group-private original stays so.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replacement_takes_the_tenancy_a_fresh_insert_derives(pool: PgPool) {
+    let (a, ga) = fixture::seed_agent_with_group(&pool, "authored-repair-ta").await;
+    let (b, gb) = fixture::seed_agent_with_group(&pool, "authored-repair-tb").await;
+    let (_, gd) = fixture::seed_agent_with_group(&pool, "authored-repair-td").await;
+    let world = fixture::world_group(&pool).await;
+    let none = serde_json::json!({});
+    let h = |n: i64| format!("now() - interval '{n} hours'");
+    let mut expected = BTreeMap::new();
+
+    // P. A's public X; B's successor X1, private to B's group, took A's edge.
+    let x = claim(&pool, a, &h(100), None, true, none.clone()).await;
+    let e_pub = authored(&pool, a, x, &h(99)).await;
+    let x1 = claim_owned(&pool, b, &h(50), Some(x), true, none.clone(), Some(gb)).await;
+    retire(&pool, x).await;
+    move_edge(&pool, e_pub, x1).await;
+    assert_eq!(
+        tenancy(&pool, e_pub).await,
+        ("group".into(), gb, None, None, None),
+        "fixture: the move made the edge private to B's group, with no declaration"
+    );
+    expected.insert(
+        e_pub,
+        listed("target_newer", "supersede", "restore", Some(x)),
+    );
+
+    // D. An edge DECLARED private to gd between two public endpoints, then
+    //    carried onto a public successor: the declaration is its record.
+    let y = claim(&pool, a, &h(100), None, true, none.clone()).await;
+    let e_decl: Uuid = sqlx::query_scalar(&format!(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties, visibility, owner_group_id, created_at) \
+         VALUES ($1, 'agent', $2, 'claim', 'AUTHORED', '{{}}', 'group', $3, {}) RETURNING id",
+        h(99)
+    ))
+    .bind(a)
+    .bind(y)
+    .bind(gd)
+    .fetch_one(&pool)
+    .await
+    .expect("declared edge");
+    assert_eq!(
+        tenancy(&pool, e_decl).await,
+        ("group".into(), gd, None, Some(gd), None),
+        "fixture: the edge records its declaration"
+    );
+    let y1 = claim(&pool, b, &h(50), Some(y), true, none.clone()).await;
+    retire(&pool, y).await;
+    move_edge(&pool, e_decl, y1).await;
+    assert_eq!(tenancy(&pool, e_decl).await.3, Some(gd), "fixture");
+    expected.insert(
+        e_decl,
+        listed("target_newer", "supersede", "restore", Some(y)),
+    );
+
+    // G. A's Z, private to A's group; B's successor (private to B's group:
+    //    a successor of a private claim may not be public) took the edge.
+    let z = claim_owned(&pool, a, &h(100), None, true, none.clone(), Some(ga)).await;
+    let e_grp = authored(&pool, a, z, &h(99)).await;
+    let z1 = claim_owned(&pool, b, &h(50), Some(z), true, none.clone(), Some(gb)).await;
+    retire(&pool, z).await;
+    move_edge(&pool, e_grp, z1).await;
+    expected.insert(
+        e_grp,
+        listed("target_newer", "supersede", "restore", Some(z)),
+    );
+
+    let want_pub = fresh_tenancy(&pool, a, x).await;
+    assert_eq!(want_pub, ("public".into(), world, None, None, None));
+    let want_grp = fresh_tenancy(&pool, a, z).await;
+    assert_eq!(want_grp, ("group".into(), ga, None, None, None));
+
+    let (dry, fp) = run(&pool, &[]).await.expect("dry run");
+    assert_eq!(dry, expected, "the dry run's census");
+    apply_all(&pool, &fp.expect("fingerprint")).await;
+
+    let replacement = |rows: Vec<serde_json::Value>| -> Uuid {
+        assert_eq!(rows.len(), 1, "one replacement: {rows:?}");
+        rows[0]["id"].as_str().unwrap().parse().unwrap()
+    };
+    let r_pub = replacement(in_force_authored(&pool, a, x).await);
+    assert_eq!(
+        tenancy(&pool, r_pub).await,
+        want_pub,
+        "the restored credit on a public claim takes a fresh INSERT's tenancy"
+    );
+    assert!(
+        publicly_readable(&pool, r_pub).await,
+        "the restored credit on a public claim is public"
+    );
+    let r_decl = replacement(in_force_authored(&pool, a, y).await);
+    assert_eq!(
+        tenancy(&pool, r_decl).await,
+        ("group".into(), gd, None, Some(gd), None),
+        "a recorded declaration survives the repair"
+    );
+    let r_grp = replacement(in_force_authored(&pool, a, z).await);
+    assert_eq!(tenancy(&pool, r_grp).await, want_grp);
+    assert!(!publicly_readable(&pool, r_grp).await);
 }

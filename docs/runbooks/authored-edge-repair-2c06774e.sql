@@ -125,19 +125,28 @@
 --      relationship, properties, labels, `valid_from`, `created_at`),
 --      `valid_to` NULL, and UNSIGNED: an attestation is an Ed25519 signature
 --      by a writer's key, which SQL cannot make, and the database writes none
---      on its own. Its tenancy is not chosen here: the edges tenancy trigger
---      derives it from the two endpoints at the INSERT, as it did for the
---      original edge (the moved row's columns are only the declaration it
---      may honour), so the replacement is never wider than the meet of the
---      agent and the original claim. The backup row is the record that the
---      replacement is a repair.
+--      on its own. Its tenancy is NOT copied: the moved row's tuple is its
+--      meet with the moved target (a group-private successor made it
+--      group-private), and a copied group tuple between two public endpoints
+--      would be kept by the tenancy trigger's no-widening arm and recorded as
+--      a declaration nobody made (migrations 413, 260). The INSERT binds the
+--      moved row's recorded declaration when it carries one, and the world
+--      tuple otherwise, so the trigger derives what a fresh INSERT of the
+--      edge on the original claim derives: the meet of the agent and the
+--      original claim, or the declaration where both are public. Its
+--      `writer_group_id` is the session's (none on the migration DSN); the
+--      backup row keeps the moved row's. The backup row is the record that
+--      the replacement is a repair.
 --   4. the POST-RUN SIGNATURE CHECK, in the same transaction: every retired
 --      edge's attestation-covered columns, `signature`, `signer_id` and
 --      `content_hash` equal its backed-up row (so its signature verifies,
 --      or fails, exactly as before), its `valid_to` is this run's; every
 --      replacement exists in force, unsigned, with the original target and
---      the moved row's other covered columns; no repaired edge is still in
---      the census. Any difference raises and the whole batch rolls back.
+--      the moved row's other covered columns, and the tenancy a fresh INSERT
+--      derives (no declaration the moved row did not carry); no repaired edge
+--      is still in the census. Any difference raises and the whole batch
+--      rolls back. The dry run's NOTICEs count the pending restores that
+--      carry a declaration and those whose group tuple is re-derived.
 --
 -- The moved row is kept, retired, as the history of what the cascade did.
 -- The backup table is the audit of the repair: keep it until the repair is
@@ -392,6 +401,18 @@ BEGIN
         RAISE NOTICE 'authored repair census: arm % cause % resolution %: % rows (% done, % signed)',
             v_row.arm, v_row.cause, v_row.resolution, v_row.n, v_row.done, v_row.signed;
     END LOOP;
+    -- The replacements' tenancy (step 3): how many pending restores carry a
+    -- declaration (kept when the original is public), and how many moved rows
+    -- are group-private only because their moved target is (re-derived from
+    -- the original, which may make the restored credit public again).
+    SELECT count(*) FILTER (WHERE e.declared_owner_group_id IS NOT NULL),
+           count(*) FILTER (WHERE e.declared_owner_group_id IS NULL AND e.visibility = 'group')
+      INTO v_done, v_left
+      FROM authored_repair_census c
+      JOIN public.edges e ON e.id = c.edge_id
+     WHERE c.state = 'pending' AND c.resolution = 'restore';
+    RAISE NOTICE 'authored repair tenancy: % pending restores carry a declaration (kept); % carry a derived group tuple the replacement re-derives from the original claim',
+        v_done, v_left;
     RAISE NOTICE 'authored repair census fingerprint: %', v_fp;
 
     IF NOT v_apply THEN
@@ -463,7 +484,15 @@ BEGIN
       FROM authored_repair_batch b
      WHERE e.id = b.edge_id;
 
-    -- (3) the replacement on the original claim, unsigned.
+    -- (3) the replacement on the original claim, unsigned. Its tenancy is
+    -- what a fresh INSERT of the edge derives, never the moved row's tuple:
+    -- that tuple is the meet with the MOVED target (a group-private successor
+    -- makes it group-private), and a group tuple bound between two public
+    -- endpoints is kept by the tenancy trigger's no-widening arm and recorded
+    -- as a declaration (migrations 413 and 260). So the INSERT binds the
+    -- moved row's DECLARATION when it has one (260 carries it unchanged
+    -- across a re-point) and the world tuple otherwise, which leaves the
+    -- trigger to derive the meet of the agent and the original claim.
     INSERT INTO public.edges
     SELECT (jsonb_populate_record(NULL::public.edges,
                 k.edge_row || jsonb_build_object(
@@ -472,7 +501,15 @@ BEGIN
                     'valid_to', NULL,
                     'signature', NULL,
                     'signer_id', NULL,
-                    'content_hash', NULL))).*
+                    'content_hash', NULL,
+                    'visibility', CASE WHEN k.edge_row ->> 'declared_owner_group_id' IS NULL
+                                       THEN 'public' ELSE 'group' END,
+                    'owner_group_id', COALESCE(k.edge_row -> 'declared_owner_group_id',
+                                               to_jsonb('00000000-0000-0000-0000-000000000000'::uuid)),
+                    'co_owner_group_id', k.edge_row -> 'declared_co_owner_group_id',
+                    'declared_owner_group_id', NULL,
+                    'declared_co_owner_group_id', NULL,
+                    'writer_group_id', NULL))).*
       FROM ops_backup.authored_edge_repair_2c06774e k
       JOIN authored_repair_batch b ON b.edge_id = k.edge_id
      WHERE k.resolution = 'restore';
@@ -525,6 +562,43 @@ BEGIN
               AND r.signature IS NULL AND r.content_hash IS NULL);
     IF v_bad > 0 THEN
         RAISE EXCEPTION 'authored repair: post-run check: % replacements are missing or differ from the moved edge (batch rolled back)', v_bad
+            USING ERRCODE = 'XX000';
+    END IF;
+    -- The replacement's tenancy is the one a fresh agent -> claim INSERT
+    -- derives (413's meet for a structural edge; the declaration when the
+    -- moved row carried one and both endpoints are public), and it records no
+    -- declaration the moved row did not carry. This restates the trigger's
+    -- rule for this one edge shape: if the trigger's rule ever changes, the
+    -- check raises and the batch rolls back (fail closed).
+    SELECT count(*) INTO v_bad
+      FROM ops_backup.authored_edge_repair_2c06774e k
+      JOIN authored_repair_batch b ON b.edge_id = k.edge_id
+      JOIN public.edges r ON r.id = k.replacement_edge_id
+      CROSS JOIN LATERAL public.epigraph_node_tenancy(r.source_id, 'agent') sn
+      CROSS JOIN LATERAL public.epigraph_node_tenancy(r.target_id, 'claim') tn
+      CROSS JOIN LATERAL (
+          SELECT (k.edge_row ->> 'declared_owner_group_id')::uuid AS dg,
+                 (k.edge_row ->> 'declared_co_owner_group_id')::uuid AS dco
+      ) d
+      CROSS JOIN LATERAL (
+          SELECT CASE
+                     WHEN d.dg IS NOT NULL AND sn.v = 'public' AND tn.v = 'public'
+                          THEN ROW('group', d.dg, d.dco, d.dg, d.dco)
+                     WHEN sn.v = 'public' AND tn.v = 'public'
+                          THEN ROW('public', '00000000-0000-0000-0000-000000000000'::uuid,
+                                   NULL::uuid, NULL::uuid, NULL::uuid)
+                     WHEN sn.v = 'public' THEN ROW('group', tn.g, NULL::uuid, NULL::uuid, NULL::uuid)
+                     WHEN tn.v = 'public' OR sn.g = tn.g
+                          THEN ROW('group', sn.g, NULL::uuid, NULL::uuid, NULL::uuid)
+                     ELSE ROW('group', sn.g, tn.g, NULL::uuid, NULL::uuid)
+                 END::text AS want
+      ) x
+     WHERE k.resolution = 'restore'
+       AND ROW(r.visibility::text, r.owner_group_id, r.co_owner_group_id,
+               r.declared_owner_group_id, r.declared_co_owner_group_id)::text
+           IS DISTINCT FROM x.want;
+    IF v_bad > 0 THEN
+        RAISE EXCEPTION 'authored repair: post-run check: % replacements carry a tenancy a fresh INSERT would not derive (batch rolled back)', v_bad
             USING ERRCODE = 'XX000';
     END IF;
     SELECT count(*) INTO v_bad
