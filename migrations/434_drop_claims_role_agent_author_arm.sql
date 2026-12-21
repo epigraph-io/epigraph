@@ -20,7 +20,10 @@
 -- unit: drop the row arm, keep the freeze on the acting agent. A claim is
 -- controlled by its owner group's live writers and admins; the role-holder
 -- rule stops the attached agent itself from writing in its gap, and does not
--- follow the claim's author onto another principal's write.
+-- follow the claim's author onto another principal's write. (Which level of
+-- the owner group each act needs, e.g. ADMIN to retire or withdraw, is the
+-- application gate's job; row security admits by the session's writable
+-- groups, and this file changes neither.)
 --
 -- ===================================================================
 -- 2. THE CHANGE
