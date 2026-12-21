@@ -13,18 +13,19 @@
 //! is real: the harness superuser would store a vector whatever the stamp.
 //!
 //! The supersede arm with a FOREIGN author pins which identity stores the
-//! vector. The replacement inherits the retired claim's author, who need not
-//! write the group the claim lives in; the principal whose transaction just
-//! INSERTed the row does. Stamping the store from the inherited author leaves
-//! that arm unembedded.
+//! vector. The replacement is credited to its writer, the caller, while the
+//! retired predecessor keeps its foreign author, who need not write the group
+//! the claim lives in; the principal whose transaction just INSERTed the row
+//! does. Stamping the store from the predecessor's author leaves that arm
+//! unembedded.
 //!
 //! # Verified to fail
 //!
 //! With the four post-commit embed calls removed (`tools/supersede.rs::
 //! supersede_claim`, `tools/evolve_step.rs::evolve_step`), every arm fails on
 //! its `embedding IS NOT NULL` assertion. With `supersede_claim`'s store
-//! stamped from the inherited author instead of `actor`, the foreign-author
-//! arm fails the same way and the others pass.
+//! stamped from the predecessor's author instead of `actor`, the
+//! foreign-author arm fails the same way and the others pass.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;

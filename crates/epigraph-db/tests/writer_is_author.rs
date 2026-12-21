@@ -360,6 +360,14 @@ async fn the_guard_refuses_a_successor_attributed_to_an_unrelated_agent(pool: Pg
 /// author, so the claim carried TWO live unslotted rows (the writer's and the
 /// author's), not one under the writer. Mutation: drop `unique_per_key` and
 /// the second write inserts a row that 372's index refuses 23505.
+///
+/// This test STANDS IN for the real seed writer: it reads `claims.agent_id`
+/// itself and stores the `truth_value_seed` row through
+/// `MassFunctionRepository::store_with_perspective`, the way
+/// `epigraph_service::ds_auto::auto_wire_ds_update_filed_on`'s seed arm
+/// (`TRUTH_VALUE_SEED_METHOD`) derives its source. A change to how that
+/// function picks the seed's source is not caught here; review it against
+/// this pin.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_bba_re_derived_under_the_author_upserts_onto_the_writers_own_row(pool: PgPool) {
     let (x, x_group) = fixture::seed_agent_with_group(&pool, "c7-author").await;
