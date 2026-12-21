@@ -12,6 +12,12 @@
 //!   group who did not file the claim, and refuses the filer once it no longer
 //!   writes the group. Its edges are world-owned (migration 120), so the gate
 //!   is the only barrier there;
+//! * the label verbs (`PATCH /labels`, and a `PATCH` naming labels only) ask
+//!   for LABEL control, which migration 392's operator-team grant reaches: an
+//!   operated agent with no membership of its own relabels a claim its live
+//!   human operator's team owns. `PUT` and a `PATCH` naming `properties` ask
+//!   for CONTENT control, which that grant never reaches (OPW01 parity), so
+//!   the same agent is refused there with the coded rule and nothing written;
 //! * `POST /api/v1/claims/:id/retract` RETIRES the claim, so it needs an ADMIN
 //!   of the owning group (ruling: retire / withdraw need admin): a plain writer
 //!   is refused with rule `not_claim_admin`, an admin who did not write the
@@ -34,7 +40,11 @@
 //! `speaks_for` check, retract at writer level), every admission test here is
 //! refused, the ex-author's PUT / PATCH / labels / provenance land on the
 //! harness (and are refused without the coded rule on the application role),
-//! and the plain writer's retraction lands.
+//! and the plain writer's retraction lands. The operated-agent arm pins the
+//! verb each route asks for: `update_labels` or a labels-only `PATCH` asking
+//! for Content refuses its relabel, and a properties `PATCH` or a `PUT` asking
+//! for Label admits it past the gate (landing on the harness, refused without
+//! the coded rule by row security on the application role).
 
 mod viewer_fixture;
 
@@ -223,6 +233,39 @@ async fn demote_to_reader(pool: &PgPool, group: Uuid, agent: Uuid) {
     assert_eq!(n, 1, "exactly one membership demoted");
 }
 
+/// An OPERATED agent of the team: a registered human `operator` writes the
+/// team, and the agent (with its own OAuth client, as every caller here) is
+/// live-linked to that human and holds NO membership of the team itself. Its
+/// only claim to the team's rows is migration 392's operator-team grant,
+/// which reaches label writes alone.
+///
+/// Token issuance refuses an operated agent an HTTP token (migration 107), so
+/// production reaches this shape over REST only with a token minted before
+/// the link; the gate's verb choice is pinned here all the same, because it is
+/// the only branch that decides what the grant reaches.
+async fn seed_operated_agent(pool: &PgPool, team: Uuid, label: &str) -> Uuid {
+    let (operator, _) =
+        viewer_fixture::seed_human_operator(pool, &format!("{label}-operator")).await;
+    add_member(pool, team, operator, "writer").await;
+    let agent = seed_agent_with_client(pool, &format!("{label}-operated")).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let link = epigraph_db::AgentRepository::link_operator(&mut conn, agent, operator)
+        .await
+        .expect("live operator link");
+    assert!(link.link_live, "PREMISE: the operator link is live");
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM group_memberships \
+          WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(team)
+    .bind(agent)
+    .fetch_one(pool)
+    .await
+    .expect("count the agent's team rows");
+    assert_eq!(rows, 0, "PREMISE: the operated agent holds no team row");
+    agent
+}
+
 // ── calling the handlers ────────────────────────────────────────────────────
 
 fn token(agent: Uuid) -> AuthContext {
@@ -302,6 +345,33 @@ async fn patch(pool: &PgPool, state: &AppState, caller: Uuid, claim: Uuid, tag: 
                     "add_labels": [format!("own2-patch-{tag}")],
                 }))
                 .expect("PATCH body"),
+            ),
+        )
+        .await,
+    )
+    .await
+}
+
+/// A `PATCH` naming labels ONLY (no `properties`, no `trace_id`): the route
+/// classifies it as a label write.
+async fn patch_labels_only(
+    pool: &PgPool,
+    state: &AppState,
+    caller: Uuid,
+    claim: Uuid,
+    tag: &str,
+) -> Outcome {
+    outcome(
+        epigraph_api::routes::claims::patch_claim(
+            viewer(pool, caller).await,
+            State(state.clone()),
+            Some(Extension(token(caller))),
+            Path(claim),
+            Json(
+                serde_json::from_value(json!({
+                    "add_labels": [format!("own2-patch-labels-{tag}")],
+                }))
+                .expect("labels-only PATCH body"),
             ),
         )
         .await,
@@ -505,6 +575,71 @@ async fn an_ex_writer_author_is_refused_by_the_gate_on_the_app_role(pool: PgPool
 async fn an_ex_writer_author_is_refused_by_the_gate_on_the_harness(pool: PgPool) {
     let state = harness_state(&pool).await;
     an_ex_writer_author_is_refused_by_the_gate(pool, state, "harness").await;
+}
+
+// ── (a') the verb: label control vs content control ─────────────────────────
+
+/// An operated agent of the team (no membership of its own; its operator
+/// writes the team) is refused `PUT` and a properties `PATCH` by the gate,
+/// with the coded rule and nothing written, and relabels the claim through
+/// `PATCH /labels` and a labels-only `PATCH`.
+async fn an_operated_agent_relabels_but_never_edits_content(
+    pool: PgPool,
+    state: AppState,
+    shape: &str,
+) {
+    let t = seed_team(&pool, &format!("{shape}-operated")).await;
+    let agent = seed_operated_agent(&pool, t.team, &format!("{shape}-operated")).await;
+    let before = row(&pool, t.claim).await;
+
+    assert_coded_refusal(
+        shape,
+        "the operated agent's PUT",
+        put(&pool, &state, agent, t.claim, "op").await,
+        t.claim,
+        "not_claim_writer",
+    );
+    assert_coded_refusal(
+        shape,
+        "the operated agent's properties PATCH",
+        patch(&pool, &state, agent, t.claim, "op").await,
+        t.claim,
+        "not_claim_writer",
+    );
+    assert_eq!(
+        row(&pool, t.claim).await,
+        before,
+        "{shape}: no content write landed"
+    );
+
+    relabel(&pool, &state, agent, t.claim, "op")
+        .await
+        .unwrap_or_else(|e| panic!("{shape}: the operated agent's label PATCH: {e:?}"));
+    patch_labels_only(&pool, &state, agent, t.claim, "op")
+        .await
+        .unwrap_or_else(|e| panic!("{shape}: the operated agent's labels-only PATCH: {e:?}"));
+
+    let (truth, props, labels) = row(&pool, t.claim).await;
+    assert!((truth - before.0).abs() < 1e-9, "{shape}: truth unchanged");
+    assert_eq!(props, before.1, "{shape}: properties unchanged");
+    for want in ["own2-label-op", "own2-patch-labels-op", "before"] {
+        assert!(
+            labels.iter().any(|l| l == want),
+            "{shape}: label {want:?} on the row: {labels:?}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agent_relabels_but_never_edits_content_on_the_app_role(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    an_operated_agent_relabels_but_never_edits_content(pool, state, "app-role").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agent_relabels_but_never_edits_content_on_the_harness(pool: PgPool) {
+    let state = harness_state(&pool).await;
+    an_operated_agent_relabels_but_never_edits_content(pool, state, "harness").await;
 }
 
 // ── (b) set_provenance ──────────────────────────────────────────────────────
