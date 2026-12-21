@@ -1018,11 +1018,11 @@ pub async fn delete_step(
         });
     };
 
-    // Through migration 364's definer, all or nothing: edges are writer-owned
-    // (migration 120), so on a plan the shared system agent ingested the
-    // edge belongs to that agent's group, and a writer of the plan's owner
-    // group may still retire it. A session that writes neither group is
-    // refused with 42501 (`WFO05`), and nothing is written.
+    // Through the definer (364, re-bodied by 435), all or nothing: edges are
+    // writer-owned (migration 120), so on a plan the shared system agent
+    // ingested the edge belongs to that agent's group, and an ADMIN of the
+    // plan's owner group may still retire it. A session that is no admin of
+    // that group is refused with 42501 (`WFO05`), and nothing is written.
     let not_writable = || StepOpError::StepNotWritable {
         step_claim_id: claim_id,
         lineage: step_lineage_id,

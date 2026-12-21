@@ -125,7 +125,11 @@ A claim INSERT passes every one of these; none widens another.
 `epigraph_candidate_state_guard` (417): a stamped principal decides a candidate once (`CND04`).
 Edges take their endpoints' tenancy (`edges_tenancy`); between public ends, a workflow-end edge
 (`epigraph_edge_source_owned`, 413) is its SOURCE end's group's, an epistemic one its writer's. A
-non-writer of a public plan's group adds its executes edge via `epigraph_add_plan_member` (414).
+public plan's executes edge is added via `epigraph_add_plan_member` (414, re-bodied by 435) only
+by a writer of the plan's owner group or the audited `claims:admin` arm; the recorded submitter
+and its operator or delegate are no arm (`WFO07`). Retiring plan members
+(`epigraph_retire_plan_members`, 364, re-bodied by 435) needs a live ADMIN of the plan's owner
+group on a stamp that writes it, or a privileged session (`WFO05`).
 
 ## 6. Instance admin, the custodian role, and elevation
 

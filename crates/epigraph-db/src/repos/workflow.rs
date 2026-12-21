@@ -3342,21 +3342,22 @@ impl WorkflowRepository {
     }
 
     /// Retire the plan memberships `edges` of workflow `workflow_id` (each an
-    /// in-force `executes` edge from it) through migration 364's definer,
-    /// `epigraph_retire_plan_members`: `valid_to = now()` on each, all or
-    /// nothing, and nothing else written. Returns the edges retired.
+    /// in-force `executes` edge from it) through the definer
+    /// `epigraph_retire_plan_members` (migration 364, re-bodied by 435):
+    /// `valid_to = now()` on each, all or nothing, and nothing else written.
+    /// Returns the edges retired.
     ///
     /// For `delete_step`, on the caller's stamped transaction, with edge ids it
     /// read on that stamp. A definer because edges are writer-owned since
     /// migration 120: the `executes` edges of a plan the shared system agent
     /// ingested belong to that agent's (or the world) group, so the plan
-    /// owner group's writers could not retire them on the stamp. The definer
-    /// admits a session that writes the `workflows` row's owner group, or
-    /// each edge's owner or co-owner group (117's `edges_update_owner` rule).
+    /// owner group could not retire them on the stamp. Retiring a membership
+    /// is a retirement: the definer admits a privileged session, or a live
+    /// ADMIN of the `workflows` row's owner group on a stamp that writes it.
     ///
     /// # Errors
     /// Returns `sqlx::Error` carrying the definer's refusal: `42501` (`WFO05`
-    /// the session writes neither group, `WFO01` an elevated session) or
+    /// the session is no admin of the owner group, `WFO01` an elevated session) or
     /// `22023` (`WFO06`, an id that is not an in-force `executes` edge of the
     /// workflow); nothing is written then.
     pub async fn retire_plan_members(
