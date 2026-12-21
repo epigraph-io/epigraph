@@ -1775,7 +1775,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["host.audit_scoped"],
     ),
     // write: `EvidenceRepository::create_with_source_url` (the caller's corroborating evidence
-    // on the matched claim), `claim_helper::emit_verb_edge_best_effort` (its AUTHORED edge), both
+    // on the matched claim), `claim_helper::emit_verb_edge_best_effort` (its CORROBORATED edge), both
     // on the author-stamped transaction, after the claim's tenancy was read through the viewer
     // (`ClaimRepository::tenancy_of_conn`); opener: `claim_helper::begin_author_stamped_tx_for`;
     // authority: `ClaimRepository::claims_not_writable_on_session` (may the session write the

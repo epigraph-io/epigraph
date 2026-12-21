@@ -176,11 +176,14 @@ async fn helper_returns_existing_when_present(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(authored_total.0, 2, "two AUTHORED edges (one per call)");
+    assert_eq!(
+        authored_total.0, 1,
+        "only the creating call is authorship: a dedup hit adds no AUTHORED edge"
+    );
 
-    let resubmit_authored: (i64,) = sqlx::query_as(
+    let resubmit_corroborated: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM edges
-         WHERE source_id = $1 AND target_id = $2 AND relationship = 'AUTHORED'
+         WHERE source_id = $1 AND target_id = $2 AND relationship = 'CORROBORATED'
            AND properties->>'was_created' = 'false'",
     )
     .bind(agent_id)
@@ -189,17 +192,18 @@ async fn helper_returns_existing_when_present(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(
-        resubmit_authored.0, 1,
-        "second call's AUTHORED has was_created=false"
+        resubmit_corroborated.0, 1,
+        "the second call is recorded as one CORROBORATED edge with was_created=false"
     );
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// helper_emits_authored_on_both_branches — sanity cross-check
+// helper_emits_one_verb_edge_per_branch — sanity cross-check: AUTHORED on the
+// creating branch, CORROBORATED on the dedup branch (ownership spec P4)
 // ────────────────────────────────────────────────────────────────────────────
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn helper_emits_authored_on_both_branches(pool: PgPool) {
+async fn helper_emits_one_verb_edge_per_branch(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
 
@@ -256,7 +260,7 @@ async fn helper_emits_authored_on_both_branches(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    let false_count: (i64,) = sqlx::query_as(
+    let false_authored: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM edges
          WHERE target_id = $1 AND relationship = 'AUTHORED'
            AND properties->>'was_created' = 'false'",
@@ -265,9 +269,22 @@ async fn helper_emits_authored_on_both_branches(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
+    let false_corroborated: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM edges
+         WHERE target_id = $1 AND relationship = 'CORROBORATED'
+           AND properties->>'was_created' = 'false'",
+    )
+    .bind(claim_uuid.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
 
-    assert_eq!(true_count.0, 1, "one was_created=true edge");
-    assert_eq!(false_count.0, 1, "one was_created=false edge");
+    assert_eq!(true_count.0, 1, "one was_created=true AUTHORED edge");
+    assert_eq!(false_authored.0, 0, "no was_created=false AUTHORED edge");
+    assert_eq!(
+        false_corroborated.0, 1,
+        "one was_created=false CORROBORATED edge"
+    );
 }
 
 // ────────────────────────────────────────────────────────────────────────────

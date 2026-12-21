@@ -310,23 +310,26 @@ async fn bbas_by(pool: &PgPool, claim: Uuid, agent: Uuid) -> Vec<(Uuid, Option<U
     .expect("bbas by agent")
 }
 
-/// The `properties` of every AUTHORED edge `agent -> claim`.
-async fn authored_edges(pool: &PgPool, agent: Uuid, claim: Uuid) -> Vec<serde_json::Value> {
-    sqlx::query_scalar(
-        "SELECT properties FROM edges \
-          WHERE source_id = $1 AND target_id = $2 AND relationship = 'AUTHORED'",
+/// `(relationship, properties)` of every verb-edge `agent -> claim` a
+/// submission can write: `AUTHORED` (a creation) or `CORROBORATED` (a
+/// re-assertion, ownership spec P4).
+async fn verb_edges(pool: &PgPool, agent: Uuid, claim: Uuid) -> Vec<(String, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT relationship, properties FROM edges \
+          WHERE source_id = $1 AND target_id = $2 \
+            AND relationship IN ('AUTHORED', 'CORROBORATED')",
     )
     .bind(agent)
     .bind(claim)
     .fetch_all(pool)
     .await
-    .expect("authored edges")
+    .expect("verb edges")
 }
 
 /// Agent A owns a PUBLIC claim; agent B submits a paraphrase of it, also
 /// public. No claims row is written for B; B's evidence lands on A's claim as
-/// a writer-owned row of B's group, its BBA is sourced from B, an AUTHORED
-/// edge B -> A's claim records the corroboration, and A's truth_value and
+/// a writer-owned row of B's group, its BBA is sourced from B, a CORROBORATED
+/// edge B -> A's claim (and no AUTHORED one) records the corroboration, and A's truth_value and
 /// labels are untouched. The response says the call was deduplicated by the
 /// gate and names the evidence row.
 #[sqlx::test(migrations = "../../migrations")]
@@ -404,14 +407,19 @@ async fn a_public_paraphrase_corroborates_the_public_claim_it_duplicates(pool: P
         "one BBA sourced from B, keyed on B's evidence"
     );
 
-    let edges = authored_edges(&pool, b, a_claim).await;
+    let edges = verb_edges(&pool, b, a_claim).await;
+    assert_eq!(edges.len(), 1, "one verb-edge B -> A's claim: {edges:?}");
     assert_eq!(
-        edges.len(),
-        1,
-        "one AUTHORED edge B -> A's claim: {edges:?}"
+        edges[0].0, "CORROBORATED",
+        "an attach re-asserts A's claim; it is not B's authorship: {edges:?}"
     );
-    assert_eq!(edges[0]["corroboration"], true, "{edges:?}");
-    assert_eq!(edges[0]["was_created"], false, "{edges:?}");
+    assert_eq!(edges[0].1["corroboration"], true, "{edges:?}");
+    assert_eq!(edges[0].1["was_created"], false, "{edges:?}");
+    assert_eq!(edges[0].1["novelty_band"], "corroborated", "{edges:?}");
+    assert!(
+        edges[0].1["distance"].is_number(),
+        "the attach records the distance it measured: {edges:?}"
+    );
 
     let after = claim_state(&pool, a_claim).await;
     assert_eq!(
@@ -495,9 +503,10 @@ async fn a_memorized_paraphrase_corroborates_the_public_claim_it_duplicates(pool
             .collect::<Vec<_>>(),
         vec![Some(evidence_id)]
     );
-    let edges = authored_edges(&pool, b, a_claim).await;
+    let edges = verb_edges(&pool, b, a_claim).await;
     assert_eq!(edges.len(), 1, "{edges:?}");
-    assert_eq!(edges[0]["corroboration"], true, "{edges:?}");
+    assert_eq!(edges[0].0, "CORROBORATED", "{edges:?}");
+    assert_eq!(edges[0].1["corroboration"], true, "{edges:?}");
 
     let after = claim_state(&pool, a_claim).await;
     assert_eq!(after.truth_value, before.truth_value);
@@ -574,7 +583,7 @@ async fn a_reader_gets_its_own_flagged_claim_and_writes_nothing_on_the_team_clai
         .await
         .is_empty());
     assert!(bbas_by(&pool, a_claim, b).await.is_empty());
-    assert!(authored_edges(&pool, b, a_claim).await.is_empty());
+    assert!(verb_edges(&pool, b, a_claim).await.is_empty());
 }
 
 /// B writes PRIVATELY a paraphrase of A's PUBLIC claim (backlog fef24216). B
@@ -624,7 +633,7 @@ async fn a_private_paraphrase_never_moves_the_public_claims_cached_belief(pool: 
          byte-identical"
     );
     assert!(bbas_by(&pool, a_claim, b).await.is_empty());
-    assert!(authored_edges(&pool, b, a_claim).await.is_empty());
+    assert!(verb_edges(&pool, b, a_claim).await.is_empty());
     assert_eq!(
         public_evidence_with_body(&pool, b_evidence).await,
         0,
@@ -783,22 +792,30 @@ async fn a_paraphrase_of_a_claim_that_cannot_take_evidence_is_inserted_not_faile
     assert!(evidence_with_body(&pool, a_claim, b_evidence)
         .await
         .is_empty());
-    assert!(authored_edges(&pool, b, a_claim).await.is_empty());
+    assert!(verb_edges(&pool, b, a_claim).await.is_empty());
 }
 
-/// The corroborations B made of `claim`: its AUTHORED edges marked
-/// `corroboration: true` (B's own creation edge, if any, is not one).
+/// The corroborations B made of `claim`: its CORROBORATED edges marked
+/// `corroboration: true` (B's own creation edge, if any, is AUTHORED and not
+/// one). Panics on an AUTHORED edge marked as a corroboration, the pre-P4
+/// spelling no writer may still use.
 async fn corroboration_edges(pool: &PgPool, agent: Uuid, claim: Uuid) -> usize {
-    authored_edges(pool, agent, claim)
-        .await
+    let edges = verb_edges(pool, agent, claim).await;
+    assert!(
+        !edges
+            .iter()
+            .any(|(r, p)| r == "AUTHORED" && p["corroboration"] == true),
+        "a corroboration was written as AUTHORED: {edges:?}"
+    );
+    edges
         .iter()
-        .filter(|p| p["corroboration"] == true)
+        .filter(|(r, p)| r == "CORROBORATED" && p["corroboration"] == true)
         .count()
 }
 
 /// A and B both WRITE team T; A holds a team claim, and B submits a team
 /// paraphrase of it. B corroborates A's claim inside the team: B's evidence and
-/// BBA are owned by T, one AUTHORED edge records it, the cached belief moves,
+/// BBA are owned by T, one CORROBORATED edge records it, the cached belief moves,
 /// and A's truth_value and labels are A's.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_team_paraphrase_corroborates_the_team_claim_inside_the_team(pool: PgPool) {

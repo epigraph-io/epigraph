@@ -94,7 +94,7 @@ pub async fn memorize(
     let mut pending_embedding: Option<String> = None;
     let mut gate_skipped: Option<crate::tools::novelty_gate::GateSkip> = None;
     let mut near_duplicate: Option<(uuid::Uuid, Option<f64>)> = None;
-    // Recorded on the AUTHORED edge for `memory_health_stats` (c9e81bb0).
+    // Recorded on the verb-edge for `memory_health_stats` (c9e81bb0).
     let mut gate = crate::tools::novelty_gate::GateTelemetry::exact_resubmit();
     if !is_exact_resubmit {
         let novelty_threshold = params
@@ -119,7 +119,7 @@ pub async fn memorize(
             }
             Ok(verdict) => {
                 // Measured against the neighbours the claim's own audience can
-                // read: the AUTHORED edge carrying it has that audience.
+                // read: the verb-edge carrying it has that audience.
                 gate = crate::tools::novelty_gate::GateTelemetry::of_verdict(&verdict, &tenancy);
                 let crate::tools::novelty_gate::GateVerdict {
                     decision,
@@ -148,7 +148,7 @@ pub async fn memorize(
 
     // A semantic duplicate CORROBORATES the claim it duplicates (backlog
     // 4f4c6175): this memory is attached to it as testimony evidence, with its
-    // BBA and an AUTHORED edge, and no claim row is written. When the caller may
+    // BBA and a CORROBORATED edge, and no claim row is written. When the caller may
     // not attach there (backlogs 5578f693, fef24216) the memory is inserted
     // below as the caller's own claim, tagged `near-duplicate` when its readers
     // may read the match. See
@@ -254,7 +254,8 @@ pub async fn memorize(
         crate::claim_helper::write_viewer(server, viewer, author.agent_id(), &tenancy).await?;
     let viewer = granted.as_ref().unwrap_or(viewer);
 
-    // Idempotent canonical claim create + AUTHORED verb-edge.
+    // Idempotent canonical claim create + its verb-edge (AUTHORED on a
+    // creation, CORROBORATED on a dedup hit).
     let (claim, was_created) = crate::claim_helper::create_claim_idempotent_gated(
         &mut tx,
         viewer,
@@ -394,7 +395,7 @@ pub async fn memorize(
             .await?,
         )
     } else {
-        // Option A: a dedup hit. AUTHORED already fired in the helper, and Trace
+        // Option A: a dedup hit. CORROBORATED already fired in the helper, and Trace
         // + Evidence + `update_trace_id` ran above IF and only if the canonical
         // claim had no trace. No DS: it would double-count.
         None

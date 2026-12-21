@@ -544,7 +544,8 @@ struct Submission {
     /// 8482b8fc). Reported on the response.
     gate_skipped: Option<crate::tools::novelty_gate::GateSkip>,
     /// How the write path classified this submission, recorded on its
-    /// AUTHORED edge for `memory_health_stats` (backlog c9e81bb0).
+    /// verb-edge (`AUTHORED` or `CORROBORATED`) for `memory_health_stats`
+    /// (backlog c9e81bb0).
     gate: crate::tools::novelty_gate::GateTelemetry,
     /// Why a near-duplicate was inserted instead of corroborating the claim the
     /// gate matched (backlogs 5578f693, fef24216). Reported on the response.
@@ -683,7 +684,7 @@ async fn prepare_submission(
             }
             Ok(verdict) => {
                 // Measured against the neighbours the claim's own audience can
-                // read: the AUTHORED edge carrying it has that audience.
+                // read: the verb-edge carrying it has that audience.
                 gate = crate::tools::novelty_gate::GateTelemetry::of_verdict(&verdict, &tenancy);
                 let crate::tools::novelty_gate::GateVerdict {
                     decision,
@@ -802,8 +803,9 @@ async fn write_submission(
     // policy (best-effort, post-commit, warn on failure, never block the write),
     // and a provider round trip must not hold a transaction open.
 
-    // Idempotent canonical claim create + AUTHORED verb-edge.
-    // The AUTHORED / DERIVED_FROM / HAS_TRACE verb-edges are attested at
+    // Idempotent canonical claim create + its verb-edge (AUTHORED on a
+    // creation, CORROBORATED on a dedup hit).
+    // The AUTHORED / CORROBORATED / DERIVED_FROM / HAS_TRACE verb-edges are attested at
     // INSERT by this server's key (R-49/R-50); the signer is not their author.
     let edge_key = server.edge_signing_key().await?;
     let (claim, was_created) = crate::claim_helper::create_claim_idempotent_gated(

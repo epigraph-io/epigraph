@@ -168,17 +168,9 @@ async fn submit_claim_resubmit_creates_evidence_trace_via_edges() {
     .unwrap();
     assert_eq!(derived_from_count.0, 2, "two DERIVED_FROM edges");
 
-    // Two AUTHORED edges (helper emits one per submission)
-    let authored_count: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM edges
-         WHERE source_id = $1 AND target_id = $2 AND relationship = 'AUTHORED'",
-    )
-    .bind(agent_id)
-    .bind(claim_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(authored_count.0, 2, "two AUTHORED edges (per spec helper)");
+    // One verb-edge per submission: AUTHORED for the creation, CORROBORATED
+    // for the resubmit (ownership spec P4: a repeat is not authorship).
+    assert_one_authored_one_corroborated(&pool, agent_id, claim_id).await;
 
     // Sanity: response.truth_value reading is asserted indirectly — if the
     // migration writes the wrong truth_value back to claims, canonical_truth
@@ -190,8 +182,45 @@ async fn submit_claim_resubmit_creates_evidence_trace_via_edges() {
 // Shared Option-A skip assertion — used by memorize / store_workflow /
 // improve_workflow tests in this file. After two identical submissions of the
 // same content, expect: one canonical claim row, one Evidence row, one
-// reasoning_traces row, zero DERIVED_FROM/HAS_TRACE edges, two AUTHORED edges.
+// reasoning_traces row, zero DERIVED_FROM/HAS_TRACE edges, one AUTHORED edge
+// (the creation) and one CORROBORATED edge (the resubmit).
 // ────────────────────────────────────────────────────────────────────────────
+
+/// The creation's `AUTHORED` edge (`was_created: true`) and the resubmit's
+/// `CORROBORATED` edge (`was_created: false`, `novelty_band:
+/// 'exact_resubmit'`), and nothing else from the agent to the claim.
+async fn assert_one_authored_one_corroborated(pool: &PgPool, agent_id: Uuid, claim_id: Uuid) {
+    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT relationship, properties->>'was_created', properties->>'novelty_band'
+           FROM edges WHERE source_id = $1 AND target_id = $2
+          ORDER BY created_at, relationship",
+    )
+    .bind(agent_id)
+    .bind(claim_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let authored: Vec<_> = rows.iter().filter(|r| r.0 == "AUTHORED").collect();
+    let corroborated: Vec<_> = rows.iter().filter(|r| r.0 == "CORROBORATED").collect();
+    assert_eq!(
+        authored.len(),
+        1,
+        "only the creation is authorship; a resubmit adds no AUTHORED edge: {rows:?}"
+    );
+    assert_eq!(authored[0].1.as_deref(), Some("true"), "{rows:?}");
+    assert_eq!(
+        corroborated.len(),
+        1,
+        "the resubmit is recorded as one CORROBORATED edge: {rows:?}"
+    );
+    assert_eq!(corroborated[0].1.as_deref(), Some("false"), "{rows:?}");
+    assert_eq!(
+        corroborated[0].2.as_deref(),
+        Some("exact_resubmit"),
+        "{rows:?}"
+    );
+    assert_eq!(rows.len(), 2, "no other agent -> claim edge: {rows:?}");
+}
 
 async fn assert_option_a_skip(pool: &PgPool, agent_id: Uuid, content_hash: &[u8]) {
     let claim_count: (i64,) =
@@ -261,19 +290,7 @@ async fn assert_option_a_skip(pool: &PgPool, agent_id: Uuid, content_hash: &[u8]
         "Option A: no HAS_TRACE edge on resubmit"
     );
 
-    let authored_count: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM edges
-         WHERE source_id = $1 AND target_id = $2 AND relationship = 'AUTHORED'",
-    )
-    .bind(agent_id)
-    .bind(claim_id)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        authored_count.0, 2,
-        "Option A: two AUTHORED edges (one per submission)"
-    );
+    assert_one_authored_one_corroborated(pool, agent_id, claim_id).await;
 }
 
 // ────────────────────────────────────────────────────────────────────────────

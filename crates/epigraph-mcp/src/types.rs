@@ -18,7 +18,7 @@ macro_rules! novelty_threshold_doc {
              dedup). Default 0.05: a nearer match returns the EXISTING claim id instead of \
              inserting a new claim, and ",
             $corroborates,
-            " (an evidence row, its BBA combined into the claim's belief, an AUTHORED edge \
+            " (an evidence row, its BBA combined into the claim's belief, a CORROBORATED edge \
              from you; the claim's truth_value, labels and content stay its owner's): the \
              response carries deduplicated.by='novelty_gate' and corroboration.evidence_id. \
              If you cannot write that claim, or it has a different visibility than this \
@@ -1749,8 +1749,10 @@ pub struct SubmitClaimResponse {
 /// and the independent corroboration a Dempster-Shafer belief is built to
 /// count was lost. Now the submission's evidence is attached to the existing
 /// claim instead (`novelty_gate::corroborate`): an evidence row, its BBA
-/// combined into the claim's belief, and an `AUTHORED` edge from the caller
-/// marked `corroboration: true`. No claim row is written, and the existing
+/// combined into the claim's belief, and a `CORROBORATED` edge from the
+/// caller marked `corroboration: true` (not `AUTHORED`: the caller re-asserted
+/// the claim, it did not write it; ownership spec P4). No claim row is
+/// written, and the existing
 /// claim's `truth_value`, labels and content are its owner's and unchanged.
 ///
 /// When the caller may not attach to that claim, or attaching would move its
