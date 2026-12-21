@@ -1225,8 +1225,8 @@ written.
 The follow-on cascade is administrative and reported as
 cascade.status="deferred" (the replay timer applies it): the duplicate's edges
 move to the canonical, except the edges that record the duplicate itself,
-which stay on it: an agent's authorship of it (AUTHORED or asserts from an
-agent), a supersede act edge, retracted edges, lineage (supersedes, in any
+which stay on it: an agent's authorship of it (AUTHORED, CORROBORATED or
+asserts from an agent), a supersede act edge, retracted edges, lineage (supersedes, in any
 case) edges, the same_as identity edge, the document ingest's own edges, and a
 non-public duplicate's executes edges; an edge whose triple the canonical
 already has is retracted instead of moved; the moved edges' edge-keyed mass
@@ -1886,10 +1886,18 @@ copy a bound signature onto another row with the same content.
 Submits one claim with its evidence.
 
 **Novelty gate.** A novelty-gate hit corroborates the existing claim (an
-evidence row, its BBA and an AUTHORED edge), or inserts the caller's own
+evidence row, its BBA and a CORROBORATED edge), or inserts the caller's own
 claim when it may not attach; the outcomes and the MCP-only transport rule
 are on the module doc of `crates/epigraph-mcp/src/tools/novelty_gate.rs`.
 The pre-trim text below says such a hit writes nothing, which is stale.
+
+**Re-assertions are CORROBORATED (ownership spec P4).** Only the creating
+submission writes `AUTHORED`. A content-hash resubmit of the caller's own
+claim and a novelty-gate attach each write one `CORROBORATED` edge from the
+caller (`was_created: false`; an attach also `corroboration: true` and its
+`distance`), carrying the gate's `novelty_band`. No generic edge writer or
+ingest may write `CORROBORATED` (refusal `COR01`), and the edge moves no
+belief. `batch_submit_claims` entries behave the same way.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
@@ -1934,10 +1942,18 @@ written as submitted.
 Quick-stores a memory as a testimonial claim.
 
 **Novelty gate.** A novelty-gate hit corroborates the existing claim (an
-evidence row, its BBA and an AUTHORED edge), or inserts the caller's own
+evidence row, its BBA and a CORROBORATED edge), or inserts the caller's own
 claim when it may not attach; the outcomes and the MCP-only transport rule
 are on the module doc of `crates/epigraph-mcp/src/tools/novelty_gate.rs`.
 The pre-trim text below says such a hit writes nothing, which is stale.
+
+**Re-assertions are CORROBORATED (ownership spec P4).** Only the creating
+submission writes `AUTHORED`. A content-hash resubmit of the caller's own
+claim and a novelty-gate attach each write one `CORROBORATED` edge from the
+caller (`was_created: false`; an attach also `corroboration: true` and its
+`distance`), carrying the gate's `novelty_band`. No generic edge writer or
+ingest may write `CORROBORATED` (refusal `COR01`), and the edge moves no
+belief. `batch_submit_claims` entries behave the same way.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
