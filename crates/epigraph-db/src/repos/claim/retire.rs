@@ -154,7 +154,8 @@ impl ClaimRepository {
     /// ## Agent authorship stays (ruling R-133)
     ///
     /// Every supersession, lineage or not, leaves agents' `asserts` /
-    /// `AUTHORED` edges ([`STEP_LINEAGE_AGENT_AUTHORSHIP_RELATIONSHIPS`]) and
+    /// `AUTHORED` / `CORROBORATED` edges
+    /// ([`STEP_LINEAGE_AGENT_AUTHORSHIP_RELATIONSHIPS`]) and
     /// any incoming edge carrying the act marker ([`SUPERSEDE_ACT_PROPERTY`])
     /// on the retired claim: they record who stated or wrote THAT content, and the
     /// successor (an evolve_step successor is written by its caller) is

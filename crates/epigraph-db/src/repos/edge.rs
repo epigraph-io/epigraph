@@ -199,12 +199,13 @@ pub struct ClaimDependentRow {
 }
 
 /// One agent's write-path classifications over a window, counted from the
-/// AUTHORED edges its `submit_claim` / `memorize` submissions wrote
-/// ([`EdgeRepository::authored_write_telemetry`], backlog c9e81bb0). Every
-/// count is over the edges (and claims) the viewer can read.
+/// `AUTHORED` and `CORROBORATED` edges its `submit_claim` / `memorize`
+/// submissions wrote ([`EdgeRepository::authored_write_telemetry`], backlog
+/// c9e81bb0). Every count is over the edges (and claims) the viewer can read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
 pub struct AuthoredWriteTelemetry {
-    /// Submissions: one AUTHORED edge each.
+    /// Submissions: one edge each (`AUTHORED` for an insertion,
+    /// `CORROBORATED` for a corroboration or a content-hash dedup).
     pub submissions: i64,
     /// Submissions that inserted a claim (`was_created`).
     pub insertions: i64,
@@ -2298,12 +2299,16 @@ impl EdgeRepository {
     }
 
     /// `agent`'s write-path classifications since `since`, counted from the
-    /// AUTHORED edges its `submit_claim` and `memorize` submissions wrote
-    /// (backlog c9e81bb0). Every submission writes exactly one such edge:
-    /// `{tool, was_created}`, plus `corroboration: true` for a novelty-gate
-    /// corroboration and, since this telemetry, `novelty_band` and
-    /// `nearest_distance` (`epigraph_mcp::tools::novelty_gate::GateTelemetry`).
-    /// So the counts need no table of their own.
+    /// edges its `submit_claim` and `memorize` submissions wrote (backlog
+    /// c9e81bb0). Every submission writes exactly one such edge: `AUTHORED`
+    /// when it inserted the claim, `CORROBORATED` when it re-asserted one (a
+    /// novelty-gate corroboration or a content-hash dedup; ownership spec
+    /// P4), each with `{tool, was_created}`, plus `corroboration: true` for a
+    /// novelty-gate corroboration, `novelty_band` and `nearest_distance`
+    /// (`epigraph_mcp::tools::novelty_gate::GateTelemetry`). Edges written
+    /// before P4 record every submission as `AUTHORED` with the same
+    /// properties, and are classified by them in the same way. So the counts
+    /// need no table of their own.
     ///
     /// A false create is a gated insertion whose nearest claim was at a cosine
     /// distance in `[false_create_min, false_create_max)`. The writer measures
@@ -2360,7 +2365,7 @@ impl EdgeRepository {
               WHERE e.source_id = $1
                 AND e.source_type = 'agent'
                 AND e.target_type = 'claim'
-                AND e.relationship = 'AUTHORED'
+                AND e.relationship IN ('AUTHORED', 'CORROBORATED')
                 AND e.properties->>'tool' IN ('submit_claim', 'memorize')
                 AND e.created_at >= $2
                 /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */
