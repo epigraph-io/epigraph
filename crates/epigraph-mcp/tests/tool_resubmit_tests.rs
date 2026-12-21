@@ -178,6 +178,59 @@ async fn submit_claim_resubmit_creates_evidence_trace_via_edges() {
     assert!(canonical_truth.is_finite() && (0.0..=1.0).contains(&canonical_truth));
 }
 
+/// `batch_submit_claims` runs `submit_claim` per entry, so a batch entry that
+/// repeats content the server's agent already asserted is a dedup hit: it
+/// adds one `CORROBORATED` edge, not a second `AUTHORED` (ownership spec P4).
+#[tokio::test]
+async fn batch_submit_claims_resubmit_adds_corroborated_not_authored() {
+    let pool = test_pool_or_skip!();
+    let viewer = fixture::public_viewer(&pool).await;
+    drop_unique_constraint(&pool).await;
+
+    let signer_seed = [0x45u8; 32];
+    let server = build_test_server(pool.clone(), signer_seed).await;
+
+    let content = format!("batch-resubmit test {}", Uuid::new_v4());
+    for evidence in ["batch evidence 1", "batch evidence 2"] {
+        let params: epigraph_mcp::types::BatchSubmitClaimsParams =
+            serde_json::from_value(serde_json::json!({
+                "claims": [{
+                    "content": content,
+                    "visibility": "public",
+                    "methodology": "bayesian",
+                    "evidence_data": evidence,
+                    "evidence_type": "empirical",
+                    "confidence": 0.8,
+                }]
+            }))
+            .expect("batch params");
+        let result = tools::batch::batch_submit_claims(&server, &viewer, params, None)
+            .await
+            .expect("batch_submit_claims");
+        let body = first_text(&result);
+        assert!(
+            body.to_string().contains("claim_id"),
+            "the entry was submitted: {body}"
+        );
+    }
+
+    let agent_id = server_agent_uuid(&pool, signer_seed).await;
+    let content_hash = ContentHasher::hash(content.as_bytes());
+    let claim_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM claims WHERE content_hash = $1 AND agent_id = $2")
+            .bind(content_hash.as_slice())
+            .bind(agent_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        claim_ids.len(),
+        1,
+        "one canonical claims row: {claim_ids:?}"
+    );
+    assert_one_authored_one_corroborated(&pool, agent_id, claim_ids[0]).await;
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Shared Option-A skip assertion — used by memorize / store_workflow /
 // improve_workflow tests in this file. After two identical submissions of the
