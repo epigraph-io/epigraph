@@ -4129,15 +4129,23 @@ async fn team_with_writers(pool: &PgPool, h: Uuid, attached: Uuid, w: Uuid) -> U
 /// onto another principal's write.
 /// * CALIBRATION, same gap: the attached agent's own claim write is refused
 ///   ROL01, so the fixture really is a live attachment in a gap.
+/// * NEGATIVE CONTROL, same gap: a human outside the team, stamped with only
+///   its own group, changes nothing (row security refuses its content UPDATE
+///   and DELETE: no row, or 42501; the content is unchanged), so the drop did
+///   not open the claim to anyone. The database admits by the session's
+///   writable-group stamp; membership of the owner group is resolved where
+///   the stamp is made.
 ///
 /// Verified to fail before 434: every class is refused ROL01, because the
 /// row arm `claims_role_agent_author` checked the claim's AUTHOR whoever was
-/// stamped.
+/// stamped. The negative control is verified by mutation: stamping the
+/// outsider with the team makes its edit land.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_group_writer_patches_a_claim_credited_to_a_gap_role_agent(pool: PgPool) {
     seed_role(&pool, ROLE).await;
     let (h, _) = human(&pool, "holder").await;
     let (w, _) = human(&pool, "team-writer").await;
+    let (outsider, outsider_group) = human(&pool, "outsider").await;
     let attached = agent_of(&pool, h, "curator").await;
     let team = team_with_writers(&pool, h, attached, w).await;
     attach(&pool, ROLE, attached).await;
@@ -4175,6 +4183,28 @@ async fn a_group_writer_patches_a_claim_credited_to_a_gap_role_agent(pool: PgPoo
     assert!(
         content.ends_with(" (edited)"),
         "the group writer's edit is stored: {content}"
+    );
+
+    let target = insert_claim(&pool, attached, team).await.expect("claim");
+    for (what, sql) in [
+        ("content UPDATE", AUTHOR_CLASSES[0].1),
+        ("DELETE", AUTHOR_CLASSES[4].1),
+    ] {
+        let r = run_as(&pool, Some(outsider), outsider_group, sql, target, outsider).await;
+        assert!(
+            r.as_ref().ok() == Some(&0) || code_of(&r).as_deref() == Some("42501"),
+            "NEGATIVE CONTROL: row security refuses an outsider's {what} of the team's claim \
+             (no row, or 42501): {r:?}"
+        );
+    }
+    let content: String = sqlx::query_scalar("SELECT content FROM claims WHERE id = $1")
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .expect("the claim is still there");
+    assert!(
+        !content.ends_with(" (edited)"),
+        "the outsider's edit is not stored: {content}"
     );
 }
 
