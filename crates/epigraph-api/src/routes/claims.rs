@@ -1251,9 +1251,11 @@ pub(crate) async fn create_claim_core(
     // `HAS_TRACE` and `DERIVED_FROM` edges off another tenant's claim, so a
     // dedup hit writes them only for the matched claim's AUTHOR.
     //
-    // For that author a resubmission is itself an authorship event, so it
-    // gets its own `AUTHORED` edge, as MCP's `submit_claim` emits on every
-    // submission (`claim_helper::create_claim_idempotent`; backlog 4952d77a).
+    // For that author a resubmission re-asserts a claim it already wrote, so
+    // it gets one `CORROBORATED` edge (`was_created: false`), as MCP's
+    // `submit_claim` records a dedup hit (`claim_helper::create_claim_idempotent`).
+    // Not `AUTHORED`: that verb means only "wrote or restated" (ownership spec
+    // P4), so a repeat no longer reads as a second act of authorship.
     // The author is the AUTHENTICATED principal (`author_agent_id`, never the
     // body's `agent_id`), and the matched row's `agent_id` must equal it.
     // `HAS_TRACE` / `DERIVED_FROM` are still not re-emitted on a resubmit
@@ -1262,17 +1264,49 @@ pub(crate) async fn create_claim_core(
     let resubmitted_by_author =
         !was_created && Uuid::from(created_claim.agent_id) == author_agent_id;
     if was_created || resubmitted_by_author {
-        let mut structural: Vec<(Uuid, &str, Uuid, &str, &str)> = if was_created {
-            vec![(request.agent_id, "agent", claim_uuid, "claim", "AUTHORED")]
+        type StructuralEdge<'a> = (
+            Uuid,
+            &'a str,
+            Uuid,
+            &'a str,
+            &'a str,
+            Option<serde_json::Value>,
+        );
+        let mut structural: Vec<StructuralEdge<'_>> = if was_created {
+            vec![(
+                request.agent_id,
+                "agent",
+                claim_uuid,
+                "claim",
+                epigraph_db::AUTHORED_RELATIONSHIP,
+                None,
+            )]
         } else {
-            vec![(author_agent_id, "agent", claim_uuid, "claim", "AUTHORED")]
+            vec![(
+                author_agent_id,
+                "agent",
+                claim_uuid,
+                "claim",
+                epigraph_db::CORROBORATED_RELATIONSHIP,
+                Some(serde_json::json!({
+                    "tool": "POST /api/v1/claims",
+                    "was_created": false,
+                })),
+            )]
         };
         if was_created {
             if let Some(trace_uuid) = request.trace_id {
-                structural.push((claim_uuid, "claim", trace_uuid, "trace", "HAS_TRACE"));
+                structural.push((claim_uuid, "claim", trace_uuid, "trace", "HAS_TRACE", None));
             }
             if let Some(evidence_id) = request.evidence_id {
-                structural.push((claim_uuid, "claim", evidence_id, "evidence", "DERIVED_FROM"));
+                structural.push((
+                    claim_uuid,
+                    "claim",
+                    evidence_id,
+                    "evidence",
+                    "DERIVED_FROM",
+                    None,
+                ));
             }
         }
         // A group-visible claim (the team / private default,
@@ -1289,7 +1323,7 @@ pub(crate) async fn create_claim_core(
         // writes as the caller: the author can see and reference its own row.
         let group_visible =
             resubmitted_by_author || resolved.decl.visibility_bind() == Some("group");
-        for (source, source_type, target, target_type, relationship) in structural {
+        for (source, source_type, target, target_type, relationship, properties) in structural {
             if group_visible {
                 let written = async {
                     let mut etx = state
@@ -1303,7 +1337,7 @@ pub(crate) async fn create_claim_core(
                         target,
                         target_type,
                         relationship,
-                        None,
+                        properties,
                         None,
                         None,
                     )
@@ -1329,7 +1363,7 @@ pub(crate) async fn create_claim_core(
                     target,
                     target_type,
                     relationship,
-                    None,
+                    properties,
                     None,
                     None,
                 )
