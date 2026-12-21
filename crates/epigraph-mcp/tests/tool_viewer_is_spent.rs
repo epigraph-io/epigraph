@@ -1565,6 +1565,34 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "claim_control",
         &["claims::require_owner_or_admin"],
     ),
+    // authority: `claims::require_owner_or_admin` at ADMIN, flat `deprecate_workflow`'s
+    // retirement gate on the deprecation's own transaction (`begin_author_stamped_tx`, stamped
+    // from the caller; ownership P1); `admins_group`, whether the caller is a live admin of a
+    // group (`GroupMembershipRepository::owner_group_control_conn` at `ControlVerb::Content` for
+    // the caller's agent id and the stamp's writable groups, never the login's; one boolean);
+    // `live_row_group_other_than`, the owner group of a live `workflows` row sharing the claim's
+    // id when it differs from the claim's group (`WorkflowRepository::tenancy_of` and
+    // `WorkflowRepository::retired_at_of` on the same stamped transaction, row security on
+    // `workflows`, the reach `retire_if_live` then writes with). The group id only adds a
+    // required admin check: it never admits, and no refusal names it.
+    (
+        "workflows.rs",
+        "flat_workflow_admin",
+        &[
+            "admins_group",
+            "claims::require_owner_or_admin",
+            "live_row_group_other_than",
+        ],
+    ),
+    // authority: `admins_group` (twice) and `live_row_group_other_than`, as in
+    // `flat_workflow_admin` above: whether the caller administers a cascade child's owner group,
+    // and the group of a live hierarchical row sharing the child's id, asked on the deprecation's
+    // stamped transaction. It answers a boolean; a child it refuses is skipped, never reported.
+    (
+        "workflows.rs",
+        "caller_admins_claim_group",
+        &["admins_group", "admins_group", "live_row_group_other_than"],
+    ),
     // opener: `claim_helper::begin_author_stamped_tx`; maintenance:
     // `maintenance::admin_cascade_session`.
     (
@@ -1665,7 +1693,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `related_to`, backlog 41d7b27a); opener:
     // `claim_helper::begin_author_stamped_tx`; authority: `AgentRepository::speaks_for` (the
     // `asserts` verb's source-agent rule, an allow or refuse over untenanted `agents` and operator
-    // links), `EdgeRepository::owned_by_session`, `WorkflowRepository::submitter_of`; stamped:
+    // links), `EdgeRepository::owned_by_session`,
+    // `GroupMembershipRepository::owner_group_control_conn` (ownership P1: an `executes`
+    // adoption needs a live writer of the step claim's owner group, asked of the caller on the
+    // stamped transaction, one control level, no row); stamped:
     // `EdgeRepository::reaches_in_force_conn` (migration 254's cycle-walk definer, which answers a
     // boolean), `WorkflowRepository::canonical_names_of`, `WorkflowRepository::head_by_canonical`,
     // `WorkflowRepository::workflows_executing_step_lineage`; untenanted:
@@ -1686,12 +1717,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::owned_by_session",
             "EdgeRepository::reaches_in_force_conn",
             "EntityTypeRepository::get_by_name_conn",
+            "GroupMembershipRepository::owner_group_control_conn",
             "GroupMembershipRepository::session_can_write_group_conn",
             "GroupMembershipRepository::session_can_write_group_conn",
             "WorkflowRepository::canonical_names_of",
             "WorkflowRepository::canonical_names_of",
             "WorkflowRepository::head_by_canonical",
-            "WorkflowRepository::submitter_of",
             "WorkflowRepository::workflows_executing_step_lineage",
             "WorkflowRepository::workflows_executing_step_lineage",
             "claim_helper::begin_author_stamped_tx",
@@ -2128,9 +2159,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "share_claims_with_team",
         &["claim_helper::begin_author_stamped_tx"],
     ),
-    // authority: the workflow authority rule's arms (`admin_arm`, `claims::operator_arm_allows`,
-    // `delegate_arm`, `owner_group_arm`, `unrecorded_row_owner_group_arm`,
-    // `viewer::live_delegation_on`), each an allow or refuse on `conn`; stamped:
+    // authority: the workflow authority rule's two arms (`owner_group_arm`, the caller's
+    // owner-group control; `admin_arm`, the audited claims:admin path), each an allow or refuse
+    // on `conn` (ownership P1 removed the submitter, operator and delegate arms); stamped:
     // `WorkflowRepository::submitter_of`, the `workflows` row on the caller's connection under
     // its forced row security. (`caller_view_of` is handed the viewer since backlog bdc96181,
     // and reads through it on `conn` instead of resolving one on `server.pool`.)
@@ -2140,27 +2171,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "WorkflowRepository::submitter_of",
             "admin_arm",
-            "admin_arm",
-            "claims::operator_arm_allows",
-            "delegate_arm",
             "owner_group_arm",
-            "unrecorded_row_owner_group_arm",
-            "viewer::live_delegation_on",
         ],
     ),
-    // authority: `claims::operator_arm_allows`, `delegate_arm`, `owner_group_arm`,
-    // `unrecorded_row_owner_group_arm`; resolves: `Viewer::resolve`. Raw pool:
+    // authority: `owner_group_arm` (the stdio agent's owner-group control; ownership P1 removed
+    // the operator and delegate arms); resolves: `Viewer::resolve`. Raw pool:
     // `Viewer::resolve` reads memberships on `server.pool`.
     (
         "workflow_authority.rs",
         "stdio_workflow_authority",
-        &[
-            "Viewer::resolve",
-            "claims::operator_arm_allows",
-            "delegate_arm",
-            "owner_group_arm",
-            "unrecorded_row_owner_group_arm",
-        ],
+        &["Viewer::resolve", "owner_group_arm"],
     ),
     // audit: `audit_admin_workflow_write`, the admin arm's `workflows.admin_write`
     // row for a report that counts toward promotion, written through migration

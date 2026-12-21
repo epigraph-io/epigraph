@@ -114,9 +114,11 @@ fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> McpError {
 }
 
 /// The caller's authority over the head of `canonical_name` (batch H-b, H3;
-/// see `tools::workflow_authority`). An unknown name is left to the executor,
+/// see `tools::workflow_authority`): `need` over its owner group (a writer
+/// for `add_step`, an admin for `delete_step`), or the audited admin arm. An unknown name is left to the executor,
 /// which reports it as not found. Returns the head and the grant, so an admin
 /// write can be audited on the same transaction once it has been made.
+#[allow(clippy::too_many_arguments)]
 async fn require_authority_over(
     server: &EpiGraphMcpFull,
     conn: &mut sqlx::PgConnection,
@@ -125,6 +127,7 @@ async fn require_authority_over(
     viewer: &epigraph_db::visibility::Viewer,
     canonical_name: &str,
     tool_name: &'static str,
+    need: epigraph_db::Control,
 ) -> Result<Option<(uuid::Uuid, crate::tools::workflow_authority::WorkflowGrant)>, McpError> {
     let Some(head) = epigraph_db::WorkflowRepository::head_by_canonical(&mut *conn, canonical_name)
         .await
@@ -145,7 +148,7 @@ async fn require_authority_over(
         ))
     };
     let grant = crate::tools::workflow_authority::require_workflow_authority(
-        server, conn, auth, caller, viewer, head, tool_name, &not_found,
+        server, conn, auth, caller, viewer, head, tool_name, need, &not_found,
     )
     .await?;
     Ok(Some((head, grant)))
@@ -190,6 +193,7 @@ pub async fn add_step(
         viewer,
         &params.canonical_name,
         "add_step",
+        epigraph_db::Control::Writer,
     )
     .await?;
     // The audited admin arm's act, which migration 414's plan membership
@@ -316,11 +320,13 @@ pub async fn add_step(
 /// generations may share, is not written (backlog 99f6dd92; see
 /// `epigraph_ingest_executor::delete_step`).
 ///
-/// Same stamp as [`add_step`], the caller's own. The retirement runs through
-/// migration 364's definer `epigraph_retire_plan_members`, which admits a
-/// session that writes the `workflows` row's owner group, or the owner or
-/// co-owner group of each membership edge; anyone else is `StepNotWritable`,
-/// and nothing is written. The `step_follows` edge that then links the
+/// Same stamp as [`add_step`], the caller's own. Removing a step is a
+/// retirement: the workflow gate requires a live ADMIN of the workflow's
+/// owner group (`DELETE_STEP_NEEDS`), and the retirement runs through the
+/// definer `epigraph_retire_plan_members` (re-bodied by migration 435), which
+/// re-checks exactly that: a live ADMIN of the `workflows` row's owner group,
+/// or a privileged session. Anyone else is refused (`WFO05`, surfaced as
+/// `StepNotWritable`), and nothing is written. The `step_follows` edge that then links the
 /// step's neighbours is an ordinary INSERT on that stamp, signed by this
 /// server's key.
 pub async fn delete_step(
@@ -345,6 +351,7 @@ pub async fn delete_step(
         viewer,
         &params.canonical_name,
         "delete_step",
+        crate::tools::workflow_authority::DELETE_STEP_NEEDS,
     )
     .await?;
     let r = epigraph_ingest_executor::delete_step(

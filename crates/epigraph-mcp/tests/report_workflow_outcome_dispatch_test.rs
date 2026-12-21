@@ -70,9 +70,14 @@ async fn report_outcome_dispatches_to_hierarchical_when_id_is_a_workflows_row(po
     );
 
     // The actual regression: this used to return "workflow not found".
+    // The report runs as the stdio agent, a writer of the plan's owner group
+    // (ownership P1: the recorded submitter is no reporter standing).
+    let stdio_viewer = epigraph_mcp::tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("the stdio agent's viewer");
     let report_result = epigraph_mcp::tools::workflows::report_workflow_outcome(
         &server,
-        &viewer,
+        &stdio_viewer,
         ReportWorkflowOutcomeParams {
             metrics: Some(std::collections::BTreeMap::from([
                 ("weighted_tokens".to_string(), 81_234.0),

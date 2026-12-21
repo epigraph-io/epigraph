@@ -7142,6 +7142,28 @@ the commit that closes it. No block is open.
   `docs/runbooks/425-undo.sql` (roll the binary back FIRST; drops the table, the index and both
   columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
   hierarchical report row).
+- **435**: `workflow_owner_group_definers` (backlog ee290133 under the ownership umbrella
+  2e2c3ec3: teams own, writers get credit). Re-bodies the two plan-membership definers so the
+  database agrees with the workflow authority gate, which now admits by the plan's OWNER GROUP
+  alone (an edit needs a live writer of it, a retirement a live admin) or the audited
+  `claims:admin` arm; the recorded submitter is provenance and grants nothing.
+  414's `epigraph_add_plan_member` drops the submitter, operator and delegate arms and keeps the
+  owner-group writer arm and the audited `claims:admin` arm (`p_admin_client`); the submitter is
+  still read for the audit row. 364's `epigraph_retire_plan_members(uuid, uuid[])` (delete_step)
+  admits a privileged session or a live ADMIN of the row's owner group on a stamp that writes it,
+  and drops the writer-of-the-row's-group and per-edge owner/co-owner writer arms. Refusals stay
+  WFO07 / WFO05 (42501). Signatures, owners and grants unchanged. GUARD: each re-statement runs
+  only over the 414 / 364 body (md5 of `prosrc`) and fails 55000 otherwise. Pinned by
+  `epigraph-db/tests/workflow_plan_member_owner_group_435.rs` (a non-writer submitter refused;
+  a writer refused the retirement and an admin admitted; one md5-precondition test per re-body;
+  the undo), with `workflow_add_plan_member_414.rs` and `workflow_retired_at_364.rs` re-pinned.
+  Undo: `docs/runbooks/435-undo.sql` (roll the binary back FIRST; re-states 414's and 364's
+  bodies). **Precondition:** the re-home of public workflows owned by personal groups to their
+  teams, by lineage (backlog ae0e49cb), runs before this migration or its binary deploys.
+  **Deploy order:** migrate, then deploy the binary. Only add_step and delete_step reach these
+  definers, so a pre-435 binary on a 435 database refuses a submitter-only caller there (nothing
+  written) but still admits it to evolve_step, new generations and link_alternative until the
+  binary is deployed.
 
 ## `-- no-transaction` migrations
 

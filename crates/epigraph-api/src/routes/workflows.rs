@@ -614,9 +614,9 @@ pub async fn store_workflow(
     let plan = epigraph_ingest::workflow::builder::build_ingest_plan(&extraction);
     let mut tx = begin_caller_workflow_tx(&state, &viewer, "workflows").await?;
     // The request's token reaches the gate, as on `ingest_workflow` (backlog
-    // 7d95803e): the provenance rows name it (client, token id, delegator),
-    // the delegate arm asks it for a live delegation, and the audited admin
-    // arm is reachable, exactly as on every other workflow write route.
+    // 7d95803e): the provenance rows name it (client, token id, delegator)
+    // and the audited admin arm is reachable, exactly as on every other
+    // workflow write route.
     let auth = Some(&auth);
     let mut decision = workflow_ingest_submitter(&mut tx, auth, &viewer, &extraction).await?;
     let (mut tx, result) = execute_admitted_ingest(
@@ -2184,11 +2184,9 @@ pub struct EvolveStepResponse {
 /// Authority: when any workflow executes the parent's step lineage (the
 /// parent or any claim sharing its `step_lineage_id`, retracted `executes`
 /// edges included), the caller needs workflow authority over EVERY such
-/// workflow, as `add_step` / `delete_step` need over theirs: its recorded
-/// submitter, the submitter's operator, a writer of its owner group, or the
-/// audited `claims:admin` path (a workflow with no recorded submitter admits
-/// a writer of its owner group or that path). Anyone else is
-/// refused 403 with nothing written. Each admitted write records one
+/// workflow, as `add_step` needs over its own: a live writer (or admin) of
+/// its owner group, or the audited `claims:admin` path, whoever submitted it.
+/// Anyone else is refused 403 with nothing written. Each admitted write records one
 /// `workflows.caller_write` (or `workflows.admin_write`) row per workflow. A
 /// claim no workflow executes is unaffected.
 ///
@@ -2486,9 +2484,8 @@ pub async fn deprecate_workflow(
     // `versioning.rs::supersede_claim`: the writes below run on a transaction
     // stamped with the caller's viewer, so the DATABASE decides write authority
     // (a claim whose owner group the caller cannot write is refused, 403,
-    // nothing written). Whether a caller should be able to deprecate a workflow
-    // it can WRITE but does not own is the open ownership question (#374 /
-    // backlog 84b2a98d), not this read's.
+    // nothing written). Who may deprecate is the owner-group ADMIN check
+    // below (ownership P1), not this read's.
     {
         let mut read = state.read_as(&viewer).await.map_err(|e| {
             tracing::error!(
@@ -2545,6 +2542,71 @@ pub async fn deprecate_workflow(
                     message: format!("Failed to read the workflow's descendants: {e}"),
                 })?;
         ids_to_deprecate.extend(descendants);
+    }
+
+    // AUTHORITY (ownership P1): deprecation is a retirement, so the caller
+    // must be a live ADMIN of the owner group of EVERY claim it deprecates,
+    // root and cascaded descendants, checked on this transaction before any
+    // write (`owner_group_control_conn` at `ControlVerb::Content`). The same
+    // holds for the live hierarchical `workflows` row each id mirrors onto
+    // (`retire_if_live` below): a row in another group than its claim is
+    // retired only by an admin of THAT group too, never on the strength of
+    // the claim's group. One claim or row it does not administer refuses the
+    // whole request, nothing written. A `claims:admin` token is no arm here:
+    // these writes run on the caller's own stamp through no audited admin
+    // definer, so they would match nothing for a group the caller does not
+    // write.
+    let caller = viewer.principal().ok_or_else(|| ApiError::Unauthorized {
+        reason: "deprecate_workflow requires a caller principal".into(),
+    })?;
+    for id in &ids_to_deprecate {
+        let group = epigraph_db::ClaimRepository::tenancy_of_conn(&mut tx, &viewer, &[*id])
+            .await
+            .map_err(|e| ApiError::InternalError {
+                message: format!("Failed to read workflow claim {id}'s owner group: {e}"),
+            })?
+            .into_iter()
+            .next()
+            .map(|(_, _, owner)| owner);
+        if !caller_admins(&mut tx, caller, group).await? {
+            return Err(ApiError::Forbidden {
+                reason: format!(
+                    "workflow claim {id}: the caller is no live admin of its owner group. \
+                     Deprecating a workflow is a retirement and requires a live admin of the \
+                     owner group of every claim it deprecates. Nothing was written."
+                ),
+            });
+        }
+        // The hierarchical row sharing the id, as this transaction's stamp
+        // reaches it (the same reach `retire_if_live` has), when it is live
+        // and owned by another group than the claim.
+        let row_group = epigraph_db::WorkflowRepository::tenancy_of(&mut *tx, *id)
+            .await
+            .map_err(|e| ApiError::InternalError {
+                message: format!("Failed to read workflow {id}'s owner group: {e}"),
+            })?
+            .map(|(_, owner)| owner)
+            .filter(|owner| Some(*owner) != group);
+        if let Some(row_group) = row_group {
+            let live = matches!(
+                epigraph_db::WorkflowRepository::retired_at_of(&mut *tx, *id)
+                    .await
+                    .map_err(|e| ApiError::InternalError {
+                        message: format!("Failed to read workflow {id}'s lifecycle: {e}"),
+                    })?,
+                Some(None)
+            );
+            if live && !caller_admins(&mut tx, caller, Some(row_group)).await? {
+                return Err(ApiError::Forbidden {
+                    reason: format!(
+                        "workflow {id}: the caller is no live admin of its hierarchical row's \
+                         owner group. Deprecating a workflow retires the row that shares its \
+                         id, which requires a live admin of that row's owner group. Nothing \
+                         was written."
+                    ),
+                });
+            }
+        }
     }
 
     // Set truth to near-zero AND mark not-current for all.
@@ -2655,6 +2717,29 @@ pub async fn deprecate_workflow(
         "deprecated_ids": ids_to_deprecate,
         "reason": params.reason,
     })))
+}
+
+/// Whether `caller` is a live ADMIN of `group` on `conn`
+/// (`owner_group_control_conn` at `ControlVerb::Content`); false for no group.
+async fn caller_admins(
+    conn: &mut sqlx::PgConnection,
+    caller: Uuid,
+    group: Option<Uuid>,
+) -> Result<bool, ApiError> {
+    let Some(group) = group else {
+        return Ok(false);
+    };
+    let held = epigraph_db::GroupMembershipRepository::owner_group_control_conn(
+        conn,
+        caller,
+        group,
+        epigraph_db::ControlVerb::Content,
+    )
+    .await
+    .map_err(|e| ApiError::InternalError {
+        message: format!("Failed to check the caller's owner-group control: {e}"),
+    })?;
+    Ok(epigraph_db::Control::Admin.admits(held))
 }
 
 /// POST /api/v1/workflows/:id/behavioral-executions - Record a behavioral execution.
@@ -3198,10 +3283,10 @@ pub async fn ingest_workflow(
 /// row security and migration 122's claims trigger see the real writer, and no
 /// caller writes into a group it does not write through any of these routes.
 ///
-/// The authority over an EXISTING workflow (the submitter, its operator, a
-/// writer of its owner group, or the audited admin arm;
-/// [`workflow_authority`]) is checked by every route on this transaction,
-/// before the write.
+/// The authority over an EXISTING workflow (a live writer of its owner group
+/// for an edit, a live admin of it for a retirement, or the audited admin
+/// arm; [`workflow_authority`]) is checked by every route on this
+/// transaction, before the write.
 ///
 /// # Errors
 /// 403 for a viewer with no principal (no agent to write as) or with no live
@@ -3641,16 +3726,9 @@ fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> ApiError {
 #[cfg(feature = "db")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApiWorkflowArm {
-    /// The caller is the recorded submitter.
-    Submitter,
-    /// The caller is the operator of the submitter (#503).
-    Operator,
-    /// The caller acts for principal `0` through its live operator link
-    /// (operator ruling R-183, one hop): `0` is the submitter itself, or the
-    /// submitter's operator (the principal the upward arm would admit).
-    Delegate(Uuid),
-    /// The caller writes the workflow's owner group `0`, live.
-    OwnerGroupWriter(Uuid),
+    /// The caller holds `1` over the workflow's owner group `0`, live (at
+    /// least the level the route asked for).
+    OwnerGroup(Uuid, epigraph_db::Control),
     /// The AUDITED admin arm.
     Admin,
 }
@@ -3659,7 +3737,8 @@ enum ApiWorkflowArm {
 #[cfg(feature = "db")]
 #[derive(Clone, Copy, Debug)]
 struct ApiWorkflowGrant {
-    /// The recorded submitter, if any.
+    /// The recorded submitter, if any: a recorded, inherited value that
+    /// grants nothing.
     owner: Option<Uuid>,
     /// The arm that admitted the caller. The admin arm's write must record
     /// [`audit_api_admin_workflow_write`] on its own transaction; every other
@@ -3674,53 +3753,45 @@ impl ApiWorkflowGrant {
     }
 }
 
+/// The control `delete_step` needs: it retires plan memberships, a
+/// retirement, so an ADMIN of the plan's owner group (operator ruling
+/// 2026-12-20; the MCP twin's `DELETE_STEP_NEEDS`). Migration 435's
+/// `epigraph_retire_plan_members` re-checks the same level in the database.
+#[cfg(feature = "db")]
+const DELETE_STEP_NEEDS: epigraph_db::Control = epigraph_db::Control::Admin;
+
+/// The words a refusal uses for the control a route needs.
+#[cfg(feature = "db")]
+fn api_needs_text(need: epigraph_db::Control) -> &'static str {
+    match need {
+        epigraph_db::Control::Writer => "a live writer (or admin) of the workflow's owner group",
+        epigraph_db::Control::Admin => "a live admin of the workflow's owner group",
+    }
+}
+
 /// H3 (batch H-b; the MCP twin is `epigraph-mcp/src/tools/workflow_authority.rs`,
-/// whose module doc records the measurements and the rule). Refuse unless the
-/// caller has authority over workflow `workflow_id`: when a submitter is
-/// recorded, in this order, the submitter, its operator, a DELEGATE of the
-/// submitter, a WRITER OF THE WORKFLOW'S OWNER GROUP, or the AUDITED admin
-/// arm — `claims:admin` in the
-/// token AND a live grant on the token's client record (migration 111's
-/// predicate), never the scope alone. A workflow with no record (written
-/// before batch H-b) admits a writer of its owner group or the audited admin
-/// arm; a caller with neither is refused. The delegate arm (below) admits
-/// nothing there: with no submitter, no principal is admitted by identity.
+/// whose module doc records the rule). Refuse unless the caller holds `need`
+/// over workflow `workflow_id`'s OWNER GROUP (ownership P1, "teams own";
+/// backlog ee290133): a WRITER for an edit (`add_step`, `evolve_step`, a new
+/// generation), an ADMIN for a retirement (`delete_step` through
+/// [`DELETE_STEP_NEEDS`], `deprecate`), or the AUDITED admin arm:
+/// `claims:admin` in the token AND a live grant on the token's client record
+/// (migration 111's predicate), never the scope alone.
 ///
-/// The owner-group writer arm: the caller reads the row and holds a live
-/// writer or admin membership of its owner group NOW (direct or through a
-/// role binding), checked on `conn`, the write's own caller-stamped
-/// transaction (`epigraph_ingest_executor::caller_writes_group_now`, which
-/// also asks the stamp). An author binding is not a membership: the
-/// allowlisted agent's OWN token gains nothing over the human's workflows
-/// through the binding (operator ruling 2026-10-13). A delegated run token
-/// for one of the human's live-linked agents is different: it carries that
-/// agent's delegate authority (below, operator ruling R-183).
-///
-/// The delegate arm (operator ruling R-183: agents acting for a principal
-/// inherit its authority, wherever the principal itself is admitted by
-/// identity): the caller's ACTING operator link names a principal `P`
-/// (`AgentRepository::operator_actor_for_act` on `conn`, under the
-/// operator-link lock held to the write's commit: a not-retired link record
-/// AND a live writer membership of `P`'s own personal group), and `P` is the
-/// submitter, or the submitter's operator (the upward arm's own read,
-/// retired links of the submitter included, as for `P` itself). One hop on
-/// the caller's side: the read returns the caller's direct operator only, and
-/// a retired link is never acting. An operated caller holds a REST viewer
-/// only through a delegated run token whose delegation the bearer middleware
-/// found live for this request, so a token-carrying route admits the arm only
-/// for a token that carries `dlg`. Recorded as `"arm": "delegate"` with
-/// `operator` = `P`, the principal it acted for. It runs before the
-/// owner-group arm, so a delegate that also writes the owner group (`P`'s own
-/// group, which the link makes it a writer of) is recorded as the delegation
-/// it is.
+/// The owner-group arm: the caller reads the row and
+/// `GroupMembershipRepository::owner_group_control_conn` at
+/// `ControlVerb::Content`, on `conn` (the write's own caller-stamped
+/// transaction), answers at least `need`: a live membership of the caller
+/// (direct or through a role binding) AND a stamp that writes the group.
+/// Content, never Label: migration 392's operator-team grant admits no
+/// workflow write. The recorded submitter, its operator and their delegates
+/// are no arm (they were, by identity, before ownership P1); an author binding
+/// or an operator link is no membership.
 ///
 /// Every REFUSAL to a caller whose `viewer` cannot READ the row is
 /// `not_found()`, the call site's answer for a workflow that does not exist,
-/// never text naming the row or its submitter (backlog c831df4a, ruling
-/// R-100). `conn` is the caller's own stamp on the workflow write routes; the
-/// caller's own VIEW (its viewer) decides what it is told either way. It
-/// does not decide who is admitted: the ruling masks answers and changes no
-/// authority, so the arms run exactly as before.
+/// never text naming the row (backlog c831df4a, ruling R-100). The caller's
+/// own VIEW decides what it is told; it does not decide the admin arm.
 #[cfg(feature = "db")]
 async fn workflow_authority(
     conn: &mut sqlx::PgConnection,
@@ -3728,10 +3799,9 @@ async fn workflow_authority(
     viewer: &epigraph_db::Viewer,
     caller: Option<Uuid>,
     workflow_id: Uuid,
+    need: epigraph_db::Control,
     not_found: &(dyn Fn() -> ApiError + Send + Sync),
 ) -> Result<ApiWorkflowGrant, ApiError> {
-    // The caller's view words refusals only (backlog c831df4a); admission is
-    // unchanged.
     let view = epigraph_db::WorkflowRepository::tenancy_as_viewer(&mut *conn, viewer, workflow_id)
         .await
         .map_err(|e| ApiError::InternalError {
@@ -3750,112 +3820,40 @@ async fn workflow_authority(
         .map_err(|e| ApiError::InternalError {
             message: format!("could not read the workflow's submitter: {e}"),
         })?;
-    // U005 (default decision A): a workflow with NO recorded submitter
-    // (written before batch H-b) is platform corpus. There is no submitter to
-    // match and no operator to derive, so the only arm is the audited admin
-    // arm; with no token there is none, and the caller is refused. When the
-    // custodian role lands (#529), its check replaces `claims:admin` here.
-    // A GROUP row with no record (a plan migration 183 backfilled into its
-    // group) is the group's, not the platform's, and is not called one.
-    let Some(owner) = owner else {
-        if let Some(group) = api_owner_group_arm(conn, caller, view.as_ref()).await? {
-            return Ok(ApiWorkflowGrant {
-                owner: None,
-                arm: ApiWorkflowArm::OwnerGroupWriter(group),
-            });
-        }
-        let group_row = matches!(view.as_ref(), Some((visibility, _)) if visibility == "group");
-        let subject = if group_row {
-            format!(
-                "workflow {workflow_id} has no recorded submitter (a group workflow written \
-                 before batch H-b)"
-            )
-        } else {
-            format!(
-                "workflow {workflow_id} has no recorded submitter (legacy platform workflow, \
-                 written before batch H-b)"
-            )
-        };
-        if api_admin_arm(conn, auth, caller, &subject, &refuse).await? {
-            return Ok(ApiWorkflowGrant {
-                owner: None,
-                arm: ApiWorkflowArm::Admin,
-            });
-        }
-        return Err(refuse(format!(
-            "{subject}; it is mutable only by a writer of its owner group or through the audited \
-             claims:admin path, and the caller is neither. Nothing was written."
-        )));
-    };
-    let allowed = |arm| ApiWorkflowGrant {
-        owner: Some(owner),
-        arm,
-    };
-    if caller == Some(owner) {
-        return Ok(allowed(ApiWorkflowArm::Submitter));
+    if let Some((group, control)) = api_owner_group_arm(conn, caller, view.as_ref(), need).await? {
+        return Ok(ApiWorkflowGrant {
+            owner,
+            arm: ApiWorkflowArm::OwnerGroup(group, control),
+        });
     }
-    if let Some(caller) = caller {
-        // On the request's own transaction, not the raw pool (`no_unscoped_pool`).
-        let op = epigraph_db::AgentRepository::operator_of_author(&mut *conn, owner)
-            .await
-            .map_err(|e| ApiError::InternalError {
-                message: format!("could not read the submitter's operator: {e}"),
-            })?;
-        if op.as_ref().is_some_and(|l| l.operator_id == caller) {
-            return Ok(allowed(ApiWorkflowArm::Operator));
-        }
-        // The delegate arm (R-183), after the upward arm: the caller's ACTING
-        // link names the principal `P` it acts for, and `P` is admitted here
-        // by identity, as the submitter itself or as the submitter's operator
-        // (#503, the `op` read above). A route that names its caller through
-        // the viewer alone (no token) reached it through the viewer
-        // extractor, which admits an operated caller only through a live
-        // delegation.
-        //
-        // The read GRANTS on the link, so it is made under 107's link lock,
-        // shared, held to the commit of `conn` (the write's own transaction,
-        // before its first write): a retire, or a revoke of the writer row the
-        // link needs, cannot land between this read and the write (backlog
-        // f1438bfb), as for the claim ownership gate.
-        let actor = epigraph_db::AgentRepository::operator_actor_for_act(&mut *conn, caller)
-            .await
-            .map_err(|e| ApiError::InternalError {
-                message: format!("could not read the caller's operator link: {e}"),
-            })?;
-        if let Some(principal) = actor
-            .map(|l| l.operator_id)
-            .filter(|p| *p == owner || op.as_ref().is_some_and(|l| l.operator_id == *p))
-        {
-            if auth.is_none_or(|a| a.delegated_by.is_some()) {
-                return Ok(allowed(ApiWorkflowArm::Delegate(principal)));
-            }
-        }
-    }
-    if let Some(group) = api_owner_group_arm(conn, caller, view.as_ref()).await? {
-        return Ok(allowed(ApiWorkflowArm::OwnerGroupWriter(group)));
-    }
-    let subject = format!("workflow {workflow_id} was submitted by agent {owner}");
+    let subject = format!("workflow {workflow_id}");
     if api_admin_arm(conn, auth, caller, &subject, &refuse).await? {
-        return Ok(allowed(ApiWorkflowArm::Admin));
+        return Ok(ApiWorkflowGrant {
+            owner,
+            arm: ApiWorkflowArm::Admin,
+        });
     }
+    let group = view
+        .as_ref()
+        .map_or_else(String::new, |(_, g)| format!(" (owner group {g})"));
     Err(refuse(format!(
-        "workflow {workflow_id} was submitted by agent {owner}; the caller is neither its \
-         submitter, its submitter's operator, an agent acting for its submitter or for its \
-         submitter's operator through a live operator link, a writer of its owner group, nor a \
-         live claims:admin holder. Nothing was written."
+        "workflow {workflow_id}{group}: the caller is not {} on this session and holds no live \
+         claims:admin. This route requires {}, whoever submitted the workflow, or the audited \
+         claims:admin path. Nothing was written.",
+        api_needs_text(need),
+        api_needs_text(need),
     )))
 }
 
 /// A hierarchical outcome reporter's standing over the workflow (migration
 /// 363, backlog 1b2a760b; the MCP twin is `ReporterAuthority` in the MCP
-/// crate's `tools/workflow_authority.rs`), decided by
-/// [`workflow_authority`] on the report's own transaction and NEVER refusing:
+/// crate's `tools/workflow_authority.rs`), decided by [`workflow_authority`]
+/// at `Control::Writer` on the report's own transaction and NEVER refusing:
 /// a caller it would refuse is an
 /// [`epigraph_db::ReporterStanding::Outsider`], whose report is private to its
-/// own group and does not count toward promotion. Only the submitter, its
-/// operator and the audited admin arm count; a delegate or an owner-group
-/// writer keeps the plan's tenancy without counting. Reporting stays open to
-/// every reader of the plan.
+/// own group and does not count toward promotion. A writer (or admin) of the
+/// plan's owner group, and the audited admin arm, count. Reporting stays open
+/// to every reader of the plan.
 #[cfg(feature = "db")]
 async fn api_reporter_standing(
     conn: &mut sqlx::PgConnection,
@@ -3873,6 +3871,7 @@ async fn api_reporter_standing(
         viewer,
         auth.agent_id,
         workflow_id,
+        epigraph_db::Control::Writer,
         &not_found,
     )
     .await
@@ -3895,11 +3894,8 @@ async fn api_reporter_standing(
                 .await?;
             }
             Ok(match grant.arm {
-                ApiWorkflowArm::Submitter | ApiWorkflowArm::Operator | ApiWorkflowArm::Admin => {
+                ApiWorkflowArm::OwnerGroup(..) | ApiWorkflowArm::Admin => {
                     epigraph_db::ReporterStanding::Promoting
-                }
-                ApiWorkflowArm::Delegate(_) | ApiWorkflowArm::OwnerGroupWriter(_) => {
-                    epigraph_db::ReporterStanding::PlanTenant
                 }
             })
         }
@@ -3910,28 +3906,38 @@ async fn api_reporter_standing(
     }
 }
 
-/// The owner-group writer arm of [`workflow_authority`]: `Some(group)` when
-/// the caller reads the row (`view`) and writes its owner group NOW, on `conn`.
+/// The owner-group arm of [`workflow_authority`]: `Some((group, control))`
+/// when the caller reads the row (`view`) and holds `need` or more over its
+/// owner group NOW, on `conn` (`owner_group_control_conn` at
+/// `ControlVerb::Content`).
 #[cfg(feature = "db")]
 async fn api_owner_group_arm(
     conn: &mut sqlx::PgConnection,
     caller: Option<Uuid>,
     view: Option<&(String, Uuid)>,
-) -> Result<Option<Uuid>, ApiError> {
+    need: epigraph_db::Control,
+) -> Result<Option<(Uuid, epigraph_db::Control)>, ApiError> {
     let (Some(caller), Some((_, group))) = (caller, view) else {
         return Ok(None);
     };
-    let writes = epigraph_ingest_executor::caller_writes_group_now(conn, caller, *group)
-        .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("could not check the caller's owner-group membership: {e}"),
-        })?;
-    Ok(writes.then_some(*group))
+    let held = epigraph_db::GroupMembershipRepository::owner_group_control_conn(
+        conn,
+        caller,
+        *group,
+        epigraph_db::ControlVerb::Content,
+    )
+    .await
+    .map_err(|e| ApiError::InternalError {
+        message: format!("could not check the caller's owner-group membership: {e}"),
+    })?;
+    Ok(match held {
+        Some(control) if need.admits(Some(control)) => Some((*group, control)),
+        _ => None,
+    })
 }
 
-/// The PROVENANCE of a write admitted through the submitter, operator,
-/// delegate or owner-group writer arm
-/// (the MCP twin's `record_caller_workflow_write`, the same
+/// The PROVENANCE of a write admitted through the owner-group arm (the MCP
+/// twin's `record_caller_workflow_write`, the same
 /// `workflows.caller_write` row and fields), on the write's own transaction.
 /// A no-op for an admin grant, which records [`audit_api_admin_workflow_write`].
 /// Every row states `"transport": "http"` and the request's token: its
@@ -3949,20 +3955,24 @@ async fn record_api_caller_workflow_write(
     grant: ApiWorkflowGrant,
     details: serde_json::Value,
 ) -> Result<(), ApiError> {
-    let (arm, operator, owner_group) = match grant.arm {
+    let (arm, control, owner_group) = match grant.arm {
         ApiWorkflowArm::Admin => return Ok(()),
-        ApiWorkflowArm::Submitter => ("submitter", None, None),
-        ApiWorkflowArm::Operator => ("operator", Some(acting), None),
-        ApiWorkflowArm::Delegate(operator) => ("delegate", Some(operator), None),
-        ApiWorkflowArm::OwnerGroupWriter(group) => ("owner_group_writer", None, Some(group)),
+        // The label of the writer arm this replaces, as the MCP twin records;
+        // `control` says whether the caller held the group's admin.
+        ApiWorkflowArm::OwnerGroup(group, control) => {
+            ("owner_group_writer", control.as_str(), group)
+        }
     };
     let record = serde_json::json!({
         "action": action,
         "workflow_id": workflow_id,
         "submitter": grant.owner,
         "arm": arm,
+        "control": control,
         "acting_agent": acting,
-        "operator": operator,
+        // No arm acts for anyone since the identity arms went (ownership
+        // P1): kept, null, so the row's shape is the one earlier rows have.
+        "operator": serde_json::Value::Null,
         "owner_group": owner_group,
         // Every row states its transport, as the MCP twin's rows do (backlog
         // 26a436c6): a reader never infers "http" from an absent field.
@@ -3983,9 +3993,8 @@ async fn record_api_caller_workflow_write(
         })
 }
 
-/// The AUDITED admin arm of [`workflow_authority`], shared by a submitted
-/// workflow (after its submitter and operator arms) and a legacy one (its only
-/// arm): `claims:admin` in the token AND a live grant on the token's client
+/// The AUDITED admin arm of [`workflow_authority`], after the owner-group
+/// arm on every row (a legacy platform row's only arm): `claims:admin` in the token AND a live grant on the token's client
 /// record (migration 111's predicate), never the scope alone. `Ok(true)`:
 /// admitted. `Ok(false)`: no token, no principal, or no `claims:admin` scope.
 /// A `claims:admin` token whose client record grants none is refused ADM02,
@@ -4064,7 +4073,9 @@ async fn audit_api_admin_workflow_write(
     })
 }
 
-/// [`workflow_authority`] over the head of `canonical_name`, for the step routes.
+/// [`workflow_authority`] at `need` over the head of `canonical_name`, for the
+/// step routes (a writer for `add_step`, [`DELETE_STEP_NEEDS`] for
+/// `delete_step`).
 /// An unknown name is left to the executor, which reports it as not found.
 /// Returns the head and the grant, for the admin audit row.
 #[cfg(feature = "db")]
@@ -4073,6 +4084,7 @@ async fn require_api_workflow_authority(
     auth: &crate::middleware::bearer::AuthContext,
     viewer: &epigraph_db::Viewer,
     canonical_name: &str,
+    need: epigraph_db::Control,
 ) -> Result<Option<(Uuid, ApiWorkflowGrant)>, ApiError> {
     let head = epigraph_db::WorkflowRepository::head_by_canonical(&mut *conn, canonical_name)
         .await
@@ -4089,8 +4101,16 @@ async fn require_api_workflow_authority(
             canonical_name.to_string(),
         ))
     };
-    let grant =
-        workflow_authority(conn, Some(auth), viewer, auth.agent_id, head, &not_found).await?;
+    let grant = workflow_authority(
+        conn,
+        Some(auth),
+        viewer,
+        auth.agent_id,
+        head,
+        need,
+        &not_found,
+    )
+    .await?;
     Ok(Some((head, grant)))
 }
 
@@ -4123,9 +4143,9 @@ async fn require_api_workflow_authority(
 /// `WorkflowRepository::step_lineage_executors` (219's definer: the same set,
 /// read unfiltered, for the server only) and runs [`workflow_authority`] on
 /// every workflow the caller's own read did not find, exactly as on the rest:
-/// its arms are unchanged (a row the caller cannot read yields no submitter
-/// on the caller's stamp, so only the audited admin arm can admit there, as
-/// before 219). Any refusal over such a workflow is the missing-parent answer,
+/// its arms are unchanged (a row the caller cannot read gives the caller no
+/// owner-group control on its stamp, so only the audited admin arm can admit
+/// there). Any refusal over such a workflow is the missing-parent answer,
 /// even over a row the caller can read, so no answer names it. The MCP twin
 /// (`tools/evolve_step.rs::require_lineage_authority`) does the same.
 #[cfg(feature = "db")]
@@ -4173,6 +4193,7 @@ async fn require_api_lineage_authority(
             viewer,
             Some(caller),
             workflow,
+            epigraph_db::Control::Writer,
             &not_found,
         )
         .await?;
@@ -4189,6 +4210,7 @@ async fn require_api_lineage_authority(
             viewer,
             Some(caller),
             workflow,
+            epigraph_db::Control::Writer,
             &not_found,
         )
         .await
@@ -4204,7 +4226,7 @@ async fn require_api_lineage_authority(
 /// Record an admitted `evolve_step` once per workflow
 /// [`require_api_lineage_authority`] checked, on the act's own transaction:
 /// [`audit_api_admin_workflow_write`] for the audited admin arm,
-/// [`record_api_caller_workflow_write`] for the submitter and operator arms.
+/// [`record_api_caller_workflow_write`] for the owner-group arm.
 /// The rows are attributed to the session principal, here the caller itself,
 /// whose stamp the step claim is written on.
 #[cfg(feature = "db")]
@@ -4342,7 +4364,16 @@ async fn workflow_ingest_submitter(
                 continue;
             }
             checked.push(anchor);
-            let grant = workflow_authority(conn, auth, viewer, caller, anchor, &not_found).await?;
+            let grant = workflow_authority(
+                conn,
+                auth,
+                viewer,
+                caller,
+                anchor,
+                epigraph_db::Control::Writer,
+                &not_found,
+            )
+            .await?;
             admin |= grant.is_admin();
             inherited.get_or_insert(grant.owner);
             grants.push((anchor, grant));
@@ -4422,6 +4453,7 @@ async fn execute_admitted_ingest<'s>(
                         viewer,
                         viewer.principal(),
                         existing,
+                        epigraph_db::Control::Writer,
                         &not_found,
                     )
                     .await?;
@@ -4564,8 +4596,14 @@ pub async fn add_step(
 
     let author = same_step_principal(&auth, &viewer, "add_step")?;
     let mut tx = begin_caller_workflow_tx(&state, &viewer, "workflows/steps").await?;
-    let authority =
-        require_api_workflow_authority(&mut tx, &auth, &viewer, &req.canonical_name).await?;
+    let authority = require_api_workflow_authority(
+        &mut tx,
+        &auth,
+        &viewer,
+        &req.canonical_name,
+        epigraph_db::Control::Writer,
+    )
+    .await?;
     // The audited admin arm's act, which migration 414's plan membership
     // definer re-checks when the step's `executes` edge goes through it (a
     // public plan in a group the caller does not write).
@@ -4702,8 +4740,14 @@ pub async fn delete_step(
 
     same_step_principal(&auth, &viewer, "delete_step")?;
     let mut tx = begin_caller_workflow_tx(&state, &viewer, "workflows/steps/delete").await?;
-    let authority =
-        require_api_workflow_authority(&mut tx, &auth, &viewer, &req.canonical_name).await?;
+    let authority = require_api_workflow_authority(
+        &mut tx,
+        &auth,
+        &viewer,
+        &req.canonical_name,
+        DELETE_STEP_NEEDS,
+    )
+    .await?;
     let r = epigraph_ingest_executor::delete_step(
         &mut tx,
         state.edge_signing_key(),
@@ -5862,14 +5906,15 @@ mod tests {
     /// Backlog 1b2a760b, HTTP twin (migration 363): the route decides the
     /// reporter's standing with the workflow-authority rule on the report's
     /// own transaction. A reader with no authority writes its report and step
-    /// rows into its own group, not counted for promotion; the recorded
-    /// submitter's rows keep the plan's pair and count; a reader with no
-    /// group of its own is refused 403 with nothing written. The counters
-    /// count both reports. On the old code every row took the plan's pair.
+    /// rows into its own group, not counted for promotion, and the recorded
+    /// submitter is such a reader while it does not write the plan's owner
+    /// group; seated as a writer of it, its rows keep the plan's pair and
+    /// count. A reader with no group of its own is refused 403 with nothing
+    /// written. The counters count every report.
     #[sqlx::test(migrations = "../../migrations")]
     async fn report_hierarchical_outcome_stamps_each_reporters_rows_by_its_standing(pool: PgPool) {
         let (app, workflow_id) = outcome_fixture(&pool, "outcome-standing-http").await;
-        let (outsider_group, _) = seed_outcome_reporters(&pool).await;
+        let (outsider_group, submitter_group) = seed_outcome_reporters(&pool).await;
         sqlx::query(
             "UPDATE workflows SET metadata = jsonb_build_object('epigraph_submitted_by', $2::text) \
              WHERE id = $1",
@@ -5919,6 +5964,8 @@ mod tests {
             "the report row and both step rows are the outsider's own group's"
         );
 
+        // The recorded submitter, not a writer of the plan's owner group, is
+        // an outsider: its rows are its own group's and do not count.
         let mut body = two_step_body(None);
         body["outcome_details"] = serde_json::json!("submitter run");
         body["goal_text"] = serde_json::json!("submitter run");
@@ -5930,11 +5977,40 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{json}");
-        let plan = (plan_owner, plan_visibility, false, true);
+        let own = (submitter_group, "group".to_string(), true, false);
         assert_eq!(
             stamps("submitter run").await,
+            vec![own.clone(), own.clone(), own],
+            "the recorded submitter alone is no standing: its rows are its own and do not count"
+        );
+
+        // Seated as a writer of the plan's owner group, the same agent's
+        // rows keep the plan's pair and count toward promotion.
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, ''::bytea, 0, 'writer')",
+        )
+        .bind(plan_owner)
+        .bind(OUTCOME_REPORTER_OTHER)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut body = two_step_body(None);
+        body["outcome_details"] = serde_json::json!("writer run");
+        body["goal_text"] = serde_json::json!("writer run");
+        let (status, json) = post_outcome_as(
+            app.clone(),
+            workflow_id,
+            body,
+            outcome_reporter_as(OUTCOME_REPORTER_OTHER),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let plan = (plan_owner, plan_visibility, false, true);
+        assert_eq!(
+            stamps("writer run").await,
             vec![plan.clone(), plan.clone(), plan],
-            "the submitter's rows keep the plan's pair and count toward promotion"
+            "an owner-group writer's rows keep the plan's pair and count toward promotion"
         );
 
         // A reader with no group of its own: refused before any row.
@@ -5947,13 +6023,13 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
         let (metadata, rows) = outcome_counters_and_rows(&pool, workflow_id).await;
-        assert_eq!(metadata["use_count"], 2, "both reports counted: {metadata}");
-        assert_eq!(rows, 4, "the refused report wrote no step row");
+        assert_eq!(metadata["use_count"], 3, "every report counted: {metadata}");
+        assert_eq!(rows, 6, "the refused report wrote no step row");
     }
 
     /// Migration 363, the two arms the submitter / outsider test does not
     /// reach. A writer of the workflow's owner group (not its submitter)
-    /// keeps the plan's pair and does NOT count toward promotion. A live
+    /// keeps the plan's pair and counts toward promotion. A live
     /// `claims:admin` grant keeps the plan's pair, counts, and writes exactly
     /// one `workflows.admin_write` audit row on the report's transaction; a
     /// replay of its key writes no second one.
@@ -6000,11 +6076,11 @@ mod tests {
         let (status, json) =
             post_outcome_as(app.clone(), workflow_id, body, outcome_reporter()).await;
         assert_eq!(status, StatusCode::OK, "{json}");
-        let plan = (writer_group, "public".to_string(), false, false);
+        let plan = (writer_group, "public".to_string(), false, true);
         assert_eq!(
             stamps("writer run").await,
             vec![plan.clone(), plan.clone(), plan],
-            "an owner-group writer keeps the plan's pair and does not count"
+            "an owner-group writer keeps the plan's pair and counts"
         );
 
         let admin_agent = uuid::Uuid::new_v4();
@@ -6561,14 +6637,14 @@ mod tests {
         ));
     }
 
-    /// Batch H-b, H3 over HTTP: the ingest records its caller as submitter,
-    /// and `POST /api/v1/workflows/steps` then refuses a different caller
-    /// (403, nothing written) while the submitter is admitted. The MCP twin is
-    /// `epigraph-mcp/tests/workflow_caller_authority.rs`. Load-bearing: with
-    /// `require_api_workflow_authority` a no-op the stranger's step lands and
-    /// the 403 assertion fails.
+    /// Over HTTP the ingest records its caller as submitter (provenance), and
+    /// `POST /api/v1/workflows/steps` then refuses a caller that does not
+    /// write the workflow's owner group (403, nothing written). The MCP twin
+    /// is `epigraph-mcp/tests/workflow_caller_authority.rs`. Load-bearing:
+    /// with `require_api_workflow_authority` a no-op the stranger's step
+    /// lands and the 403 assertion fails.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn workflow_steps_refuse_a_caller_who_did_not_submit_the_workflow(pool: PgPool) {
+    async fn workflow_steps_refuse_a_caller_outside_the_owner_group(pool: PgPool) {
         use axum::routing::post;
         let state = scoped_test_state(&pool).await;
         let owner = registered_auth(&pool).await;
@@ -6770,8 +6846,8 @@ mod tests {
 
     /// U005 (backlog 84b2a98d), the HTTP twin of
     /// `epigraph-mcp/tests/workflow_caller_authority.rs`: a workflow with no
-    /// recorded submitter (every workflow written before batch H-b) has no
-    /// submitter arm. A `claims:write` stranger, which does not write the
+    /// recorded submitter (every workflow written before batch H-b) is gated
+    /// like every other row. A `claims:write` stranger, which does not write the
     /// row's owner group, is refused on the step routes and on a new
     /// generation (403, nothing written); a live `claims:admin` grant is
     /// admitted and audited with `"submitter": null`; the agent that ingested
@@ -6842,7 +6918,10 @@ mod tests {
             let body =
                 String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
                     .to_string();
-            assert!(body.contains("no recorded submitter"), "{who}: {body}");
+            assert!(
+                body.contains("of the workflow's owner group"),
+                "{who}: {body}"
+            );
             let after: i64 = sqlx::query_scalar(executes_sql)
                 .fetch_one(&pool)
                 .await
@@ -6881,7 +6960,10 @@ mod tests {
         );
         let body = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
             .to_string();
-        assert!(body.contains("no recorded submitter"), "delete: {body}");
+        assert!(
+            body.contains("a live admin of the workflow's owner group"),
+            "delete: {body}"
+        );
         let truths_after: Vec<f64> = sqlx::query_scalar(truths_sql)
             .bind(lineage)
             .fetch_all(&pool)
@@ -6907,8 +6989,8 @@ mod tests {
         let body = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
             .to_string();
         assert!(
-            body.contains("no recorded submitter"),
-            "generation 1 is refused by the legacy rule, not another 403: {body}"
+            body.contains("of the workflow's owner group"),
+            "generation 1 is refused by the workflow gate, not another 403: {body}"
         );
         let generations: Vec<(i32, Option<String>)> = sqlx::query_as(
             "SELECT generation, metadata->>'epigraph_submitted_by' FROM workflows \
@@ -6956,9 +7038,14 @@ mod tests {
         let body = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
             .to_string();
         assert!(body.contains("ADM02"), "grantless admin: {body}");
+        let legacy_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM workflows WHERE canonical_name = 'h3-http-legacy'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(
-            body.contains("no recorded submitter"),
-            "grantless admin: {body}"
+            body.contains(&format!("workflow {legacy_id}")),
+            "grantless admin: the refusal names the workflow: {body}"
         );
         let after: i64 = sqlx::query_scalar(executes_sql)
             .fetch_one(&pool)
@@ -7101,14 +7188,18 @@ mod tests {
         (agent, client)
     }
 
-    /// The operator ruling over HTTP (2026-10-13; the MCP twin is
+    /// Over HTTP (the MCP twin is
     /// `epigraph-mcp/tests/workflow_write_provenance.rs`): on a workflow whose
     /// recorded submitter is the human H, an agent bound to H (an allowlisted
     /// client of H, the shape a host's shared credential takes) is REFUSED 403
-    /// with nothing written and no provenance row; H itself is admitted (the
-    /// submitter arm) with one `workflows.caller_write` row naming it.
+    /// with nothing written and no provenance row, and so is H while it does
+    /// not write the workflow's owner group. Seated as a writer of that group,
+    /// H is admitted through the owner-group arm with one
+    /// `workflows.caller_write` row naming it.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn a_bound_agent_is_refused_and_the_submitting_human_admitted_over_http(pool: PgPool) {
+    async fn a_bound_agent_and_the_submitting_human_need_a_writer_of_the_owner_group_over_http(
+        pool: PgPool,
+    ) {
         use axum::routing::post;
         let state = scoped_test_state(&pool).await;
         let router_as = |auth: crate::middleware::bearer::AuthContext| {
@@ -7222,7 +7313,37 @@ mod tests {
             "no AUTHORED edge for a refusal"
         );
 
+        // The recorded submitter alone is no authority.
         let auth = as_agent(h, h_client);
+        let resp = router_as(auth.clone())
+            .oneshot(post_json(
+                "/api/v1/workflows/steps",
+                serde_json::json!({"canonical_name": "h3-http-linked", "step_text": "H's refused step"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "the submitting human does not write the owner group"
+        );
+        let refused: i64 = sqlx::query_scalar(executes_sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(refused, before, "nothing written");
+
+        // CALIBRATION: seated as a writer of the workflow's owner group, H is
+        // admitted.
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             SELECT owner_group_id, $2, ''::bytea, 0, 'writer' FROM workflows WHERE id = $1",
+        )
+        .bind(wf)
+        .bind(h)
+        .execute(&pool)
+        .await
+        .unwrap();
         let resp = router_as(auth.clone())
             .oneshot(post_json(
                 "/api/v1/workflows/steps",
@@ -7230,7 +7351,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "the submitting human");
+        assert_eq!(resp.status(), StatusCode::OK, "a writer of the owner group");
         let step = parse_body(resp).await["step_claim_id"]
             .as_str()
             .unwrap()
@@ -7273,7 +7394,7 @@ mod tests {
         );
         assert_eq!(d["action"], "add_step");
         assert_eq!(d["submitter"], h.to_string());
-        assert_eq!(d["arm"], "submitter");
+        assert_eq!(d["arm"], "owner_group_writer");
         assert_eq!(d["acting_agent"], h.to_string());
         assert_eq!(d["operator"], serde_json::Value::Null);
         assert_eq!(d["client_id"], h_client.to_string());

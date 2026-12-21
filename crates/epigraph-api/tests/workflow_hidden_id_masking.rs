@@ -627,8 +627,8 @@ async fn evolve_of_a_step_a_hidden_workflow_executes_answers_as_a_missing_parent
     assert_eq!(s, StatusCode::FORBIDDEN, "{out}");
     let text = out.to_string();
     assert!(
-        text.contains("no recorded submitter") && text.contains("a group workflow"),
-        "the member is told the group row has no submitter: {text}"
+        text.contains("is not a live writer (or admin) of the workflow's owner group"),
+        "the member is told it does not write the owner group: {text}"
     );
     assert!(
         !text.contains("platform"),
@@ -637,8 +637,9 @@ async fn evolve_of_a_step_a_hidden_workflow_executes_answers_as_a_missing_parent
     let m = mcp_evolve(&w, w.member, step, "a member MCP revision").await;
     let text = text_of(&m);
     assert!(
-        m.is_err() && text.contains("no recorded submitter") && text.contains("a group workflow"),
-        "MCP: the member is told the group row has no submitter: {text}"
+        m.is_err()
+            && text.contains("is not a live writer (or admin) of the workflow's owner group"),
+        "MCP: the member is told it does not write the owner group: {text}"
     );
     assert!(
         !text.contains("platform"),

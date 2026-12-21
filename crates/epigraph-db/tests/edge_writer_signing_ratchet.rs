@@ -369,8 +369,10 @@ const DB_REGISTER: &[DbSite] = &[
     // write the plan's group (operator ruling 2026-12-06, option 1): the
     // attestation is computed by the caller's transport key and bound as
     // passed (`edge_signature::insert_plan_members_by_definer_conn`, Signed).
+    // Migration 435 re-states the body (authority: a writer of the plan's
+    // owner group, or the audited claims:admin act); the INSERT is unchanged.
     DbSite {
-        migration: "414_add_plan_member_definer.sql",
+        migration: "435_workflow_owner_group_definers.sql",
         function: "epigraph_add_plan_member",
         count: 1,
         status: CallerAttested,
