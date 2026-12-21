@@ -1354,3 +1354,62 @@ async fn own_claim_and_author_mismatch_rows_are_reported_and_never_applied(pool:
     assert_eq!(again[&e_own], expected[&e_own]);
     assert_eq!(again[&e_mis], expected[&e_mis]);
 }
+
+/// An `own_claim` edge is never retired, so it counts as the agent's
+/// standing credit on its claim: a second moved edge going back to that claim
+/// retires only, and the claim keeps exactly one AUTHORED edge of its source.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_own_claim_edge_on_the_original_makes_a_sibling_retire_only(pool: PgPool) {
+    let (a, _) = fixture::seed_agent_with_group(&pool, "authored-repair-ra").await;
+    let (b, _) = fixture::seed_agent_with_group(&pool, "authored-repair-rb").await;
+    let none = serde_json::json!({});
+    let h = |n: i64| format!("now() - interval '{n} hours'");
+
+    // A's X, superseded by A's own Y, which took A's edge e1 (own_claim).
+    let x = claim(&pool, a, &h(100), None, true, none.clone()).await;
+    let e1 = authored(&pool, a, x, &h(99)).await;
+    let y = claim(&pool, a, &h(50), Some(x), true, none.clone()).await;
+    retire(&pool, x).await;
+    move_edge(&pool, e1, y).await;
+    // A's e2, written on Y after Y existed, then carried onto B's successor Z.
+    let e2 = authored(&pool, a, y, &h(40)).await;
+    let z = claim(&pool, b, &h(20), Some(y), true, none.clone()).await;
+    retire(&pool, y).await;
+    move_edge(&pool, e2, z).await;
+
+    let expected = BTreeMap::from([
+        (
+            e1,
+            listed("target_newer", "supersede", "own_claim", Some(x)),
+        ),
+        (
+            e2,
+            listed("target_newer", "supersede", "retire_only", Some(y)),
+        ),
+    ]);
+    let e1_before = edge_row(&pool, e1).await;
+
+    let (dry, fp) = run(&pool, &[]).await.expect("dry run");
+    assert_eq!(dry, expected, "the dry run's census");
+    let after = apply_all(&pool, &fp.expect("fingerprint")).await;
+    assert_eq!(after[&e2].state, "done");
+    assert_eq!(after[&e1].state, "pending");
+
+    assert_eq!(
+        in_force_authored(&pool, a, y).await,
+        vec![e1_before],
+        "Y keeps exactly its own_claim edge: no second A edge is written onto it"
+    );
+    assert!(
+        in_force_authored(&pool, a, z).await.is_empty(),
+        "the moved edge on B's Z is retired"
+    );
+    let replacement: Option<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT replacement_edge_id FROM {BACKUP} WHERE edge_id = $1"
+    ))
+    .bind(e2)
+    .fetch_one(&pool)
+    .await
+    .expect("e2 is backed up");
+    assert!(replacement.is_none(), "retire_only writes no replacement");
+}
