@@ -2254,8 +2254,9 @@ async fn is_workflow_claim(
 }
 
 /// Whether `caller` is a live ADMIN of claim `id`'s owner group on `tx`
-/// (`owner_group_control_conn` at `ControlVerb::Content`); false for a claim
-/// `viewer` cannot read.
+/// (`owner_group_control_conn` at `ControlVerb::Content`), and of the owner
+/// group of the live hierarchical row sharing its id when that is another
+/// group; false for a claim `viewer` cannot read.
 async fn caller_admins_claim_group(
     tx: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -2270,6 +2271,22 @@ async fn caller_admins_claim_group(
     else {
         return Ok(false);
     };
+    if !admins_group(tx, caller, group).await? {
+        return Ok(false);
+    }
+    match live_row_group_other_than(tx, id, group).await? {
+        Some(row_group) => admins_group(tx, caller, row_group).await,
+        None => Ok(true),
+    }
+}
+
+/// Whether `caller` is a live ADMIN of `group` on `tx`
+/// (`owner_group_control_conn` at `ControlVerb::Content`).
+async fn admins_group(
+    tx: &mut sqlx::PgConnection,
+    caller: crate::write_identity::WriteIdentity,
+    group: uuid::Uuid,
+) -> Result<bool, McpError> {
     let held = epigraph_db::GroupMembershipRepository::owner_group_control_conn(
         tx,
         caller.agent_id(),
@@ -2281,9 +2298,39 @@ async fn caller_admins_claim_group(
     Ok(epigraph_db::Control::Admin.admits(held))
 }
 
+/// The owner group of the LIVE hierarchical `workflows` row sharing id `id`,
+/// as `tx`'s stamp reaches it (the reach `retire_if_live` has), when it is
+/// another group than `claim_group`; `None` when there is no such row. A flat
+/// deprecation mirrors onto that row, and retiring it is a retirement of THAT
+/// group's workflow (ownership P1), so the claim's group never vouches for it.
+async fn live_row_group_other_than(
+    tx: &mut sqlx::PgConnection,
+    id: uuid::Uuid,
+    claim_group: uuid::Uuid,
+) -> Result<Option<uuid::Uuid>, McpError> {
+    let Some((_, row_group)) = epigraph_db::WorkflowRepository::tenancy_of(&mut *tx, id)
+        .await
+        .map_err(internal_error)?
+    else {
+        return Ok(None);
+    };
+    if row_group == claim_group {
+        return Ok(None);
+    }
+    let live = matches!(
+        epigraph_db::WorkflowRepository::retired_at_of(&mut *tx, id)
+            .await
+            .map_err(internal_error)?,
+        Some(None)
+    );
+    Ok(live.then_some(row_group))
+}
+
 /// The flat path's authority over the workflow claim `id` (ownership P1):
 /// deprecation is a retirement, so a live ADMIN of the claim's owner group
-/// (`tools::claims::require_owner_or_admin` at `Control::Admin`). A
+/// (`tools::claims::require_owner_or_admin` at `Control::Admin`), and of the
+/// owner group of the live hierarchical row sharing its id when that row is
+/// another group's (`live_row_group_other_than`). A
 /// `claims:admin` token that is no admin of the group is REFUSED here: the
 /// flat path writes on the caller's own stamp through no audited admin
 /// definer, so its UPDATE would match nothing, and a deprecation is never
@@ -2317,7 +2364,20 @@ async fn flat_workflow_admin(
     )
     .await?;
     match grant {
-        crate::tools::claims::OwnershipGrant::OwnerGroup(_) => Ok(()),
+        crate::tools::claims::OwnershipGrant::OwnerGroup(_) => {
+            match live_row_group_other_than(tx, id, group).await? {
+                Some(row_group) if !admins_group(tx, caller, row_group).await? => {
+                    Err(crate::errors::invalid_params(format!(
+                        "workflow {id}: caller agent {} is no live admin of its hierarchical \
+                         row's owner group. Deprecating a workflow retires the row that shares \
+                         its id, which requires a live admin of that row's owner group. Nothing \
+                         was written.",
+                        caller.agent_id()
+                    )))
+                }
+                _ => Ok(()),
+            }
+        }
         crate::tools::claims::OwnershipGrant::ClaimsAdmin => {
             Err(crate::errors::invalid_params(format!(
                 "workflow claim {id}: caller agent {} is no admin of its owner group {group}. A \

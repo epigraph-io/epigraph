@@ -1533,20 +1533,28 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // UPDATE policy filters a non-writer's write silently), so a filtered
     // write refuses the request instead of committing the claim's half alone;
     // `workflows` row security (183) bounds that read like the write.
-    // `owner_group_control_conn` is the retirement's ADMIN check (ownership
-    // P1) on the same stamped transaction: it reads the caller's own live
-    // membership of each claim's owner group (the group came from the viewed
-    // `tenancy_of_conn` read), which is the caller's to know and is no read of
-    // another row.
+    // `caller_admins` is the retirement's ADMIN check (ownership P1) on the
+    // same stamped transaction: it reads the caller's own live membership of
+    // a group (`owner_group_control_conn`), which is the caller's to know and
+    // is no read of another row. It runs for each claim's owner group (from
+    // the viewed `tenancy_of_conn` read) and for the owner group of the live
+    // hierarchical row sharing the id, which `tenancy_of` and `retired_at_of`
+    // read on that same transaction: deliberately the reach `retire_if_live`
+    // has, not the viewer's, so the gate covers exactly the row the mirror
+    // would retire (on a privileged session, one the viewer could not read
+    // too); the refusal names only the id the caller already gave.
     (
         "workflows.rs",
         "deprecate_workflow",
         &[
             "ClaimRepository::deprecate_claim",
             "EventRepository::insert",
-            "GroupMembershipRepository::owner_group_control_conn",
             "WorkflowRepository::retire_if_live",
             "WorkflowRepository::retired_at_of",
+            "WorkflowRepository::retired_at_of",
+            "WorkflowRepository::tenancy_of",
+            "caller_admins",
+            "caller_admins",
         ],
     ),
     // the existence check is the caller's viewed read (backlog 08061583);

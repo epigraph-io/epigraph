@@ -871,6 +871,68 @@ async fn flat_deprecate_needs_an_admin(pool: PgPool, harness: Harness) {
         "the owner group's admin deprecates the flat workflow claim",
     );
     assert!(!is_current(&pool, flat).await, "{harness:?}: deprecated");
+
+    // The hierarchical row sharing a flat claim's id is retired only by an
+    // admin of ITS owner group. `x` administers the claim's group (its own
+    // personal group) and only writes the row's group (the team).
+    let (x, x_personal) = fixture::seed_human_operator(&pool, "wog-d-split").await;
+    fixture::verb_team_group_add(&pool, t.team, x, "writer").await;
+    let x_auth = human(x, &WRITE);
+    let split = flat_claim(&pool, x, x_personal, &["workflow"], None).await;
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id) \
+         VALUES ($1, $2, 'a goal', 'public', $3)",
+    )
+    .bind(split)
+    .bind(format!("wog-d-split-{split}"))
+    .bind(t.team)
+    .execute(&pool)
+    .await
+    .expect("the row sharing its id");
+    let row_retired = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, bool>("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
+            .bind(split)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+    };
+    let xv = Viewer::resolve(&pool, x).await.expect("resolve");
+    let message = refused(
+        tools::workflows::deprecate_workflow(&server, &xv, deprecate(split), Some(&x_auth)).await,
+    )
+    .unwrap_or_else(|| panic!("{harness:?}: a writer of the row's group retired it"));
+    assert!(
+        message.contains("is no live admin of its hierarchical row's owner group"),
+        "{harness:?}: refused by the row-group admin check: {message}"
+    );
+    assert!(
+        is_current(&pool, split).await,
+        "{harness:?}: claim untouched"
+    );
+    assert!(
+        !row_retired(pool.clone()).await,
+        "{harness:?}: row untouched"
+    );
+
+    sqlx::query(
+        "UPDATE group_memberships SET role = 'admin' \
+          WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(t.team)
+    .bind(x)
+    .execute(&pool)
+    .await
+    .expect("promote");
+    let xv = Viewer::resolve(&pool, x).await.expect("resolve");
+    admitted(
+        tools::workflows::deprecate_workflow(&server, &xv, deprecate(split), Some(&x_auth)).await,
+        "an admin of both groups deprecates the split workflow",
+    );
+    assert!(
+        !is_current(&pool, split).await,
+        "{harness:?}: claim deprecated"
+    );
+    assert!(row_retired(pool.clone()).await, "{harness:?}: row retired");
 }
 
 #[sqlx::test(migrations = "../../migrations")]

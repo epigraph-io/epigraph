@@ -368,9 +368,13 @@ async fn a_flat_deprecation_never_leaves_its_hierarchical_row_live(pool: PgPool)
         tools::workflows::deprecate_workflow(&app, &owner_viewer, params(id), Some(&owner_token))
             .await
             .expect_err("the row cannot be written, so nothing may be");
+    // Since ownership P1 the flat path's admin gate refuses first: the row is
+    // another group's, and the caller is no admin of it (before P1 the
+    // row-security check below the write answered "was not deprecated").
     assert!(
-        err.message.contains("was not deprecated"),
-        "refused by the row check: {}",
+        err.message
+            .contains("is no live admin of its hierarchical row's owner group"),
+        "refused by the row-group admin check: {}",
         err.message
     );
     assert!(is_current(&pool, id).await, "the claim stays current");

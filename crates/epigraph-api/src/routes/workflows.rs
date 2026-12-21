@@ -2547,11 +2547,15 @@ pub async fn deprecate_workflow(
     // AUTHORITY (ownership P1): deprecation is a retirement, so the caller
     // must be a live ADMIN of the owner group of EVERY claim it deprecates,
     // root and cascaded descendants, checked on this transaction before any
-    // write (`owner_group_control_conn` at `ControlVerb::Content`). One claim
-    // it does not administer refuses the whole request, nothing written. A
-    // `claims:admin` token is no arm here: these writes run on the caller's
-    // own stamp through no audited admin definer, so they would match nothing
-    // for a group the caller does not write.
+    // write (`owner_group_control_conn` at `ControlVerb::Content`). The same
+    // holds for the live hierarchical `workflows` row each id mirrors onto
+    // (`retire_if_live` below): a row in another group than its claim is
+    // retired only by an admin of THAT group too, never on the strength of
+    // the claim's group. One claim or row it does not administer refuses the
+    // whole request, nothing written. A `claims:admin` token is no arm here:
+    // these writes run on the caller's own stamp through no audited admin
+    // definer, so they would match nothing for a group the caller does not
+    // write.
     let caller = viewer.principal().ok_or_else(|| ApiError::Unauthorized {
         reason: "deprecate_workflow requires a caller principal".into(),
     })?;
@@ -2564,20 +2568,7 @@ pub async fn deprecate_workflow(
             .into_iter()
             .next()
             .map(|(_, _, owner)| owner);
-        let held = match group {
-            Some(group) => epigraph_db::GroupMembershipRepository::owner_group_control_conn(
-                &mut tx,
-                caller,
-                group,
-                epigraph_db::ControlVerb::Content,
-            )
-            .await
-            .map_err(|e| ApiError::InternalError {
-                message: format!("Failed to check the caller's owner-group control: {e}"),
-            })?,
-            None => None,
-        };
-        if !epigraph_db::Control::Admin.admits(held) {
+        if !caller_admins(&mut tx, caller, group).await? {
             return Err(ApiError::Forbidden {
                 reason: format!(
                     "workflow claim {id}: the caller is no live admin of its owner group. \
@@ -2585,6 +2576,36 @@ pub async fn deprecate_workflow(
                      owner group of every claim it deprecates. Nothing was written."
                 ),
             });
+        }
+        // The hierarchical row sharing the id, as this transaction's stamp
+        // reaches it (the same reach `retire_if_live` has), when it is live
+        // and owned by another group than the claim.
+        let row_group = epigraph_db::WorkflowRepository::tenancy_of(&mut *tx, *id)
+            .await
+            .map_err(|e| ApiError::InternalError {
+                message: format!("Failed to read workflow {id}'s owner group: {e}"),
+            })?
+            .map(|(_, owner)| owner)
+            .filter(|owner| Some(*owner) != group);
+        if let Some(row_group) = row_group {
+            let live = matches!(
+                epigraph_db::WorkflowRepository::retired_at_of(&mut *tx, *id)
+                    .await
+                    .map_err(|e| ApiError::InternalError {
+                        message: format!("Failed to read workflow {id}'s lifecycle: {e}"),
+                    })?,
+                Some(None)
+            );
+            if live && !caller_admins(&mut tx, caller, Some(row_group)).await? {
+                return Err(ApiError::Forbidden {
+                    reason: format!(
+                        "workflow {id}: the caller is no live admin of its hierarchical row's \
+                         owner group. Deprecating a workflow retires the row that shares its \
+                         id, which requires a live admin of that row's owner group. Nothing \
+                         was written."
+                    ),
+                });
+            }
         }
     }
 
@@ -2696,6 +2717,29 @@ pub async fn deprecate_workflow(
         "deprecated_ids": ids_to_deprecate,
         "reason": params.reason,
     })))
+}
+
+/// Whether `caller` is a live ADMIN of `group` on `conn`
+/// (`owner_group_control_conn` at `ControlVerb::Content`); false for no group.
+async fn caller_admins(
+    conn: &mut sqlx::PgConnection,
+    caller: Uuid,
+    group: Option<Uuid>,
+) -> Result<bool, ApiError> {
+    let Some(group) = group else {
+        return Ok(false);
+    };
+    let held = epigraph_db::GroupMembershipRepository::owner_group_control_conn(
+        conn,
+        caller,
+        group,
+        epigraph_db::ControlVerb::Content,
+    )
+    .await
+    .map_err(|e| ApiError::InternalError {
+        message: format!("Failed to check the caller's owner-group control: {e}"),
+    })?;
+    Ok(epigraph_db::Control::Admin.admits(held))
 }
 
 /// POST /api/v1/workflows/:id/behavioral-executions - Record a behavioral execution.
