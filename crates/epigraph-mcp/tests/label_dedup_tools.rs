@@ -2787,6 +2787,109 @@ async fn a_strangers_duplicate_is_left_out_of_the_index_view(pool: PgPool) {
     }
 }
 
+/// "Foreign" is a different OWNER GROUP, not a different author: control is
+/// the owner group's (authorship grants nothing). Two duplicates are marked
+/// onto a member owned by the caller's group: one written by an UNLINKED
+/// colleague but owned by the member's own group, which is not foreign (it is
+/// listed in the index view, and the plan does not ignore it), and one written
+/// by the member's own author but owned by ANOTHER group, which is foreign (it
+/// is left out of the view and reported in both `foreign_duplicates_ignored`).
+/// An author-keyed rule answers both the other way round.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_duplicate_is_foreign_by_its_owner_group_not_its_author(pool: PgPool) {
+    let bytes = profile_bytes();
+    let root = profile_root(&bytes);
+    let (server, agent, group, viewer) =
+        app_role_server(&pool, config(Some(&root), None, 5000)).await;
+    let (colleague, other_group) = fixture::seed_agent_with_group(&pool, "dup-colleague").await;
+    let member = seed(
+        &pool,
+        agent,
+        group,
+        "public",
+        "Pump station rehab | Acme Water Authority | due: 2026-10-01 | ref ACME-123456",
+        &[FAMILY],
+        "2026-10-01T00:00:00Z",
+    )
+    .await;
+    // Another author, the member's own owner group: one owner.
+    let same_group = seed(
+        &pool,
+        colleague,
+        group,
+        "public",
+        "Pump station rehab works | Acme Water Authority | due: 2026-10-15 | ref ACME-123456",
+        &["elsewhere"],
+        "2026-09-02T00:00:00Z",
+    )
+    .await;
+    // The member's own author, another owner group: another owner.
+    let other_owner = seed(
+        &pool,
+        agent,
+        other_group,
+        "public",
+        "Pump station rehab | Acme Water Authority | due: 2027-12-31 | ref ACME-123456",
+        &["elsewhere"],
+        "2026-09-01T00:00:00Z",
+    )
+    .await;
+    assert_ne!(colleague, agent, "PREMISE: two authors");
+    assert_ne!(other_group, group, "PREMISE: two owner groups");
+    let mut conn = pool.acquire().await.expect("acquire");
+    for dup in [same_group, other_owner] {
+        epigraph_db::ClaimRepository::mark_duplicate_with_repair_attributed_conn(
+            &mut conn,
+            None,
+            epigraph_core::ClaimId::from_uuid(dup),
+            epigraph_core::ClaimId::from_uuid(member),
+            &epigraph_db::DuplicateProvenance::new("mark_duplicate", "caller_asserted"),
+        )
+        .await
+        .expect("mark");
+    }
+    drop(conn);
+    let ignored = json!([{"canonical": member.to_string(), "id": other_owner.to_string()}]);
+
+    let view = first_text(
+        &label_dedup_index_view(
+            &server,
+            &viewer,
+            serde_json::from_value::<LabelDedupIndexViewParams>(
+                json!({"claim_ids": [member.to_string()]}),
+            )
+            .expect("params"),
+            None,
+        )
+        .await
+        .expect("index view"),
+    );
+    let listed: Vec<String> = view["views"][0]["duplicates"]
+        .as_array()
+        .expect("duplicates")
+        .iter()
+        .map(|d| d["id"].as_str().expect("id").to_string())
+        .collect();
+    assert_eq!(
+        listed,
+        vec![same_group.to_string()],
+        "the same-group duplicate is listed, the other-group one is not: {view}"
+    );
+    assert_eq!(view["foreign_duplicates_ignored"], ignored, "{view}");
+
+    let plan = plan_ok(
+        &server,
+        &viewer,
+        plan_params_path("profile.json", &profile_hash(&bytes), &["closeout"]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        plan["coverage"]["foreign_duplicates_ignored"], ignored,
+        "the plan ignores only the other-group duplicate: {plan}"
+    );
+}
+
 /// The duplicates read is capped like the family read: a family whose one
 /// member fits `max_claims` but whose marked duplicates do not is TRUNCATED
 /// (apply refuses, nothing written), so a plan never closes a canonical on a
