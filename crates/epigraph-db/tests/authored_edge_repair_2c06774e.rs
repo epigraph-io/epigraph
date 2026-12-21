@@ -1110,3 +1110,65 @@ async fn a_shared_original_resolves_the_same_in_every_batch(pool: PgPool) {
         "only the reported row stays on X1"
     );
 }
+
+/// The retirement record's kind alone marks a dedup (`identity`) or a merge
+/// (`merge`); and a duplicate that still carries its agent's own AUTHORED
+/// edge is no older-survivor candidate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_retired_kind_marks_dedup_and_merge_moves(pool: PgPool) {
+    let (a, _) = fixture::seed_agent_with_group(&pool, "authored-repair-ka").await;
+    let (b, _) = fixture::seed_agent_with_group(&pool, "authored-repair-kb").await;
+    let none = serde_json::json!({});
+    let h = |n: i64| format!("now() - interval '{n} hours'");
+    let kind = |id: Uuid, k: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE claims SET retired_kind = $2 WHERE id = $1")
+                .bind(id)
+                .bind(k)
+                .execute(&pool)
+                .await
+                .expect("retired_kind");
+        }
+    };
+    let mut expected = BTreeMap::new();
+
+    // A's D retired into B's newer C, marked only by retired_kind 'identity'.
+    let d = claim(&pool, a, &h(100), None, true, none.clone()).await;
+    let e_dedup = authored(&pool, a, d, &h(99)).await;
+    let c = claim(&pool, b, &h(40), None, true, none.clone()).await;
+    retire_into(&pool, d, c, none.clone()).await;
+    kind(d, "identity").await;
+    move_edge(&pool, e_dedup, c).await;
+    expected.insert(e_dedup, listed("target_newer", "dedup", "restore", Some(d)));
+
+    // A's S retired into B's newer M, marked only by retired_kind 'merge'.
+    let s = claim(&pool, a, &h(100), None, true, none.clone()).await;
+    let e_merge = authored(&pool, a, s, &h(99)).await;
+    let m = claim(&pool, b, &h(20), None, true, none.clone()).await;
+    retire_into(&pool, s, m, none.clone()).await;
+    kind(s, "merge").await;
+    move_edge(&pool, e_merge, m).await;
+    expected.insert(
+        e_merge,
+        listed("target_newer", "consolidate", "restore", Some(s)),
+    );
+
+    // A's newer duplicate OD retired into B's older OC with A's edge on OC,
+    // but A still holds its own AUTHORED edge on OD: not a candidate.
+    let oc = claim(&pool, b, &h(80), None, true, none.clone()).await;
+    let od = claim(&pool, a, &h(40), None, true, none.clone()).await;
+    let e_on_oc = authored(&pool, a, od, &h(40)).await;
+    authored(&pool, a, od, &h(39)).await;
+    retire_into(
+        &pool,
+        od,
+        oc,
+        serde_json::json!({"deduped_into": oc.to_string()}),
+    )
+    .await;
+    move_edge(&pool, e_on_oc, oc).await;
+
+    let (dry, _) = run(&pool, &[]).await.expect("dry run");
+    assert_eq!(dry, expected, "the dry run's census");
+}
