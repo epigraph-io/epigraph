@@ -1443,3 +1443,71 @@ async fn writer_is_author_a_custodial_successor_is_authored_by_the_custodian(poo
         run.show()
     );
 }
+
+/// The custodial invariant's author clause (`custodian::custodial_supersede`,
+/// `s_author != req.actor`) is checked on the row the act actually wrote, not
+/// assumed from the act's code: a test-only BEFORE INSERT trigger rewrites
+/// the successor's author to the predecessor's (the pre-P3 inherited shape,
+/// which every database guard still admits on a privileged session), and the
+/// verb rolls the whole act back: the predecessor stays current, there is no
+/// successor, no cascade deferral and no custodial record.
+///
+/// Red with the author clause removed: the act commits a successor credited
+/// to the legacy author and exits 0.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_successor_not_credited_to_the_custodian_rolls_the_act_back(pool: PgPool) {
+    let (a, _) = fixture::seed_human_operator(&pool, "inv-custodian-a").await;
+    let (legacy, _) = fixture::seed_agent_with_group(&pool, "inv-unlinked-legacy").await;
+    let c = insert_claim(&pool, legacy, WORLD).await;
+    let ia = fixture::make_custodian(&pool, a).await;
+    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query("SELECT * FROM public.epigraph_arm_operator_binding()")
+            .execute(&mut *conn)
+            .await
+            .expect("arm");
+        (conn, ())
+    })
+    .await;
+    // Fires before every other BEFORE INSERT trigger on claims (they run in
+    // name order), so the database guards judge the rewritten row.
+    sqlx::query(&format!(
+        "CREATE FUNCTION public.test_rewrite_successor_author() RETURNS trigger \
+           LANGUAGE plpgsql AS $f$ BEGIN \
+             IF NEW.supersedes = '{c}'::uuid THEN NEW.agent_id := '{legacy}'::uuid; END IF; \
+             RETURN NEW; END $f$"
+    ))
+    .execute(&pool)
+    .await
+    .expect("test trigger function");
+    sqlx::query(
+        "CREATE TRIGGER aaa_test_rewrite_successor_author BEFORE INSERT ON claims \
+           FOR EACH ROW EXECUTE FUNCTION public.test_rewrite_successor_author()",
+    )
+    .execute(&pool)
+    .await
+    .expect("test trigger");
+
+    let deferred_before = deferred_count(&pool).await;
+    let run = supersede(&pool, &c.to_string(), &ia.to_string(), &a.to_string(), true).await;
+    assert_ne!(run.code, 0, "{}", run.show());
+    assert!(
+        run.stdout.contains("INVARIANT VIOLATED") || run.stderr.contains("INVARIANT VIOLATED"),
+        "{}",
+        run.show()
+    );
+    assert!(
+        format!("{}{}", run.stdout, run.stderr)
+            .contains(&format!("author {legacy} vs the custodian {a}")),
+        "the refusal names the author mismatch: {}",
+        run.show()
+    );
+    assert!(current(&pool, c).await, "the predecessor is still current");
+    let successors: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE supersedes = $1")
+        .bind(c)
+        .fetch_one(&pool)
+        .await
+        .expect("successors");
+    assert_eq!(successors, 0, "no successor committed");
+    assert_eq!(deferred_count(&pool).await, deferred_before, "no deferral");
+    assert!(acts(&pool).await.is_empty(), "no custodial record");
+}
