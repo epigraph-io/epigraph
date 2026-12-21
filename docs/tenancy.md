@@ -1118,10 +1118,11 @@ reaches what ruling R-183 gives an agent acting for `P`:
   Linking gives that agent a writer row in `P`'s personal group, so this is
   every private claim and edge in `P`'s personal group, and in every team
   group the identity belongs to;
-* **it can** edit, as the submitter, every workflow that `P` submitted or
-  that an agent operated by `P` submitted (the delegate arm of the workflow
-  authority check), and every workflow owned by a group the operated agent
-  writes, `P`'s personal group included (the owner-group writer arm);
+* **it can** edit every workflow owned by a group the operated agent writes,
+  `P`'s personal group included, and retire one owned by a group it is an
+  admin of (the workflow authority check decides on the owner group alone,
+  ownership P1). Having submitted a workflow, or being linked to the agent
+  that did, grants nothing;
 * **it can** retire, supersede or relabel a claim authored by `P` or by any
   agent linked to `P` (the actor arm above), and write new claims, but only
   in groups `P` writes (`OPL02`);
