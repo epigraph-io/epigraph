@@ -1533,12 +1533,18 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // UPDATE policy filters a non-writer's write silently), so a filtered
     // write refuses the request instead of committing the claim's half alone;
     // `workflows` row security (183) bounds that read like the write.
+    // `owner_group_control_conn` is the retirement's ADMIN check (ownership
+    // P1) on the same stamped transaction: it reads the caller's own live
+    // membership of each claim's owner group (the group came from the viewed
+    // `tenancy_of_conn` read), which is the caller's to know and is no read of
+    // another row.
     (
         "workflows.rs",
         "deprecate_workflow",
         &[
             "ClaimRepository::deprecate_claim",
             "EventRepository::insert",
+            "GroupMembershipRepository::owner_group_control_conn",
             "WorkflowRepository::retire_if_live",
             "WorkflowRepository::retired_at_of",
         ],
@@ -1936,12 +1942,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "workflows.rs",
         "workflow_authority",
         &[
-            "AgentRepository::operator_actor_for_act",
-            "AgentRepository::operator_of_author",
             "WorkflowRepository::submitter_of",
             "api_admin_arm",
-            "api_admin_arm",
-            "api_owner_group_arm",
             "api_owner_group_arm",
         ],
     ),
