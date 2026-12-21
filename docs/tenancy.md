@@ -559,7 +559,15 @@ writer of the owner group): the author it inherits is not attributed to the
 writer's human, so a bound writer of the group may restate a claim whose
 author is bound to no human, a retired identity, or another human's agent,
 once per claim, ever, and in the claim's own group. The act records that
-writer as the successor's `AUTHORED` act edge. A live role-attached inherited
+writer as the successor's `AUTHORED` act edge. Since ownership P3 (backlog
+3d02368f) the supersede act no longer writes an inherited-author successor at
+all: `ClaimRepository::supersede_act_conn` credits the successor to its
+writer (the stamped actor, or on a claims:admin borrow the calling admin), so
+the act meets the writer branch of this rule with author == writer, and the
+predecessor keeps its author. The inherited-author rule above still governs
+any other INSERT that names a predecessor's author (a raw or pre-P3 shape);
+successors written before P3 keep the author they inherited (no backfill). A
+live role-attached inherited
 author is still checked for `ROL01`; a RE-OPEN of such a successor is not the
 act and is still attributed. A fresh claim never names a retired identity,
 however `supersedes` is posed (at a current claim, at a claim in another
@@ -631,10 +639,14 @@ nothing on an application session: the principal is a stamp the application
 role sets, and holding the role is not using it. A custodial write is made on
 the maintenance DSN with `epigraph-operator custodial-supersede`, which
 records a `platform.custodial_act` against the actor's live assignment. The
-privileged session is not relieved of `OPL01` either, except for a supersede,
+privileged session is not relieved of `OPL01` either, except for a supersede
 whose successor inherits a retired predecessor's author and group: that
 supersede is admitted whatever the author's binding, retired-linked or
-unlinked (the platform corpus's edit path, "Existing rows"). A re-open of a
+unlinked (the platform corpus's edit path, "Existing rows"). Since ownership
+P3 `custodial-supersede` credits the successor to the CUSTODIAN (the actor)
+in the predecessor's group, and rolls back unless the successor's author is
+the actor; its `platform.custodial_act` record names the writer and the
+predecessor's author. A re-open of a
 claim, and any change of an existing claim's lineage, on an application
 session is checked exactly as that session's insert would be. A consequence: an
 agent whose membership in its operator's group was REVOKED writes nothing (its
@@ -1331,8 +1343,14 @@ Undo: `docs/runbooks/149-undo.sql` (it records one
 * What a linked author's OWN personal group still holds afterwards (the
   claims `reown-linked` HOLDS, and anything else `verify` REPORTS) is frozen
   against that author once armed. A supersede of such a claim inherits the
-  personal group, and the author's human holds no writer row there, so the act
-  is refused `OPL02`, like a fresh claim into that group. Revise those claims
+  personal group (since P3 it is credited to its writer, but the owner is
+  still the predecessor's), and the writer's human holds no writer row there,
+  so the act is refused `OPL02`, like a fresh claim into that group. The
+  operator verbs (`reown-linked`, `reown-seed`, `hide`, the edge-writer
+  rules) select a claim by its chain's ORIGIN author, walking `supersedes`
+  back through supersede-act successors, never by a successor's credit: a
+  world successor credited to an operator's agent stays out of that
+  operator's reown and hide. Revise those claims
   on a maintenance DSN, or move them before arming.
 
 ## The custodian role (migration 123)

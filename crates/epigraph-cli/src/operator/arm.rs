@@ -19,12 +19,14 @@
 //! before 149.
 //!
 //! WHO WROTE A CLAIM. A claim is attributed to its author (`claims.agent_id`),
-//! except a supersession's successor (backlog 73085534, ruling R-23): the
-//! successor inherits the RETIRED claim's author, so it is attributed to the
-//! agent that performed the act, which the act records as the successor's
-//! `AUTHORED` edge in its own transaction ([`census_writes`]). Counting the
-//! inherited author would list a long-quiet author as a live writer, and miss
-//! the agent that actually wrote.
+//! except a supersession's successor (backlog 73085534), which is attributed
+//! to the agent that performed the act, as the act records it on the
+//! successor's `AUTHORED` edge in its own transaction ([`census_writes`]).
+//! Before ownership P3 (backlog 3d02368f) a successor inherited the RETIRED
+//! claim's author, and counting that would list a long-quiet author as a live
+//! writer and miss the agent that actually wrote. Since P3 the act credits the
+//! successor to its writer, so the act edge and the author agree on new rows;
+//! the edge is still read so pre-P3 successors are attributed correctly.
 //!
 //! LIMIT: apart from that, `claims` records the AUTHOR and the owner group, not
 //! the writing principal, so the census sees writer scope only where the
@@ -104,7 +106,8 @@ pub async fn unregistered_system_roles(
 
 /// Every claim written in the last `$1` days, as `(writer, owner_group_id)`:
 /// the claim's author, except a supersession's successor, whose writer is the
-/// agent that performed the act (backlog 73085534, ruling R-23).
+/// agent that performed the act (backlog 73085534; since P3, 3d02368f, that
+/// is also the successor's author).
 ///
 /// Only a claim that records a supersession (`supersedes` set) is a
 /// successor; every other claim keeps its author whatever edges it carries.
