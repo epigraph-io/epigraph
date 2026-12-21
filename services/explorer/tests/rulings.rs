@@ -367,6 +367,35 @@ async fn the_all_tab_is_forwarded() {
     app.upstream.verify().await;
 }
 
+/// The `resolved` tab is forwarded as `status=resolved`, its rows carry the
+/// Resolved badge, and every docket page offers the tab.
+#[tokio::test]
+async fn the_resolved_tab_is_forwarded_and_badged() {
+    let app = spawn().await;
+    Mock::given(method("GET"))
+        .and(path(DOCKET))
+        .and(query_param("status", "resolved"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [docket_item(ITEM_C, "Synthetic resolved item C", &["decision-needed", "resolved"],
+                "resolved", None, None, 0)],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&app.upstream)
+        .await;
+    let sid = app.sign_in("tok");
+    let res = app.get_as("/explorer/rulings?status=resolved", &sid).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let body = &res.body;
+    assert!(body.contains("status-badge--resolved"), "{body}");
+    assert!(body.contains(">Resolved</span>"), "{body}");
+    assert!(
+        body.contains("href=\"/explorer/rulings?status=resolved\""),
+        "the Resolved tab: {body}"
+    );
+    app.upstream.verify().await;
+}
+
 /// A cursor with whitespace or control characters, or an oversized one, is
 /// not forwarded; the page starts from the newest item.
 #[tokio::test]

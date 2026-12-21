@@ -210,7 +210,8 @@ pub async fn docket_file_item_with_dossier(
 ///
 /// # Errors
 /// As [`docket_file_item_with_dossier`], plus `INVALID_PARAMS` for an item
-/// that is absent, not visible or not a docket item.
+/// that is absent, not visible or takes no dossier
+/// (`record::require_dossier_target`).
 pub async fn docket_put_dossier(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -225,9 +226,16 @@ pub async fn docket_put_dossier(
     let caller = server.write_identity(auth, viewer).await?;
     let grant = {
         let mut conn = server.read_as(viewer, TOOL).await?;
-        record::gate(&mut conn, viewer, caller.agent_id(), item_id, group_id)
-            .await
-            .map_err(from_docket)?
+        record::gate(
+            &mut conn,
+            viewer,
+            caller.agent_id(),
+            item_id,
+            group_id,
+            record::DocketWrite::Dossier,
+        )
+        .await
+        .map_err(from_docket)?
     };
     // The request viewer widened by the D-V3 grant when the caller writes the
     // team through its live human (the stamp refuses a grant for anyone else).
@@ -305,6 +313,7 @@ pub async fn docket_record_ruling(
             caller.agent_id(),
             item_id,
             request.group_id,
+            record::DocketWrite::Ruling,
         )
         .await
         .map_err(from_docket)?
