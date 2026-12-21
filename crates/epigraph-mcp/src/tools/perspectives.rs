@@ -151,7 +151,7 @@ async fn require_perspective_owner_or_admin(
         return Ok(true);
     };
     let caller_agent = caller.agent_id();
-    if auth.has_scope("claims:admin") || caller_agent == owner {
+    if auth.has_scope(crate::scope_map::CLAIMS_ADMIN) || caller_agent == owner {
         return Ok(true);
     }
     let allow_actor = crate::tools::viewer::live_delegation(server, Some(auth), caller_agent)

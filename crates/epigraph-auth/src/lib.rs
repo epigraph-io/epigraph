@@ -254,6 +254,12 @@ pub fn without_elevated_only_scope(mut scopes: Vec<String>) -> Vec<String> {
     scopes
 }
 
+/// The claim-administration scope, the first of [`ADMIN_ONLY_SCOPES`]
+/// (`epigraph_core::canonical_scopes::CLAIMS_ADMIN`, spelled here because this
+/// crate does not depend on `epigraph-core`). Named so that code outside this
+/// module asks [`AuthContext::has_scope`] for it without spelling it.
+pub const CLAIMS_ADMIN_SCOPE: &str = "claims:admin";
+
 /// The admin-only scopes (`epigraph_core::canonical_scopes::ADMIN_ONLY_SCOPES`,
 /// spelled here because this crate does not depend on `epigraph-core`; a test
 /// in `epigraph-api` pins the two equal). THE CHECK CHOKEPOINT
@@ -261,7 +267,7 @@ pub fn without_elevated_only_scope(mut scopes: Vec<String>) -> Vec<String> {
 /// not elevated once the database's admin-scope switch is armed (elevation
 /// plan EL-10, DESIGN 6.5).
 pub const ADMIN_ONLY_SCOPES: &[&str] = &[
-    "claims:admin",
+    CLAIMS_ADMIN_SCOPE,
     "clients:admin",
     "entity-types:write",
     "groups:admin",

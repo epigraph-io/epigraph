@@ -504,7 +504,11 @@ mod tests {
             Some(ClaimActArm::GroupWriter)
         );
         assert_eq!(claim_act_arm_at(&w, None, Writer), None);
-        let a = auth(Uuid::new_v4(), Some(Uuid::new_v4()), &["claims:admin"]);
+        let a = auth(
+            Uuid::new_v4(),
+            Some(Uuid::new_v4()),
+            &[crate::CLAIMS_ADMIN_SCOPE],
+        );
         assert_eq!(claim_act_arm_at(&a, None, Admin), Some(ClaimActArm::Admin));
     }
 
@@ -514,7 +518,7 @@ mod tests {
         let m = not_claim_admin_message(id, "retract");
         assert!(m.contains(&id.to_string()), "{m}");
         assert!(m.contains("admin of the group"), "{m}");
-        assert!(m.contains("claims:admin"), "{m}");
+        assert!(m.contains(crate::CLAIMS_ADMIN_SCOPE), "{m}");
         assert!(m.contains("nothing was written"), "{m}");
     }
 
