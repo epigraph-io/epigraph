@@ -24,20 +24,37 @@ const CLAUSES: &[(&str, &str, &str)] = &[
         "one you can read but not write is refused",
         "a readable group-private claim the caller cannot write is refused",
     ),
+    // Ownership P1 replaced the stdio 'resolved' gate (author, same operator,
+    // or a declared signer) with the owner group's rule on every transport.
     (
         "update_with_evidence",
-        "a server with no declared signer identity may retire only claims it authored",
-        "the stdio 'resolved' gate on a server with no signer identity",
+        "an author outside that group is refused",
+        "label control is the owner group's, not authorship",
     ),
     (
         "update_labels",
-        "a server with no declared signer identity",
-        "the stdio 'resolved' gate on a server with no signer identity",
+        "Authorship alone is not write authority",
+        "label control is the owner group's, not authorship",
+    ),
+    (
+        "update_labels",
+        "data.rule=\"not_claim_writer\"",
+        "the coded refusal a caller without owner-group control gets",
     ),
     (
         "patch_claim",
-        "a server with no declared signer identity may retire only claims it authored",
-        "the stdio 'resolved' gate on a server with no signer identity",
+        "authorship alone is not write authority",
+        "patch control is the owner group's, not authorship",
+    ),
+    (
+        "patch_claim",
+        "data.rule=\"not_claim_writer\"",
+        "the coded refusal a caller without owner-group control gets",
+    ),
+    (
+        "retract_claim",
+        "data.rule=\"not_claim_admin\"",
+        "a writer of the owning group may not retract: it needs an admin",
     ),
     (
         "ingest_document_inline",

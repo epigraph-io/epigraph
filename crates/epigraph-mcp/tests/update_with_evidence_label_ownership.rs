@@ -651,8 +651,9 @@ async fn a_token_whose_sub_names_the_author_does_not_make_an_outsider_its_owner(
 /// The tool description is what a calling agent plans from, and before this
 /// change it said only "On a claim you can write, … truth_written=true", which
 /// a team writer could read as licence to label a colleague's claim. Pins the
-/// new label-ownership sentence positively, and that it states the stdio
-/// carve-out rather than a blanket rule.
+/// label-ownership sentence positively: since ownership P1 it is the owner
+/// group's rule on every transport (a group writer labels a colleague's
+/// claim; an author outside the group is refused).
 #[test]
 fn the_tool_description_states_the_label_ownership_rule() {
     let tools = epigraph_mcp::EpiGraphMcpFull::all_tools_json();
@@ -665,9 +666,9 @@ fn the_tool_description_states_the_label_ownership_rule() {
         .expect("update_with_evidence is registered with a description")
         .to_string();
     for needle in [
-        "LABELS take update_labels' ownership rule even on a claim you can write",
-        "a writer of the owning group who did not author the claim is refused with nothing written",
-        "on stdio only the 'resolved' label is gated",
+        "LABELS take update_labels' ownership rule on every transport",
+        "a writer of the owning group labels a colleague's claim",
+        "an author outside that group is refused",
     ] {
         assert!(
             description.contains(needle),
