@@ -458,8 +458,8 @@ async fn an_application_edge_patch_cannot_set_the_dedup_key(pool: PgPool) {
 /// A `claims:write` caller that writes neither claim is refused with nothing
 /// written (the gate is mark_duplicate's). On the application role: the
 /// caller's pools are `epigraph_app`, the administrative connection the
-/// harness's privileged one, as in production. On the superuser harness a
-/// `BYPASSRLS` session controls every group, so the refusal could not be seen.
+/// harness's privileged one, as in production, so the gate and row security
+/// both decide as they do there.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_caller_who_writes_neither_claim_cannot_unmark(pool: PgPool) {
     let server = app_role_server_with_maintenance(&pool).await;
@@ -634,8 +634,8 @@ async fn owned_public_claim(pool: &PgPool, agent: Uuid, tag: &str) -> Uuid {
 /// naming the merged claim, and nothing is written.
 #[sqlx::test(migrations = "../../migrations")]
 async fn unmarking_onto_a_merged_canonical_needs_authority_over_the_merged_claim(pool: PgPool) {
-    // On the application role (see `app_role_server_with_maintenance`): on the
-    // superuser harness the caller's session controls every group.
+    // On the application role (see `app_role_server_with_maintenance`), so the
+    // gate and row security both decide as in production.
     let server = app_role_server_with_maintenance(&pool).await;
     let (a, a_auth, a_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
     let (b, _, _) = common::seed_caller(&pool, &["claims:write"]).await;

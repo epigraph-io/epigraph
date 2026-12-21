@@ -10,6 +10,8 @@ async fn patch_claim_applies_trace_props_labels_atomically(pool: PgPool) {
     let id = seed_claim_with_labels(&pool, "x", &["alpha"]).await;
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    own_by_stdio_agent(&pool, &server, id).await;
 
     // reasoning_traces.reasoning_type CHECK constraint: must be one of
     // 'deductive', 'inductive', 'abductive', 'analogical', 'statistical'.

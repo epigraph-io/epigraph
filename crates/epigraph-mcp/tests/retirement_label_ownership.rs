@@ -30,9 +30,10 @@
 //!   writes, authored by another agent (a writer is not required to be the
 //!   author).
 //!
-//! Both of the server's pools are downgraded to `epigraph_app`: on the
-//! superuser harness a `BYPASSRLS` session controls every group, so a refusal
-//! here would not be observable there. Seeding runs on the superuser pool.
+//! Both of the server's pools are downgraded to `epigraph_app`, so the gate
+//! and row security both decide as in production (a `BYPASSRLS` session
+//! bypasses row security, leaving the gate the only refusal). Seeding runs on
+//! the superuser pool.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;

@@ -2237,10 +2237,10 @@ pub(crate) struct ControlAsk<'a> {
 /// principal the write that follows is stamped as, and `conn` MUST be a
 /// transaction stamped as that caller (the predicate answers only for the
 /// session principal). Decide it on the transaction the act commits on, before
-/// any `claims:admin` borrow of another stamp. A database session that
-/// bypasses row security (a maintenance or superuser login, never a
-/// request-serving one) controls every group, as the database lets it write
-/// every row.
+/// any `claims:admin` borrow of another stamp. The answer does not depend on
+/// the database login: on a session that bypasses row security (a server run
+/// on a superuser DSN) the caller is admitted exactly as on the application
+/// role, and this gate is then the only owner-group check the act meets.
 ///
 /// # Errors
 /// The coded refusal above, or an internal error when the predicate's read

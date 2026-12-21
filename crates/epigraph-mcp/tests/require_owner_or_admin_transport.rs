@@ -26,8 +26,9 @@
 //!   whose owning group it writes, whoever authored it. The cross-agent work
 //!   the old arm unblocked is reached by membership of the owning group.
 //!
-//! Both of the server's pools are downgraded to `epigraph_app`: on the
-//! superuser harness a `BYPASSRLS` session controls every group.
+//! Both of the server's pools are downgraded to `epigraph_app`, so the gate
+//! and row security both decide as in production (a `BYPASSRLS` session
+//! bypasses row security).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;

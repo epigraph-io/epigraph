@@ -1037,12 +1037,15 @@ impl GroupMembershipRepository {
     ///   (`epigraph_session_operator_teams(NULL)`, the classes its claims
     ///   UPDATE policy passes). Asked only when `agent_id` IS the session
     ///   principal, since that definer answers for the principal alone.
-    /// * A privileged session (`epigraph_bypass()`: the maintenance login or
-    ///   a superuser harness) is [`Control::Admin`] everywhere: row security
-    ///   admits its every write, so a gate refusing it would refuse what the
-    ///   database admits. The application role never is one.
     /// * `None` otherwise. The world and seed groups are memberless, so their
-    ///   claims give `None` to every application session.
+    ///   claims give `None` to every caller.
+    ///
+    /// The answer is the CALLER's, never the login's: a session that bypasses
+    /// row security (`epigraph_bypass()`: the maintenance login, or a server
+    /// run on a superuser DSN as the single-machine quickstart does) gets the
+    /// same answer as the application role. On such a session this gate is
+    /// the only owner-group check the act meets, since row security admits
+    /// every write there.
     ///
     /// # Errors
     /// Returns `DbError` if the query fails.
@@ -1052,10 +1055,8 @@ impl GroupMembershipRepository {
         owner_group: Uuid,
         verb: ControlVerb,
     ) -> Result<Option<Control>, DbError> {
-        let (bypass, role, stamp_writes, operator_team): (bool, Option<String>, bool, bool) =
-            sqlx::query_as(
-                "SELECT public.epigraph_bypass(), \
-                        (SELECT m.role FROM public.epigraph_live_memberships($1) m \
+        let (role, stamp_writes, operator_team): (Option<String>, bool, bool) = sqlx::query_as(
+            "SELECT (SELECT m.role FROM public.epigraph_live_memberships($1) m \
                           WHERE m.group_id = $2 \
                           ORDER BY CASE m.role WHEN 'admin' THEN 0 WHEN 'writer' THEN 1 \
                                    ELSE 2 END \
@@ -1064,18 +1065,13 @@ impl GroupMembershipRepository {
                         CASE WHEN $3 AND $1 = public.epigraph_principal_id() \
                              THEN $2 = ANY(public.epigraph_session_operator_teams(NULL::text[])) \
                              ELSE false END",
-            )
-            .bind(agent_id)
-            .bind(owner_group)
-            .bind(verb == ControlVerb::Label)
-            .fetch_one(&mut *conn)
-            .await?;
-        Ok(control_from(
-            bypass,
-            role.as_deref(),
-            stamp_writes,
-            operator_team,
-        ))
+        )
+        .bind(agent_id)
+        .bind(owner_group)
+        .bind(verb == ControlVerb::Label)
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(control_from(role.as_deref(), stamp_writes, operator_team))
     }
 
     /// The TEAM groups `agent_id` writes right now, on `conn`: every group of
@@ -1267,16 +1263,9 @@ impl GroupMembershipRepository {
 }
 
 /// [`GroupMembershipRepository::owner_group_control_conn`]'s decision over the
-/// four facts its one statement reads (kept pure so the rule is unit-tested).
-fn control_from(
-    bypass: bool,
-    role: Option<&str>,
-    stamp_writes: bool,
-    operator_team: bool,
-) -> Option<Control> {
-    if bypass {
-        return Some(Control::Admin);
-    }
+/// three facts its one statement reads (kept pure so the rule is unit-tested).
+/// No fact about the session's login enters it.
+fn control_from(role: Option<&str>, stamp_writes: bool, operator_team: bool) -> Option<Control> {
     match role {
         Some("admin") if stamp_writes => Some(Control::Admin),
         Some("admin" | "writer") if stamp_writes => Some(Control::Writer),
@@ -1292,28 +1281,24 @@ mod control_tests {
     #[test]
     fn control_follows_the_live_role_and_the_stamp() {
         assert_eq!(
-            control_from(false, Some("admin"), true, false),
+            control_from(Some("admin"), true, false),
             Some(Control::Admin)
         );
         assert_eq!(
-            control_from(false, Some("writer"), true, false),
+            control_from(Some("writer"), true, false),
             Some(Control::Writer)
         );
-        assert_eq!(control_from(false, Some("reader"), true, false), None);
-        assert_eq!(control_from(false, None, true, false), None);
+        assert_eq!(control_from(Some("reader"), true, false), None);
+        assert_eq!(control_from(None, true, false), None);
         // A live membership the stamp does not carry is no control.
-        assert_eq!(control_from(false, Some("admin"), false, false), None);
-        assert_eq!(control_from(false, Some("writer"), false, false), None);
+        assert_eq!(control_from(Some("admin"), false, false), None);
+        assert_eq!(control_from(Some("writer"), false, false), None);
         // 392's operator-team grant: a writer for labels, never an admin.
+        assert_eq!(control_from(None, false, true), Some(Control::Writer));
         assert_eq!(
-            control_from(false, None, false, true),
+            control_from(Some("reader"), false, true),
             Some(Control::Writer)
         );
-        assert_eq!(
-            control_from(false, Some("reader"), false, true),
-            Some(Control::Writer)
-        );
-        assert_eq!(control_from(true, None, false, false), Some(Control::Admin));
     }
 
     #[test]

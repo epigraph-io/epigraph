@@ -57,8 +57,8 @@ fn caller_token(agent: Uuid, scopes: &[&str]) -> AuthContext {
     }
 }
 
-/// A server whose pools are `epigraph_app`, so the gate's owner-group answer
-/// is the production one (a superuser session controls every group).
+/// A server whose pools are `epigraph_app`, so the gate and row security both
+/// decide as in production (a superuser session bypasses row security).
 async fn app_role_server(pool: &PgPool) -> epigraph_mcp::EpiGraphMcpFull {
     let url = fixture::database_url_for(pool).await;
     let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
@@ -251,8 +251,8 @@ async fn a_viewer_for_another_principal_is_refused_and_writes_nothing(pool: PgPo
 /// and `update_labels +resolved` refused its OWN backlog item.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_callers_own_claim_passes_the_gate_by_agent_id_not_by_client_id(pool: PgPool) {
-    // On the application role: a superuser session controls every group, so
-    // the gate would admit whatever it keyed on.
+    // On the application role, so the gate and row security both decide as
+    // in production.
     let server = app_role_server(&pool).await;
     let (caller, _) = fixture::seed_agent_with_group(&pool, "d1-gate").await;
     let viewer = Viewer::resolve(&pool, caller).await.expect("caller viewer");
@@ -306,8 +306,8 @@ async fn the_callers_own_claim_passes_the_gate_by_agent_id_not_by_client_id(pool
 /// A caller that does not write the claim's owning group, without
 /// `claims:admin`, is refused by the gate's coded refusal with nothing
 /// written. On the application role: since ownership P1 the gate asks the
-/// owner group's membership on the caller's own session, and a superuser
-/// (`BYPASSRLS`) session controls every group.
+/// owner group's membership on the caller's own session, and row security
+/// there decides as in production.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_foreign_claim_is_still_refused_over_http(pool: PgPool) {
     let server = app_role_server(&pool).await;

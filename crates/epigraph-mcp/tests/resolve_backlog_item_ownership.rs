@@ -21,9 +21,9 @@
 //!   admitted without `claims:admin`;
 //! - HTTP, a caller outside the owning group without `claims:admin`: REFUSED.
 //!
-//! Both of the server's pools are downgraded to `epigraph_app`: on the
-//! superuser harness a `BYPASSRLS` session controls every group, so the
-//! refusals could not be observed there.
+//! Both of the server's pools are downgraded to `epigraph_app`, so the gate
+//! and row security both decide as in production (a `BYPASSRLS` session
+//! bypasses row security, leaving the gate the only refusal).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;

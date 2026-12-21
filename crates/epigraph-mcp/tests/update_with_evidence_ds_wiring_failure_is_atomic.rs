@@ -197,11 +197,13 @@ async fn a_first_step_ds_failure_is_an_error_and_commits_nothing(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let claim_id =
         seed_claim_with_labels(&pool, "claim whose DS wire will drop", &["keeper"]).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    own_by_stdio_agent(&pool, &server, claim_id).await;
     let before = state_of(&pool, claim_id).await;
 
     deny_all_writes_to_claim_frames(&pool).await;
 
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let err = epigraph_mcp::tools::claims::update_with_evidence(
         &server,
         &viewer,
@@ -261,6 +263,8 @@ async fn a_successful_ds_wire_reports_belief_wired_true_with_its_measures(pool: 
     let viewer = fixture::public_viewer(&pool).await;
     let claim_id = seed_claim_with_labels(&pool, "claim whose DS wire lands", &["keeper"]).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    own_by_stdio_agent(&pool, &server, claim_id).await;
 
     let body = json_of(
         epigraph_mcp::tools::claims::update_with_evidence(
@@ -336,6 +340,9 @@ async fn a_late_step_ds_failure_rolls_back_the_bba_it_had_already_written(pool: 
     let viewer = fixture::public_viewer(&pool).await;
     let claim_id =
         seed_claim_with_labels(&pool, "claim whose DS wire drops late", &["keeper"]).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    own_by_stdio_agent(&pool, &server, claim_id).await;
     let (frame_before,): (Option<uuid::Uuid>,) =
         sqlx::query_as("SELECT belief_frame_id FROM claims WHERE id = $1")
             .bind(claim_id)
@@ -351,7 +358,6 @@ async fn a_late_step_ds_failure_rolls_back_the_bba_it_had_already_written(pool: 
 
     deny_the_cached_belief_write(&pool).await;
 
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let err = epigraph_mcp::tools::claims::update_with_evidence(
         &server,
         &viewer,

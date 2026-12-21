@@ -3,11 +3,10 @@
 //! as principal and writes a `security_events` audit row; everyone else stays
 //! on their own stamp.
 //!
-//! The server's pools are downgraded to `epigraph_app`. Since ownership P1 the
-//! routing is decided by the claim-control gate, which asks the owner group's
-//! membership on the caller's own session, and a superuser (`BYPASSRLS`)
-//! session controls every group, so on the superuser harness no write would
-//! take the path. What is pinned is the ROUTING (which writes take the path)
+//! The server's pools are downgraded to `epigraph_app`, so the gate and row
+//! security both decide as in production. Since ownership P1 the routing is
+//! decided by the claim-control gate, which asks the owner group's membership
+//! on the caller's own session. What is pinned is the ROUTING (which writes take the path)
 //! and its data: the audit row, and the refusal of a token whose client record
 //! holds no live grant, which the definer decides on data rather than on a
 //! policy. `epigraph-db/tests/admin_claim_write.rs` measures the definer

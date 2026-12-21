@@ -244,9 +244,9 @@ fn assert_not_claim_writer(err: &epigraph_mcp::errors::McpError, claim: Uuid, wh
     assert_eq!(data["claim_id"], claim.to_string(), "{who}: {err:?}");
 }
 
-/// [`session`] with both pools downgraded to `epigraph_app`: the gate's
-/// owner-group answer is the production one there (a superuser session
-/// controls every group).
+/// [`session`] with both pools downgraded to `epigraph_app`: the gate and row
+/// security both decide as in production there (a superuser session bypasses
+/// row security, so only the gate would refuse).
 async fn app_session(pool: &PgPool, seed: u8, run_tokens: RunTokens) -> EpiGraphMcpFull {
     let url = fixture::database_url_for(pool).await;
     let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
