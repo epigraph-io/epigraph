@@ -114,7 +114,11 @@ label verbs only). Authorship alone is not write authority, and being the
 author's operator or delegate grants nothing. Over HTTP a `claims:admin` token
 also passes; its write into a group the admin cannot write goes through the
 audited admin path on `update_labels` / `patch_claim`; `update_with_evidence`
-has no admin path and refuses such a label merge instead. A refusal carries
+has no admin path and refuses such a label merge instead. Over HTTP the WHOLE
+label mutation is gated, whatever the labels: the MCP tools by the rule above,
+`PATCH /api/v1/claims/:id/labels` (not re-keyed) by authorship or `claims:admin`,
+and any write off its audited admin path also by the database's owner-group
+writer check. A refusal carries
 `data.error = "not_owner"`, `data.rule = "not_claim_writer"`, nothing written.
 `retract_claim` retires the claim and needs ADMIN membership of the owning
 group (`data.rule = "not_claim_admin"` for a plain writer), or `claims:admin`.

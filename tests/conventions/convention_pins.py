@@ -141,8 +141,8 @@ PINS: tuple[Pin, ...] = (
         section_start="## Retiring backlog items",
         section_end=None,
         needle=(
-            "apply `resolve_backlog_item`'s `require_owner_or_admin` check when a "
-            "call adds or removes it, on EVERY transport"
+            "gated on EVERY transport and for every label, `resolved` included, by "
+            "`require_owner_or_admin`"
         ),
         incident="#374",
     ),
@@ -151,7 +151,7 @@ PINS: tuple[Pin, ...] = (
         file="CLAUDE.md",
         section_start="## Retiring backlog items",
         section_end=None,
-        needle="Over HTTP the WHOLE label mutation needs that ownership, whatever the labels",
+        needle="Over HTTP the WHOLE label mutation is gated, whatever the labels",
         incident="#374",
     ),
     # --- CLAUDE.md, "Belief values" (and the TruthValue doc pointing at it) -
