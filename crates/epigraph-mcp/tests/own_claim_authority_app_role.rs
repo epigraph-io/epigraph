@@ -7,7 +7,9 @@
 //! claim over OAuth. D1 says the act is the caller's own write and only the
 //! cascade is administrative; these tests pin that split end to end:
 //!
-//! * the author retires its own claim with `claims:write` (the act lands on a
+//! * a member of the claim's owner group (here the author, who administers its
+//!   own personal group: the MEMBERSHIP admits it, never the authorship)
+//!   retires the claim with `claims:write` (the act lands on a
 //!   transaction stamped with the CALLER's authority, the cascade defers with a
 //!   `cascade.deferred` row naming the caller, and the replay applies it on the
 //!   maintenance connection);
@@ -286,10 +288,13 @@ fn assert_same_as_missing(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// The author
+// The author, as a member of its own claim's owner group
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The author supersedes its own claim with `claims:write` alone: the act lands
+/// The author supersedes its own claim with `claims:write` alone, admitted as
+/// an admin of the claim's owner group (its personal group; authorship alone
+/// grants nothing, see `an_author_who_no_longer_writes_the_owning_group_is_refused`):
+/// the act lands
 /// under the CALLER's stamp (the deferral row names the human, not the server
 /// agent), the cascade defers, and the replay moves another writer's edge onto
 /// the replacement.
@@ -347,8 +352,9 @@ async fn the_author_supersedes_its_own_claim_with_claims_write(pool: PgPool) {
 }
 
 /// The author marks its own claim a duplicate of another claim it writes, with
-/// `claims:write` alone; the replay re-points another writer's edge onto the
-/// canonical.
+/// `claims:write` alone, admitted as an admin of both claims' owner group (its
+/// personal group), not as their author; the replay re-points another writer's
+/// edge onto the canonical.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_author_dedups_its_own_claim_with_claims_write(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;

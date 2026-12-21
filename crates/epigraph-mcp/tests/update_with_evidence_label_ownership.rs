@@ -350,13 +350,33 @@ async fn an_outsider_cannot_retire_a_public_claim_through_update_with_evidence(p
 
 // ── calibrations: the arms that stay allowed (green before AND after) ──────
 
-/// The author retires its own claim over HTTP: proves the app-role DS wiring
-/// works on this fixture, so the refusals above fail on `Ok`, not on an
-/// unrelated DS/RLS error. The merge is additive: `backlog` survives.
+/// The live role `agent` holds in the group that owns `claim` (a premise:
+/// control is that membership, never authorship).
+async fn owner_group_role(pool: &PgPool, claim: Uuid, agent: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT m.role FROM group_memberships m JOIN claims c ON c.owner_group_id = m.group_id \
+          WHERE c.id = $1 AND m.agent_id = $2",
+    )
+    .bind(claim)
+    .bind(agent)
+    .fetch_optional(pool)
+    .await
+    .expect("owner-group role")
+}
+
+/// A member of the claim's owner group (here its admin, who is also the
+/// author) retires it over HTTP: proves the app-role DS wiring works on this
+/// fixture, so the refusals above fail on `Ok`, not on an unrelated DS/RLS
+/// error. The merge is additive: `backlog` survives.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_author_retires_its_own_claim_through_update_with_evidence(pool: PgPool) {
+async fn an_owner_group_admin_retires_a_claim_through_update_with_evidence(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
     let TeamFixture { h, c, .. } = team(&pool).await;
+    assert_eq!(
+        owner_group_role(&pool, c, h).await.as_deref(),
+        Some("admin"),
+        "PREMISE: the membership, not the authorship, admits h"
+    );
 
     epigraph_mcp::tools::claims::update_with_evidence(
         &server,
@@ -365,7 +385,7 @@ async fn the_author_retires_its_own_claim_through_update_with_evidence(pool: PgP
         Some(&human(h, &["claims:write"])),
     )
     .await
-    .expect("the author may retire its own claim");
+    .expect("an owner-group member may retire the claim");
     let labels = labels_of(&pool, c).await;
     assert!(labels.contains(&"resolved".to_string()), "{labels:?}");
     assert!(labels.contains(&"backlog".to_string()), "{labels:?}");
@@ -525,11 +545,11 @@ async fn claims_admin_cannot_label_a_public_claim_its_group_cannot_write(pool: P
     assert_nothing_written(&pool, c, "topic-x").await;
 }
 
-/// On stdio, free labels on a claim whose owning group this server's agent
-/// writes are admitted, whoever authored it (ownership P1, as on
-/// `update_labels`).
+/// On stdio the label merge is gated like any transport: free labels on a
+/// claim whose owning group this server's agent writes are admitted, whoever
+/// authored it (ownership P1, as on `update_labels`).
 #[sqlx::test(migrations = "../../migrations")]
-async fn stdio_free_labels_stay_ungated_on_a_claim_the_signer_can_write(pool: PgPool) {
+async fn stdio_free_labels_are_admitted_for_an_owner_group_writer(pool: PgPool) {
     let (server, me) = app_role_server(&pool).await;
     let sg = personal_group_of(&pool, me).await;
     let (other, _) = fixture::seed_agent_with_group(&pool, "uwe-other-author").await;
@@ -541,6 +561,14 @@ async fn stdio_free_labels_stay_ungated_on_a_claim_the_signer_can_write(pool: Pg
         "another agent's item in my group",
     )
     .await;
+    assert!(
+        matches!(
+            owner_group_role(&pool, c, me).await.as_deref(),
+            Some("admin" | "writer")
+        ),
+        "PREMISE: the server agent writes the claim's owner group"
+    );
+    assert_ne!(other, me, "PREMISE: someone else authored it");
 
     epigraph_mcp::tools::claims::update_with_evidence(
         &server,
