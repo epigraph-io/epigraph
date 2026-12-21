@@ -741,6 +741,17 @@ async fn disarm(conn: &mut sqlx::PgConnection) {
 /// 370 re-states two of 354's bodies, so its undo runs first; the later
 /// re-statements' undos run before that, newest first.
 async fn restore_126_tables(pool: &PgPool) {
+    // 430 re-states 406's share (and 253's legacy re-own), and 406's undo
+    // refuses a share body that is not 406's, so 430's undo runs first (its
+    // runbook's ORDER note).
+    let undo_430 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/430-undo.sql"),
+    )
+    .expect("430-undo.sql");
+    sqlx::raw_sql(&undo_430)
+        .execute(pool)
+        .await
+        .expect("the 430 undo applies at head");
     // 421's follow arm on `agents` names 405's `scope_group_id`, which 405's
     // undo drops, so 421's undo runs first.
     let undo_421 = std::fs::read_to_string(
