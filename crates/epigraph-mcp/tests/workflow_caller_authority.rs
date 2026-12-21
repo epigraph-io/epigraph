@@ -312,7 +312,8 @@ async fn a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller
     // A row with no recorded submitter is governed by its owner group like
     // any other: the refusal names that group and no submitter rule.
     assert!(
-        err.message.contains(&format!("(owner group {owner_group})")),
+        err.message
+            .contains(&format!("(owner group {owner_group})")),
         "the refusal names the owner group: {}",
         err.message
     );
@@ -580,7 +581,8 @@ async fn stdio_mutates_a_legacy_workflow_only_as_a_writer_of_its_owner_group(poo
     .await
     .expect_err("a stdio caller that only reads a public legacy row is refused");
     assert!(
-        err.message.contains("of the workflow's owner group") && err.message.contains("owner group"),
+        err.message.contains("of the workflow's owner group")
+            && err.message.contains("owner group"),
         "the refusal names the rule: {}",
         err.message
     );

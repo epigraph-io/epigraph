@@ -83,7 +83,10 @@ async fn server_on(pool: &PgPool, harness: Harness) -> EpiGraphMcpFull {
             .fetch_one(pool)
             .await
             .expect("read epigraph_app");
-            assert!(!bypassrls, "epigraph_app holds BYPASSRLS: every arm is vacuous");
+            assert!(
+                !bypassrls,
+                "epigraph_app holds BYPASSRLS: every arm is vacuous"
+            );
             let url = fixture::database_url_for(pool).await;
             let scoped = ScopedPool::connect_downgraded_for_tests(
                 &url,
@@ -194,7 +197,11 @@ async fn add_member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
     .expect("seed membership");
 }
 
-fn extraction(name: &str, step: &str, generation: u32) -> epigraph_ingest::workflow::WorkflowExtraction {
+fn extraction(
+    name: &str,
+    step: &str,
+    generation: u32,
+) -> epigraph_ingest::workflow::WorkflowExtraction {
     serde_json::from_value(json!({
         "source": {"canonical_name": name, "goal": format!("owner-group goal for {name}"),
                    "generation": generation, "metadata": {}},
@@ -363,13 +370,21 @@ async fn every_edit(
     vec![
         (
             "add_step",
-            refused(tools::step_ops::add_step(server, viewer, add(name, "a submitter's step"), auth).await),
+            refused(
+                tools::step_ops::add_step(server, viewer, add(name, "a submitter's step"), auth)
+                    .await,
+            ),
         ),
         (
             "evolve_step",
             refused(
-                tools::evolve_step::evolve_step(server, viewer, evolve(step, "a submitter's revision"), auth)
-                    .await,
+                tools::evolve_step::evolve_step(
+                    server,
+                    viewer,
+                    evolve(step, "a submitter's revision"),
+                    auth,
+                )
+                .await,
             ),
         ),
         (
@@ -420,7 +435,9 @@ fn assert_all_refused_by_the_gate(
 ) {
     for (tool, outcome) in outcomes {
         let Some(message) = outcome else {
-            panic!("{who}: {tool} admitted a submitter that writes no owner group; all: {outcomes:?}");
+            panic!(
+                "{who}: {tool} admitted a submitter that writes no owner group; all: {outcomes:?}"
+            );
         };
         assert!(
             message.contains(NOT_A_WRITER) && message.contains(&caller.to_string()),
@@ -434,7 +451,10 @@ async fn submitter_is_refused_over_http(pool: PgPool, harness: Harness) {
     let t = team(&pool, "wog-a-http").await;
     let name = "wog-a-http";
     let sv = t.s.viewer(&pool).await;
-    admitted(ingest(&server, &sv, Some(&t.s.auth), name, t.team, 0).await, "s ingests");
+    admitted(
+        ingest(&server, &sv, Some(&t.s.auth), name, t.team, 0).await,
+        "s ingests",
+    );
     let wv = t.w.viewer(&pool).await;
     admitted(
         ingest(&server, &wv, Some(&t.w.auth), "wog-a-http-rival", t.team, 0).await,
@@ -456,18 +476,28 @@ async fn submitter_is_refused_over_http(pool: PgPool, harness: Harness) {
 
     // CALIBRATION: the teammate who submitted nothing edits the same head.
     admitted(
-        tools::step_ops::add_step(&server, &wv, add(name, "the teammate's step"), Some(&t.w.auth)).await,
+        tools::step_ops::add_step(
+            &server,
+            &wv,
+            add(name, "the teammate's step"),
+            Some(&t.w.auth),
+        )
+        .await,
         "the owner-group writer adds a step",
     );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_submitter_who_writes_no_owner_group_is_refused_every_edit_over_http_app_role(pool: PgPool) {
+async fn a_submitter_who_writes_no_owner_group_is_refused_every_edit_over_http_app_role(
+    pool: PgPool,
+) {
     submitter_is_refused_over_http(pool, Harness::AppRole).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_submitter_who_writes_no_owner_group_is_refused_every_edit_over_http_superuser(pool: PgPool) {
+async fn a_submitter_who_writes_no_owner_group_is_refused_every_edit_over_http_superuser(
+    pool: PgPool,
+) {
     submitter_is_refused_over_http(pool, Harness::Superuser).await;
 }
 
@@ -479,18 +509,36 @@ async fn submitter_is_refused_over_stdio(pool: PgPool, harness: Harness) {
     let t = team(&pool, "wog-a-stdio").await;
     add_member(&pool, t.team, me, "writer").await;
     let name = "wog-a-stdio";
-    let mv = tools::viewer::request_viewer(&server, None).await.expect("stdio viewer");
-    admitted(ingest(&server, &mv, None, name, t.team, 0).await, "stdio ingests");
+    let mv = tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
+    admitted(
+        ingest(&server, &mv, None, name, t.team, 0).await,
+        "stdio ingests",
+    );
     let wv = t.w.viewer(&pool).await;
     admitted(
-        ingest(&server, &wv, Some(&t.w.auth), "wog-a-stdio-rival", t.team, 0).await,
+        ingest(
+            &server,
+            &wv,
+            Some(&t.w.auth),
+            "wog-a-stdio-rival",
+            t.team,
+            0,
+        )
+        .await,
         "w ingests the rival",
     );
     let rival = head(&pool, "wog-a-stdio-rival").await;
-    assert_eq!(generations(&pool, name).await, vec![(0, Some(me.to_string()))]);
+    assert_eq!(
+        generations(&pool, name).await,
+        vec![(0, Some(me.to_string()))]
+    );
 
     revoke(&pool, t.team, me).await;
-    let mv = tools::viewer::request_viewer(&server, None).await.expect("stdio viewer");
+    let mv = tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
     let before = world(&pool).await;
     let outcomes = every_edit(&pool, &server, &mv, None, name, rival).await;
     assert_all_refused_by_the_gate(&outcomes, me, &format!("{harness:?} stdio"));
@@ -498,12 +546,16 @@ async fn submitter_is_refused_over_stdio(pool: PgPool, harness: Harness) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_submitter_who_writes_no_owner_group_is_refused_every_edit_over_stdio_app_role(pool: PgPool) {
+async fn a_submitter_who_writes_no_owner_group_is_refused_every_edit_over_stdio_app_role(
+    pool: PgPool,
+) {
     submitter_is_refused_over_stdio(pool, Harness::AppRole).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_submitter_who_writes_no_owner_group_is_refused_every_edit_over_stdio_superuser(pool: PgPool) {
+async fn a_submitter_who_writes_no_owner_group_is_refused_every_edit_over_stdio_superuser(
+    pool: PgPool,
+) {
     submitter_is_refused_over_stdio(pool, Harness::Superuser).await;
 }
 
@@ -516,7 +568,10 @@ async fn a_new_writer_carries_the_lineage(pool: PgPool, harness: Harness) {
     let t = team(&pool, "wog-b").await;
     let name = "wog-b-handover";
     let sv = t.s.viewer(&pool).await;
-    admitted(ingest(&server, &sv, Some(&t.s.auth), name, t.team, 0).await, "s ingests");
+    admitted(
+        ingest(&server, &sv, Some(&t.s.auth), name, t.team, 0).await,
+        "s ingests",
+    );
     // The handover: the submitter leaves, a NEW curator agent joins the team.
     revoke(&pool, t.team, t.s.agent).await;
     let n = member(&pool, "wog-b-new-curator").await;
@@ -549,12 +604,16 @@ async fn a_new_writer_carries_the_lineage(pool: PgPool, harness: Harness) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_new_writer_of_the_heads_owner_group_publishes_the_next_generation_app_role(pool: PgPool) {
+async fn a_new_writer_of_the_heads_owner_group_publishes_the_next_generation_app_role(
+    pool: PgPool,
+) {
     a_new_writer_carries_the_lineage(pool, Harness::AppRole).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_new_writer_of_the_heads_owner_group_publishes_the_next_generation_superuser(pool: PgPool) {
+async fn a_new_writer_of_the_heads_owner_group_publishes_the_next_generation_superuser(
+    pool: PgPool,
+) {
     a_new_writer_carries_the_lineage(pool, Harness::Superuser).await;
 }
 
@@ -567,7 +626,10 @@ async fn retirements_need_an_admin_over_http(pool: PgPool, harness: Harness) {
     let t = team(&pool, "wog-c-http").await;
     let sv = t.s.viewer(&pool).await;
     for name in ["wog-c-http", "wog-c-http-admin"] {
-        admitted(ingest(&server, &sv, Some(&t.s.auth), name, t.team, 0).await, "s ingests");
+        admitted(
+            ingest(&server, &sv, Some(&t.s.auth), name, t.team, 0).await,
+            "s ingests",
+        );
     }
     let name = "wog-c-http";
     let wf = head(&pool, name).await;
@@ -580,11 +642,27 @@ async fn retirements_need_an_admin_over_http(pool: PgPool, harness: Harness) {
         for (tool, outcome) in [
             (
                 "delete_step",
-                refused(tools::step_ops::delete_step(&server, &v, delete(name, lineage), Some(&who.auth)).await),
+                refused(
+                    tools::step_ops::delete_step(
+                        &server,
+                        &v,
+                        delete(name, lineage),
+                        Some(&who.auth),
+                    )
+                    .await,
+                ),
             ),
             (
                 "deprecate_workflow",
-                refused(tools::workflows::deprecate_workflow(&server, &v, deprecate(wf), Some(&who.auth)).await),
+                refused(
+                    tools::workflows::deprecate_workflow(
+                        &server,
+                        &v,
+                        deprecate(wf),
+                        Some(&who.auth),
+                    )
+                    .await,
+                ),
             ),
         ] {
             let message = outcome.unwrap_or_else(|| {
@@ -607,11 +685,12 @@ async fn retirements_need_an_admin_over_http(pool: PgPool, harness: Harness) {
         tools::workflows::deprecate_workflow(&server, &av, deprecate(wf), Some(&t.adm.auth)).await,
         "the owner group's admin deprecates the workflow",
     );
-    let retired: bool = sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
-        .bind(wf)
-        .fetch_one(&pool)
-        .await
-        .expect("retired_at");
+    let retired: bool =
+        sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
+            .bind(wf)
+            .fetch_one(&pool)
+            .await
+            .expect("retired_at");
     assert!(retired, "{harness:?}: the admin's deprecation landed");
 
     // The audited claims:admin arm, on a workflow the server agent does not
@@ -625,8 +704,13 @@ async fn retirements_need_an_admin_over_http(pool: PgPool, harness: Harness) {
     let other = head(&pool, "wog-c-http-admin").await;
     let (admin_auth, admin_viewer) = common::granted_server_admin(&server, &pool).await;
     let outcome = refused(
-        tools::workflows::deprecate_workflow(&server, &admin_viewer, deprecate(other), Some(&admin_auth))
-            .await,
+        tools::workflows::deprecate_workflow(
+            &server,
+            &admin_viewer,
+            deprecate(other),
+            Some(&admin_auth),
+        )
+        .await,
     );
     match (harness, outcome) {
         (Harness::Superuser, None) => {}
@@ -655,8 +739,13 @@ async fn retirements_need_an_admin_over_stdio(pool: PgPool, harness: Harness) {
     let t = team(&pool, "wog-c-stdio").await;
     add_member(&pool, t.team, me, "writer").await;
     let name = "wog-c-stdio";
-    let mv = tools::viewer::request_viewer(&server, None).await.expect("stdio viewer");
-    admitted(ingest(&server, &mv, None, name, t.team, 0).await, "stdio ingests");
+    let mv = tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
+    admitted(
+        ingest(&server, &mv, None, name, t.team, 0).await,
+        "stdio ingests",
+    );
     let wf = head(&pool, name).await;
     let (_, lineage) = step_of(&pool, name).await;
 
@@ -689,7 +778,9 @@ async fn retirements_need_an_admin_over_stdio(pool: PgPool, harness: Harness) {
     .execute(&pool)
     .await
     .expect("promote");
-    let mv = tools::viewer::request_viewer(&server, None).await.expect("stdio viewer");
+    let mv = tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
     admitted(
         tools::step_ops::delete_step(&server, &mv, delete(name, lineage), None).await,
         "the stdio admin deletes the step",
@@ -715,7 +806,13 @@ async fn hierarchical_retirements_need_an_owner_group_admin_over_stdio_superuser
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A PUBLIC flat claim authored by `author`, owned by `group`, with `labels`.
-async fn flat_claim(pool: &PgPool, author: Uuid, group: Uuid, labels: &[&str], level: Option<i32>) -> Uuid {
+async fn flat_claim(
+    pool: &PgPool,
+    author: Uuid,
+    group: Uuid,
+    labels: &[&str],
+    level: Option<i32>,
+) -> Uuid {
     let id = Uuid::new_v4();
     let props = level.map_or_else(|| json!({}), |l| json!({ "level": l }));
     sqlx::query(
@@ -745,7 +842,8 @@ async fn flat_deprecate_needs_an_admin(pool: PgPool, harness: Harness) {
     // A claim with no `workflow` label is no workflow, even to its group's admin.
     let plain = flat_claim(&pool, t.adm.agent, t.team, &["backlog"], None).await;
     let message = refused(
-        tools::workflows::deprecate_workflow(&server, &av, deprecate(plain), Some(&t.adm.auth)).await,
+        tools::workflows::deprecate_workflow(&server, &av, deprecate(plain), Some(&t.adm.auth))
+            .await,
     )
     .unwrap_or_else(|| panic!("{harness:?}: deprecate_workflow retired a non-workflow claim"));
     assert!(
@@ -760,12 +858,16 @@ async fn flat_deprecate_needs_an_admin(pool: PgPool, harness: Harness) {
     let err = tools::workflows::deprecate_workflow(&server, &wv, deprecate(flat), Some(&t.w.auth))
         .await
         .expect_err("a writer (and the author) of a flat workflow claim is no admin of it");
-    let data = err.data.as_ref().unwrap_or_else(|| panic!("a coded refusal: {err:?}"));
+    let data = err
+        .data
+        .as_ref()
+        .unwrap_or_else(|| panic!("a coded refusal: {err:?}"));
     assert_eq!(data["rule"], "not_claim_admin", "{harness:?}: {err:?}");
     assert!(is_current(&pool, flat).await, "{harness:?}: still current");
 
     admitted(
-        tools::workflows::deprecate_workflow(&server, &av, deprecate(flat), Some(&t.adm.auth)).await,
+        tools::workflows::deprecate_workflow(&server, &av, deprecate(flat), Some(&t.adm.auth))
+            .await,
         "the owner group's admin deprecates the flat workflow claim",
     );
     assert!(!is_current(&pool, flat).await, "{harness:?}: deprecated");
@@ -802,7 +904,10 @@ async fn adoption_follows_the_owner_group(pool: PgPool, harness: Harness) {
     let t = team(&pool, "wog-e").await;
     let sv = t.s.viewer(&pool).await;
     let wv = t.w.viewer(&pool).await;
-    admitted(ingest(&server, &sv, Some(&t.s.auth), "wog-e-plan", t.team, 0).await, "s ingests");
+    admitted(
+        ingest(&server, &sv, Some(&t.s.auth), "wog-e-plan", t.team, 0).await,
+        "s ingests",
+    );
     admitted(
         ingest(&server, &wv, Some(&t.w.auth), "wog-e-teammate", t.team, 0).await,
         "w ingests",
@@ -811,8 +916,13 @@ async fn adoption_follows_the_owner_group(pool: PgPool, harness: Harness) {
     let (teammates_step, _) = step_of(&pool, "wog-e-teammate").await;
 
     admitted(
-        tools::link_hierarchical::link_hierarchical(&server, &sv, executes(plan, teammates_step), Some(&t.s.auth))
-            .await,
+        tools::link_hierarchical::link_hierarchical(
+            &server,
+            &sv,
+            executes(plan, teammates_step),
+            Some(&t.s.auth),
+        )
+        .await,
         "an owner-group writer adopts a teammate's step of the team's group",
     );
 
@@ -822,10 +932,17 @@ async fn adoption_follows_the_owner_group(pool: PgPool, harness: Harness) {
     let own_foreign = flat_claim(&pool, t.s.agent, foreign, &[], Some(2)).await;
     let before = world(&pool).await;
     let message = refused(
-        tools::link_hierarchical::link_hierarchical(&server, &sv, executes(plan, own_foreign), Some(&t.s.auth))
-            .await,
+        tools::link_hierarchical::link_hierarchical(
+            &server,
+            &sv,
+            executes(plan, own_foreign),
+            Some(&t.s.auth),
+        )
+        .await,
     )
-    .unwrap_or_else(|| panic!("{harness:?}: adopted the caller's own claim of a group it does not write"));
+    .unwrap_or_else(|| {
+        panic!("{harness:?}: adopted the caller's own claim of a group it does not write")
+    });
     assert!(
         message.contains("no live writer of the group that owns it"),
         "{harness:?}: refused by the owner-group rule: {message}"
@@ -847,7 +964,13 @@ async fn executes_adoption_follows_the_steps_owner_group_superuser(pool: PgPool)
 // (f) reporter standing follows the owner group
 // ─────────────────────────────────────────────────────────────────────────────
 
-async fn report(server: &EpiGraphMcpFull, viewer: &Viewer, auth: &AuthContext, wf: Uuid, details: &str) {
+async fn report(
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    auth: &AuthContext,
+    wf: Uuid,
+    details: &str,
+) {
     epigraph_mcp::tools::workflow_hierarchical::report_hierarchical_outcome(
         server,
         viewer,
@@ -891,7 +1014,10 @@ async fn standing_follows_the_owner_group(pool: PgPool, harness: Harness) {
     let server = server_on(&pool, harness).await;
     let t = team(&pool, "wog-f").await;
     let sv = t.s.viewer(&pool).await;
-    admitted(ingest(&server, &sv, Some(&t.s.auth), "wog-f", t.team, 0).await, "s ingests");
+    admitted(
+        ingest(&server, &sv, Some(&t.s.auth), "wog-f", t.team, 0).await,
+        "s ingests",
+    );
     let wf = head(&pool, "wog-f").await;
 
     let wv = t.w.viewer(&pool).await;
@@ -904,7 +1030,14 @@ async fn standing_follows_the_owner_group(pool: PgPool, harness: Harness) {
 
     revoke(&pool, t.team, t.s.agent).await;
     let sv = t.s.viewer(&pool).await;
-    report(&server, &sv, &t.s.auth, wf, "wog-f the ex-writer submitter's run").await;
+    report(
+        &server,
+        &sv,
+        &t.s.auth,
+        wf,
+        "wog-f the ex-writer submitter's run",
+    )
+    .await;
     let (owner, counts) = report_stamp(&pool, "wog-f the ex-writer submitter's run").await;
     assert!(
         !counts && owner != t.team,

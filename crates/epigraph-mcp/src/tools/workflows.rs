@@ -2247,8 +2247,7 @@ async fn is_workflow_claim(
     if let Some(g) = viewer.group_bind() {
         q = q.bind(g);
     }
-    Ok(q
-        .fetch_optional(&mut *tx)
+    Ok(q.fetch_optional(&mut *tx)
         .await
         .map_err(internal_error)?
         .unwrap_or(false))
@@ -2507,14 +2506,14 @@ async fn deprecate_hierarchical_workflow(
     for &row in &targets {
         crate::tools::workflow_authority::require_workflow_authority(
             server,
-                &mut tx,
-                auth,
-                caller,
-                viewer,
-                row,
-                TOOL,
-                epigraph_db::Control::Admin,
-                &not_found,
+            &mut tx,
+            auth,
+            caller,
+            viewer,
+            row,
+            TOOL,
+            epigraph_db::Control::Admin,
+            &not_found,
         )
         .await?;
     }

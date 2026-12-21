@@ -243,7 +243,10 @@ async fn app_scoped(pool: &PgPool) -> ScopedPool {
             .fetch_one(pool)
             .await
             .expect("read epigraph_app");
-    assert!(!bypassrls, "epigraph_app holds BYPASSRLS: the arms are vacuous");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: the arms are vacuous"
+    );
     ScopedPool::connect_downgraded_for_tests(
         &fixture::database_url_for(pool).await,
         SessionGucMode::Session,
@@ -498,13 +501,12 @@ async fn a_writer_of_the_plan_group_is_refused_retire_plan_members_and_its_admin
         assert_eq!(code, "42501", "{label}: {message}");
         assert!(message.starts_with("WFO05:"), "{label}: {message}");
     }
-    let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM edges WHERE id = ANY($1) AND valid_to IS NULL",
-    )
-    .bind(&edges)
-    .fetch_one(&pool)
-    .await
-    .expect("open edges");
+    let open: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = ANY($1) AND valid_to IS NULL")
+            .bind(&edges)
+            .fetch_one(&pool)
+            .await
+            .expect("open edges");
     assert_eq!(open, 2, "nothing was retired");
 
     assert_eq!(

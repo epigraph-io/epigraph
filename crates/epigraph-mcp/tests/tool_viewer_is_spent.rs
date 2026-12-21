@@ -2156,10 +2156,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "workflow_authority.rs",
         "stdio_workflow_authority",
-        &[
-            "Viewer::resolve",
-            "owner_group_arm",
-        ],
+        &["Viewer::resolve", "owner_group_arm"],
     ),
     // audit: `audit_admin_workflow_write`, the admin arm's `workflows.admin_write`
     // row for a report that counts toward promotion, written through migration

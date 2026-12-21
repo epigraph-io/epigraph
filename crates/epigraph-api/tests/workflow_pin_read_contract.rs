@@ -1113,12 +1113,17 @@ async fn workflow_authority_keeps_the_first_operator_because_a_relink_is_refused
 
     // REST and MCP (`require_workflow_authority`): neither operator writes.
     for (op_t, op, who) in [(&o1_t, o1, "first"), (&o2_t, o2, "second")] {
-        let (s, b) = api.add_step(op_t, name, &format!("{who} operator, after")).await;
+        let (s, b) = api
+            .add_step(op_t, name, &format!("{who} operator, after"))
+            .await;
         assert_eq!(s, StatusCode::FORBIDDEN, "REST: the {who} operator: {b}");
         let refused = mcp_add_step(&server, op, name, &format!("{who} operator, mcp"))
             .await
             .expect_err("MCP: the operator is refused");
-        assert!(refused.contains("of the workflow's owner group"), "{refused}");
+        assert!(
+            refused.contains("of the workflow's owner group"),
+            "{refused}"
+        );
     }
     // Calibration: the first operator, seated as a writer of the owner group,
     // is admitted on both transports.
@@ -1418,7 +1423,11 @@ async fn the_app_role_no_longer_rewrites_workflow_truth_or_submitter(pool: PgPoo
     let (s, b) = api
         .add_step(&token(curator, WRITE_SCOPES), name, "curator, after")
         .await;
-    assert_eq!(s, StatusCode::OK, "the curator still writes the owner group: {b}");
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the curator still writes the owner group: {b}"
+    );
     let arm: Option<String> = sqlx::query_scalar(
         "SELECT details->>'arm' FROM security_events \
           WHERE event_type = 'workflows.caller_write' AND details->>'workflow_id' = $1::text \
@@ -1890,12 +1899,22 @@ async fn the_operator_and_its_delegate_publish_the_next_generation_only_as_owner
         StatusCode::FORBIDDEN,
         "the operator, writing no owner group, is refused: {b}"
     );
-    assert!(b.to_string().contains("of the workflow's owner group"), "{b}");
+    assert!(
+        b.to_string().contains("of the workflow's owner group"),
+        "{b}"
+    );
     let refused = stdio_ingest(&od_server, &generation(1))
         .await
         .expect_err("the operator's stdio agent is refused");
-    assert!(refused.contains("of the workflow's owner group"), "{refused}");
-    assert_eq!(workflows_named(&pool, name).await, before, "nothing written");
+    assert!(
+        refused.contains("of the workflow's owner group"),
+        "{refused}"
+    );
+    assert_eq!(
+        workflows_named(&pool, name).await,
+        before,
+        "nothing written"
+    );
 
     // Seated as writers of the plan's group, each publishes a generation.
     add_member(&pool, curator_own, o1, "writer").await;
@@ -2030,11 +2049,17 @@ async fn the_operator_and_its_delegate_refill_a_planless_public_row_only_as_owne
         )
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "the operator is refused: {b}");
-    assert!(b.to_string().contains("of the workflow's owner group"), "{b}");
+    assert!(
+        b.to_string().contains("of the workflow's owner group"),
+        "{b}"
+    );
     let refused = stdio_ingest(&od_server, &small_extraction(by_delegate, 2))
         .await
         .expect_err("the operator's stdio agent is refused");
-    assert!(refused.contains("of the workflow's owner group"), "{refused}");
+    assert!(
+        refused.contains("of the workflow's owner group"),
+        "{refused}"
+    );
     for wf in [op_wf, dl_wf] {
         assert!(
             edges_from(&pool, wf)
@@ -2085,7 +2110,10 @@ async fn the_operator_and_its_delegate_refill_a_planless_public_row_only_as_owne
         )
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-    assert!(b.to_string().contains("of the workflow's owner group"), "{b}");
+    assert!(
+        b.to_string().contains("of the workflow's owner group"),
+        "{b}"
+    );
     // An undeclared stdio signer: the stdio gate refuses every mutation of an
     // existing workflow by a server with no declared signer identity.
     let undeclared = mcp_server(&pool, 0x6F)

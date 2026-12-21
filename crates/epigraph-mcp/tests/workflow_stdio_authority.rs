@@ -501,7 +501,10 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
     ingest(&member_server, &member_viewer, fresh, Some(g)).await;
     let outcomes = every_tool(&pool, &member_server, &member_viewer, fresh, "member", None).await;
     for (tool, outcome) in &outcomes {
-        assert_eq!(outcome, &None, "stdio {tool} by the member, an admin of the group");
+        assert_eq!(
+            outcome, &None,
+            "stdio {tool} by the member, an admin of the group"
+        );
     }
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT details FROM security_events WHERE event_type = 'workflows.caller_write' \

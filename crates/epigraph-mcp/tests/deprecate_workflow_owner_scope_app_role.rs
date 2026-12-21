@@ -295,9 +295,10 @@ async fn a_submitter_that_does_not_administer_the_rows_group_is_refused_whole(po
             .await
             .expect_err("the row cannot be written, so nothing may be");
     assert!(
-        err.message
-            .contains(&format!("(owner group {other})"))
-            && err.message.contains("is not a live admin of the workflow's owner group")
+        err.message.contains(&format!("(owner group {other})"))
+            && err
+                .message
+                .contains("is not a live admin of the workflow's owner group")
             && err.message.contains("Nothing was written"),
         "refused by the owner-group admin gate: {}",
         err.message

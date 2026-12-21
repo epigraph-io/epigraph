@@ -495,7 +495,10 @@ async fn the_414_definer_refuses_what_is_not_a_public_plan_heads_membership(pool
     .await;
     let (code, message) = refused.expect_err("a world-owned plan");
     assert_eq!(code, "42501", "a world-owned plan: {message}");
-    assert!(message.starts_with("WFO07:"), "a world-owned plan: {message}");
+    assert!(
+        message.starts_with("WFO07:"),
+        "a world-owned plan: {message}"
+    );
     assert_eq!(
         members(&pool, world_plan).await,
         before,

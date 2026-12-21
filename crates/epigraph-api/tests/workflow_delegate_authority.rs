@@ -701,7 +701,10 @@ async fn promote_to_admin(pool: &PgPool, group: Uuid, agent: Uuid) {
     .await
     .expect("promote the membership")
     .rows_affected();
-    assert_eq!(promoted, 1, "PREMISE: {agent} holds one live row in {group}");
+    assert_eq!(
+        promoted, 1,
+        "PREMISE: {agent} holds one live row in {group}"
+    );
 }
 
 async fn acting_operator(pool: &PgPool, agent: Uuid) -> Option<Uuid> {
@@ -1047,7 +1050,10 @@ async fn a_delegate_that_writes_the_owner_group_is_recorded_as_its_writer(pool: 
             ("evolve_step", "owner_group_writer", None),
         ]);
     }
-    assert_eq!(arms, expected, "every write is recorded as the group's writer's");
+    assert_eq!(
+        arms, expected,
+        "every write is recorded as the group's writer's"
+    );
 }
 
 /// A REST request with any method and an optional JSON body.
@@ -1711,7 +1717,14 @@ async fn a_delegate_of_the_submitters_operator_is_refused_its_sibling_agents_wor
         ("acme-delegate-retired-sibling", rsib_wf),
     ] {
         for via in w.d_vias() {
-            assert_refused(&pool, &via, name, "a delegate of the operator", GATE_REFUSAL).await;
+            assert_refused(
+                &pool,
+                &via,
+                name,
+                "a delegate of the operator",
+                GATE_REFUSAL,
+            )
+            .await;
         }
         assert!(caller_writes(&pool, wf, w.d).await.is_empty(), "{name}");
     }
@@ -1781,7 +1794,11 @@ async fn an_http_delegated_token_grants_nothing_at_the_gate(pool: PgPool) {
                 err.contains(GATE_REFUSAL),
                 "{name} ({what}): refused by the lineage gate: {err}"
             );
-            assert_eq!(row_counts(&pool).await, before, "{name} ({what}): nothing written");
+            assert_eq!(
+                row_counts(&pool).await,
+                before,
+                "{name} ({what}): nothing written"
+            );
         }
         assert!(caller_writes(&pool, wf, w.d).await.is_empty());
     }
@@ -1831,7 +1848,10 @@ async fn a_delegate_is_refused_by_the_gate_on_a_group_it_does_not_write(pool: Pg
             ("delete_step", deleted.map(|_| ())),
         ] {
             let err = out.expect_err("refused");
-            assert!(err.contains(GATE_REFUSAL), "{label} {verb}: by the gate: {err}");
+            assert!(
+                err.contains(GATE_REFUSAL),
+                "{label} {verb}: by the gate: {err}"
+            );
             if matches!(via, Via::Rest(..)) {
                 assert!(err.starts_with("403"), "{label} {verb}: 403: {err}");
             }
@@ -1908,7 +1928,12 @@ async fn a_new_writer_of_the_team_publishes_the_next_generation_and_the_submitte
                     operator.as_deref(),
                     submitter.as_deref()
                 ),
-                ("workflow_ingest", "owner_group_writer", None, Some(p.as_str())),
+                (
+                    "workflow_ingest",
+                    "owner_group_writer",
+                    None,
+                    Some(p.as_str())
+                ),
                 "{label}: {rows:?}"
             );
         }
@@ -2144,7 +2169,10 @@ async fn a_delegate_deprecates_only_as_an_admin_of_the_owner_group(pool: PgPool)
             "{label}: refused for want of admin: {err}"
         );
         assert_eq!(row_counts(&pool).await, before, "{label}: nothing written");
-        assert!(!workflow_truth(&pool, wf).await.1, "{label}: not deprecated");
+        assert!(
+            !workflow_truth(&pool, wf).await.1,
+            "{label}: not deprecated"
+        );
         own.push(wf);
     }
     assert_eq!(workflow_truth(&pool, in_t).await, truth_before);
@@ -2220,7 +2248,10 @@ async fn a_stdio_caller_is_refused_unnamed_on_a_row_it_cannot_read(pool: PgPool)
         err.contains(GATE_REFUSAL) && err.contains(&w.t.to_string()),
         "a reader is told the owner group it does not write: {err}"
     );
-    assert!(!err.contains(&w.p.to_string()), "the submitter is not named: {err}");
+    assert!(
+        !err.contains(&w.p.to_string()),
+        "the submitter is not named: {err}"
+    );
     assert_eq!(row_counts(&pool).await, before);
     assert!(caller_writes(&pool, wf, w.d).await.is_empty());
 }

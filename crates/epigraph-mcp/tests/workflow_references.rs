@@ -272,7 +272,11 @@ async fn related_to_is_one_symmetric_reference_between_public_workflows(pool: Pg
     )
     .await
     .expect_err("an outsider cannot attach a see-also to another agent's workflow");
-    assert!(err.message.contains("of the workflow's owner group"), "{}", err.message);
+    assert!(
+        err.message.contains("of the workflow's owner group"),
+        "{}",
+        err.message
+    );
     assert_eq!(pair_edges(&pool, w3, w1, "related_to").await, 0);
 }
 
@@ -360,7 +364,11 @@ async fn link_alternative_marks_two_rival_workflows(pool: PgPool) {
     let err = do_link_alternative(&outsider, &outsider_viewer, rivals(w3, w1), None)
         .await
         .expect_err("an outsider cannot mark another agent's workflow as a rival");
-    assert!(err.message.contains("of the workflow's owner group"), "{}", err.message);
+    assert!(
+        err.message.contains("of the workflow's owner group"),
+        "{}",
+        err.message
+    );
     assert_eq!(pair_edges(&pool, w3, w1, "alternative_of").await, 0);
 
     // The default claim pair still works.
@@ -744,11 +752,19 @@ async fn a_symmetric_reference_needs_authority_over_both_workflows(pool: PgPool)
         )
         .await
         .expect_err("a see-also onto another agent's workflow is refused");
-        assert!(err.message.contains("of the workflow's owner group"), "{}", err.message);
+        assert!(
+            err.message.contains("of the workflow's owner group"),
+            "{}",
+            err.message
+        );
         let err = do_link_alternative(who, who_viewer, rivals(s, t), None)
             .await
             .expect_err("a rival onto another agent's workflow is refused");
-        assert!(err.message.contains("of the workflow's owner group"), "{}", err.message);
+        assert!(
+            err.message.contains("of the workflow's owner group"),
+            "{}",
+            err.message
+        );
     }
     assert_eq!(pair_edges(&pool, mine, theirs, "related_to").await, 0);
     assert_eq!(pair_edges(&pool, mine, theirs, "alternative_of").await, 0);

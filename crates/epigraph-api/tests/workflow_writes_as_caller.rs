@@ -1220,7 +1220,9 @@ async fn a_new_generation_needs_a_writer_of_the_lineages_group(pool: PgPool) {
     // group-private one is not, so it is refused without being named.
     let refused = via.ingest(&extraction(public_name, 1, 1), None).await;
     assert!(
-        refused.as_ref().is_err_and(|e| e.contains("of the workflow's owner group")),
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("of the workflow's owner group")),
         "a public lineage the caller no longer writes: {refused:?}"
     );
     let refused = via.ingest(&extraction(private_name, 1, 1), None).await;
@@ -1231,7 +1233,11 @@ async fn a_new_generation_needs_a_writer_of_the_lineages_group(pool: PgPool) {
     for name in [public_name, private_name] {
         assert_eq!(workflow_named(&pool, name, 1).await, None, "{name}");
     }
-    assert_eq!(row_counts(&pool).await, before, "the refusals wrote nothing");
+    assert_eq!(
+        row_counts(&pool).await,
+        before,
+        "the refusals wrote nothing"
+    );
 
     // A roster-row writer removed from the group: refused the same way, then
     // admitted once it is a writer again.
@@ -1247,7 +1253,9 @@ async fn a_new_generation_needs_a_writer_of_the_lineages_group(pool: PgPool) {
     let before = row_counts(&pool).await;
     let refused = via.ingest(&extraction(name, 1, 1), None).await;
     assert!(
-        refused.as_ref().is_err_and(|e| e.contains("of the workflow's owner group")),
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("of the workflow's owner group")),
         "a removed roster writer: {refused:?}"
     );
     assert_eq!(row_counts(&pool).await, before, "the refusal wrote nothing");
@@ -1914,9 +1922,7 @@ async fn an_allowlisted_agent_of_a_human_gains_no_edit_over_its_workflows(pool: 
     .await
     .expect_err("the binding to h admits nothing");
     assert!(
-        refused
-            .message
-            .contains("of the workflow's owner group")
+        refused.message.contains("of the workflow's owner group")
             && refused
                 .message
                 .contains("is not a live writer (or admin) of the workflow's owner group"),
@@ -2189,7 +2195,9 @@ async fn a_new_generation_keeps_its_lineages_visibility(pool: PgPool) {
         let before = row_counts(&pool).await;
         let refused = via.ingest(&extraction(&outside, 1, 1), None).await;
         assert!(
-            refused.as_ref().is_err_and(|e| e.contains("of the workflow's owner group")),
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("of the workflow's owner group")),
             "{tag}: a public lineage of a group the caller left: {refused:?}"
         );
         assert_eq!(row_counts(&pool).await, before, "{tag}: nothing written");

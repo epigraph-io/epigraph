@@ -446,7 +446,11 @@ async fn an_outsider_cannot_invoke_from_another_agents_step_claim(pool: PgPool) 
     )
     .await
     .expect_err("an outsider's invokes from another agent's step is refused");
-    assert!(err.message.contains("of the workflow's owner group"), "{}", err.message);
+    assert!(
+        err.message.contains("of the workflow's owner group"),
+        "{}",
+        err.message
+    );
     assert_eq!(in_force(&pool, s1, w2, "invokes").await, 0);
 
     let loose = seed_claim(&pool, "a claim no workflow executes", 0.5).await;

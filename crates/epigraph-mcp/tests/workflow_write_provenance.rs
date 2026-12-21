@@ -527,7 +527,10 @@ async fn only_an_owner_group_admin_deletes_a_step_with_provenance(pool: PgPool) 
     };
     for (role, needs) in [
         (None, "is not a live admin of the workflow's owner group"),
-        (Some("writer"), "is not a live admin of the workflow's owner group"),
+        (
+            Some("writer"),
+            "is not a live admin of the workflow's owner group",
+        ),
     ] {
         if let Some(role) = role {
             seat(&pool, wf, h, role).await;
@@ -542,9 +545,21 @@ async fn only_an_owner_group_admin_deletes_a_step_with_provenance(pool: PgPool) 
         .await
         .expect_err("refused");
         assert!(err.message.contains(needs), "{role:?}: {}", err.message);
-        assert!(err.message.contains("Nothing was written"), "{}", err.message);
-        assert_eq!(steps(&pool, "wp-delete").await, before, "{role:?}: nothing deleted");
-        assert_eq!(provenance_total(&pool).await, 0, "{role:?}: no provenance row");
+        assert!(
+            err.message.contains("Nothing was written"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            steps(&pool, "wp-delete").await,
+            before,
+            "{role:?}: nothing deleted"
+        );
+        assert_eq!(
+            provenance_total(&pool).await,
+            0,
+            "{role:?}: no provenance row"
+        );
     }
     let group = seat(&pool, wf, h, "admin").await;
     let res = tools::step_ops::delete_step(
@@ -641,11 +656,16 @@ async fn only_an_owner_group_admin_deprecates_with_provenance(pool: PgPool) {
     .await
     .expect_err("a writer is refused the retirement");
     assert!(
-        err.message.contains("is not a live admin of the workflow's owner group"),
+        err.message
+            .contains("is not a live admin of the workflow's owner group"),
         "{}",
         err.message
     );
-    assert!(err.message.contains("Nothing was written"), "{}", err.message);
+    assert!(
+        err.message.contains("Nothing was written"),
+        "{}",
+        err.message
+    );
     assert_eq!(provenance_total(&pool).await, 0, "no provenance row");
     let deprecated: bool =
         sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
@@ -737,15 +757,21 @@ async fn stdio_writes_are_gated_and_record_provenance(pool: PgPool) {
 
     let wf = workflow_submitted_by(&pool, &server, "wp-stdio-own", pinned).await;
     let before = steps(&pool, "wp-stdio-own").await;
-    let err = tools::step_ops::add_step(&server, &viewer, add("wp-stdio-own", "a stdio step"), None)
-        .await
-        .expect_err("the stdio submitter that does not write the owner group is refused");
+    let err =
+        tools::step_ops::add_step(&server, &viewer, add("wp-stdio-own", "a stdio step"), None)
+            .await
+            .expect_err("the stdio submitter that does not write the owner group is refused");
     assert!(
-        err.message.contains("is not a live writer (or admin) of the workflow's owner group"),
+        err.message
+            .contains("is not a live writer (or admin) of the workflow's owner group"),
         "{}",
         err.message
     );
-    assert_eq!(steps(&pool, "wp-stdio-own").await, before, "nothing written");
+    assert_eq!(
+        steps(&pool, "wp-stdio-own").await,
+        before,
+        "nothing written"
+    );
     assert_eq!(provenance_total(&pool).await, 0);
 
     seat(&pool, wf, pinned, "writer").await;

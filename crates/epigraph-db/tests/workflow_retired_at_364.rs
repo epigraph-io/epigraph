@@ -581,5 +581,8 @@ async fn the_364_membership_definer_admits_the_plan_owner_group_and_no_one_else(
     // An edge already retired is no in-force member.
     let again = retire_as_app(&pool, agent, mine, own_plan, vec![mine_edge]).await;
     assert_eq!(again.map_err(|(c, _)| c), Err("22023".to_string()));
-    assert_eq!(retire_as_app(&pool, agent, mine, own_plan, vec![]).await, Ok(0));
+    assert_eq!(
+        retire_as_app(&pool, agent, mine, own_plan, vec![]).await,
+        Ok(0)
+    );
 }

@@ -286,7 +286,10 @@ async fn a_flat_deprecation_by_a_non_admin_is_the_gates_coded_refusal(pool: PgPo
     .expect_err("the flat path's admin gate refuses the deprecation");
     let msg = err.message.to_string();
     assert_ne!(err.code, ErrorCode::INTERNAL_ERROR, "{msg}");
-    let data = err.data.as_ref().unwrap_or_else(|| panic!("a coded refusal: {msg}"));
+    let data = err
+        .data
+        .as_ref()
+        .unwrap_or_else(|| panic!("a coded refusal: {msg}"));
     assert_eq!(data["error"], "not_owner", "{msg}");
     assert!(!msg.contains(REFUSAL), "the gate, not row security: {msg}");
     assert!(

@@ -637,7 +637,8 @@ async fn evolve_of_a_step_a_hidden_workflow_executes_answers_as_a_missing_parent
     let m = mcp_evolve(&w, w.member, step, "a member MCP revision").await;
     let text = text_of(&m);
     assert!(
-        m.is_err() && text.contains("is not a live writer (or admin) of the workflow's owner group"),
+        m.is_err()
+            && text.contains("is not a live writer (or admin) of the workflow's owner group"),
         "MCP: the member is told it does not write the owner group: {text}"
     );
     assert!(
