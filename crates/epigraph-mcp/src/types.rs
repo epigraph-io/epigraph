@@ -3518,13 +3518,13 @@ pub struct PublicizeClaimsParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ShareClaimsWithTeamParams {
     #[schemars(
-        description = "UUIDs of PRIVATE claims (owned by your home group) to move into a team (1 to 500). You must have written each claim, or be an admin of your home group. All or nothing. Visibility stays group-only: the team's members can read them afterwards. Public and team claims are refused; publicize_claims publishes. Give claim_ids or selection, not both."
+        description = "UUIDs of PRIVATE claims (owned by your home group) to move into a team (1 to 500). You need your own live writer or admin membership of your home group, whoever wrote each claim (writing a claim alone does not let you move it). All or nothing. Visibility stays group-only: the team's members can read them afterwards. Public and team claims are refused; publicize_claims publishes. Give claim_ids or selection, not both."
     )]
     #[serde(default)]
     pub claim_ids: Vec<String>,
 
     #[schemars(
-        description = "Instead of claim_ids: a root claim and the closure to walk from it (by default what it decomposes_to and supports, outgoing, 3 edges deep). Every claim reached that you may share moves with the root; a claim you may not (public, already a team's, written by someone else, sealed, superseded) is a boundary: listed with its reason, left untouched, and not walked through. A claim you cannot read is never followed or named. All or nothing, at most 500 claims."
+        description = "Instead of claim_ids: a root claim and the closure to walk from it (by default what it decomposes_to and supports, outgoing, 3 edges deep). Every claim reached that you may share moves with the root; a claim you may not (public, already a team's, private to a home group you do not write, sealed, superseded) is a boundary: listed with its reason, left untouched, and not walked through. A claim you cannot read is never followed or named. All or nothing, at most 500 claims."
     )]
     #[serde(default)]
     pub selection: Option<SelectionParams>,

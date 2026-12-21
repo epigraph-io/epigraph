@@ -475,7 +475,7 @@ The roles:
 
 | act | rule (this spec) | today (206) |
 |---|---|---|
-| share private → team | a **human** (R1) who is a live admin of the home group (in practice, the human whose personal group it is) and who writes the target by **own** membership (`via = 'own'`) | author **or** home admin; the target is any team in `epigraph_writable_teams(caller)`, including `via = 'operator'`. An operated agent passed until migration 242, which refuses it (`refused_not_human`) and takes the target by `via = 'own'` only; the author arm remains. |
+| share private → team | a **human** (R1) who is a live writer or admin of the home group, which owns the claim (control follows the owner group; writing the claim confers none), and who writes the target by **own** membership (`via = 'own'`) | since migration 430: a live writer or admin of the home group, whoever wrote the claim (`refused_not_writer`); an operated agent is refused (`refused_not_human`, 242) and the target is taken by `via = 'own'` only (242). Before 430 the arm was author **or** home admin (`refused_not_author`). |
 | move A → B | a **human** (R1) with its own live admin membership of A and writer membership of B; refused when `readers_losing > 0` (R2) | not app-callable |
 | publicize | a **human** (R1) with its own live admin membership of the owning group (D-V2) | D-V2; since migration 242 an operated agent is refused (`refused_not_human`), an unlinked agent is not yet |
 | undo a publicize | inside the window (R3): the **person** who publicized, on their own claims, with a live membership (any role; admin is not required) of the owning group; refused if anyone outside the owning group has built on it (R8). After the window, or when refused: maintenance only. | `narrow_claims` with `to: group` (migration 396, row below) |
@@ -502,8 +502,12 @@ The roles:
 
 * **Migration 242 lands part of R1** (backlog ecd842bf): both acts refuse an operated agent
   (`epigraph_human_of(caller, false)` is another agent) with `refused_not_human`, and share
-  takes the target by `via = 'own'` only. The author arm and the gate for an agent that belongs
-  to no human remain P1's.
+  takes the target by `via = 'own'` only. The gate for an agent that belongs to no human remains
+  P1's.
+* **Migration 430 replaces the author arm** (umbrella backlog 2e2c3ec3): share admits a live
+  writer or admin of the home group, which owns the claim, whoever wrote it, and refuses an
+  author with no write membership of it (`refused_not_writer`). It widens who may share out of
+  a multi-writer home group to that group's writers, as control by the owner group intends.
 
 ### 4.3 All or nothing
 
