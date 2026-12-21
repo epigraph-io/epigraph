@@ -720,7 +720,8 @@ const ROUTE_LAYER_CLAIM_WRITE_CLASSES: &[(&str, &str, usize, &str)] = &[
     // (`claims:revoke-signature`), audited in `claim_signature_revocations`,
     // and deliberately not a claim-control act: the revoker is not asked to
     // write the owning group. It runs on an unstamped transaction on the
-    // application pool, so row security still limits which rows it reaches.
+    // application pool, so row security, not the route, decides which rows it
+    // reaches (unverified on the application role; see the module doc).
     (
         "revoke_signature.rs",
         "revoke_claim_signature",
