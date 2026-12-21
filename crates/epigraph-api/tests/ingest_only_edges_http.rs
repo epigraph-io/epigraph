@@ -275,6 +275,63 @@ async fn an_authored_edge_is_refused_to_every_caller_in_every_spelling(pool: PgP
     }
 }
 
+/// Ownership spec P4: `CORROBORATED` is written only by the re-assertion acts
+/// (a dedup hit, a novelty-gate attach, an author's re-submit), so `POST
+/// /api/v1/edges` refuses it by name and code (COR01, 400) in EVERY spelling,
+/// the lower-case one included, for the caller's own agent source as for any
+/// other, on the application role AND on a superuser state (the refusal reads
+/// no login fact), and nothing is written. CONTROL: the claim -> claim
+/// evidence relationship `corroborates` (and its upper-case spelling) is still
+/// accepted on the same claims, so the refusal is the name's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_corroborated_edge_is_refused_in_every_spelling_and_corroborates_is_not(pool: PgPool) {
+    let (caller, _) = viewer_fixture::seed_agent_with_group(&pool, "corroborated-caller").await;
+    let a = viewer_fixture::seed_public_claim(&pool, caller, "a corroborated target").await;
+    let b = viewer_fixture::seed_public_claim(&pool, caller, "a corroborating source").await;
+
+    let app = app_role_state(&pool).await;
+    // The superuser harness: the raw pool AND a ScopedPool on the harness's own
+    // (superuser) login, so the write path opens its stamped transaction there.
+    let mut superuser = AppState::with_db(pool.clone(), ApiConfig::default());
+    superuser.scoped = Some(
+        ScopedPool::connect(&database_url_for(&pool).await, SessionGucMode::Session)
+            .await
+            .expect("superuser ScopedPool"),
+    );
+    for (arm, state) in [("app role", &app), ("superuser", &superuser)] {
+        for (source, relationship) in [
+            ((caller, "agent"), "CORROBORATED"),
+            ((caller, "agent"), "Corroborated"),
+            ((caller, "agent"), "corroborated"),
+            ((b, "claim"), "CORROBORATED"),
+            ((b, "claim"), "corroborated"),
+        ] {
+            let before = edge_count(&pool).await;
+            let (status, body) = post_edge(state, caller, source, (a, "claim"), relationship).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{arm}: {relationship} from {source:?}: {body}"
+            );
+            assert!(
+                body.to_string()
+                    .contains(epigraph_db::CORROBORATED_ACT_ONLY_REFUSAL),
+                "{arm}: {relationship} from {source:?}: the coded act-only refusal: {body}"
+            );
+            assert_eq!(edge_count(&pool).await, before, "{arm}: nothing written");
+        }
+    }
+    let c = viewer_fixture::seed_public_claim(&pool, caller, "a second corroborated target").await;
+    for (target, relationship) in [(a, "corroborates"), (c, "CORROBORATES")] {
+        let (status, body) =
+            post_edge(&app, caller, (b, "claim"), (target, "claim"), relationship).await;
+        assert!(
+            status.is_success(),
+            "CONTROL: {relationship} b -> {target} is accepted: {status} {body}"
+        );
+    }
+}
+
 /// `paper -asserts-> claim`, `authored` into a paper and the ingest record are
 /// the document ingest's alone: refused for a stranger AND for an author of the
 /// paper, in any spelling, and nothing is written. CONTROL: the same caller's

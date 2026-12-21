@@ -1294,6 +1294,91 @@ async fn authored_is_refused_by_name_and_code(pool: PgPool) {
     }
 }
 
+// ── validation: CORROBORATED is the re-assertion acts' alone (P4) ───────────
+
+/// Ownership spec P4: `link_epistemic` refuses `CORROBORATED` by name and
+/// code (COR01) in EVERY spelling, the lower-case one included, rather than
+/// with the allow-list's generic "invalid relationship", and writes nothing.
+/// The shared static check (`check_link_request`, which `batch_link_epistemic`
+/// runs per row) answers the same text, and it reads no database or login
+/// fact, so the superuser-scoped server here refuses it as the app role
+/// would. CONTROL: `corroborates`, in either spelling, still passes the check
+/// and is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn corroborated_is_refused_by_name_and_code(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let source = seed_claim(&pool, "a corroborated source", 0.5).await;
+    let target = seed_claim(&pool, "a corroborated target", 0.5).await;
+
+    for relationship in ["CORROBORATED", "Corroborated", "corroborated"] {
+        let err = do_link_epistemic(
+            &server,
+            &viewer,
+            LinkEpistemicParams {
+                source_claim_id: source.to_string(),
+                target_claim_id: target.to_string(),
+                relationship: relationship.to_string(),
+                properties: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("CORROBORATED is written only by the re-assertion acts");
+        assert_eq!(
+            err.message,
+            epigraph_db::CORROBORATED_ACT_ONLY_REFUSAL,
+            "{relationship}: the coded act-only refusal"
+        );
+        assert_eq!(
+            edge_count(&pool, source, target, relationship).await,
+            0,
+            "{relationship}: nothing written"
+        );
+        let batch_err = epigraph_mcp::tools::link_epistemic::check_link_request(
+            &source.to_string(),
+            &target.to_string(),
+            relationship,
+            None,
+        )
+        .expect_err("the batch's per-row check refuses it too");
+        assert_eq!(
+            batch_err.message,
+            epigraph_db::CORROBORATED_ACT_ONLY_REFUSAL,
+            "{relationship}"
+        );
+    }
+    for relationship in ["corroborates", "CORROBORATES"] {
+        epigraph_mcp::tools::link_epistemic::check_link_request(
+            &source.to_string(),
+            &target.to_string(),
+            relationship,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("CONTROL: {relationship} passes the check: {}", e.message));
+    }
+    do_link_epistemic(
+        &server,
+        &viewer,
+        LinkEpistemicParams {
+            source_claim_id: source.to_string(),
+            target_claim_id: target.to_string(),
+            relationship: "corroborates".to_string(),
+            properties: None,
+        },
+        None,
+    )
+    .await
+    .expect("CONTROL: corroborates is written");
+    // A symmetric relationship may be stored in either orientation.
+    assert_eq!(
+        edge_count(&pool, source, target, "corroborates").await
+            + edge_count(&pool, target, source, "corroborates").await,
+        1,
+        "CONTROL: one corroborates edge"
+    );
+}
+
 // ── validation: self-loop ───────────────────────────────────────────────────
 
 #[sqlx::test(migrations = "../../migrations")]
