@@ -22,14 +22,18 @@
 //! admin of the specific target group.
 
 use crate::errors::ApiError;
-use crate::middleware::bearer::{RequireScopeGroupsAdmin, RequireScopeGroupsWrite};
+use crate::middleware::bearer::{
+    RequireScopeGroupsAdmin, RequireScopeGroupsAuthority, RequireScopeGroupsWrite,
+};
 use crate::state::AppState;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
     Json,
 };
-use epigraph_db::{GroupKeyEpochRepository, GroupMembershipRepository, GroupRepository};
+use epigraph_db::{
+    GroupKeyEpochRepository, GroupMembershipRepository, GroupRepository, TeamAuthorityOutcome,
+};
 // Key rotation is client-side work with a server-side bookkeeping half. The
 // client half ships: the `epigraph-group` binary mints the next epoch's key and
 // re-wraps it for each member. PR-20 adds the server half below — `rotate_key`
@@ -605,6 +609,79 @@ fn removal_db_error(e: epigraph_db::DbError, context: &str) -> ApiError {
     }
     ApiError::DatabaseError {
         message: format!("{context}: {e}"),
+    }
+}
+
+/// The team-scoped authority answer (migration 431): exactly the host
+/// resolver's `GroupAuthority` shape. No other field, so the shape is pinned
+/// by `tests/group_authority_route.rs`.
+#[derive(Debug, Serialize)]
+pub struct GroupAuthorityResponse {
+    /// The agent holds a live `writer` or `admin` role in the group.
+    pub writer: bool,
+    /// The agent holds a live `admin` role in the group.
+    pub admin: bool,
+    /// The agent's live human operator, for a member only; `null` otherwise.
+    pub live_operator: Option<Uuid>,
+}
+
+/// `GET /api/v1/groups/:id/authority/:agent_id`: is `agent_id` a live writer
+/// or admin of group `:id`, and who is its live operator? The host resolver's
+/// item-author check asks this once per item writer.
+///
+/// Requires `groups:authority`, then the database decides: migration 431's
+/// `epigraph_team_authority` answers only a principal on its maintenance-only
+/// reader registry or a live admin of the group, on the caller's own stamped
+/// transaction. Anyone else (a member, a non-member, a `claims:admin` holder)
+/// gets 403 with a body that names neither id. Group existence is not checked
+/// first, so the route is not a group-existence oracle either: an unknown
+/// group or agent answers `writer: false` to an admitted caller.
+///
+/// Every call, refusal included, writes one audit row on the transaction, so
+/// the transaction is committed on both outcomes. An elevated (read-only)
+/// request is refused by `write_as`: the audited read is a write.
+pub async fn get_group_authority(
+    RequireScopeGroupsAuthority(_auth): RequireScopeGroupsAuthority,
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    Path((group_id, agent_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<GroupAuthorityResponse>, ApiError> {
+    let mut tx = state
+        .write_as(&viewer, "groups::get_group_authority")
+        .await?;
+    let outcome = GroupMembershipRepository::team_authority_conn(&mut tx, group_id, agent_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                target: "tenancy.scoped_read",
+                error = %e,
+                handler = "groups::get_group_authority",
+                "the team authority read failed"
+            );
+            ApiError::DatabaseError {
+                message: "Failed to read the team authority".to_string(),
+            }
+        })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(
+            target: "tenancy.scoped_read",
+            error = %e,
+            handler = "groups::get_group_authority",
+            "could not commit the team authority audit"
+        );
+        ApiError::DatabaseError {
+            message: "Failed to record the team authority read".to_string(),
+        }
+    })?;
+    match outcome {
+        TeamAuthorityOutcome::Answered(a) => Ok(Json(GroupAuthorityResponse {
+            writer: a.writer,
+            admin: a.admin,
+            live_operator: a.live_operator,
+        })),
+        TeamAuthorityOutcome::Refused => Err(ApiError::Forbidden {
+            reason: "the caller may not read this team's authority".to_string(),
+        }),
     }
 }
 

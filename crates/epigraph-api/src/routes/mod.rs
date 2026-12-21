@@ -836,6 +836,13 @@ pub fn create_router_with_extensions(
         // mandatory AuthContext with no further wiring.
         .route("/api/v1/groups", post(groups::create_group))
         .route("/api/v1/groups/:id", get(groups::get_group))
+        // Migration 431: the team-scoped authority read, `groups:authority`
+        // plus the database's own gate (a registered reader or a live admin
+        // of the group). Not exposed over MCP.
+        .route(
+            "/api/v1/groups/:id/authority/:agent_id",
+            get(groups::get_group_authority),
+        )
         .route("/api/v1/groups/:id/members", post(groups::add_member))
         .route(
             "/api/v1/groups/:id/members/:agent_id",

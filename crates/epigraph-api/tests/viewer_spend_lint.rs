@@ -1107,6 +1107,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "GroupRepository::get_by_id_conn",
         ],
     ),
+    // get_group_authority (migration 431): one definer call on the caller's
+    // write_as transaction; the definer's gate is the stamped principal (a
+    // registered reader or a live admin of the group), and it audits the call.
+    (
+        "groups.rs",
+        "get_group_authority",
+        &["GroupMembershipRepository::team_authority_conn"],
+    ),
     (
         "groups.rs",
         "remove_member",
