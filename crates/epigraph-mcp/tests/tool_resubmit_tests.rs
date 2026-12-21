@@ -181,9 +181,11 @@ async fn submit_claim_resubmit_creates_evidence_trace_via_edges() {
 /// `batch_submit_claims` runs `submit_claim` per entry, so a batch entry that
 /// repeats content the server's agent already asserted is a dedup hit: it
 /// adds one `CORROBORATED` edge, not a second `AUTHORED` (ownership spec P4).
-#[tokio::test]
-async fn batch_submit_claims_resubmit_adds_corroborated_not_authored() {
-    let pool = test_pool_or_skip!();
+///
+/// A fresh migrated database per run (`#[sqlx::test]`), so a missing database
+/// fails the test instead of skipping it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn batch_submit_claims_resubmit_adds_corroborated_not_authored(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
 
