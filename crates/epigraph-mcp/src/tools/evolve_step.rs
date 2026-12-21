@@ -398,6 +398,7 @@ async fn require_lineage_authority(
             viewer,
             workflow,
             "evolve_step",
+            epigraph_db::Control::Writer,
             &not_found,
         )
         .await?;
@@ -416,6 +417,7 @@ async fn require_lineage_authority(
             viewer,
             workflow,
             "evolve_step",
+            epigraph_db::Control::Writer,
             &not_found,
         )
         .await

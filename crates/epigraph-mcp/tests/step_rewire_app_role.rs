@@ -112,22 +112,41 @@ struct Legacy {
     steps: Vec<(Uuid, Uuid)>,
 }
 
-/// Record `server`'s own agent as the submitter of `wf`'s row, so the stdio
-/// lineage gate admits it through the submitter arm. A row with NO recorded
-/// submitter admits on stdio only a writer of its owner group (here the
-/// world group, which no application session writes), as over HTTP; what
-/// these tests pin is the database half, the world-owned chain edges.
+/// Make `server`'s own agent a writer of `wf`'s owner group, so the stdio
+/// lineage gate admits it through the owner-group arm (ownership P1: the
+/// recorded submitter grants nothing). The legacy row is owned by a sentinel
+/// group no session writes, so its first caller's personal group (which that
+/// caller administers) takes the ROW over, and a later caller is seated there
+/// as a writer. Only the `workflows` row moves: the phase, the steps and the
+/// chain edges stay world-owned, and those are what these tests pin.
 async fn submitted_by(pool: &PgPool, wf: &Legacy, server: &EpiGraphMcpFull) {
     let agent = server.server_agent_id().await.expect("the server's agent");
-    sqlx::query(
-        "UPDATE workflows SET metadata = metadata || jsonb_build_object('epigraph_submitted_by', \
-                $2::text) WHERE id = $1",
-    )
-    .bind(wf.id)
-    .bind(agent)
-    .execute(pool)
-    .await
-    .expect("record the submitter");
+    let world = fixture::world_group(pool).await;
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM workflows WHERE id = $1")
+        .bind(wf.id)
+        .fetch_one(pool)
+        .await
+        .expect("the row's owner group");
+    if owner == world || owner == Uuid::from_u128(0xdead) {
+        let group = personal_group_of(pool, agent).await;
+        sqlx::query("UPDATE workflows SET owner_group_id = $2 WHERE id = $1")
+            .bind(wf.id)
+            .bind(group)
+            .execute(pool)
+            .await
+            .expect("give the row to the caller's group");
+    } else {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, ''::bytea, 0, 'writer') \
+             ON CONFLICT (group_id, agent_id, epoch) DO UPDATE SET revoked_at = NULL",
+        )
+        .bind(owner)
+        .bind(agent)
+        .execute(pool)
+        .await
+        .expect("seat the caller in the row's group");
+    }
 }
 
 /// A LEGACY hierarchical workflow: its phase and its three steps are public
@@ -463,11 +482,13 @@ async fn an_append_to_a_plan_without_plan_index_is_left_unindexed(pool: PgPool) 
     );
 }
 
-/// `delete_step` on a step claim the stamped session may not write is
-/// REFUSED; it used to report `truth_value: 0.05` while the claim kept its
-/// value.
+/// `delete_step` retires the step's plan MEMBERSHIP, not the step claim: an
+/// admin of the plan's owner group (ownership P1) retires the `executes` edge
+/// of a world-owned step it may not write, and the claim keeps its truth value
+/// and stays current. (It used to soft-delete the claim, and on a claim the
+/// stamp could not write it changed nothing and reported success.)
 #[sqlx::test(migrations = "../../migrations")]
-async fn delete_step_on_a_claim_it_cannot_write_is_refused(pool: PgPool) {
+async fn delete_step_retires_the_membership_and_leaves_a_world_owned_claim(pool: PgPool) {
     let wf = legacy_workflow(&pool).await;
     let server = app_role_server(&pool).await;
     submitted_by(&pool, &wf, &server).await;
@@ -482,20 +503,31 @@ async fn delete_step_on_a_claim_it_cannot_write_is_refused(pool: PgPool) {
         },
         None,
     )
-    .await;
-    let truth: f64 = sqlx::query_scalar("SELECT truth_value FROM claims WHERE id = $1")
-        .bind(s1)
-        .fetch_one(&pool)
-        .await
-        .expect("truth");
+    .await
+    .expect("an admin of the plan's owner group retires the membership");
+    let retired = first_text(&r)["retired_edge_ids"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert_eq!(retired, 1, "the step's one executes edge is retired: {r:?}");
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'executes' AND (valid_to IS NULL OR valid_to > now())",
+    )
+    .bind(wf.id)
+    .bind(s1)
+    .fetch_one(&pool)
+    .await
+    .expect("live executes edges");
+    assert_eq!(live, 0, "the membership is retired");
+    let (truth, current): (f64, bool) =
+        sqlx::query_as("SELECT truth_value, is_current FROM claims WHERE id = $1")
+            .bind(s1)
+            .fetch_one(&pool)
+            .await
+            .expect("truth");
     assert!(
-        (truth - 0.99).abs() < 1e-9,
-        "the world-owned step keeps its truth value (result: {r:?})"
-    );
-    let e = r.expect_err("a soft delete that changed nothing is refused");
-    assert!(
-        e.message.contains("not changed") || e.message.contains("cannot"),
-        "the refusal says the step was not soft-deleted: {e:?}"
+        (truth - 0.99).abs() < 1e-9 && current,
+        "the world-owned step claim is untouched: truth {truth}, current {current}"
     );
 }
 

@@ -455,8 +455,8 @@ pub(crate) async fn admit_delegated_call(
 ///
 /// Read by [`request_viewer`] and by the agent-keyed ownership rules that
 /// still have a delegate arm (`tools::claims::delegate_arm_allows`: perspectives,
-/// edges, workflows), so they admit a delegated token on the same answer.
-/// Claim control has no actor arm (ownership P1).
+/// edges), so they admit a delegated token on the same answer. Claim and
+/// workflow control have no actor arm (ownership P1).
 ///
 /// # Errors
 /// An MCP internal error with a fixed message when the check cannot answer;
@@ -475,40 +475,6 @@ pub(crate) async fn live_delegation(
         }
     }
     read_delegation(server, delegator, principal).await
-}
-
-/// [`live_delegation`] for a caller that holds a transaction: the dispatch's
-/// answer when it has one (no read), else the same check made on `conn`
-/// (`AgentRepository::delegated_principal_conn`), never on the pool (backlog
-/// bdc96181: a workflow write asking it while its transaction holds one pool
-/// connection must not wait on the pool for a second). The check's own
-/// principal stamp is undone before it returns, so `conn` keeps the caller's
-/// stamp.
-///
-/// # Errors
-/// As [`live_delegation`].
-pub(crate) async fn live_delegation_on(
-    server: &EpiGraphMcpFull,
-    conn: &mut sqlx::PgConnection,
-    auth: Option<&epigraph_auth::AuthContext>,
-    principal: uuid::Uuid,
-) -> Result<Option<epigraph_db::DelegationLive>, McpError> {
-    let Some(delegator) = auth.and_then(|a| a.delegated_by) else {
-        return Ok(None);
-    };
-    if let Ok(a) = ADMITTED.try_with(|a| *a) {
-        if a.delegator == delegator && a.principal == principal {
-            return Ok(Some(a.live));
-        }
-    }
-    epigraph_db::AgentRepository::delegated_principal_conn(
-        conn,
-        server.run_tokens,
-        delegator,
-        principal,
-    )
-    .await
-    .map_err(|e| delegation_check_failed(principal, delegator, &e))
 }
 
 /// The one read: `AgentRepository::delegated_principal_pool` on this

@@ -323,7 +323,7 @@ async fn a_non_submitter_cannot_write_a_workflow_sourced_reference(pool: PgPool)
         .await
         .expect_err("a non-submitter is refused");
         assert!(
-            err.message.contains("submitter"),
+            err.message.contains("of the workflow's owner group"),
             "{rel}: refused by the workflow authority rule: {}",
             err.message
         );
@@ -446,7 +446,7 @@ async fn an_outsider_cannot_invoke_from_another_agents_step_claim(pool: PgPool) 
     )
     .await
     .expect_err("an outsider's invokes from another agent's step is refused");
-    assert!(err.message.contains("submitter"), "{}", err.message);
+    assert!(err.message.contains("of the workflow's owner group"), "{}", err.message);
     assert_eq!(in_force(&pool, s1, w2, "invokes").await, 0);
 
     let loose = seed_claim(&pool, "a claim no workflow executes", 0.5).await;
@@ -669,6 +669,9 @@ async fn executes_refuses_an_own_claim_that_is_not_a_step(pool: PgPool) {
         ("a level-2 paragraph", paragraph),
         ("a level-3 operation", operation),
     ] {
+        // Own = in a group the caller writes (ownership P1): the stdio
+        // agent's personal group, so only step-ness can refuse it.
+        common::own_by_stdio_agent(&pool, &server, target).await;
         let err = do_link_hierarchical(
             &server,
             &viewer,

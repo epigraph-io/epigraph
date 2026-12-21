@@ -73,6 +73,10 @@ const DIRECT_GATE_CALLS: &[(&str, usize)] = &[
     // `mark_duplicates_onto`'s link re-decision with the operator-link arms
     // they re-ran.
     ("tools/supersede.rs", 2),
+    // `flat_workflow_admin`: flat `deprecate_workflow` is a retirement, so it
+    // asks for an ADMIN of the workflow claim's owner group on the deprecation's
+    // own transaction, on every transport (ownership P1 for workflows).
+    ("tools/workflows.rs", 1),
 ];
 
 fn is_ident(c: Option<char>) -> bool {

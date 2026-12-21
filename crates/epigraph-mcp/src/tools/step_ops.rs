@@ -114,9 +114,11 @@ fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> McpError {
 }
 
 /// The caller's authority over the head of `canonical_name` (batch H-b, H3;
-/// see `tools::workflow_authority`). An unknown name is left to the executor,
+/// see `tools::workflow_authority`): `need` over its owner group (a writer
+/// for `add_step`, an admin for `delete_step`), or the audited admin arm. An unknown name is left to the executor,
 /// which reports it as not found. Returns the head and the grant, so an admin
 /// write can be audited on the same transaction once it has been made.
+#[allow(clippy::too_many_arguments)]
 async fn require_authority_over(
     server: &EpiGraphMcpFull,
     conn: &mut sqlx::PgConnection,
@@ -125,6 +127,7 @@ async fn require_authority_over(
     viewer: &epigraph_db::visibility::Viewer,
     canonical_name: &str,
     tool_name: &'static str,
+    need: epigraph_db::Control,
 ) -> Result<Option<(uuid::Uuid, crate::tools::workflow_authority::WorkflowGrant)>, McpError> {
     let Some(head) = epigraph_db::WorkflowRepository::head_by_canonical(&mut *conn, canonical_name)
         .await
@@ -145,7 +148,7 @@ async fn require_authority_over(
         ))
     };
     let grant = crate::tools::workflow_authority::require_workflow_authority(
-        server, conn, auth, caller, viewer, head, tool_name, &not_found,
+        server, conn, auth, caller, viewer, head, tool_name, need, &not_found,
     )
     .await?;
     Ok(Some((head, grant)))
@@ -190,6 +193,7 @@ pub async fn add_step(
         viewer,
         &params.canonical_name,
         "add_step",
+        epigraph_db::Control::Writer,
     )
     .await?;
     // The audited admin arm's act, which migration 414's plan membership
@@ -345,6 +349,7 @@ pub async fn delete_step(
         viewer,
         &params.canonical_name,
         "delete_step",
+        crate::tools::workflow_authority::DELETE_STEP_NEEDS,
     )
     .await?;
     let r = epigraph_ingest_executor::delete_step(

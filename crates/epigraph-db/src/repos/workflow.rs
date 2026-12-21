@@ -444,14 +444,15 @@ pub enum HierarchicalOutcomeRecord {
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReporterStanding {
-    /// The workflow's submitter, the submitter's operator, or an admin
+    /// A live writer (or admin) of the workflow's owner group, or an admin
     /// through the audited admin path: the rows keep the plan's tenancy and
-    /// count toward promotion.
+    /// count toward promotion. Since ownership P1 the team the plan belongs
+    /// to is who promotes it; the recorded submitter is no arm.
     Promoting,
-    /// Any other caller with authority over the workflow (an agent acting
-    /// for the submitter or its operator, a live writer of the owner group,
-    /// an undeclared stdio signer): the rows keep the plan's tenancy and do
-    /// NOT count toward promotion.
+    /// A caller with authority over the workflow whose reports keep the
+    /// plan's tenancy and do NOT count toward promotion. Neither transport
+    /// answers it since ownership P1 (every arm of the workflow-authority
+    /// rule promotes); the database still stamps it as written.
     PlanTenant,
     /// A reader with no authority over the workflow: the rows are owned by
     /// the reporter's own default write group, `visibility = 'group'`, and do
@@ -465,10 +466,9 @@ impl ReporterStanding {
     /// writes no default group, before any row is written. Kept here, below
     /// both front ends, so neither names the other's crate.
     pub const OUTSIDER_WITHOUT_GROUP: &'static str =
-        "you have no authority over this workflow (its submitter, the submitter's operator, an \
-         agent acting for either, a writer of its owner group, or an admin), so your report and \
-         its step rows are owned by your own group and readable only there; you write no such \
-         group (no live personal group). Nothing was written.";
+        "you have no authority over this workflow (a writer of its owner group, or an admin), so \
+         your report and its step rows are owned by your own group and readable only there; you \
+         write no such group (no live personal group). Nothing was written.";
 
     /// The rows are the reporter's, not the plan's (`reporter_owned`).
     #[must_use]

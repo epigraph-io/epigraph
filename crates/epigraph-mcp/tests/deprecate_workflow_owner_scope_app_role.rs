@@ -266,13 +266,12 @@ async fn an_admin_deprecates_another_groups_plan_through_the_audited_definer(poo
     );
 }
 
-/// A caller admitted by IDENTITY (here the recorded submitter) whose row now
-/// sits in a group it does not write, while the plan's claims stay in its own
-/// group, is refused whole: the row stays live AND every claim stays current.
-/// On the stamp before this change the row's UPDATE matched nothing, the
-/// claims were retired, and the tool committed and answered success.
+/// The recorded submitter whose row now sits in a group it does not
+/// administer, while the plan's claims stay in its own group, is refused
+/// whole: the row stays live AND every claim stays current. Since ownership P1
+/// the submitter holds no arm, so the gate refuses it before the row check.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_identity_arm_caller_that_does_not_write_the_rows_group_is_refused_whole(pool: PgPool) {
+async fn a_submitter_that_does_not_administer_the_rows_group_is_refused_whole(pool: PgPool) {
     let su = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let app = app_role_server(&pool).await;
     let (owner, owner_token, owner_viewer) = seed_caller(&pool, &["claims:write"]).await;
@@ -296,8 +295,11 @@ async fn an_identity_arm_caller_that_does_not_write_the_rows_group_is_refused_wh
             .await
             .expect_err("the row cannot be written, so nothing may be");
     assert!(
-        err.message.contains("was not deprecated") && err.message.contains("owner group"),
-        "refused by the row check: {}",
+        err.message
+            .contains(&format!("(owner group {other})"))
+            && err.message.contains("is not a live admin of the workflow's owner group")
+            && err.message.contains("Nothing was written"),
+        "refused by the owner-group admin gate: {}",
         err.message
     );
     assert!(!retired(&pool, wf).await, "row untouched");
@@ -319,7 +321,7 @@ async fn an_identity_arm_caller_that_does_not_write_the_rows_group_is_refused_wh
         .expect("move the row back");
     tools::workflows::deprecate_workflow(&app, &owner_viewer, params(wf), Some(&owner_token))
         .await
-        .expect("a writer of the row's group deprecates it");
+        .expect("an admin of the row's group deprecates it");
     assert!(retired(&pool, wf).await);
     for c in &claims {
         assert!(!is_current(&pool, *c).await, "claim {c} retired");

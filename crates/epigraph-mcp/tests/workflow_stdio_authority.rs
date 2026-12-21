@@ -454,16 +454,60 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
         "nothing written over HTTP"
     );
 
-    // CALIBRATION: the member is admitted by every tool but deprecate (run
-    // last, after the others), and each admitted write is recorded.
-    let outcomes = every_tool(&pool, &member_server, &member_viewer, name, "member", None).await;
+    // A WRITER of the group is refused the two retirements (ownership P1:
+    // delete_step and deprecate_workflow need an owner-group ADMIN), nothing
+    // written.
+    let outcomes = every_tool(&pool, &member_server, &member_viewer, name, "writer", None).await;
     for (tool, outcome) in &outcomes {
-        assert_eq!(outcome, &None, "stdio {tool} by the submitting member");
+        if matches!(*tool, "delete_step" | "deprecate_workflow") {
+            let message = outcome
+                .as_deref()
+                .unwrap_or_else(|| panic!("stdio {tool} admitted a plain writer"));
+            assert!(
+                message.contains("a live admin of the workflow's owner group"),
+                "stdio {tool}: refused by the admin gate: {message}"
+            );
+        }
+    }
+    // security_events is append-only: the calibration below reads only the
+    // rows written after this point.
+    let earlier: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM security_events WHERE event_type = 'workflows.caller_write'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the writer's caller writes");
+
+    // CALIBRATION: as an ADMIN of the group the member is admitted by every
+    // tool (deprecate runs last, after the others), and each admitted write is
+    // recorded.
+    let n = sqlx::query(
+        "UPDATE group_memberships SET role = 'admin' \
+          WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(g)
+    .bind(member)
+    .execute(&pool)
+    .await
+    .expect("promote the member")
+    .rows_affected();
+    assert_eq!(n, 1, "CALIBRATION: one live membership promoted");
+    let member_viewer = tools::viewer::request_viewer(&member_server, None)
+        .await
+        .expect("the admin's viewer");
+    // A fresh lineage in the same group: the writer's run above already
+    // revised the first one's step.
+    let fresh = "stdio-auth-private-admin";
+    ingest(&member_server, &member_viewer, fresh, Some(g)).await;
+    let outcomes = every_tool(&pool, &member_server, &member_viewer, fresh, "member", None).await;
+    for (tool, outcome) in &outcomes {
+        assert_eq!(outcome, &None, "stdio {tool} by the member, an admin of the group");
     }
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT details FROM security_events WHERE event_type = 'workflows.caller_write' \
-          ORDER BY created_at, id",
+            AND NOT (id = ANY($1)) ORDER BY created_at, id",
     )
+    .bind(&earlier)
     .fetch_all(&pool)
     .await
     .expect("caller writes");
@@ -483,7 +527,8 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
     for d in &rows {
         assert_eq!(d["acting_agent"], member.to_string(), "{d}");
         assert_eq!(d["transport"], "stdio", "{d}");
-        assert_eq!(d["arm"], "submitter", "{d}");
+        assert_eq!(d["arm"], "owner_group_writer", "{d}");
+        assert_eq!(d["control"], "admin", "{d}");
         assert!(d["client_id"].is_null() && d["token_jti"].is_null(), "{d}");
     }
 }
@@ -537,7 +582,7 @@ async fn a_stdio_non_submitter_cannot_mutate_a_public_lineage(pool: PgPool) {
             unreachable!()
         };
         assert!(
-            message.contains("submitter"),
+            message.contains("of the workflow's owner group"),
             "{tool}: refused by the submitter rule, not for another reason: {message}"
         );
     }
@@ -618,8 +663,8 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
     let outcomes = every_tool(&pool, &member_server, &viewer, name, "reader", None).await;
     for (tool, message) in all_refused(&outcomes) {
         assert!(
-            message.contains("does not write")
-                && message.contains("owner group")
+            message.contains("of the workflow's owner group")
+                && message.contains(&g.to_string())
                 && message.contains(&member.to_string()),
             "{tool}: refused by the group-write check: {message}"
         );
@@ -1043,7 +1088,7 @@ async fn a_stdio_server_with_a_host_keyed_identity_passes_the_declared_signer_ga
         );
     }
     for record in &records {
-        assert_eq!(record["arm"], "submitter", "{record}");
+        assert_eq!(record["arm"], "owner_group_writer", "{record}");
         assert_eq!(record["transport"], "stdio", "{record}");
         assert!(
             record["client_id"].is_null() && record["token_jti"].is_null(),

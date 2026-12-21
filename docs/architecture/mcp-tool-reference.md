@@ -377,27 +377,27 @@ to the same claim.
 
 **Submitter and authority.** The workflow records its submitter, the calling
 agent (your own OAuth agent over HTTP, where a caller with no authenticated
-principal cannot write; this server's own agent on stdio). Over HTTP only
-that submitter, its operator, an agent acting for it through a live operator
-link, a live writer of the workflow's owner group, or a `claims:admin` token
-whose client record still grants it `claims:admin` may later add or delete
-its steps or add a generation. The last is the audited admin path: the write
-is recorded as a `workflows.admin_write` security event naming the admin, and
+principal cannot write; this server's own agent on stdio). The submitter is
+provenance and grants nothing. On every transport the workflow's OWNER GROUP
+controls it: a live writer (or admin) of that group may later add steps or
+add a generation, and only a live ADMIN of it may delete a step or deprecate
+it, whoever submitted it. Being the submitter, its operator or an agent
+acting for either grants nothing. Over HTTP a `claims:admin` token whose
+client record still grants it `claims:admin` also passes: the audited admin
+path, recorded as a `workflows.admin_write` security event naming the admin;
 `claims:admin` in the token alone is refused.
 
 - A re-ingest never changes the recorded submitter. A re-ingest of a
   workflow you cannot read (a group plan outside your groups) returns no
   `workflow_id`; a new generation of a lineage you cannot read is refused
   without naming it.
-- Every write admitted over HTTP through the submitter, operator or
-  owner-group writer arm is recorded as a `workflows.caller_write` security
-  event naming the arm, the acting agent, the human it acted for, the
-  submitter, the tool, the workflow and the token. The rows themselves are
-  authored by the acting agent.
-- A lineage with no recorded submitter (created before batch H-b) admits over
-  HTTP only a live writer of its owner group or the audited `claims:admin`
-  path to add a generation to it or link a variant to it as parent, and the
-  new row records no submitter either.
+- Every write admitted through the owner-group arm is recorded as a
+  `workflows.caller_write` security event naming the arm
+  (`owner_group_writer`), the control held (`writer` or `admin`), the owner
+  group, the acting agent, the submitter, the tool, the workflow and the
+  token. The rows themselves are authored by the acting agent.
+- A lineage with no recorded submitter (created before batch H-b) follows
+  the same rule, and a new generation of it records no submitter either.
 
 **Generations.** A NEW generation of a `canonical_name` that already has rows
 is a generation of that lineage whether or not `parent_canonical_name` is
@@ -517,40 +517,33 @@ public workflow is public, owned by the workflow's group when you write it,
 else by your own group. The step row is scoped to this workflow, so a step
 text another workflow already uses does not conflict.
 
-**Authority (batch H-b).** A workflow created since batch H-b records its
-submitter (the calling agent: your own OAuth agent over HTTP, where a caller
-with no authenticated principal cannot write; this server's own agent on
-stdio).
+**Authority (ownership P1).** A workflow records its submitter (the calling
+agent: your own OAuth agent over HTTP, where a caller with no authenticated
+principal cannot write; this server's own agent on stdio). The submitter is
+provenance and grants nothing.
 
-- Over HTTP only that submitter, its operator, an agent acting for it
-  through a live operator link, a live writer of the workflow's owner group,
-  or a `claims:admin` token whose client record still grants it
-  `claims:admin` may change it. The last is the audited admin path: the write
-  is recorded as a `workflows.admin_write` security event naming the admin,
-  and `claims:admin` in the token alone is refused. Anyone else is refused
-  with nothing written, and the refusal names the workflow and its
-  submitter, except that a workflow you cannot read is answered exactly as
-  an unknown `canonical_name`.
-- Over stdio (no token) this server's own agent is checked against the
-  target workflow. It must read the workflow on its own stamp (a workflow it
-  cannot read is refused without being named) and, for a group workflow,
-  write that group. Then the recorded submitter, the submitter's operator,
-  an agent acting for the submitter or for the submitter's operator through
-  a live operator link, or a live writer of the workflow's owner group is
-  admitted; there is no admin path without a token. A workflow with no
-  recorded submitter is admitted on stdio only to a live writer of its owner
-  group (reading it is not enough). Each admitted stdio write is recorded as
-  a `workflows.caller_write` security event with transport `stdio` and no
-  token.
-- Every write admitted over HTTP through the submitter, operator or
-  owner-group writer arm is recorded as a `workflows.caller_write` security
-  event naming the arm, the acting agent, the human it acted for, the
-  submitter, the tool, the workflow and the token. The rows themselves are
-  authored by the acting agent.
-- A workflow with no recorded submitter (created before batch H-b) admits
-  over HTTP only a live writer of its owner group or the audited
-  `claims:admin` path to change it; anyone else is refused with nothing
-  written.
+- On every transport a live writer (or admin) of the workflow's OWNER GROUP
+  may add a step, whoever submitted it. Being the submitter, its operator or
+  an agent acting for either grants nothing. Anyone else is refused with
+  nothing written, and the refusal names the workflow and its owner group,
+  except that a workflow you cannot read is answered exactly as an unknown
+  `canonical_name`.
+- Over HTTP a `claims:admin` token whose client record still grants it
+  `claims:admin` also passes: the audited admin path, recorded as a
+  `workflows.admin_write` security event naming the admin; `claims:admin` in
+  the token alone is refused. There is no admin path without a token.
+- Over stdio (no token) this server's own agent is checked against the target workflow: it must read
+the workflow on its own stamp (a workflow it cannot read is refused without
+being named) and, for a group workflow, write that group; then the owner-group rule above
+  applies.
+- Every write admitted through the owner-group arm is recorded as a
+  `workflows.caller_write` security event naming the arm
+  (`owner_group_writer`), the control held (`writer` or `admin`), the owner
+  group, the acting agent, the submitter, the transport, the tool, the
+  workflow and the token (none on stdio). The rows themselves are authored
+  by the acting agent.
+- A workflow with no recorded submitter (created before batch H-b) follows
+  the same rule.
 
 **Authorship.** Every claim the call creates gets one AUTHORED edge
 (agent -> claim) from the acting agent, written in the same transaction; the
@@ -565,39 +558,29 @@ The served description carries the contract and a summary of the authority
 rules; the full rules, as the description stated them before the 2026-11-29
 staging trim (backlog 52ede4f1), follow verbatim.
 
-**Authority (batch H-b).** A workflow created since then records its
-submitter (the calling agent: your own OAuth agent over HTTP, where a caller
-with no authenticated principal cannot write; this server's own agent on
-stdio), and over HTTP only that submitter, its operator, an agent acting for
-it through a live operator link, a live writer of the workflow's owner
-group, or a claims:admin token whose client record still grants it
-claims:admin (the audited admin path: the write is recorded as a
+**Authority (ownership P1).** Deleting a step is a retirement: on every
+transport only a live ADMIN of the workflow's OWNER GROUP may do it, whoever
+submitted the workflow (a plain writer of the group is refused). The recorded
+submitter, its operator and an agent acting for either hold no authority.
+Over HTTP a claims:admin token whose client record still grants it
+claims:admin also passes the gate (the audited admin path: recorded as a
 workflows.admin_write security event naming the admin; claims:admin in the
-token alone is refused) may change it; anyone else is refused with nothing
-written, and the refusal names the workflow and its submitter, except that a
-workflow you cannot read is answered exactly as an unknown canonical_name.
+token alone is refused). Anyone else is refused with nothing written, and the
+refusal names the workflow and its owner group, except that a workflow you
+cannot read is answered exactly as an unknown canonical_name. The database
+re-checks the same rule (`epigraph_retire_plan_members`, migration 435): a
+session that is no admin of the owner group is refused there too.
 
-**Over stdio.** Over stdio (no token) this server's own agent is checked
-against the target workflow: it must read the workflow on its own stamp (a
-workflow it cannot read is refused without being named) and, for a group
-workflow, write that group; then the recorded submitter, the submitter's
-operator, an agent acting for the submitter or for the submitter's operator
-through a live operator link, or a live writer of the workflow's owner group
-is admitted (no admin path without a token), while a workflow with no
-recorded submitter is admitted on stdio only to a live writer of its owner
-group (reading it is not enough); each admitted stdio write is recorded as a
-workflows.caller_write security event with transport stdio and no token.
+**Over stdio.** Over stdio (no token) this server's own agent is checked against the target workflow: it must read
+the workflow on its own stamp (a workflow it cannot read is refused without
+being named) and, for a group workflow, write that group; then the
+owner-group admin rule above applies (no admin path without a token).
 
-**Audit.** Every write admitted over HTTP through the submitter, operator or
-owner-group writer arm is recorded as a workflows.caller_write security
-event naming the arm, the acting agent, the human it acted for, the
-submitter, the tool, the workflow and the token (the rows themselves are
+**Audit.** Every write admitted through the owner-group arm is recorded as a
+workflows.caller_write security event naming the arm (owner_group_writer),
+the control held (admin), the owner group, the acting agent, the submitter,
+the transport, the tool, the workflow and the token (the rows themselves are
 authored by the acting agent).
-
-**No recorded submitter.** A workflow with no recorded submitter (created
-before then) admits over HTTP only a live writer of its owner group or the
-audited claims:admin path to change it, and anyone else is refused with
-nothing written.
 
 ## deprecate_workflow
 
@@ -606,26 +589,31 @@ description carries the contract and the HTTP authority rule; the stdio rule
 and the audit record, as the description stated them before the 2026-11-29
 staging trim (backlog 52ede4f1), follow verbatim.
 
-**Over stdio.** Over stdio (no token) this server's own agent is checked
-against the target workflow: it must read the workflow on its own stamp (a
-workflow it cannot read is refused without being named) and, for a group
-workflow, write that group; then the recorded submitter, the submitter's
-operator, an agent acting for the submitter or for the submitter's operator
-through a live operator link, or a live writer of the workflow's owner group
-is admitted (no admin path without a token), while a workflow with no
-recorded submitter is admitted on stdio only to a live writer of its owner
-group (reading it is not enough); each admitted stdio write is recorded as a
-workflows.caller_write security event with transport stdio and no token.
+**Authority (ownership P1).** Deprecating is a retirement. A hierarchical
+workflow is deprecated, on every transport, only by a live ADMIN of its
+OWNER GROUP, whoever submitted it, or over HTTP by the audited claims:admin
+path. A flat workflow (a claim labelled `workflow`) is deprecated only by a
+live ADMIN of that claim's owner group; a claim without the `workflow` label
+is refused (deprecate_workflow retires workflows only). The recorded
+submitter, its operator and an agent acting for either hold no authority.
+Every refusal writes nothing.
 
-**Audit.** Every write admitted over HTTP through the submitter, operator or
-owner-group writer arm is recorded as a workflows.caller_write security
-event naming the arm, the acting agent, the human it acted for, the
-submitter, the tool, the workflow and the token (the rows themselves are
-authored by the acting agent).
+**Over stdio.** Over stdio (no token) this server's own agent is checked against the target workflow: it must read
+the workflow on its own stamp (a workflow it cannot read is refused without
+being named) and, for a group workflow, write that group; then the
+owner-group admin rule above applies (no admin path without a token).
+
+**Audit.** Every hierarchical deprecation admitted through the owner-group
+arm is recorded as a workflows.caller_write security event naming the arm
+(owner_group_writer), the control held (admin), the owner group, the acting
+agent, the submitter, the transport, the tool, the workflow and the token
+(the rows themselves are authored by the acting agent).
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
-verbatim, history and mechanics included.
+verbatim, history and mechanics included. Its authority rules (the submitter,
+operator and delegate arms, and the writer arm for a retirement) are
+superseded by "Authority (ownership P1)" above.
 
 Deprecate a workflow (and, with cascade, its lineage), all-or-nothing. With
 cascade, a hierarchical lineage that has a generation you cannot read (private
@@ -688,16 +676,16 @@ group-private step outside your groups.
 
 **Where a report lives (backlog 1b2a760b).** Any caller that reads the plan
 may report, and the counters count every report, but where the report lives
-depends on the caller (backlog 1b2a760b): a report from the workflow's
-submitter, the submitter's operator, an agent acting for either through a
-live operator link, a live writer of the workflow's owner group, or an admin
-(a claims:admin token whose client record still grants it) is stored with
-the workflow's own visibility and follows it; a report from any other reader
-(its outcome_details and its step rows) is private to the caller's own group
-(its operator's group for an operated agent), readable only by that group's
-members, and a caller with no such group is refused with nothing written.
-Only reports from the submitter, its operator or an admin count toward
-evaluate_workflow_promotion / refresh_workflow_promotion.
+depends on the caller: a report from a live writer (or admin) of the
+workflow's owner group, or from an admin (a claims:admin token whose client
+record still grants it), is stored with the workflow's own visibility,
+follows it, and counts toward evaluate_workflow_promotion /
+refresh_workflow_promotion (ownership P1: the team the plan belongs to
+promotes it; the recorded submitter and its operator hold no standing). A
+report from any other reader (its outcome_details and its step rows) is
+private to the caller's own group (its operator's group for an operated
+agent), readable only by that group's members, does not count, and a caller
+with no such group is refused with nothing written.
 
 **Compatibility.** `report_workflow_outcome` is the compatibility entry point
 for callers that may have either `store_workflow` ids or legacy flat workflow
@@ -705,7 +693,10 @@ claim ids.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
-verbatim, history and mechanics included.
+verbatim, history and mechanics included. Its workflow authority rules (the
+submitter, operator and delegate arms) are superseded by ownership P1: the
+workflow's owner group controls it ("Submitter and authority" under
+ingest_workflow).
 
 Record an outcome for a hierarchical workflow run by workflows-table id.
 success=true means the workflow's goal was achieved (every gate and check
@@ -1313,7 +1304,10 @@ it changes order only, never the set.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
-verbatim, history and mechanics included.
+verbatim, history and mechanics included. Its workflow authority rules (the
+submitter, operator and delegate arms) are superseded by ownership P1: the
+workflow's owner group controls it ("Submitter and authority" under
+ingest_workflow).
 
 Create a generation-incremented hierarchical variant of an existing workflow.
 Looks up parent by canonical_name, finds its latest generation, and ingests
@@ -1428,7 +1422,10 @@ not see is null, exactly as a part that does not exist.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
-verbatim, history and mechanics included.
+verbatim, history and mechanics included. Its workflow authority rules (the
+submitter, operator and delegate arms) are superseded by ownership P1: the
+workflow's owner group controls it ("Submitter and authority" under
+ingest_workflow).
 
 Evolve a versioned step or operation by atomically creating a new claim that
 supersedes or revises an existing one. Use 'supersedes' for linear refinement;
@@ -1485,7 +1482,10 @@ naming it.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
-verbatim, history and mechanics included.
+verbatim, history and mechanics included. Its workflow authority rules (the
+submitter, operator and delegate arms) are superseded by ownership P1: the
+workflow's owner group controls it ("Submitter and authority" under
+ingest_workflow).
 
 Store a new workflow with ordered steps and prerequisites. Returns a
 workflow_id from the hierarchical `workflows` table — NOT a claim id, so
@@ -1756,7 +1756,10 @@ fallback. See docs/architecture/mcp-tool-overlaps.md.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
-verbatim, history and mechanics included.
+verbatim, history and mechanics included. Its workflow authority rules (the
+submitter, operator and delegate arms) are superseded by ownership P1: the
+workflow's owner group controls it ("Submitter and authority" under
+ingest_workflow).
 
 Create a cross-tier structural edge between two existing claims
 (decomposes_to, section_follows, or continues_argument), or a workflow

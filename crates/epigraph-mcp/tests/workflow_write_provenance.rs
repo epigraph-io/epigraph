@@ -2,30 +2,29 @@
 //! authenticated transport records, and the refusal of agents bound to the
 //! submitting human (operator rulings, 2026-10-13).
 //!
-//! # The rule is NOT widened
+//! # The rule
 //!
-//! Over HTTP a workflow with a recorded submitter stays mutable only by the
-//! submitter, the submitter's operator, a delegate of either (operator ruling
-//! R-183: a live-linked agent holding a LIVE delegated run token; pinned in
-//! `epigraph-api/tests/workflow_delegate_authority.rs`), a writer of its owner
-//! group, or the audited `claims:admin` arm. An agent bound to the submitting
-//! human — an allowlisted service client (the shape a host's shared credential
-//! takes) with its own token, or a live-linked agent WITHOUT a delegated run
-//! token — is refused, with nothing written: the operator ruled that the
-//! shared host credential must not gain edit rights over the human's
-//! workflows through the binding. (A live-linked agent is refused its HTTP
+//! A hierarchical workflow is mutable by a live writer of its OWNER GROUP
+//! (edits) or a live admin of it (`delete_step`, `deprecate_workflow`), or by
+//! the audited `claims:admin` arm, whoever submitted it (ownership P1). The
+//! recorded submitter is provenance and grants nothing; nor does being the
+//! submitter's operator, a delegate of either, or an agent bound to the
+//! submitting human: an allowlisted service client (the shape a host's shared
+//! credential takes) with its own token, or a live-linked agent. Each is
+//! refused with nothing written. (A live-linked agent is refused its HTTP
 //! viewer before any tool runs; it is driven at the gate directly here, with
 //! a plain context, so the gate's own answer is pinned too.)
 //!
 //! # Provenance
 //!
-//! Every write admitted over the authenticated transport through the submitter
-//! or operator arm records one `workflows.caller_write` `security_events` row
-//! on the write's own transaction, naming the arm, the acting agent, the human
-//! it acted for (operator arm), the submitter, the tool, the workflow and the
-//! token; the admin arm keeps its `workflows.admin_write` row. Refusals write
-//! neither the workflow rows nor a provenance row, read back from the database.
-//! Who AUTHORED the claims a write creates is a graph edge, pinned in
+//! Every write admitted over the owner-group arm records one
+//! `workflows.caller_write` `security_events` row on the write's own
+//! transaction, naming the arm (`owner_group_writer`), the control the caller
+//! holds (`writer` or `admin`), the owner group, the acting agent, the
+//! submitter (provenance), the tool, the workflow and the token; `operator` is
+//! always null. The admin arm keeps its `workflows.admin_write` row. Refusals
+//! write neither the workflow rows nor a provenance row, read back from the
+//! database. Who AUTHORED the claims a write creates is a graph edge, pinned in
 //! `workflow_authored_edges.rs`.
 //!
 //! The decision and the record are Rust-side and data-driven, so the superuser
@@ -223,6 +222,29 @@ async fn workflow_submitted_by(
     wf
 }
 
+/// Seat `agent` in workflow `wf`'s owner group with `role` (`writer` or
+/// `admin`), on the harness; a second call changes the role. Returns the group.
+async fn seat(pool: &PgPool, wf: Uuid, agent: Uuid, role: &str) -> Uuid {
+    let group: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM workflows WHERE id = $1")
+        .bind(wf)
+        .fetch_one(pool)
+        .await
+        .expect("the workflow's owner group");
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3) \
+         ON CONFLICT (group_id, agent_id, epoch) \
+         DO UPDATE SET revoked_at = NULL, role = EXCLUDED.role",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seat the agent in the owner group");
+    group
+}
+
 async fn steps(pool: &PgPool, canonical: &str) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM edges e JOIN workflows w ON w.id = e.source_id \
@@ -363,18 +385,18 @@ async fn assert_refused(
     );
 }
 
-/// The operator ruling: on a workflow whose recorded submitter is the human
-/// H, agents bound to H are refused (allowlisted, through the real HTTP viewer;
-/// live-linked with a plain, undelegated context, at the gate), with nothing
-/// written, while H itself is admitted. (With a live delegated run token the
-/// live-linked agent is H's delegate, R-183.)
+/// On a workflow whose recorded submitter is the human H, agents bound to H
+/// are refused (allowlisted, through the real HTTP viewer; live-linked with a
+/// plain, undelegated context, at the gate), with nothing written, and so is H
+/// itself while it does not write the owner group: the submitter grants
+/// nothing. Once H is a writer of the owner group it is admitted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn agents_bound_to_the_submitting_human_are_refused(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let h = human(&pool, "h").await;
     let (allowlisted, client) = allowlisted_agent(&pool, h, "allowlisted").await;
     let linked = linked_agent(&pool, h, "linked").await;
-    workflow_submitted_by(&pool, &server, "wp-bound", h).await;
+    let wf = workflow_submitted_by(&pool, &server, "wp-bound", h).await;
 
     let a_auth = token(allowlisted, client);
     let a_viewer = http_viewer(&server, &a_auth).await;
@@ -384,7 +406,7 @@ async fn agents_bound_to_the_submitting_human_are_refused(pool: PgPool) {
         &a_viewer,
         &a_auth,
         "wp-bound",
-        "was submitted by agent",
+        "of the workflow's owner group",
     )
     .await;
     let l_auth = token(linked, Uuid::new_v4());
@@ -395,12 +417,26 @@ async fn agents_bound_to_the_submitting_human_are_refused(pool: PgPool) {
         &l_viewer,
         &l_auth,
         "wp-bound",
-        "was submitted by agent",
+        "of the workflow's owner group",
     )
     .await;
 
-    // CALIBRATION: the submitting human itself is admitted.
+    // The submitting human itself is refused: it does not write the owner
+    // group.
     let h_auth = token(h, Uuid::new_v4());
+    let h_viewer = http_viewer(&server, &h_auth).await;
+    assert_refused(
+        &pool,
+        &server,
+        &h_viewer,
+        &h_auth,
+        "wp-bound",
+        "is not a live writer (or admin) of the workflow's owner group",
+    )
+    .await;
+
+    // CALIBRATION: seated as a writer of the owner group, H is admitted.
+    seat(&pool, wf, h, "writer").await;
     let before = steps(&pool, "wp-bound").await;
     tools::step_ops::add_step(
         &server,
@@ -409,7 +445,7 @@ async fn agents_bound_to_the_submitting_human_are_refused(pool: PgPool) {
         Some(&h_auth),
     )
     .await
-    .expect("the submitter");
+    .expect("an owner-group writer");
     assert_eq!(steps(&pool, "wp-bound").await, before + 1);
 }
 
@@ -425,12 +461,14 @@ async fn a_live_linked_agent_still_gets_no_http_viewer(pool: PgPool) {
     assert!(err.message.contains("stdio-only"), "{}", err.message);
 }
 
-/// `add_step` by the submitting human: one provenance row, exact fields.
+/// `add_step` by a WRITER of the owner group (who is also the recorded
+/// submitter): one provenance row, exact fields, arm `owner_group_writer`.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_submitter_adds_a_step_with_provenance(pool: PgPool) {
+async fn an_owner_group_writer_adds_a_step_with_provenance(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let h = human(&pool, "h").await;
     let wf = workflow_submitted_by(&pool, &server, "wp-add", h).await;
+    let group = seat(&pool, wf, h, "writer").await;
     let auth = token(h, Uuid::new_v4());
     let res = tools::step_ops::add_step(
         &server,
@@ -439,7 +477,7 @@ async fn the_submitter_adds_a_step_with_provenance(pool: PgPool) {
         Some(&auth),
     )
     .await
-    .expect("the submitter adds a step");
+    .expect("an owner-group writer adds a step");
     let step = body(&res)["step_claim_id"]
         .as_str()
         .expect("step id")
@@ -454,18 +492,22 @@ async fn the_submitter_adds_a_step_with_provenance(pool: PgPool) {
         "add_step",
         wf,
         h,
-        "submitter",
+        "owner_group_writer",
         h,
         None,
         &auth,
     );
+    assert_eq!(rows[0].1["control"], "writer");
+    assert_eq!(rows[0].1["owner_group"], group.to_string());
     assert_eq!(rows[0].1["write"]["step_claim_id"], step.as_str());
 }
 
-/// The operator arm, and `delete_step`: the submitter is a linked agent S of
-/// H; H deletes a step. One row, arm `operator`, `operator` = H.
+/// `delete_step` is a retirement: the submitter is a linked agent S of H, and
+/// H, the submitter's operator, is refused; seated as a WRITER of the owner
+/// group it is still refused; as an ADMIN it deletes the step. One row, arm
+/// `owner_group_writer`, control `admin`, `operator` null, submitter S.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_operator_deletes_a_step_with_provenance(pool: PgPool) {
+async fn only_an_owner_group_admin_deletes_a_step_with_provenance(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let h = human(&pool, "h").await;
     let s = linked_agent(&pool, h, "submitter").await;
@@ -479,47 +521,73 @@ async fn the_operator_deletes_a_step_with_provenance(pool: PgPool) {
     .await
     .expect("a step lineage");
     let auth = token(h, Uuid::new_v4());
+    let delete = || DeleteStepParams {
+        canonical_name: "wp-delete".to_string(),
+        step_lineage_id: lineage.to_string(),
+    };
+    for (role, needs) in [
+        (None, "is not a live admin of the workflow's owner group"),
+        (Some("writer"), "is not a live admin of the workflow's owner group"),
+    ] {
+        if let Some(role) = role {
+            seat(&pool, wf, h, role).await;
+        }
+        let before = steps(&pool, "wp-delete").await;
+        let err = tools::step_ops::delete_step(
+            &server,
+            &http_viewer(&server, &auth).await,
+            delete(),
+            Some(&auth),
+        )
+        .await
+        .expect_err("refused");
+        assert!(err.message.contains(needs), "{role:?}: {}", err.message);
+        assert!(err.message.contains("Nothing was written"), "{}", err.message);
+        assert_eq!(steps(&pool, "wp-delete").await, before, "{role:?}: nothing deleted");
+        assert_eq!(provenance_total(&pool).await, 0, "{role:?}: no provenance row");
+    }
+    let group = seat(&pool, wf, h, "admin").await;
     let res = tools::step_ops::delete_step(
         &server,
         &http_viewer(&server, &auth).await,
-        DeleteStepParams {
-            canonical_name: "wp-delete".to_string(),
-            step_lineage_id: lineage.to_string(),
-        },
+        delete(),
         Some(&auth),
     )
     .await
-    .expect("the submitter's operator deletes a step");
+    .expect("an owner-group admin deletes a step");
     let step = body(&res)["step_claim_id"]
         .as_str()
         .expect("step id")
         .to_string();
     let rows = provenance(&pool, wf).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
-    // The session that wrote the soft delete is the acting operator's own
-    // stamp (workflow writes are made as the caller).
+    // The session that wrote the soft delete is the acting admin's own stamp
+    // (workflow writes are made as the caller).
     assert_provenance(
         &rows[0],
         h,
         "delete_step",
         wf,
         s,
-        "operator",
+        "owner_group_writer",
         h,
-        Some(h),
+        None,
         &auth,
     );
+    assert_eq!(rows[0].1["control"], "admin");
+    assert_eq!(rows[0].1["owner_group"], group.to_string());
     assert_eq!(rows[0].1["write"]["step_lineage_id"], lineage.to_string());
     assert_eq!(rows[0].1["write"]["step_claim_id"], step.as_str());
 }
 
-/// A NEW GENERATION by the submitter: the new row inherits the submitter, and
-/// the authority exercised over the lineage head is recorded.
+/// A NEW GENERATION by a writer of the head's owner group: the authority
+/// exercised over the lineage head is recorded.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_submitter_adds_a_generation_with_provenance(pool: PgPool) {
+async fn an_owner_group_writer_adds_a_generation_with_provenance(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let h = human(&pool, "h").await;
     let gen0 = workflow_submitted_by(&pool, &server, "wp-gen", h).await;
+    seat(&pool, gen0, h, "writer").await;
     assert_eq!(generations(&pool, "wp-gen").await, 1, "calibration");
     let auth = token(h, Uuid::new_v4());
     tools::workflow_ingest::improve_workflow_hierarchy(
@@ -532,7 +600,7 @@ async fn the_submitter_adds_a_generation_with_provenance(pool: PgPool) {
         Some(&auth),
     )
     .await
-    .expect("the submitter adds a generation");
+    .expect("an owner-group writer adds a generation");
     assert_eq!(generations(&pool, "wp-gen").await, 2);
     let gen1: Uuid = sqlx::query_scalar(
         "SELECT id FROM workflows WHERE canonical_name = 'wp-gen' AND generation = 1",
@@ -543,45 +611,76 @@ async fn the_submitter_adds_a_generation_with_provenance(pool: PgPool) {
     let rows = provenance(&pool, gen0).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].1["action"], "workflow_ingest");
-    assert_eq!(rows[0].1["arm"], "submitter");
+    assert_eq!(rows[0].1["arm"], "owner_group_writer");
+    assert_eq!(rows[0].1["control"], "writer");
     assert_eq!(rows[0].1["acting_agent"], h.to_string());
     assert_eq!(rows[0].1["write"]["created_workflow_id"], gen1.to_string());
 }
 
-/// `deprecate_workflow` by the submitter: one row per deprecated target.
+/// `deprecate_workflow` is a retirement: a WRITER of the owner group (also the
+/// recorded submitter) is refused with nothing written; an ADMIN deprecates,
+/// one row per deprecated target.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_submitter_deprecates_with_provenance(pool: PgPool) {
+async fn only_an_owner_group_admin_deprecates_with_provenance(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let h = human(&pool, "h").await;
     let wf = workflow_submitted_by(&pool, &server, "wp-deprecate", h).await;
     let auth = token(h, Uuid::new_v4());
-    tools::workflows::deprecate_workflow(
+    let deprecate = || DeprecateWorkflowParams {
+        workflow_id: wf.to_string(),
+        reason: "obsolete".into(),
+        cascade: Some(false),
+    };
+    seat(&pool, wf, h, "writer").await;
+    let err = tools::workflows::deprecate_workflow(
         &server,
         &http_viewer(&server, &auth).await,
-        DeprecateWorkflowParams {
-            workflow_id: wf.to_string(),
-            reason: "obsolete".into(),
-            cascade: Some(false),
-        },
+        deprecate(),
         Some(&auth),
     )
     .await
-    .expect("the submitter deprecates");
+    .expect_err("a writer is refused the retirement");
+    assert!(
+        err.message.contains("is not a live admin of the workflow's owner group"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("Nothing was written"), "{}", err.message);
+    assert_eq!(provenance_total(&pool).await, 0, "no provenance row");
+    let deprecated: bool =
+        sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
+            .bind(wf)
+            .fetch_one(&pool)
+            .await
+            .expect("read the workflow");
+    assert!(!deprecated, "the writer's refusal deprecated nothing");
+
+    seat(&pool, wf, h, "admin").await;
+    tools::workflows::deprecate_workflow(
+        &server,
+        &http_viewer(&server, &auth).await,
+        deprecate(),
+        Some(&auth),
+    )
+    .await
+    .expect("an owner-group admin deprecates");
     let rows = provenance(&pool, wf).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].1["action"], "deprecate_workflow");
-    assert_eq!(rows[0].1["arm"], "submitter");
+    assert_eq!(rows[0].1["arm"], "owner_group_writer");
+    assert_eq!(rows[0].1["control"], "admin");
     assert_eq!(rows[0].1["acting_agent"], h.to_string());
 }
 
-/// A workflow with NO recorded submitter stays platform corpus: a bound agent
-/// is refused there with "no recorded submitter".
+/// A workflow with NO recorded submitter is governed by its owner group like
+/// any other: an agent that does not write the group is refused, nothing
+/// written; seated as a writer it is admitted.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_legacy_workflow_stays_admin_only(pool: PgPool) {
+async fn a_workflow_without_a_submitter_is_governed_by_its_owner_group(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let h = human(&pool, "h").await;
     let (agent, client) = allowlisted_agent(&pool, h, "a").await;
-    workflow_submitted_by(&pool, &server, "wp-legacy", h).await;
+    let wf = workflow_submitted_by(&pool, &server, "wp-legacy", h).await;
     sqlx::query(
         "UPDATE workflows SET metadata = metadata - 'epigraph_submitted_by' \
           WHERE canonical_name = 'wp-legacy'",
@@ -597,15 +696,29 @@ async fn a_legacy_workflow_stays_admin_only(pool: PgPool) {
         &viewer,
         &auth,
         "wp-legacy",
-        "no recorded submitter",
+        "is not a live writer (or admin) of the workflow's owner group",
     )
     .await;
+
+    // CALIBRATION: seated as a writer, the same caller is admitted.
+    seat(&pool, wf, agent, "writer").await;
+    let before = steps(&pool, "wp-legacy").await;
+    tools::step_ops::add_step(
+        &server,
+        &http_viewer(&server, &auth).await,
+        add("wp-legacy", "a writer's step"),
+        Some(&auth),
+    )
+    .await
+    .expect("an owner-group writer of a workflow with no submitter");
+    assert_eq!(steps(&pool, "wp-legacy").await, before + 1);
 }
 
-/// stdio is gated and recorded (backlog 222289f3): a stdio caller that is not
-/// the submitter is refused with no row; the stdio agent's own workflow admits
-/// it, and the write records one `workflows.caller_write` row naming the
-/// acting agent, with `transport = "stdio"` and no token.
+/// stdio is gated and recorded (backlog 222289f3): a stdio caller that does
+/// not write the owner group is refused with no row, even on a workflow it is
+/// the recorded submitter of; seated as a writer it is admitted, and the write
+/// records one `workflows.caller_write` row naming the acting agent, with
+/// `transport = "stdio"` and no token.
 #[sqlx::test(migrations = "../../migrations")]
 async fn stdio_writes_are_gated_and_record_provenance(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -624,14 +737,31 @@ async fn stdio_writes_are_gated_and_record_provenance(pool: PgPool) {
 
     let wf = workflow_submitted_by(&pool, &server, "wp-stdio-own", pinned).await;
     let before = steps(&pool, "wp-stdio-own").await;
+    let err = tools::step_ops::add_step(&server, &viewer, add("wp-stdio-own", "a stdio step"), None)
+        .await
+        .expect_err("the stdio submitter that does not write the owner group is refused");
+    assert!(
+        err.message.contains("is not a live writer (or admin) of the workflow's owner group"),
+        "{}",
+        err.message
+    );
+    assert_eq!(steps(&pool, "wp-stdio-own").await, before, "nothing written");
+    assert_eq!(provenance_total(&pool).await, 0);
+
+    seat(&pool, wf, pinned, "writer").await;
+    let viewer = tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer, now a writer of the owner group");
     tools::step_ops::add_step(&server, &viewer, add("wp-stdio-own", "a stdio step"), None)
         .await
-        .expect("the stdio submitter is admitted");
+        .expect("the stdio owner-group writer is admitted");
     assert_eq!(steps(&pool, "wp-stdio-own").await, before + 1);
     let rows = provenance(&pool, wf).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let d = &rows[0].1;
-    assert_eq!(d["arm"], "submitter", "{d}");
+    assert_eq!(d["arm"], "owner_group_writer", "{d}");
+    assert_eq!(d["control"], "writer", "{d}");
+    assert!(d["operator"].is_null(), "{d}");
     assert_eq!(d["transport"], "stdio", "{d}");
     assert_eq!(d["acting_agent"], pinned.to_string(), "{d}");
     assert!(d["client_id"].is_null() && d["token_jti"].is_null(), "{d}");
@@ -643,7 +773,7 @@ async fn stdio_writes_are_gated_and_record_provenance(pool: PgPool) {
 }
 
 /// Row security admits the provenance INSERT on the system-stamped
-/// transaction: the submitter's `add_step` on a server whose every connection
+/// transaction: an owner-group writer's `add_step` on a server whose every connection
 /// is the APPLICATION ROLE (a superuser pool bypasses `security_events_append`
 /// and would prove nothing).
 #[sqlx::test(migrations = "../../migrations")]
@@ -660,6 +790,7 @@ async fn the_provenance_row_is_admitted_on_the_application_role(pool: PgPool) {
     let seed_server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let h = human(&pool, "h").await;
     let wf = workflow_submitted_by(&pool, &seed_server, "wp-app-role", h).await;
+    seat(&pool, wf, h, "writer").await;
 
     let url = fixture::database_url_for(&pool).await;
     let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
@@ -685,6 +816,6 @@ async fn the_provenance_row_is_admitted_on_the_application_role(pool: PgPool) {
     assert_eq!(steps(&pool, "wp-app-role").await, before + 1);
     let rows = provenance(&pool, wf).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].1["arm"], "submitter");
+    assert_eq!(rows[0].1["arm"], "owner_group_writer");
     assert_eq!(rows[0].1["acting_agent"], h.to_string());
 }
