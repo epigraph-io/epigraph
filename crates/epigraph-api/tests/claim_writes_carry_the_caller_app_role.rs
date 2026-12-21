@@ -30,9 +30,11 @@ use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use epigraph_api::errors::ApiError;
-use epigraph_api::middleware::bearer::{AuthContext, RequireScopeAdmin, ViewerExtractor};
+use epigraph_api::middleware::bearer::{
+    AuthContext, RequireScopeAdmin, RequireScopeWrite, ViewerExtractor,
+};
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::conventions::forget_convention;
+use epigraph_api::routes::conventions::{forget_convention, share_skill, ShareSkillRequest};
 use epigraph_api::routes::crud::{
     assign_unthemed, reassign_claim, AssignUnthemedRequest, ReassignClaimRequest,
 };
@@ -444,4 +446,43 @@ async fn a_non_writers_forget_leaves_a_public_conventions_truth(pool: PgPool) {
             "{role}: the unchanged truth: {out}"
         );
     }
+}
+
+// ─────────────────────── POST /api/v1/skills/share: NOT stamped ──────────────
+
+/// KNOWN REMAINING, pinned so a change is visible: `share_skill` still inserts
+/// its copy on the unstamped pool, as the system agent, into that agent's
+/// group. On the application role the database refuses it and no claim is
+/// written, so this path is broken there but cannot rewrite anyone's claim.
+/// (`writer_owned_edges_http.rs` is the control: the same call succeeds where
+/// the raw pool is privileged.)
+/// Which principal authors a shared copy, and which group owns it, is not
+/// ruled. Convert this test when it is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_skill_is_refused_on_the_application_role(pool: PgPool) {
+    let (w, g) = fixture::seed_agent_with_group(&pool, "own16-writer").await;
+    let workflow = public_claim(&pool, w, g, "own16 shared workflow").await;
+    let claims = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM claims")
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+    };
+    let before = claims().await;
+    let e = share_skill(
+        RequireScopeWrite(auth(w)),
+        viewer(&pool, w).await,
+        State(app_state(&pool).await),
+        Json(ShareSkillRequest {
+            workflow_id: workflow,
+        }),
+    )
+    .await
+    .expect_err(
+        "share_skill now succeeds on the application role: if its writes are stamped, assert \
+         the copy's author and owner here",
+    );
+    let (status, body) = rendered(e).await;
+    assert_eq!(status, 500, "the database's refusal, not a gate's: {body}");
+    assert_eq!(claims().await, before, "no claim is written");
 }
