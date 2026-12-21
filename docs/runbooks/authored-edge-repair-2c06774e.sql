@@ -33,8 +33,13 @@
 --      It lists every candidate edge (cause, resolution, the claim it would be
 --      restored to), raises NOTICEs with the counts by cause and resolution,
 --      and prints the CENSUS FINGERPRINT (an md5 over every listed row's edge
---      id, planned target, planned action and author match; the report-only
---      rows, `own_claim` and `author_mismatch` included, are in it). A NOTICE
+--      id, planned target, planned action, author match and reported
+--      candidates; the report-only rows, `own_claim` and `author_mismatch`
+--      included, are in it). On an `author_mismatch` or `ambiguous` row it
+--      also lists `candidate_ids`, every candidate original the walk found,
+--      with `candidate_authors` in the same order, so each row can be decided
+--      without re-walking the graph. They are report-only: they never feed
+--      `original_id` and never make a row applicable. A NOTICE
 --      counts the `own_claim` and `author_mismatch` rows, which need a
 --      per-row operator decision. The dry run refuses (XX000) if a row it
 --      would repair does not move a credit from a claim its source did not
@@ -375,6 +380,13 @@ staged AS (
                        FROM cands c WHERE c.edge_id = m.edge_id AND p.n_all > 0),
                     'unknown') AS cause,
            ch.hops, ch.original_id, ch.author_match,
+           -- Every candidate the walk found and its author, in candidate-id
+           -- order: reported on the rows an operator decides by hand, never
+           -- an input to the resolution or to `original_id`.
+           (SELECT array_agg(c.node ORDER BY c.node)
+              FROM cands c WHERE c.edge_id = m.edge_id) AS candidate_ids,
+           (SELECT array_agg(c.node_author ORDER BY c.node)
+              FROM cands c WHERE c.edge_id = m.edge_id) AS candidate_authors,
            CASE
                -- The edge already sits on a claim its source wrote: retiring
                -- it would strip true authorship (a supersede that carried A's
@@ -451,7 +463,11 @@ target_newer AS (
                                       ELSE 'retire_only' END
                WHEN 'reserved' THEN 'reserved_marker'
                ELSE s.stage
-           END AS resolution
+           END AS resolution,
+           CASE WHEN s.stage IN ('author_mismatch', 'ambiguous') THEN s.candidate_ids END
+               AS candidate_ids,
+           CASE WHEN s.stage IN ('author_mismatch', 'ambiguous') THEN s.candidate_authors END
+               AS candidate_authors
       FROM staged s
       LEFT JOIN restorer r ON r.source_id = s.source_id AND r.original_id = s.original_id
 ),
@@ -462,7 +478,9 @@ older_survivor AS (
            1 AS hops,
            CASE WHEN count(DISTINCT r.id) = 1 THEN min(r.id::text)::uuid END AS original_id,
            true AS author_match,
-           'report_only'::text AS resolution
+           'report_only'::text AS resolution,
+           NULL::uuid[] AS candidate_ids,
+           NULL::uuid[] AS candidate_authors
       FROM base b
       JOIN LATERAL (
           SELECT r.id,
@@ -498,6 +516,8 @@ SELECT o.*, 'pending'::text AS state FROM older_survivor o;
 -- Rows an earlier apply batch repaired: their moved edge is retired, so the
 -- census above no longer sees them; the backup table does.
 INSERT INTO authored_repair_census
+       (edge_id, source_id, moved_target_id, edge_created_at, signed, arm, cause, hops,
+        original_id, author_match, resolution, state)
 SELECT k.edge_id, k.source_id, k.moved_target_id, k.edge_created_at, k.signed,
        k.arm, k.cause, k.hops, k.original_id, k.author_match, k.resolution, 'done'
   FROM authored_repair_prior k
@@ -536,7 +556,9 @@ BEGIN
 
     SELECT COALESCE(md5(string_agg(c.edge_id::text || ':' || COALESCE(c.original_id::text, '-')
                                    || ':' || c.resolution
-                                   || ':' || COALESCE(c.author_match::text, '-'),
+                                   || ':' || COALESCE(c.author_match::text, '-')
+                                   || ':' || COALESCE(array_to_string(c.candidate_ids, '|', '-'), '-')
+                                   || ':' || COALESCE(array_to_string(c.candidate_authors, '|', '-'), '-'),
                                    ',' ORDER BY c.edge_id)), md5(''))
       INTO v_fp FROM authored_repair_census c;
 
@@ -780,10 +802,13 @@ END $$;
 
 -- 3. The list (one row per census edge), with the fingerprint.
 SELECT c.edge_id, c.source_id, c.moved_target_id, c.edge_created_at, c.signed, c.arm,
-       c.cause, c.hops, c.original_id, c.author_match, c.resolution, c.state,
+       c.cause, c.hops, c.original_id, c.author_match, c.resolution,
+       c.candidate_ids, c.candidate_authors, c.state,
        (SELECT COALESCE(md5(string_agg(x.edge_id::text || ':' || COALESCE(x.original_id::text, '-')
                                        || ':' || x.resolution
-                                       || ':' || COALESCE(x.author_match::text, '-'),
+                                       || ':' || COALESCE(x.author_match::text, '-')
+                                       || ':' || COALESCE(array_to_string(x.candidate_ids, '|', '-'), '-')
+                                       || ':' || COALESCE(array_to_string(x.candidate_authors, '|', '-'), '-'),
                                        ',' ORDER BY x.edge_id)), md5(''))
           FROM authored_repair_census x) AS census_fingerprint
   FROM authored_repair_census c

@@ -231,6 +231,10 @@ struct Listed {
     cause: String,
     resolution: String,
     original: Option<Uuid>,
+    /// The reported candidate originals and their authors, in candidate-id
+    /// order (`author_mismatch` and `ambiguous` rows only).
+    candidates: Option<Vec<Uuid>>,
+    candidate_authors: Option<Vec<Uuid>>,
     state: String,
 }
 
@@ -261,6 +265,8 @@ async fn run(
                         cause: r.get("cause"),
                         resolution: r.get("resolution"),
                         original: r.get("original_id"),
+                        candidates: r.get("candidate_ids"),
+                        candidate_authors: r.get("candidate_authors"),
                         state: r.get("state"),
                     },
                 );
@@ -311,8 +317,19 @@ fn listed(arm: &str, cause: &str, resolution: &str, original: Option<Uuid>) -> L
         cause: cause.into(),
         resolution: resolution.into(),
         original,
+        candidates: None,
+        candidate_authors: None,
         state: "pending".into(),
     }
+}
+
+/// `l` with its reported `(candidate, author)` pairs, in candidate-id order.
+fn with_candidates(mut l: Listed, pairs: &[(Uuid, Uuid)]) -> Listed {
+    let mut pairs = pairs.to_vec();
+    pairs.sort();
+    l.candidates = Some(pairs.iter().map(|p| p.0).collect());
+    l.candidate_authors = Some(pairs.iter().map(|p| p.1).collect());
+    l
 }
 
 /// The planted graph and the census the runbook must report for it.
@@ -470,7 +487,10 @@ async fn plant(pool: &PgPool) -> Fixture {
     move_edge(pool, e_amb, m2).await;
     expected.insert(
         e_amb,
-        listed("target_newer", "consolidate", "ambiguous", None),
+        with_candidates(
+            listed("target_newer", "consolidate", "ambiguous", None),
+            &[(s3, a), (s4, a)],
+        ),
     );
 
     // 6. Unknown: the target replaced nothing the graph names.
@@ -1234,8 +1254,9 @@ async fn edge_row(pool: &PgPool, id: Uuid) -> serde_json::Value {
 /// wrote (`own_claim`: a supersede carried A's edge from A's X onto A's own
 /// successor Y) is reported and never retired, so Y keeps its authorship; an
 /// edge whose sole candidate original another agent wrote (`author_mismatch`)
-/// is reported and never restored onto it. The author-matched restore beside
-/// them still restores.
+/// is reported and never restored onto it; both report rows list the
+/// candidates the walk found. The author-matched restore beside them still
+/// restores.
 #[sqlx::test(migrations = "../../migrations")]
 async fn own_claim_and_author_mismatch_rows_are_reported_and_never_applied(pool: PgPool) {
     let (a, _) = fixture::seed_agent_with_group(&pool, "authored-repair-oa").await;
@@ -1258,6 +1279,18 @@ async fn own_claim_and_author_mismatch_rows_are_reported_and_never_applied(pool:
     retire(&pool, x2).await;
     move_edge(&pool, e_mis, x3).await;
 
+    // ambiguous with no candidate by A: B's S1 and S2 merged into B's M,
+    // which took A's edge on S1.
+    let s1 = claim(&pool, b, &h(100), None, true, none.clone()).await;
+    let s2 = claim(&pool, b, &h(100), None, true, none.clone()).await;
+    let e_amb = authored(&pool, a, s1, &h(99)).await;
+    let m = claim(&pool, b, &h(20), None, true, none.clone()).await;
+    for s in [s1, s2] {
+        retire_into(&pool, s, m, none.clone()).await;
+        merge_kind(&pool, s).await;
+    }
+    move_edge(&pool, e_amb, m).await;
+
     // The control: A's X4, superseded by B's X5, which took A's edge.
     let x4 = claim(&pool, a, &h(100), None, true, none.clone()).await;
     let e_ctl = authored(&pool, a, x4, &h(99)).await;
@@ -1272,7 +1305,17 @@ async fn own_claim_and_author_mismatch_rows_are_reported_and_never_applied(pool:
         ),
         (
             e_mis,
-            listed("target_newer", "supersede", "author_mismatch", None),
+            with_candidates(
+                listed("target_newer", "supersede", "author_mismatch", None),
+                &[(x2, b)],
+            ),
+        ),
+        (
+            e_amb,
+            with_candidates(
+                listed("target_newer", "consolidate", "ambiguous", None),
+                &[(s1, b), (s2, b)],
+            ),
         ),
         (
             e_ctl,
@@ -1282,6 +1325,7 @@ async fn own_claim_and_author_mismatch_rows_are_reported_and_never_applied(pool:
     let before = edge_table(&pool).await;
     let own_before = edge_row(&pool, e_own).await;
     let mis_before = edge_row(&pool, e_mis).await;
+    let amb_before = edge_row(&pool, e_amb).await;
     let y_before = claim_row(&pool, y).await;
     let x3_before = claim_row(&pool, x3).await;
 
@@ -1332,6 +1376,13 @@ async fn own_claim_and_author_mismatch_rows_are_reported_and_never_applied(pool:
         "an author_mismatch edge is never retired"
     );
     assert_eq!(claim_row(&pool, x3).await, x3_before);
+
+    // ambiguous: its candidates are reported, nothing is applied.
+    assert_eq!(after[&e_amb], expected[&e_amb], "ambiguous stays pending");
+    assert_eq!(edge_row(&pool, e_amb).await, amb_before);
+    for s in [s1, s2] {
+        assert!(in_force_authored(&pool, a, s).await.is_empty());
+    }
     assert!(
         in_force_authored(&pool, a, x2).await.is_empty(),
         "A is never credited with B's claim"
@@ -1353,6 +1404,34 @@ async fn own_claim_and_author_mismatch_rows_are_reported_and_never_applied(pool:
     assert_eq!(again_fp.as_deref(), Some(fp.as_str()));
     assert_eq!(again[&e_own], expected[&e_own]);
     assert_eq!(again[&e_mis], expected[&e_mis]);
+    assert_eq!(again[&e_amb], expected[&e_amb]);
+
+    // The reported candidates are in the fingerprint: a third merge source
+    // changes only the ambiguous row's candidates, and the fingerprint.
+    let s3 = claim(&pool, b, &h(100), None, true, none.clone()).await;
+    retire_into(&pool, s3, m, none.clone()).await;
+    merge_kind(&pool, s3).await;
+    let (third, third_fp) = run(&pool, &[]).await.expect("dry run with a third source");
+    assert_eq!(
+        third[&e_amb],
+        with_candidates(
+            listed("target_newer", "consolidate", "ambiguous", None),
+            &[(s1, b), (s2, b), (s3, b)],
+        )
+    );
+    assert_ne!(
+        third_fp.as_deref(),
+        Some(fp.as_str()),
+        "a changed candidate set changes the fingerprint"
+    );
+}
+
+async fn merge_kind(pool: &PgPool, id: Uuid) {
+    sqlx::query("UPDATE claims SET retired_kind = 'merge' WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("retired_kind");
 }
 
 /// An `own_claim` edge is never retired, so it counts as the agent's
