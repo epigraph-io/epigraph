@@ -42,11 +42,21 @@
 -- 1. DEPLOY AND UNDO
 -- ===================================================================
 --
--- Order: migrate, then the binary. A pre-435 binary on a 435 database keeps
--- admitting a submitter-only caller in Rust and meets WFO07 / WFO05 at the
--- definer (nothing written); a 435 binary on a pre-435 database refuses those
--- callers in Rust first. Undo (roll the binary back first):
--- `docs/runbooks/435-undo.sql` re-states 414's and 364's bodies.
+-- PRECONDITION: the re-home of PUBLIC workflows owned by personal groups to
+-- their teams, by lineage (backlog ae0e49cb), runs BEFORE this migration or
+-- the matching binary deploys. Without it a lineage left in a personal group
+-- is controlled by that personal group alone once the submitter and operator
+-- arms are gone.
+--
+-- Order: migrate, then the binary. Only add_step (through
+-- `epigraph_add_plan_member`) and delete_step (through
+-- `epigraph_retire_plan_members`) reach these definers: a pre-435 binary on a
+-- 435 database meets WFO07 / WFO05 there for a submitter-only caller (nothing
+-- written), but still admits that caller to evolve_step, new generations and
+-- link_alternative, which no 435 definer guards; those depend on the binary.
+-- A 435 binary on a pre-435 database refuses those callers in Rust first.
+-- Undo (roll the binary back first): `docs/runbooks/435-undo.sql` re-states
+-- 414's and 364's bodies.
 --
 -- GUARD: re-state only over 414's `epigraph_add_plan_member` body and 364's
 -- `epigraph_retire_plan_members` body (by md5 of `prosrc`); a re-statement

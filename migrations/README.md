@@ -7158,8 +7158,12 @@ the commit that closes it. No block is open.
   a writer refused the retirement and an admin admitted; one md5-precondition test per re-body;
   the undo), with `workflow_add_plan_member_414.rs` and `workflow_retired_at_364.rs` re-pinned.
   Undo: `docs/runbooks/435-undo.sql` (roll the binary back FIRST; re-states 414's and 364's
-  bodies). **Deploy order:** migrate, then deploy the binary; either half alone refuses (never
-  admits) a submitter-only caller, nothing written.
+  bodies). **Precondition:** the re-home of public workflows owned by personal groups to their
+  teams, by lineage (backlog ae0e49cb), runs before this migration or its binary deploys.
+  **Deploy order:** migrate, then deploy the binary. Only add_step and delete_step reach these
+  definers, so a pre-435 binary on a 435 database refuses a submitter-only caller there (nothing
+  written) but still admits it to evolve_step, new generations and link_alternative until the
+  binary is deployed.
 
 ## `-- no-transaction` migrations
 
