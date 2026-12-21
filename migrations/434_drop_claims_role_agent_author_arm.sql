@@ -59,7 +59,13 @@
 -- (`a_group_writer_patches_a_claim_credited_to_a_gap_role_agent`,
 -- `the_attached_agent_itself_is_still_refused_rol01_in_its_gap`,
 -- `the_434_undo_restores_the_claims_row_arm`).
+--
+-- Lock: DROP TRIGGER takes ACCESS EXCLUSIVE on `claims` until COMMIT. The
+-- timeout makes a busy table fail this migration fast (re-run it) instead of
+-- queueing every claim read and write behind it.
 -- ===================================================================
+
+SET LOCAL lock_timeout = '3s';
 
 DO $$
 BEGIN

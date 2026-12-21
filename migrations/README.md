@@ -7157,7 +7157,9 @@ the commit that closes it. No block is open.
   `trigger | claims | claims_role_agent_author` line. Pinned by
   `epigraph-db/tests/role_attached_agents.rs` (another owner-group writer edits, relabels,
   retires and deletes a gap role agent's claim; the agent itself is still refused ROL01; the
-  undo). Undo: `docs/runbooks/434-undo.sql` (re-creates 166's trigger verbatim; run it before
+  undo). `DROP TRIGGER` holds an ACCESS EXCLUSIVE lock on `claims` until COMMIT; the file sets
+  `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). Undo:
+  `docs/runbooks/434-undo.sql` (re-creates 166's trigger verbatim; run it before
   `166-undo.sql`). **Deploy order:** migrate only; no binary depends on it.
 
 ## `-- no-transaction` migrations
