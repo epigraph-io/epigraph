@@ -33,7 +33,12 @@
 --      It lists every candidate edge (cause, resolution, the claim it would be
 --      restored to), raises NOTICEs with the counts by cause and resolution,
 --      and prints the CENSUS FINGERPRINT (an md5 over every listed row's edge
---      id, planned target and planned action).
+--      id, planned target, planned action and author match; the report-only
+--      rows, `own_claim` and `author_mismatch` included, are in it). A NOTICE
+--      counts the `own_claim` and `author_mismatch` rows, which need a
+--      per-row operator decision. The dry run refuses (XX000) if a row it
+--      would repair does not move a credit from a claim its source did not
+--      write onto one it did.
 --   2. Apply, one batch per run (default 500 edges, `authored_repair.batch`):
 --        PGOPTIONS='-c authored_repair.apply=on -c authored_repair.census=<fingerprint>' psql "$DSN" -v ON_ERROR_STOP=1 -f authored-edge-repair-2c06774e.sql
 --      The apply refuses (55000, nothing written) unless the fingerprint it
@@ -44,7 +49,10 @@
 --      every batch takes the SAME fingerprint. Re-run until the NOTICE says 0
 --      remaining.
 --   3. Dry run again: every repairable row reads `done`, and the in-force
---      census of moved edges is 0. The `unknown` rows remain, documented.
+--      census of repairable moved edges is 0. The report-only rows remain,
+--      documented (`own_claim`, `author_mismatch`, `ambiguous`,
+--      `no_original`, `dangling`, `reserved_marker`, `declared_private`,
+--      `report_only`).
 --
 -- THE CENSUS (one row per edge). An IN-FORCE edge with source_type 'agent',
 -- target_type 'claim' and relationship exactly 'AUTHORED', EXCLUDING
@@ -62,7 +70,9 @@
 --     application clock against the database's). Such rows, from the claim's
 --     own author with no properties, are same-transaction clock noise, not
 --     moves. A real move goes to a
---     claim written later by another act, hours to months later.
+--     claim written later by another act, hours to months later. A row past
+--     the gap whose target its own source wrote is listed as `own_claim` and
+--     never applied (THE RESOLUTION).
 --   * arm `older_survivor`, REPORT ONLY: the target is older than the edge,
 --     was not written by the edge's source, and a duplicate or merge source
 --     the edge's source DID write was retired into it, with no in-force
@@ -86,14 +96,30 @@
 --                `retired_kind = 'merge'`;
 -- and keep walking from a node created at or after the edge (+1 s). The
 -- candidates are the nodes reached that already existed when the edge was
--- written. A candidate the edge's source wrote is preferred; the repair
--- needs EXACTLY ONE (after that preference). The cause is the kind of the
+-- written. The original is the candidate the edge's source wrote, and the
+-- repair needs EXACTLY ONE such candidate: a candidate another agent wrote is
+-- never chosen, even when it is the only one. The cause is the kind of the
 -- first hop on that path (the relation the moved target has to it).
 --   unknown      no hop leads anywhere (the target replaced nothing this
 --                walk can name: an unmarked retirement, a hand-written row,
 --                an edge written with an old `created_at`). Never repaired.
 --
--- THE RESOLUTION (what an apply does with the row).
+-- THE RESOLUTION (what an apply does with the row). `restore`,
+-- `retire_only` and `reserved_marker` all need `author_match`: the moved
+-- target was NOT written by the edge's source and the original WAS. Every
+-- resolution but `restore` and `retire_only` is listed, counted and left
+-- exactly as it is.
+--   own_claim    the moved target was written by the edge's own source (a
+--                supersede that carried A's edge from A's X onto A's own
+--                successor Y): the edge already credits its source with a
+--                claim it wrote, and retiring it would strip that true
+--                authorship (Y may hold no other AUTHORED edge). Decided
+--                before anything else. Never applied; a per-row operator
+--                decision;
+--   author_mismatch  the walk found exactly one candidate original and the
+--                edge's source did not write it: restoring onto it would
+--                credit the source with another agent's claim. Never applied;
+--                a per-row operator decision;
 --   restore      retire the moved edge and insert its replacement on the
 --                original claim; ONE per (source, original): when several
 --                moved edges of one agent go back to the same claim, the
@@ -101,10 +127,12 @@
 --                restored) and the others are retire_only, whatever the
 --                batch size;
 --   retire_only  the source already holds another in-force AUTHORED edge on
---                the original claim (not another moved edge, and not a
---                replacement this repair wrote), or a sibling moved edge
---                restores it: retire the moved edge, insert nothing;
---   ambiguous    two or more candidates survive the author preference;
+--                the original claim (not another repairable moved edge, and
+--                not a replacement this repair wrote; an `own_claim` edge
+--                counts), or a sibling moved edge restores it: retire the
+--                moved edge, insert nothing;
+--   ambiguous    two or more candidates the edge's source wrote, or no such
+--                candidate and two or more another agent wrote;
 --   no_original  cause `unknown`;
 --   dangling     an endpoint (source, moved target or original) no longer
 --                validates (`validate_edge_reference`); `edges_validate_refs`
@@ -121,7 +149,9 @@
 --                can be wider than the declaration intersected with that meet
 --                (what a re-point keeps, migration 284). Left for an operator;
 --   report_only  arm `older_survivor`.
--- Only `restore` and `retire_only` are ever applied.
+-- Only `restore` and `retire_only` are ever applied, and only with
+-- `author_match`: the apply takes no other row, and the backup table's CHECK
+-- refuses one.
 --
 -- WHAT AN APPLY WRITES, per row, in this order:
 --   1. the backup row in `ops_backup.authored_edge_repair_2c06774e`: the
@@ -324,13 +354,15 @@ pick AS (
      GROUP BY m.edge_id
 ),
 chosen AS (
+    -- The original is the ONE candidate the edge's source wrote. A candidate
+    -- another agent wrote is never chosen: restoring onto it would credit the
+    -- source with that agent's claim.
     SELECT p.edge_id, c.node AS original_id, c.first_kind, c.hops,
            (c.node_author = m.source_id) AS author_match
       FROM pick p
       JOIN moved m ON m.edge_id = p.edge_id
       JOIN cands c ON c.edge_id = p.edge_id
-     WHERE (p.n_author = 1 AND c.node_author = m.source_id)
-        OR (p.n_author = 0 AND p.n_all = 1)
+     WHERE p.n_author = 1 AND c.node_author = m.source_id
 ),
 staged AS (
     -- Every resolution that depends on the row alone. `clean` and `reserved`
@@ -344,23 +376,33 @@ staged AS (
                     'unknown') AS cause,
            ch.hops, ch.original_id, ch.author_match,
            CASE
+               -- The edge already sits on a claim its source wrote: retiring
+               -- it would strip true authorship (a supersede that carried A's
+               -- edge onto A's own successor leaves the successor with no
+               -- other AUTHORED edge). Never applied, whatever the walk finds.
+               WHEN m.target_author = m.source_id THEN 'own_claim'
+               -- The sole candidate original was written by another agent.
+               WHEN ch.original_id IS NULL AND p.n_author = 0 AND p.n_all = 1 THEN 'author_mismatch'
                WHEN ch.original_id IS NULL AND p.n_all > 1 THEN 'ambiguous'
                WHEN ch.original_id IS NULL THEN 'no_original'
                WHEN NOT (public.validate_edge_reference(m.source_id, 'agent')
                          AND public.validate_edge_reference(m.moved_target_id, 'claim')
                          AND public.validate_edge_reference(ch.original_id, 'claim')) THEN 'dangling'
                -- The source already holds an AUTHORED edge on the original
-               -- that is neither another moved edge nor a replacement an
-               -- earlier batch of this repair wrote (counting that one would
-               -- turn a reserved_marker sibling into retire_only between
-               -- batches and change the fingerprint).
+               -- that is neither another repairable moved edge nor a
+               -- replacement an earlier batch of this repair wrote (counting
+               -- that one would turn a reserved_marker sibling into
+               -- retire_only between batches and change the fingerprint). An
+               -- own_claim edge counts: it is never retired.
                WHEN EXISTS (SELECT 1 FROM public.edges o
                              WHERE o.source_id = m.source_id AND o.source_type = 'agent'
                                AND o.target_id = ch.original_id AND o.target_type = 'claim'
                                AND o.relationship = 'AUTHORED'
                                AND (o.valid_to IS NULL OR o.valid_to > now())
                                AND o.id <> m.edge_id
-                               AND NOT EXISTS (SELECT 1 FROM moved mm WHERE mm.edge_id = o.id)
+                               AND NOT EXISTS (SELECT 1 FROM moved mm
+                                                WHERE mm.edge_id = o.id
+                                                  AND mm.target_author IS DISTINCT FROM mm.source_id)
                                AND NOT EXISTS (SELECT 1 FROM authored_repair_prior pr
                                                 WHERE pr.replacement_edge_id = o.id))
                     THEN 'retire_only'
@@ -473,8 +515,29 @@ DECLARE
     v_left    bigint;
     v_bad     bigint;
 BEGIN
+    -- The authorship invariant, in both modes: a row the repair may write
+    -- (restore, retire_only) or would write but for its marker
+    -- (reserved_marker) moves the credit from a claim its source did NOT
+    -- write back onto one it DID. Anything else is a census defect: refuse
+    -- before reporting a fingerprint an apply could take.
+    SELECT count(*) INTO v_bad
+      FROM authored_repair_census c
+      LEFT JOIN public.claims t ON t.id = c.moved_target_id
+      LEFT JOIN public.claims o ON o.id = c.original_id
+     WHERE c.state = 'pending'
+       AND c.resolution IN ('restore', 'retire_only', 'reserved_marker')
+       AND (c.author_match IS NOT TRUE
+            OR o.agent_id IS DISTINCT FROM c.source_id
+            OR t.agent_id IS NOT DISTINCT FROM c.source_id);
+    IF v_bad > 0 THEN
+        RAISE EXCEPTION 'authored repair: % repairable rows do not move a credit from a claim their source did not write onto one it did (nothing written)', v_bad
+            USING ERRCODE = 'XX000';
+    END IF;
+
     SELECT COALESCE(md5(string_agg(c.edge_id::text || ':' || COALESCE(c.original_id::text, '-')
-                                   || ':' || c.resolution, ',' ORDER BY c.edge_id)), md5(''))
+                                   || ':' || c.resolution
+                                   || ':' || COALESCE(c.author_match::text, '-'),
+                                   ',' ORDER BY c.edge_id)), md5(''))
       INTO v_fp FROM authored_repair_census c;
 
     FOR v_row IN
@@ -499,6 +562,14 @@ BEGIN
       JOIN public.edges e ON e.id = c.edge_id
      WHERE c.state = 'pending' AND c.resolution = 'restore';
     RAISE NOTICE 'authored repair tenancy: % pending restores carry a declaration (kept); % carry a derived group tuple the replacement re-derives from the original claim',
+        v_done, v_left;
+    -- The report-only rows that need a per-row operator decision.
+    SELECT count(*) FILTER (WHERE c.resolution = 'own_claim'),
+           count(*) FILTER (WHERE c.resolution = 'author_mismatch')
+      INTO v_done, v_left
+      FROM authored_repair_census c
+     WHERE c.state = 'pending';
+    RAISE NOTICE 'authored repair report only: % own_claim (the edge sits on a claim its source wrote; never retired), % author_mismatch (the sole candidate original was written by another agent; never restored); each needs a per-row operator decision',
         v_done, v_left;
     RAISE NOTICE 'authored repair census fingerprint: %', v_fp;
 
@@ -525,7 +596,7 @@ BEGIN
         cause               text NOT NULL,
         hops                integer,
         original_id         uuid NOT NULL,
-        author_match        boolean,
+        author_match        boolean NOT NULL CHECK (author_match IS TRUE),
         resolution          text NOT NULL CHECK (resolution IN ('restore', 'retire_only')),
         edge_row            jsonb NOT NULL,
         replacement_edge_id uuid,
@@ -541,6 +612,7 @@ BEGIN
     SELECT c.*
       FROM authored_repair_census c
      WHERE c.state = 'pending' AND c.resolution IN ('restore', 'retire_only')
+       AND c.author_match IS TRUE
      ORDER BY c.edge_id
      LIMIT v_batch;
     PERFORM 1 FROM public.edges e JOIN authored_repair_batch b ON b.edge_id = e.id
@@ -701,7 +773,8 @@ BEGIN
       FROM authored_repair_batch b WHERE b.edge_id = c.edge_id;
     SELECT count(*) INTO v_done FROM authored_repair_batch;
     SELECT count(*) INTO v_left FROM authored_repair_census c
-     WHERE c.state = 'pending' AND c.resolution IN ('restore', 'retire_only');
+     WHERE c.state = 'pending' AND c.resolution IN ('restore', 'retire_only')
+       AND c.author_match IS TRUE;
     RAISE NOTICE 'authored repair: APPLIED one batch of % edges (post-run check passed); % repairable edges remain', v_done, v_left;
 END $$;
 
@@ -709,7 +782,9 @@ END $$;
 SELECT c.edge_id, c.source_id, c.moved_target_id, c.edge_created_at, c.signed, c.arm,
        c.cause, c.hops, c.original_id, c.author_match, c.resolution, c.state,
        (SELECT COALESCE(md5(string_agg(x.edge_id::text || ':' || COALESCE(x.original_id::text, '-')
-                                       || ':' || x.resolution, ',' ORDER BY x.edge_id)), md5(''))
+                                       || ':' || x.resolution
+                                       || ':' || COALESCE(x.author_match::text, '-'),
+                                       ',' ORDER BY x.edge_id)), md5(''))
           FROM authored_repair_census x) AS census_fingerprint
   FROM authored_repair_census c
  ORDER BY c.arm DESC, c.cause, c.resolution, c.edge_id;

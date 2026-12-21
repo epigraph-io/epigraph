@@ -12,6 +12,11 @@
 --   * the moved edge gets back the `valid_to` it had (NULL), and nothing else
 --     changes on it (retiring touched `valid_to` only);
 --   * the backup row is removed, so a later dry run censuses the edge again.
+-- The backup table holds only applied rows: `restore` or `retire_only` with
+-- `author_match` (its CHECKs). The report-only resolutions (`own_claim`,
+-- `author_mismatch`, `ambiguous` and the rest) were never written, so there
+-- is nothing of theirs to undo. Every backed-up row is undone whatever its
+-- columns say: the undo reverses what an apply wrote, never re-decides it.
 -- A row changed since the apply (its moved edge's `valid_to` is no longer
 -- the repair's, or its replacement was retired, edited, signed or deleted) is
 -- left alone, kept in the backup table and counted: undoing half of it would

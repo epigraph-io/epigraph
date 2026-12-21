@@ -13,8 +13,10 @@
 //!
 //! * the dry run lists exactly the moved edges with the cause and original
 //!   claim the graph gives, writes nothing (no backup schema, no edge
-//!   change), and leaves `unknown`, `ambiguous` and the report-only
-//!   older-survivor rows unrepaired;
+//!   change), and leaves `unknown`, `ambiguous`, `own_claim` (the edge sits
+//!   on a claim its source wrote), `author_mismatch` (the sole candidate
+//!   original is another agent's) and the report-only older-survivor rows
+//!   unrepaired;
 //! * an apply needs the dry run's census fingerprint, runs in batches, drives
 //!   the census of repairable moved edges to 0, retires each moved edge by
 //!   `valid_to` alone and puts an unsigned replacement on the original
@@ -493,7 +495,8 @@ async fn plant(pool: &PgPool) -> Fixture {
     );
 
     // 8. Clock noise: the claim-writing act's claim is 500 ms newer than its
-    //    edge (same author, no properties). Excluded. Two seconds is not noise.
+    //    edge (same author, no properties). Excluded. Two seconds is not noise,
+    //    but the edge sits on a claim its source wrote: reported, never applied.
     let noise_edge_at = "now() - interval '5 hours'";
     let w = claim(
         pool,
@@ -517,7 +520,7 @@ async fn plant(pool: &PgPool) -> Fixture {
     let e_two_s = authored(pool, a, w2, "now() - interval '4 hours'").await;
     expected.insert(
         e_two_s,
-        listed("target_newer", "unknown", "no_original", None),
+        listed("target_newer", "unknown", "own_claim", None),
     );
 
     // 9. Older survivor (report only): A's newer duplicate OD was retired into
@@ -1208,4 +1211,146 @@ async fn the_retired_kind_marks_dedup_and_merge_moves(pool: PgPool) {
 
     let (dry, _) = run(&pool, &[]).await.expect("dry run");
     assert_eq!(dry, expected, "the dry run's census");
+}
+
+async fn claim_row(pool: &PgPool, id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar("SELECT to_jsonb(c) FROM claims c WHERE c.id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("claim row")
+}
+
+async fn edge_row(pool: &PgPool, id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar("SELECT to_jsonb(e) FROM edges e WHERE e.id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("edge row")
+}
+
+/// The repair only ever moves an agent's credit from a claim it did not write
+/// back onto one it did. An edge that already sits on a claim its source
+/// wrote (`own_claim`: a supersede carried A's edge from A's X onto A's own
+/// successor Y) is reported and never retired, so Y keeps its authorship; an
+/// edge whose sole candidate original another agent wrote (`author_mismatch`)
+/// is reported and never restored onto it. The author-matched restore beside
+/// them still restores.
+#[sqlx::test(migrations = "../../migrations")]
+async fn own_claim_and_author_mismatch_rows_are_reported_and_never_applied(pool: PgPool) {
+    let (a, _) = fixture::seed_agent_with_group(&pool, "authored-repair-oa").await;
+    let (b, _) = fixture::seed_agent_with_group(&pool, "authored-repair-ob").await;
+    let none = serde_json::json!({});
+    let h = |n: i64| format!("now() - interval '{n} hours'");
+
+    // own_claim: A's X, superseded by A's own Y, which took A's edge.
+    let x = claim(&pool, a, &h(100), None, true, none.clone()).await;
+    let e_own = authored(&pool, a, x, &h(99)).await;
+    let y = claim(&pool, a, &h(50), Some(x), true, none.clone()).await;
+    retire(&pool, x).await;
+    move_edge(&pool, e_own, y).await;
+
+    // author_mismatch: A's edge on B's X2 (no corroboration marker), carried
+    // onto B's successor X3. The only candidate original is B's.
+    let x2 = claim(&pool, b, &h(100), None, true, none.clone()).await;
+    let e_mis = authored(&pool, a, x2, &h(99)).await;
+    let x3 = claim(&pool, b, &h(50), Some(x2), true, none.clone()).await;
+    retire(&pool, x2).await;
+    move_edge(&pool, e_mis, x3).await;
+
+    // The control: A's X4, superseded by B's X5, which took A's edge.
+    let x4 = claim(&pool, a, &h(100), None, true, none.clone()).await;
+    let e_ctl = authored(&pool, a, x4, &h(99)).await;
+    let x5 = claim(&pool, b, &h(50), Some(x4), true, none.clone()).await;
+    retire(&pool, x4).await;
+    move_edge(&pool, e_ctl, x5).await;
+
+    let expected = BTreeMap::from([
+        (
+            e_own,
+            listed("target_newer", "supersede", "own_claim", Some(x)),
+        ),
+        (
+            e_mis,
+            listed("target_newer", "supersede", "author_mismatch", None),
+        ),
+        (
+            e_ctl,
+            listed("target_newer", "supersede", "restore", Some(x4)),
+        ),
+    ]);
+    let before = edge_table(&pool).await;
+    let own_before = edge_row(&pool, e_own).await;
+    let mis_before = edge_row(&pool, e_mis).await;
+    let y_before = claim_row(&pool, y).await;
+    let x3_before = claim_row(&pool, x3).await;
+
+    let (dry, fp) = run(&pool, &[]).await.expect("dry run");
+    assert_eq!(dry, expected, "the dry run's census");
+    let fp = fp.expect("fingerprint");
+    let after = apply_all(&pool, &fp).await;
+
+    // The control restored.
+    assert_eq!(after[&e_ctl].state, "done");
+    assert_eq!(
+        in_force_authored(&pool, a, x4).await.len(),
+        1,
+        "the author-matched row restores onto the claim its source wrote"
+    );
+    assert!(in_force_authored(&pool, a, x5).await.is_empty());
+
+    // own_claim: the edge and its target are untouched, and X gets nothing.
+    assert_eq!(after[&e_own], expected[&e_own], "own_claim stays pending");
+    assert_eq!(
+        edge_row(&pool, e_own).await,
+        own_before,
+        "an own_claim edge is never retired"
+    );
+    assert_eq!(
+        claim_row(&pool, y).await,
+        y_before,
+        "its target is untouched"
+    );
+    assert_eq!(
+        in_force_authored(&pool, a, y).await,
+        vec![own_before],
+        "Y keeps its author's AUTHORED edge"
+    );
+    assert!(
+        in_force_authored(&pool, a, x).await.is_empty(),
+        "nothing is written onto X"
+    );
+
+    // author_mismatch: never restored onto B's claim, never retired.
+    assert_eq!(
+        after[&e_mis], expected[&e_mis],
+        "author_mismatch stays pending"
+    );
+    assert_eq!(
+        edge_row(&pool, e_mis).await,
+        mis_before,
+        "an author_mismatch edge is never retired"
+    );
+    assert_eq!(claim_row(&pool, x3).await, x3_before);
+    assert!(
+        in_force_authored(&pool, a, x2).await.is_empty(),
+        "A is never credited with B's claim"
+    );
+
+    assert_eq!(
+        edge_table(&pool).await.len(),
+        before.len() + 1,
+        "the apply inserted only the control's replacement"
+    );
+    let backed_up: Vec<Uuid> = sqlx::query_scalar(&format!("SELECT edge_id FROM {BACKUP}"))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(backed_up, vec![e_ctl], "only the control was applied");
+
+    // A fresh dry run takes the same fingerprint and still lists both.
+    let (again, again_fp) = run(&pool, &[]).await.expect("dry run after the apply");
+    assert_eq!(again_fp.as_deref(), Some(fp.as_str()));
+    assert_eq!(again[&e_own], expected[&e_own]);
+    assert_eq!(again[&e_mis], expected[&e_mis]);
 }
