@@ -2627,9 +2627,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // SHARED successor it attaches: under a non-member owner it sees no
     // snapshot and writes no flag (quiet, audit only: the successor is
     // attached either way). `epigraph_role_agent_write_check` (the
-    // statement trigger on every app-writable table, and the claims author
-    // arm) calls the maintenance-only check: under a non-member owner it is
-    // denied EXECUTE and every armed application write fails 42501 (loud).
+    // statement trigger on every app-writable table; 434 dropped its claims
+    // row trigger) calls the maintenance-only check: under a non-member owner
+    // it is denied EXECUTE and every armed application write fails 42501
+    // (loud).
     // `epigraph_agent_is_retired` calls `epigraph_human_of`, whose EXECUTE is
     // the maintenance role's: under a non-member owner every armed claim
     // update, delete or restatement that reaches it fails 42501 (loud).
