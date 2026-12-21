@@ -1,0 +1,556 @@
+-- ===================================================================
+-- authored-edge-repair-2c06774e.sql: put agent AUTHORED edges that a
+-- pre-K1 supersede, dedup or consolidate cascade MOVED onto a newer claim
+-- back on the claim the agent wrote. Backlog 2c06774e (phase-0 P0-10a).
+-- Undo: authored-edge-repair-2c06774e-undo.sql (same directory).
+--
+-- WHY. Before the supersede architecture's K1 (ruling R-133), the supersede,
+-- dedup and consolidate edge migrations re-pointed every edge of a retired
+-- claim onto its replacement, agents' AUTHORED edges included. Each such edge
+-- now credits its agent with a claim it never wrote (a successor, a dedup
+-- canonical or a merged claim) and strips the retired claim of the record of
+-- who wrote it. K1 stops new moves; this runbook repairs the history.
+--
+-- READ FIRST
+--   * ORDER. Run it only AFTER the CORROBORATED verb (dedup hits, novelty
+--     attaches and REST re-submits write CORROBORATED, not AUTHORED) is
+--     deployed, and BEFORE the pre-391 AUTHORED cleanup (backlog 5fb527c4).
+--     That cleanup selects AUTHORED edges whose source is not the claim's
+--     author, which is exactly what a moved edge looks like; repairing first
+--     puts each moved edge back where its source IS the author.
+--   * Run on the migration (superuser) DSN: `edges` and `claims` are FORCE
+--     RLS, so on any other role the census would silently cover only the rows
+--     that role can read. The file refuses such a role (42501) and a session
+--     that is not the maintenance bypass (migration 391's guard admits an
+--     AUTHORED INSERT from any source only there).
+--   * Take a fresh full backup first. Quiet window: each apply run is one
+--     transaction holding row locks on its batch, `lock_timeout` 3s.
+--
+-- HOW TO RUN. The file is a DRY RUN unless the session sets the apply flag.
+-- Never chain the two: read the dry run, then apply what it reported.
+--   1. Dry run (writes nothing; no table, no schema):
+--        psql "$DSN" -v ON_ERROR_STOP=1 -f authored-edge-repair-2c06774e.sql
+--      It lists every candidate edge (cause, resolution, the claim it would be
+--      restored to), raises NOTICEs with the counts by cause and resolution,
+--      and prints the CENSUS FINGERPRINT (an md5 over every listed row's edge
+--      id, planned target and planned action).
+--   2. Apply, one batch per run (default 500 edges, `authored_repair.batch`):
+--        PGOPTIONS='-c authored_repair.apply=on -c authored_repair.census=<fingerprint>' psql "$DSN" -v ON_ERROR_STOP=1 -f authored-edge-repair-2c06774e.sql
+--      The apply refuses (55000, nothing written) unless the fingerprint it
+--      is given equals the one it computes: an apply without a dry run, or
+--      after the graph changed since the dry run, does nothing. Repaired rows
+--      stay in the fingerprint (from the backup table), so every batch takes
+--      the SAME fingerprint. Re-run until the NOTICE says 0 remaining.
+--   3. Dry run again: every repairable row reads `done`, and the in-force
+--      census of moved edges is 0. The `unknown` rows remain, documented.
+--
+-- THE CENSUS (one row per edge). An IN-FORCE edge with source_type 'agent',
+-- target_type 'claim' and relationship exactly 'AUTHORED', EXCLUDING
+--   * `properties->>'corroboration' = 'true'` and
+--     `properties->>'was_created' = 'false'` (a re-assertion of an existing
+--     claim, legacy AUTHORED before CORROBORATED existed: it was written to
+--     the claim it names, and nothing moved it);
+--   * `properties ? 'supersede_act'` (the supersession actor's act edge,
+--     written to the successor by the act itself);
+-- and of those:
+--   * arm `target_newer`: the target claim was created at least ONE SECOND
+--     after the edge. The gap is the minimum that counts as a move: a
+--     claim-writing act stores the edge and the claim in one transaction, and
+--     the claim's `created_at` can trail the edge's by milliseconds (an
+--     application clock against the database's). Such rows, from the claim's
+--     own author with no properties, are same-transaction clock noise, not
+--     moves. A real move goes to a
+--     claim written later by another act, hours to months later.
+--   * arm `older_survivor`, REPORT ONLY: the target is older than the edge,
+--     was not written by the edge's source, and a duplicate or merge source
+--     the edge's source DID write was retired into it, with no in-force
+--     AUTHORED edge of its own. A dedup into an OLDER canonical moved the
+--     edge too, but leaves no timestamp evidence, and no audit table of
+--     dedup or consolidate moves exists to confirm it. These rows are
+--     listed and counted and never repaired here.
+--
+-- THE CAUSE (from the graph itself; there is no move audit to read). From
+-- the moved edge's target, walk back to the claim(s) it replaced, hop by hop,
+-- through any of:
+--   supersede    the node's `supersedes` names an OLDER claim, and nothing
+--                marks the pair as a dedup or a merge (a successor
+--                supersedes its predecessor);
+--   dedup        a claim whose `supersedes` names the node AND is marked as
+--                its duplicate: `properties.deduped_into` = the node, an
+--                in-force or retired `same_as` edge to it carrying
+--                `properties.dedup`, or `retired_kind = 'identity'`;
+--   consolidate  a claim whose `supersedes` names the node AND is one of the
+--                node's merge sources (`properties.merge.merged_from`) or has
+--                `retired_kind = 'merge'`;
+-- and keep walking from a node created at or after the edge (+1 s). The
+-- candidates are the nodes reached that already existed when the edge was
+-- written. A candidate the edge's source wrote is preferred; the repair
+-- needs EXACTLY ONE (after that preference). The cause is the kind of the
+-- first hop on that path (the relation the moved target has to it).
+--   unknown      no hop leads anywhere (the target replaced nothing this
+--                walk can name: an unmarked retirement, a hand-written row,
+--                an edge written with an old `created_at`). Never repaired.
+--
+-- THE RESOLUTION (what an apply does with the row).
+--   restore      retire the moved edge and insert its replacement on the
+--                original claim;
+--   retire_only  the source already holds another in-force AUTHORED edge on
+--                the original claim: retire the moved edge, insert nothing;
+--   ambiguous    two or more candidates survive the author preference;
+--   no_original  cause `unknown`;
+--   dangling     an endpoint (source, moved target or original) no longer
+--                validates (`validate_edge_reference`); `edges_validate_refs`
+--                fires on every UPDATE and would abort the batch;
+--   reserved_marker  a `restore` whose moved row carries a key or label only
+--                its owning act may write (the dedup identity record, the
+--                ingest record and authorship keys, the ingest-written
+--                marker or an `epigraph:` label; migrations 198/208, 369,
+--                399): its copy would be refused, and forging the act's
+--                declaration to write it is not this runbook's to do;
+--   report_only  arm `older_survivor`.
+-- Only `restore` and `retire_only` are ever applied.
+--
+-- WHAT AN APPLY WRITES, per row, in this order:
+--   1. the backup row in `ops_backup.authored_edge_repair_2c06774e`: the
+--      moved edge's full row (`to_jsonb`), cause, original, resolution, the
+--      replacement's id and the repair time;
+--   2. RETIRE the moved edge: `valid_to = now()` and nothing else. It is
+--      never re-pointed in place: an edge's v1 attestation digest covers its
+--      id, endpoints, relationship, properties, `valid_from` and
+--      `created_at`, and NOT `valid_to`, so retiring leaves any signature it
+--      carries exactly as true as it was. 391's UPDATE guard does not fire
+--      (it watches endpoints, relationship and the act key only);
+--   3. (restore) INSERT the replacement: a new id, the original claim as its
+--      target, every other column copied from the moved row (source,
+--      relationship, properties, labels, `valid_from`, `created_at`),
+--      `valid_to` NULL, and UNSIGNED: an attestation is an Ed25519 signature
+--      by a writer's key, which SQL cannot make, and the database writes none
+--      on its own. Its tenancy is not chosen here: the edges tenancy trigger
+--      derives it from the two endpoints at the INSERT, as it did for the
+--      original edge (the moved row's columns are only the declaration it
+--      may honour), so the replacement is never wider than the meet of the
+--      agent and the original claim. The backup row is the record that the
+--      replacement is a repair.
+--   4. the POST-RUN SIGNATURE CHECK, in the same transaction: every retired
+--      edge's attestation-covered columns, `signature`, `signer_id` and
+--      `content_hash` equal its backed-up row (so its signature verifies,
+--      or fails, exactly as before), its `valid_to` is this run's; every
+--      replacement exists in force, unsigned, with the original target and
+--      the moved row's other covered columns; no repaired edge is still in
+--      the census. Any difference raises and the whole batch rolls back.
+--
+-- The moved row is kept, retired, as the history of what the cascade did.
+-- The backup table is the audit of the repair: keep it until the repair is
+-- accepted; the undo reads it.
+--
+-- Pre-measure (read-only), on the deployed database: run the dry run.
+-- ===================================================================
+BEGIN;
+SET LOCAL lock_timeout = '3s';
+
+-- Fail closed on a DSN row-level security filters, and off the maintenance
+-- bypass (where 391's INSERT guard would refuse the replacements).
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles
+                    WHERE rolname = current_user AND (rolsuper OR rolbypassrls))
+       OR NOT public.epigraph_bypass() THEN
+        RAISE EXCEPTION 'authored repair: run on the migration (superuser) DSN; % is subject to row-level security on edges and claims', current_user
+            USING ERRCODE = '42501';
+    END IF;
+END $$;
+
+-- The mode, checked before any work: a mistyped flag is an error, never a
+-- silent dry run or a silent apply.
+DO $$
+DECLARE
+    v_apply text := lower(COALESCE(NULLIF(current_setting('authored_repair.apply', true), ''), 'off'));
+    v_batch text := COALESCE(NULLIF(current_setting('authored_repair.batch', true), ''), '500');
+BEGIN
+    IF v_apply NOT IN ('on', 'off') THEN
+        RAISE EXCEPTION 'authored repair: authored_repair.apply must be on or off, not %', v_apply
+            USING ERRCODE = '22023';
+    END IF;
+    IF v_batch !~ '^[1-9][0-9]{0,5}$' THEN
+        RAISE EXCEPTION 'authored repair: authored_repair.batch must be a whole number from 1 to 999999, not %', v_batch
+            USING ERRCODE = '22023';
+    END IF;
+END $$;
+
+-- 1. The census (session-local, dropped at COMMIT).
+CREATE TEMP TABLE authored_repair_census ON COMMIT DROP AS
+WITH RECURSIVE
+base AS (
+    SELECT e.id AS edge_id, e.source_id, e.target_id AS moved_target_id,
+           e.created_at AS edge_created_at, (e.signature IS NOT NULL) AS signed,
+           e.properties, e.labels,
+           t.created_at AS target_created_at, t.agent_id AS target_author
+      FROM public.edges e
+      JOIN public.claims t ON t.id = e.target_id
+     WHERE e.source_type = 'agent'
+       AND e.target_type = 'claim'
+       AND e.relationship = 'AUTHORED'
+       AND (e.valid_to IS NULL OR e.valid_to > now())
+       AND NOT COALESCE(e.properties ->> 'corroboration' = 'true', false)
+       AND NOT COALESCE(e.properties ->> 'was_created' = 'false', false)
+       AND NOT COALESCE(e.properties ? 'supersede_act', false)
+),
+moved AS (
+    SELECT b.* FROM base b
+     WHERE b.target_created_at >= b.edge_created_at + interval '1 second'
+),
+walk (edge_id, node, node_created_at, node_author, first_kind, hops, path) AS (
+    SELECT m.edge_id, m.moved_target_id, m.target_created_at, m.target_author,
+           NULL::text, 0, ARRAY[m.moved_target_id]
+      FROM moved m
+    UNION ALL
+    SELECT w.edge_id, h.pred_id, h.pred_created_at, h.pred_author,
+           COALESCE(w.first_kind, h.kind), w.hops + 1, w.path || h.pred_id
+      FROM walk w
+      JOIN moved m ON m.edge_id = w.edge_id
+      CROSS JOIN LATERAL (
+          -- supersede: the node supersedes an OLDER claim, no dedup/merge mark.
+          SELECT p.id AS pred_id, p.created_at AS pred_created_at,
+                 p.agent_id AS pred_author, 'supersede'::text AS kind
+            FROM public.claims n
+            JOIN public.claims p ON p.id = n.supersedes
+           WHERE n.id = w.node
+             AND p.created_at < n.created_at
+             AND NOT COALESCE(n.properties ->> 'deduped_into' = p.id::text, false)
+             AND NOT COALESCE(n.retired_kind IN ('identity', 'merge'), false)
+             AND NOT COALESCE((p.properties -> 'merge' -> 'merged_from') ? n.id::text, false)
+             AND NOT EXISTS (SELECT 1 FROM public.edges i
+                              WHERE i.source_id = n.id AND i.source_type = 'claim'
+                                AND i.target_id = p.id AND i.target_type = 'claim'
+                                AND lower(i.relationship::text) = 'same_as'
+                                AND i.properties ? 'dedup')
+          UNION ALL
+          -- dedup: a marked duplicate retired into the node.
+          SELECT d.id, d.created_at, d.agent_id, 'dedup'
+            FROM public.claims d
+           WHERE d.supersedes = w.node
+             AND (COALESCE(d.properties ->> 'deduped_into' = w.node::text, false)
+                  OR COALESCE(d.retired_kind = 'identity', false)
+                  OR EXISTS (SELECT 1 FROM public.edges i
+                              WHERE i.source_id = d.id AND i.source_type = 'claim'
+                                AND i.target_id = w.node AND i.target_type = 'claim'
+                                AND lower(i.relationship::text) = 'same_as'
+                                AND i.properties ? 'dedup'))
+          UNION ALL
+          -- consolidate: a merge source retired into the node.
+          SELECT s.id, s.created_at, s.agent_id, 'consolidate'
+            FROM public.claims s
+            JOIN public.claims n ON n.id = w.node
+           WHERE s.supersedes = w.node
+             AND (COALESCE((n.properties -> 'merge' -> 'merged_from') ? s.id::text, false)
+                  OR COALESCE(s.retired_kind = 'merge', false))
+             AND NOT COALESCE(s.properties ->> 'deduped_into' = w.node::text, false)
+             AND NOT COALESCE(s.retired_kind = 'identity', false)
+      ) h
+     WHERE w.node_created_at >= m.edge_created_at + interval '1 second'
+       AND w.hops < 64
+       AND NOT h.pred_id = ANY (w.path)
+),
+cands AS (
+    -- Nodes that existed when the edge was written: the claims it may have
+    -- been written to. One row per (edge, node); the first-hop kind of the
+    -- shortest path to it.
+    SELECT DISTINCT ON (w.edge_id, w.node)
+           w.edge_id, w.node, w.node_author, w.first_kind, w.hops
+      FROM walk w
+      JOIN moved m ON m.edge_id = w.edge_id
+     WHERE w.hops > 0
+       AND w.node_created_at < m.edge_created_at + interval '1 second'
+     ORDER BY w.edge_id, w.node, w.hops, w.first_kind
+),
+pick AS (
+    SELECT m.edge_id,
+           count(c.node) AS n_all,
+           count(c.node) FILTER (WHERE c.node_author = m.source_id) AS n_author
+      FROM moved m
+      LEFT JOIN cands c ON c.edge_id = m.edge_id
+     GROUP BY m.edge_id
+),
+chosen AS (
+    SELECT p.edge_id, c.node AS original_id, c.first_kind, c.hops,
+           (c.node_author = m.source_id) AS author_match
+      FROM pick p
+      JOIN moved m ON m.edge_id = p.edge_id
+      JOIN cands c ON c.edge_id = p.edge_id
+     WHERE (p.n_author = 1 AND c.node_author = m.source_id)
+        OR (p.n_author = 0 AND p.n_all = 1)
+),
+target_newer AS (
+    SELECT m.edge_id, m.source_id, m.moved_target_id, m.edge_created_at, m.signed,
+           'target_newer'::text AS arm,
+           COALESCE(ch.first_kind,
+                    (SELECT CASE WHEN count(DISTINCT c.first_kind) = 1
+                                 THEN min(c.first_kind) ELSE 'unknown' END
+                       FROM cands c WHERE c.edge_id = m.edge_id AND p.n_all > 0),
+                    'unknown') AS cause,
+           ch.hops, ch.original_id, ch.author_match,
+           CASE
+               WHEN ch.original_id IS NULL AND p.n_all > 1 THEN 'ambiguous'
+               WHEN ch.original_id IS NULL THEN 'no_original'
+               WHEN NOT (public.validate_edge_reference(m.source_id, 'agent')
+                         AND public.validate_edge_reference(m.moved_target_id, 'claim')
+                         AND public.validate_edge_reference(ch.original_id, 'claim')) THEN 'dangling'
+               WHEN EXISTS (SELECT 1 FROM public.edges o
+                             WHERE o.source_id = m.source_id AND o.source_type = 'agent'
+                               AND o.target_id = ch.original_id AND o.target_type = 'claim'
+                               AND o.relationship = 'AUTHORED'
+                               AND (o.valid_to IS NULL OR o.valid_to > now())
+                               AND o.id <> m.edge_id
+                               AND NOT EXISTS (SELECT 1 FROM moved mm WHERE mm.edge_id = o.id))
+                    THEN 'retire_only'
+               WHEN m.properties ?| ARRAY['dedup', 'created_claim', 'ingest_authors',
+                                          'ingested_by', 'replaces_author', 'ingest_written']
+                    OR EXISTS (SELECT 1 FROM unnest(m.labels) l WHERE l LIKE 'epigraph:%')
+                    THEN 'reserved_marker'
+               ELSE 'restore'
+           END AS resolution
+      FROM moved m
+      JOIN pick p ON p.edge_id = m.edge_id
+      LEFT JOIN chosen ch ON ch.edge_id = m.edge_id
+),
+older_survivor AS (
+    SELECT b.edge_id, b.source_id, b.moved_target_id, b.edge_created_at, b.signed,
+           'older_survivor'::text AS arm,
+           (array_agg(r.kind ORDER BY r.kind))[1] AS cause,
+           1 AS hops,
+           CASE WHEN count(DISTINCT r.id) = 1 THEN min(r.id::text)::uuid END AS original_id,
+           true AS author_match,
+           'report_only'::text AS resolution
+      FROM base b
+      JOIN LATERAL (
+          SELECT r.id,
+                 CASE WHEN COALESCE((t.properties -> 'merge' -> 'merged_from') ? r.id::text, false)
+                           OR COALESCE(r.retired_kind = 'merge', false)
+                      THEN 'consolidate' ELSE 'dedup' END AS kind
+            FROM public.claims r
+            JOIN public.claims t ON t.id = b.moved_target_id
+           WHERE r.supersedes = b.moved_target_id
+             AND r.agent_id = b.source_id
+             AND (COALESCE(r.properties ->> 'deduped_into' = t.id::text, false)
+                  OR COALESCE(r.retired_kind IN ('identity', 'merge'), false)
+                  OR COALESCE((t.properties -> 'merge' -> 'merged_from') ? r.id::text, false)
+                  OR EXISTS (SELECT 1 FROM public.edges i
+                              WHERE i.source_id = r.id AND i.source_type = 'claim'
+                                AND i.target_id = t.id AND i.target_type = 'claim'
+                                AND lower(i.relationship::text) = 'same_as'
+                                AND i.properties ? 'dedup'))
+             AND NOT EXISTS (SELECT 1 FROM public.edges o
+                              WHERE o.source_id = b.source_id AND o.source_type = 'agent'
+                                AND o.target_id = r.id AND o.target_type = 'claim'
+                                AND o.relationship = 'AUTHORED'
+                                AND (o.valid_to IS NULL OR o.valid_to > now()))
+      ) r ON true
+     WHERE b.target_created_at < b.edge_created_at + interval '1 second'
+       AND b.target_author IS DISTINCT FROM b.source_id
+     GROUP BY b.edge_id, b.source_id, b.moved_target_id, b.edge_created_at, b.signed
+)
+SELECT t.*, 'pending'::text AS state FROM target_newer t
+UNION ALL
+SELECT o.*, 'pending'::text AS state FROM older_survivor o;
+
+-- Rows an earlier apply batch repaired: their moved edge is retired, so the
+-- census above no longer sees them; the backup table does.
+DO $$
+BEGIN
+    IF to_regclass('ops_backup.authored_edge_repair_2c06774e') IS NOT NULL THEN
+        INSERT INTO authored_repair_census
+        SELECT k.edge_id, k.source_id, k.moved_target_id, k.edge_created_at, k.signed,
+               k.arm, k.cause, k.hops, k.original_id, k.author_match, k.resolution, 'done'
+          FROM ops_backup.authored_edge_repair_2c06774e k
+         WHERE NOT EXISTS (SELECT 1 FROM authored_repair_census c WHERE c.edge_id = k.edge_id);
+    END IF;
+END $$;
+
+-- 2. Report, and (apply only) one batch.
+DO $$
+DECLARE
+    v_apply   boolean := lower(COALESCE(NULLIF(current_setting('authored_repair.apply', true), ''), 'off')) = 'on';
+    v_expect  text := COALESCE(current_setting('authored_repair.census', true), '');
+    v_batch   integer := COALESCE(NULLIF(current_setting('authored_repair.batch', true), ''), '500')::integer;
+    v_fp      text;
+    v_row     record;
+    v_done    bigint;
+    v_left    bigint;
+    v_bad     bigint;
+BEGIN
+    SELECT COALESCE(md5(string_agg(c.edge_id::text || ':' || COALESCE(c.original_id::text, '-')
+                                   || ':' || c.resolution, ',' ORDER BY c.edge_id)), md5(''))
+      INTO v_fp FROM authored_repair_census c;
+
+    FOR v_row IN
+        SELECT c.arm, c.cause, c.resolution, count(*) AS n,
+               count(*) FILTER (WHERE c.state = 'done') AS done,
+               count(*) FILTER (WHERE c.signed) AS signed
+          FROM authored_repair_census c
+         GROUP BY 1, 2, 3 ORDER BY 1 DESC, 2, 3
+    LOOP
+        RAISE NOTICE 'authored repair census: arm % cause % resolution %: % rows (% done, % signed)',
+            v_row.arm, v_row.cause, v_row.resolution, v_row.n, v_row.done, v_row.signed;
+    END LOOP;
+    RAISE NOTICE 'authored repair census fingerprint: %', v_fp;
+
+    IF NOT v_apply THEN
+        RAISE NOTICE 'authored repair: DRY RUN, nothing written. To apply one batch: authored_repair.apply=on authored_repair.census=%', v_fp;
+        RETURN;
+    END IF;
+
+    IF v_expect <> v_fp THEN
+        RAISE EXCEPTION 'authored repair: the census fingerprint is % but authored_repair.census is "%"; run the dry run and apply exactly what it reported (nothing written)',
+            v_fp, v_expect
+            USING ERRCODE = '55000';
+    END IF;
+
+    CREATE SCHEMA IF NOT EXISTS ops_backup;
+    REVOKE ALL ON SCHEMA ops_backup FROM PUBLIC;
+    CREATE TABLE IF NOT EXISTS ops_backup.authored_edge_repair_2c06774e (
+        edge_id             uuid PRIMARY KEY,
+        source_id           uuid NOT NULL,
+        moved_target_id     uuid NOT NULL,
+        edge_created_at     timestamptz NOT NULL,
+        signed              boolean NOT NULL,
+        arm                 text NOT NULL,
+        cause               text NOT NULL,
+        hops                integer,
+        original_id         uuid NOT NULL,
+        author_match        boolean,
+        resolution          text NOT NULL CHECK (resolution IN ('restore', 'retire_only')),
+        edge_row            jsonb NOT NULL,
+        replacement_edge_id uuid,
+        repaired_at         timestamptz NOT NULL,
+        CHECK ((resolution = 'restore') = (replacement_edge_id IS NOT NULL))
+    );
+    REVOKE ALL ON ops_backup.authored_edge_repair_2c06774e FROM PUBLIC;
+
+    -- The batch: pending repairable rows, locked, still exactly as censused.
+    -- (PL/pgSQL substitutes variables only in DML, so not in CREATE ... AS.)
+    CREATE TEMP TABLE authored_repair_batch (LIKE authored_repair_census) ON COMMIT DROP;
+    INSERT INTO authored_repair_batch
+    SELECT c.*
+      FROM authored_repair_census c
+     WHERE c.state = 'pending' AND c.resolution IN ('restore', 'retire_only')
+     ORDER BY c.edge_id
+     LIMIT v_batch;
+    PERFORM 1 FROM public.edges e JOIN authored_repair_batch b ON b.edge_id = e.id
+       ORDER BY e.id FOR UPDATE OF e;
+    SELECT count(*) INTO v_bad
+      FROM authored_repair_batch b
+      LEFT JOIN public.edges e ON e.id = b.edge_id
+     WHERE e.id IS NULL OR e.target_id <> b.moved_target_id
+        OR NOT (e.valid_to IS NULL OR e.valid_to > now());
+    IF v_bad > 0 THEN
+        RAISE EXCEPTION 'authored repair: % batch edges changed between the census and the lock; re-run the dry run (nothing written)', v_bad
+            USING ERRCODE = '40001';
+    END IF;
+
+    -- (1) backup.
+    INSERT INTO ops_backup.authored_edge_repair_2c06774e
+        (edge_id, source_id, moved_target_id, edge_created_at, signed, arm, cause, hops,
+         original_id, author_match, resolution, edge_row, replacement_edge_id, repaired_at)
+    SELECT b.edge_id, b.source_id, b.moved_target_id, b.edge_created_at, b.signed, b.arm,
+           b.cause, b.hops, b.original_id, b.author_match, b.resolution, to_jsonb(e),
+           CASE WHEN b.resolution = 'restore' THEN gen_random_uuid() END, now()
+      FROM authored_repair_batch b
+      JOIN public.edges e ON e.id = b.edge_id;
+
+    -- (2) retire the moved edge: valid_to only.
+    UPDATE public.edges e
+       SET valid_to = now()
+      FROM authored_repair_batch b
+     WHERE e.id = b.edge_id;
+
+    -- (3) the replacement on the original claim, unsigned.
+    INSERT INTO public.edges
+    SELECT (jsonb_populate_record(NULL::public.edges,
+                k.edge_row || jsonb_build_object(
+                    'id', k.replacement_edge_id,
+                    'target_id', k.original_id,
+                    'valid_to', NULL,
+                    'signature', NULL,
+                    'signer_id', NULL,
+                    'content_hash', NULL))).*
+      FROM ops_backup.authored_edge_repair_2c06774e k
+      JOIN authored_repair_batch b ON b.edge_id = k.edge_id
+     WHERE k.resolution = 'restore';
+
+    -- (4) the post-run signature check.
+    SELECT count(*) INTO v_bad
+      FROM ops_backup.authored_edge_repair_2c06774e k
+      JOIN authored_repair_batch b ON b.edge_id = k.edge_id
+      LEFT JOIN public.edges e ON e.id = k.edge_id
+     WHERE e.id IS NULL
+        OR e.valid_to IS DISTINCT FROM k.repaired_at
+        OR jsonb_build_object(
+               'id', e.id, 'source_id', e.source_id, 'source_type', e.source_type,
+               'target_id', e.target_id, 'target_type', e.target_type,
+               'relationship', e.relationship, 'properties', e.properties,
+               'valid_from', e.valid_from, 'created_at', e.created_at,
+               'signature', e.signature, 'signer_id', e.signer_id,
+               'content_hash', e.content_hash)
+           IS DISTINCT FROM
+           jsonb_build_object(
+               'id', k.edge_row -> 'id', 'source_id', k.edge_row -> 'source_id',
+               'source_type', k.edge_row -> 'source_type',
+               'target_id', k.edge_row -> 'target_id',
+               'target_type', k.edge_row -> 'target_type',
+               'relationship', k.edge_row -> 'relationship',
+               'properties', k.edge_row -> 'properties',
+               'valid_from', k.edge_row -> 'valid_from',
+               'created_at', k.edge_row -> 'created_at',
+               'signature', k.edge_row -> 'signature',
+               'signer_id', k.edge_row -> 'signer_id',
+               'content_hash', k.edge_row -> 'content_hash');
+    IF v_bad > 0 THEN
+        RAISE EXCEPTION 'authored repair: post-run check: % retired edges differ from their backup in an attested column or signature (batch rolled back)', v_bad
+            USING ERRCODE = 'XX000';
+    END IF;
+    SELECT count(*) INTO v_bad
+      FROM ops_backup.authored_edge_repair_2c06774e k
+      JOIN authored_repair_batch b ON b.edge_id = k.edge_id
+     WHERE k.resolution = 'restore'
+       AND NOT EXISTS (
+           SELECT 1 FROM public.edges r
+            WHERE r.id = k.replacement_edge_id
+              AND r.source_id = k.source_id AND r.source_type = 'agent'
+              AND r.target_id = k.original_id AND r.target_type = 'claim'
+              AND r.relationship = 'AUTHORED'
+              AND r.properties = k.edge_row -> 'properties'
+              AND r.created_at = (k.edge_row ->> 'created_at')::timestamptz
+              AND r.valid_from IS NOT DISTINCT FROM (k.edge_row ->> 'valid_from')::timestamptz
+              AND r.valid_to IS NULL
+              AND r.signature IS NULL AND r.content_hash IS NULL);
+    IF v_bad > 0 THEN
+        RAISE EXCEPTION 'authored repair: post-run check: % replacements are missing or differ from the moved edge (batch rolled back)', v_bad
+            USING ERRCODE = 'XX000';
+    END IF;
+    SELECT count(*) INTO v_bad
+      FROM authored_repair_batch b
+      JOIN public.edges e ON e.id = b.edge_id
+     WHERE e.valid_to IS NULL OR e.valid_to > now();
+    IF v_bad > 0 THEN
+        RAISE EXCEPTION 'authored repair: post-run check: % repaired edges are still in force (batch rolled back)', v_bad
+            USING ERRCODE = 'XX000';
+    END IF;
+
+    UPDATE authored_repair_census c SET state = 'done'
+      FROM authored_repair_batch b WHERE b.edge_id = c.edge_id;
+    SELECT count(*) INTO v_done FROM authored_repair_batch;
+    SELECT count(*) INTO v_left FROM authored_repair_census c
+     WHERE c.state = 'pending' AND c.resolution IN ('restore', 'retire_only');
+    RAISE NOTICE 'authored repair: APPLIED one batch of % edges (post-run check passed); % repairable edges remain', v_done, v_left;
+END $$;
+
+-- 3. The list (one row per census edge), with the fingerprint.
+SELECT c.edge_id, c.source_id, c.moved_target_id, c.edge_created_at, c.signed, c.arm,
+       c.cause, c.hops, c.original_id, c.author_match, c.resolution, c.state,
+       (SELECT COALESCE(md5(string_agg(x.edge_id::text || ':' || COALESCE(x.original_id::text, '-')
+                                       || ':' || x.resolution, ',' ORDER BY x.edge_id)), md5(''))
+          FROM authored_repair_census x) AS census_fingerprint
+  FROM authored_repair_census c
+ ORDER BY c.arm DESC, c.cause, c.resolution, c.edge_id;
+
+COMMIT;
