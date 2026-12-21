@@ -4,9 +4,9 @@
 //!
 //! # The defect
 //!
-//! `POST /api/v1/themes/reassign` and `POST /api/v1/themes/assign-unthemed`
-//! ran their `UPDATE claims` on `state.db_pool`, whose sessions carry no
-//! principal.
+//! `POST /api/v1/themes/reassign`, `POST /api/v1/themes/assign-unthemed` and
+//! the public branch of `DELETE /api/v1/conventions/:id` ran their
+//! `UPDATE claims` on `state.db_pool`, whose sessions carry no principal.
 //! Every rule the database keys on the writer was blind there. The one these
 //! tests measure is migration 166's role-holder rule: an agent attached to a
 //! role nobody holds may write nothing (`ROL01`), and the rule reads the
@@ -26,12 +26,13 @@
 
 mod viewer_fixture;
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::{AuthContext, RequireScopeAdmin, ViewerExtractor};
 use epigraph_api::middleware::ClientType;
+use epigraph_api::routes::conventions::forget_convention;
 use epigraph_api::routes::crud::{
     assign_unthemed, reassign_claim, AssignUnthemedRequest, ReassignClaimRequest,
 };
@@ -361,5 +362,86 @@ async fn a_writers_own_unthemed_claims_are_assigned(pool: PgPool) {
     assert_eq!(out["assigned"], 2, "{out}");
     for claim in [public, private] {
         assert_eq!(theme_of(&pool, claim).await, Some(near));
+    }
+}
+
+// ────────────────────── DELETE /api/v1/conventions/:id ──────────────────────
+
+/// `(evidence rows, refutes edges, truth)`.
+async fn footprint(pool: &PgPool, claim: Uuid) -> (i64, i64, f64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM evidence WHERE claim_id = $1), \
+                (SELECT count(*) FROM edges WHERE target_id = $1 AND relationship = 'refutes'), \
+                (SELECT truth_value FROM claims WHERE id = $1)",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("footprint")
+}
+
+/// The response as JSON, so the body a client sees is what is asserted.
+async fn forget(
+    pool: &PgPool,
+    state: &AppState,
+    who: Uuid,
+    claim: Uuid,
+) -> Result<Value, ApiError> {
+    forget_convention(
+        viewer(pool, who).await,
+        State(state.clone()),
+        Some(Extension(auth(who))),
+        Path(claim),
+    )
+    .await
+    .map(|Json(v)| serde_json::to_value(v).expect("serializes"))
+}
+
+/// A writer of a PUBLIC convention's owner group forgets it on the application
+/// role: one evidence row, one `refutes` edge, a lower truth, in one write.
+/// Verified to fail before: the truth update ran unstamped after the commit,
+/// was refused `42501`, and the forget answered 500 over evidence it had
+/// already committed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writer_forgets_a_public_convention(pool: PgPool) {
+    let (w, g) = fixture::seed_agent_with_group(&pool, "own16-writer").await;
+    let convention = public_claim(&pool, w, g, "own16 own convention").await;
+    let out = forget(&pool, &app_state(&pool).await, w, convention)
+        .await
+        .unwrap_or_else(|e| panic!("a writer forgets a public convention: {e:?}"));
+    let (evidence, refutes, truth) = footprint(&pool, convention).await;
+    assert_eq!((evidence, refutes), (1, 1));
+    assert!(truth < 0.8, "the truth falls: {truth}");
+    assert_eq!(out["truth_written"], true, "{out}");
+    assert!(
+        (out["truth_value"].as_f64().expect("truth") - truth).abs() < 1e-9,
+        "the answer is the stored truth: {out}"
+    );
+}
+
+/// A caller that does not write a PUBLIC convention's owner group attaches its
+/// refuting evidence (migration 114's rule for a foreign public claim) and
+/// leaves the owner's truth alone, and the answer says so. On both roles.
+/// Verified to fail before: an error over committed evidence on the
+/// application role; the owner's truth overwritten on the superuser harness.
+/// Mutation caught: the owner-group check on the truth write removed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_non_writers_forget_leaves_a_public_conventions_truth(pool: PgPool) {
+    let (caller, _) = fixture::seed_agent_with_group(&pool, "own16-caller").await;
+    let (author, ag) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    for (role, state) in [
+        ("app", app_state(&pool).await),
+        ("superuser", superuser_state(&pool).await),
+    ] {
+        let convention = public_claim(&pool, author, ag, &format!("own16 foreign {role}")).await;
+        let out = forget(&pool, &state, caller, convention)
+            .await
+            .unwrap_or_else(|e| panic!("{role}: the evidence attaches: {e:?}"));
+        assert_eq!(footprint(&pool, convention).await, (1, 1, 0.8), "{role}");
+        assert_eq!(out["truth_written"], false, "{role}: {out}");
+        assert_eq!(
+            out["truth_value"], 0.8,
+            "{role}: the unchanged truth: {out}"
+        );
     }
 }

@@ -4873,13 +4873,9 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          control depends on the connection. The update_truth_value_conn wrapper's non-test \
          callers pass their stamped transaction, so there it is claims_tenancy's WITH CHECK \
          against that connection's GUCs, as for update_labels_conn. \
-         routes/conventions.rs::forget_convention calls it twice. On a PRIVATE convention it \
-         passes its stamped transaction (claims_tenancy's WITH CHECK, after the handler's \
-         writer-only check). On a PUBLIC convention it is the one non-test raw-pool caller, \
-         NOT under a stamped WITH CHECK, after the stamped transaction commits: its gate is \
-         the handler's earlier ClaimRepository::get_by_id(&mut *tx, &viewer, ..) on that \
-         transaction, which refuses a claim the caller cannot see before any write runs \
-         (viewer_spend_lint's forget_convention row). A new \
+         routes/conventions.rs::forget_convention calls it once, on its stamped transaction, \
+         only for a writer of the convention's owner group (backlog d7368e01), so no non-test \
+         caller passes the raw pool. A new \
          raw-pool caller needs its own gate. A `&Viewer` would be spendable only through \
          splice_write, which is not this change's. SCOPE: executor only; the SQL is \
          unchanged.",
