@@ -15,7 +15,8 @@
 //!   `revoke-human-operator`, `register-system-agent`, `link`, `retire-link`,
 //!   `arm-operator-binding`, `approve-client`, `suspend-client`,
 //!   `revoke-client`, `allow-author-binding-client`,
-//!   `revoke-author-binding-client`, `grant-client-scope`,
+//!   `revoke-author-binding-client`, `register-team-authority-reader`,
+//!   `revoke-team-authority-reader`, `grant-client-scope`,
 //!   `revoke-client-scope`, `list-dcr-clients`, `sweep-dcr-clients`,
 //!   `reprovision-write-scopes`;
 //! * custody, ownership and restriction: `custodial-supersede`,
@@ -68,7 +69,9 @@
 //! `allow-author-binding-client` exits 3 when the allowance is recorded but
 //! does not bind (ALLOWED-BUT-INEFFECTIVE); `revoke-author-binding-client`
 //! exits 1 when no allowance row names the client (NOT-ALLOWED: nothing to
-//! revoke, usually a mistyped id). `delete-frames` exits 3 when it refused at
+//! revoke, usually a mistyped id). `revoke-team-authority-reader` exits 1 when
+//! no registration names the client (NOT-REGISTERED); a registration already
+//! revoked exits 0. `delete-frames` exits 3 when it refused at
 //! least one listed frame (nothing is written then, even under `--apply`).
 //! `group-member remove` exits 1 when the agent is not a live member
 //! (NOT-A-MEMBER: nothing to revoke, usually a mistyped id).
@@ -190,6 +193,8 @@
 //!     epigraph-operator allow-author-binding-client --client <uuid> --operator <uuid> \
 //!         --reason TEXT [--revoke-foreign-writes] [--apply]
 //!     epigraph-operator revoke-author-binding-client --client <uuid> --reason TEXT [--apply]
+//!     epigraph-operator register-team-authority-reader --client <uuid> --reason TEXT [--apply]
+//!     epigraph-operator revoke-team-authority-reader --client <uuid> --reason TEXT [--apply]
 //!     epigraph-operator withdraw-claims --claims-file claims.txt --operator <uuid> \
 //!         [--apply --confirm-count N --manifest-out withdraw-1.json --ruling TEXT --reason TEXT]
 //!     epigraph-operator withdraw-claims-reverse --manifest withdraw-1.json --operator <uuid> \
