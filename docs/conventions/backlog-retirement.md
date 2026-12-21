@@ -77,8 +77,10 @@ group that owns the original:
 - the operator-team label grant (an agent operated by the team's admin may
   write the team's labels, and only its labels).
 
-Over HTTP a `claims:admin` token also passes, through the audited admin path
-when it does not write the group. The rule is the same on every transport and
+Over HTTP, `PUT` / `PATCH /api/v1/claims/:id` and
+`PATCH /api/v1/claims/:id/labels` ask the same owner-group rule, on the
+write's own stamped transaction, and a `claims:admin` token also passes,
+through the audited admin path when it does not write the group. The rule is the same on every transport and
 for every label, `resolved` included: on stdio the caller is the server's own
 agent.
 
