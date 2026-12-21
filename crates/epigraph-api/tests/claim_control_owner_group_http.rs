@@ -239,10 +239,12 @@ async fn demote_to_reader(pool: &PgPool, group: Uuid, agent: Uuid) {
 /// only claim to the team's rows is migration 392's operator-team grant,
 /// which reaches label writes alone.
 ///
-/// Token issuance refuses an operated agent an HTTP token (migration 107), so
-/// production reaches this shape over REST only with a token minted before
-/// the link; the gate's verb choice is pinned here all the same, because it is
-/// the only branch that decides what the grant reaches.
+/// Over HTTP the viewer extractor refuses an operated principal unless its
+/// token is a live delegated run token from its own operator
+/// (`middleware::bearer`, migration 107), so that is the shape production
+/// brings to these routes. The handlers are called directly here: the gate's
+/// verb choice is the only branch that decides what the grant reaches, and
+/// it is pinned whatever the token shape.
 async fn seed_operated_agent(pool: &PgPool, team: Uuid, label: &str) -> Uuid {
     let (operator, _) =
         viewer_fixture::seed_human_operator(pool, &format!("{label}-operator")).await;
