@@ -451,6 +451,91 @@ async fn a_refused_request_is_not_answered_with_a_match(pool: PgPool) {
     );
 }
 
+/// `payload` with a second step and one relationship of `relationship`, from
+/// the second step to the first.
+fn with_relationship(mut payload: WorkflowExtraction, relationship: &str) -> WorkflowExtraction {
+    let mut second = payload.phases[0].steps[0].clone();
+    second.compound = format!("{} again", second.compound);
+    payload.phases[0].steps.push(second);
+    payload.relationships = serde_json::from_value(serde_json::json!([{
+        "source_path": "phases/0/steps/1",
+        "target_path": "phases/0/steps/0",
+        "relationship": relationship
+    }]))
+    .expect("relationships");
+    payload
+}
+
+/// A relationship the walk refuses before any write is refused on the match
+/// path too, never answered with a match: `CORROBORATED` in any spelling
+/// (ownership spec P4, COR01: the re-assertion acts' alone) and `supersedes`
+/// (supersede SPEC K12a). Each payload rewords the existing lineage's goal
+/// under a new name, so without `workflow_ingest::ingest_goal_match`'s own relationship
+/// refusals it would be answered `matched_existing: true` (the CONTROL below
+/// shows the same payload with `corroborates` is). The refusals are static
+/// checks on the payload, made before any database read, so the role the
+/// server runs on cannot change them; `ingest_refuses_supersedes.rs` proves the
+/// walk's refusals on the application role and the superuser harness.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_only_relationship_is_refused_not_answered_with_a_match(pool: PgPool) {
+    let (server, viewer, _calls) = server_with_goal_embedder(&pool).await;
+    let tag = Uuid::new_v4().simple().to_string();
+    let goal = format!("Verify the nightly backup restored cleanly {tag}");
+    let reworded = format!("Verify nightly backup restored cleanly {tag}");
+    ingest(
+        &server,
+        &viewer,
+        extraction(&format!("relation-check-{tag}"), &goal),
+        None,
+        None,
+    )
+    .await;
+
+    for (i, (relationship, needle)) in [
+        ("CORROBORATED", "COR01: "),
+        ("corroborated", "COR01: "),
+        ("cOrRoBoRaTeD", "COR01: "),
+        ("supersedes", "written only by the supersession act"),
+        ("SUPERSEDES", "written only by the supersession act"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("relation-check-{i}-{tag}");
+        let payload = with_relationship(extraction(&name, &reworded), relationship);
+        let refused = ingest_raw(&server, &viewer, payload.clone(), None, None).await;
+        let forced = ingest_raw(&server, &viewer, payload, None, Some(true)).await;
+        let (Err(refused), Err(forced)) = (refused, forced) else {
+            panic!("{relationship} must be refused, not matched or ingested");
+        };
+        assert_eq!(
+            refused.message, forced.message,
+            "{relationship}: the match path refuses as the walk does"
+        );
+        assert!(
+            refused.message.contains(needle) && refused.message.contains(relationship),
+            "{relationship}: {}",
+            refused.message
+        );
+        assert_eq!(rows_named(&pool, &name).await, 0, "{relationship}: no row");
+    }
+
+    // CONTROL: the same reworded payload with the belief verb `corroborates`
+    // is answered with the existing lineage, so each refusal above came from
+    // the match path's own check, not from a payload that could not match.
+    let control_name = format!("relation-check-control-{tag}");
+    let control = ingest(
+        &server,
+        &viewer,
+        with_relationship(extraction(&control_name, &reworded), "corroborates"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(control["matched_existing"], true, "CONTROL: {control}");
+    assert_eq!(rows_named(&pool, &control_name).await, 0, "CONTROL: no row");
+}
+
 /// A keyed TEAM group (kind 'team' carries a 32-byte key) with `member` as a
 /// writer, seeded on the harness superuser, as in
 /// `store_workflow_matches_existing.rs`.
