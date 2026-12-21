@@ -8,7 +8,11 @@
 //!   ALREADY-REGISTERED), with one `platform.` audit row;
 //! * an ineligible client (a human client) is refused and nothing is written;
 //! * revoke is final, reports ALREADY-REVOKED on a second run and
-//!   NOT-REGISTERED (exit 1) for a client never registered.
+//!   NOT-REGISTERED (exit 1) for a client never registered;
+//! * both verbs apply on a NOSUPERUSER login that is only a member of
+//!   `epigraph_maintenance`, as the operator's maintenance DSN is in
+//!   production (the harness superuser would pass the guards' maintenance
+//!   check and every table privilege trivially).
 
 mod viewer_fixture;
 
@@ -37,6 +41,10 @@ impl Run {
 
 async fn run_op(pool: &PgPool, args: &[&str]) -> Run {
     let url = fixture::database_url_for(pool).await;
+    run_op_on(&url, args)
+}
+
+fn run_op_on(url: &str, args: &[&str]) -> Run {
     let out = Command::new(BIN)
         .args(args)
         .env("RUST_LOG", "warn")
@@ -231,4 +239,85 @@ async fn an_ineligible_or_unknown_client_is_not_reported_as_done(pool: PgPool) {
         "{}",
         missing.show()
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn both_verbs_apply_as_a_non_superuser_maintenance_login(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "resolver-maint").await;
+    let client = client_for(&pool, agent, "service").await;
+    let client_s = client.to_string();
+    let url = fixture::database_url_for(&pool).await;
+    let role = format!("own6_maint_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!(
+        "CREATE ROLE {role} LOGIN PASSWORD 'probe-only' NOSUPERUSER IN ROLE epigraph_maintenance"
+    ))
+    .execute(&pool)
+    .await
+    .expect("create role");
+    let (scheme, rest) = url.split_once("://").expect("scheme");
+    let (_, host) = rest.split_once('@').expect("credentials");
+    let dsn = format!("{scheme}://{role}:probe-only@{host}");
+
+    let registered = run_op_on(
+        &dsn,
+        &[
+            "register-team-authority-reader",
+            "--client",
+            client_s.as_str(),
+            "--reason",
+            "as a maintenance login",
+            "--apply",
+        ],
+    );
+    let after_register = state(&pool, client, agent).await;
+    let added_by: Option<String> =
+        sqlx::query_scalar("SELECT added_by FROM team_authority_readers WHERE client_id = $1")
+            .bind(client)
+            .fetch_optional(&pool)
+            .await
+            .expect("registry row");
+    let revoked = run_op_on(
+        &dsn,
+        &[
+            "revoke-team-authority-reader",
+            "--client",
+            client_s.as_str(),
+            "--reason",
+            "as a maintenance login",
+            "--apply",
+        ],
+    );
+    let after_revoke = state(&pool, client, agent).await;
+    let rolsuper: bool = sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = $1")
+        .bind(&role)
+        .fetch_one(&pool)
+        .await
+        .expect("role row");
+    // Drop the cluster-global role BEFORE asserting, so a failure cannot leak
+    // it. The registry keeps the role's name as text, not as a dependency.
+    sqlx::query(&format!("DROP ROLE {role}"))
+        .execute(&pool)
+        .await
+        .expect("drop role");
+
+    assert!(!rolsuper, "fixture: the login is not a superuser");
+    assert_eq!(registered.code, 0, "{}", registered.show());
+    assert!(
+        registered.stdout.contains("REGISTERED\t") && !registered.stdout.contains("WOULD BE"),
+        "{}",
+        registered.show()
+    );
+    assert_eq!(after_register, (1, 1, 1), "registered, with one audit row");
+    assert_eq!(
+        added_by.as_deref(),
+        Some(role.as_str()),
+        "the row names the login"
+    );
+    assert_eq!(revoked.code, 0, "{}", revoked.show());
+    assert!(
+        revoked.stdout.contains("REVOKED\tclient="),
+        "{}",
+        revoked.show()
+    );
+    assert_eq!(after_revoke, (1, 0, 2), "revoked, with a second audit row");
 }
