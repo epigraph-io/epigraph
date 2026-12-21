@@ -19,7 +19,9 @@
 #   5. probe-unit-e.sh's PERSONAL-REVOKED arms, whose caller is now the writer,
 #      still revoke and watch the SERVER agent (read off `claims.signer_id`),
 #      whose provisioning is the path that used to revive a revoked personal
-#      membership, and put its row back on every exit path.
+#      membership, and put its row back on every exit path;
+#   6. probe-lib.sh turns a failed check into a nonzero exit, and the probes
+#      that hold checks end in it and register the human they link to.
 #
 # Usage: scripts/e2e/test-auth-lib.sh
 set -euo pipefail
@@ -142,6 +144,31 @@ has 'restart:revoked) if [ "$DP" -ge 1 ]' && has 'INCONCLUSIVE server agent' \
 has "trap 'restore_personal; kill \$PID" \
   && pass "unit-e: the revoked rows are restored on every exit path" \
   || fail "unit-e: a failed arm leaves the server agent revoked"
+
+# --- 6. probe-lib.sh: a failed check fails the probe -------------------------
+run_lib() { bash -c ". '$here/probe-lib.sh'; $1"; }
+rc=0; out=$(run_lib 'e2e_check a 1 1; e2e_finish') || rc=$?
+eq "probe-lib: passing checks exit 0" "0" "$rc"
+rc=0; out=$(run_lib 'e2e_check a 1 2; e2e_check b 1 1; e2e_finish') || rc=$?
+eq "probe-lib: one failed check among passes exits 1" "1" "$rc"
+[[ $out == *"FAIL: a: want '1', got '2'"* ]] \
+  && pass "probe-lib: the FAIL line names the check, the wanted and the read value" \
+  || fail "probe-lib: FAIL line is '$out'"
+rc=0; out=$(run_lib 'e2e_check_like a "retired link" ""; e2e_finish') || rc=$?
+eq "probe-lib: an empty text does not match a pattern" "1" "$rc"
+rc=0; out=$(run_lib 'e2e_finish') || rc=$?
+[[ $rc == 0 && $out == *"checks: 0 (the arms run only print rows"* ]] \
+  && pass "probe-lib: a run without checks says so" || fail "probe-lib: no-check run: rc=$rc '$out'"
+for p in probe-operator.sh probe-httpid.sh probe-batch-h.sh probe-http-labels.sh; do
+  [[ $(tail -n 1 "$here/$p") == e2e_finish ]] \
+    && pass "$p: ends in e2e_finish, so a FAIL is its exit code" \
+    || fail "$p: does not end in e2e_finish"
+done
+for p in probe-operator.sh probe-httpid.sh probe-batch-h.sh; do
+  grep -q 'e2e_register_human "' "$here/$p" \
+    && pass "$p: registers the human before it links an agent" \
+    || fail "$p: links to an unregistered operator"
+done
 
 if ((failures)); then
   echo "$failures failure(s)"
