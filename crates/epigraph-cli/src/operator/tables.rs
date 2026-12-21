@@ -93,6 +93,15 @@ macro_rules! origin_author_of {
 }
 pub(crate) use origin_author_of;
 
+/// [`origin_author_of!`] over an id expression known only at run time (the
+/// `epigraph-tenancy-backfill` claims arm, a separate binary that cannot
+/// reach the crate-private macro). The same SQL, with `id_expr` in the
+/// macro's `$id` position.
+#[must_use]
+pub fn origin_author_sql(id_expr: &str) -> String {
+    origin_author_of!("{id}").replace("{id}", id_expr)
+}
+
 /// The writer of an edge (alias `e`), as this tool's `--derived keep-writer`
 /// mode, its spill report and `restrict-claims` read one: the ORIGIN author
 /// (`origin_author_of`) of the edge's SOURCE claim; NULL when the source is
@@ -1471,6 +1480,15 @@ mod tests {
         assert_eq!(
             parse_derived_array(src).unwrap(),
             vec!["triples", "entity_mentions", "claim_versions"]
+        );
+    }
+
+    #[test]
+    fn the_runtime_origin_author_is_the_macros_sql() {
+        assert_eq!(origin_author_sql("c.id"), origin_author_of!("c.id"));
+        assert_eq!(
+            origin_author_sql("e.source_id"),
+            origin_author_of!("e.source_id")
         );
     }
 

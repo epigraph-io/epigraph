@@ -352,6 +352,11 @@ such an edge only when one of its endpoint claims moves, and the platform
 corpus never moves). `verify` takes the same flag: without it the check is strict (no
 world-owned residue at all); under `platform` it fails only on rows that should
 have moved and REPORTS the platform corpus.
+A claim's author here is the author of its supersede chain's root, not a
+successor's credit: a successor is credited to the agent that wrote it (a
+custodial one to the custodian, a registered human), but it restates its
+predecessor's claim, so the claims arm selects, counts and stamps it as that
+claim (an unlinked author's corpus claim's successor stays corpus).
 
 It is resumable across a `kill -9`: the `tenancy_backfill_progress` cursor is
 committed in the same transaction as its batch.
@@ -1303,8 +1308,9 @@ Undo: `docs/runbooks/149-undo.sql` (it records one
   `OPL02`. Under `--legacy-owner platform` the retired-linked and unlinked
   authors' rows STAY world-owned (the platform corpus), to be revised only by
   an elevated act. A privileged (maintenance) session's supersede of such a
-  claim carries its predecessor's author whatever that author's binding (the
-  successor restates the one retired claim, in the world group); a
+  claim is credited to its writer, whatever the predecessor author's binding
+  (the successor restates the one retired claim, in the world group, and
+  maintenance verbs and the backfill classify it by that claim's author); a
   custodian PRINCIPAL supersedes a retired-linked author's claim but not
   an unlinked author's (`OPL01`: a principal stamp is a value an application
   session sets, so it is not relieved of the binding). With the valve closed,
