@@ -742,14 +742,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // gated (the claim's embedding is read through the viewer, and an
-    // unreadable claim is skipped) then theme reads and writes.
+    // unreadable claim is skipped) then theme reads on the caller's `read_as`
+    // connection. Both writes receive the viewer and run on its `write_as`
+    // transaction (backlog d7368e01), so they are not listed.
     (
         "crud.rs",
         "reassign_claim",
         &[
-            "ClaimThemeRepository::assign_claim",
-            "ClaimThemeRepository::find_similar_themes",
-            "ClaimThemeRepository::unassign_claim",
+            "ClaimThemeRepository::find_similar_themes_at_dim",
             "sqlx::query(SELECT).fetch_optional",
         ],
     ),

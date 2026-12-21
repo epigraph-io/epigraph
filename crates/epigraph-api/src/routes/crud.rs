@@ -1328,6 +1328,12 @@ pub struct ReassignClaimRequest {
 /// Fetches the claim's embedding, compares distance to current theme vs
 /// top-5 alternative themes. Auto-reassigns if improvement exceeds threshold,
 /// unthemes if claim is an outlier everywhere, or leaves in place.
+///
+/// The reads share one of the caller's stamped connections and the write runs
+/// on the caller's stamped transaction (backlog d7368e01), so the database
+/// judges the caller: an agent attached to a role nobody holds is refused
+/// `ROL01`, and a claim whose owner group the caller does not write is refused
+/// 403 with nothing written. The dry run opens no write transaction.
 #[cfg(feature = "db")]
 pub async fn reassign_claim(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1344,9 +1350,11 @@ pub async fn reassign_claim(
     let outlier_distance = request.outlier_distance.unwrap_or(0.60);
     let alt_distance_cap = request.alt_distance_cap.unwrap_or(0.50);
 
+    let mut read = state.read_as(&viewer).await?;
+
     // Get claim's embedding as pgvector string
     let emb_str =
-        ClaimThemeRepository::get_claim_embedding_str(&state.db_pool, &viewer, request.claim_id)
+        ClaimThemeRepository::get_claim_embedding_str(&mut *read, &viewer, request.claim_id)
             .await?;
 
     let emb_str = match emb_str {
@@ -1363,7 +1371,7 @@ pub async fn reassign_claim(
 
     // Get current theme distance
     let current_distance =
-        ClaimThemeRepository::get_claim_theme_distance(&state.db_pool, &viewer, request.claim_id)
+        ClaimThemeRepository::get_claim_theme_distance(&mut *read, &viewer, request.claim_id)
             .await?;
 
     // Get current theme_id and label
@@ -1374,7 +1382,7 @@ pub async fn reassign_claim(
          WHERE c.id = $1",
     )
     .bind(request.claim_id)
-    .fetch_optional(&state.db_pool)
+    .fetch_optional(&mut *read)
     .await
     .map_err(epigraph_db::errors::DbError::from)?;
 
@@ -1394,7 +1402,11 @@ pub async fn reassign_claim(
     };
 
     // Find top-5 similar themes
-    let similar = ClaimThemeRepository::find_similar_themes(&state.db_pool, &emb_str, 5).await?;
+    let similar =
+        ClaimThemeRepository::find_similar_themes_at_dim(&mut *read, &emb_str, 5, 1536).await?;
+    // Returned before the write opens, so one request never holds two
+    // connections.
+    drop(read);
 
     // Find best alternative (different from current theme)
     let best_alt = similar
@@ -1455,20 +1467,27 @@ pub async fn reassign_claim(
 
     // Execute if requested
     let executed = if request.execute && action != "kept" {
-        match action {
-            "reassigned" => {
-                if let Some(new_id) = new_theme_id {
-                    ClaimThemeRepository::assign_claim(&state.db_pool, request.claim_id, new_id)
-                        .await?;
-                }
-                true
+        let mut tx = state.write_as(&viewer, "reassign_claim").await?;
+        let written = match new_theme_id {
+            Some(new_id) => {
+                ClaimThemeRepository::assign_claim(&mut tx, &viewer, request.claim_id, new_id).await
             }
-            "unthemed" => {
-                ClaimThemeRepository::unassign_claim(&state.db_pool, request.claim_id).await?;
-                true
+            // "unthemed": no theme is close enough.
+            None => ClaimThemeRepository::unassign_claim(&mut tx, &viewer, request.claim_id).await,
+        };
+        // Two spellings of one refusal: the statement's own `{WRITABLE}` gate
+        // matches no row, or row security refuses it (42501). The caller read
+        // the claim above, so naming the refusal discloses nothing.
+        match written {
+            Ok(true) => {}
+            Ok(false) => return Err(crate::errors::write_refused("claim")),
+            Err(e) if crate::errors::db_is_insufficient_privilege(&e) => {
+                return Err(crate::errors::write_refused("claim"));
             }
-            _ => false,
+            Err(e) => return Err(e.into()),
         }
+        tx.commit().await?;
+        true
     } else {
         false
     };
