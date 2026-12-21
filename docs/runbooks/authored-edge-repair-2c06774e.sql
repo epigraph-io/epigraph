@@ -115,6 +115,11 @@
 --                marker or an `epigraph:` label; migrations 198/208, 369,
 --                399): its copy would be refused, and forging the act's
 --                declaration to write it is not this runbook's to do;
+--   declared_private  the moved row carries a recorded declaration, but the
+--                agent or the original claim is no longer public: a fresh
+--                INSERT would drop the declaration for the plain meet, which
+--                can be wider than the declaration intersected with that meet
+--                (what a re-point keeps, migration 284). Left for an operator;
 --   report_only  arm `older_survivor`.
 -- Only `restore` and `retire_only` are ever applied.
 --
@@ -230,7 +235,7 @@ WITH RECURSIVE
 base AS (
     SELECT e.id AS edge_id, e.source_id, e.target_id AS moved_target_id,
            e.created_at AS edge_created_at, (e.signature IS NOT NULL) AS signed,
-           e.properties, e.labels,
+           e.properties, e.labels, e.declared_owner_group_id AS declared_owner,
            t.created_at AS target_created_at, t.agent_id AS target_author
       FROM public.edges e
       JOIN public.claims t ON t.id = e.target_id
@@ -359,6 +364,16 @@ staged AS (
                                AND NOT EXISTS (SELECT 1 FROM authored_repair_prior pr
                                                 WHERE pr.replacement_edge_id = o.id))
                     THEN 'retire_only'
+               -- A recorded declaration is kept by a fresh INSERT only between
+               -- two public endpoints. Onto an original (or from an agent)
+               -- that is no longer public, the INSERT would take the plain
+               -- meet, which can be wider than the declaration intersected
+               -- with it (what a re-point keeps, migration 284). Never
+               -- applied.
+               WHEN m.declared_owner IS NOT NULL
+                    AND NOT ((SELECT n.v FROM public.epigraph_node_tenancy(m.source_id, 'agent') n) = 'public'
+                             AND (SELECT n.v FROM public.epigraph_node_tenancy(ch.original_id, 'claim') n) = 'public')
+                    THEN 'declared_private'
                WHEN m.properties ?| ARRAY['dedup', 'created_claim', 'ingest_authors',
                                           'ingested_by', 'replaces_author', 'ingest_written']
                     OR EXISTS (SELECT 1 FROM unnest(m.labels) l WHERE l LIKE 'epigraph:%')
@@ -473,9 +488,10 @@ BEGIN
             v_row.arm, v_row.cause, v_row.resolution, v_row.n, v_row.done, v_row.signed;
     END LOOP;
     -- The replacements' tenancy (step 3): how many pending restores carry a
-    -- declaration (kept when the original is public), and how many moved rows
-    -- are group-private only because their moved target is (re-derived from
-    -- the original, which may make the restored credit public again).
+    -- declaration (kept: the agent and the original are public, or the row
+    -- would read declared_private), and how many moved rows are group-private
+    -- only because their moved target is (re-derived from the original, which
+    -- may make the restored credit public again).
     SELECT count(*) FILTER (WHERE e.declared_owner_group_id IS NOT NULL),
            count(*) FILTER (WHERE e.declared_owner_group_id IS NULL AND e.visibility = 'group')
       INTO v_done, v_left

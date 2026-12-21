@@ -925,7 +925,8 @@ async fn apply_all(pool: &PgPool, fp: &str) -> BTreeMap<Uuid, Listed> {
 /// The replacement takes the tenancy a fresh INSERT of the edge on the
 /// original claim derives, never the moved row's tuple: a public original
 /// whose group-private successor took the edge gets its credit back in public,
-/// a recorded declaration survives, and a group-private original stays so.
+/// a recorded declaration survives, a group-private original stays so, and a
+/// declared row onto an original that is no longer public is only reported.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_replacement_takes_the_tenancy_a_fresh_insert_derives(pool: PgPool) {
     let (a, ga) = fixture::seed_agent_with_group(&pool, "authored-repair-ta").await;
@@ -993,6 +994,38 @@ async fn the_replacement_takes_the_tenancy_a_fresh_insert_derives(pool: PgPool) 
         listed("target_newer", "supersede", "restore", Some(z)),
     );
 
+    // E. An edge declared private to gd while A's W was public; W was then
+    //    made private to A's group and B's private successor took the edge. A
+    //    fresh INSERT on W would drop the declaration for the plain meet, so
+    //    the row is reported, never applied.
+    let w = claim(&pool, a, &h(100), None, true, none.clone()).await;
+    let e_dpriv: Uuid = sqlx::query_scalar(&format!(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties, visibility, owner_group_id, created_at) \
+         VALUES ($1, 'agent', $2, 'claim', 'AUTHORED', '{{}}', 'group', $3, {}) RETURNING id",
+        h(99)
+    ))
+    .bind(a)
+    .bind(w)
+    .bind(gd)
+    .fetch_one(&pool)
+    .await
+    .expect("declared edge");
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(w)
+        .bind(ga)
+        .execute(&pool)
+        .await
+        .expect("make W private");
+    let w1 = claim_owned(&pool, b, &h(50), Some(w), true, none.clone(), Some(gb)).await;
+    retire(&pool, w).await;
+    move_edge(&pool, e_dpriv, w1).await;
+    assert_eq!(tenancy(&pool, e_dpriv).await.3, Some(gd), "fixture");
+    expected.insert(
+        e_dpriv,
+        listed("target_newer", "supersede", "declared_private", Some(w)),
+    );
+
     let want_pub = fresh_tenancy(&pool, a, x).await;
     assert_eq!(want_pub, ("public".into(), world, None, None, None));
     let want_grp = fresh_tenancy(&pool, a, z).await;
@@ -1021,6 +1054,10 @@ async fn the_replacement_takes_the_tenancy_a_fresh_insert_derives(pool: PgPool) 
         tenancy(&pool, r_decl).await,
         ("group".into(), gd, None, Some(gd), None),
         "a recorded declaration survives the repair"
+    );
+    assert!(
+        in_force_authored(&pool, a, w).await.is_empty(),
+        "a declared row onto a private original is not restored"
     );
     let r_grp = replacement(in_force_authored(&pool, a, z).await);
     assert_eq!(tenancy(&pool, r_grp).await, want_grp);
