@@ -9,7 +9,9 @@
 //!   audit row is written (the scope rejects before the database is asked);
 //! * the body is EXACTLY the host resolver's `GroupAuthority`,
 //!   `{"writer": bool, "admin": bool, "live_operator": uuid|null}`, for the
-//!   registered resolver and for the group's admin;
+//!   registered resolver and for the group's admin, for a subject at every
+//!   role the definer answers (`admin`, `writer`, `reader`, `none`, direct or
+//!   role-derived);
 //! * a refusal is 403 whose body names neither the group nor the agent, for a
 //!   plain member and for a `claims:admin` holder, and the refusal is audited
 //!   (the route commits it).
@@ -113,17 +115,36 @@ struct Team {
     group: Uuid,
     owner: Uuid,
     writer: Uuid,
+    reader: Uuid,
+    derived: Uuid,
+    reader_plus: Uuid,
     operated: Uuid,
     outsider: Uuid,
 }
 
+/// The team: `owner` (admin), `writer` (a `writer` row), `reader` (a `reader`
+/// row), `derived` (no row; a `writer` only through a live role bound to the
+/// group), `reader_plus` (a `reader` row AND that role-derived `writer`),
+/// `operated` (an agent linked to `writer`, with its own `writer` row) and
+/// `outsider` (a non-member). Every role string the definer can answer
+/// (`admin`, `writer`, `reader`, `none`) is reached, so the route's mapping
+/// of each onto the host's two booleans is pinned.
 async fn team(pool: &PgPool) -> Team {
     let (owner, _) = viewer_fixture::seed_human_operator(pool, "route-owner").await;
     let (writer, writer_home) = viewer_fixture::seed_human_operator(pool, "route-writer").await;
     let (outsider, _) = viewer_fixture::seed_human_operator(pool, "route-outsider").await;
+    let (reader, _) = viewer_fixture::seed_human_operator(pool, "route-reader").await;
+    let (derived, _) = viewer_fixture::seed_human_operator(pool, "route-derived").await;
+    let (reader_plus, _) = viewer_fixture::seed_human_operator(pool, "route-reader-plus").await;
     let (operated, _) = viewer_fixture::seed_agent_with_group(pool, "route-operated").await;
     let group = viewer_fixture::verb_team_group(pool, "Synthetic Route Team", owner).await;
     viewer_fixture::verb_team_group_add(pool, group, writer, "writer").await;
+    viewer_fixture::verb_team_group_add(pool, group, reader, "reader").await;
+    viewer_fixture::verb_team_group_add(pool, group, reader_plus, "reader").await;
+    let role = "role:route-team-authority";
+    viewer_fixture::bind_new_role_to_group(pool, role, group, "writer", false).await;
+    viewer_fixture::grant_role_now(pool, role, derived).await;
+    viewer_fixture::grant_role_now(pool, role, reader_plus).await;
     sqlx::query(
         "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) VALUES ($1, $2, $3)",
     )
@@ -146,6 +167,9 @@ async fn team(pool: &PgPool) -> Team {
         group,
         owner,
         writer,
+        reader,
+        derived,
+        reader_plus,
         operated,
         outsider,
     }
@@ -281,6 +305,33 @@ async fn the_resolver_and_the_admin_get_exactly_the_hosts_group_authority(pool: 
                 },
             ),
             (
+                "a reader",
+                t.group,
+                GroupAuthority {
+                    writer: false,
+                    admin: false,
+                    live_operator: None,
+                },
+            ),
+            (
+                "a role-derived writer",
+                t.group,
+                GroupAuthority {
+                    writer: true,
+                    admin: false,
+                    live_operator: None,
+                },
+            ),
+            (
+                "a reader that is also a role-derived writer",
+                t.group,
+                GroupAuthority {
+                    writer: true,
+                    admin: false,
+                    live_operator: None,
+                },
+            ),
+            (
                 "a non-member",
                 t.group,
                 GroupAuthority {
@@ -294,7 +345,11 @@ async fn the_resolver_and_the_admin_get_exactly_the_hosts_group_authority(pool: 
                 "the admin" => t.owner,
                 "a human writer" => t.writer,
                 "an operated writer" => t.operated,
-                _ => t.outsider,
+                "a reader" => t.reader,
+                "a role-derived writer" => t.derived,
+                "a reader that is also a role-derived writer" => t.reader_plus,
+                "a non-member" => t.outsider,
+                other => unreachable!("no subject {other}"),
             };
             let before = audit_count(&pool).await;
             let (status, body) = get(app.clone(), &uri(group, agent), &bearer).await;
