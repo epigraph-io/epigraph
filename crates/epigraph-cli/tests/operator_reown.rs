@@ -3722,3 +3722,68 @@ async fn reown_linked_selects_by_the_chain_roots_author_not_the_successors_credi
         "the linked authors' legacy lineages, by the chain root's author"
     );
 }
+
+/// An edge's writer, as `--derived keep-writer` and the spill census read it
+/// (`tables::EDGE_WRITER_SQL`), is the ORIGIN author of its source claim. The
+/// linked actor's restatement of the UNLINKED author's world claim is credited
+/// to the actor since P3, but an edge from it is still attributed to the
+/// unlinked author, as it was when the successor carried that author's credit:
+/// the dry run counts it as SPILL by the unlinked author, and never attributes
+/// it to the linked actor.
+///
+/// Red with `EDGE_WRITER_SQL` reading the source claim's `claims.agent_id`:
+/// the edge's writer becomes the linked actor, so it is not spill.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_from_a_writer_credited_successor_is_attributed_to_the_chain_root(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let by_actor = supersede_as(
+        &pool,
+        fx.c_unlinked,
+        fx.actor,
+        epigraph_db::SupersedeTool::SupersedeClaim,
+    )
+    .await;
+    let author: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(by_actor)
+        .fetch_one(&pool)
+        .await
+        .expect("successor");
+    assert_eq!(
+        author, fx.actor,
+        "CALIBRATION: credited to the linked actor"
+    );
+    fixture::seed_edge(&pool, by_actor, fx.c_world).await;
+
+    let dir = scratch_dir();
+    let claims = dir.join("p3-edge.txt");
+    std::fs::write(&claims, format!("{}\n", fx.c_world)).unwrap();
+    let op = fx.operator.to_string();
+    let r = run_op(
+        &pool,
+        &[
+            "reown-claims",
+            "--claims-file",
+            claims.to_str().unwrap(),
+            "--operator",
+            &op,
+            "--derived",
+            "keep-writer",
+            "--manifest-out",
+            dir.join("p3-edge.jsonl").to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert!(
+        r.stdout
+            .contains(&format!("SPILL-WRITER\t{}\t1\n", fx.unlinked)),
+        "the edge is attributed to the unlinked chain root: {}",
+        r.show()
+    );
+    assert!(
+        !r.stdout.contains(&format!("SPILL-WRITER\t{}\t", fx.actor)),
+        "a linked writer is never spill: {}",
+        r.show()
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
