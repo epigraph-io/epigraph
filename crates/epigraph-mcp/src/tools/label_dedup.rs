@@ -1230,7 +1230,13 @@ async fn write_check(
             };
             let admin_path = grant
                 .is_some_and(|g| crate::tools::admin_write::takes_admin_path(g, viewer, group));
-            let group_writable = viewer.writable_groups().contains(&group) || admin_path;
+            // The gate's owner-group answer is the database's own (label verbs
+            // count migration 392's operator-team grant, which the viewer's
+            // membership list does not), so it alone predicts the write; the
+            // viewer's writable groups and the admin path cover the rest.
+            let group_writable = matches!(grant, Some(OwnershipGrant::OwnerGroup(_)))
+                || viewer.writable_groups().contains(&group)
+                || admin_path;
             if !group_writable {
                 reason.get_or_insert_with(|| {
                     "the claim's owner group is not writable by this identity".to_string()

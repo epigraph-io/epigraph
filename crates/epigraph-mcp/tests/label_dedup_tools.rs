@@ -1893,6 +1893,70 @@ async fn a_target_the_caller_does_not_own_fails_alone(pool: PgPool, t: Transport
     }
 }
 
+/// The plan predicts a label write exactly as apply enforces it. A stdio
+/// server agent live-linked to a human operator holds no membership of the
+/// operator's team, but migration 392's operator-team grant lets it write that
+/// team's claims' labels, and the gate's label verb counts the grant. So a
+/// past-due team claim's close-out (it adds `resolved`) is predicted writable
+/// and the unit applies, and apply commits it. Predicting from the viewer's
+/// membership list alone would call it unwritable while apply admits it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_label_write_through_the_operator_team_grant_is_predicted_as_applied(pool: PgPool) {
+    let bytes = profile_bytes();
+    let c = caller_on(&pool, Transport::Stdio, &bytes, &[FAMILY]).await;
+    let (op, _) = fixture::seed_human_operator(&pool, "ld-392-operator").await;
+    let team = fixture::verb_team_group(&pool, "Synthetic dedup team", op).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    epigraph_db::AgentRepository::link_operator(&mut conn, c.agent, op)
+        .await
+        .expect("live operator link");
+    drop(conn);
+    assert!(
+        !fixture::has_unrevoked_row(&pool, team, c.agent).await,
+        "PREMISE: the server agent holds no team membership"
+    );
+    assert!(
+        !c.viewer.writable_groups().contains(&team),
+        "PREMISE: the viewer's membership list does not write the team"
+    );
+    let item = seed(
+        &pool,
+        op,
+        team,
+        "public",
+        FENCE,
+        &[FAMILY],
+        "2026-07-01T00:00:00Z",
+    )
+    .await;
+
+    let p = params_on(Transport::Stdio, &bytes, &["closeout"]);
+    let plan = plan_ok(&c.server, &c.viewer, p.clone(), c.auth.as_ref()).await;
+    let unit = format!("closeout:{item}");
+    let check = plan["write_check"]
+        .as_array()
+        .expect("write_check")
+        .iter()
+        .find(|w| w["claim_id"] == item.to_string())
+        .cloned()
+        .unwrap_or_else(|| panic!("no write_check for the team item: {plan}"));
+    assert_eq!(check["writable"], true, "{plan}");
+    assert_eq!(check["resolved_gate"], "ok", "{plan}");
+    assert_eq!(unit_check(&plan, &unit)["applies"], true, "{plan}");
+
+    let out = apply_ok(
+        &c.server,
+        &c.viewer,
+        apply_params(&p, &plan_hash(&plan)),
+        c.auth.as_ref(),
+    )
+    .await;
+    assert_eq!(result_for(&out, &unit)["ok"], true, "{out}");
+    assert!(labels_of(&pool, item)
+        .await
+        .contains(&"resolved".to_string()));
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_target_the_caller_does_not_own_fails_only_its_own_unit(pool: PgPool) {
     a_target_the_caller_does_not_own_fails_alone(pool, Transport::Stdio).await;
