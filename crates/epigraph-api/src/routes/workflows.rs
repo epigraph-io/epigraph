@@ -1169,7 +1169,8 @@ pub async fn get_workflow(
 /// the edges' `plan_index` values give, with content, stored hash, the
 /// seed-aware `content_hash_ok`, tenancy, truth, `is_current` and
 /// `heads_diverged`; the `workflows` row's name, generation, goal, parent,
-/// truth and recorded submitter; integrity counts (`hidden_count`,
+/// truth, recorded submitter and owner group (`owner_group_id`, outside the
+/// digest; each item also carries its own); integrity counts (`hidden_count`,
 /// `unindexed_edges`, `plan_index_gaps`, `duplicate_plan_indices`,
 /// `retracted_edges`); and a `wfd1` `digest_echo` only when every count is
 /// zero. Lineage heads are never read as content: an `evolve_step` shows as
