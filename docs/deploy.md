@@ -484,9 +484,10 @@ EPIGRAPH_PUBLIC_BASE_URL=https://<your-host> \
   inputs are refused at startup (backlog bfc2eff8): they derived the signing
   key from public inputs. Without one, every launch
   prints `Generated new agent keypair` and a secret key to stderr, authors as
-  a new random agent, and logs that the ownership-gated tools
-  (`supersede_claim`, `mark_duplicate`, `resolve_backlog_item`) do not
-  enforce owner-equality on stdio.
+  a new random agent, and logs that the claim-control tools
+  (`supersede_claim`, `mark_duplicate`, `resolve_backlog_item`,
+  `update_labels`) refuse on stdio: that agent belongs to no group that owns
+  an existing claim.
 
 **Check:** stderr shows `Session-GUC probe passed`, `Database connected` and
 `Agent identity ready`, and does not show `Generated new agent keypair`.

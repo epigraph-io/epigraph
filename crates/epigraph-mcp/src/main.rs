@@ -217,13 +217,12 @@ struct SelectedSigner {
     /// `true` when the operator DECLARED this identity (rung 0's separate
     /// keys or `--agent-key`); `false` for the `generate()` fallback.
     ///
-    /// The distinction matters to
-    /// `epigraph_mcp::tools::claims::require_owner_or_admin`: its no-`AuthContext`
-    /// fallback compares a claim's author against this server's signer agent,
-    /// which is only a policy when the identity is stable across process
-    /// restarts. Under the fallback the signer is a fresh random keypair per
-    /// process, so that comparison can never match a pre-existing claim — see
-    /// [`EpiGraphMcpFull::with_generated_signer_identity`].
+    /// The distinction matters to the workflow gate
+    /// (`epigraph_mcp::tools::workflow_authority`), which refuses every
+    /// workflow mutation from a server whose signer is a fresh random keypair
+    /// per process: that agent authored nothing that existed before it — see
+    /// [`EpiGraphMcpFull::with_generated_signer_identity`]. Claim control asks
+    /// the claim's owner group instead, where such an agent holds nothing.
     identity_declared: bool,
     /// The agent's IDENTITY public key when it is not the signer's (rung 0,
     /// the separate-signing-key mode): the agent is found by it, and the
@@ -994,16 +993,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         eprintln!("  Public key: {}", hex::encode(signer.public_key()));
         eprintln!("  Secret key (save this!): {hex_str}");
-        // Surfaced at boot, not only at the first refused call: with a random
-        // per-process signer the owner-equality fallback in
-        // `require_owner_or_admin` has nothing stable to compare against, so
-        // ownership-gated tools stop enforcing ownership on transports that
-        // carry no AuthContext.
+        // Surfaced at boot, not only at the first refused call: a random
+        // per-process signer's agent belongs to no group but its own fresh
+        // personal group, so on transports that carry no AuthContext every
+        // claim-control act on an existing claim is refused, and so is every
+        // workflow mutation.
         tracing::warn!(
             "No declared signer identity (--agent-key / separate signing key absent): a fresh keypair \
-             was generated for this process. Ownership-gated tools (supersede_claim, \
-             mark_duplicate, resolve_backlog_item) will therefore NOT enforce owner-equality on \
-             transports without an AuthContext (stdio). Pass --agent-key for strict enforcement."
+             was generated for this process. Its agent controls no existing claim's owner group, \
+             so claim-control tools (supersede_claim, mark_duplicate, resolve_backlog_item, \
+             update_labels) refuse on transports without an AuthContext (stdio), and workflow \
+             mutations are refused. Pass --agent-key for a stable identity."
         );
     }
 
@@ -1393,9 +1393,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The label-dedup profile root and pin (set by the host when a
         // workflow ships a dedup profile).
         .with_label_dedup_config(epigraph_mcp::tools::label_dedup::LabelDedupConfig::from_env());
-        // Rung-4 signer: the owner-equality fallback in
-        // `require_owner_or_admin` has no stable identity to compare against.
-        // See `EpiGraphMcpFull::with_generated_signer_identity`.
+        // Rung-4 signer: no stable identity, so the workflow gate refuses its
+        // mutations. See `EpiGraphMcpFull::with_generated_signer_identity`.
         let server = if identity_declared {
             server
         } else {
@@ -1777,8 +1776,8 @@ mod signer_selection_tests {
 
     /// `identity_declared` must track the RUNG: rungs 0 and 3 are declarations
     /// by the operator; only rung 4 is not. A consumer that classified an
-    /// explicit `--agent-key` as undeclared would silently disable
-    /// owner-equality enforcement for it.
+    /// explicit `--agent-key` as undeclared would refuse it every workflow
+    /// mutation.
     #[test]
     fn identity_declared_tracks_the_rung() {
         let rung3 = select_signer(

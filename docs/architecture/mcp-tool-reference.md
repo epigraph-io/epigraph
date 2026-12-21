@@ -898,11 +898,14 @@ acting session writes (FA04). The acting session is the caller's, or on the
 `claims:admin` borrow this server agent's stamp, so a borrowing caller may name
 a private claim it can only read when the server agent writes its group.
 
-**Who may.** Scope `claims:write`, and write authority over the group that
-owns the retracted claim (admin or writer membership; authorship alone is not
-enough), or `claims:admin` for a claim the caller can read in a group this
-server agent writes. A readable claim the caller may not retire is refused
-with `data.error = "not_owner"`, `data.rule = "not_claim_writer"`. A
+**Who may.** A retraction retires the claim, so it needs scope
+`claims:write` and ADMIN membership in the group that owns the retracted
+claim (a writer of that group is not enough, and authorship alone is no
+authority at all), or `claims:admin` for a claim the caller can read in a
+group this server agent writes. A readable claim whose owner group the caller
+writes but does not administer is refused with `data.error = "not_owner"`,
+`data.rule = "not_claim_admin"`; one whose owner group it holds nothing in,
+with `data.rule = "not_claim_writer"`. Nothing is written either way. A
 `claims:admin` caller on a claim it does not write acts on this server agent's
 stamp, as `supersede_claim` does. The HTTP twin has no borrow: it acts on the
 caller's own stamp, so there `claims:admin` does not reach a claim in a group
@@ -952,8 +955,13 @@ labels commit together on one transaction stamped with the calling agent's
 write authority, or nothing is written and the call fails (a retry is safe).
 Only the resolution claim's embedding runs after the commit, best-effort.
 
-**Authority.** The original must be owned by a group the calling agent can
-write. A token with a live `claims:admin` grant on its own client record may
+**Authority.** The calling agent must hold writer or admin membership in the
+group that owns the original, or that group's operator-team label grant (an
+agent operated by the team's admin may write the team's labels). Authorship
+alone is not write authority, and being the author's operator or delegate
+grants nothing. Anyone else is refused with `data.error = "not_owner"`,
+`data.rule = "not_claim_writer"` and nothing written, on every transport.
+A token with a live `claims:admin` grant on its own client record may
 retire another group's item: the resolution claim and its edges are still the
 admin's own, in the admin's own group, and only the original's labels are
 written through the audited admin path. That path records the admin as
@@ -1563,15 +1571,13 @@ nothing written.
 On a claim you can write, evidence_owner="claim_owner", truth_written=true and
 cache_written=true, as before.
 
-LABELS take update_labels' ownership rule even on a claim you can write: over
-HTTP (authenticated) a call that carries labels requires ownership of the
-claim (you authored it, you are its author's operator, you act for its author
-or its author's operator through a live delegated run token, or your token
-carries claims:admin), so a writer of the owning group who did not author the
-claim is refused with nothing written; on stdio only the 'resolved' label is
-gated (you must be the author or an agent linked to the same operator as its
-author; a server with no declared signer identity may retire only claims it
-authored) and every other label is ungated.
+LABELS take update_labels' ownership rule on every transport: a call that
+carries labels needs writer or admin membership in the group that owns the
+claim, or that group's operator-team label grant, or (HTTP) claims:admin. So a
+writer of the owning group labels a colleague's claim, and an author outside
+that group is refused (`data.error = "not_owner"`,
+`data.rule = "not_claim_writer"`) with nothing written. The calling agent is
+your own OAuth agent over HTTP and this server's own agent on stdio.
 
 A group-private claim you cannot read is reported as not found; one you can
 read but not write is refused. If the claim's owner later makes it non-public,

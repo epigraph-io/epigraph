@@ -123,8 +123,8 @@
 //!   one on every start, so no rule above can name it: it used to be admitted
 //!   on any row that passed the read and group-write check, with a WARN
 //!   ("ownership is undecidable"), recorded as `arm = undeclared_signer`. That
-//!   arm is gone. `tools::claims::require_owner_or_admin` still decides claims
-//!   on stdio by its own rule.
+//!   arm is gone. Claims are decided by their owner group
+//!   (`tools::claims::require_owner_or_admin`), on every transport.
 //! * PROVENANCE. Every write admitted over the authenticated transport is
 //!   recorded on its own transaction ([`record_workflow_write`]): the admin
 //!   arm's `workflows.admin_write` row, and for every other arm
@@ -365,7 +365,7 @@ pub(crate) async fn require_workflow_authority(
         return Ok(grant(WorkflowArm::Submitter));
     }
     // 2. The submitter's operator (#503; HTTP admits the operator itself, never
-    //    the actor arm, exactly as `require_owner_or_admin` does).
+    //    the actor arm, as the agent-keyed perspective and edge rules do).
     if crate::tools::claims::operator_arm_allows(&mut *conn, caller_agent, owner, false).await? {
         return Ok(grant(WorkflowArm::Operator));
     }

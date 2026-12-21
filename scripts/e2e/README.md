@@ -423,6 +423,9 @@ item additive or a fix (measured by the review, TIP vs BASE, unless noted):
    operator links for the declared-signer fleet agents, and change step 8 to
    `resolve_backlog_item` in the same rollout. Neither can be checked from this
    repository; if they cannot land together, open a cross-repo backlog item.
+   Since ownership P1 an operator link grants no control: a fleet agent
+   retires an item only when it holds writer (or admin) membership in the
+   group that owns the item, so the precondition is now that membership.
 2. **The unauthenticated socket's cross-group writes** stop (above). Identify
    what uses that listener in production before deploying, or decide that it
    should keep them under an explicit audited principal.
