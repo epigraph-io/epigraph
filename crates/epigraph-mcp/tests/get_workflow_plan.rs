@@ -96,7 +96,12 @@ fn assert_items_are_the_vectors(p: &Value) {
 
 /// Another caller reads the public plan through the tool: the vectors' items,
 /// order and digest, the ingesting caller as the recorded submitter, and the
-/// `workflows` row's stored owner group as `owner_group_id`.
+/// `workflows` row's stored owner group as `owner_group_id`. Here the row and
+/// the items share one group, so this assertion pins presence and value only;
+/// the case that tells the row's group from an item's is
+/// `a_caller_who_sees_no_edge_gets_not_found_and_nothing_else`, and the
+/// application-role (no `BYPASSRLS`) case is the REST twin in
+/// `epigraph-api/tests/workflow_frozen_plan_read.rs`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_tool_reads_the_vector_plan_and_digest(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
