@@ -94,7 +94,7 @@ async fn add_member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
 
 async fn docket_item(pool: &PgPool, agent: Uuid, content: &str) -> Uuid {
     let item = fixture::seed_public_claim(pool, agent, content).await;
-    sqlx::query("UPDATE claims SET labels = ARRAY['decision'] WHERE id = $1")
+    sqlx::query("UPDATE claims SET labels = ARRAY['decision', 'backlog'] WHERE id = $1")
         .bind(item)
         .execute(pool)
         .await
