@@ -162,7 +162,6 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
     // wraps it. A rename, not a new ungated write.
     ("claim.rs::evolve_step_conn", "caller-supplied id"),
 
-    ("claim.rs::merge_properties", "caller-supplied id"),
     ("claim.rs::patch_claim_atomic_conn", "caller-supplied id"),
     (
         "claim.rs::supersede_act_conn",

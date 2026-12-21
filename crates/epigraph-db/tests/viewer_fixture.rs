@@ -1229,6 +1229,20 @@ pub async fn papers_default_to_an_open_licence(pool: &PgPool) {
         .expect("an open default licence for this test's papers");
 }
 
+/// Give an existing claim to a fresh agent's group and return that agent's
+/// viewer: a caller that may EDIT the claim. For a test whose seed left the
+/// claim world-owned, which no session writes.
+pub async fn adopt_claim(pool: &PgPool, claim: Uuid) -> Viewer {
+    let (agent, group) = seed_agent_with_group(pool, "claim-owner").await;
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("own the claim");
+    Viewer::resolve(pool, agent).await.expect("owner viewer")
+}
+
 /// A role-attached agent in its role's holder gap, on an armed database
 /// (migration 166): what a write test needs to ask whether the role-holder
 /// rule (`ROL01`) reaches a path. See [`role_gap`].
