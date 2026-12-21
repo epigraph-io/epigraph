@@ -1,34 +1,33 @@
-//! Caller `labels` on a hierarchical ingest must not reach a claim ANOTHER
-//! agent authored, even one the ingest converges onto and the ingesting agent's
-//! stamp can write (drain unit U035, council finding on the resolved branch).
+//! Caller `labels` on a hierarchical ingest that CONVERGES onto an existing
+//! claim are merged by the claim's OWNER GROUP, never its author (ownership
+//! P1, backlog 2e2c3ec3: teams own, writers get credit).
 //!
-//! # The hole this pins
+//! # The rule
 //!
 //! An atom is content-addressed: `ClaimRepository::create_conn` resolves to any
-//! existing row with the same `content_hash`, whoever authored it, and
-//! `persist_planned_claim` then marks it "resolved to existing". The walk merges
-//! the document's label set onto that row through `label_resolved_claim`, whose
-//! only check is RLS. Under D1 a `writer` of a TEAM group passes RLS on a
-//! colleague's claim owned by that team. Before caller labels existed only
-//! `doi:<key>` took this path, and that fixed prefix can never spell a
-//! workflow label. Caller vocabulary can: `labels: ["resolved"]` on an atom
-//! whose text equals a colleague's backlog item retired it, with no
-//! `Resolves <id>:` trail, past `claims.rs::gate_retirement_label` and the
-//! HTTP `require_owner_or_admin` bar that `update_labels` applies.
+//! existing row with the same `content_hash`, whoever wrote it, and the walk
+//! then merges the document's label set onto that row
+//! (`ingest_walk::labels_for_resolved_claim`). The caller's own labels ride
+//! along only when the ingesting agent is a live writer of the row's owning
+//! group: the same question `update_labels` asks (a writer may add any label,
+//! `resolved` included). Otherwise only the document's `doi:<key>` label is
+//! merged, and the withheld labels are disclosed in the response.
 //!
-//! # What stays, pinned as calibration
+//! Before P1 the rule was author equality: a colleague's claim owned by a team
+//! both write got only `doi:`, and the claim's author got its labels merged
+//! even after it stopped writing the owning group.
 //!
-//! * the document's own `doi:<key>` label still lands on the colleague's row
-//!   (unchanged behaviour, and the proof that the resolved branch ran and RLS
-//!   admitted the write — without it, an absent `resolved` could just mean the
-//!   label step never reached the row);
-//! * the caller labels still land on every claim the ingest CREATED (its own).
+//! # Both deployment shapes
 //!
-//! Both of the server's pools are downgraded to `epigraph_app`, so RLS answers
-//! as in production: on the `#[sqlx::test]` superuser pool every arm here would
-//! be vacuous (`update_with_evidence_label_ownership.rs` explains why). Seeding
-//! runs on the superuser pool. Deliberately does NOT use `tests/common`: that
-//! helper DROPs `uq_claims_content_hash_agent`.
+//! The colleague case runs on the APPLICATION ROLE (both server pools
+//! downgraded to `epigraph_app`, row security live, as in production) and on
+//! the `#[sqlx::test]` SUPERUSER harness. The ex-writer author case is
+//! decisive on the harness: row security admits every write there, so the gate
+//! is the only thing between the caller's labels and the row; on the
+//! application role the database refuses even the `doi:` label, and that arm
+//! pins only that nothing of the caller's lands. Seeding runs on the superuser
+//! pool. Deliberately does NOT use `tests/common`: that helper DROPs
+//! `uq_claims_content_hash_agent`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -66,6 +65,16 @@ async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
     let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
     let embedder = McpEmbedder::new(plain.clone(), None).with_scoped_pool(scoped.clone());
     EpiGraphMcpFull::new(plain, AgentSigner::generate(), embedder, false).with_scoped_pool(scoped)
+}
+
+/// An ingesting server on the harness SUPERUSER, built from a stamping
+/// `ScopedPool` so the walk runs the production `begin_author_stamped_tx` path.
+async fn harness_server(pool: &PgPool) -> EpiGraphMcpFull {
+    fixture::papers_default_to_an_open_licence(pool).await;
+    let scoped = fixture::scoped_pool(pool).await;
+    let embedder = McpEmbedder::new(pool.clone(), None).with_scoped_pool(scoped.clone());
+    EpiGraphMcpFull::new(pool.clone(), AgentSigner::generate(), embedder, false)
+        .with_scoped_pool(scoped)
 }
 
 async fn team_with_writers(pool: &PgPool, writers: &[Uuid]) -> Uuid {
@@ -135,9 +144,33 @@ fn doc_b(labels: &[&str]) -> epigraph_ingest::document::schema::DocumentExtracti
     .expect("extraction")
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn caller_labels_do_not_reach_a_colleagues_converged_claim(pool: PgPool) {
-    let server = app_role_server(&pool).await;
+fn response_json(result: &rmcp::model::CallToolResult) -> serde_json::Value {
+    let text = &result
+        .content
+        .first()
+        .expect("content")
+        .as_text()
+        .expect("text")
+        .text;
+    serde_json::from_str(text).expect("JSON response")
+}
+
+async fn the_only_row_with_the_atom(pool: &PgPool) -> Vec<Uuid> {
+    sqlx::query_scalar("SELECT id FROM claims WHERE content = $1")
+        .bind(ATOM)
+        .fetch_all(pool)
+        .await
+        .expect("rows with the atom's content")
+}
+
+/// The ingesting agent B and a colleague A both write the team; A wrote the
+/// claim. B's ingest converges onto it and merges B's caller labels: B
+/// controls the claim through the team, whoever wrote it.
+async fn caller_labels_reach_a_team_claim_a_colleague_wrote(
+    pool: PgPool,
+    server: EpiGraphMcpFull,
+    shape: &str,
+) {
     let agent_b = server.server_agent_id().await.expect("server agent");
     let (agent_a, _personal_a) = fixture::seed_agent_with_group(&pool, "u035-colleague").await;
     let team = team_with_writers(&pool, &[agent_a, agent_b]).await;
@@ -153,55 +186,112 @@ async fn caller_labels_do_not_reach_a_colleagues_converged_claim(pool: PgPool) {
     )
     .await
     .expect("paper B ingests");
-
-    // Exactly one row: B converged onto A's claim rather than inserting its own.
-    let rows: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM claims WHERE content = $1")
-        .bind(ATOM)
-        .fetch_all(&pool)
-        .await
-        .expect("rows with the atom's content");
-    assert_eq!(rows, vec![colleague], "B must resolve to A's claim");
+    assert_eq!(
+        the_only_row_with_the_atom(&pool).await,
+        vec![colleague],
+        "{shape}: B must resolve to A's claim"
+    );
 
     let labels = labels_of(&pool, colleague).await;
+    let doi = format!("doi:{DOI_B}");
+    for want in ["resolved", "stage:b", "backlog", doi.as_str()] {
+        assert!(
+            labels.iter().any(|l| l == want),
+            "{shape}: a team writer's ingest must merge {want:?} onto the team's claim: {labels:?}"
+        );
+    }
+    let json = response_json(&result);
+    assert_eq!(
+        json["converged_claims_caller_labels_withheld"], 0,
+        "{shape}: nothing was withheld: {json}"
+    );
+    assert_eq!(json["converged_claims_unlabelled"], 0, "{shape}: {json}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn caller_labels_reach_a_team_claim_a_colleague_wrote_on_the_app_role(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    caller_labels_reach_a_team_claim_a_colleague_wrote(pool, server, "app-role").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn caller_labels_reach_a_team_claim_a_colleague_wrote_on_the_harness(pool: PgPool) {
+    let server = harness_server(&pool).await;
+    caller_labels_reach_a_team_claim_a_colleague_wrote(pool, server, "harness").await;
+}
+
+/// B WROTE the team's claim, then stopped writing the team (demoted to
+/// `reader`). Its ingest converges onto its own claim, and its caller labels
+/// are withheld: authorship confers no control.
+async fn an_ex_writer_authors_caller_labels_are_withheld(
+    pool: PgPool,
+    server: EpiGraphMcpFull,
+    shape: &str,
+) -> (Vec<String>, serde_json::Value) {
+    let agent_b = server.server_agent_id().await.expect("server agent");
+    let team = team_with_writers(&pool, &[agent_b]).await;
+    let own = colleague_backlog_claim(&pool, agent_b, team).await;
+    sqlx::query(
+        "UPDATE group_memberships SET role = 'reader' WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(team)
+    .bind(agent_b)
+    .execute(&pool)
+    .await
+    .expect("demote the author");
+    let viewer = fixture::public_viewer(&pool).await;
+
+    let result = do_ingest_document(
+        &server,
+        &viewer,
+        &doc_b(&["resolved", "stage:b"]),
+        None,
+        epigraph_core::VisibilityChoice::Public,
+    )
+    .await
+    .expect("paper B ingests");
+    assert_eq!(
+        the_only_row_with_the_atom(&pool).await,
+        vec![own],
+        "{shape}: B must resolve to its own claim"
+    );
+    let labels = labels_of(&pool, own).await;
     for refused in ["resolved", "stage:b"] {
         assert!(
             !labels.iter().any(|l| l == refused),
-            "caller label {refused:?} reached a claim another agent authored: {labels:?}"
+            "{shape}: caller label {refused:?} reached a claim whose owning group the \
+             ingesting author no longer writes: {labels:?}"
         );
     }
-    let doi_b = format!("doi:{DOI_B}");
-    assert!(
-        labels.contains(&doi_b) && labels.iter().any(|l| l == "backlog"),
-        "calibration: the colleague's row keeps `backlog` and gains this document's \
-         {doi_b:?} label exactly as before caller labels existed: {labels:?}"
-    );
+    (labels, response_json(&result))
+}
 
-    let text = &result
-        .content
-        .first()
-        .expect("content")
-        .as_text()
-        .expect("text")
-        .text;
-    let json: serde_json::Value = serde_json::from_str(text).expect("JSON response");
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ex_writer_authors_caller_labels_are_withheld_on_the_harness(pool: PgPool) {
+    let server = harness_server(&pool).await;
+    let (labels, json) =
+        an_ex_writer_authors_caller_labels_are_withheld(pool, server, "harness").await;
+    // Row security admits every write here, so the doi: label lands: the
+    // resolved branch ran, and only the gate kept the caller's labels off.
+    assert!(
+        labels.contains(&format!("doi:{DOI_B}")),
+        "calibration: the document's doi: label lands: {labels:?}"
+    );
     assert_eq!(
         json["converged_claims_caller_labels_withheld"], 1,
         "the withheld caller labels must be disclosed, not swallowed: {json}"
     );
-    assert_eq!(
-        json["converged_claims_unlabelled"], 0,
-        "the doi: label landed, so the row is not unlabelled: {json}"
-    );
+}
 
-    // Calibration: B's own new claims still carry its caller labels.
-    let thesis: Uuid = sqlx::query_scalar("SELECT id FROM claims WHERE content = $1")
-        .bind(THESIS)
-        .fetch_one(&pool)
-        .await
-        .expect("B's thesis");
-    let own = labels_of(&pool, thesis).await;
-    assert!(
-        own.iter().any(|l| l == "stage:b"),
-        "the ingest's own claims must still carry its caller labels: {own:?}"
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ex_writer_authors_caller_labels_are_withheld_on_the_app_role(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    // The database refuses the ex-writer every label on the team's row, doi:
+    // included; the shared body asserts none of the caller's landed.
+    let (_labels, json) =
+        an_ex_writer_authors_caller_labels_are_withheld(pool, server, "app-role").await;
+    assert_eq!(
+        json["converged_claims_unlabelled"], 1,
+        "the refused label write is disclosed: {json}"
     );
 }
