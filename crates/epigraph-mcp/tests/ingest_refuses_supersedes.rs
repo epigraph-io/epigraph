@@ -489,3 +489,160 @@ async fn an_ingest_workflow_relationship_of_supersedes_is_refused(pool: PgPool) 
         "CONTROL: the relationship edge was written"
     );
 }
+
+// ── P4: CORROBORATED is the re-assertion acts' alone ────────────────────────
+
+const CORROBORATED_SPELLINGS: [&str; 3] = ["CORROBORATED", "Corroborated", "corroborated"];
+
+/// The refusal is the caller's payload error with COR01 and the spelling.
+fn assert_corroborated_refused(err: &McpError, spelling: &str, what: &str) {
+    assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{what}: {err:?}");
+    assert!(
+        err.message.contains("COR01: ") && err.message.contains(spelling),
+        "{what}: the refusal names the code and the spelling: {err:?}"
+    );
+}
+
+async fn assert_no_corroborated_document(pool: &PgPool, tag: &str, what: &str) {
+    assert_eq!(
+        papers_with_doi(pool, &doi(tag)).await,
+        0,
+        "{what}: no papers row"
+    );
+    assert_eq!(
+        claims_tagged(pool, &format!("k12a ingest {tag}")).await,
+        0,
+        "{what}: no claim"
+    );
+    assert_eq!(
+        edges_spelled(pool, "CORROBORATED").await,
+        0,
+        "{what}: no CORROBORATED edge"
+    );
+}
+
+/// Ownership spec P4: every document entry (the detached inline handler,
+/// the core `wait: true` and the CLI run, and the spine) refuses an
+/// extraction naming `CORROBORATED` in any spelling before any write.
+/// CONTROL: the evidence relationship `corroborates` ingests through the core.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_document_entry_refuses_a_corroborated_relationship(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = server(&pool).await;
+
+    for (i, spelling) in CORROBORATED_SPELLINGS.iter().enumerate() {
+        let tag = format!("p4-inline-{i}");
+        let err = ingest_document_inline(
+            &server,
+            &viewer,
+            IngestDocumentInlineParams {
+                extraction: document(&tag, spelling),
+                wait: Some(false),
+                visibility: Some("public".to_string()),
+                group_id: None,
+                workflow_id: None,
+                refuse_other_scope_copy: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("refused by the handler, not queued");
+        assert_corroborated_refused(&err, spelling, "inline");
+        assert_no_corroborated_document(&pool, &tag, "inline").await;
+
+        let tag = format!("p4-core-{i}");
+        let err = do_ingest_document(
+            &server,
+            &viewer,
+            &document(&tag, spelling),
+            None,
+            epigraph_core::VisibilityChoice::Public,
+        )
+        .await
+        .expect_err("the core refuses it");
+        assert_corroborated_refused(&err, spelling, "core");
+        assert_no_corroborated_document(&pool, &tag, "core").await;
+
+        let tag = format!("p4-spine-{i}");
+        let err = do_ingest_document_spine(
+            &server,
+            &viewer,
+            &document(&tag, spelling),
+            None,
+            epigraph_core::VisibilityChoice::Public,
+        )
+        .await
+        .expect_err("the spine refuses it");
+        assert_corroborated_refused(&err, spelling, "spine");
+        assert_no_corroborated_document(&pool, &tag, "spine").await;
+    }
+
+    do_ingest_document(
+        &server,
+        &viewer,
+        &document("p4-core-control", "corroborates"),
+        None,
+        epigraph_core::VisibilityChoice::Public,
+    )
+    .await
+    .expect("CONTROL: the same document with corroborates ingests");
+    assert!(
+        edges_spelled(&pool, "corroborates").await >= 1,
+        "CONTROL: the relationship edge was written"
+    );
+}
+
+/// Ownership spec P4: MCP `ingest_workflow` refuses an extraction naming
+/// `CORROBORATED` in any spelling before its stamped transaction.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_workflow_relationship_of_corroborated_is_refused(pool: PgPool) {
+    let server = server(&pool).await;
+    let (h, _) = fixture::seed_human_operator(&pool, "p4-wf").await;
+    let auth = token(h);
+    let viewer = tools::viewer::request_viewer(&server, Some(&auth))
+        .await
+        .expect("HTTP viewer");
+
+    for (i, spelling) in CORROBORATED_SPELLINGS.iter().enumerate() {
+        let canonical = format!("p4-wf-{i}");
+        let err = tools::workflow_ingest::ingest_workflow(
+            &server,
+            &viewer,
+            IngestWorkflowParams {
+                extraction: workflow(&canonical, spelling),
+                tenancy: None,
+                embed: Some(false),
+                force_new: None,
+            },
+            Some(&auth),
+        )
+        .await
+        .expect_err("a CORROBORATED relationship is refused");
+        assert_corroborated_refused(&err, spelling, spelling);
+        assert_eq!(
+            workflows_named(&pool, &canonical).await,
+            0,
+            "{spelling}: no row"
+        );
+        assert_eq!(
+            edges_spelled(&pool, "CORROBORATED").await,
+            0,
+            "{spelling}: no CORROBORATED edge"
+        );
+    }
+
+    tools::workflow_ingest::ingest_workflow(
+        &server,
+        &viewer,
+        IngestWorkflowParams {
+            extraction: workflow("p4-wf-control", "corroborates"),
+            tenancy: None,
+            embed: Some(false),
+            force_new: None,
+        },
+        Some(&auth),
+    )
+    .await
+    .expect("CONTROL: the same workflow with corroborates ingests");
+    assert_eq!(workflows_named(&pool, "p4-wf-control").await, 1, "CONTROL");
+}
