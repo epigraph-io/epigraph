@@ -1037,6 +1037,10 @@ async fn a_delegate_that_writes_the_owner_group_is_recorded_as_its_writer(pool: 
             "{label}: {refused}"
         );
         assert_eq!(row_counts(&pool).await, before, "{label}: nothing written");
+        assert!(
+            !soft_deleted(&pool, revised).await,
+            "{label}: the step is still in its plan"
+        );
     }
     let rows = caller_writes(&pool, w.own_wf, w.d).await;
     let arms: Vec<(&str, &str, Option<&str>)> = rows

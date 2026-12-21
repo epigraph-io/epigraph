@@ -1849,7 +1849,7 @@ async fn edges_from(pool: &PgPool, wf: Uuid) -> Vec<(String, String, Uuid)> {
 async fn the_operator_and_its_delegate_publish_the_next_generation_only_as_owner_group_writers(
     pool: PgPool,
 ) {
-    let (o1, og1) = fixture::seed_human_operator(&pool, "workflow-plan-o1").await;
+    let (o1, _) = fixture::seed_human_operator(&pool, "workflow-plan-o1").await;
     let (curator, curator_own) =
         fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
     let api = Api::prod_shaped(&pool).await;

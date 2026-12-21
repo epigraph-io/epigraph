@@ -824,7 +824,6 @@ struct World {
     rb_g: Uuid,
     rb_role: Uuid,
     dr: Uuid,
-    dr_g: Uuid,
     c: Uuid,
     c_server: epigraph_mcp::server::EpiGraphMcpFull,
 }
@@ -834,7 +833,7 @@ const LEGACY: &str = "acme-legacy-system-written";
 async fn world(pool: &PgPool) -> World {
     let (op, op_g) = fixture::seed_human_operator(pool, "acme-operator").await;
     let (rb, rb_g) = fixture::seed_human_operator(pool, "acme-role-member").await;
-    let (dr, dr_g) = fixture::seed_human_operator(pool, "acme-roster-member").await;
+    let (dr, _) = fixture::seed_human_operator(pool, "acme-roster-member").await;
     let system = {
         let mut conn = pool.acquire().await.expect("acquire");
         epigraph_ingest_executor::get_or_create_system_agent(&mut conn)
@@ -917,7 +916,6 @@ async fn world(pool: &PgPool) -> World {
         rb_g,
         rb_role,
         dr,
-        dr_g,
         c,
         c_server,
     }
