@@ -238,18 +238,22 @@ async fn an_http_workflow_ingest_relationship_of_supersedes_is_refused(pool: PgP
 /// record) is refused by `POST /api/v1/workflows/ingest` in every spelling,
 /// with its code, before any write. CONTROL: the evidence relationship
 /// `corroborates` ingests and writes its edge.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_http_workflow_ingest_relationship_of_corroborated_is_refused(pool: PgPool) {
+async fn assert_http_workflow_ingest_refuses_corroborated(pool: &PgPool, state: &AppState) {
+    let pool = pool.clone();
     system_agent_registered(&pool).await;
     let (caller, _) = seed_agent_with_group(&pool, "p4-rest-wf-caller").await;
-    let state = app_role_state(&pool).await;
 
-    for (i, spelling) in ["CORROBORATED", "Corroborated", "corroborated"]
-        .iter()
-        .enumerate()
+    for (i, spelling) in [
+        "CORROBORATED",
+        "Corroborated",
+        "corroborated",
+        "cOrRoBoRaTeD",
+    ]
+    .iter()
+    .enumerate()
     {
         let canonical = format!("p4-rest-wf-{i}");
-        let e = ingest(&pool, &state, caller, &canonical, spelling)
+        let e = ingest(&pool, state, caller, &canonical, spelling)
             .await
             .expect_err("a CORROBORATED relationship is refused");
         let (status, text) = rendered(e).await;
@@ -280,7 +284,7 @@ async fn an_http_workflow_ingest_relationship_of_corroborated_is_refused(pool: P
         );
     }
 
-    ingest(&pool, &state, caller, "p4-rest-wf-control", "corroborates")
+    ingest(&pool, state, caller, "p4-rest-wf-control", "corroborates")
         .await
         .unwrap_or_else(|e| panic!("CONTROL: a corroborates relationship ingests: {e:?}"));
     assert_eq!(
@@ -293,4 +297,29 @@ async fn an_http_workflow_ingest_relationship_of_corroborated_is_refused(pool: P
         1,
         "CONTROL: the relationship edge was written"
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_http_workflow_ingest_relationship_of_corroborated_is_refused(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    assert_http_workflow_ingest_refuses_corroborated(&pool, &state).await;
+}
+
+/// The same refusal on a superuser state (the raw pool and a ScopedPool on the
+/// harness's own login), so it cannot depend on the login.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_http_workflow_ingest_relationship_of_corroborated_is_refused_on_the_superuser_harness(
+    pool: PgPool,
+) {
+    let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+    state.scoped = Some(
+        ScopedPool::connect(&database_url_for(&pool).await, SessionGucMode::Session)
+            .await
+            .expect("superuser ScopedPool"),
+    );
+    state
+        .load_entity_type_cache()
+        .await
+        .expect("load the entity-type cache");
+    assert_http_workflow_ingest_refuses_corroborated(&pool, &state).await;
 }
