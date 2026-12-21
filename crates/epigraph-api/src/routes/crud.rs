@@ -1538,8 +1538,9 @@ pub struct AssignUnthemedRequest {
 ///
 /// # Only the claims the caller can write
 ///
-/// Each batch runs on the request's connection, under the caller's row
-/// security, and each commits on its own. Row security hides the claims the
+/// Each batch runs and commits on its own transaction stamped with the caller
+/// (backlog d7368e01), so the database judges the caller: an agent attached to
+/// a role nobody holds is refused `ROL01`. Row security hides the claims the
 /// caller cannot read, and a batch holding a claim it can read but not write
 /// (another group's public claim) is refused by the database as a whole with
 /// SQLSTATE 42501 (prod, 2026-11-21: "new row violates row-level security
@@ -1568,20 +1569,22 @@ pub async fn assign_unthemed(
     let mut total = 0i64;
 
     loop {
-        let assigned =
-            ClaimThemeRepository::assign_unthemed_batch(&state.db_pool, &viewer, batch_size)
-                .await
-                .map_err(|e| {
-                    if crate::errors::db_is_insufficient_privilege(&e) {
-                        assign_unthemed_refused(total)
-                    } else {
-                        e.into()
-                    }
-                })?;
+        let mut tx = state.write_as(&viewer, "assign_unthemed").await?;
+        let assigned = ClaimThemeRepository::assign_unthemed_batch(&mut *tx, &viewer, batch_size)
+            .await
+            .map_err(|e| {
+                if crate::errors::db_is_insufficient_privilege(&e) {
+                    assign_unthemed_refused(total)
+                } else {
+                    e.into()
+                }
+            })?;
 
         if assigned == 0 {
             break;
         }
+        // One commit per batch: a later refusal keeps the batches before it.
+        tx.commit().await?;
         total += assigned;
     }
 

@@ -109,10 +109,11 @@ have FORCED row-level security. Only a member of `epigraph_maintenance` (the
 DSN in `epigraph-api.env` that earlier versions of this file used now sees, and
 updates, only a subset: the projection and the assign "succeed" on part of the
 corpus and exit 0. `theme_lib.connect` and `maintenance_dsn()` already prefer
-`MAINTENANCE_DATABASE_URL` when it is set. The API's theme routes
-(`/api/v1/themes/assign-unthemed`, `/recompute-centroids`) run on the unstamped
-application pool and have the same limit, and so does `maintain_themes.py`, which
-calls them.
+`MAINTENANCE_DATABASE_URL` when it is set. The API's theme routes have the same
+limit, and so does `maintain_themes.py`, which calls them:
+`/api/v1/themes/assign-unthemed` writes as its caller, so it covers only the
+claims that caller can write, and `/recompute-centroids` runs on the unstamped
+application pool.
 
 Pass the DSN in the environment, never on the command line: argv is visible to
 every user through `ps`.

@@ -947,7 +947,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 94 -> 88 (backlog d7368e01): `reassign_claim` reads on the caller's
 /// `AppState::read_as` connection and writes the claim's theme on its
 /// `AppState::write_as` transaction (`routes/crud.rs` 17 -> 11).
-const HIGH_WATER: usize = 88;
+/// 88 -> 87 (same backlog): `assign_unthemed` runs each batch on the caller's
+/// `AppState::write_as` transaction (`routes/crud.rs` 11 -> 10).
+const HIGH_WATER: usize = 87;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1205,7 +1207,9 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // transaction stamped from the caller's viewer. `create_analysis`'s stays
     // on the pool (`ProvenanceSession::PublicKindPool`): 421 stamps an
     // analysis row public, `analyses` carrying no tenancy.
-    ("routes/crud.rs", 11),
+    // 17 -> 10 (backlog d7368e01): `reassign_claim` (6 sites) and
+    // `assign_unthemed` (1) run on the caller's stamped connections.
+    ("routes/crud.rs", 10),
     // `routes/edges.rs` was 4 and is GONE (backlog 95c3f4fc, migration 421):
     // the provenance rows of `create_edge`, `delete_edge`, `patch_edge` and
     // `relate_claims`, the last post-commit side effects on the raw pool, are

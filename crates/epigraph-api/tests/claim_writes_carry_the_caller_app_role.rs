@@ -4,8 +4,9 @@
 //!
 //! # The defect
 //!
-//! `POST /api/v1/themes/reassign` ran its `UPDATE claims` on `state.db_pool`,
-//! whose sessions carry no principal.
+//! `POST /api/v1/themes/reassign` and `POST /api/v1/themes/assign-unthemed`
+//! ran their `UPDATE claims` on `state.db_pool`, whose sessions carry no
+//! principal.
 //! Every rule the database keys on the writer was blind there. The one these
 //! tests measure is migration 166's role-holder rule: an agent attached to a
 //! role nobody holds may write nothing (`ROL01`), and the rule reads the
@@ -27,11 +28,13 @@ mod viewer_fixture;
 
 use axum::extract::State;
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::{Extension, Json};
 use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::{AuthContext, RequireScopeAdmin, ViewerExtractor};
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::crud::{reassign_claim, ReassignClaimRequest};
+use epigraph_api::routes::crud::{
+    assign_unthemed, reassign_claim, AssignUnthemedRequest, ReassignClaimRequest,
+};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
@@ -183,6 +186,17 @@ async fn reassign(
     .map(|Json(v)| v)
 }
 
+async fn assign(pool: &PgPool, state: &AppState, who: Uuid) -> Result<Value, ApiError> {
+    assign_unthemed(
+        viewer(pool, who).await,
+        State(state.clone()),
+        Some(Extension(auth(who))),
+        Json(AssignUnthemedRequest { batch_size: None }),
+    )
+    .await
+    .map(|Json(v)| v)
+}
+
 // ───────────────────────── POST /api/v1/themes/reassign ─────────────────────
 
 /// The role-holder rule reaches the reassignment. Verified to fail before: the
@@ -299,5 +313,53 @@ async fn a_foreign_public_claims_theme_is_refused_on_both_roles(pool: PgPool) {
         let (status, body) = rendered(e).await;
         assert_eq!(status, 403, "{role}: {body}");
         assert_eq!(theme_of(&pool, to_move).await, Some(far), "{role}");
+    }
+}
+
+// ───────────────────── POST /api/v1/themes/assign-unthemed ──────────────────
+
+/// The role-holder rule reaches the batch assignment. Verified to fail before:
+/// the unstamped batch landed (`assigned: 1`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_role_gap_agents_batch_assignment_is_refused_rol01(pool: PgPool) {
+    let gap = fixture::role_gap(&pool, "own16-assign").await;
+    let claim = public_claim(&pool, gap.human, gap.group, "own16 gap assign").await;
+    let near = theme(&pool, "own16 near", 3).await;
+    fixture::admit_every_claims_update(&pool).await;
+    let state = app_state(&pool).await;
+
+    let e = assign(&pool, &state, gap.agent)
+        .await
+        .expect_err("an agent of an unheld role may assign nothing");
+    let (status, body) = rendered(e).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("ROL01"), "the code is named: {body}");
+    assert_eq!(theme_of(&pool, claim).await, None, "nothing written");
+
+    gap.close(&pool).await;
+    let out = assign(&pool, &state, gap.agent)
+        .await
+        .unwrap_or_else(|e| panic!("CONTROL: the role is held now: {e:?}"));
+    assert_eq!(out["assigned"], 1, "CONTROL: {out}");
+    assert_eq!(theme_of(&pool, claim).await, Some(near), "CONTROL");
+}
+
+/// A writer's own claims, public and group-private, are assigned on a clean
+/// migrate, and each batch is COMMITTED. Verified to fail before: the
+/// unstamped batch was refused `42501` on the caller's own public claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writers_own_unthemed_claims_are_assigned(pool: PgPool) {
+    let (w, g) = fixture::seed_agent_with_group(&pool, "own16-writer").await;
+    let public = public_claim(&pool, w, g, "own16 own public").await;
+    let private = fixture::seed_group_claim(&pool, w, g, "own16 own private").await;
+    fixture::set_claim_embedding(&pool, private, &axis(3)).await;
+    let near = theme(&pool, "own16 near", 3).await;
+
+    let out = assign(&pool, &app_state(&pool).await, w)
+        .await
+        .unwrap_or_else(|e| panic!("a writer assigns its own claims: {e:?}"));
+    assert_eq!(out["assigned"], 2, "{out}");
+    for claim in [public, private] {
+        assert_eq!(theme_of(&pool, claim).await, Some(near));
     }
 }
