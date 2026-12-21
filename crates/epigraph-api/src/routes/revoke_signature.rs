@@ -25,6 +25,17 @@
 //! Legacy Ed25519 signature authentication is NOT accepted on this route —
 //! the revoker's identity must be unambiguously extractable from an
 //! AuthContext so the audit row's `revoked_by` column is meaningful.
+//!
+//! # A scope act, not a claim-control act (ownership P1)
+//!
+//! Revoking a signature is an operator act keyed on that scope and audited in
+//! `claim_signature_revocations`; it does not ask whether the revoker writes
+//! the claim's owning group, which every claim-control route now asks
+//! (`scopes::require_owner_or_admin`). This is the one documented exception
+//! in `viewer_route_table_lint.rs::ROUTE_LAYER_CLAIM_WRITE_CLASSES`. The
+//! transaction is unstamped on the application pool, which on prod is a
+//! non-superuser login without BYPASSRLS, so row security still limits the
+//! rows the `UPDATE` reaches.
 
 use axum::{
     extract::{Path, State},
