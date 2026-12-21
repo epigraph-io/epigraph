@@ -34,6 +34,31 @@ pub enum RevokeOutcome {
     LastAdmin,
 }
 
+/// The team-scoped authority answer of
+/// [`GroupMembershipRepository::team_authority_conn`]: one agent's live
+/// standing in one group, as migration 431's `epigraph_team_authority`
+/// answers it to an admitted caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamAuthority {
+    /// The agent holds a live `writer` or `admin` role in the group.
+    pub writer: bool,
+    /// The agent holds a live `admin` role in the group.
+    pub admin: bool,
+    /// The agent's live human operator, for a member only (`None` for a
+    /// registered human, an unlinked agent and every non-member).
+    pub live_operator: Option<Uuid>,
+}
+
+/// Outcome of [`GroupMembershipRepository::team_authority_conn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamAuthorityOutcome {
+    /// The caller is admitted; the answer for the asked pair.
+    Answered(TeamAuthority),
+    /// The caller is neither a registered team-authority reader nor a live
+    /// admin of the group. The refusal is audited by the database.
+    Refused,
+}
+
 /// Repository for GroupMembership operations
 pub struct GroupMembershipRepository;
 
@@ -944,6 +969,50 @@ impl GroupMembershipRepository {
         .bind(group_id)
         .fetch_one(&mut *conn)
         .await?)
+    }
+
+    /// The team-scoped authority answer for ONE `(group_id, agent_id)` pair,
+    /// on `conn` (migration 431's `epigraph_team_authority`): whether the
+    /// agent is a live writer or admin of the group and who its live operator
+    /// is. Answered only when `conn`'s session principal is a registered
+    /// team-authority reader (the host resolver) or a live admin of
+    /// `group_id`; anyone else gets [`TeamAuthorityOutcome::Refused`].
+    ///
+    /// Every call writes one `team_authority.read` audit row on `conn`, the
+    /// refusal included, so the CALLER must commit the transaction on both
+    /// outcomes: a dropped transaction rolls the audit back.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails, or if the definer answers a role
+    /// this build does not know.
+    pub async fn team_authority_conn(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+        agent_id: Uuid,
+    ) -> Result<TeamAuthorityOutcome, DbError> {
+        let (role, live_operator): (String, Option<Uuid>) = sqlx::query_as(
+            "SELECT role, live_operator FROM public.epigraph_team_authority($1, $2)",
+        )
+        .bind(group_id)
+        .bind(agent_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let (writer, admin) = match role.as_str() {
+            "refused" => return Ok(TeamAuthorityOutcome::Refused),
+            "admin" => (true, true),
+            "writer" => (true, false),
+            "reader" | "none" => (false, false),
+            other => {
+                return Err(DbError::InvalidData {
+                    reason: format!("epigraph_team_authority answered an unknown role {other:?}"),
+                })
+            }
+        };
+        Ok(TeamAuthorityOutcome::Answered(TeamAuthority {
+            writer,
+            admin,
+            live_operator,
+        }))
     }
 
     /// The TEAM groups `agent_id` writes right now, on `conn`: every group of
