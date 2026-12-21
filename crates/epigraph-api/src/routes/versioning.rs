@@ -414,9 +414,9 @@ pub async fn supersede_claim(
     //    Stamped, the owner's supersede commits, and a caller whose writable set
     //    lacks the claim's owner group gets 403 with nothing written.
     let old_claim_id = ClaimId::from_uuid(claim_id);
-    // The ACTING agent, recorded as the replacement's `AUTHORED` edge (backlog
-    // 73085534, ruling R-23): the replacement keeps the retired claim's author,
-    // so this edge is the only record in the graph of who restated it.
+    // The ACTING agent: the replacement's author (ownership P3, backlog
+    // 3d02368f: the writer is the author) and its `AUTHORED` edge (backlog
+    // 73085534). The replacement stays in the retired claim's owner group.
     // `ViewerExtractor` already refuses an agentless token, so a principal-less
     // viewer does not reach here; it is refused rather than recorded as nobody.
     let Some(acting_agent) = viewer.principal() else {
@@ -473,8 +473,8 @@ pub async fn supersede_claim(
         {
             Ok(latest) => {
                 // The version was created by the agent that performed the
-                // act, not by the author the replacement inherits (backlog
-                // 1a54283d, ruling R-85).
+                // act (backlog 1a54283d, ruling R-85), which since ownership
+                // P3 is also the replacement's author.
                 let version_row = ClaimVersionRow {
                     id: uuid::Uuid::new_v4(),
                     claim_id: new_uuid,
@@ -540,12 +540,14 @@ pub async fn supersede_claim(
         message: format!("Failed to commit the supersession: {e}"),
     })?;
 
-    // 9. Publish ClaimSubmitted event for the new claim (fire-and-forget)
+    // 9. Publish ClaimSubmitted event for the new claim (fire-and-forget),
+    //    naming its author: the acting agent (ownership P3, C8), not the
+    //    retired claim's author.
     let _ = state
         .event_bus
         .publish(EpiGraphEvent::ClaimSubmitted {
             claim_id: new_claim_id,
-            agent_id: AgentId::from_uuid(agent_uuid),
+            agent_id: AgentId::from_uuid(acting_agent),
             initial_truth: truth_value,
         })
         .await;

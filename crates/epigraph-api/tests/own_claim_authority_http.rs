@@ -863,3 +863,46 @@ async fn writer_is_author_a_group_writers_http_successor_is_authored_by_the_writ
         .collect();
     assert_eq!(actors, vec![w], "the act edge names W");
 }
+
+/// C8: the `ClaimSubmitted` event a REST supersede publishes for its successor
+/// names the agent that wrote it (the acting writer W), the same agent the
+/// successor is credited to, not the predecessor's author H.
+///
+/// Red before P3: the event named the author the successor inherited (H).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rest_supersedes_claim_submitted_event_names_the_acting_agent(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (h, hg) = seed_agent_with_group(&pool, "c8-human").await;
+    let (w, _) = seed_agent_with_group(&pool, "c8-writer").await;
+    add_member(&pool, hg, w, "writer").await;
+    let c = claim_of(&pool, h, hg, "group", "the group's claim").await;
+    state.event_bus.clear_history().expect("clear the bus");
+
+    let (_, Json(resp)) = supersede_claim(
+        ViewerExtractor(viewer(&pool, w).await),
+        State(state.clone()),
+        human(w, &["claims:write"]),
+        Path(c),
+        supersede_body(c),
+    )
+    .await
+    .expect("a writer of the owning group supersedes");
+    let new = resp.new_claim_id;
+    let submitted: Vec<Uuid> = state
+        .event_bus
+        .get_history()
+        .expect("the bus history")
+        .into_iter()
+        .filter_map(|t| match t.event {
+            epigraph_events::EpiGraphEvent::ClaimSubmitted {
+                claim_id, agent_id, ..
+            } if claim_id.as_uuid() == new => Some(agent_id.as_uuid()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        submitted,
+        vec![w],
+        "one ClaimSubmitted for the successor, naming the acting agent W (not H {h})"
+    );
+}
