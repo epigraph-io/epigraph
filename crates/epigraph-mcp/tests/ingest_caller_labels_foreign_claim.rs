@@ -13,6 +13,12 @@
 //! `resolved` included). Otherwise only the document's `doi:<key>` label is
 //! merged, and the withheld labels are disclosed in the response.
 //!
+//! The question is a LABEL write, so migration 392's operator-team grant
+//! reaches it: an operated agent with no membership of its own, whose live
+//! human operator writes the owning group, gets its caller labels merged, as
+//! MCP `update_labels` admits it. A content-control question would withhold
+//! them.
+//!
 //! Before P1 the rule was author equality: a colleague's claim owned by a team
 //! both write got only `doi:`, and the claim's author got its labels merged
 //! even after it stopped writing the owning group.
@@ -220,6 +226,80 @@ async fn caller_labels_reach_a_team_claim_a_colleague_wrote_on_the_harness(pool:
     caller_labels_reach_a_team_claim_a_colleague_wrote(pool, server, "harness").await;
 }
 
+/// The ingesting agent B holds NO membership of the team; it is live-linked to
+/// a registered human who writes the team and wrote the claim. B's ingest
+/// converges onto the claim and merges B's caller labels through migration
+/// 392's operator-team grant: the walk asks for LABEL control, never content.
+async fn an_operated_agents_caller_labels_reach_its_operators_team_claim(
+    pool: PgPool,
+    server: EpiGraphMcpFull,
+    shape: &str,
+) {
+    let agent_b = server.server_agent_id().await.expect("server agent");
+    let (operator, _) = fixture::seed_human_operator(&pool, "u035-operator").await;
+    let team = team_with_writers(&pool, &[operator]).await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let link = epigraph_db::AgentRepository::link_operator(&mut conn, agent_b, operator)
+            .await
+            .expect("live operator link");
+        assert!(link.link_live, "PREMISE: the operator link is live");
+    }
+    assert!(
+        !fixture::has_unrevoked_row(&pool, team, agent_b).await,
+        "PREMISE: the operated agent holds no team row"
+    );
+    let claim = colleague_backlog_claim(&pool, operator, team).await;
+    let viewer = fixture::public_viewer(&pool).await;
+
+    let result = do_ingest_document(
+        &server,
+        &viewer,
+        &doc_b(&["resolved", "stage:b"]),
+        None,
+        epigraph_core::VisibilityChoice::Public,
+    )
+    .await
+    .expect("paper B ingests");
+    assert_eq!(
+        the_only_row_with_the_atom(&pool).await,
+        vec![claim],
+        "{shape}: B must resolve to the team's claim"
+    );
+
+    let labels = labels_of(&pool, claim).await;
+    let doi = format!("doi:{DOI_B}");
+    for want in ["resolved", "stage:b", "backlog", doi.as_str()] {
+        assert!(
+            labels.iter().any(|l| l == want),
+            "{shape}: an operated agent's ingest must merge {want:?} onto its operator's \
+             team's claim: {labels:?}"
+        );
+    }
+    let json = response_json(&result);
+    assert_eq!(
+        json["converged_claims_caller_labels_withheld"], 0,
+        "{shape}: nothing was withheld: {json}"
+    );
+    assert_eq!(json["converged_claims_unlabelled"], 0, "{shape}: {json}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agents_caller_labels_reach_its_operators_team_claim_on_the_app_role(
+    pool: PgPool,
+) {
+    let server = app_role_server(&pool).await;
+    an_operated_agents_caller_labels_reach_its_operators_team_claim(pool, server, "app-role").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agents_caller_labels_reach_its_operators_team_claim_on_the_harness(
+    pool: PgPool,
+) {
+    let server = harness_server(&pool).await;
+    an_operated_agents_caller_labels_reach_its_operators_team_claim(pool, server, "harness").await;
+}
+
 /// B WROTE the team's claim, then stopped writing the team (demoted to
 /// `reader`). Its ingest converges onto its own claim, and its caller labels
 /// are withheld: authorship confers no control.
@@ -283,11 +363,15 @@ async fn an_ex_writer_authors_caller_labels_are_withheld_on_the_harness(pool: Pg
     );
 }
 
+/// CALIBRATION, not red evidence: on the application role the database
+/// refuses the ex-writer every label on the team's row, `doi:` included, so
+/// `label_resolved_claim` reports the row unlabelled and the withheld counter
+/// cannot move; this arm passes on the author-equality code too. It pins only
+/// that nothing of the caller's lands on the production shape. The decisive
+/// arm is the `_on_the_harness` twin above.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_ex_writer_authors_caller_labels_are_withheld_on_the_app_role(pool: PgPool) {
     let server = app_role_server(&pool).await;
-    // The database refuses the ex-writer every label on the team's row, doi:
-    // included; the shared body asserts none of the caller's landed.
     let (_labels, json) =
         an_ex_writer_authors_caller_labels_are_withheld(pool, server, "app-role").await;
     assert_eq!(
