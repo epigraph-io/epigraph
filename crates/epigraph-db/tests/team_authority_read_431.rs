@@ -15,12 +15,20 @@
 //!
 //! The team every test uses (`team`) is a verb-made team group (164) with:
 //!
-//! * `owner`, its admin, a registered human;
+//! * `owner`, its admin, a registered human that ALSO holds the role-derived
+//!   `writer` binding below (two live roles: it must be answered `admin`);
 //! * `writer`, a registered human with a `writer` row;
 //! * `reader`, a registered human with a `reader` row;
 //! * `derived`, a registered human with NO row, a `writer` only through a live
 //!   assignment of a role bound to the group (165, read through 249's
 //!   time-aware derivation);
+//! * `reader_plus`, a registered human with a direct `reader` row AND the
+//!   role-derived `writer` binding (two live roles: it must be answered
+//!   `writer`). 236's `epigraph_live_memberships_unbound` is a `UNION` of the
+//!   direct rows and the derived ones, so each of these two members has two
+//!   live rows in the group and only the read's highest-role ranking picks
+//!   the answer. 165 never binds a role at `admin` ("role never confers
+//!   admin"), so a derived admin cannot be built;
 //! * `operated`, an agent live-linked to `writer` that holds its own `writer`
 //!   row (its live operator is `writer`);
 //! * `outsider_operated`, an agent live-linked to `owner` that is NOT a member
@@ -46,9 +54,32 @@ struct Team {
     writer: Uuid,
     reader: Uuid,
     derived: Uuid,
+    reader_plus: Uuid,
     operated: Uuid,
     outsider_operated: Uuid,
     outsider: Uuid,
+}
+
+/// Plant an `operator_links` row past every user trigger (replica mode skips
+/// them, 122's `operator_links_operator_is_human` included), so a test can
+/// reach a registry or read arm that the link guard keeps unreachable through
+/// the front door: an operator that is not a registered human.
+async fn plant_link_past_guards(pool: &PgPool, agent: Uuid, operator: Uuid, operator_group: Uuid) {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica");
+    sqlx::query(
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) VALUES ($1, $2, $3)",
+    )
+    .bind(agent)
+    .bind(operator)
+    .bind(operator_group)
+    .execute(&mut *tx)
+    .await
+    .expect("plant the link past the guards");
+    tx.commit().await.expect("commit");
 }
 
 async fn plant_link(pool: &PgPool, agent: Uuid, operator: Uuid, operator_group: Uuid) {
@@ -81,6 +112,7 @@ async fn team(pool: &PgPool, name: &str) -> Team {
     let (writer, writer_home) = fixture::seed_human_operator(pool, &format!("{name}-writer")).await;
     let (reader, _) = fixture::seed_human_operator(pool, &format!("{name}-reader")).await;
     let (derived, _) = fixture::seed_human_operator(pool, &format!("{name}-derived")).await;
+    let (reader_plus, _) = fixture::seed_human_operator(pool, &format!("{name}-reader-plus")).await;
     let (outsider, _) = fixture::seed_human_operator(pool, &format!("{name}-outsider")).await;
     let (operated, _) = fixture::seed_agent_with_group(pool, &format!("{name}-operated")).await;
     let (outsider_operated, _) =
@@ -88,9 +120,12 @@ async fn team(pool: &PgPool, name: &str) -> Team {
     let group = fixture::verb_team_group(pool, &format!("Synthetic {name} Team"), owner).await;
     fixture::verb_team_group_add(pool, group, writer, "writer").await;
     fixture::verb_team_group_add(pool, group, reader, "reader").await;
+    fixture::verb_team_group_add(pool, group, reader_plus, "reader").await;
     let role = format!("role:team-authority-{name}");
     fixture::bind_new_role_to_group(pool, &role, group, "writer", false).await;
     fixture::grant_role_now(pool, &role, derived).await;
+    fixture::grant_role_now(pool, &role, reader_plus).await;
+    fixture::grant_role_now(pool, &role, owner).await;
     plant_link(pool, operated, writer, writer_home).await;
     add_row(pool, group, operated, "writer").await;
     plant_link(pool, outsider_operated, owner, owner_home).await;
@@ -98,12 +133,24 @@ async fn team(pool: &PgPool, name: &str) -> Team {
         !fixture::has_unrevoked_row(pool, group, derived).await,
         "PREMISE: the derived member holds no row"
     );
+    for (who, member) in [("owner", owner), ("reader_plus", reader_plus)] {
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM public.epigraph_live_memberships_unbound($1) WHERE group_id = $2",
+        )
+        .bind(member)
+        .bind(group)
+        .fetch_one(pool)
+        .await
+        .expect("count live rows");
+        assert_eq!(live, 2, "PREMISE: {who} holds two live roles in the group");
+    }
     Team {
         group,
         owner,
         writer,
         reader,
         derived,
+        reader_plus,
         operated,
         outsider_operated,
         outsider,
@@ -245,10 +292,19 @@ type Answer = (String, Option<Uuid>);
 /// (direct or role-derived) and, for a member only, its live operator.
 fn expected_answers(t: &Team) -> Vec<(&'static str, Uuid, Answer)> {
     vec![
-        ("the admin", t.owner, answered("admin", None)),
+        (
+            "the admin (also a role-derived writer)",
+            t.owner,
+            answered("admin", None),
+        ),
         ("a writer", t.writer, answered("writer", None)),
         ("a reader", t.reader, answered("reader", None)),
         ("a role-derived writer", t.derived, answered("writer", None)),
+        (
+            "a direct reader that is also a role-derived writer",
+            t.reader_plus,
+            answered("writer", None),
+        ),
         (
             "an operated writer",
             t.operated,
@@ -402,6 +458,87 @@ async fn a_reader_that_stops_qualifying_is_refused(pool: PgPool) {
         ask(&pool, &scoped, made_system, t.group, t.writer).await,
         refused(),
         "a reader whose agent became a system agent"
+    );
+}
+
+/// The read re-checks the reader's CLIENT, not only its registry row: a
+/// registered reader whose client is later changed to an `agent` client, or
+/// re-pointed at another agent, is refused; so is a reader that later
+/// OPERATES another agent (the `operator_id` side of the link re-check). Each
+/// case first answers, so the refusal is the change's doing.
+///
+/// The read's `NOT epigraph_is_human_operator(caller)` re-check is defence in
+/// depth that no state reaches alone: 122 counts an agent as a human operator
+/// only while it holds an ACTIVE `human` client, which is always a second
+/// live client of the agent, and the second-client re-check refuses that
+/// first. It is therefore not driven here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reader_whose_client_changes_or_that_operates_an_agent_is_refused(pool: PgPool) {
+    let t = team(&pool, "reshape").await;
+    let scoped = app_scoped(&pool).await;
+
+    // client_type: service -> agent (an agent client carries an owner).
+    let (retyped_client, retyped) = registered_resolver(&pool, "retyped").await;
+    assert_eq!(
+        ask(&pool, &scoped, retyped, t.group, t.writer).await,
+        answered("writer", None),
+        "PREMISE: the reader answers before its client is retyped"
+    );
+    let owner_client = new_client(&pool, None, "service", "active").await;
+    sqlx::query("UPDATE oauth_clients SET client_type = 'agent', owner_id = $2 WHERE id = $1")
+        .bind(retyped_client)
+        .bind(owner_client)
+        .execute(&pool)
+        .await
+        .expect("retype the client as an agent client");
+    assert_eq!(
+        ask(&pool, &scoped, retyped, t.group, t.writer).await,
+        refused(),
+        "a reader whose client is no longer a service client"
+    );
+
+    // agent_id re-pointed at a fresh agent: the registry row still names the
+    // old agent, whose client no longer carries it.
+    let (repointed_client, repointed) = registered_resolver(&pool, "repointed").await;
+    assert_eq!(
+        ask(&pool, &scoped, repointed, t.group, t.writer).await,
+        answered("writer", None),
+        "PREMISE: the reader answers before its client is re-pointed"
+    );
+    let (elsewhere, _) = fixture::seed_agent_with_group(&pool, "repointed-to").await;
+    sqlx::query("UPDATE oauth_clients SET agent_id = $2 WHERE id = $1")
+        .bind(repointed_client)
+        .bind(elsewhere)
+        .execute(&pool)
+        .await
+        .expect("re-point the client at another agent");
+    assert_eq!(
+        ask(&pool, &scoped, repointed, t.group, t.writer).await,
+        refused(),
+        "a reader whose client now carries another agent"
+    );
+
+    // The reader becomes the OPERATOR of another agent (planted past 122's
+    // link guard, which admits only a registered human as an operator).
+    let (_, operating) = registered_resolver(&pool, "operating-later").await;
+    let operating_home: Uuid = sqlx::query_scalar(
+        "SELECT id FROM groups WHERE did_key = 'did:epigraph:personal:' || $1::text",
+    )
+    .bind(operating)
+    .fetch_one(&pool)
+    .await
+    .expect("the reader's home group");
+    assert_eq!(
+        ask(&pool, &scoped, operating, t.group, t.writer).await,
+        answered("writer", None),
+        "PREMISE: the reader answers before it operates an agent"
+    );
+    let (operated, _) = fixture::seed_agent_with_group(&pool, "operated-later").await;
+    plant_link_past_guards(&pool, operated, operating, operating_home).await;
+    assert_eq!(
+        ask(&pool, &scoped, operating, t.group, t.writer).await,
+        refused(),
+        "a reader that now operates another agent"
     );
 }
 
@@ -613,6 +750,16 @@ fn sqlstate(e: &sqlx::Error) -> Option<String> {
 /// client, an agent with a second live client and a missing reason; an
 /// application session cannot write it at all. Each admitted change is
 /// audited.
+///
+/// Every arm raises 55000, so each case also asserts the arm's own message:
+/// the arm that refused is the one named, and deleting an arm moves its case
+/// onto a later arm's message (or onto an admission). A human operator's
+/// service client cannot be built with only one disqualifier: 122 makes an
+/// agent a human operator only while it holds an ACTIVE `human` client, which
+/// is always also a second live client. The message pins the human-operator
+/// arm, which the guard checks first. The operating-agent case plants its
+/// link past 122's link guard, because that guard admits only a registered
+/// human as an operator, which the human-operator arm would refuse first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_registry_refuses_ineligible_clients(pool: PgPool) {
     // A human client of a registered human.
@@ -647,21 +794,56 @@ async fn the_registry_refuses_ineligible_clients(pool: PgPool) {
     // An agent client (not a service client).
     let (agent_client_agent, _) = fixture::seed_agent_with_group(&pool, "reg-agent-type").await;
     let agent_client = client_for(&pool, agent_client_agent, "agent", "active").await;
+    // A service client whose agent OPERATES another agent: its only
+    // disqualifier is the `operator_id` side of the link arm.
+    let (operating, operating_home) = fixture::seed_agent_with_group(&pool, "reg-operating").await;
+    let operating_client = client_for(&pool, operating, "service", "active").await;
+    let (operated, _) = fixture::seed_agent_with_group(&pool, "reg-operated").await;
+    plant_link_past_guards(&pool, operated, operating, operating_home).await;
 
-    for (who, client) in [
-        ("a human client", human_client),
-        ("a human operator's service client", human_service),
-        ("a linked agent's client", linked_client),
-        ("a system agent's client", system_client),
-        ("a client with no agent", agentless),
-        ("a suspended client", suspended),
-        ("an agent with a second live client", doubled),
-        ("an agent-type client", agent_client),
+    for (who, client, arm) in [
+        ("a human client", human_client, "only a service client"),
+        (
+            "a human operator's service client",
+            human_service,
+            "is a registered human operator",
+        ),
+        (
+            "a linked agent's client",
+            linked_client,
+            "holds or operates an operator link",
+        ),
+        (
+            "an operating agent's client",
+            operating_client,
+            "holds or operates an operator link",
+        ),
+        (
+            "a system agent's client",
+            system_client,
+            "is a registered system agent",
+        ),
+        ("a client with no agent", agentless, "has no agent yet"),
+        ("a suspended client", suspended, "not active"),
+        (
+            "an agent with a second live client",
+            doubled,
+            "another OAuth client that is not revoked",
+        ),
+        (
+            "an agent-type client",
+            agent_client,
+            "only a service client",
+        ),
     ] {
         let err = register(&pool, client, "fixture")
             .await
             .expect_err(&format!("{who} is refused"));
         assert_eq!(sqlstate(&err).as_deref(), Some("55000"), "{who}: {err}");
+        assert!(
+            err.to_string().contains(arm),
+            "{who}: refused by the arm saying {arm:?}: {err}"
+        );
     }
 
     let (ok_client, ok_agent) = service_client(&pool, "reg-ok").await;
