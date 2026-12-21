@@ -1841,6 +1841,17 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              `epigraph_definer_bypass()`), i.e. the maintenance session or 207's definer.",
         ),
         (
+            "security_events_team_authority_privileged",
+            "team_authority.",
+            "431's RESTRICTIVE insert policy: its row-only arm (`lower(left(btrim(event_type), 15)) \
+             <> 'team_authority.'`) says WHICH rows the restriction applies to, and grants \
+             nothing. A restrictive policy is AND-ed with the permissive \
+             `security_events_append`, so every other row still needs 077's attribution arms; a \
+             `team_authority.*` row (the authority read's audit) needs one of the two session \
+             arms beside it (`epigraph_bypass()` / `epigraph_definer_bypass()`, with \
+             `created_at = now()`), i.e. the maintenance session or 431's definer.",
+        ),
+        (
             "claim_encryption_owner_scope_insert",
             "owner_group_id = claim_encryption.group_id",
             "232's RESTRICTIVE insert policy: its arm (the claim exists and its owner group IS \
@@ -2326,6 +2337,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
         "migration 371 (backlog 44146638): which ingest author record an admin linked to \
          which person; REVOKE ALL from epigraph_app, written through the two admin verbs and \
          read through epigraph_agent_identity_links_of only",
+    ),
+    (
+        "team_authority_readers",
+        "migration 431 (backlog 2e2c3ec3): which service clients' agents may read a team's \
+         authority answer; REVOKE ALL from epigraph_app, so it cannot register itself, \
+         written by the two 431 maintenance definers and read inside epigraph_team_authority",
     ),
 ];
 

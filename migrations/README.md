@@ -7142,6 +7142,30 @@ the commit that closes it. No block is open.
   `docs/runbooks/425-undo.sql` (roll the binary back FIRST; drops the table, the index and both
   columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
   hierarchical report row).
+- **431**: `team_authority_read` (backlog 2e2c3ec3, ownership P1b). A host scheduler that follows
+  a workflow lineage checks that each new item's writer is a live member of the owning team, and
+  nothing answered that to a caller other than the member itself (236 and 346 bind the membership
+  reads to the session principal). Adds `team_authority_readers`, a maintenance-only registry in
+  149's `author_binding_clients` shape (one live row per active `service` OAuth client's pinned
+  agent, a reason, revoke only and final, no DELETE, guard and audit triggers, `platform.` events),
+  its two maintenance-only definers `epigraph_register_team_authority_reader(uuid, text)` and
+  `epigraph_revoke_team_authority_reader(uuid, text)`, and the read
+  `epigraph_team_authority(p_group uuid, p_agent uuid) RETURNS TABLE (role text, live_operator
+  uuid)`: maintenance-owned SECURITY DEFINER, `search_path = pg_catalog, pg_temp`, EXECUTE to the
+  application role only. It answers one pair per call (no listing), only to a live registry
+  reader (re-checked at every call: client active, still `service`, the agent's only non-revoked
+  client, no operator link, not a human operator, not a system agent) or a live admin of
+  `p_group`. `role` is the highest live role from 236's `epigraph_live_memberships_unbound`
+  (role-derived members included) or `none`; `live_operator` is `epigraph_human_of(agent, true)`
+  for a member only (NULL for a human and for every non-member). A refused call RETURNS
+  `('refused', NULL)` instead of raising, so its audit row commits: every call writes ONE
+  `security_events` row `team_authority.read` naming the caller as `agent_id`. The new RESTRICTIVE
+  INSERT policy `security_events_team_authority_privileged` reserves the `team_authority.` prefix
+  (trimmed, case-folded) to a privileged session or maintenance-owned frame at `created_at =
+  now()` (255's shape). No row is seeded and no existing body changes. Pinned by
+  `epigraph-db/tests/team_authority_read_431.rs` and `epigraph-api/tests/group_authority_route.rs`.
+  Undo: `docs/runbooks/431-undo.sql` (roll the binary back first). **Deploy order:** migrate, then
+  deploy the binary (its route calls the read), then register the resolver's client.
 
 ## `-- no-transaction` migrations
 

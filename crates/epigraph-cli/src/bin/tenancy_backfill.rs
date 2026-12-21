@@ -3198,6 +3198,27 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // every key that already holds a different frame: fail CLOSED (loud), but
     // with a misleading "read it again" reason, which this entry reports.
     ("epigraph_agent_prompt_stored_frame", 424),
+    // 431 (backlog 2e2c3ec3), the team-scoped authority read and its reader
+    // registry. The read is the control: under a non-member owner its reads of
+    // the FORCEd `operator_links` and membership tables are filtered, so a
+    // linked reader would be admitted (fail OPEN on the reader arm) and every
+    // member would answer `none` (fail CLOSED on the answer); its
+    // `team_authority.` audit INSERT is refused by 431's restrictive policy, so
+    // in practice every call fails loudly.
+    ("epigraph_team_authority", 431),
+    // The insert guard reads `operator_links` the same way: under a non-member
+    // owner a linked agent would be registered (fail OPEN at write; the read
+    // re-checks it).
+    ("epigraph_team_authority_readers_guard_insert", 431),
+    ("epigraph_team_authority_readers_guard_update", 431),
+    // Reads nothing; registered so the re-own ratchet sees every 431 definer.
+    ("epigraph_team_authority_readers_refuse_delete", 431),
+    // Its `platform.` INSERT is refused under a non-member owner (123's
+    // policy): every registration and revoke fails CLOSED (loud).
+    ("epigraph_team_authority_readers_audit", 431),
+    // The two maintenance definers meet the table's grants and the audit.
+    ("epigraph_register_team_authority_reader", 431),
+    ("epigraph_revoke_team_authority_reader", 431),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5004,6 +5025,24 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_provenance_record_tenancy",
         "public.epigraph_provenance_record_tenancy(text, uuid)",
+        false,
+    ),
+    // 431: the team-scoped authority read is the request DSN's (the route
+    // calls it on the caller's stamped connection); registering and revoking
+    // a reader are maintenance acts.
+    (
+        "epigraph_team_authority",
+        "public.epigraph_team_authority(uuid, uuid)",
+        true,
+    ),
+    (
+        "epigraph_register_team_authority_reader",
+        "public.epigraph_register_team_authority_reader(uuid, text)",
+        false,
+    ),
+    (
+        "epigraph_revoke_team_authority_reader",
+        "public.epigraph_revoke_team_authority_reader(uuid, text)",
         false,
     ),
 ];
@@ -6950,6 +6989,11 @@ mod definer_register_tests {
         "epigraph_provenance_log_follow",
         // 423: the external-identity crosswalk's sync trigger.
         "epigraph_sync_external_identifiers",
+        // 431: the reader registry's guards and audit.
+        "epigraph_team_authority_readers_guard_insert",
+        "epigraph_team_authority_readers_guard_update",
+        "epigraph_team_authority_readers_refuse_delete",
+        "epigraph_team_authority_readers_audit",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each
