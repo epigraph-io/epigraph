@@ -1870,12 +1870,11 @@ async fn a_target_the_caller_does_not_own_fails_alone(pool: PgPool, t: Transport
         c.auth.as_ref(),
     )
     .await;
-    for unit in [format!("closeout:{theirs}")] {
-        let failed = result_for(&out, &unit);
-        assert_eq!(failed["ok"], false, "{t:?}: {out}");
-        assert_eq!(failed["code"], "TARGET_NOT_OWNED", "{t:?}: {out}");
-        assert!(!in_review(&out, &unit), "{out}");
-    }
+    let unit = format!("closeout:{theirs}");
+    let failed = result_for(&out, &unit);
+    assert_eq!(failed["ok"], false, "{t:?}: {out}");
+    assert_eq!(failed["code"], "TARGET_NOT_OWNED", "{t:?}: {out}");
+    assert!(!in_review(&out, &unit), "{out}");
     assert_eq!(snapshot(&pool, &foreign).await, foreign_before);
     for unit in [
         format!("closeout:{mine}"),
@@ -5045,7 +5044,7 @@ async fn signal_clusters_are_marked_reviewed_and_reverted_like_main_clusters(poo
     });
     let bytes = serde_json::to_vec(&v).expect("profile");
     let root = profile_root(&bytes);
-    let (server, agent, group, viewer) = app_role_server_with_maintenance(
+    let (server, agent, group, _) = app_role_server_with_maintenance(
         &pool,
         config_allowing(Some(&root), None, 5000, &[FAMILY, SIGNAL]),
     )
