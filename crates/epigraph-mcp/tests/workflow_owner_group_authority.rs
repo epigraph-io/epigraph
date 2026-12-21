@@ -696,13 +696,63 @@ async fn retirements_need_an_admin_over_http(pool: PgPool, harness: Harness) {
     // The audited claims:admin arm, on a workflow the server agent does not
     // control at all.
     //
-    // The GATE admits it on both harnesses. The deprecation's own writes run
-    // on the caller's stamp, so on the app role row security then refuses a
-    // caller that writes no group of the plan (no audited definer writes a
-    // hierarchical deprecation; unchanged by ownership P1), and the answer is
-    // that row-security refusal, never the gate's.
-    let other = head(&pool, "wog-c-http-admin").await;
+    // The GATE admits both retirements on both harnesses. Their writes run on
+    // the caller's stamp, so on the app role the database then refuses a
+    // caller that is no admin of the plan's group: `epigraph_retire_plan_members`
+    // (435) takes no admin client and answers WFO05 for delete_step, and row
+    // security refuses the hierarchical deprecation (no audited definer writes
+    // it; unchanged by ownership P1). The answer is the database's refusal,
+    // never the gate's, and the audit row rolls back with the write. On the
+    // superuser harness both land, each with exactly one audit row. This pins
+    // TODAY's disagreement between the gate and the definer for claims:admin
+    // (an open design question), so a change to either side is visible.
+    let other_name = "wog-c-http-admin";
+    let other = head(&pool, other_name).await;
+    let (other_step, other_lineage) = step_of(&pool, other_name).await;
     let (admin_auth, admin_viewer) = common::granted_server_admin(&server, &pool).await;
+    let admin_agent = admin_auth
+        .agent_id
+        .expect("the admin token names its agent");
+    let before = world(&pool).await;
+
+    let outcome = refused(
+        tools::step_ops::delete_step(
+            &server,
+            &admin_viewer,
+            delete(other_name, other_lineage),
+            Some(&admin_auth),
+        )
+        .await,
+    );
+    match (harness, outcome) {
+        (Harness::Superuser, None) => {
+            assert_eq!(
+                live_executes(&pool, other, other_step).await,
+                0,
+                "{harness:?}: claims:admin delete_step retired the membership"
+            );
+            assert_eq!(admin_audits(&pool, admin_agent).await, 1, "one audit row");
+        }
+        (Harness::AppRole, Some(message)) => {
+            assert!(
+                !message.contains(NOT_AN_ADMIN),
+                "the gate admits claims:admin; the definer refuses: {message}"
+            );
+            assert_eq!(
+                live_executes(&pool, other, other_step).await,
+                1,
+                "{harness:?}: the refused delete_step retired nothing"
+            );
+            assert_eq!(world(&pool).await, before, "{harness:?}: nothing written");
+            assert_eq!(
+                admin_audits(&pool, admin_agent).await,
+                0,
+                "the audit row rolled back with the refused write"
+            );
+        }
+        (h, o) => panic!("{h:?}: claims:admin delete_step through the audited arm: {o:?}"),
+    }
+
     let outcome = refused(
         tools::workflows::deprecate_workflow(
             &server,
@@ -712,13 +762,57 @@ async fn retirements_need_an_admin_over_http(pool: PgPool, harness: Harness) {
         )
         .await,
     );
+    let row_retired: bool =
+        sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
+            .bind(other)
+            .fetch_one(&pool)
+            .await
+            .expect("retired_at");
     match (harness, outcome) {
-        (Harness::Superuser, None) => {}
+        (Harness::Superuser, None) => {
+            assert!(row_retired, "{harness:?}: claims:admin deprecation landed");
+            assert_eq!(
+                admin_audits(&pool, admin_agent).await,
+                2,
+                "one more audit row, for the deprecation"
+            );
+        }
         (Harness::AppRole, Some(message)) if message.contains("row security refused") => {
             assert!(!message.contains(NOT_AN_ADMIN), "{message}");
+            assert!(
+                !row_retired,
+                "{harness:?}: the refused deprecation wrote nothing"
+            );
+            assert_eq!(world(&pool).await, before, "{harness:?}: nothing written");
+            assert_eq!(admin_audits(&pool, admin_agent).await, 0, "no audit row");
         }
         (h, o) => panic!("{h:?}: claims:admin through the audited arm: {o:?}"),
     }
+}
+
+/// Live `executes` edges from plan `plan` into step claim `step`.
+async fn live_executes(pool: &PgPool, plan: Uuid, step: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'executes' AND valid_to IS NULL",
+    )
+    .bind(plan)
+    .bind(step)
+    .fetch_one(pool)
+    .await
+    .expect("executes edges")
+}
+
+/// The `workflows.admin_write` audit rows attributed to `admin`.
+async fn admin_audits(pool: &PgPool, admin: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM security_events \
+          WHERE event_type = 'workflows.admin_write' AND agent_id = $1",
+    )
+    .bind(admin)
+    .fetch_one(pool)
+    .await
+    .expect("audit rows")
 }
 
 #[sqlx::test(migrations = "../../migrations")]
