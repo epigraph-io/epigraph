@@ -43,6 +43,17 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 async fn app_role_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
+    let (server, agent) = unregistered_app_role_server(pool).await;
+    assert!(
+        register_mcp_server_agent(pool, agent).await,
+        "the operator registers the server agent, which every claims:admin borrow records on"
+    );
+    (server, agent)
+}
+
+/// [`app_role_server`] before an operator has registered its agent as the
+/// 'mcp-server' system agent: every `claims:admin` borrow on it is refused.
+async fn unregistered_app_role_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(pool)
@@ -855,31 +866,31 @@ async fn an_admin_borrowed_supersede_records_the_caller_not_the_server_agent(poo
 }
 
 /// The `claims:admin` borrow with the operator binding ARMED (backlog
-/// 1a54283d, then backlog 199f9c76 / migration 389). The borrowed transaction
-/// is stamped with the SERVER agent's identity, whose write authority over
-/// its group row security sees; the operator binding is checked on the
-/// CALLER, which the borrow names on that transaction. The predecessor is a
-/// claim in the server agent's group by X, a live agent of another human A;
-/// the server identity is linked to a human S who writes its group.
+/// 1a54283d, backlog 199f9c76 / migration 389, then ownership P5 / migration
+/// 436). The borrowed transaction is stamped with the SERVER agent's
+/// identity, whose write authority over its group row security sees, and the
+/// borrow is RECORDED on it (`epigraph_record_admin_borrow`); the operator
+/// binding is checked on the CALLER. The predecessor is a claim in the server
+/// agent's group by X, a live agent of another human A; the server identity
+/// is linked to a human S who writes its group.
 ///
-/// * The caller bound to no human is refused `OPL01`, and nothing is written.
-/// * The caller linked to a human H who does not write the group is refused
-///   `OPL02`, and nothing is written.
-/// * Once H writes the group (the caller itself still does not, so the act
-///   still borrows), it lands: the successor is credited to the caller
-///   (ownership P3) and its act edge names the caller; X keeps its claim.
+/// * Before an operator registers the server agent as the 'mcp-server'
+///   system agent, the recorder refuses the borrow (`ABR02`, a deployment
+///   fault: `INTERNAL_ERROR`), and nothing is written.
+/// * Registered: the caller bound to no human is refused `OPL01` (the caller's
+///   coded denial), and nothing is written.
+/// * The caller linked to a human H who does NOT write the group lands: the
+///   recorded borrow credits the calling admin across humans (the caller
+///   itself still writes no such group, so the act borrows). The successor
+///   is credited to the caller, its act edge names the caller, X keeps its
+///   claim, and the borrow is audited once.
 ///
-/// Each refusal is the caller's coded denial (`INVALID_REQUEST`), not the
-/// act authority's `not_claim_writer`, not the borrow's
-/// `borrow_server_cannot_write_group` (the server agent writes the group) and
-/// not a fault.
-///
-/// Red before migration 389 (or with the borrow's `stamp_borrow_actor`
-/// removed) at the first two steps: the trigger binds the server identity,
-/// which is bound and writes the group, so both land.
+/// Red before migration 436 at the third step (389 bound the caller's writer
+/// scope: `OPL02`), and with the recorder call removed from
+/// `begin_claim_act` (the same `OPL02`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
-    let (server, server_agent) = app_role_server(&pool).await;
+    let (server, server_agent) = unregistered_app_role_server(&pool).await;
     let server_group = personal_group_of(&pool, server_agent).await;
     let (a, _) = fixture::seed_human_operator(&pool, "r85-borrow-human-a").await;
     let (s_human, _) = fixture::seed_human_operator(&pool, "r85-borrow-server-human").await;
@@ -900,6 +911,47 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
     let token = human(admin, &["claims:write", "claims:admin"]);
     seed_admin_grant(&pool, &token).await;
     arm_for_test(&pool).await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, admin, h)
+            .await
+            .expect("the caller's live link to H");
+    }
+    let borrow_events = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM security_events \
+                  WHERE event_type = 'claims.admin_borrow' AND agent_id = $1",
+            )
+            .bind(admin)
+            .fetch_one(&pool)
+            .await
+            .expect("audit rows")
+        }
+    };
+
+    let err = supersede_claim(
+        &server,
+        &viewer(&pool, admin).await,
+        supersede_params(c),
+        Some(&token),
+    )
+    .await
+    .expect_err("no borrow is recorded before the server agent is registered");
+    assert_eq!(
+        err.code,
+        rmcp::model::ErrorCode::INTERNAL_ERROR,
+        "an unregistered server agent is a deployment fault, not the caller's: {err:?}"
+    );
+    assert!(is_current(&pool, c).await, "nothing retired");
+    assert_eq!(successors(&pool, c).await, 0, "no successor");
+    assert_eq!(borrow_events().await, 0, "no audit row");
+
+    assert!(
+        register_mcp_server_agent(&pool, server_agent).await,
+        "the operator registers the server agent"
+    );
 
     let refused = |err: &epigraph_mcp::errors::McpError, code: &str, what: &str| {
         assert_eq!(
@@ -924,11 +976,14 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
         );
     };
 
+    let (unbound, _) = fixture::seed_agent_with_group(&pool, "r85-borrow-unbound-admin").await;
+    let unbound_token = human(unbound, &["claims:write", "claims:admin"]);
+    seed_admin_grant(&pool, &unbound_token).await;
     let err = supersede_claim(
         &server,
-        &viewer(&pool, admin).await,
+        &viewer(&pool, unbound).await,
         supersede_params(c),
-        Some(&token),
+        Some(&unbound_token),
     )
     .await
     .expect_err("an unbound caller may not supersede on the borrow");
@@ -936,25 +991,6 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
     assert!(is_current(&pool, c).await, "nothing retired");
     assert_eq!(successors(&pool, c).await, 0, "no successor");
 
-    {
-        let mut conn = pool.acquire().await.expect("acquire");
-        epigraph_db::AgentRepository::link_operator(&mut conn, admin, h)
-            .await
-            .expect("the caller's live link to H");
-    }
-    let err = supersede_claim(
-        &server,
-        &viewer(&pool, admin).await,
-        supersede_params(c),
-        Some(&token),
-    )
-    .await
-    .expect_err("a caller whose human does not write the group may not supersede there");
-    refused(&err, "OPL02", "a caller outside its human's scope");
-    assert!(is_current(&pool, c).await, "nothing retired");
-    assert_eq!(successors(&pool, c).await, 0, "no successor");
-
-    add_member(&pool, server_group, h, "writer").await;
     let caller_viewer = viewer(&pool, admin).await;
     assert!(
         !caller_viewer.writable_groups().contains(&server_group),
@@ -962,7 +998,7 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
     );
     let r = supersede_claim(&server, &caller_viewer, supersede_params(c), Some(&token))
         .await
-        .unwrap_or_else(|e| panic!("the caller's human writes the group: {e:?}"));
+        .unwrap_or_else(|e| panic!("the recorded admin borrow, across humans: {e:?}"));
     let (who, _) = deferral(&pool, &first_text(&r)).await;
     assert_eq!(
         who,
@@ -970,6 +1006,7 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
         "calibration: the stamp was borrowed"
     );
     assert_landed_for(&pool, &r, c, x, admin).await;
+    assert_eq!(borrow_events().await, 1, "the borrow is audited once");
 }
 
 /// `duplicate` is retired onto `canonical`, and the act's deferral names

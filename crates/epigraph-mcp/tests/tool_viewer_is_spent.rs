@@ -1985,12 +1985,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // opener: `claim_helper::begin_author_stamped_tx`, and on the `claims:admin` borrow
     // `epigraph_db::stamp_borrow_actor`, which names the caller on the borrowed transaction it
     // just opened (a transaction-local setting; it reads back only that setting, no content);
+    // audit: `SecurityEventRepository::record_admin_borrow`, migration 436's definer, which
+    // writes the borrow's audit row and its `admin_borrow_acts` record on the same borrowed
+    // transaction and reads no content (it re-checks the token's grant and the server agent's
+    // registration);
     // authority: `admin_borrowed_server_identity`, `require_owner_or_admin` (the act's claim,
     // and for a mark the canonical it is marked onto: ownership P1's owner-group gate).
     (
         "supersede.rs",
         "begin_claim_act",
         &[
+            "SecurityEventRepository::record_admin_borrow",
             "admin_borrowed_server_identity",
             "claim_helper::begin_author_stamped_tx",
             "claim_helper::begin_author_stamped_tx",

@@ -30,7 +30,12 @@ async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
             .await
             .expect("app-role ScopedPool");
     let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
-    build_scoped_test_server(plain, scoped)
+    let server = build_scoped_test_server(plain, scoped);
+    // Every `claims:admin` borrow records itself on the server agent's stamp,
+    // which migration 436's recorder admits only for the registered agent.
+    let agent = server.server_agent_id().await.expect("server agent");
+    register_mcp_server_agent(pool, agent).await;
+    server
 }
 
 fn human(agent: Uuid, scopes: &[&str]) -> AuthContext {

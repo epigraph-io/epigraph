@@ -356,6 +356,26 @@ fn caller_denial(message: String) -> McpError {
     crate::errors::denied(message)
 }
 
+/// The answer to a refused `claims:admin` borrow record (migration 436's
+/// `epigraph_record_admin_borrow`), nothing written:
+/// * `ADM02`: the caller's client stopped granting `claims:admin` between the
+///   borrow's own re-check and the record. The caller's denial, in the
+///   words the borrow's re-check uses.
+/// * `ABR02`: this server's agent is not the registered 'mcp-server' system
+///   agent. A deployment fault (the operator registration step), not the
+///   caller's: an internal error, logged with the database's text.
+/// * anything else: an internal error.
+fn admin_borrow_record_error(e: epigraph_db::DbError) -> McpError {
+    match epigraph_db::refusal_codes::route_code(&e) {
+        Some(epigraph_db::refusal_codes::ADM02) => caller_denial(
+            "the token's client record no longer grants claims:admin, so this caller may not \
+             act under this server's own agent's stamp (ADM02); nothing was written"
+                .to_string(),
+        ),
+        _ => internal_error(e),
+    }
+}
+
 /// [`admin_session_or_deferral`] for `supersede_claim`: the deferral's own
 /// refusal is answered by [`supersede_deferral_refusal`] for the trigger's
 /// subject (the retired claim): CX03 as the caller's denial, anything else as
@@ -465,7 +485,15 @@ pub struct BorrowedStamp {
 ///    armed the claims trigger binds THAT agent in place of the stamp
 ///    (migration 389, backlog 199f9c76): a caller bound to no human is refused
 ///    `OPL01`, and one whose human does not write the owning group `OPL02`,
-///    however the server agent is bound.
+///    however the server agent is bound. Since migration 436 (ownership P5)
+///    the borrow is also RECORDED on the borrowed transaction
+///    ([`epigraph_db::SecurityEventRepository::record_admin_borrow`]: the
+///    server agent must be the registered 'mcp-server' system agent, the
+///    grant is re-checked, the borrow is audited), and a successor of the
+///    recorded claim credited to the recorded caller is held to the caller's
+///    binding (`OPL01`) but not to its own writer scope: the audited
+///    `claims:admin` borrow credits the calling admin across humans. Nothing
+///    unrecorded does.
 ///
 /// The caller's stamp is its WRITE IDENTITY (batch H-b, D1):
 /// `EpiGraphMcpFull::write_identity(auth, viewer)`: the caller's own agent
@@ -574,6 +602,21 @@ async fn begin_claim_act<'p>(
     epigraph_db::stamp_borrow_actor(&mut tx, caller.agent_id())
         .await
         .map_err(internal_error)?;
+    // RECORD the borrow on this transaction (migration 436, ownership P5):
+    // the maintenance-owned definer re-checks that this transaction's stamp is
+    // the registered MCP server agent and that the caller's client still
+    // grants `claims:admin` (ADM02, on THIS transaction's clock), and writes
+    // the audit row and the record the claims trigger reads. Only a recorded
+    // borrow credits the caller across humans; the record admits nothing but
+    // a successor of `claim` written on this transaction.
+    epigraph_db::SecurityEventRepository::record_admin_borrow(
+        &mut tx,
+        caller.agent_id(),
+        token.client_id,
+        claim,
+    )
+    .await
+    .map_err(admin_borrow_record_error)?;
     Ok((
         tx,
         server_agent.agent_id(),
