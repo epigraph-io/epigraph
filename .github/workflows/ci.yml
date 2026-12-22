@@ -622,14 +622,15 @@ jobs:
   # their own runner, in parallel with `test`. On a staging-sized tree the test
   # steps alone took ~111 of the job's 120 minutes and filled the runner's disk,
   # so the static checks that used to run after them were cut at the cap (or died
-  # with "No space left on device") and never reported. Split, they report in
-  # about 15 minutes whatever the test phase does, and `test` keeps its budget.
+  # with "No space left on device") and never reported. Split, they report
+  # whatever the test phase does, and `test` keeps its budget.
   # No database: none of the three needs one (sqlx offline mode).
   lint:
     name: Lint (clippy, fmt, no-db)
     runs-on: ubuntu-latest
-    # Clippy alone takes 41-58 minutes depending on the runner; at 60 a slow one
-    # was cancelled during the last step with nothing wrong in the code.
+    # With 2 cargo jobs, 60 runs of 2026-12-15 to 12-22 took a median of 48
+    # minutes and up to 66 depending on the runner; at 60 a slow one was
+    # cancelled during the last step with nothing wrong in the code.
     timeout-minutes: 90
     env:
       DATABASE_URL: postgres://epigraph:epigraph@localhost:5432/epigraph
@@ -669,14 +670,15 @@ jobs:
       # instead, which is how the deployed schema lost the constraint while
       # _sqlx_migrations still recorded migration 013 as applied.
       EPIGRAPH_TEST_DESTRUCTIVE_DB: "1"
-      # CI resource mitigations — GitHub-hosted ubuntu-latest is 4 vCPU /
-      # 16 GB RAM / ~14 GB disk. Default cargo build + lld link saturates
-      # that on a workspace this size; symptoms are intermittent SIGBUS in
-      # rust-lld (linker OOM during mmap) and ENOSPC on the host disk.
-      #
-      # CARGO_BUILD_JOBS=2: cap parallel rustc/link to 2. Each link can be
-      # 1–2 GB RSS; 2× ≈ 4 GB worst case, comfortable headroom.
-      CARGO_BUILD_JOBS: "2"
+      # CARGO_BUILD_JOBS=4: one per vCPU of ubuntu-latest (4 vCPU / 16 GB).
+      # The jobs that build and link test binaries cap it at 2, because each
+      # link can take 1-2 GB. This job only checks (clippy, cargo check): the
+      # only things it links are build scripts and proc macros. Sampled over
+      # the workspace and epigraph-api clippy runs with 4 jobs on 4 CPUs (each
+      # cut off before the end): the largest rustc process reached 3.0 GB
+      # (epigraph-api's unit tests) and all of them together 4.9 GB. Go back
+      # to 2 before adding a step here that links test binaries.
+      CARGO_BUILD_JOBS: "4"
       # CARGO_PROFILE_TEST_DEBUG=line-tables-only: keep backtraces, drop the
       # heavy DWARF that bloats each test binary to 100–400 MB. Halves the
       # target/ tree on workspaces of this shape — speeds linking AND
