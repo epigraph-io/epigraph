@@ -490,7 +490,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
          write tools run on. The same circularity as middleware/bearer.rs, one step later: the \
          write is stamped from the AUTHOR's viewer, and `epigraph_service::ctx::\
          author_write_authority` resolves that viewer (`Viewer::resolve`), so it cannot come from a \
-         connection stamped with it. The one other use a document ingest makes of this pool is \
+         connection stamped with it. The post-commit embedding store \
+         (`claims::store_embedding_author_stamped_for`) resolves its author by the same call, for the \
+         same reason. The one other use a document ingest makes of this pool is \
          `resolve_ingest_visibility`, which picks the owner group BEFORE the stamp because a team \
          write grant is part of the stamp; its reads are SECURITY DEFINER functions. No statement \
          on a tenancy-partitioned table runs on it: reads go through `Ctx::read_as`, writes through \
