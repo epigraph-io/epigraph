@@ -38,6 +38,7 @@ use axum::Router;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::auth::oauth::token_agent_id;
 use crate::auth::session::random_token;
 use crate::auth::{require_same_origin, PageCtx, SessionId, SignedIn, WriteGrant};
 use crate::error::{not_found_as, AppError};
@@ -129,8 +130,9 @@ const GRANT_GONE: &str = "Your permission to write has expired or was withdrawn.
      Nothing was sent. Start again: EpiGraph will ask you to grant it.";
 const BAD_CSRF: &str = "This form has expired or did not come from this page. Nothing was \
      sent. Open the form again.";
-const NOT_PENDING: &str = "This confirmation has expired or was already used. If you pressed \
-     Confirm before, check the claim first: the change may already be made.";
+const NOT_PENDING: &str = "This confirmation has expired, was already used, or was dropped \
+     because you opened several newer ones. If you pressed Confirm before, check the claim \
+     first: the change may already be made.";
 const UNKNOWN: &str = "EpiGraph did not answer, so we cannot tell whether the change was made. \
      Check the claim before you try again.";
 const CONTENT_CHANGED: &str = "The claim's text has changed since you reviewed this. Nothing \
@@ -168,9 +170,20 @@ const fn confirm_label(action: ClaimAction) -> &'static str {
 const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 /// Only a session with a write grant can add one, so this is a memory bound.
 const MAX_PENDING: usize = 200;
+/// Per person: beyond it their own oldest goes, never someone else's.
+const MAX_PENDING_EACH: usize = 5;
+
+/// Whose cap an entry counts against: the person, across all their sessions,
+/// or the session when its token does not say who that is.
+#[derive(Clone, PartialEq, Eq)]
+enum Owner {
+    Person(Uuid),
+    Session(SessionId),
+}
 
 #[derive(Clone)]
 struct Pending {
+    owner: Owner,
     session: SessionId,
     claim: Uuid,
     /// [`content_hash`] of the claim as the preview showed it.
@@ -198,7 +211,10 @@ impl PendingWrites {
 
     fn hold(&self, pending: Pending) -> String {
         let token = random_token(32);
+        let owner = pending.owner.clone();
         self.0.insert(token.clone(), pending, PENDING_TTL);
+        self.0
+            .evict_oldest_matching(MAX_PENDING_EACH, |p| p.owner == owner);
         self.0.evict_oldest_beyond(MAX_PENDING);
         token
     }
@@ -696,12 +712,14 @@ async fn submit(
             Ok(write) => write,
             Err(why) => return form_page(user.ctx, subject, &grant, &claim, form.input, Some(why)),
         };
+        let me = user.auth.bearer().and_then(token_agent_id);
         let page = ConfirmPage {
             s: subject,
             quote: truncate_chars(claim.content.trim(), QUOTE_CHARS),
             sent: sent_view(&write),
             csrf_token: grant.csrf_token().to_string(),
             pending: state.claim_writes.hold(Pending {
+                owner: me.map_or_else(|| Owner::Session(session.clone()), Owner::Person),
                 session: session.clone(),
                 claim: id,
                 previewed: content_hash(&claim),
@@ -903,8 +921,10 @@ mod tests {
     fn pending_writes_are_bounded_and_single_use() {
         let p = PendingWrites::new();
         let session = SessionId::generate();
+        // A new person every time: only the bound on everyone together acts.
         let hold = || {
             p.hold(Pending {
+                owner: Owner::Person(Uuid::new_v4()),
                 session: session.clone(),
                 claim: Uuid::nil(),
                 previewed: [0; 32],

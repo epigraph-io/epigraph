@@ -230,7 +230,8 @@ sees its refusal, with the text they typed.
 2. `POST` checks the `Origin`, the session, the live write grant and the CSRF
    token, then the form, and answers with a page that shows exactly what will
    be sent. Nothing is written yet. The checked write is kept in process
-   memory for 10 minutes under a random token.
+   memory for 10 minutes under a random token, at most 5 per person (then their
+   own oldest goes).
 3. **Confirm** reads the claim again and sends that stored write, once. It
    sends nothing if the claim has since been retired, encrypted (supersede) or
    hidden from this person, or if its text changed (supersede). The token works

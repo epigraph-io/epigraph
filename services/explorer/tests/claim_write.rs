@@ -13,6 +13,8 @@ mod common;
 use axum::body::Body;
 use axum::http::{header as h, Method, Request, StatusCode};
 use axum::Router;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use chrono::{Duration, Utc};
 use common::{spawn_with, TestApp, TestResponse, PUBLIC_BASE};
 use epigraph_explorer::auth::{SessionId, WriteGrant};
@@ -27,6 +29,8 @@ const ORIGIN: &str = "https://explorer.example.com";
 const CLAIM: &str = "1c1c1c1c-0000-4c4b-9a52-3f0d1e2c7a10";
 const OTHER_CLAIM: &str = "2c2c2c2c-0000-4c4b-9a52-3f0d1e2c7a10";
 const NEW_CLAIM: &str = "3c3c3c3c-0000-4c4b-9a52-3f0d1e2c7a10";
+const ME: &str = "4d4d4d4d-0000-4c4b-9a52-3f0d1e2c7a10";
+const SOMEONE: &str = "5e5e5e5e-0000-4c4b-9a52-3f0d1e2c7a10";
 const READ: &str = "read-token";
 const WRITE: &str = "write-token";
 const HOSTILE: &str = "</textarea><script>alert(1)</script>\"'";
@@ -146,6 +150,14 @@ fn grant(app: &TestApp, sid: &SessionId, token: &str, ttl: Duration) {
 /// A session that has done the step-up.
 fn writer(app: &TestApp) -> SessionId {
     let sid = app.sign_in(READ);
+    grant(app, &sid, WRITE, Duration::hours(1));
+    sid
+}
+
+/// A session that has done the step-up, whose read token names `agent`.
+fn writer_as(app: &TestApp, agent: &str) -> SessionId {
+    let claims = URL_SAFE_NO_PAD.encode(json!({"agent_id": agent}).to_string());
+    let sid = app.sign_in(&format!("e30.{claims}.c2ln"));
     grant(app, &sid, WRITE, Duration::hours(1));
     sid
 }
@@ -955,6 +967,42 @@ async fn the_claim_page_links_the_actions_for_a_signed_in_session() {
         assert!(!guest.body.contains(&link), "{action}");
     }
     assert!(PUBLIC_BASE.starts_with(ORIGIN));
+}
+
+// ---- previews waiting for a confirmation -------------------------------------------------------
+
+/// One person's previews, from any number of sessions, push out their own
+/// oldest and nobody else's.
+#[tokio::test]
+async fn a_person_cannot_push_out_anyone_elses_confirmation() {
+    let app = app().await;
+    answer(&app, "challenge", ResponseTemplate::new(201)).await;
+    let theirs = writer_as(&app, SOMEONE);
+    let kept = preview(&app, &theirs, "challenge").await;
+    let unnamed = writer(&app);
+    let also_kept = preview(&app, &unnamed, "challenge").await;
+
+    let (one, two) = (writer_as(&app, ME), writer_as(&app, ME));
+    let first = preview(&app, &one, "challenge").await;
+    let second = preview(&app, &one, "challenge").await;
+    for _ in 0..4 {
+        preview(&app, &two, "challenge").await;
+    }
+    let res = confirm(&app, &one, "challenge", &first).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "their own oldest");
+    assert!(res.body.contains("several newer ones"), "{}", res.body);
+    let res = confirm(&app, &one, "challenge", &second).await;
+    assert_eq!(res.status, StatusCode::OK, "within the cap");
+
+    // A session whose token names nobody has a cap of its own.
+    let another = writer(&app);
+    for _ in 0..6 {
+        preview(&app, &another, "challenge").await;
+    }
+    for (sid, token) in [(theirs, kept), (unnamed, also_kept)] {
+        let res = confirm(&app, &sid, "challenge", &token).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    }
 }
 
 // ---- the off switch ------------------------------------------------------------------------------
