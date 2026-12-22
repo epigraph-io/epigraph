@@ -48,10 +48,14 @@ pub struct AgentIdentity {
 /// is refused by this tool with the valid values, not by the table's CHECK.
 ///
 /// # Errors
-/// The role is not in [`SystemAgentRole::ALL`].
+/// The role is not in [`SystemAgentRole::REGISTRABLE`] (what `parse`
+/// accepts, so the error lists exactly the values that would have worked).
 pub fn parse_role(role: &str) -> anyhow::Result<SystemAgentRole> {
     SystemAgentRole::parse(role).ok_or_else(|| {
-        let valid: Vec<&str> = SystemAgentRole::ALL.iter().map(|r| r.as_str()).collect();
+        let valid: Vec<&str> = SystemAgentRole::REGISTRABLE
+            .iter()
+            .map(|r| r.as_str())
+            .collect();
         anyhow::anyhow!(
             "unknown system-agent role '{role}' (valid: {}); nothing was done",
             valid.join(", ")

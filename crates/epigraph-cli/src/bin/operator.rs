@@ -706,7 +706,10 @@ enum Command {
     /// workflow-ingest system agent. IMMUTABLE once applied: no revoke, no
     /// re-point. Register BEFORE rotating the agent's key and BEFORE arming.
     RegisterSystemAgent {
-        /// The role (`workflow-ingest` or `legacy-ingest`).
+        /// The role (`workflow-ingest`, `legacy-ingest` or `mcp-server`: the
+        /// HTTP MCP server's own agent, whose `claims:admin` borrow migration
+        /// 436 records; pass `--key-not-legacy-ok`, it never held a legacy
+        /// key).
         #[arg(long)]
         role: String,
         /// The agent id that is that role's system agent. Exactly one of
