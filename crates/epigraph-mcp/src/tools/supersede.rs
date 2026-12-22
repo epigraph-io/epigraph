@@ -244,6 +244,26 @@ fn dedup_rollback_error(n: usize, e: epigraph_db::DbError) -> McpError {
     err
 }
 
+/// The act's error in a single `mark_duplicate`. A refusal the act authored
+/// (the duplicate is already superseded or already retired, the canonical is
+/// not current) is the caller's to act on: `INVALID_REQUEST` with its own text
+/// and `retryable: false`, since the same call is refused again; an `Input`
+/// refusal is `INVALID_PARAMS`. Anything else is answered as before.
+fn mark_refusal(e: epigraph_db::DbError) -> McpError {
+    let mut err = match e {
+        epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::Input,
+            message,
+        } => invalid_params(message),
+        epigraph_db::DbError::Refused { kind, message } => crate::errors::refused(kind, message),
+        other => return internal_error(other),
+    };
+    if let Some(serde_json::Value::Object(data)) = err.data.as_mut() {
+        data.insert("retryable".into(), false.into());
+    }
+    err
+}
+
 /// A claim act's refusal of kind `kind` (classified by `epigraph-auth`, once
 /// for both transports) as this transport's error. The HTTP twin maps the
 /// same kinds onto `ApiError`.
@@ -998,7 +1018,7 @@ pub(crate) async fn mark_duplicate_pair(
         &provenance,
     )
     .await
-    .map_err(internal_error)?;
+    .map_err(mark_refusal)?;
 
     let trigger = CascadeTrigger::new(
         CascadeCause::Dedup,
