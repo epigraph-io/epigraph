@@ -208,6 +208,10 @@ setup). Without the variable there is no Rule link and both routes refuse.
 
 ### Claim actions: challenge, label, supersede
 
+**Off by default.** `EPIGRAPH_EXPLORER_CLAIM_WRITES=true` turns them on. Off, the
+claim page has no links and the pages below answer 403 to everyone. The switch
+does not affect the ruling form, which has its own setting.
+
 A claim page links three actions for a signed-in session (not for a guest or
 the dev bearer). They use the same step-up grant as a ruling: once granted, a
 session may use it for any of them until it expires.
@@ -373,6 +377,7 @@ code **2**.
 | `EPIGRAPH_EXPLORER_INSECURE_COOKIES` | `false` | Drops `Secure` from the first-party session cookie. **Only for plain-http local development.** Logged as a warning. |
 | `EPIGRAPH_EXPLORER_DEV_BEARER` | unset | **Development only.** A bearer token used for every request that has no session. The process refuses to start with it unless the host of `EPIGRAPH_EXPLORER_PUBLIC_BASE_URL` is exactly `localhost` or `127.0.0.1`, and **each request** must earn it as well: its own `Host` must be a loopback name (`localhost`, an IPv4 loopback address or `[::1]`, any port, or no `Host` at all) and it must carry neither `X-Forwarded-For` nor `Forwarded`. A request that fails either check is simply anonymous — pages and `/health` still answer. Logged as a warning and redacted from logs. It must be a token minted by the **current** `/oauth/token`, because the API rejects a token that carries no `agent_id`; there is no refresh on this path, so it dies at its TTL (see Local development). |
 | `EPIGRAPH_EXPLORER_RULINGS_GROUP_ID` | unset | The UUID of the TEAM group that owns every ruling recorded from the Explorer (the ruling route's required `group_id`; the API keeps no team configuration). Unset: no ruling form. Must be a UUID. |
+| `EPIGRAPH_EXPLORER_CLAIM_WRITES` | `false` | Turns on the claim actions (challenge, label, supersede; see Claim actions). Off: no links on the claim page, and their pages answer 403. |
 | `RUST_LOG` | `info` | A `tracing-subscriber` filter, e.g. `info,epigraph_explorer=debug`. |
 
 Fixed limits, which are not configurable:

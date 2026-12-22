@@ -1,6 +1,7 @@
 //! `/claim/{id}/{challenge,labels,supersede}`: the three claim actions a
 //! signed-in person can take (backlog d1b2a385, operator answer 2026-12-22).
-//! Everything else about a claim stays read-only here.
+//! Everything else about a claim stays read-only here. All of it is off (403)
+//! unless `EPIGRAPH_EXPLORER_CLAIM_WRITES` is set.
 //!
 //! - `GET` shows the action's form. Browsing sessions are read-only, so a
 //!   session without a live write grant is first sent to `GET /auth/step-up`,
@@ -28,7 +29,8 @@ use std::time::Duration;
 
 use askama::Template;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, MethodRouter};
@@ -55,14 +57,32 @@ pub fn routes() -> Router<AppState> {
         .route("/claim/{id}/supersede", page(ClaimAction::Supersede))
 }
 
+/// The off switch. An extractor, and first in both handlers, so that when the
+/// actions are off nothing is read, asked for or sent for anyone.
+struct TurnedOn;
+
+impl FromRequestParts<AppState> for TurnedOn {
+    type Rejection = AppError;
+
+    async fn from_request_parts(_: &mut Parts, state: &AppState) -> Result<Self, AppError> {
+        if state.config.claim_writes {
+            Ok(Self)
+        } else {
+            Err(AppError::Forbidden(TURNED_OFF.into()))
+        }
+    }
+}
+
 fn page(action: ClaimAction) -> MethodRouter<AppState> {
     get(
-        move |State(state): State<AppState>, user: SignedIn, Path(raw): Path<String>| async move {
-            show(&state, user, &raw, action).await
-        },
+        move |_: TurnedOn,
+              State(state): State<AppState>,
+              user: SignedIn,
+              Path(raw): Path<String>| async move { show(&state, user, &raw, action).await },
     )
     .post(
-        move |State(state): State<AppState>,
+        move |_: TurnedOn,
+              State(state): State<AppState>,
               headers: HeaderMap,
               user: SignedIn,
               Path(raw): Path<String>,
@@ -102,6 +122,7 @@ const CHALLENGE_TYPES: [(&str, &str); 5] = [
     ("factual_error", "Factual error"),
 ];
 
+const TURNED_OFF: &str = "Changing claims from the Explorer is turned off.";
 const NEEDS_SESSION: &str =
     "Changing a claim needs a signed-in session of your own; this one cannot write.";
 const GRANT_GONE: &str = "Your permission to write has expired or was withdrawn. \

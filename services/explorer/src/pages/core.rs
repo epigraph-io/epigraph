@@ -260,8 +260,9 @@ struct ClaimPage {
     ctx: PageCtx,
     view: ClaimView,
     og: Og,
-    /// `(link, text)` of each claim action; empty unless the viewer has a
-    /// session of their own, the only thing that can hold a write grant.
+    /// `(link, text)` of each claim action; empty unless they are turned on
+    /// and the viewer has a session of their own, the only thing that can hold
+    /// a write grant.
     actions: Vec<(String, &'static str)>,
 }
 
@@ -340,7 +341,7 @@ async fn claim(
     let api = caller.api(&state);
     let view = compose(&api, &state.links, id, lens).await?;
     let og = og_for_claim(&view.claim, view.belief.get(), canonical);
-    let actions = if caller.auth.session_id().is_some() {
+    let actions = if state.config.claim_writes && caller.auth.session_id().is_some() {
         ClaimAction::ALL
             .map(|a| {
                 let text = match a {

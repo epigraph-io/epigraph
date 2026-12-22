@@ -16,7 +16,9 @@ use axum::Router;
 use chrono::{Duration, Utc};
 use common::{spawn_with, TestApp, TestResponse, PUBLIC_BASE};
 use epigraph_explorer::auth::{SessionId, WriteGrant};
-use epigraph_explorer::config::{ENV_CLIENT_ID, ENV_DEV_BEARER, ENV_OAUTH_BASE_URL};
+use epigraph_explorer::config::{
+    ENV_CLAIM_WRITES, ENV_CLIENT_ID, ENV_DEV_BEARER, ENV_OAUTH_BASE_URL,
+};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
@@ -108,6 +110,7 @@ async fn app_with(claim: Value) -> TestApp {
     let env = [
         (ENV_CLIENT_ID, "epigraph_explorer_test"),
         (ENV_OAUTH_BASE_URL, "https://api.example.com"),
+        (ENV_CLAIM_WRITES, "true"),
     ];
     let app = spawn_with(&env, Router::new()).await;
     mount_claim(&app, claim).await;
@@ -629,7 +632,7 @@ async fn a_non_member_sees_the_kernels_refusal() {
 /// A claim this person cannot read has no form and no preview.
 #[tokio::test]
 async fn a_claim_the_person_cannot_read_is_a_404() {
-    let app = spawn_with(&[], Router::new()).await;
+    let app = spawn_with(&[(ENV_CLAIM_WRITES, "true")], Router::new()).await;
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/claims/{CLAIM}")))
         .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": "NotFound"})))
@@ -670,6 +673,7 @@ async fn the_dev_bearer_cannot_write() {
     let app = spawn_with(
         &[
             (ENV_DEV_BEARER, "dev-token"),
+            (ENV_CLAIM_WRITES, "true"),
             (
                 epigraph_explorer::config::ENV_PUBLIC_BASE_URL,
                 "http://127.0.0.1:8096/explorer",
@@ -951,4 +955,36 @@ async fn the_claim_page_links_the_actions_for_a_signed_in_session() {
         assert!(!guest.body.contains(&link), "{action}");
     }
     assert!(PUBLIC_BASE.starts_with(ORIGIN));
+}
+
+// ---- the off switch ------------------------------------------------------------------------------
+
+/// Off, which is the default: no link, and no page for anyone, with nothing
+/// read or sent. The tests above run with it on.
+#[tokio::test]
+async fn turned_off_there_is_no_link_and_no_page() {
+    for env in [&[][..], &[(ENV_CLAIM_WRITES, "false")][..]] {
+        let app = spawn_with(env, Router::new()).await;
+        let sid = writer(&app);
+        for action in ACTIONS {
+            let body = encode(&[("csrf_token", csrf(&app, &sid))]);
+            for res in [
+                app.get(&page(action)).await,
+                app.get_as(&page(action), &sid).await,
+                post(&app, &page(action), Some(&sid), Some(ORIGIN), body).await,
+                submit(&app, &sid, action, &fields(action)).await,
+            ] {
+                assert_eq!(res.status, StatusCode::FORBIDDEN, "{action}");
+                assert!(res.body.contains("turned off"), "{}", res.body);
+            }
+        }
+        assert!(app.data_requests().await.is_empty());
+
+        mount_claim(&app, claim_json("The current statement.", &[])).await;
+        let res = app.get_as(&format!("/explorer/claim/{CLAIM}"), &sid).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+        for action in ACTIONS {
+            assert!(!res.body.contains(&page(action)), "{action}");
+        }
+    }
 }
