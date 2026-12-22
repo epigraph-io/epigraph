@@ -1,0 +1,214 @@
+//! Every path that retires a claim deletes its `claim_embeddings` rows in the
+//! retiring statement (backlogs a05fa2ba, 19eebcc5).
+//!
+//! Migration 420 refuses the COMMIT of a transaction that leaves a non-current
+//! claim with a per-space vector. So a path without the delete does not leak a
+//! vector: it fails, for every claim that has one. Each case below therefore
+//! commits the retirement and then reads the claim back.
+//!
+//! The seal's delete is pinned by `seal_side_channels.rs`.
+
+mod viewer_fixture;
+
+use epigraph_core::{ClaimId, TruthValue};
+use epigraph_db::{
+    ClaimRepository, ClaimVectorRepository, ConsolidateMode, SupersedeActor, SupersedeTool,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const SMALL: Uuid = uuid::uuid!("0d01ec9b-2228-46e1-a944-7325d8df81e0");
+const LARGE: Uuid = uuid::uuid!("3735b46e-f842-40d4-812a-5d3608054344");
+
+/// A current claim of `group` with a vector in two spaces.
+async fn embedded_claim(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
+    let claim = viewer_fixture::seed_group_claim(pool, agent, group, content).await;
+    for (space, dim) in [(SMALL, 1536), (LARGE, 3072)] {
+        let vector = format!("[{}]", vec!["0.5"; dim].join(","));
+        assert!(
+            ClaimVectorRepository::store_if_missing(pool, claim, space, &vector)
+                .await
+                .expect("store")
+        );
+        assert!(
+            !ClaimVectorRepository::store_if_missing(pool, claim, space, &vector)
+                .await
+                .expect("store again"),
+            "a second store changes nothing"
+        );
+    }
+    claim
+}
+
+/// (is_current, per-space vectors) of `claim`.
+async fn state(pool: &PgPool, claim: Uuid) -> (bool, i64) {
+    sqlx::query_as(
+        "SELECT is_current, (SELECT count(*) FROM claim_embeddings v WHERE v.claim_id = c.id) \
+           FROM claims c WHERE id = $1",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("read claim")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_retirement_path_deletes_the_claims_vectors(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "emb-retire").await;
+    // Never retired: its vectors must survive every case.
+    let kept = embedded_claim(&pool, agent, group, "the kept claim").await;
+
+    let mut failures = Vec::new();
+    for case in [
+        "supersede",
+        "evolve_step",
+        "deprecate_claim",
+        "deprecate_claim_if_current",
+        "retire_for_workflow_deprecation",
+        "mark_duplicate",
+        "consolidate merge",
+        "retract",
+    ] {
+        let claim = embedded_claim(&pool, agent, group, &format!("retired by {case}")).await;
+        let id = ClaimId::from_uuid(claim);
+        let new_content = format!("successor of {case}");
+        let result: Result<(), String> = match case {
+            "supersede" => ClaimRepository::supersede(
+                &pool,
+                id,
+                &new_content,
+                TruthValue::new(0.6).expect("truth"),
+                "test",
+                SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
+            )
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string()),
+            "evolve_step" => {
+                ClaimRepository::evolve_step(&pool, id, &new_content, "supersedes", None, 2, agent)
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }
+            "deprecate_claim" => ClaimRepository::deprecate_claim(&pool, id)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            "deprecate_claim_if_current" => ClaimRepository::deprecate_claim_if_current(&pool, id)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            "retire_for_workflow_deprecation" => {
+                ClaimRepository::retire_for_workflow_deprecation(&pool, id)
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }
+            "mark_duplicate" => {
+                ClaimRepository::mark_duplicate(&pool, id, ClaimId::from_uuid(kept))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            "consolidate merge" => {
+                let other = embedded_claim(&pool, agent, group, "the other source").await;
+                let r = ClaimRepository::consolidate(
+                    &pool,
+                    &[claim, other],
+                    &new_content,
+                    0.6,
+                    ConsolidateMode::Merge,
+                    "test",
+                    agent,
+                )
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string());
+                if r.is_ok() {
+                    assert_eq!(state(&pool, other).await, (false, 0), "the other source");
+                }
+                r
+            }
+            "retract" => {
+                // The act records the session's principal as `retired_by`.
+                let mut tx = pool.begin().await.expect("begin");
+                sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+                    .bind(agent.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .expect("stamp");
+                match ClaimRepository::retract_act_conn(
+                    &mut tx,
+                    None,
+                    id,
+                    ClaimId::from_uuid(kept),
+                    "retract_claim",
+                    "test",
+                )
+                .await
+                {
+                    Ok(_) => tx.commit().await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            other => unreachable!("{other}"),
+        };
+        if let Err(e) = result {
+            failures.push(format!("{case}: {e}"));
+            continue;
+        }
+        let after = state(&pool, claim).await;
+        if after != (false, 0) {
+            failures.push(format!("{case}: (is_current, vectors) = {after:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!(state(&pool, kept).await, (true, 2), "the kept claim");
+}
+
+/// The same delete under row security: the application role, stamped as a
+/// member of the claim's group, retires an embedded claim and its vectors go.
+/// A session of another group neither retires it nor drops its vectors.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_application_role_retires_an_embedded_claim_of_its_own_group_only(pool: PgPool) {
+    viewer_fixture::grant_app_privileges(&pool, "epigraph_app").await;
+    let (member, group) = viewer_fixture::seed_agent_with_group(&pool, "emb-app-in").await;
+    let (outsider, other) = viewer_fixture::seed_agent_with_group(&pool, "emb-app-out").await;
+    let claim = embedded_claim(&pool, member, group, "retired by the application").await;
+
+    let retire = |principal: Uuid, writes: Uuid| {
+        viewer_fixture::as_role(&pool, "epigraph_app", move |mut conn| async move {
+            use sqlx::Executor;
+            conn.execute("BEGIN").await.expect("begin");
+            sqlx::query(
+                "SELECT set_config('epigraph.principal_id', $1, true), \
+                        set_config('epigraph.group_ids', $2, true), \
+                        set_config('epigraph.writable_group_ids', $2, true)",
+            )
+            .bind(principal.to_string())
+            .bind(writes.to_string())
+            .execute(&mut *conn)
+            .await
+            .expect("stamp");
+            let retired =
+                ClaimRepository::deprecate_claim(&mut *conn, ClaimId::from_uuid(claim)).await;
+            let ended = conn
+                .execute(if retired.is_ok() {
+                    "COMMIT"
+                } else {
+                    "ROLLBACK"
+                })
+                .await
+                .map(drop);
+            (conn, (retired, ended))
+        })
+    };
+
+    let (retired, _) = retire(outsider, other).await;
+    assert!(!matches!(retired, Ok(1..)), "outsider: {retired:?}");
+    assert_eq!(state(&pool, claim).await, (true, 2), "nothing changed");
+
+    let (retired, ended) = retire(member, group).await;
+    assert_eq!(retired.expect("retire"), 1);
+    ended.expect("commit");
+    assert_eq!(state(&pool, claim).await, (false, 0));
+}

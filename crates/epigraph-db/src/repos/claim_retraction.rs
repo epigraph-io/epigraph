@@ -47,6 +47,7 @@ use uuid::Uuid;
 
 use crate::errors::DbError;
 use crate::repos::claim::ClaimRepository;
+use crate::repos::claim_embedding::drop_space_vectors_cte;
 use crate::repos::edge_signature::EdgeSigningKey;
 use epigraph_core::ClaimId;
 
@@ -205,8 +206,9 @@ impl ClaimRepository {
         // an application session; set here too so a privileged session's row
         // carries them. Row security (claims_tenancy's UPDATE policy) decides
         // write authority on the stamped session.
-        let flipped = sqlx::query(
-            "UPDATE claims AS c \
+        let flipped = sqlx::query(&format!(
+            "{drop_space_vectors}\
+             UPDATE claims AS c \
                 SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
                     retired_kind = $3, retired_into = $2, retired_at = now(), \
                     retired_by = COALESCE( \
@@ -214,7 +216,8 @@ impl ClaimRepository {
                         public.epigraph_principal_id()), \
                     updated_at = NOW() \
               WHERE c.id = $1 AND c.is_current",
-        )
+            drop_space_vectors = drop_space_vectors_cte("= $1"),
+        ))
         .bind(x)
         .bind(y)
         .bind(RETIRED_KIND_RETRACTION)

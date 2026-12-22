@@ -1155,6 +1155,7 @@ pub const SEAL_DELETE_TABLES: &[&str] = &[
     "reasoning_traces",
     "challenges",
     "experiment_triples",
+    "claim_embeddings",
 ];
 
 /// The [`SEAL_DELETE_TABLES`] whose WRITER-OWNED rows a seal KEEPS.

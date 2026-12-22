@@ -1,6 +1,7 @@
 //! Claim repository for database operations
 
 use crate::errors::DbError;
+use crate::repos::claim_embedding::drop_space_vectors_cte;
 use crate::repos::claim_role::is_compound_sql;
 use crate::repos::edge_signature::EdgeSigningKey;
 use crate::repos::vector_scan::{
@@ -130,7 +131,7 @@ macro_rules! claim_row_columns {
 /// both together: a write path that skipped less than this predicate would pay
 /// to embed claims the enumerator never would, and one that skipped more would
 /// leave a gap the enumerator then fills.
-const EMBEDDABLE_POPULATION: &str = "COALESCE(is_current, true) = true \
+pub(crate) const EMBEDDABLE_POPULATION: &str = "COALESCE(is_current, true) = true \
      AND NOT ('telemetry' = ANY(labels)) \
      AND (properties->>'event') IS NULL \
      AND NOT EXISTS ( \
@@ -8855,8 +8856,10 @@ impl ClaimRepository {
             // `retired_into` is pointed at the successor once it exists, as
             // in `supersede_act_conn`.
             let retire_sql = format!(
-                "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
+                "{drop_space_vectors}\
+                 UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
                  {record}, updated_at = NOW() WHERE id = $1",
+                drop_space_vectors = drop_space_vectors_cte("= $1"),
                 record = retirement_record_set_sql("$2", "NULL", "$3"),
             );
             let retired = sqlx::query(&retire_sql)
@@ -10296,10 +10299,12 @@ impl ClaimRepository {
         // exists already) lands in the same statement.
         if mode.retires_sources() {
             let retire_sql = format!(
-                "UPDATE claims \
+                "{drop_space_vectors}\
+                 UPDATE claims \
                  SET supersedes = $1, is_current = false, embedding = NULL, \
                      embedding_3072 = NULL, {record}, updated_at = NOW() \
                  WHERE id = ANY($2)",
+                drop_space_vectors = drop_space_vectors_cte("= ANY($2)"),
                 record = retirement_record_set_sql("$3", "$1", "$4"),
             );
             sqlx::query(&retire_sql)

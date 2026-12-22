@@ -352,9 +352,11 @@ impl ClaimRepository {
         // pointer at a claim the session cannot see, and the successor does
         // not exist yet.
         let retire_sql = format!(
-            "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
+            "{drop_space_vectors}\
+             UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
              {record}, updated_at = NOW() WHERE id = $1 AND is_current \
              RETURNING COALESCE(labels, ARRAY[]::text[])",
+            drop_space_vectors = drop_space_vectors_cte("= $1"),
             record = retirement_record_set_sql("$2", "NULL", "$3"),
         );
         let retired: Option<Vec<String>> = sqlx::query_scalar(&retire_sql)
@@ -668,10 +670,12 @@ impl ClaimRepository {
         // The typed retirement record (a withdrawal: no successor) is written
         // only on a row this call retires; a row already retired keeps its own.
         let sql = format!(
-            "UPDATE claims \
+            "{drop_space_vectors}\
+             UPDATE claims \
              SET truth_value = 0.05, is_current = false, embedding = NULL, \
                  embedding_3072 = NULL, {record}, updated_at = NOW() \
              WHERE id = $1",
+            drop_space_vectors = drop_space_vectors_cte("= $1"),
             record = retirement_record_set_sql("$2", "NULL", "NULL"),
         );
         let result = sqlx::query(&sql)
@@ -716,10 +720,12 @@ impl ClaimRepository {
     ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
         let sql = format!(
-            "UPDATE claims \
+            "{drop_space_vectors}\
+             UPDATE claims \
              SET truth_value = 0.05, is_current = false, embedding = NULL, \
                  embedding_3072 = NULL, {record}, updated_at = NOW() \
              WHERE id = $1 AND is_current",
+            drop_space_vectors = drop_space_vectors_cte("= $1"),
             record = retirement_record_set_sql("$2", "NULL", "$3"),
         );
         let result = sqlx::query(&sql)
@@ -751,13 +757,15 @@ impl ClaimRepository {
     ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
         let sql = format!(
-            "UPDATE claims \
+            "{drop_space_vectors}\
+             UPDATE claims \
              SET truth_value = 0.05, is_current = false, embedding = NULL, \
                  embedding_3072 = NULL, {record}, updated_at = NOW(), \
                  properties = COALESCE(properties, '{{}}'::jsonb) \
                      || jsonb_build_object($2::text, \
                                            jsonb_build_object('truth_value', truth_value)) \
              WHERE id = $1 AND is_current",
+            drop_space_vectors = drop_space_vectors_cte("= $1"),
             record = retirement_record_set_sql("$3", "NULL", "NULL"),
         );
         let result = sqlx::query(&sql)

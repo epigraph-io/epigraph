@@ -106,7 +106,7 @@ use std::path::{Path, PathBuf};
 /// Three categories, all reviewed:
 ///
 /// * **Corpus-wide maintenance enumerators** — `find_claims_needing_embeddings`,
-///   `list_claim_ids`, the three `claim_theme` centroid functions. A `Scoped`
+///   its per-space form `find_claims_missing`, `list_claim_ids`, the three `claim_theme` centroid functions. A `Scoped`
 ///   viewer here is not safer, it is WRONG: the enumerator would silently skip
 ///   every other tenant's rows, leaving them unembedded or their beliefs stale
 ///   forever, and report success. A theme centroid computed per-viewer would
@@ -121,6 +121,8 @@ use std::path::{Path, PathBuf};
 /// exemption appearing on a READ path is almost always a leak being annotated.
 const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     ("claim.rs", "find_claims_needing_embeddings"),
+    // Its per-space form (backlog a05fa2ba): same population, same reason.
+    ("claim_embedding.rs", "find_claims_missing"),
     ("claim_theme.rs", "assign_unthemed_batch"),
     ("claim_theme.rs", "recompute_all_centroids"),
     ("claim_theme.rs", "recompute_centroid_for_theme"),
@@ -4086,6 +4088,22 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// [`CONN_WITHOUT_VIEWER`] are, so each entry is a visible diff naming the
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
+    // Backlog a05fa2ba: the per-space vector store (migration 420).
+    (
+        "claim_embedding.rs",
+        "by_name",
+        "READ of `embedding_spaces`, the registry of embedding models. It has no tenancy columns \
+         and holds no tenant data (migration 420's table comment); the application role may read \
+         every row.",
+    ),
+    (
+        "claim_embedding.rs",
+        "store_if_missing",
+        "WRITE of one `claim_embeddings` row, returning only whether it was stored. Its authority \
+         is the database's: 420's row guard refuses (42501) a session that neither writes the \
+         claim's owning group nor is a maintenance session, before it says anything about the \
+         claim's state.",
+    ),
     // Backlog 57943a39: a verifier holding key BYTES asks whether they are a
     // signature verifier.
     (
@@ -6287,6 +6305,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "claim.rs",
         "find_claims_needing_embeddings",
+        &["sqlx::query_as(dynamic).fetch_all"],
+    ),
+    // exempt: a corpus-wide maintenance enumerator in EXPECTED_EXEMPTIONS.
+    (
+        "claim_embedding.rs",
+        "find_claims_missing",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
     // privileged: refuses unless the session is the privileged maintenance session, then

@@ -74,6 +74,7 @@ const DERIVED_TABLES: &[&str] = &[
     "reasoning_traces",
     "challenges",
     "experiment_triples",
+    "claim_embeddings",
 ];
 
 // =========================================================================
@@ -302,6 +303,17 @@ async fn seed_sealable_claim_as(pool: &PgPool, world: &World, author: Uuid, cont
         .await
         .expect("seed embeddings");
     }
+
+    // The same content in the per-space store (420).
+    sqlx::query(
+        "INSERT INTO claim_embeddings (claim_id, space_id, vector) \
+         SELECT $1, id, $2::vector FROM embedding_spaces WHERE name = 'openai-3-small-1536'",
+    )
+    .bind(claim)
+    .bind(vector_literal(1536, 0.5))
+    .execute(pool)
+    .await
+    .expect("seed a per-space vector");
 
     claim
 }
@@ -1770,9 +1782,11 @@ async fn the_restore_write_refuses_a_claim_superseded_since_the_text_was_read(po
 
     // What `ClaimRepository::supersede` does to the loser, reduced to the
     // columns `chk_deprecated_no_embedding` constrains (both ANN columns,
-    // migration 144; the fixture seeded a vector in each).
+    // migration 144; the fixture seeded a vector in each) and the delete of its
+    // per-space vectors, which 420 checks at COMMIT.
     sqlx::query(
-        "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL \
+        "WITH dropped AS (DELETE FROM claim_embeddings WHERE claim_id = $1) \
+         UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL \
           WHERE id = $1",
     )
     .bind(stale)

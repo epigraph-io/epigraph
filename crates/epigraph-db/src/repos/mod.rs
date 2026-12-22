@@ -36,6 +36,7 @@ pub mod candidate_state;
 pub mod challenge;
 pub mod claim;
 pub mod claim_context;
+pub mod claim_embedding;
 pub mod claim_encryption;
 pub mod claim_history;
 pub mod claim_id_prefix;
@@ -347,6 +348,7 @@ pub use behavioral_execution::{
     BehavioralExecutionRepository, BehavioralExecutionRow, DeviationReasonSummary,
     RecentExecutionRow,
 };
+pub use claim_embedding::{ClaimVectorRepository, EmbeddingSpace, EmbeddingSpaceRepository};
 pub use claim_encryption::{ClaimEncryptionRepository, ClaimEncryptionRow};
 pub use edge_encryption::{EdgeEncryptionRepository, EdgeEncryptionRow};
 pub use edge_signature::{
