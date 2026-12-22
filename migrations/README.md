@@ -7417,9 +7417,11 @@ the commit that closes it. No block is open.
   `schema_contract.rs::migration_443_revoke_signature_definer_is_owned_and_granted`. Undo:
   `docs/runbooks/443-undo.sql` (roll the binary back FIRST). **Deploy order:** migrate, then the
   binary; the binary on a database below 443 fails each revocation (42883), nothing written.
-  **Predeploy check** (who gains a working revocation): count the active `oauth_clients` whose
-  `granted_scopes` hold `claims:revoke-signature`; 014 gave it to every human client that could write
-  claims. **Applied to throwaway databases only, NOT to any deployed database.**
+  **The scope must be granted explicitly.** 443 grants it to no one: a caller revokes only when its
+  client record's `granted_scopes` hold `claims:revoke-signature`. 014 was a one-time backfill of the
+  human clients of its day, and it may not have taken effect on a given database, so do not rely on
+  it. **Predeploy check:** list the active `oauth_clients` that hold the scope.
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
