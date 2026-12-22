@@ -254,14 +254,34 @@ edge, and their agent card and `query_paper` show that authorship as
 PENDING, never as theirs. The named agent, or its live operator, confirms or
 declines it with `countersign_authorship`.
 
+**Matching on ORCID.** `source.authors[].orcid` (optional) is the author's
+ORCID iD as the source states it: `0000-0002-1825-0097`, the same without
+dashes or with a lower-case `x`, or the `https://orcid.org/...` URL. Authors
+are matched on it: every entry with that ORCID is the one author node the
+ingest recorded for it (`reused_orcid`, or `created_orcid` the first time),
+whatever the spelling of the name, and two ORCIDs are two authors, whatever
+the names. The entry's `orcid` in the result is the canonical form. An ORCID
+an agent states on its own profile is not matched, and the ingest does not
+say whether one exists: to name a registered agent, use `agent_id`. A `team`
+or `private` ingest matches inside its owning group. Never fill in an ORCID
+from a name; leave it out when the source does not state it.
+
 **Refused before any write:** an unknown id, a system identity, a role node,
 an id on a placeholder name, the same id twice, an id that is another entry's
-name-derived node, and a replacement (below) this server cannot make.
+author node, an ORCID that is malformed or fails its check digit, on a
+placeholder name, beside an `agent_id`, or given twice, and a replacement
+(below) this server cannot make.
 
-**Without `agent_id`** an author is the name-derived author node (reused, or
-created), never another agent that shares the name. But when THIS ingester
-attached an `agent_id` for the same spelling on an earlier run, that agent
-stays the author (`kept_attached`). Another ingester's attachment, pending or
+**Without `agent_id` or `orcid`** an author is known by name only: the node
+the document ingest itself created for that name (reused, or created), never
+another agent that shares the name, never a node known by ORCID, and never
+one of another spelling (letters outside ASCII count; case, spacing and ASCII
+punctuation do not). When the document already lists a node for that name
+which is not shown to be the ingest's own, it stays listed and gets nothing
+new (`kept_unverified`, no asserts): give the author's `orcid` to credit the
+work. When THIS ingester attached an `agent_id` or gave an `orcid` for the
+same spelling on an earlier run, that author stays (`kept_attached`,
+`kept_orcid`). Another ingester's attachment, pending or
 not, is not kept; it is only listed in `also_at_position`. A name-derived
 author an operator removed from the paper is never credited again
 (`retracted_name_key`, no asserts).
@@ -291,6 +311,15 @@ call without `agent_id` keeps an author attached by `agent_id`). Any other
 author already at the same position (a differently spelled entry's
 name-derived author included: the agent is then ADDED beside it) is left
 alone and listed in `also_at_position`.
+
+**An ORCID that arrives later.** Re-ingesting with an `orcid` and the entry's
+SAME spelling replaces the entry's name-derived author in the same way, with
+the same refusal here and the same operator `ingest-document` CLI remedy, when
+the name-derived author was listed by YOUR ingests only. Another ingester's
+listing is never touched by yours: the ORCID's author is then added beside it,
+and the entry lists the other in `also_at_position` until an operator runs the
+replacement. `epigraph-operator author-orcid-report` lists the papers with a
+DOI whose authors have no ORCID yet.
 
 **What `get_claim` shows after a replacement.** A claim's `authored_by`
 names, as its primary authors, the authors its creating ingest RECORDED when
@@ -472,8 +501,8 @@ text is sent to the embedding provider.
   update it), the ingest is refused and nothing is written.
 
 **Authors.** Workflow authors are resolved by name only.
-`source.authors[].agent_id`, which the shared author schema lists for
-document ingest, is refused here (invalid params, nothing written).
+`source.authors[].agent_id` and `.orcid`, which the shared author schema lists
+for document ingest, are refused here (invalid params, nothing written).
 Each named author gets an `agent -asserts-> claim` edge onto every claim of
 the workflow, with `properties.source = "workflow_attribution"`. Those are
 unverified NAMES: they carry no ingest-written marker, no ingest record and

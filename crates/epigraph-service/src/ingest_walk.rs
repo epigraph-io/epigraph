@@ -220,13 +220,16 @@ pub fn refuse_unresolved_relationship_paths(
         .map_err(invalid_params)
 }
 
-/// Refuse a document whose `source.authors[].agent_id` is malformed, on a
-/// placeholder name, or repeated (backlog 94cc12db): a caller payload error,
-/// before any write, on every document entry point. Whether each id names an
+/// Refuse a document whose `source.authors[].agent_id` or `.orcid` is
+/// malformed, on a placeholder name, or repeated (backlog 94cc12db), or whose
+/// entry gives both: a caller payload error, before any write, on every document entry point. Whether each id names an
 /// agent that may author is checked on a connection: in the handlers'
 /// preflight and again in the walk (`tools::ingest_authors`).
 pub fn refuse_bad_author_ids(extraction: &DocumentExtraction) -> Result<(), ServiceError> {
-    super::authors::parse_explicit_author_ids(&extraction.source.authors).map(|_| ())
+    let authors = &extraction.source.authors;
+    super::authors::parse_explicit_author_ids(authors)?;
+    super::authors::parse_author_orcids(authors)?;
+    Ok(())
 }
 
 /// Refuse a paragraph `confidence` outside `[0.0, 1.0]` (NaN and infinities
@@ -1588,9 +1591,9 @@ async fn walk_document(
 
     // ── 3. Ensure author agents + agent --authored--> paper ──
     // An author with an `agent_id` IS that existing agent (backlog 94cc12db).
-    // Every other author gets a deterministic ed25519 keypair via
-    // `did_key_for_author` — same name maps to the same agent across papers,
-    // which is how co-authorship lights up in the graph; a team or private
+    // Every other author is matched on ORCID, or known by name only: the node
+    // the ingest itself recorded for that ORCID or name, the same across
+    // papers, which is how co-authorship lights up in the graph; a team or private
     // ingest uses its owning group's own node for the name instead, so the
     // name is never a world-readable row (migration 405) — and is never
     // attached to another agent that merely shares the name (those are
@@ -1677,28 +1680,33 @@ async fn walk_document(
     // order: written into every ingest record, and on the record of a claim
     // this walk creates, the claim's primary authors (`ClaimIngestRecord::
     // authors`), fixed at creation whatever a later ingest adds.
-    let mut recorded_authors: Vec<(usize, Uuid)> =
-        resolved.iter().map(|r| (r.idx, r.agent_id)).collect();
+    // An author kept only because the document already lists it is not one of
+    // them: this ingest gives it nothing.
+    let mut recorded_authors: Vec<(usize, Uuid)> = resolved
+        .iter()
+        .filter(|r| r.credited)
+        .map(|r| (r.idx, r.agent_id))
+        .collect();
     recorded_authors.sort_by_key(|(idx, _)| *idx);
     let recorded_authors: Vec<Uuid> = recorded_authors.into_iter().map(|(_, a)| a).collect();
     for r in resolved {
         let author = &authors[r.idx];
-        let (_row, _was_created) = epigraph_db::create_ingest_written_edge_if_absent_conn(
-            &mut tx,
-            edge_key,
-            tool_name,
-            agent_id,
-            r.agent_id,
-            "agent",
-            paper_id,
-            "paper",
-            "authored",
-            Some(super::authors::authored_edge_properties(
-                &r, author, agent_id,
-            )),
-        )
-        .await
-        .map_err(internal_error)?;
+        if r.credited {
+            let (_row, _was_created) = epigraph_db::create_ingest_author_edge_if_absent_conn(
+                &mut tx,
+                edge_key,
+                tool_name,
+                agent_id,
+                r.agent_id,
+                paper_id,
+                Some(super::authors::authored_edge_properties(
+                    &r, author, agent_id,
+                )),
+                r.record.as_ref(),
+            )
+            .await
+            .map_err(internal_error)?;
+        }
         // The plan's per-claim `asserts` edges come from this map: an author
         // the ingester does not speak for is not in it, so it gets `authored`
         // only (`tools::ingest_authors`, the explicit-author rule).
@@ -2931,9 +2939,14 @@ pub struct IngestAuthorReport {
     /// The author's index in `source.authors` (gaps where a placeholder or a
     /// system identity was skipped).
     pub position: usize,
+    /// The canonical ORCID this author is matched on: the entry's, or on
+    /// `kept_orcid` the one this ingester gave earlier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orcid: Option<String>,
     /// `explicit` (an `agent_id`: given now, or kept from an earlier ingest of
-    /// this document), `matched` (the name-derived node existed and no other
-    /// agent has this name), `created` (it did not, and none does), or
+    /// this document), `matched` (the author's node existed and, for an author
+    /// known by name only, no other agent has this name), `created` (it did
+    /// not, and none does), or
     /// `ambiguous` (other agents have this name: see `candidates`; the ingest
     /// attached the name-derived node, never one of them).
     pub status: &'static str,
@@ -2943,11 +2956,18 @@ pub struct IngestAuthorReport {
     /// `retracted_name_key` (the name-derived author was removed from this
     /// paper by an operator replacement: nothing is written for it and it
     /// asserts nothing; the replacing agent is in `also_at_position`),
-    /// `reused_name_key` or
-    /// `created_name_key`.
+    /// `reused_name_key` or `created_name_key` (known by name only: the node
+    /// the ingest itself created for this name), `kept_unverified` (known by
+    /// name only, and the document already lists a node for this name that is
+    /// not shown to be the ingest's own: it stays as it is and gets no new
+    /// edge; give the author's `orcid` to credit the work), `reused_orcid` or
+    /// `created_orcid` (matched on the entry's `orcid`), `kept_orcid` (no
+    /// `orcid` now, but this ingester gave one for this spelling earlier), or
+    /// `retracted_orcid` (as `retracted_name_key`, for an ORCID's node).
     pub action: &'static str,
     /// Who vouches for THIS ingester's attribution (each ingest principal
     /// keeps an `authored` row of its own): `name_derived` (the name path),
+    /// `orcid` (matched on the document's ORCID),
     /// `caller` (the agent is the ingester), `operated_by_caller` (the
     /// ingester is the human the agent acts for), `confirmed` (this
     /// ingester's own earlier non-pending attachment, re-named now that it no
@@ -2972,7 +2992,8 @@ pub struct IngestAuthorReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// The name-derived author an earlier ingest attached for this entry's
-    /// spelling, which this call's `agent_id` replaced: its `authored` edge on
+    /// spelling, which this call's `agent_id` or `orcid` replaced: its
+    /// `authored` edge on
     /// this paper and its `asserts` edges onto this paper's claims were
     /// retracted (a claim another of its papers also asserts keeps its edge).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2983,7 +3004,9 @@ pub struct IngestAuthorReport {
     /// `agent_id` given with a different spelling than the name-derived
     /// author's is ADDED here, beside it), or another ingester's explicit
     /// attachment by this spelling (pending or not, at any position) that a
-    /// name-only entry does not keep. This call did not change them.
+    /// name-only entry does not keep, or the name-only author another
+    /// ingester listed for the spelling of an entry that now has an `orcid`.
+    /// This call did not change them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also_at_position: Vec<String>,
     /// Other agents whose case- and accent-folded name equals this author's
@@ -3000,7 +3023,7 @@ pub struct IngestAuthorReport {
     pub candidates_truncated: bool,
 }
 
-/// The name-derived author an explicit `agent_id` replaced on a re-ingest.
+/// The name-derived author an `agent_id` or `orcid` replaced on a re-ingest.
 #[derive(Debug, Serialize)]
 pub struct ReplacedAuthor {
     pub agent_id: String,
@@ -3584,6 +3607,7 @@ mod tests {
             affiliations: Vec::new(),
             roles: Vec::new(),
             agent_id: None,
+            orcid: None,
         }];
         let mut b = src("Overview");
         b.authors = vec![epigraph_ingest::common::schema::AuthorEntry {
@@ -3591,6 +3615,7 @@ mod tests {
             affiliations: Vec::new(),
             roles: Vec::new(),
             agent_id: None,
+            orcid: None,
         }];
         assert_ne!(
             resolve_doi(&extraction_of(a)),
@@ -3609,6 +3634,7 @@ mod tests {
                     affiliations: Vec::new(),
                     roles: Vec::new(),
                     agent_id: None,
+                    orcid: None,
                 })
                 .collect();
             resolve_doi(&extraction_of(s))

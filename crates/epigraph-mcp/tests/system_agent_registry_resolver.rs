@@ -658,6 +658,7 @@ fn workflow_extraction(
                     affiliations: vec![],
                     roles: vec![],
                     agent_id: None,
+                    orcid: None,
                 })
                 .collect(),
             expected_outcome: None,

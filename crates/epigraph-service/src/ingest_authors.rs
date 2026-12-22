@@ -17,20 +17,29 @@
 //!   the walk's stamped transaction (every unscoped agent, and since
 //!   migration 405 a group's author node only for that group's members), so
 //!   "exists" is "visible to the caller".
-//! * `agent_id` absent: the author is the node `did_key_for_author(None,
-//!   name)` derives (reused, or created), as before, for a PUBLIC ingest. A
-//!   `team` or `private` ingest's author is its owning group's own node for
-//!   that name instead (migration 405, [`author_scope`]): read by the group's
-//!   members only, one per name per group, never the public node. The walk never attaches
-//!   the author to another agent that merely shares the name: a name
+//! * `orcid` given: the author is the node the ingest recorded for that
+//!   ORCID, created and recorded when there is none, whatever the spelling
+//!   (`super::author_nodes`). Two ORCIDs are two authors; one ORCID on two
+//!   entries is refused, and so is an `orcid` beside an `agent_id`.
+//!   `agents.orcid`, which an agent states about itself, is never read or
+//!   written here, so an agent's profile neither attracts a paper nor is
+//!   disclosed by one.
+//! * Neither given: the author is known by name only, and is a node the ingest
+//!   itself created for that name (reused, or created). A `team` or `private`
+//!   ingest's author is its owning group's own node for that name instead
+//!   (migration 405, [`author_scope`]): read by the group's members only, one
+//!   per name per group, never the public node. The walk never attaches the
+//!   author to another agent that merely shares the name: a name
 //!   collision would otherwise put every `asserts` edge of a stranger's paper
 //!   on a real person's node. Those agents are reported as `candidates`
-//!   (`status: "ambiguous"`). The one exception is a re-ingest of a document
-//!   whose author THIS ingester attached by `agent_id` earlier: the name-only
-//!   entry with that same spelling keeps the explicit author
-//!   (`action: "kept_attached"`) instead of adding the name-derived node
-//!   beside it. Another ingester's attachment, pending or not, is that
-//!   ingester's word and is not kept for the next one: the next one's name
+//!   (`status: "ambiguous"`). A node this document already lists that cannot
+//!   be shown to be the ingest's own stays listed and gets nothing new
+//!   (`action: "kept_unverified"`). The one exception is a re-ingest of a
+//!   document whose author THIS ingester attached by `agent_id` or `orcid`
+//!   earlier: the name-only entry with that same spelling keeps that author
+//!   (`action: "kept_attached"` / `"kept_orcid"`) instead of adding a
+//!   name-only node beside it. Another ingester's attachment, pending or not,
+//!   is that ingester's word and is not kept for the next one: the next one's name
 //!   path runs and the earlier agent is reported in `also_at_position`.
 //!   Which ingester made an attachment is read from the edge's
 //!   ingest-written marker, so one written before the marker existed is kept
@@ -86,17 +95,31 @@
 //!
 //! The report carries public fields only (id, `display_name`, match tier,
 //! `created_at`), never a card's viewer-computed facts.
+//!
+//! # An ORCID that arrives later
+//!
+//! A document whose author is so far known by name only, re-ingested with that
+//! author's `orcid` under the same spelling, REPLACES the name-only node in the
+//! same way: on the operator's maintenance connection, or where the session
+//! may write those edges and every one of them is this ingester's own. Where
+//! the edges are this ingester's own but it may not write them, the ingest is
+//! refused before anything is written, naming the operator CLI. Where another
+//! ingester listed the name-only author, its word stands: the ORCID's author
+//! is added beside it and the entry reports it in `also_at_position`.
 
 use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
+use super::author_nodes::{
+    find, find_or_create, listed_by_name, name_key, Document, Found, Identity,
+};
 use super::{AuthorCandidate, IngestAuthorReport, ReplacedAuthor};
 use crate::errors::{internal_error, invalid_params, ServiceError};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    AgentLookupRepository, AgentRepository, AuthorNode, DbError, PaperAuthorEdge, PaperRepository,
-    SpeaksFor,
+    AgentLookupRepository, AgentRepository, AuthorNode, AuthorRecord, DbError, PaperAuthorEdge,
+    PaperRepository, SpeaksFor,
 };
 use epigraph_ingest::common::schema::AuthorEntry;
 
@@ -111,6 +134,8 @@ pub const ATTRIBUTION_OPERATED: &str = "operated_by_caller";
 pub const ATTRIBUTION_PENDING: &str = "pending_countersign";
 /// The name path (no `agent_id`): the name-derived node, as always.
 pub const ATTRIBUTION_NAME_DERIVED: &str = "name_derived";
+/// The author is matched on the ORCID the document gives.
+pub const ATTRIBUTION_ORCID: &str = "orcid";
 /// This ingester's OWN earlier attachment of this agent to this paper, NOT
 /// pending (written while it spoke for the agent), re-named after it no
 /// longer does: the row stays as written, and this call writes no `asserts`
@@ -137,6 +162,13 @@ pub struct ResolvedAuthor {
     pub explicit: bool,
     /// Mark the `authored` edge as awaiting the person's countersignature.
     pub pending: bool,
+    /// Write this author's `authored` edge and name it in the claims' ingest
+    /// records. False only for a node the document already lists and that
+    /// cannot be shown to be the ingest's own ([`Found::Unproven`]).
+    pub credited: bool,
+    /// Who the ingest says this node is, recorded on its `authored` edge;
+    /// `None` for an agent the ingest did not create.
+    pub record: Option<AuthorRecord>,
     pub report: IngestAuthorReport,
 }
 
@@ -188,9 +220,10 @@ pub fn parse_explicit_author_ids(
     epigraph_ingest::common::schema::parse_author_agent_ids(authors).map_err(invalid_params)
 }
 
-/// The key the name path derives for `name`.
-fn name_key(name: &str) -> [u8; 32] {
-    epigraph_crypto::did_key::did_key_for_author(None, name).1
+/// [`parse_explicit_author_ids`] for `orcid`: each is a valid ORCID, not on
+/// a placeholder name or beside an `agent_id`, and not repeated.
+pub fn parse_author_orcids(authors: &[AuthorEntry]) -> Result<Vec<Option<String>>, ServiceError> {
+    epigraph_ingest::common::schema::parse_author_orcids(authors).map_err(invalid_params)
 }
 
 /// The scope a document ingest's name-path authors live in (migration 405,
@@ -214,53 +247,6 @@ pub fn author_scope(decl: epigraph_core::TenancyDecl) -> Result<Option<Uuid>, Se
         epigraph_core::TenancyDecl::Inherited => Err(crate::errors::internal_error_text(
             "document ingest: the ingest's tenancy did not resolve to an owner group",
         )),
-    }
-}
-
-/// The name path's node for `key` ON THIS PAPER, in `scope`: [`name_node`],
-/// except that a team or private ingest keeps the PUBLIC node of the name
-/// when this paper already credits it by the name path (`edges`, not
-/// explicit). That is what a non-public ingest from before migration 405
-/// left (the walk had no group node then). Re-crediting it discloses nothing
-/// new (the credit exists, and its edge onto the group's paper is the
-/// group's since 246), while the group's own node beside it would list the
-/// author twice at one position. So does a public node an operator
-/// replacement removed from this paper (`removed`): the name path then
-/// declines to credit it, as before, instead of crediting a new group node.
-async fn paper_name_node(
-    conn: &mut sqlx::PgConnection,
-    scope: Option<Uuid>,
-    key: &[u8; 32],
-    edges: &[PaperAuthorEdge],
-    removed: &HashSet<Uuid>,
-) -> Result<Option<Uuid>, ServiceError> {
-    if scope.is_some() && (!removed.is_empty() || edges.iter().any(|e| !e.explicit)) {
-        if let Some(public) = name_node(&mut *conn, None, key).await? {
-            if removed.contains(&public)
-                || edges.iter().any(|e| e.agent_id == public && !e.explicit)
-            {
-                return Ok(Some(public));
-            }
-        }
-    }
-    name_node(conn, scope, key).await
-}
-
-/// The name path's node for the name whose key is `key`, in `scope`
-/// ([`author_scope`]), when one exists that the session on `conn` reads.
-async fn name_node(
-    conn: &mut sqlx::PgConnection,
-    scope: Option<Uuid>,
-    key: &[u8; 32],
-) -> Result<Option<Uuid>, ServiceError> {
-    match scope {
-        None => Ok(AgentRepository::get_by_public_key(&mut *conn, key)
-            .await
-            .map_err(internal_error)?
-            .map(|a| a.id.into())),
-        Some(group) => AgentRepository::group_author_id_conn(conn, group, key)
-            .await
-            .map_err(internal_error),
     }
 }
 
@@ -360,7 +346,7 @@ pub async fn check_explicit_author_ids(
     let name_path_keys: Vec<(usize, [u8; 32])> = authors
         .iter()
         .enumerate()
-        .filter(|(i, a)| ids[*i].is_none() && !a.is_placeholder())
+        .filter(|(i, a)| ids[*i].is_none() && a.orcid.is_none() && !a.is_placeholder())
         .map(|(i, a)| (i, name_key(&a.name)))
         .collect();
     let mut out = HashMap::with_capacity(given.len());
@@ -407,48 +393,75 @@ pub async fn check_explicit_author_ids(
         .collect())
 }
 
-/// For each explicit author, retract THIS entry's own name-derived node from
-/// `paper_id` when an earlier name-path ingest attached it (module doc), and
-/// return what was retracted by author index. Run on the walk's transaction,
-/// and on the preflight's (rolled back) so a refusal reaches the queued
-/// caller. `edges` is [`PaperRepository::author_edges_conn`] of the paper.
+/// What the entries that say who their author is (an `agent_id` or an
+/// `orcid`) did to the name-only authors the document listed.
+#[derive(Default)]
+struct Replaced {
+    /// The name-only author retracted for an entry, by author index.
+    done: HashMap<usize, ReplacedAuthor>,
+    /// The name-only author another ingester listed, left beside an `orcid`
+    /// entry, by author index.
+    beside: HashMap<usize, Uuid>,
+}
+
+/// For each author with an `agent_id` or an `orcid`, retract THIS entry's own
+/// name-only node from `paper_id` when an earlier name-path ingest attached it
+/// (module doc), and return what was retracted by author index. Run on the
+/// walk's transaction, and on the preflight's (rolled back) so a refusal
+/// reaches the queued caller. `doc.edges` is
+/// [`PaperRepository::author_edges_conn`] of the paper.
 async fn retract_replaced_name_nodes(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
-    scope: Option<Uuid>,
+    doc: &Document<'_>,
     paper_id: Uuid,
     authors: &[AuthorEntry],
     explicit: &HashMap<usize, ExplicitAuthor>,
-    edges: &[PaperAuthorEdge],
-) -> Result<HashMap<usize, ReplacedAuthor>, ServiceError> {
-    let mut out = HashMap::new();
-    if explicit.is_empty() || edges.is_empty() {
-        return Ok(out);
-    }
-    // A node another name-path entry of THIS document resolves to stays.
-    let name_path_keys: HashSet<[u8; 32]> = authors
+    orcids: &[Option<String>],
+    writer: Uuid,
+) -> Result<Replaced, ServiceError> {
+    let mut out = Replaced::default();
+    let named = |i: usize| explicit.contains_key(&i) || orcids[i].is_some();
+    // A node another name-only entry of THIS document resolves to stays.
+    let by_name_here: HashSet<Identity> = authors
         .iter()
         .enumerate()
-        .filter(|(i, a)| !explicit.contains_key(i) && !a.is_placeholder())
-        .map(|(_, a)| name_key(&a.name))
+        .filter(|(i, a)| !named(*i) && !a.is_placeholder())
+        .map(|(_, a)| Identity::of(&a.name, None))
         .collect();
-    let mut order: Vec<&usize> = explicit.keys().collect();
-    order.sort_unstable();
-    for &i in order {
-        let chosen = explicit[&i].node.id;
-        let key = name_key(&authors[i].name);
-        if name_path_keys.contains(&key) {
+    // (is the entry at its name-only node's position, index, node): of two
+    // entries with one spelling, the one at the node's position replaces it.
+    let mut found: Vec<(bool, usize, Uuid)> = Vec::new();
+    for (i, a) in authors.iter().enumerate() {
+        if !named(i) || by_name_here.contains(&Identity::of(&a.name, None)) {
             continue;
         }
-        let Some(node_id) =
-            paper_name_node(&mut *conn, scope, &key, edges, &HashSet::new()).await?
-        else {
+        // Only a node the NAME path attached: an attachment by agent_id or
+        // ORCID is someone's deliberate choice and is never undone here.
+        if let Some(node) = listed_by_name(conn, viewer, doc, &a.name).await? {
+            let here = doc
+                .edges
+                .iter()
+                .any(|e| e.agent_id == node && e.by_name() && e.position == i64::try_from(i).ok());
+            found.push((!here, i, node));
+        }
+    }
+    found.sort_unstable();
+    let mut settled: HashSet<Uuid> = HashSet::new();
+    for (_, i, node_id) in found {
+        let chosen = explicit.get(&i).map(|e| e.node.id);
+        if chosen == Some(node_id) || !settled.insert(node_id) {
             continue;
-        };
-        // Only a node the NAME path attached: an explicit attachment of the
-        // same agent is someone's deliberate choice and is never undone here.
-        let attached_by_name = edges.iter().any(|e| e.agent_id == node_id && !e.explicit);
-        if node_id == chosen || !attached_by_name {
+        }
+        // Another ingester's authorship is replaced only by the operator.
+        if chosen.is_none()
+            && !viewer.is_bypass()
+            && doc
+                .edges
+                .iter()
+                .any(|e| e.agent_id == node_id && e.written_by != Some(writer))
+        {
+            out.beside.insert(i, node_id);
             continue;
         }
         let (authored, asserts) =
@@ -456,22 +469,26 @@ async fn retract_replaced_name_nodes(
             {
                 Ok(n) => n,
                 Err(DbError::WriteRefused { .. }) => {
+                    let (field, value) = chosen.map_or_else(
+                        || ("orcid", orcids[i].clone().unwrap_or_default()),
+                        |id| ("agent_id", id.to_string()),
+                    );
                     return Err(invalid_params(format!(
-                        "source.authors[{i}].agent_id {chosen}: this document already lists \
-                         {node_id}, the name-derived author for {:?}, and the agent_id would \
+                        "source.authors[{i}].{field} {value}: this document already lists \
+                         {node_id}, the name-derived author for {:?}, and the {field} would \
                          REPLACE it (retract its authored edge and its asserts edges on this \
                          document), not add a second author beside it. Those edges are \
                          administrative (an agent's edges belong to no writer), so this \
                          session cannot retract them, and nothing was written. To replace \
                          it, run this ingest through the operator ingest-document CLI (it \
-                         runs on the maintenance connection); or omit agent_id to keep the \
+                         runs on the maintenance connection); or omit {field} to keep the \
                          name-derived author",
                         authors[i].name
                     )));
                 }
                 Err(e) => return Err(internal_error(e)),
             };
-        out.insert(
+        out.done.insert(
             i,
             ReplacedAuthor {
                 agent_id: node_id.to_string(),
@@ -484,10 +501,12 @@ async fn retract_replaced_name_nodes(
 }
 
 /// The handlers' synchronous preflight of the document's authors, on the
-/// transaction it opens and rolls back: [`check_explicit_author_ids`], and,
-/// when the document's `papers` row already exists, the replacement
-/// [`resolve_document_authors`] will make, so an author whose name-derived
-/// node this caller cannot retract is refused before anything is queued.
+/// transaction it opens and rolls back: [`check_explicit_author_ids`], the
+/// ORCIDs, and, when the document's `papers` row already exists, the
+/// replacement [`resolve_document_authors`] will make, so an author whose
+/// name-derived node this caller cannot retract is refused before anything is
+/// queued. An `agent_id` that is the node another entry's ORCID or name
+/// resolves to is refused here too.
 pub async fn preflight_document_authors(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
@@ -496,15 +515,48 @@ pub async fn preflight_document_authors(
     writer: Uuid,
     paper_id: Option<Uuid>,
 ) -> Result<(), ServiceError> {
+    let orcids = parse_author_orcids(authors)?;
     let explicit = check_explicit_author_ids(conn, authors, writer).await?;
-    if let (Some(paper_id), false) = (paper_id, explicit.is_empty()) {
-        let edges = PaperRepository::author_edges_conn(conn, viewer, paper_id)
+    if explicit.is_empty() && orcids.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let edges = match paper_id {
+        Some(paper_id) => PaperRepository::author_edges_conn(conn, viewer, paper_id)
             .await
-            .map_err(internal_error)?;
-        retract_replaced_name_nodes(conn, viewer, scope, paper_id, authors, &explicit, &edges)
-            .await?;
+            .map_err(internal_error)?,
+        None => Vec::new(),
+    };
+    let doc = Document {
+        scope,
+        edges: &edges,
+        removed: &HashSet::new(),
+    };
+    for (j, a) in authors.iter().enumerate() {
+        if explicit.is_empty() || explicit.contains_key(&j) || a.is_placeholder() {
+            continue;
+        }
+        let identity = Identity::of(&a.name, orcids[j].as_deref());
+        let Some(found) = find(conn, viewer, &doc, &identity, &a.name).await? else {
+            continue;
+        };
+        if let Some((i, _)) = explicit.iter().find(|(_, e)| e.node.id == found.id()) {
+            return Err(two_entries_one_agent((*i).min(j), (*i).max(j), found.id()));
+        }
+    }
+    if let Some(paper_id) = paper_id {
+        retract_replaced_name_nodes(
+            conn, viewer, &doc, paper_id, authors, &explicit, &orcids, writer,
+        )
+        .await?;
     }
     Ok(())
+}
+
+fn two_entries_one_agent(first: usize, second: usize, agent: Uuid) -> ServiceError {
+    invalid_params(format!(
+        "source.authors[{first}] and source.authors[{second}] both resolve to agent {agent}: two \
+         authors cannot be one agent. Give one of them its own agent_id, or drop one"
+    ))
 }
 
 /// Resolve every author of a document to the agent its edges come from, on
@@ -524,6 +576,7 @@ pub async fn resolve_document_authors(
     tool_name: &'static str,
     paper_title: &str,
 ) -> Result<Vec<ResolvedAuthor>, ServiceError> {
+    let orcids = parse_author_orcids(authors)?;
     let explicit = check_explicit_author_ids(conn, authors, writer).await?;
     // The document's authors as earlier ingests left them.
     let edges = if authors.is_empty() {
@@ -533,9 +586,24 @@ pub async fn resolve_document_authors(
             .await
             .map_err(internal_error)?
     };
-    let mut replaced =
-        retract_replaced_name_nodes(conn, viewer, scope, paper_id, authors, &explicit, &edges)
-            .await?;
+    let Replaced {
+        done: mut replaced,
+        beside,
+    } = retract_replaced_name_nodes(
+        conn,
+        viewer,
+        &Document {
+            scope,
+            edges: &edges,
+            removed: &HashSet::new(),
+        },
+        paper_id,
+        authors,
+        &explicit,
+        &orcids,
+        writer,
+    )
+    .await?;
     let retracted: HashSet<Uuid> = replaced
         .values()
         .filter_map(|r| r.agent_id.parse().ok())
@@ -587,9 +655,13 @@ pub async fn resolve_document_authors(
     let mut kept: HashMap<usize, Uuid> = HashMap::new();
     // Earlier explicit attachments by this spelling that are NOT kept for
     // this ingester: reported in `also_at_position`, wherever they sit.
-    let mut declined: HashMap<usize, Vec<Uuid>> = HashMap::new();
+    let mut declined: HashMap<usize, Vec<Uuid>> =
+        beside.into_iter().map(|(i, id)| (i, vec![id])).collect();
+    // The author THIS ingester matched on an ORCID for this spelling earlier:
+    // `(node, ORCID)` by author index, kept like an `agent_id` it gave.
+    let mut kept_orcid: HashMap<usize, (Uuid, String)> = HashMap::new();
     for (i, a) in authors.iter().enumerate() {
-        if explicit.contains_key(&i) || a.is_placeholder() {
+        if explicit.contains_key(&i) || orcids[i].is_some() || a.is_placeholder() {
             continue;
         }
         // An explicit attachment is the word of the ingester that made it:
@@ -627,6 +699,26 @@ pub async fn resolve_document_authors(
             if !others.is_empty() {
                 declined.insert(i, others);
             }
+            let mine: Vec<(&PaperAuthorEdge, &String)> = edges
+                .iter()
+                .filter(|e| {
+                    e.written_by == Some(writer)
+                        && e.orcid_spelling.as_deref() == Some(a.name.as_str())
+                        && !this_call.contains(&e.agent_id)
+                        && !taken.contains(&e.agent_id)
+                })
+                .filter_map(|e| Some((e, e.orcid.as_ref()?)))
+                .filter(|(_, orcid)| !orcids.iter().flatten().any(|o| o == *orcid))
+                .collect();
+            // Two people of one spelling: only the position tells which.
+            let here = mine
+                .iter()
+                .find(|(e, _)| e.position == i64::try_from(i).ok());
+            let only = if mine.len() == 1 { mine.first() } else { None };
+            if let Some((e, orcid)) = here.or(only) {
+                taken.insert(e.agent_id);
+                kept_orcid.insert(i, (e.agent_id, (*orcid).clone()));
+            }
         }
     }
     let kept_ids: Vec<Uuid> = kept.values().copied().collect();
@@ -655,6 +747,44 @@ pub async fn resolve_document_authors(
             .await
             .map_err(internal_error)?
     };
+    // Every other author's node, matched on ORCID or known by name only.
+    let to_find: Vec<(usize, Identity, &str)> = authors
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| {
+            !explicit.contains_key(i)
+                && !kept.contains_key(i)
+                && !kept_orcid.contains_key(i)
+                && !a.is_placeholder()
+                && (orcids[*i].is_some()
+                    || !epigraph_db::is_reserved_author_key(&name_key(&a.name)))
+        })
+        .map(|(i, a)| {
+            (
+                i,
+                Identity::of(&a.name, orcids[i].as_deref()),
+                a.name.as_str(),
+            )
+        })
+        .collect();
+    let doc = Document {
+        scope,
+        edges: &edges,
+        removed: &removed_here,
+    };
+    let mut nodes = find_or_create(conn, viewer, &doc, &to_find).await?;
+    for (i, (id, _)) in &kept_orcid {
+        nodes.insert(
+            *i,
+            (
+                Found::Node {
+                    id: *id,
+                    record: true,
+                },
+                false,
+            ),
+        );
+    }
     let mut out = Vec::new();
     for (idx, author) in authors.iter().enumerate() {
         // Empty or placeholder name: no agent, no `authored` edge. Same original
@@ -698,10 +828,13 @@ pub async fn resolve_document_authors(
                 asserts,
                 explicit: true,
                 pending: attribution == ATTRIBUTION_PENDING,
+                credited: true,
+                record: None,
                 report: IngestAuthorReport {
                     agent_id: id.to_string(),
                     name: author.name.clone(),
                     position: idx,
+                    orcid: None,
                     status: "explicit",
                     action,
                     attribution,
@@ -716,8 +849,8 @@ pub async fn resolve_document_authors(
             });
             continue;
         }
-        let pub_key_bytes = name_key(&author.name);
-        if epigraph_db::is_reserved_author_key(&pub_key_bytes) {
+        // Not looked up above: only a name that derives a reserved key.
+        let Some(&(found, created)) = nodes.get(&idx) else {
             tracing::warn!(
                 target: "ingest.authors",
                 author_index = idx,
@@ -725,100 +858,90 @@ pub async fn resolve_document_authors(
                  cannot name a system identity as its author (migration 148)"
             );
             continue;
-        }
-        let (agent_uuid, existed): (Uuid, bool) = if let Some(id) =
-            paper_name_node(&mut *conn, scope, &pub_key_bytes, &edges, &removed_here).await?
-        {
-            if registered_system_agents.contains(&id) {
-                tracing::warn!(
-                    target: "ingest.authors",
-                    author_index = idx,
-                    "skipping an author that resolves to a registered system agent: a document \
-                     cannot name a system identity as its author (migration 148)"
-                );
-                continue;
-            }
-            (id, true)
-        } else if let Some(group) = scope {
-            // A team or private ingest's author: the group's own node, read
-            // by its members only (migration 405, [`author_scope`]).
-            let id = AgentRepository::create_group_author_conn(
-                conn,
-                group,
-                &pub_key_bytes,
-                &author.name,
-            )
-            .await
-            .map_err(internal_error)?;
-            (id, false)
-        } else {
-            let author_agent = epigraph_core::Agent::new(pub_key_bytes, Some(author.name.clone()));
-            // The name-derived key's private half is computable from the name:
-            // the node is an identifier, never a signer (backlog bfc2eff8).
-            let created = AgentRepository::create_seed_derived_conn(conn, &author_agent)
-                .await
-                .map_err(internal_error)?;
-            (created.id.into(), false)
         };
+        let agent_uuid = found.id();
+        if registered_system_agents.contains(&agent_uuid) {
+            tracing::warn!(
+                target: "ingest.authors",
+                author_index = idx,
+                "skipping an author that resolves to a registered system agent: a document \
+                 cannot name a system identity as its author (migration 148)"
+            );
+            continue;
+        }
+        let orcid = orcids[idx]
+            .clone()
+            .or_else(|| kept_orcid.get(&idx).map(|(_, o)| o.clone()));
         // A name-derived node an operator removed from this paper (its
         // authorship retracted, none in force) is not credited again: the
         // walk's create-if-absent finds the retracted row and writes no
         // `authored` edge, and this author writes no `asserts`, not even onto
         // a claim new in this ingest. Fail-safe by construction: a retraction
-        // can only withhold credit here, never give it.
-        let removed = removed_here.contains(&agent_uuid);
+        // can only withhold credit here, never give it. Nor does a listed
+        // node that is not shown to be the ingest's own get any.
+        let asserts = matches!(found, Found::Node { .. });
+        let action = match (found, orcid.is_some()) {
+            (Found::Removed(_), false) => "retracted_name_key",
+            (Found::Removed(_), true) => "retracted_orcid",
+            (Found::Unproven(_), _) => "kept_unverified",
+            (Found::Node { .. }, true) if kept_orcid.contains_key(&idx) => "kept_orcid",
+            (Found::Node { .. }, true) if created => "created_orcid",
+            (Found::Node { .. }, true) => "reused_orcid",
+            (Found::Node { .. }, false) if created => "created_name_key",
+            (Found::Node { .. }, false) => "reused_name_key",
+        };
         // The report is filled in below, once the whole list is resolved:
         // one candidates statement per document, not one per author.
         out.push(ResolvedAuthor {
             idx,
             agent_id: agent_uuid,
-            asserts: !removed,
+            asserts,
             explicit: false,
             pending: false,
+            credited: !matches!(found, Found::Unproven(_)),
+            record: matches!(found, Found::Node { record: true, .. })
+                .then(|| Identity::of(&author.name, orcid.as_deref()).record(&author.name)),
             report: IngestAuthorReport {
                 agent_id: agent_uuid.to_string(),
                 name: author.name.clone(),
                 position: idx,
-                status: if existed { "matched" } else { "created" },
-                action: if removed {
-                    "retracted_name_key"
-                } else if existed {
-                    "reused_name_key"
+                status: if created { "created" } else { "matched" },
+                action,
+                attribution: if orcid.is_some() {
+                    ATTRIBUTION_ORCID
                 } else {
-                    "created_name_key"
+                    ATTRIBUTION_NAME_DERIVED
                 },
-                attribution: ATTRIBUTION_NAME_DERIVED,
-                asserts_claims: !removed,
+                orcid,
+                asserts_claims: asserts,
                 pending_ingested_by: None,
                 display_name: None,
-                replaced: None,
+                replaced: replaced.remove(&idx),
                 also_at_position: Vec::new(),
                 candidates: Vec::new(),
                 candidates_truncated: false,
             },
         });
     }
-    // An explicit author that another entry also resolves to would share one
-    // `authored` edge with it: refuse. Two NAME-path entries with one name
-    // (one node) are not refused: they always ingested, one edge, as before.
+    // An author named by agent_id or ORCID that another entry also resolves
+    // to would share one `authored` edge with it: refuse. Two NAME-path
+    // entries with one name (one node) are not refused: they always ingested,
+    // one edge, as before.
     let mut any_entry: HashMap<Uuid, usize> = HashMap::new();
-    let mut explicit_entry: HashMap<Uuid, usize> = HashMap::new();
+    let mut named_entry: HashMap<Uuid, usize> = HashMap::new();
     for r in &out {
-        let clash = if r.explicit {
+        let named = r.explicit || r.report.orcid.is_some();
+        let clash = if named {
             any_entry.get(&r.agent_id)
         } else {
-            explicit_entry.get(&r.agent_id)
+            named_entry.get(&r.agent_id)
         };
         if let Some(&first) = clash {
-            return Err(invalid_params(format!(
-                "source.authors[{first}] and source.authors[{}] both resolve to agent {}: two \
-                 authors cannot be one agent. Give one of them its own agent_id, or drop one",
-                r.idx, r.agent_id
-            )));
+            return Err(two_entries_one_agent(first, r.idx, r.agent_id));
         }
         any_entry.entry(r.agent_id).or_insert(r.idx);
-        if r.explicit {
-            explicit_entry.entry(r.agent_id).or_insert(r.idx);
+        if named {
+            named_entry.entry(r.agent_id).or_insert(r.idx);
         }
     }
     // Whoever else the document already lists at an author's position, and
@@ -840,11 +963,11 @@ pub async fn resolve_document_authors(
         r.report.also_at_position = also.iter().map(Uuid::to_string).collect();
     }
     // Other agents with each name-derived author's (folded) name: listed,
-    // never chosen. An explicit author has no candidates.
+    // never chosen. An author named by agent_id or ORCID has no candidates.
     let pending: Vec<usize> = out
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.report.status != "explicit")
+        .filter(|(_, r)| r.report.status != "explicit" && r.report.orcid.is_none())
         .map(|(i, _)| i)
         .collect();
     if !pending.is_empty() {

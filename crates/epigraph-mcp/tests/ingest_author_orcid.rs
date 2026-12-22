@@ -1,0 +1,970 @@
+//! A document's authors are matched on ORCID, and never across spellings of a
+//! name (backlog def105f5): measured on the APPLICATION ROLE through the MCP
+//! ingest surfaces.
+//!
+//! The harness superuser only seeds agents, puts rows in the state an earlier
+//! version left them in, and reads rows back.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use epigraph_auth::{AuthContext, ClientType};
+use epigraph_core::VisibilityChoice;
+use epigraph_crypto::AgentSigner;
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_ingest::document::schema::DocumentExtraction;
+use epigraph_mcp::embed::McpEmbedder;
+use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools;
+use epigraph_mcp::tools::ingestion::do_ingest_document;
+use epigraph_mcp::types::{
+    GetAgentParams, IngestDocumentInlineParams, IngestDocumentSpineParams, IngestWorkflowParams,
+};
+use rmcp::model::CallToolResult;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// ORCID's own documentation samples (valid checksums, no real authorship).
+const ORCID_A: &str = "0000-0002-1825-0097";
+const ORCID_B: &str = "0000-0001-5109-3700";
+const ORCID_X: &str = "0000-0002-1694-233X";
+
+async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    fixture::papers_default_to_an_open_licence(pool).await;
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let embedder = McpEmbedder::new(plain.clone(), None).with_scoped_pool(scoped.clone());
+    EpiGraphMcpFull::new(plain, AgentSigner::generate(), embedder, false).with_scoped_pool(scoped)
+}
+
+/// The operator `ingest-document` CLI's server: a maintenance pool.
+fn operator_server(pool: &PgPool) -> EpiGraphMcpFull {
+    let embedder = McpEmbedder::new(pool.clone(), None).on_a_privileged_pool("test: operator CLI");
+    EpiGraphMcpFull::new(pool.clone(), AgentSigner::generate(), embedder, false)
+        .on_a_privileged_pool("test: operator CLI")
+}
+
+fn caller_token(agent: Uuid) -> AuthContext {
+    AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(Uuid::new_v4()),
+        client_type: ClientType::Agent,
+        scopes: vec!["claims:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+fn doc(doi: &str, authors: Value) -> DocumentExtraction {
+    serde_json::from_value(json!({
+        "source": {"title": format!("Author ORCID {doi}"), "doi": doi,
+                   "source_type": "Paper", "authors": authors},
+        "thesis": format!("Thesis of {doi}"),
+        "thesis_derivation": "TopDown",
+        "sections": [{"title": "S", "paragraphs": [{
+            "text": format!("Paragraph of {doi}."),
+            "atoms": [format!("Atom of {doi}.")],
+            "generality": [3], "confidence": 0.8
+        }]}],
+        "relationships": []
+    }))
+    .expect("extraction parses")
+}
+
+fn text(r: &CallToolResult) -> Value {
+    let t = &r.content.first().expect("content").as_text().expect("text");
+    serde_json::from_str(&t.text).expect("JSON response")
+}
+
+/// Ingest as `agent` (its own token and viewer), in the request.
+async fn try_ingest(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    agent: Uuid,
+    extraction: &DocumentExtraction,
+    choice: VisibilityChoice,
+) -> Result<Value, String> {
+    let viewer = Viewer::resolve(pool, agent).await.expect("viewer");
+    let token = caller_token(agent);
+    do_ingest_document(server, &viewer, extraction, Some(&token), choice)
+        .await
+        .map(|r| text(&r))
+        .map_err(|e| e.message.to_string())
+}
+
+/// The `authors` report of a public ingest that succeeds.
+async fn ingest(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    agent: Uuid,
+    doi: &str,
+    authors: Value,
+) -> Vec<Value> {
+    let out = try_ingest(
+        pool,
+        server,
+        agent,
+        &doc(doi, authors),
+        VisibilityChoice::Public,
+    )
+    .await
+    .expect("ingest");
+    out["authors"].as_array().expect("authors").clone()
+}
+
+fn node(report: &Value) -> Uuid {
+    report["agent_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an author node: {report}"))
+        .parse()
+        .expect("uuid")
+}
+
+async fn agent(pool: &PgPool, label: &str) -> Uuid {
+    fixture::seed_agent_with_group(pool, label).await.0
+}
+
+async fn count(pool: &PgPool, sql: &str, doi: &str) -> i64 {
+    sqlx::query_scalar(sql)
+        .bind(doi)
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+/// `(authored in force, asserts in force)` of `agent` on the document.
+async fn credit(pool: &PgPool, agent: Uuid, doi: &str) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM edges e JOIN papers p ON p.id = e.target_id \
+                  WHERE e.source_id = $1 AND e.relationship = 'authored' AND p.doi = $2 \
+                    AND (e.valid_to IS NULL OR e.valid_to > now())), \
+                (SELECT count(DISTINCT a.target_id) FROM edges a \
+                  WHERE a.source_id = $1 AND a.source_type = 'agent' \
+                    AND a.relationship = 'asserts' \
+                    AND (a.valid_to IS NULL OR a.valid_to > now()) \
+                    AND EXISTS (SELECT 1 FROM edges pc JOIN papers p ON p.id = pc.source_id \
+                                 WHERE p.doi = $2 AND pc.relationship = 'asserts' \
+                                   AND pc.target_id = a.target_id))",
+    )
+    .bind(agent)
+    .bind(doi)
+    .fetch_one(pool)
+    .await
+    .expect("credit")
+}
+
+/// Every row an ingest can add: agents, edges, claims.
+async fn rows(pool: &PgPool) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM agents), (SELECT count(*) FROM edges), \
+                (SELECT count(*) FROM claims)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("rows")
+}
+
+/// Put the harness's edits of ingest-written rows past their guards.
+async fn as_history(pool: &PgPool, sql: &str, id: Uuid) {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica role");
+    let n = sqlx::query(sql)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .expect("history")
+        .rows_affected();
+    assert!(n > 0, "CALIBRATION: the history edit touched a row");
+    tx.commit().await.expect("commit");
+}
+
+/// `node`'s authorship as an ingest from before the author records wrote it.
+async fn without_record(pool: &PgPool, node: Uuid) {
+    as_history(
+        pool,
+        "UPDATE edges SET properties = jsonb_set(properties, '{ingest_written}', \
+                (properties -> 'ingest_written') \
+                  - 'author_name' - 'author_orcid' - 'author_spelling') \
+          WHERE source_id = $1 AND relationship = 'authored'",
+        node,
+    )
+    .await;
+    as_history(
+        pool,
+        "UPDATE agents SET key_kind = 'ed25519' WHERE id = $1",
+        node,
+    )
+    .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_orcid_is_one_author_whatever_the_spelling_and_the_ingester(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (one, two) = (agent(&pool, "orcid-a").await, agent(&pool, "orcid-b").await);
+    let (doi1, doi2) = ("10.9999/orcid-one-1", "10.9999/orcid-one-2");
+
+    let first = ingest(
+        &pool,
+        &server,
+        one,
+        doi1,
+        json!([{"name": "Ada Quill", "orcid": format!("https://orcid.org/{ORCID_X}")}]),
+    )
+    .await;
+    let report = &first[0];
+    assert_eq!(report["action"], "created_orcid", "{report}");
+    assert_eq!(report["status"], "created", "{report}");
+    assert_eq!(report["attribution"], "orcid", "{report}");
+    assert_eq!(report["orcid"], ORCID_X, "{report}");
+    assert_eq!(report["asserts_claims"], true, "{report}");
+
+    // Another ingester, another spelling, no dashes, a lower-case x.
+    let second = ingest(
+        &pool,
+        &server,
+        two,
+        doi2,
+        json!([{"name": "QUILL, A. B.", "orcid": "000000021694233x"}]),
+    )
+    .await;
+    assert_eq!(node(&second[0]), node(report), "one ORCID, one author");
+    assert_eq!(second[0]["action"], "reused_orcid", "{:?}", second[0]);
+    for doi in [doi1, doi2] {
+        let (authored, asserts) = credit(&pool, node(report), doi).await;
+        assert_eq!(authored, 1, "{doi}");
+        assert!(asserts > 0, "{doi}: the author asserts the claims");
+    }
+
+    // The node is an identifier: `seed-derived`, no ORCID stated on it, and
+    // read as an ingest author.
+    let (kind, stated): (String, Option<String>) =
+        sqlx::query_as("SELECT key_kind, orcid FROM agents WHERE id = $1")
+            .bind(node(report))
+            .fetch_one(&pool)
+            .await
+            .expect("node");
+    assert_eq!((kind.as_str(), stated), ("seed-derived", None));
+    let viewer = fixture::public_viewer(&pool).await;
+    let card = text(
+        &tools::agent_lookup::get_agent(
+            &server,
+            &viewer,
+            GetAgentParams {
+                agent_id: node(report).to_string(),
+            },
+        )
+        .await
+        .expect("card"),
+    );
+    assert_eq!(card["kind"], "ingest_author", "{card}");
+
+    // An identical re-run changes nothing.
+    let before = rows(&pool).await;
+    let again = ingest(
+        &pool,
+        &server,
+        two,
+        doi2,
+        json!([{"name": "QUILL, A. B.", "orcid": "000000021694233x"}]),
+    )
+    .await;
+    assert_eq!(node(&again[0]), node(report));
+    assert_eq!(rows(&pool).await, before, "an identical re-run adds no row");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_orcids_are_two_authors_whatever_the_names(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-two").await;
+    let doi = "10.9999/orcid-two";
+    let authors = json!([
+        {"name": "Wei Zhang", "orcid": ORCID_A},
+        {"name": "Wei Zhang", "orcid": ORCID_B},
+        {"name": "Wei Zhang"},
+    ]);
+    let r = ingest(&pool, &server, who, doi, authors.clone()).await;
+    let (a, b, by_name) = (node(&r[0]), node(&r[1]), node(&r[2]));
+    assert_ne!(a, b, "two ORCIDs, two authors");
+    assert!(
+        by_name != a && by_name != b,
+        "a name alone is not an author known by ORCID: {r:?}"
+    );
+    assert_eq!(r[2]["action"], "created_name_key", "{:?}", r[2]);
+    for id in [a, b, by_name] {
+        assert_eq!(credit(&pool, id, doi).await.0, 1);
+    }
+
+    let before = rows(&pool).await;
+    let again = ingest(&pool, &server, who, doi, authors).await;
+    assert_eq!(again.iter().map(node).collect::<Vec<_>>(), [a, b, by_name]);
+    assert_eq!(rows(&pool).await, before, "an identical re-run adds no row");
+
+    // The next document naming only the name is still nobody's ORCID.
+    let next = ingest(
+        &pool,
+        &server,
+        who,
+        "10.9999/orcid-two-next",
+        json!([{"name": "Wei Zhang"}]),
+    )
+    .await;
+    assert_eq!(node(&next[0]), by_name, "{next:?}");
+    assert_eq!(next[0]["action"], "reused_name_key", "{next:?}");
+}
+
+/// Refused on every document entry point before anything is written, and
+/// never dropped silently.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bad_orcid_refuses_the_document_and_writes_nothing(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let real = agent(&pool, "orcid-refused").await;
+    let cases = [
+        (
+            "checksum",
+            json!([{"name": "A Person", "orcid": "0000-0002-1825-0098"}]),
+            "source.authors[0].orcid",
+        ),
+        (
+            "form",
+            json!([{"name": "A Person"}, {"name": "B Person", "orcid": "Ada Quill"}]),
+            "source.authors[1].orcid",
+        ),
+        (
+            "twice",
+            json!([{"name": "A Person", "orcid": ORCID_A},
+                   {"name": "Another", "orcid": format!("https://orcid.org/{ORCID_A}")}]),
+            "source.authors[1].orcid",
+        ),
+        (
+            "placeholder",
+            json!([{"name": "Unknown", "orcid": ORCID_A}]),
+            "placeholder",
+        ),
+        (
+            "with-agent-id",
+            json!([{"name": "A Person", "orcid": ORCID_A, "agent_id": real.to_string()}]),
+            "agent_id",
+        ),
+    ];
+    let before = rows(&pool).await;
+    for (tag, authors, needle) in cases {
+        let doi = format!("10.9999/orcid-refused-{tag}");
+        for wait in [Some(false), Some(true)] {
+            let err = tools::ingestion::ingest_document_inline(
+                &server,
+                &viewer,
+                IngestDocumentInlineParams {
+                    extraction: doc(&doi, authors.clone()),
+                    wait,
+                    visibility: Some("public".to_string()),
+                    group_id: None,
+                    workflow_id: None,
+                    refuse_other_scope_copy: None,
+                },
+                None,
+            )
+            .await
+            .expect_err("refused");
+            assert!(
+                err.message.contains(needle),
+                "{tag} {wait:?}: {}",
+                err.message
+            );
+        }
+        let err = tools::ingestion::ingest_document_spine(
+            &server,
+            &viewer,
+            IngestDocumentSpineParams {
+                extraction: doc(&doi, authors.clone()),
+                visibility: Some("public".to_string()),
+                group_id: None,
+                workflow_id: None,
+                refuse_other_scope_copy: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("spine refused");
+        assert!(err.message.contains(needle), "{tag}: {}", err.message);
+        let err = try_ingest(
+            &pool,
+            &server,
+            real,
+            &doc(&doi, authors),
+            VisibilityChoice::Public,
+        )
+        .await
+        .expect_err("core refused");
+        assert!(err.contains(needle), "{tag}: {err}");
+        let papers = count(&pool, "SELECT count(*) FROM papers WHERE doi = $1", &doi).await;
+        assert_eq!(papers, 0, "{tag}: no papers row");
+    }
+    let after = rows(&pool).await;
+    assert_eq!((after.1, after.2), (before.1, before.2), "nothing written");
+
+    // CONTROL: the spine takes a valid one.
+    let out = tools::ingestion::ingest_document_spine(
+        &server,
+        &viewer,
+        IngestDocumentSpineParams {
+            extraction: doc(
+                "10.9999/orcid-spine",
+                json!([{"name": "A Person", "orcid": ORCID_A}]),
+            ),
+            visibility: Some("public".to_string()),
+            group_id: None,
+            workflow_id: None,
+            refuse_other_scope_copy: None,
+        },
+        None,
+    )
+    .await
+    .expect("spine");
+    assert_eq!(text(&out)["authors"][0]["action"], "created_orcid");
+}
+
+/// A workflow's authors are not matched on ORCID, so one is refused there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_refuses_an_author_orcid(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-workflow").await;
+    let auth = caller_token(who);
+    let viewer = Viewer::resolve(&pool, who).await.expect("viewer");
+    let extraction = serde_json::from_value(json!({
+        "source": {"canonical_name": "orcid-workflow", "goal": "the goal", "generation": 0,
+                   "authors": [{"name": "A Designer", "orcid": ORCID_A}]},
+        "thesis": "the thesis", "thesis_derivation": "TopDown",
+        "phases": [], "relationships": []
+    }))
+    .expect("workflow parses");
+    let err = tools::workflow_ingest::ingest_workflow(
+        &server,
+        &viewer,
+        IngestWorkflowParams {
+            extraction,
+            tenancy: None,
+            embed: Some(false),
+            force_new: None,
+        },
+        Some(&auth),
+    )
+    .await
+    .expect_err("refused");
+    assert!(
+        err.message.contains("source.authors[0].orcid"),
+        "{}",
+        err.message
+    );
+    let n = count(
+        &pool,
+        "SELECT count(*) FROM workflows WHERE canonical_name = $1",
+        "orcid-workflow",
+    )
+    .await;
+    assert_eq!(n, 0);
+}
+
+/// What an agent's profile says about its own ORCID neither attracts a paper
+/// nor shows in the ingest's answer, whoever may read the profile.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_orcid_on_a_profile_changes_nothing_and_is_not_reported(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-profile-ingester").await;
+    let mut reports = Vec::new();
+    for (orcid, visibility) in [
+        (ORCID_A, Some("group")),
+        (ORCID_B, Some("public")),
+        (ORCID_X, None),
+    ] {
+        let doi = format!("10.9999/orcid-profile-{orcid}");
+        let mut stated = None;
+        if let Some(visibility) = visibility {
+            let (person, _) = fixture::seed_human_operator(&pool, "orcid-profile").await;
+            sqlx::query(
+                "UPDATE agents SET orcid = $2, display_name = 'Lyra Brandt', \
+                        profile_visibility = $3, \
+                        profile_public_consented_at = \
+                          CASE WHEN $3 = 'public' THEN now() END WHERE id = $1",
+            )
+            .bind(person)
+            .bind(orcid)
+            .bind(visibility)
+            .execute(&pool)
+            .await
+            .expect("profile");
+            stated = Some(person);
+        }
+        let mut r = ingest(
+            &pool,
+            &server,
+            who,
+            &doi,
+            json!([{"name": "Lyra Brandt", "orcid": orcid}]),
+        )
+        .await;
+        let id = node(&r[0]);
+        assert_ne!(Some(id), stated, "the profile's agent is not the author");
+        if let Some(person) = stated {
+            assert_eq!(credit(&pool, person, &doi).await, (0, 0));
+            assert!(!r[0].to_string().contains(&person.to_string()), "{r:?}");
+        }
+        let report = r[0].as_object_mut().expect("report");
+        report.remove("agent_id");
+        report.remove("orcid");
+        reports.push(Value::Object(report.clone()));
+    }
+    assert_eq!(
+        reports[0], reports[2],
+        "a profile not disclosed leaves no trace"
+    );
+    assert_eq!(reports[1], reports[2], "nor does a public one");
+}
+
+/// Names that differ in any letter are different authors, in any script, for
+/// a public ingest and inside a group; each is found again by its own name.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_name_is_only_ever_its_own_spelling(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-names").await;
+    let names = [
+        "Hoa Tran",
+        "H\u{f2}a Tran",
+        "Eva M\u{fc}ller",
+        "Eva M\u{f6}ller",
+        "Eva Moller",
+        "\u{738b}\u{4f1f}",
+        "\u{674e}\u{5a1c}",
+        "\u{418}\u{432}\u{430}\u{43d} \u{41f}\u{435}\u{442}\u{440}\u{43e}\u{432}",
+        "\u{41e}\u{43b}\u{435}\u{433} \u{41f}\u{435}\u{442}\u{440}\u{43e}\u{432}",
+    ];
+    let authors: Value = names.iter().map(|n| json!({"name": n})).collect();
+    let mut seen = Vec::new();
+    for (tag, choice) in [
+        ("public", VisibilityChoice::Public),
+        ("private", VisibilityChoice::Private),
+    ] {
+        let mut rounds = Vec::new();
+        // Two documents, then the second again.
+        for n in [1, 2, 2] {
+            let out = try_ingest(
+                &pool,
+                &server,
+                who,
+                &doc(&format!("10.9999/orcid-names-{tag}-{n}"), authors.clone()),
+                choice.clone(),
+            )
+            .await
+            .expect("ingest");
+            let ids: Vec<Uuid> = out["authors"]
+                .as_array()
+                .expect("authors")
+                .iter()
+                .map(node)
+                .collect();
+            rounds.push(ids);
+        }
+        let mut distinct = rounds[0].clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), names.len(), "{tag}: one node per name");
+        assert_eq!(rounds[0], rounds[1], "{tag}: found again by name");
+        assert_eq!(rounds[1], rounds[2], "{tag}: a re-run");
+        seen.extend(distinct);
+    }
+    let all = seen.len();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), all, "a group's authors are its own nodes");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn concurrent_ingests_of_one_author_agree_on_the_node(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let mut ingesters = Vec::new();
+    for i in 0..6 {
+        ingesters.push(agent(&pool, &format!("orcid-concurrent-{i}")).await);
+    }
+    let runs = ingesters.iter().enumerate().map(|(i, who)| {
+        let (pool, server) = (&pool, &server);
+        // Half of them list the authors in the opposite order.
+        let mut authors = vec![
+            json!({"name": format!("Ada Quill {i}"), "orcid": ORCID_A}),
+            json!({"name": "Bo Marsh", "orcid": ORCID_B}),
+            json!({"name": "H\u{f2}a Tran"}),
+            json!({"name": "Cy Dunmore"}),
+        ];
+        if i % 2 == 1 {
+            authors.reverse();
+        }
+        async move {
+            let mut r = ingest(
+                pool,
+                server,
+                *who,
+                &format!("10.9999/orcid-concurrent-{i}"),
+                Value::Array(authors),
+            )
+            .await;
+            if i % 2 == 1 {
+                r.reverse();
+            }
+            r.iter().map(node).collect::<Vec<_>>()
+        }
+    });
+    let nodes = futures::future::join_all(runs).await;
+    for n in &nodes {
+        assert_eq!(n, &nodes[0], "every ingest got the same four nodes");
+    }
+    let nodes_named: i64 = count(
+        &pool,
+        "SELECT count(*) FROM agents WHERE display_name LIKE $1",
+        "Ada Quill%",
+    )
+    .await;
+    assert_eq!(nodes_named, 1, "one node for the ORCID");
+}
+
+/// Author nodes from before the records, whose key is still called `ed25519`:
+/// the ingest finds the ones it made, for the same document and for the next,
+/// whether or not it signed their edges.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_earlier_ingests_author_node_is_still_found(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-earlier").await;
+    let other = agent(&pool, "orcid-earlier-other").await;
+    for (n, name, signed) in [(1, "Tamsin Feldgrau", true), (2, "Wren Halvorsen", false)] {
+        let doi = format!("10.9999/orcid-earlier-{n}");
+        let authors = json!([{"name": name}]);
+        let first = ingest(&pool, &server, who, &doi, authors.clone()).await;
+        let id = node(&first[0]);
+        without_record(&pool, id).await;
+        if !signed {
+            // As before edges were signed at INSERT: stamped by the default,
+            // the transaction's start, as the paper row still is.
+            as_history(
+                &pool,
+                "UPDATE edges e SET signature = NULL, signer_id = NULL, content_hash = NULL, \
+                        created_at = p.created_at \
+                   FROM papers p WHERE p.id = e.target_id AND e.source_id = $1",
+                id,
+            )
+            .await;
+            as_history(&pool, "DELETE FROM events WHERE actor_id = $1", id).await;
+        }
+
+        let before = rows(&pool).await;
+        let again = ingest(&pool, &server, who, &doi, authors.clone()).await;
+        assert_eq!(node(&again[0]), id, "{again:?}");
+        assert_eq!(again[0]["action"], "reused_name_key", "{again:?}");
+        assert_eq!(rows(&pool).await, before, "an identical re-run adds no row");
+
+        let doi2 = format!("10.9999/orcid-earlier-{n}-next");
+        let next = ingest(&pool, &server, other, &doi2, authors).await;
+        assert_eq!(node(&next[0]), id, "{next:?}");
+        assert_eq!(credit(&pool, id, &doi2).await.0, 1);
+    }
+}
+
+/// A listed author whose node the ingest cannot show it made: the document
+/// keeps it and a re-ingest adds no second author, but gives it nothing new;
+/// another document's author of that name is the ingest's own node.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_listed_author_without_a_record_of_its_making_stays_as_it_is(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-unshown").await;
+    let other = agent(&pool, "orcid-unshown-other").await;
+    let doi = "10.9999/orcid-unshown";
+    let authors = json!([{"name": "Corvin Thale"}]);
+    let first = ingest(&pool, &server, who, doi, authors.clone()).await;
+    let id = node(&first[0]);
+    without_record(&pool, id).await;
+    // The node was there an hour before the document.
+    for sql in [
+        "UPDATE agents SET created_at = created_at - interval '1 hour' WHERE id = $1",
+        "UPDATE events SET created_at = created_at - interval '1 hour' WHERE actor_id = $1",
+    ] {
+        as_history(&pool, sql, id).await;
+    }
+    let had = credit(&pool, id, doi).await;
+
+    let mut grown = doc(doi, authors.clone());
+    grown.sections[0].paragraphs[0]
+        .atoms
+        .push("A new atom.".to_string());
+    grown.sections[0].paragraphs[0].generality.push(3);
+    for run in [doc(doi, authors.clone()), grown] {
+        let out = try_ingest(&pool, &server, other, &run, VisibilityChoice::Public)
+            .await
+            .expect("ingest");
+        let report = &out["authors"][0];
+        assert_eq!(node(report), id, "{report}");
+        assert_eq!(report["action"], "kept_unverified", "{report}");
+        assert_eq!(report["asserts_claims"], false, "{report}");
+        assert_eq!(credit(&pool, id, doi).await, had, "nothing new for it");
+        let authors_listed = count(
+            &pool,
+            "SELECT count(DISTINCT e.source_id) FROM edges e JOIN papers p ON p.id = e.target_id \
+              WHERE p.doi = $1 AND e.relationship = 'authored'",
+            doi,
+        )
+        .await;
+        assert_eq!(authors_listed, 1, "no second author");
+    }
+
+    let next = ingest(&pool, &server, who, "10.9999/orcid-unshown-2", authors).await;
+    assert_ne!(node(&next[0]), id, "{next:?}");
+    assert_eq!(next[0]["action"], "created_name_key", "{next:?}");
+}
+
+/// The ORCID of an author this ingester listed by name replaces that author.
+/// A server session may not retract an authorship, so it refuses and names
+/// the operator path; the operator's ingest does it, and a later name-only
+/// re-run does not undo it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_orcid_replaces_a_name_only_author_through_the_operator(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-later").await;
+    let doi = "10.9999/orcid-later";
+    let first = ingest(&pool, &server, who, doi, json!([{"name": "Ysolde March"}])).await;
+    let by_name = node(&first[0]);
+    let had = credit(&pool, by_name, doi).await;
+    assert!(had.0 == 1 && had.1 > 0, "CALIBRATION: {had:?}");
+
+    let with_orcid = json!([{"name": "Ysolde March", "orcid": ORCID_A}]);
+    let before = rows(&pool).await;
+    let err = try_ingest(
+        &pool,
+        &server,
+        who,
+        &doc(doi, with_orcid.clone()),
+        VisibilityChoice::Public,
+    )
+    .await
+    .expect_err("refused");
+    for needle in ["source.authors[0].orcid", "REPLACE", "ingest-document"] {
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
+    assert_eq!(rows(&pool).await, before, "nothing written");
+    assert_eq!(credit(&pool, by_name, doi).await, had);
+
+    let operator = operator_server(&pool);
+    let (_maintenance, bypass) = fixture::bypass(&pool).await;
+    let run = |authors: Value| {
+        let (operator, bypass) = (&operator, &bypass);
+        async move {
+            let out = do_ingest_document(
+                operator,
+                bypass,
+                &doc(doi, authors),
+                None,
+                VisibilityChoice::Public,
+            )
+            .await
+            .expect("the operator ingests");
+            text(&out)["authors"][0].clone()
+        }
+    };
+    let report = run(with_orcid).await;
+    assert_eq!(report["action"], "created_orcid", "{report}");
+    assert_eq!(report["replaced"]["agent_id"], by_name.to_string());
+    assert_eq!(credit(&pool, by_name, doi).await, (0, 0), "replaced here");
+    let by_orcid = node(&report);
+    assert_eq!(credit(&pool, by_orcid, doi).await, had);
+
+    let report = run(json!([{"name": "Ysolde March"}])).await;
+    assert_eq!(report["action"], "kept_orcid", "{report}");
+    assert_eq!(report["orcid"], ORCID_A, "{report}");
+    assert_eq!(node(&report), by_orcid);
+    // The first ingester's own re-run does not bring the name back either.
+    let again = ingest(&pool, &server, who, doi, json!([{"name": "Ysolde March"}])).await;
+    assert_eq!(again[0]["action"], "retracted_name_key", "{again:?}");
+    assert_eq!(credit(&pool, by_name, doi).await, (0, 0));
+}
+
+/// Another ingester's authorship is that ingester's word: a later ORCID adds
+/// its author beside it, says so, and leaves the earlier rows as they were.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_orcid_leaves_another_ingesters_author_beside_it(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-beside-a").await;
+    let other = agent(&pool, "orcid-beside-b").await;
+    let doi = "10.9999/orcid-beside";
+    // At another position than the later entry's.
+    let first = ingest(
+        &pool,
+        &server,
+        who,
+        doi,
+        json!([{"name": "Unknown"}, {"name": "Ines Hoff"}]),
+    )
+    .await;
+    let by_name = node(&first[0]);
+    let rows_of = |id: Uuid| {
+        let pool = &pool;
+        async move {
+            sqlx::query_scalar::<_, Value>(
+                "SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM edges e WHERE e.source_id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("rows")
+        }
+    };
+    let had = rows_of(by_name).await;
+
+    let later = ingest(
+        &pool,
+        &server,
+        other,
+        doi,
+        json!([{"name": "Ines Hoff", "orcid": ORCID_A}]),
+    )
+    .await;
+    let by_orcid = node(&later[0]);
+    assert_ne!(by_orcid, by_name);
+    assert_eq!(later[0]["action"], "created_orcid", "{later:?}");
+    assert_eq!(
+        later[0]["also_at_position"],
+        json!([by_name.to_string()]),
+        "{later:?}"
+    );
+    assert!(later[0].get("replaced").is_none(), "{later:?}");
+    assert_eq!(
+        rows_of(by_name).await,
+        had,
+        "the earlier rows are as written"
+    );
+    assert_eq!(credit(&pool, by_orcid, doi).await.0, 1);
+
+    // The second ingester's name-only re-run keeps the ORCID it gave; the
+    // first one's keeps its own author.
+    let again = ingest(&pool, &server, other, doi, json!([{"name": "Ines Hoff"}])).await;
+    assert_eq!(again[0]["action"], "kept_orcid", "{again:?}");
+    assert_eq!(node(&again[0]), by_orcid);
+    let own = ingest(&pool, &server, who, doi, json!([{"name": "Ines Hoff"}])).await;
+    assert_eq!(node(&own[0]), by_name, "{own:?}");
+}
+
+/// A group's ingest matches on ORCID inside the group: its own node, not the
+/// public one and not another group's, and no outsider can read it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_ingests_orcid_author_is_the_groups_own(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let member = agent(&pool, "orcid-member").await;
+    let outsider = agent(&pool, "orcid-outsider").await;
+    let mut n = 0;
+    let mut go = |who: Uuid, name: &'static str, choice: VisibilityChoice| {
+        n += 1;
+        let doi = format!("10.9999/orcid-group-{n}");
+        let (pool, server) = (&pool, &server);
+        async move {
+            let out = try_ingest(
+                pool,
+                server,
+                who,
+                &doc(&doi, json!([{"name": name, "orcid": ORCID_A}])),
+                choice,
+            )
+            .await
+            .expect("ingest");
+            out["authors"][0].clone()
+        }
+    };
+    let own = go(member, "Quillon Vantasse", VisibilityChoice::Private).await;
+    let again = go(member, "Q. Vantasse", VisibilityChoice::Private).await;
+    assert_eq!(node(&own), node(&again), "one ORCID, one author");
+    assert_eq!(again["action"], "reused_orcid", "{again}");
+
+    let theirs = go(outsider, "Q. Vantasse", VisibilityChoice::Private).await;
+    let public = go(outsider, "Q. Vantasse", VisibilityChoice::Public).await;
+    for r in [&theirs, &public] {
+        assert_eq!(r["action"], "created_orcid", "{r}");
+        assert!(!r.to_string().contains(&node(&own).to_string()), "{r}");
+    }
+    assert_ne!(node(&theirs), node(&public));
+
+    let viewer = Viewer::resolve(&pool, outsider).await.expect("viewer");
+    let mut cards = Vec::new();
+    for id in [node(&own), Uuid::new_v4()] {
+        let err = tools::agent_lookup::get_agent(
+            &server,
+            &viewer,
+            GetAgentParams {
+                agent_id: id.to_string(),
+            },
+        )
+        .await
+        .expect_err("not found");
+        cards.push(err.message.replace(&id.to_string(), "<id>"));
+    }
+    assert_eq!(cards[0], cards[1], "it answers as an unknown id");
+}
+
+/// An application session cannot write or add the ingest's author record.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_application_session_cannot_record_an_author(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-record").await;
+    let doi = "10.9999/orcid-record";
+    let r = ingest(&pool, &server, who, doi, json!([{"name": "Ada Quill"}])).await;
+    let paper: Uuid = sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1")
+        .bind(doi)
+        .fetch_one(&pool)
+        .await
+        .expect("paper");
+    let url = fixture::database_url_for(&pool).await;
+    let app =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app role");
+    let viewer = Viewer::resolve(&pool, who).await.expect("viewer");
+    let mut c = app.acquire_as(&viewer).await.expect("conn");
+    let record = json!({"ingest_written": {"tool": "ingest_document", "by": who.to_string(),
+                         "author_orcid": ORCID_A, "author_spelling": "Ada Quill"}});
+    let insert = sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties, visibility, owner_group_id) \
+         VALUES ($1, 'agent', $2, 'paper', 'authored', $3, 'public', \
+                 '00000000-0000-0000-0000-000000000000')",
+    )
+    .bind(who)
+    .bind(paper)
+    .bind(&record)
+    .execute(&mut *c)
+    .await;
+    assert!(insert.is_err(), "INSERT: {insert:?}");
+    let update = sqlx::query("UPDATE edges SET properties = properties || $2 WHERE source_id = $1")
+        .bind(node(&r[0]))
+        .bind(&record)
+        .execute(&mut *c)
+        .await;
+    assert!(
+        update.map_or(true, |d| d.rows_affected() == 0),
+        "UPDATE changed a record"
+    );
+    let next = ingest(
+        &pool,
+        &server,
+        who,
+        "10.9999/orcid-record-2",
+        json!([{"name": "Ada Quill", "orcid": ORCID_A}]),
+    )
+    .await;
+    assert_eq!(next[0]["action"], "created_orcid", "{next:?}");
+}

@@ -417,6 +417,7 @@ const MOVED_TOOL_MODULES: &[&str] = &[
     "recall_context.rs",
     "ingest_walk.rs",
     "ingest_authors.rs",
+    "ingest_author_nodes.rs",
     "rulings_docket/read.rs",
     "rulings_docket/record.rs",
 ];
@@ -1386,18 +1387,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "preflight_document_authors",
         &["check_explicit_author_ids"],
     ),
-    // write: `AgentRepository::create_seed_derived_conn`,
-    // `AgentRepository::create_group_author_conn` (migration 405: a group row the walk's
-    // stamped transaction must write); authority: `attributions`,
-    // `check_explicit_author_ids`; untenanted: `SystemAgentRepository::registered_agent_ids`;
-    // stamped: `AgentLookupRepository::author_nodes`,
+    // authority: `attributions`, `check_explicit_author_ids`; untenanted:
+    // `SystemAgentRepository::registered_agent_ids`; stamped:
+    // `AgentLookupRepository::author_nodes`,
     // `AgentLookupRepository::exact_name_candidates` (`agents` under 405's
     // `agents_identity` on the walk's stamped transaction),
     // `AgentDisclosureRepository::disclosure` (migration 309's rule on the walk's
-    // stamped transaction, a definer that applies its own audience), `paper_name_node`
-    // (the name path's node in the ingest's scope, read under `agents_identity` on the
-    // walk's stamped transaction since 405; the public node by key, a group's by its
-    // scoped key, or the public node a pre-405 non-public ingest of this paper credits).
+    // stamped transaction, a definer that applies its own audience).
     (
         "epigraph-service/src/ingest_authors.rs",
         "resolve_document_authors",
@@ -1405,19 +1401,39 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AgentDisclosureRepository::disclosure",
             "AgentLookupRepository::author_nodes",
             "AgentLookupRepository::exact_name_candidates",
-            "AgentRepository::create_group_author_conn",
-            "AgentRepository::create_seed_derived_conn",
             "SystemAgentRepository::registered_agent_ids",
             "attributions",
             "check_explicit_author_ids",
-            "paper_name_node",
         ],
     ),
-    // stamped: `paper_name_node` (as in `resolve_document_authors`).
+    // stamped: `group_node` (a group's own author node by its scoped key, `agents` under
+    // 405's `agents_identity` on the walk's stamped transaction).
     (
-        "epigraph-service/src/ingest_authors.rs",
-        "retract_replaced_name_nodes",
-        &["paper_name_node"],
+        "epigraph-service/src/ingest_author_nodes.rs",
+        "find",
+        &["group_node"],
+    ),
+    // write (locks): `IngestAuthorRepository::lock_identities_conn`, advisory locks on the
+    // identities about to be created, it reads nothing; write: `create` (the new `agents`
+    // row: `AgentRepository::create_seed_derived_conn`, or migration 405's
+    // `create_group_author_conn`, which the walk's stamped transaction must write).
+    (
+        "epigraph-service/src/ingest_author_nodes.rs",
+        "find_or_create",
+        &["IngestAuthorRepository::lock_identities_conn", "create"],
+    ),
+    // stamped: `group_node` (as in `find`).
+    (
+        "epigraph-service/src/ingest_author_nodes.rs",
+        "listed_by_name",
+        &["group_node"],
+    ),
+    // stamped: `IngestAuthorRepository::key_holder_conn` (the public node by key, `agents`
+    // under 405's `agents_identity` on the walk's stamped transaction).
+    (
+        "epigraph-service/src/ingest_author_nodes.rs",
+        "public_name_nodes",
+        &["IngestAuthorRepository::key_holder_conn"],
     ),
     // write (locks): `ClaimRepository::lock_new_content_hash_agents` takes, in key order, the
     // (content hash, ingesting agent) dedup lock of every NEW atom in the plan before the walk
@@ -1429,7 +1445,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `EdgeRepository::create_processed_by_stamp_if_absent_signed_conn`,
     // `EvidenceRepository::create`, `PaperRepository::get_or_create_stored`,
     // `ReasoningTraceRepository::create`,
-    // `epigraph_db::create_ingest_written_edge_if_absent_conn`, `label_resolved_claim`,
+    // `epigraph_db::create_ingest_written_edge_if_absent_conn`,
+    // `epigraph_db::create_ingest_author_edge_if_absent_conn`, `label_resolved_claim`,
     // `persist_planned_claim`; opener: `begin_ingest_tx`; authority:
     // `resolve_ingest_visibility`; stamped: `PaperRepository::licence`, read by the id the
     // write returned on the same stamped transaction. Since
@@ -1490,7 +1507,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "WorkflowRepository::exists",
             "begin_ingest_tx",
             "begin_ingest_tx",
-            "epigraph_db::create_ingest_written_edge_if_absent_conn",
+            "epigraph_db::create_ingest_author_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
