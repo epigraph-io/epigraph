@@ -28,7 +28,9 @@
 //! # Waited for, or queued
 //!
 //! As for the tool, the walk runs in the request unless `wait` is `false`:
-//! then the answer is a 202 with the tool's `queued` body. The API does not
+//! then the answer is a 202 with the tool's `queued` body. A waited walk runs in
+//! a task of its own, so a request dropped while it runs does not cut it short.
+//! The API does not
 //! drain detached tasks at shutdown, so a queued walk still running when the
 //! process stops is lost WHOLE (it is one transaction) and must be sent again.
 //!
@@ -40,6 +42,7 @@
 //! 8.2 records both.
 
 use axum::{extract::State, http::StatusCode, Json};
+use tracing::Instrument;
 
 use crate::errors::ApiError;
 use crate::mcp_write_host::McpWriteHost;
@@ -110,6 +113,24 @@ fn with_note(e: ApiError, note: &str) -> ApiError {
     }
 }
 
+/// Run a waited walk in a task of its own, in the request's span, and wait for
+/// its answer.
+///
+/// A client that disconnects, or the serving layer's request timeout, drops
+/// the handler's future. A walk awaited in it would stop at whatever point it
+/// had reached, and past the commit that leaves claims whose belief rows and
+/// embeddings were never written. Dropping a `JoinHandle` detaches the task
+/// instead, so a walk that started always finishes, as the tool's does.
+async fn to_completion<T: Send + 'static>(
+    walk: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(walk.instrument(tracing::Span::current()))
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("the document-ingest task: {e}"),
+        })?
+}
+
 /// `POST /api/v1/ingest/document`: MCP `ingest_document_inline`.
 pub async fn ingest_document_inline(
     RequireScopeWrite(auth): RequireScopeWrite,
@@ -135,10 +156,13 @@ pub async fn ingest_document_inline(
             Json(prepared.queue(&host, viewer, Some(&auth))),
         ));
     }
-    let answer = prepared
-        .run(&host, &viewer, Some(&auth))
-        .await
-        .map_err(|e| with_note(from_service(e), &prepared.nothing_written_note()))?;
+    let answer = to_completion(async move {
+        prepared
+            .run(&host, &viewer, Some(&auth))
+            .await
+            .map_err(|e| with_note(from_service(e), &prepared.nothing_written_note()))
+    })
+    .await?;
     let answer = serde_json::to_value(answer).map_err(|e| ApiError::InternalError {
         message: format!("serialize the ingest answer: {e}"),
     })?;
@@ -153,10 +177,13 @@ pub async fn ingest_document_spine(
     Json(params): Json<IngestDocumentSpineParams>,
 ) -> Result<Json<IngestDocumentSpineResponse>, ApiError> {
     let host = McpWriteHost::from_state(&state)?;
-    epigraph_service::ingest::ingest_document_spine_request(&host, &viewer, params, Some(&auth))
-        .await
-        .map(Json)
-        .map_err(from_service)
+    to_completion(async move {
+        epigraph_service::ingest::ingest_document_spine_request(&host, &viewer, params, Some(&auth))
+            .await
+            .map(Json)
+            .map_err(from_service)
+    })
+    .await
 }
 
 #[cfg(test)]

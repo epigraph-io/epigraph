@@ -30,6 +30,7 @@ use epigraph_api::{create_router, ApiConfig, AppState};
 use epigraph_auth::AuthContext;
 use epigraph_crypto::AgentSigner;
 use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_embeddings::{EmbeddingConfig, MockProvider};
 use epigraph_mcp::{tools, EpiGraphMcpFull};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -42,6 +43,8 @@ const SPINE: &str = "/api/v1/ingest/document/spine";
 
 struct Surfaces {
     router: Router,
+    /// The state the router runs on.
+    state: AppState,
     server: EpiGraphMcpFull,
     /// The agent the API's own signing key signs for.
     signer: Uuid,
@@ -101,7 +104,8 @@ async fn surfaces_keyed(pool: &PgPool, keyed: bool) -> Surfaces {
     let embedder =
         epigraph_mcp::embed::McpEmbedder::new(raw.clone(), None).with_scoped_pool(scoped.clone());
     Surfaces {
-        router: create_router(state),
+        router: create_router(state.clone()),
+        state,
         server: EpiGraphMcpFull::new(raw, mcp_key, embedder, false).with_scoped_pool(scoped),
         signer,
     }
@@ -236,6 +240,61 @@ async fn papers_of(pool: &PgPool, doi: &str) -> i64 {
         .fetch_one(pool)
         .await
         .expect("papers")
+}
+
+/// `(claims with a vector, belief rows)` of `doi`.
+async fn embedded_and_bbas(pool: &PgPool, doi: &str) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM claims \
+                  WHERE $1 = ANY(labels) AND embedding IS NOT NULL), \
+                (SELECT count(*) FROM mass_functions m JOIN claims c ON c.id = m.claim_id \
+                  WHERE $1 = ANY(c.labels))",
+    )
+    .bind(format!("doi:{doi}"))
+    .fetch_one(pool)
+    .await
+    .expect("vectors and belief rows")
+}
+
+/// Poll `check` until it holds, for at most 30 seconds.
+async fn eventually<F, Fut>(what: &str, check: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..300 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+/// Hold writes to `table` off until the returned transaction ends.
+async fn hold_writes(
+    pool: &PgPool,
+    table: &'static str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut lock = pool.begin().await.expect("a lock transaction");
+    sqlx::query(&format!("LOCK TABLE {table} IN EXCLUSIVE MODE"))
+        .execute(&mut *lock)
+        .await
+        .expect("lock");
+    lock
+}
+
+/// How many sessions of this database wait for a lock on `table`.
+async fn waiting_on(pool: &PgPool, table: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks \
+          WHERE NOT granted AND relation = to_regclass($1) \
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+    )
+    .bind(table)
+    .fetch_one(pool)
+    .await
+    .expect("pg_locks")
 }
 
 async fn assert_nothing_written(pool: &PgPool, doi: &str, what: &str) {
@@ -508,4 +567,63 @@ async fn a_queued_ingest_is_accepted_and_lands_as_the_caller(pool: PgPool) {
         .await
         .expect("the paper");
     assert_eq!(answer["paper_id"], paper.to_string());
+}
+
+/// A request dropped mid-walk (a client that disconnects, the request
+/// timeout) does not cut the walk short. The inline ingest is dropped AFTER
+/// its commit, held before its belief rows: its claims still get their belief
+/// rows and vectors. The spine is dropped before its commit, and still lands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dropped_request_does_not_cut_the_walk_short(pool: PgPool) {
+    let s = surfaces(&pool).await;
+    // The same state with a provider that may store claim vectors (the vectors
+    // are synthetic). It shares the walk permits.
+    let router = create_router(
+        s.state
+            .clone()
+            .with_embedding_service(Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)))),
+    );
+    let (caller, _) = fixture::seed_agent_with_group(&pool, "wt-dropped").await;
+    for (path, doi, held, claims, bbas) in [
+        (INLINE, "10.9999/wt-dropped-inline", "mass_functions", 5, 2),
+        (SPINE, "10.9999/wt-dropped-spine", "papers", 3, 0),
+    ] {
+        let mut args = body(path, doi, json!({ "visibility": "private" }));
+        if path == INLINE {
+            let atom = "sections[0].paragraphs[0].atoms";
+            args["extraction"]["sections"][0]["paragraphs"][0]["atoms"] =
+                json!([format!("Atom one {doi}"), format!("Atom two {doi}")]);
+            args["extraction"]["sections"][0]["paragraphs"][0]["generality"] = json!([3, 3]);
+            args["extraction"]["relationships"] = json!([{
+                "source_path": format!("{atom}[0]"),
+                "target_path": format!("{atom}[1]"),
+                "relationship": "supports"
+            }]);
+        }
+        let lock = hold_writes(&pool, held).await;
+        let (router, token) = (router.clone(), writer(caller));
+        let request = tokio::spawn(async move { post(&router, path, Some(&token), &args).await });
+        eventually("the walk reaches the held table", || async {
+            waiting_on(&pool, held).await > 0
+        })
+        .await;
+        // The premise of each arm: the inline walk has committed its claims.
+        assert_eq!(
+            claims_of(&pool, doi).await.len(),
+            if path == INLINE { claims } else { 0 },
+            "{path}: what is committed when the request is dropped"
+        );
+        request.abort();
+        assert!(
+            request.await.expect_err("aborted").is_cancelled(),
+            "{path}: the request was still open"
+        );
+        lock.rollback().await.expect("release");
+
+        eventually("the walk finishes and embeds", || async {
+            embedded_and_bbas(&pool, doi).await == (claims as i64, bbas)
+        })
+        .await;
+        assert_eq!(claims_of(&pool, doi).await.len(), claims, "{path}");
+    }
 }
