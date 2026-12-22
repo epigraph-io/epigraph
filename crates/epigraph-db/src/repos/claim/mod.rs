@@ -1,7 +1,7 @@
 //! Claim repository for database operations
 
 use crate::errors::DbError;
-use crate::repos::claim_embedding::drop_space_vectors_cte;
+use crate::repos::claim_embedding::{drop_space_vectors_cte, LOCK_CLAIM_TO_RETIRE};
 use crate::repos::claim_role::is_compound_sql;
 use crate::repos::edge_signature::EdgeSigningKey;
 use crate::repos::vector_scan::{

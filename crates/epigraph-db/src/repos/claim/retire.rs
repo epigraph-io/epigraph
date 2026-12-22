@@ -324,6 +324,11 @@ impl ClaimRepository {
         let content_hash = ContentHasher::hash(new_content.as_bytes());
         let new_truth_val = new_truth.value();
 
+        sqlx::query(LOCK_CLAIM_TO_RETIRE)
+            .bind(old_uuid)
+            .execute(&mut *conn)
+            .await?;
+
         // Retire the old claim and read the labels the replacement carries in
         // ONE statement. `AND is_current` is what makes two concurrent
         // supersessions of one claim mutually exclusive: under READ COMMITTED
@@ -653,20 +658,25 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// Returns `DbError` if the database query fails.
-    /// # The executor is generic, and that is what makes this table writable
+    /// # The connection is generic, and that is what makes this table writable
     ///
     /// This is an `UPDATE claims`, so migration 077's `claims_tenancy`
     /// `WITH CHECK (owner_group_id = ANY(epigraph_writable_groups()))` governs
     /// it, and an unstamped application session's writable set is `{}` — the
     /// UPDATE is refused with `42501`. Only a `ScopedPool::begin_as` connection
     /// can satisfy it, and that is a transaction rather than a pool. `&PgPool`
-    /// and `&mut PgConnection` both satisfy [`sqlx::PgExecutor`], so existing
-    /// pool-taking callers compile unchanged.
-    pub async fn deprecate_claim<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    /// and `&mut PgConnection` both satisfy [`sqlx::Acquire`]; the lock and the
+    /// UPDATE are one transaction on a pool, a savepoint on a transaction.
+    pub async fn deprecate_claim<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
         id: ClaimId,
     ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
+        let mut tx = conn.begin().await?;
+        sqlx::query(LOCK_CLAIM_TO_RETIRE)
+            .bind(uuid)
+            .execute(&mut *tx)
+            .await?;
         // The typed retirement record (a withdrawal: no successor) is written
         // only on a row this call retires; a row already retired keeps its own.
         let sql = format!(
@@ -681,8 +691,9 @@ impl ClaimRepository {
         let result = sqlx::query(&sql)
             .bind(uuid)
             .bind(RETIRED_KIND_WITHDRAWAL)
-            .execute(executor)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 

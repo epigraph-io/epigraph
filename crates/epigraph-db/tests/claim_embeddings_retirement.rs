@@ -212,3 +212,71 @@ async fn the_application_role_retires_an_embedded_claim_of_its_own_group_only(po
     ended.expect("commit");
     assert_eq!(state(&pool, claim).await, (false, 0));
 }
+
+/// Returns once a session of this database waits for a lock.
+async fn until_a_session_waits(pool: &PgPool) {
+    for _ in 0..500 {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("no session waited for a lock within 10 s");
+}
+
+fn small_vector() -> String {
+    format!("[{}]", vec!["0.5"; 1536].join(","))
+}
+
+/// A vector committed while the retirement waits for the claim is deleted by
+/// it, instead of failing the retirement's COMMIT.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retirement_that_waited_for_a_vector_store_deletes_that_vector(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "emb-race").await;
+    for case in ["deprecate_claim", "supersede"] {
+        let claim = viewer_fixture::seed_group_claim(&pool, agent, group, case).await;
+        let mut store = pool.begin().await.expect("begin");
+        assert!(ClaimVectorRepository::store_if_missing(
+            &mut *store,
+            claim,
+            SMALL,
+            &small_vector()
+        )
+        .await
+        .expect("store"));
+        let retiring = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let id = ClaimId::from_uuid(claim);
+                if case == "deprecate_claim" {
+                    ClaimRepository::deprecate_claim(&pool, id).await.map(drop)
+                } else {
+                    ClaimRepository::supersede(
+                        &pool,
+                        id,
+                        "the successor",
+                        TruthValue::new(0.6).expect("truth"),
+                        "test",
+                        SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
+                    )
+                    .await
+                    .map(drop)
+                }
+            }
+        });
+        until_a_session_waits(&pool).await;
+        store.commit().await.expect("commit the vector");
+        retiring
+            .await
+            .expect("join")
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(state(&pool, claim).await, (false, 0), "{case}");
+    }
+}

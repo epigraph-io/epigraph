@@ -54,13 +54,27 @@ impl EmbeddingSpaceRepository {
 /// Migration 420 refuses the COMMIT of a transaction that leaves a non-current
 /// claim with a `claim_embeddings` row, so a retirement without this aborts for
 /// a claim that has one. A vector another transaction commits after this
-/// statement's snapshot is not seen here and is refused by that same check.
+/// statement's snapshot is not seen here and is refused by that same check, so
+/// run [`LOCK_CLAIM_TO_RETIRE`] first.
 pub(crate) fn drop_space_vectors_cte(claims: &str) -> String {
     format!(
         "WITH dropped_space_vectors AS ( \
              DELETE FROM claim_embeddings WHERE claim_id {claims}) "
     )
 }
+
+/// Locks the claim `$1` as its retirement's `UPDATE` would, in a statement of
+/// its own BEFORE it, on the same transaction. A vector insert locks the claim
+/// too (420's row guard), so once this returns every such insert has ended and
+/// the retiring statement's snapshot holds what it committed. A lock in the
+/// retiring statement itself would not refresh that statement's snapshot.
+///
+/// No row means the claim is missing or not writable here; the retiring
+/// statement decides what that means.
+pub(crate) const LOCK_CLAIM_TO_RETIRE: &str = "\
+     -- VISIBILITY-EXEMPT: WRITE path. Locks the row the next statement retires; \
+     the row is not returned to a caller.\n\
+     SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE";
 
 /// Writes and maintenance reads of `claim_embeddings`.
 pub struct ClaimVectorRepository;

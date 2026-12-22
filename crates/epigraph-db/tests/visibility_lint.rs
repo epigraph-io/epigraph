@@ -2945,7 +2945,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `UPDATE claims … WHERE id = $1 AND is_current RETURNING` that retires the old claim \
          (nulling both vectors) and returns what the replacement inherits, then the replacement \
          INSERT, the `supersedes` edge and the actor's `AUTHORED` edge; authorised by \
-         claims_tenancy's / edges_tenancy's USING and WITH CHECK. Its one read runs only when \
+         claims_tenancy's / edges_tenancy's USING and WITH CHECK. A row lock of the old claim \
+         runs first and returns nothing to the caller. Its one read runs only when \
          that UPDATE matched no row: `SELECT is_current` of the old claim under the caller's \
          row security, to classify the refusal. No row is NotFound, so a claim the caller \
          cannot read refuses exactly as a missing one; a readable retired claim is the State \
@@ -4932,7 +4933,8 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "UPDATE `claims` SET `is_current = false`, `truth_value = 0.05`, `embedding = NULL`. A \
          write, so the control is `claims_tenancy`'s `WITH CHECK` against the connection's GUCs; \
          a `&Viewer` would be spendable only through `splice_write`, which is PR-16's marker and \
-         not this change's, and the UPDATE is by primary key. WHY THE EXECUTOR MOVED: \
+         not this change's, and the UPDATE is by primary key, after a lock of the same row in one \
+         transaction (hence `sqlx::Acquire`). WHY THE EXECUTOR MOVED: \
          `deprecate_workflow` calls this once per node while CASCADING over a variant tree, so a \
          refusal partway through left a HALF-DEPRECATED hierarchy — some variants flipped, some \
          still current, and `find_workflow_hierarchical` returning the ones that were missed. One \
