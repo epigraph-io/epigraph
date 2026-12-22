@@ -2278,7 +2278,9 @@ rather than as a new insert; its inputs_applied / inputs_discarded name only
 fields the entry supplied, so an omitted (defaulted) methodology or
 confidence appears in neither. A refused entry (an unknown methodology or
 evidence_type, a bad label, a refused write) writes nothing, and the other
-entries still land. If an operator has revoked the personal-group membership
+entries still land. When every entry is refused, the result is also marked
+isError (a tool result, not a JSON-RPC error) and carries the same body; with
+at least one entry written it is not. If an operator has revoked the personal-group membership
 of the calling agent (your own OAuth agent over HTTP, where a caller with no
 authenticated principal cannot write; this server's own agent on stdio), or
 (HTTP) the caller's agent has no live writable membership at all, every

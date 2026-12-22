@@ -248,6 +248,11 @@ async fn an_invalid_methodology_refuses_only_its_own_entry(pool: PgPool) {
     )
     .await
     .expect("batch call itself succeeds; per-entry failures are reported");
+    assert_ne!(
+        result.is_error,
+        Some(true),
+        "two entries landed: a client that retries an error would resubmit them"
+    );
     let json = first_text(&result);
 
     assert_eq!(json["submitted"], 2, "payload: {json}");
@@ -293,4 +298,46 @@ async fn an_invalid_methodology_refuses_only_its_own_entry(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(ev, 0, "the refused entry left evidence behind");
+}
+
+/// A batch in which EVERY entry was refused wrote nothing, so its result is
+/// marked `is_error` (backlog 63e7fa8d: it used to be a plain success a client
+/// had to parse to find out). The body is the same per-entry report.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_whose_every_entry_is_refused_is_an_error_result(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+
+    let result = epigraph_mcp::tools::batch::batch_submit_claims(
+        &server,
+        &viewer,
+        batch_params(serde_json::json!({
+            "claims": [
+                {"content": "63e7 batch: first refused entry", "visibility": "public",
+                 "evidence_data": "ev", "evidence_type": "logical",
+                 "methodology": "vibes_based_divination"},
+                {"content": "63e7 batch: second refused entry", "visibility": "public",
+                 "evidence_data": "ev", "evidence_type": "no_such_evidence_type"},
+            ]
+        })),
+        None,
+    )
+    .await
+    .expect("still a tool result, so the per-entry report reaches the client");
+    assert_eq!(result.is_error, Some(true));
+
+    let json = first_text(&result);
+    assert_eq!(json["submitted"], 0, "payload: {json}");
+    assert_eq!(json["errors"], 2, "payload: {json}");
+    for i in 0..2 {
+        assert_eq!(json["error_details"][i]["index"], i, "payload: {json}");
+        assert_eq!(json["results"][i]["index"], i, "payload: {json}");
+        assert_eq!(json["results"][i]["status"], "error", "payload: {json}");
+    }
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM claims WHERE content LIKE '63e7 batch:%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 0, "a refused entry was written");
 }

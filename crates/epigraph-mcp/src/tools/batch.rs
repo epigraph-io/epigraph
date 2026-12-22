@@ -26,6 +26,11 @@ use crate::types::*;
 /// backlog 63e7fa8d): `error` is the message as the tool would have sent it,
 /// and `kind` / `code` are its `data`'s ([`crate::errors::McpErrorKind`]).
 /// `error_details` used to carry a debug dump of the Rust error value instead.
+///
+/// When EVERY entry was refused the result is marked `is_error`, with the same
+/// body: the call wrote nothing, and a client that reads only the flag must not
+/// take it for a success. One landed entry makes it a success, because a client
+/// that retries a failed call whole would submit that entry again.
 pub async fn batch_submit_claims(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -81,7 +86,7 @@ pub async fn batch_submit_claims(
         }
     }
 
-    Ok(CallToolResult::success(vec![ContentBlock::text(
+    let body = vec![ContentBlock::text(
         serde_json::json!({
             "submitted": submitted,
             "errors": errors.len(),
@@ -89,7 +94,13 @@ pub async fn batch_submit_claims(
             "results": results,
         })
         .to_string(),
-    )]))
+    )];
+    // `claims` is not empty (checked above), so none submitted = all refused.
+    Ok(if submitted == 0 {
+        CallToolResult::error(body)
+    } else {
+        CallToolResult::success(body)
+    })
 }
 
 /// The one shape a refused batch entry is reported in, in `error_details` and
