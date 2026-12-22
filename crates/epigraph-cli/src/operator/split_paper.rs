@@ -461,33 +461,36 @@ async fn read_edges(conn: &mut PgConnection, paper: Uuid) -> anyhow::Result<Vec<
 /// asserted claims are locked `FOR SHARE`, so their tenancy cannot change
 /// before the transaction ends.
 async fn read_shape(conn: &mut PgConnection, paper: Uuid, lock: bool) -> anyhow::Result<Shape> {
-    let share = if lock { " FOR SHARE" } else { "" };
-    let source: Option<(String, String, Uuid)> = sqlx::query_as(&format!(
-        "SELECT doi, visibility::text, owner_group_id FROM public.papers WHERE id = $1{share}"
-    ))
-    .bind(paper)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((doi, visibility, owner_group_id)) = source else {
-        bail!("no papers row {paper}");
+    let asserted_by = |edges: &[PaperEdge]| -> Vec<Uuid> {
+        edges
+            .iter()
+            .filter(|e| e.relationship == "asserts")
+            .map(|e| e.claim)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     };
     let mut edges = read_edges(conn, paper).await?;
-    let asserted: Vec<Uuid> = edges
-        .iter()
-        .filter(|e| e.relationship == "asserts")
-        .map(|e| e.claim)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let asserted = asserted_by(&edges);
     if lock {
+        // Claims before the paper, as the reversal and the acts that widen a
+        // claim take them; the other way round the two can deadlock.
+        for (sql, ids) in [
+            (
+                "SELECT 1 FROM public.claims WHERE id = ANY($1) ORDER BY id FOR SHARE",
+                asserted.clone(),
+            ),
+            (
+                "SELECT 1 FROM public.papers WHERE id = ANY($1) ORDER BY id FOR SHARE",
+                vec![paper],
+            ),
+        ] {
+            sqlx::query(sql).bind(ids).execute(&mut *conn).await?;
+        }
         // The claims are found through the edges, so an act on a claim may
         // have changed its edges while this waited for the claim: read them
         // again for the tenancy the manifest records. Different EDGES are
         // another plan than the one these locks cover.
-        sqlx::query("SELECT 1 FROM public.claims WHERE id = ANY($1) ORDER BY id FOR SHARE")
-            .bind(&asserted)
-            .execute(&mut *conn)
-            .await?;
         let which = |edges: &[PaperEdge]| -> Vec<(Uuid, Uuid, String)> {
             edges
                 .iter()
@@ -500,6 +503,15 @@ async fn read_shape(conn: &mut PgConnection, paper: Uuid, lock: bool) -> anyhow:
         }
         edges = now;
     }
+    let source: Option<(String, String, Uuid)> = sqlx::query_as(
+        "SELECT doi, visibility::text, owner_group_id FROM public.papers WHERE id = $1",
+    )
+    .bind(paper)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((doi, visibility, owner_group_id)) = source else {
+        bail!("no papers row {paper}");
+    };
     let decomposes: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT e.source_id, e.target_id FROM public.edges e \
           WHERE e.source_type = 'claim' AND e.target_type = 'claim' \

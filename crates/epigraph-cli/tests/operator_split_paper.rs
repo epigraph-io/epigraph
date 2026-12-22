@@ -816,6 +816,18 @@ async fn run_while_narrowing(
     id: Uuid,
     group: Uuid,
 ) -> (Run, bool) {
+    run_while_acting(pool, args, sql, id, group, "SELECT 1").await
+}
+
+/// [`run_while_narrowing`], the session running `then` before it commits.
+async fn run_while_acting(
+    pool: &PgPool,
+    args: &[&str],
+    sql: &str,
+    id: Uuid,
+    group: Uuid,
+    then: &str,
+) -> (Run, bool) {
     let mut narrowing = pool.begin().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *narrowing)
@@ -855,6 +867,10 @@ async fn run_while_narrowing(
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    sqlx::query(then)
+        .execute(&mut *narrowing)
+        .await
+        .expect("the act is not the victim of a deadlock");
     narrowing.commit().await.expect("the narrowing commits");
     let out = child.wait_with_output().expect("the run's output");
     (
@@ -1150,4 +1166,53 @@ async fn an_apply_that_assigns_theses_otherwise_than_the_dry_run_is_refused(pool
         swapped.show()
     );
     assert!(!manifest.exists());
+}
+
+/// An act that has a claim and goes on to the paper asserting it, as one that
+/// publicizes the claim does, must not meet the apply coming the other way.
+/// The claim also gains an edge in it, or it does not: the apply goes on, or
+/// refuses a plan its locks do not cover.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_takes_the_claims_before_the_paper(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "split-paper-order").await;
+    let merged = paper(&pool, "unknown").await;
+    let t = fixture::seed_public_claim(&pool, agent, "split thesis, order").await;
+    let late = fixture::seed_public_claim(&pool, agent, "split thesis, late").await;
+    ingest_edges(&pool, merged, t, agent).await;
+    let (works, manifest) = (scratch("works.tsv"), scratch("split.jsonl"));
+    std::fs::write(&works, format!("{t}\tw\tT\n")).unwrap();
+    let merged = merged.to_string();
+    let mut args = vec!["split-paper", "--paper", &merged, "--works", p(&works)];
+    let digest = confirmed(&run_op(&pool, &args).await);
+    args.extend([
+        "--apply",
+        "--confirm-count",
+        "2",
+        "--confirm-tenancy",
+        &digest,
+    ]);
+    args.extend(["--manifest-out", p(&manifest), "--reason", "test"]);
+    let hold = "SELECT 1 FROM claims WHERE id = $1 AND $2::uuid IS NOT NULL FOR UPDATE";
+    let gain = "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+                SELECT p.id, 'paper', c.id, 'claim', 'asserts' FROM papers p, claims c \
+                 WHERE p.doi = 'unknown' AND c.content = 'split thesis, late'";
+    let (run, waited) = run_while_acting(&pool, &args, hold, t, late, gain).await;
+    assert!(waited, "{}", run.show());
+    assert_eq!(run.code, 1, "{}", run.show());
+    assert!(
+        run.stderr.contains("edges changed while the run waited"),
+        "{}",
+        run.show()
+    );
+    assert!(!manifest.exists());
+    sqlx::query("DELETE FROM edges WHERE target_id = $1 AND relationship = 'asserts'")
+        .bind(late)
+        .execute(&pool)
+        .await
+        .expect("drop the late edge");
+
+    let touch = "UPDATE papers SET title = title WHERE doi = 'unknown'";
+    let (run, waited) = run_while_acting(&pool, &args, hold, t, late, touch).await;
+    assert!(waited, "{}", run.show());
+    assert_eq!(run.code, 0, "{}", run.show());
 }
