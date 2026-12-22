@@ -1293,3 +1293,43 @@ async fn factor_audit_refuses_an_edge_stranded_since_the_review(pool: PgPool) {
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;
 }
+
+/// `--lock-timeout` and `--statement-timeout` bound a run: a dry run past its
+/// statement bound, and an apply waiting on a locked factor, fail and write
+/// nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_stops_at_its_timeouts(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let out = dir.join("slow.jsonl");
+    let bound = ["--statement-timeout", "1ms"];
+    let r = audit_with(&fx.dsn, fx.operator, "B", &out, None, &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("statement timeout") && !out.exists(),
+        "{}",
+        r.show()
+    );
+
+    let dry = dir.join("dry.jsonl");
+    assert_eq!(audit(&fx.dsn, fx.operator, "B", &dry, None).code, 0);
+    let b = fx.forged.iter().find(|f| f.0 == "B").unwrap().1;
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM factors WHERE id = $1 FOR UPDATE")
+        .bind(b)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let out = dir.join("blocked.jsonl");
+    let bound = ["--lock-timeout", "200ms"];
+    let r = audit_with(&fx.dsn, fx.operator, "B", &out, Some(&dry), &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("lock timeout") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    holder.rollback().await.unwrap();
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &fx.role).await;
+}

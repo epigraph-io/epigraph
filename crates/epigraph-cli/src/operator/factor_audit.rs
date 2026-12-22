@@ -133,6 +133,10 @@
 //!    naming the apply manifest's header hash and the reviewed manifest's
 //!    file hash), and commits. Any check that fails rolls everything back.
 //!
+//! `--lock-timeout` and `--statement-timeout` bound each wait for a lock and
+//! each statement of a dry run and of an apply; past either the run fails and
+//! writes nothing.
+//!
 //! # Reversal (`factor-audit-reverse --manifest <apply manifest>`)
 //!
 //! Exact or nothing, in one transaction under the same lock: every minted row
@@ -590,6 +594,9 @@ pub struct Options {
     pub reason: String,
     /// How many ids per class the run prints.
     pub sample: usize,
+    /// `lock_timeout` and `statement_timeout` of the run's transaction.
+    pub lock_timeout: String,
+    pub statement_timeout: String,
 }
 
 /// Refuse obviously bad options before connecting.
@@ -1009,6 +1016,20 @@ pub async fn run(
     })
     .execute(&mut *tx)
     .await?;
+    // `SET LOCAL`, not `set_config()`: a SELECT would take the transaction's
+    // snapshot here.
+    for (name, value) in [
+        ("lock_timeout", &opts.lock_timeout),
+        ("statement_timeout", &opts.statement_timeout),
+    ] {
+        sqlx::query(&format!(
+            "SET LOCAL {name} = '{}'",
+            value.replace('\'', "''")
+        ))
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("setting {name} to {value:?}"))?;
+    }
     require_bypass(&mut tx).await?;
     if let Some(r) = &reviewed {
         take_lock(&mut tx).await?;
@@ -1549,6 +1570,8 @@ mod tests {
             ruling: "r".into(),
             reason: "why".into(),
             sample: 3,
+            lock_timeout: "5s".into(),
+            statement_timeout: "10min".into(),
         };
         assert!(validate(&base).is_ok());
         for o in [

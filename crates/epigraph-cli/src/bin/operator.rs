@@ -1304,6 +1304,12 @@ enum Command {
         /// How many ids per class the run prints.
         #[arg(long, default_value_t = 3)]
         sample: usize,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
     },
     /// Reverse one applied `factor-audit` manifest exactly (remove the
     /// factors it minted, put back every factor it deleted, whole), or refuse
@@ -3059,6 +3065,8 @@ async fn main_inner() -> anyhow::Result<i32> {
         ruling,
         reason,
         sample,
+        lock_timeout,
+        statement_timeout,
     } = &cli.command
     {
         factor_audit::validate(&factor_audit::Options {
@@ -3071,6 +3079,8 @@ async fn main_inner() -> anyhow::Result<i32> {
             ruling: ruling.clone(),
             reason: reason.clone(),
             sample: *sample,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
         })?;
     }
     // A grant names its window explicitly; refused before any connection.
@@ -4873,6 +4883,8 @@ async fn main_inner() -> anyhow::Result<i32> {
             ruling,
             reason,
             sample,
+            lock_timeout,
+            statement_timeout,
         } => {
             let opts = factor_audit::Options {
                 classes: factor_audit::parse_classes(&classes)?,
@@ -4884,6 +4896,8 @@ async fn main_inner() -> anyhow::Result<i32> {
                 ruling,
                 reason,
                 sample,
+                lock_timeout,
+                statement_timeout,
             };
             factor_audit::validate(&opts)?;
             factor_audit::run(&mut conn, &opts, &mut stdout).await?;
