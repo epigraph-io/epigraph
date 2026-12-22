@@ -1,6 +1,6 @@
 -- 450: an edge event is shown only to a reader of its edge, and a private
 -- declaration on an edge is always recorded and is not widened by its endpoint
--- or by a plain UPDATE (one re-meet shape is left open: see LIMITS)
+-- or by a plain UPDATE (see LIMITS for what 284 still decides)
 -- (no backlog item: both gaps are described in PR #1408).
 --
 -- ===================================================================
@@ -82,26 +82,19 @@
 -- its endpoints exactly as before, in both directions.
 --
 -- LIMITS
---   * EXISTING ROWS ARE NOT REPAIRED. A row 260 stored without a record does
---     not say whether its tuple was declared or derived, and nothing else in
---     the database does. No backfill is made by guess: an edge declared on a
---     private endpoint before 450 still follows that endpoint. Declare it
---     again (retire it and write it anew) to protect it.
+--   * No backfill: a row written before 450 does not say whether its tuple was
+--     declared or derived. Declare the edge again (retire it, write it anew)
+--     to have the declaration recorded.
 --   * An INSERT that copies a DERIVED private edge's tuple into a new row now
 --     records it as a declaration: the database cannot tell the two apart.
 --     The new row then stays private when its endpoint is widened (fail
 --     closed). No production writer copies a tuple.
---   * STILL OPEN: 284's rule for a declared edge RE-MET between two groups it
---     was not declared to is unchanged, whether its endpoints were re-tenanted
---     or it was re-pointed. A row names two owners, the meet wins, the declared
---     group is no longer required to read the edge, and the edge is reported
---     `unmet`. (An INSERT of that shape is refused, above.)
---   * A privileged session may still move a declared edge onto two groups in
---     that same `unmet` shape, as the re-meets must; an application session
---     cannot change either owner column (`TEN01`).
+--   * Not every re-meet keeps a declaration. When a re-tenanted endpoint (one
+--     is enough) or a re-point leaves the declaration and the endpoints naming
+--     more than two groups, 284's `unmet` rule decides the tuple, unchanged.
 --
 -- UNDO: `docs/runbooks/450-undo.sql`, after every binary built with 450 is
--- rolled back.
+-- rolled back, and before 284's or 260's undo.
 SET LOCAL lock_timeout = '3s';
 
 -- ===================================================================
@@ -264,6 +257,13 @@ CREATE TRIGGER edges_tenancy_declared_guard
     BEFORE UPDATE ON public.edges
     FOR EACH ROW
     WHEN (NEW.declared_owner_group_id IS NOT NULL
+          AND (OLD.visibility, OLD.owner_group_id, OLD.co_owner_group_id,
+               OLD.declared_owner_group_id, OLD.declared_co_owner_group_id)
+              IS DISTINCT FROM
+              (NEW.visibility, NEW.owner_group_id, NEW.co_owner_group_id,
+               NEW.declared_owner_group_id, NEW.declared_co_owner_group_id))
+    EXECUTE FUNCTION public.epigraph_edges_declared_guard();
+
 -- ===================================================================
 -- E. A DECLARED OWNER IS A GROUP THE WRITER CAN WRITE
 -- ===================================================================
@@ -277,13 +277,6 @@ CREATE POLICY edges_declared_by_a_writer ON public.edges AS RESTRICTIVE FOR INSE
         OR (SELECT public.epigraph_definer_bypass())
         OR declared_owner_group_id IS NULL
         OR declared_owner_group_id = ANY ((SELECT public.epigraph_writable_groups())::uuid[]));
-
-          AND (OLD.visibility, OLD.owner_group_id, OLD.co_owner_group_id,
-               OLD.declared_owner_group_id, OLD.declared_co_owner_group_id)
-              IS DISTINCT FROM
-              (NEW.visibility, NEW.owner_group_id, NEW.co_owner_group_id,
-               NEW.declared_owner_group_id, NEW.declared_co_owner_group_id))
-    EXECUTE FUNCTION public.epigraph_edges_declared_guard();
 
 COMMENT ON COLUMN public.edges.declared_owner_group_id IS
     'Migrations 260 and 450: the owner of the tuple the edge''s INSERT DECLARED, when it bound '

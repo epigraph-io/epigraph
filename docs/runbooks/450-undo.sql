@@ -24,7 +24,7 @@
 -- WHAT IT LEAVES: every `edges` row. A declaration 450 recorded stays recorded,
 -- and 284's re-meets keep honouring it. 450's `_sqlx_migrations` row.
 -- Re-introducing any of it is a NEW migration, never a re-run of 450. Run this
--- BEFORE `260-undo.sql`. Idempotent.
+-- BEFORE `284-undo.sql` and `260-undo.sql`. Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';

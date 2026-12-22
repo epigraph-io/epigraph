@@ -7413,17 +7413,17 @@ the commit that closes it. No block is open.
   edge public. NEW trigger `edges_declaration_capture` (BEFORE INSERT, ahead of `edges_tenancy`)
   takes the tuple the INSERT bound; `epigraph_edges_record_declaration()` (260's, re-stated under an
   md5 guard) keeps it and adds a declared group the endpoints' meet does not name as the CO-OWNER
-  (the endpoints' group stays the owner, so 077's write rule admits no one new), or refuses a
-  declaration that needs a third owner (`TEN07`, 23514). NEW `edges_tenancy_declared_guard` refuses
+  (the endpoints' group stays the owner), or refuses a declaration that needs a third owner
+  (`TEN07`, 23514). NEW restrictive INSERT policy `edges_declared_by_a_writer`: a declared owner must
+  be a group the writer can write. NEW `edges_tenancy_declared_guard` refuses
   an UPDATE that would make a declared edge readable beyond its declaration (`TEN08`, 42501). An
-  edge nobody declared follows its endpoints as before. **Still open:** a declared edge RE-MET
-  between two groups it was not declared to follows the meet (284's `unmet` rule). **No backfill:** an older row does not say
-  whether its tuple was declared. Pinned by `epigraph-db/tests/edge_declaration_recorded_450.rs`;
+  edge nobody declared follows its endpoints as before. 284's `unmet` rule is unchanged (LIMITS in
+  the header). **No backfill:** an older row does not say whether its tuple was declared. Pinned by `epigraph-db/tests/edge_declaration_recorded_450.rs`;
   the event half by
   `epigraph-db/tests/event_edge_visibility_450.rs`, `epigraph-api/tests/edge_event_privacy.rs` and
   `epigraph-mcp/tests/list_events_cursor.rs`. **Deploy order:** migrate BEFORE the binary, whose
   event reads fail (42883) without the function. Undo: `docs/runbooks/450-undo.sql`, after the
-  binary is rolled back. **Applied to throwaway databases only, NOT to any deployed database.**
+  binary is rolled back and before 284's or 260's undo. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
