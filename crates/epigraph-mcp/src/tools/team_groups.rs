@@ -1,7 +1,9 @@
 //! `create_team_group`, `list_my_groups`, `invite_to_group`,
 //! `accept_group_invitation` and `decline_group_invitation`: the MCP side of
 //! person-facing keyless team groups and consented invitations (migration
-//! 263, backlog ee9e05b4).
+//! 263, backlog ee9e05b4); and `list_group_members`, a group's live member
+//! list for its own members and the agents acting for them (migration 427,
+//! backlog a73da110).
 //!
 //! Each write runs ONE transaction stamped from the caller's own write
 //! identity (`claim_helper::begin_author_stamped_tx`) and calls the migration-
@@ -22,7 +24,7 @@ use crate::errors::{internal_error, invalid_params, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::{
     AcceptGroupInvitationParams, CreateTeamGroupParams, DeclineGroupInvitationParams,
-    InviteToGroupParams, ListMyGroupsParams,
+    InviteToGroupParams, ListGroupMembersParams, ListMyGroupsParams,
 };
 use epigraph_db::PersonTeamGroupRepository;
 
@@ -128,6 +130,54 @@ pub async fn list_my_groups(
             "reason": i.reason,
             "created_at": i.created_at.to_rfc3339(),
         })).collect::<Vec<_>>(),
+    }))
+}
+
+/// `list_group_members`: the live members of a group the caller is a live
+/// member of, or whose live direct member the caller is live-linked to act for
+/// (an operated agent on stdio), direct and role-derived, each with its role,
+/// name and kind.
+/// The MCP twin of `GET /api/v1/groups/:id/members`; both call
+/// `GroupMembershipRepository::list_members_for_caller_conn` on the caller's
+/// viewer-stamped transaction (rolled back: it writes nothing).
+///
+/// # Errors
+/// `INVALID_PARAMS` for a malformed id, and "not found" for every group the
+/// caller may not read this way, exactly as for an id that names no group;
+/// `INVALID_REQUEST` for a principal-less caller; internal for a failed read.
+pub async fn list_group_members(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: ListGroupMembersParams,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<CallToolResult, McpError> {
+    let group = uuid_param("group_id", &params.group_id)?;
+    if auth.is_some_and(crate::auth::is_principal_less) || viewer.principal().is_none() {
+        return Err(crate::errors::denied(
+            "list_group_members needs an authenticated principal; a principal-less listener \
+             is a member of no group",
+        ));
+    }
+    let scoped = server.scoped.as_ref().ok_or_else(|| {
+        crate::errors::internal_error_text(
+            "list_group_members: this process was not built from a ScopedPool, so the read \
+             cannot be stamped with the caller's viewer",
+        )
+    })?;
+    let mut tx = scoped
+        .begin_as(viewer)
+        .await
+        .map_err(crate::errors::db_caller_error)?;
+    let members = epigraph_db::GroupMembershipRepository::list_members_for_caller_conn(
+        &mut tx, viewer, group,
+    )
+    .await
+    .map_err(visibility_caller_error)?;
+    tx.rollback().await.map_err(internal_error)?;
+    let members = members.ok_or_else(|| invalid_params(format!("group {group} not found")))?;
+    success_json(&serde_json::json!({
+        "group_id": group.to_string(),
+        "members": members,
     }))
 }
 

@@ -3250,6 +3250,20 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // CLIs' `tables::RunsFollow` check would notice.
     ("epigraph_claim_experiments_follow", 426),
     ("epigraph_experiment_results_follow", 426),
+    // 427 (backlog a73da110), one group's live roster, direct and
+    // role-derived, answered to a live member of the group or an agent
+    // live-linked to a live direct member. Its reads of the
+    // FORCEd `group_memberships`, `groups`, `group_role_bindings` and
+    // `role_assignments` are admitted by `epigraph_definer_bypass()` (the
+    // owner), and it executes 123's, 165's/249's and 273's maintenance-only
+    // helpers as their owner. Under a non-member owner those calls are refused
+    // 42501: every roster read errors, fail CLOSED (loud).
+    ("epigraph_group_member_roster", 427),
+    // 427, the roster's decision for the stamped principal. It reads no table
+    // itself: as its owner it calls 236's membership read, 107's acting-link
+    // read and 234's team derivation. Under an owner that may not execute
+    // them every decision errors 42501: fail CLOSED (loud).
+    ("epigraph_reads_group_roster", 427),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4701,6 +4715,21 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_group_live_roster",
         "public.epigraph_group_live_roster(uuid)",
+        true,
+    ),
+    // 427: `GET /api/v1/groups/:id/members` and MCP `list_group_members`
+    // call it on the caller's stamped request connection; without the grant
+    // both are 42501 (a 500), still refused.
+    (
+        "epigraph_group_member_roster",
+        "public.epigraph_group_member_roster(uuid)",
+        true,
+    ),
+    // 427: both surfaces ask it first, on the same connection; without the
+    // grant they are 42501 (a 500), still refused.
+    (
+        "epigraph_reads_group_roster",
+        "public.epigraph_reads_group_roster(uuid)",
         true,
     ),
     // 309: the human-identity disclosure session wrappers, called on the

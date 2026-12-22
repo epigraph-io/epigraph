@@ -1764,6 +1764,19 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
+        description = "List the live members of a group you are a live member of, or that the person you are live-linked to is a direct member of, with their roles: direct members (a membership row) and role-derived members (they hold a platform role bound to the group, or are a live-linked agent of a holder where the binding admits agents). A lapsed row is not listed. One entry per member and source, so a member that is both has two. display_name and kind follow find_agent's rules (an unnamed person shows its oauth: placeholder). A personal group lists only you. As an agent acting for a person you read their team's list but are not on it unless you are a member yourself; that ends when your link retires, your or their membership of their personal group is revoked, they leave the group or their registration ends. Any other group is reported as not found, exactly as an unknown id. Requires scope groups:read. Returns {group_id, members: [{agent_id, display_name, kind, role, source: direct | role-derived, since}]}."
+    )]
+    async fn list_group_members(
+        &self,
+        Parameters(params): Parameters<crate::types::ListGroupMembersParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        crate::tools::team_groups::list_group_members(self, viewer, params, auth).await
+    }
+
+    #[tool(
         description = "Invite a Person into a team group you administer, at reader (default), writer or admin. This places NO ONE: the membership goes live only if the invitee accepts (accept_group_invitation); until then they read nothing of the group. Only a live admin of an active team group made with create_team_group may invite (not one the operator made), and only a Person signed in as themselves. Name the invitee by their own agent id (not an agent they operate): any agent but a role's node or a system identity can be invited, but only a registered Person can accept, so an invitation to anyone else is never answered. The invitee must not already be a member or have a pending invitation to the group. Once accepted, the invitee's own live-linked agents also read the group, and write in it at writer or admin. A group you are not a member of is reported as not found. Requires scope groups:write. Audited (group.invitation_created). Returns {invitation_id, group_id, agent_id, role, status: pending}."
     )]
     async fn invite_to_group(

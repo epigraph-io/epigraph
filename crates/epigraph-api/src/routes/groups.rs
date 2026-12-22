@@ -11,6 +11,7 @@
 //! | `POST /api/v1/groups/:id/members` | `groups:admin` | `role='admin'` in this group |
 //! | `DELETE /api/v1/groups/:id/members/:agent_id` | `groups:admin` | `role='admin'` in this group; not the last admin |
 //! | `GET /api/v1/groups/:id` | `groups:read` | live member of this group |
+//! | `GET /api/v1/groups/:id/members` | `groups:read` | live member of this group, or an agent live-linked to a live direct member (migration 427) |
 //! | `POST /api/v1/groups/:id/rotate` | `groups:admin` | `role='admin'` in this group |
 //!
 //! The rotate route is spelled `/rotate`, which is what FINAL-PLAN §6.7, its
@@ -687,6 +688,65 @@ pub async fn get_group(
         created_at: group.created_at.to_rfc3339(),
         reseal_required_at: group.reseal_required_at.map(|t| t.to_rfc3339()),
     }))
+}
+
+/// Response for `GET /api/v1/groups/:id/members`.
+#[derive(Debug, Serialize)]
+pub struct GroupMembersResponse {
+    pub group_id: Uuid,
+    /// One entry per (member, source, role): `source` is `direct` (a
+    /// membership row) or `role-derived` (a role binding, migration 165).
+    pub members: Vec<epigraph_db::GroupMemberEntry>,
+}
+
+/// The live member list of a group: direct and role-derived members, each
+/// with its role, name and kind (migration 427, backlog a73da110). The REST
+/// twin of MCP `list_group_members`; both call
+/// [`GroupMembershipRepository::list_members_for_caller_conn`].
+///
+/// Requires `groups:read` AND, checked before existence as [`get_group`]
+/// checks membership, that the caller is a live member of the group or an
+/// agent with an ACTING link (migration 107) to a person who is a live direct
+/// member of it. Anyone else, a lapsed member or link included, and an id that names no group all
+/// get the same 403. A personal group lists only the caller.
+///
+/// The acting arm is about the caller the bearer layer admits: an operated
+/// agent is otherwise stdio-only, and a delegated run token cannot carry
+/// `groups:read` (`epigraph_auth::DELEGATED_SCOPE_CEILING`), so no token
+/// brings one here today.
+pub async fn list_members(
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    axum::Extension(auth_ctx): axum::Extension<crate::middleware::bearer::AuthContext>,
+    Path(group_id): Path<Uuid>,
+) -> Result<Json<GroupMembersResponse>, ApiError> {
+    crate::middleware::scopes::check_scopes(&auth_ctx, &["groups:read"])?;
+
+    // The viewer IS the token's principal (`ViewerExtractor` refuses a token
+    // without one), and the decision below is about the stamped principal.
+    let mut read = state.read_as(&viewer).await.map_err(|e| {
+        tracing::error!(
+            target: "tenancy.scoped_read",
+            error = %e,
+            handler = "groups::list_members",
+            "could not acquire a viewer-stamped connection"
+        );
+        ApiError::InternalError {
+            message: "Failed to acquire a scoped connection".to_string(),
+        }
+    })?;
+
+    let members =
+        GroupMembershipRepository::list_members_for_caller_conn(&mut read, &viewer, group_id)
+            .await
+            .map_err(|e| ApiError::DatabaseError {
+                message: format!("Failed to query members: {e}"),
+            })?
+            .ok_or_else(|| ApiError::Forbidden {
+                reason: "Not a member of this group".to_string(),
+            })?;
+
+    Ok(Json(GroupMembersResponse { group_id, members }))
 }
 
 /// Rotate a group's key epoch: retire N, create N+1, re-wrap every live member.

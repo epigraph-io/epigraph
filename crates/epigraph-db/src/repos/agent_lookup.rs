@@ -808,6 +808,21 @@ impl AgentLookupRepository {
         Self::cards_inner(conn, viewer, ids, true).await
     }
 
+    /// [`Self::cards`] without the per-agent counts (each is zero, `capped`
+    /// false): the name and the kind under exactly the card's rules, for a
+    /// surface that lists many agents and shows no counts (the group roster,
+    /// backlog a73da110). At most [`CANDIDATE_POOL`] ids.
+    ///
+    /// # Errors
+    /// As [`Self::cards`].
+    pub async fn cards_without_counts(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        ids: &[Uuid],
+    ) -> Result<Vec<AgentCard>, DbError> {
+        Self::cards_inner(conn, viewer, ids, false).await
+    }
+
     /// [`Self::cards`], with the (capped, but per-agent) counts computed only
     /// when `with_counts`; otherwise they are zero and `find` fills them in for
     /// the cards it returns, so a 200-candidate pool never costs 200 counts.

@@ -7174,6 +7174,36 @@ the commit that closes it. No block is open.
   the count of rows whose parent is missing. **Deploy order:** migrate, then the binary (an
   older operator binary refuses batches over hypotheses with experiments). **Applied to
   throwaway databases only, NOT to any deployed database.**
+- **427**: `group_member_roster` (backlog a73da110). No agent-facing surface listed anyone else's
+  membership: `GET /api/v1/groups/:id` counts explicit rows only, and the one roster with
+  role-derived members (165's `epigraph_group_role_roster`) is maintenance-only. Adds the SECURITY
+  DEFINER `epigraph_group_member_roster(group) RETURNS TABLE (agent_id, role, source, since)`:
+  `direct` rows are 273's `epigraph_group_live_roster` (lapsed rows excluded, `since` =
+  `joined_at`); `role-derived` rows are every agent 249's `epigraph_role_derived_memberships(agent,
+  now())` answers the group for, enumerated only from live bindings of the group, holders whose
+  assignment is live now, and (when the binding admits agents) their live-linked or allowlisted
+  agents. A personal group answers only the caller's rows. A second SECURITY DEFINER,
+  `epigraph_reads_group_roster(group) RETURNS boolean` (no agent argument, no login read), is the
+  one decision both the roster and the binaries use: the stamp holds the group AND the session
+  principal is a live member of it (236's bound `epigraph_live_memberships`), or has an ACTING
+  link (107's `epigraph_operator_actor`) while 234's `epigraph_readable_teams` answers the group
+  through its 'operator' arm (its person holds a live direct row in that team; operator ruling
+  8d00cdba, backlog d90b0956). Refused with no row, as for an unknown id: a retired link, a link
+  whose agent's or person's row in the person's personal group is revoked, a person who left
+  or whose registration is revoked, an agent of a non-member or of nobody, a client allowance
+  without a link, an agent of a person who is a member only through a role (unless the binding
+  admits agents, which makes the agent a member), and a person's personal group. An UNSTAMPED
+  maintenance or superuser session reads the roster whole; a stamped one is decided by its
+  principal. NEW to the application role: the derived members of one's own group (165 section 4
+  kept only the UNBOUND helpers maintenance-only; they are unchanged), the roster of a person's
+  team to the agents acting for that person, and through a derived row's
+  `since` (the later of the binding's creation and the holder's assignment start) the instant a
+  holder's role assignment went live when it postdates the binding. `ROWS 20 COST 100`; path
+  `pg_catalog, pg_temp`; owner `epigraph_maintenance`, EXECUTE to `epigraph_app` only. Both are
+  registered in `tenancy_backfill.rs` (`DEFERRED_DEFINER_FUNCTIONS`, `OPERATOR_FUNCTION_GRANTS`). Called by
+  MCP `list_group_members` and `GET /api/v1/groups/:id/members` (`groups:read`). Pinned by
+  `epigraph-db/tests/group_member_roster_427.rs`. Undo: `docs/runbooks/427-undo.sql` (roll the
+  binaries back first). **Deploy order:** migrate first (the binaries get 42883 without it).
 - **429**: `external_identifiers_definer_guard` (backlog 8d65c171). Under an owner that is not a
   member of `epigraph_maintenance` (a tenancy backfill re-own under the wrong owner), 423's
   `epigraph_sync_external_identifiers` was refused 42501 on every write of a declared record, but

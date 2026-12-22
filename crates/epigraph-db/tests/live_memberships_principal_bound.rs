@@ -441,6 +441,9 @@ async fn the_unbound_twin_is_maintenance_only_and_every_caller_is_listed(pool: P
             // epigraph_principal_id().
             "epigraph_narrow_claims(uuid[],text,text)".to_string(),
             "epigraph_publicize_claims(uuid[],text)".to_string(),
+            // 427: whether the caller may read one group's roster, read for
+            // epigraph_principal_id().
+            "epigraph_reads_group_roster(uuid)".to_string(),
             "epigraph_share_claims_with_team(uuid[],uuid,text)".to_string(),
         ],
         "the bound read's definer callers ask about the session principal only"

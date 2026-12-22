@@ -3424,6 +3424,24 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "group_membership.rs",
+        "live_roster_conn",
+        "READ of one group's live roster, direct and role-derived (migration 427's \
+         `epigraph_group_member_roster`), for GET /api/v1/groups/:id/members and MCP \
+         `list_group_members`. The definer is the control: it answers only when the stamp holds \
+         the group and the stamped principal is a live member of it or an agent live-linked to a \
+         live direct member, else no row; \
+         `group_memberships` has no tenancy column for a Viewer to filter on, and narrowing the \
+         roster to the viewer's own row would defeat the read.",
+    ),
+    (
+        "group_membership.rs",
+        "reads_group_roster_conn",
+        "READ of one boolean: migration 427's `epigraph_reads_group_roster`, the authorization \
+         decision of the member list, about the stamped principal only (no agent argument). It \
+         reads the CONNECTION's stamp; a Viewer parameter would add nothing to filter.",
+    ),
+    (
+        "group_membership.rs",
         "is_member_conn",
         "READ answering the authorization question itself (is this agent a live member of THIS \
          group) for GET /api/v1/groups/:id, on the caller's stamped connection. \
@@ -6450,6 +6468,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_as(dynamic).fetch_optional",
         ],
+    ),
+    // stamped: migration 427's decision about the stamped principal (a live member, or an agent
+    // live-linked to a live direct member, of a group the stamp holds) and its roster definer,
+    // which applies the same decision, both on the STAMPED connection; `group_memberships` carries no tenancy column a Viewer could filter. The viewer reaches
+    // the agent cards it calls next.
+    (
+        "group_membership.rs",
+        "list_members_for_caller_conn",
+        &["Self::reads_group_roster_conn", "Self::live_roster_conn"],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.
     (
