@@ -11,7 +11,10 @@
 //! * MARKER (the document ingest): `Source: <title> (DOI: <doi>). Passage:
 //!   '<passage>'`, target `level_<n>`;
 //! * BARE (the `ingest_literature` CLI): the passage alone, target `Page <n>`
-//!   or `Full document`.
+//!   or `Full document`. Nothing in such a body says who wrote it: any client
+//!   may have stored its own note under that target. So a bare row is stripped
+//!   only when its signer is one `--bare-signer` names, and the census lists
+//!   bare rows by signer with sample ids to choose from.
 //!
 //! Both only when no paper row under the row's DOI (every stored spelling,
 //! every scope) has a licence that permits retention
@@ -88,7 +91,7 @@ use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
 use regex::Regex;
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, PgPool};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -121,6 +124,8 @@ pub struct Options {
     pub reason: String,
     pub signing_key_file: Option<PathBuf>,
     pub signer: Option<Uuid>,
+    /// The signers whose BARE rows are the CLI's passages, not a note.
+    pub bare_signers: BTreeSet<Uuid>,
     pub batch_size: usize,
     pub max_batches: Option<usize>,
     pub lock_timeout: String,
@@ -421,9 +426,18 @@ struct Strip {
     untitled: bool,
 }
 
+impl Strip {
+    fn signer(&self) -> String {
+        self.old_signer
+            .map_or_else(|| "no signer".to_string(), |a| a.to_string())
+    }
+}
+
 #[derive(Debug)]
 enum Verdict {
     Strip(Box<Strip>),
+    /// A BARE row [`Self::Strip`] would hold, had its signer been named.
+    Unnamed(Box<Strip>),
     /// Left alone, under this census label: licensed, or holding no text.
     Leave(&'static str),
     /// Left alone, under this census label, and still holding text no licence
@@ -435,6 +449,8 @@ enum Verdict {
 const LEAVE_LICENSED: &str = "licensed: a paper under its DOI permits retention";
 const LEAVE_ASSERTER: &str =
     "licensed: its DOI names no paper, and a paper asserting its claim permits retention";
+const HELD_UNNAMED: &str =
+    "a bare Page/Full document body whose signer --bare-signer does not name";
 const HELD_UNSETTLED: &str =
     "placeholder DOI: the papers asserting its claim do not settle its licence";
 
@@ -493,6 +509,7 @@ async fn read_asserters(
 async fn judge(
     conn: &mut PgConnection,
     papers: &Papers,
+    bare_signers: &BTreeSet<Uuid>,
     rows: Vec<EvidenceRow>,
 ) -> anyhow::Result<Vec<Verdict>> {
     let of_doi = |r: &EvidenceRow| {
@@ -512,12 +529,17 @@ async fn judge(
         .map(|r| {
             let under_doi = of_doi(&r).map_or(&[][..], Vec::as_slice);
             let asserting = asserters.get(&r.claim_id).map_or(&[][..], Vec::as_slice);
-            judge_row(r, under_doi, asserting)
+            judge_row(r, under_doi, asserting, bare_signers)
         })
         .collect())
 }
 
-fn judge_row(r: EvidenceRow, papers: &[Paper], asserting: &[Asserter]) -> Verdict {
+fn judge_row(
+    r: EvidenceRow,
+    papers: &[Paper],
+    asserting: &[Asserter],
+    bare_signers: &BTreeSet<Uuid>,
+) -> Verdict {
     let Some(body) = r.raw_content.as_deref() else {
         return Verdict::Withheld;
     };
@@ -600,7 +622,8 @@ fn judge_row(r: EvidenceRow, papers: &[Paper], asserting: &[Asserter]) -> Verdic
             r.id,
         );
     }
-    Verdict::Strip(Box::new(Strip {
+    let named = kind == "marker" || r.signer_id.is_some_and(|a| bare_signers.contains(&a));
+    let strip = Box::new(Strip {
         id: r.id,
         claim: r.claim_id,
         kind,
@@ -611,7 +634,12 @@ fn judge_row(r: EvidenceRow, papers: &[Paper], asserting: &[Asserter]) -> Verdic
         old_content_hash: r.content_hash,
         old_signature: r.signature,
         old_signer: r.signer_id,
-    }))
+    });
+    if named {
+        Verdict::Strip(strip)
+    } else {
+        Verdict::Unnamed(strip)
+    }
 }
 
 /// How many ids of a count are printed.
@@ -656,6 +684,8 @@ pub struct Census {
     /// Left alone while holding text no licence is shown to permit: what this
     /// verb does not take and someone still has to settle.
     pub held: BTreeMap<&'static str, Tally>,
+    /// Every unlicensed BARE row by signer, and whether it was named.
+    pub bare: BTreeMap<String, (bool, Tally)>,
     /// Figure rows holding an image or caption (never touched).
     pub figures: i64,
 }
@@ -666,13 +696,23 @@ impl Census {
     pub fn still_holding(&self) -> u64 {
         self.held.values().map(|t| t.n).sum()
     }
+
+    fn add_bare(&mut self, named: bool, s: &Strip) {
+        let entry = self.bare.entry(s.signer()).or_default();
+        entry.0 = named;
+        entry.1.add(s.id);
+    }
 }
 
 /// The census, on a read-only snapshot.
 ///
 /// # Errors
 /// A statement fails (including `statement_timeout`).
-pub async fn census(conn: &mut PgConnection, statement_timeout: &str) -> anyhow::Result<Census> {
+pub async fn census(
+    conn: &mut PgConnection,
+    bare_signers: &BTreeSet<Uuid>,
+    statement_timeout: &str,
+) -> anyhow::Result<Census> {
     let mut tx = conn.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
@@ -698,20 +738,22 @@ pub async fn census(conn: &mut PgConnection, statement_timeout: &str) -> anyhow:
         let rows = page(&mut tx, after, MAX_BATCH).await?;
         let Some(last) = rows.last() else { break };
         after = last.id;
-        for v in judge(&mut tx, &papers, rows).await? {
+        for v in judge(&mut tx, &papers, bare_signers, rows).await? {
             match v {
                 Verdict::Withheld => c.withheld += 1,
                 Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
                 Verdict::Held(label, id) => c.held.entry(label).or_default().add(id),
+                Verdict::Unnamed(s) => {
+                    c.held.entry(HELD_UNNAMED).or_default().add(s.id);
+                    c.add_bare(false, &s);
+                }
                 Verdict::Strip(s) => {
+                    if s.kind == "bare" {
+                        c.add_bare(true, &s);
+                    }
                     c.to_strip += 1;
                     *c.by_kind.entry(s.kind).or_default() += 1;
-                    *c.by_signer
-                        .entry(
-                            s.old_signer
-                                .map_or_else(|| "unsigned".to_string(), |a| a.to_string()),
-                        )
-                        .or_default() += 1;
+                    *c.by_signer.entry(s.signer()).or_default() += 1;
                     c.vectors += u64::from(s.had_vector);
                     c.untitled += u64::from(s.untitled);
                 }
@@ -732,6 +774,15 @@ pub fn describe(c: &Census) -> Vec<String> {
     out.push("  by the signer replaced:".to_string());
     for (signer, n) in &c.by_signer {
         out.push(format!("    {signer}: {n}"));
+    }
+    out.push("  bare Page/Full document rows, by signer:".to_string());
+    for (signer, (named, t)) in &c.bare {
+        let named = if *named {
+            "named"
+        } else {
+            "NOT NAMED, left alone"
+        };
+        out.push(format!("    {signer} [{named}]: {}", t.show()));
     }
     out.push(format!("  stored vectors cleared: {}", c.vectors));
     out.push(format!(
@@ -833,16 +884,21 @@ pub async fn run(
     };
     let mut conn = pool.acquire().await?;
     let Some((key, agent)) = signing else {
-        let c = census(&mut conn, &o.statement_timeout).await?;
+        let c = census(&mut conn, &o.bare_signers, &o.statement_timeout).await?;
         for line in describe(&c) {
             writeln!(out, "{line}")?;
         }
         writeln!(
             out,
-            "DRY RUN: read-only; nothing was written. --apply --expect-count {} --manifest-out \
+            "DRY RUN: read-only; nothing was written. --apply --expect-count {}{} --manifest-out \
              <new file> --signing-key-file <file> --signer <agent> --reason <text> strips the \
-             rows above. The graph cannot give a stripped passage back.",
-            c.to_strip
+             rows above. Read the sample bare rows before naming a signer with --bare-signer. \
+             The graph cannot give a stripped passage back.",
+            c.to_strip,
+            o.bare_signers
+                .iter()
+                .map(|a| format!(" --bare-signer {a}"))
+                .collect::<String>()
         )?;
         return Ok(Report {
             census: c,
@@ -872,7 +928,7 @@ async fn apply(
     session_user: &str,
     out: &mut impl Write,
 ) -> anyhow::Result<Report> {
-    let c = census(conn, &o.statement_timeout).await?;
+    let c = census(conn, &o.bare_signers, &o.statement_timeout).await?;
     for line in describe(&c) {
         writeln!(out, "{line}")?;
     }
@@ -897,6 +953,7 @@ async fn apply(
             "session_user": session_user,
             "reason": o.reason,
             "census_to_strip": c.to_strip,
+            "bare_signers": o.bare_signers,
             "signer_id": agent,
             "signer_public_key": hex::encode(key.public_key()),
         }),
@@ -965,7 +1022,7 @@ async fn batch_from(
     let Some(last) = rows.last().map(|r| r.id) else {
         return Ok(None);
     };
-    let ids: Vec<Uuid> = strips(judge(&mut tx, &papers, rows).await?)
+    let ids: Vec<Uuid> = strips(judge(&mut tx, &papers, &o.bare_signers, rows).await?)
         .iter()
         .map(|s| s.id)
         .collect();
@@ -984,7 +1041,7 @@ async fn batch_from(
     .bind(&ids)
     .fetch_all(&mut *tx)
     .await?;
-    let todo = strips(judge(&mut tx, &papers, locked).await?);
+    let todo = strips(judge(&mut tx, &papers, &o.bare_signers, locked).await?);
     if todo.is_empty() {
         return Ok(Some((last, 0)));
     }
@@ -1036,6 +1093,7 @@ async fn batch_from(
             "reason": o.reason,
             "session_user": session_user,
             "expect_count": o.expect_count,
+            "bare_signers": o.bare_signers,
             "signer_id": agent,
             "manifest": manifest.path.display().to_string(),
         }))
@@ -1121,6 +1179,9 @@ pub async fn verify(
     let agent: Uuid = text(&header, "signer_id")?.parse()?;
     let key = <[u8; 32]>::try_from(hex::decode(text(&header, "signer_public_key")?)?.as_slice())
         .map_err(|_| anyhow!("{shown}: signer_public_key is not 32 bytes"))?;
+    let bare_signers: BTreeSet<Uuid> =
+        serde_json::from_value(header.get("bare_signers").cloned().unwrap_or_default())
+            .with_context(|| format!("{shown}: bare_signers"))?;
     require_admitted(pool, agent, &key).await?;
     let mut recorded: Vec<(Uuid, String, String)> = Vec::new();
     for line in lines {
@@ -1181,7 +1242,7 @@ pub async fn verify(
             }
         }
     }
-    let now = census(&mut conn, statement_timeout).await?;
+    let now = census(&mut conn, &bare_signers, statement_timeout).await?;
     r.remaining = now.to_strip;
     r.still_holding = now.still_holding();
     writeln!(

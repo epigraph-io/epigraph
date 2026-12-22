@@ -323,7 +323,12 @@ async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes
     };
     let claims_before = claims().await;
 
-    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    let (server_arg, cli_arg) = (server.to_string(), cli.to_string());
+    let dry = run_op(
+        &pool,
+        &["strip-evidence-passages", "--bare-signer", &cli_arg],
+    )
+    .await;
     assert_eq!(dry.code, 0, "{}", dry.show());
     let first_body: String = sqlx::query_scalar("SELECT raw_content FROM evidence WHERE id = $1")
         .bind(stripped[0].0)
@@ -336,7 +341,6 @@ async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes
     assert!(dry.stdout.contains(&format!("{cli}: 5")), "{}", dry.show());
 
     let manifest = dir.join("strip.jsonl");
-    let (server_arg, cli_arg) = (server.to_string(), cli.to_string());
     let apply = |signer: &str, count: &str| {
         [
             "strip-evidence-passages",
@@ -351,6 +355,8 @@ async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes
             s(&key_file),
             "--signer",
             signer,
+            "--bare-signer",
+            &cli_arg,
             "--batch-size",
             "2",
         ]
@@ -508,7 +514,7 @@ async fn a_run_stopped_early_is_finished_by_the_next(pool: PgPool) {
         old_row(&pool, claim, (cli, &cli_key), CLOSED, "Page 1", &body).await;
     }
     guard(&pool, "ENABLE").await;
-    let server = server.to_string();
+    let (server, cli) = (server.to_string(), cli.to_string());
     for (n, extra, stripped, clean) in [
         ("5", vec!["--max-batches", "1"], 2, false),
         ("3", vec![], 3, true),
@@ -527,6 +533,8 @@ async fn a_run_stopped_early_is_finished_by_the_next(pool: PgPool) {
             s(&key_file),
             "--signer",
             &server,
+            "--bare-signer",
+            &cli,
             "--batch-size",
             "2",
         ];
@@ -744,4 +752,74 @@ async fn a_body_is_withheld_exactly_when_the_database_guard_says_so(pool: PgPool
         squeezed(&joined).contains(&squeezed(WITHHELD_PATTERN)),
         "WITHHELD_PATTERN is no longer the guard's"
     );
+}
+
+/// Nothing in a bare body says whether it is the source's text or a client's
+/// own note, so only the signers the operator names lose theirs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bare_body_is_stripped_only_from_a_signer_the_operator_names(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 47).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 48).await;
+    let (client, client_key, _) = signer(&pool, &dir, 49).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-bare").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: bare").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let ours = old_row(&pool, claim, (cli, &cli_key), CLOSED, "Page 1", PASSAGE).await;
+    let note = old_row(
+        &pool,
+        claim,
+        (client, &client_key),
+        CLOSED,
+        "Page 1",
+        "my own reading of figure 2",
+    )
+    .await;
+    guard(&pool, "ENABLE").await;
+    let note_before = whole(&pool, note).await;
+
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    for line in [
+        "to_strip: 0\n".to_string(),
+        format!("{cli} [NOT NAMED, left alone]: 1 (e.g. {ours})\n"),
+        format!("{client} [NOT NAMED, left alone]: 1 (e.g. {note})\n"),
+    ] {
+        assert!(dry.stdout.contains(&line), "{line:?}: {}", dry.show());
+    }
+
+    let manifest = dir.join("bare.jsonl");
+    let done = run_op(
+        &pool,
+        &[
+            "strip-evidence-passages",
+            "--apply",
+            "--expect-count",
+            "1",
+            "--manifest-out",
+            s(&manifest),
+            "--reason",
+            "test",
+            "--signing-key-file",
+            s(&key_file),
+            "--signer",
+            &server.to_string(),
+            "--bare-signer",
+            &cli.to_string(),
+        ],
+    )
+    .await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert!(!whole(&pool, ours).await["raw_content"]
+        .as_str()
+        .unwrap()
+        .contains(PASSAGE));
+    assert_eq!(whole(&pool, note).await, note_before);
+    // The note is still unsettled, and the verification says so.
+    let verify = run_op(
+        &pool,
+        &["verify-evidence-strip", "--manifest", s(&manifest)],
+    )
+    .await;
+    assert_eq!(verify.code, 4, "{}", verify.show());
 }

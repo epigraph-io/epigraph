@@ -1575,8 +1575,9 @@ enum Command {
     /// a27d2afa). The dry run (default) is a read-only census. `--apply`
     /// needs --expect-count (its `to_strip`), --manifest-out (ids, hashes and
     /// the replaced signatures only), --reason, --signing-key-file and
-    /// --signer. NOT REVERSIBLE from the graph: the text is read from the
-    /// source again. Claims and figure rows are never touched.
+    /// --signer. A bare `Page <n>` body is taken only from a --bare-signer.
+    /// NOT REVERSIBLE from the graph: the text is read from the source again.
+    /// Claims and figure rows are never touched.
     StripEvidencePassages {
         /// Perform the writes. Without it, the census only (read-only).
         #[arg(long)]
@@ -1599,6 +1600,11 @@ enum Command {
         /// the key for it now. Required under `--apply`.
         #[arg(long)]
         signer: Option<Uuid>,
+        /// An agent whose bare `Page <n>` / `Full document` bodies are source
+        /// passages (the literature CLI's signer). Repeatable; every other
+        /// signer's are listed with sample ids and left alone.
+        #[arg(long = "bare-signer")]
+        bare_signers: Vec<Uuid>,
         /// Literature rows read per transaction.
         #[arg(long, default_value_t = 1000)]
         batch_size: usize,
@@ -3405,6 +3411,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         reason,
         signing_key_file,
         signer,
+        bare_signers,
         batch_size,
         max_batches,
         lock_timeout,
@@ -3418,6 +3425,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             reason: reason.clone(),
             signing_key_file: signing_key_file.clone(),
             signer: *signer,
+            bare_signers: bare_signers.iter().copied().collect(),
             batch_size: *batch_size,
             max_batches: *max_batches,
             lock_timeout: lock_timeout.clone(),
