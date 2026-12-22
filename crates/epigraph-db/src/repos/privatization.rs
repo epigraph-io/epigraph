@@ -4466,6 +4466,18 @@ impl PrivatizationRepository {
             .execute(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
+
+            // The per-space vectors of the same rows (migration 449), which
+            // the blanking above does not reach. AFTER it, on purpose: a
+            // vector writer holds the evidence row's lock until it commits,
+            // so the UPDATE waits for it and this statement's snapshot then
+            // sees its row. The other way round the row would be missed and
+            // 449's commit-time check would abort the seal.
+            sqlx::query("DELETE FROM public.evidence_embeddings WHERE evidence_id = ANY($1)")
+                .bind(&evidence_ids)
+                .execute(&mut *conn)
+                .await
+                .map_err(|source| DbError::QueryFailed { source })?;
         }
 
         // 7. The derived extractions. Deleted, not encrypted. EXCEPT an

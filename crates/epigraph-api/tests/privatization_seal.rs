@@ -723,6 +723,44 @@ async fn the_evidence_url_is_sealed_with_its_row_and_restored_on_unseal(pool: Pg
     );
 }
 
+/// The seal deletes the per-space vectors of the evidence it seals (migration
+/// 449, backlog 770e32e0): a vector computed from the plaintext does not
+/// outlive it. Without the delete, 449's commit-time check aborts the seal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_seal_deletes_its_evidences_per_space_vectors(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "a confidential figure").await;
+    let bystander = seed_subject(&pool, &world, "a figure outside the plan").await;
+    for id in [claim, bystander] {
+        let rows = sqlx::query(
+            "INSERT INTO evidence_embeddings (evidence_id, space_id, vector) \
+             SELECT e.id, '7275ad55-8832-471a-a56d-3ffe62e04846', $2::vector \
+               FROM evidence e WHERE e.claim_id = $1",
+        )
+        .bind(id)
+        .bind(format!("[{}]", vec!["0.5"; 1536].join(",")))
+        .execute(&pool)
+        .await
+        .expect("give the evidence a vector");
+        assert_eq!(rows.rows_affected(), 1);
+    }
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT e.claim_id FROM evidence_embeddings v JOIN evidence e ON e.id = v.evidence_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the vectors left");
+    assert_eq!(
+        left,
+        vec![bystander],
+        "only the sealed evidence loses its vector"
+    );
+}
+
 /// A sealed evidence row's `content_hash` is no longer a digest of its body,
 /// and unseal puts the original digest back (backlog 12b68201). Scoped to the
 /// column: a signature made over the pre-seal digest is a separate residual.
