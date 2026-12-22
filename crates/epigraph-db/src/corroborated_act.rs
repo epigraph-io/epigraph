@@ -15,9 +15,18 @@
 //! (the lower-case `corroborated` included, unlike `authored`): they call
 //! [`corroborated_act_only_refusal`] (or, in the ingest crate, the shared
 //! predicate in `epigraph_core::edge::relationships`) and answer
-//! [`CORROBORATED_ACT_ONLY_REFUSAL`]. The reservation is the application's:
-//! the name is absent from every allow-list and refused by name. There is no
-//! database guard; a forged edge gives no credit or control.
+//! [`CORROBORATED_ACT_ONLY_REFUSAL`]: the name is absent from every
+//! allow-list and refused by name. Its entry in
+//! `epigraph_core::relation_registry` describes the relation and opens it to
+//! no writer.
+//!
+//! The database half is migration 438's `edges_corroborated_source_guard`: a
+//! stamped session writes the edge only from its own principal onto a claim,
+//! and an unstamped one only when it is privileged (`COR02`,
+//! [`crate::refusal_codes::CORROBORATED_SOURCE_REFUSED`]). So an act path
+//! must run in a transaction stamped with the agent it credits. The guard
+//! cannot tell that a re-assertion happened: a principal's own raw edge is
+//! admitted, and gives no credit of authorship, no belief and no control.
 //!
 //! Not the claim -> claim `corroborates`, which is independent evidence.
 

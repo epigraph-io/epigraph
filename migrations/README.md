@@ -7367,6 +7367,38 @@ the commit that closes it. No block is open.
   definers, so a pre-435 binary on a 435 database refuses a submitter-only caller there (nothing
   written) but still admits it to evolve_step, new generations and link_alternative until the
   binary is deployed.
+- **438**: `corroborated_source_guard` (backlog 99569e93). `agent -CORROBORATED-> claim` records
+  that an agent re-asserted a claim without writing it, and only the re-assertion acts write it (an
+  MCP dedup hit, a novelty-gate attach, an author's `POST /api/v1/claims` re-submit); the generic
+  edge writers and the ingests refuse the name in any spelling (COR01). This is the database half.
+  A SECURITY INVOKER trigger function of its own, `epigraph_edges_corroborated_source_guard()`
+  (`pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC, not re-owned: 391's shape, and 391's guard is
+  not re-stated), on `edges_corroborated_source_guard` (`BEFORE INSERT`) and
+  `edges_corroborated_source_guard_update` (an UPDATE that changes an endpoint or the relationship),
+  both keyed by WHEN on `upper(relationship) = 'CORROBORATED'`. A STAMPED session writes the edge
+  only from its own principal (an agent) onto a claim, spelled `CORROBORATED`, and the stamp is
+  judged before the login, so a stamped privileged login is held to the same rule; an UNSTAMPED
+  session writes it only when privileged (`epigraph_bypass()`). Anything else is `COR02` (42501;
+  `refusal_codes.rs`, `Answer::Guard(Authority)`), naming the principal and the edge's source,
+  relationship and endpoint types, never the target's id. 391's
+  operated-agent and claim-author arms are absent: every act stamps the agent it credits. Retracting
+  an edge or putting it back in force, its `properties`, signature and tenancy are never judged, and the supersede, dedup
+  and merge cascades leave an agent's CORROBORATED edge where it is. **Residual:** the database
+  cannot see that a re-assertion happened, and accepts no session setting as proof of one, so a
+  principal can still write its OWN edge by raw SQL with no submission beside it (it names its true
+  writer, carries no belief and gives no control). Also adds the `CORROBORATED` row to
+  `relation_registry` (agent -> claim, belief-neutral verb, endpoint types enforced), equal to the
+  Rust `REGISTRY`; no writer reads the registry as an allow-list. **No backfill**: re-assertions
+  recorded as `AUTHORED` before the verb existed stay as they are. Pinned by
+  `epigraph-db/tests/corroborated_source_guard.rs` (each refusal on the application role, the
+  maintenance role and a superuser login; the update half and its controls; the residual; the undo
+  twice), `relation_registry_416.rs`, and the acts on the application role by
+  `epigraph-mcp/tests/novelty_gate_corroboration_app_role.rs` and
+  `epigraph-api/tests/claim_routes_bind_the_caller.rs`. **Predeploy check** (the guard judges writes
+  only; this measures what is there): `SELECT relationship, source_type, target_type, count(*) FROM
+  edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
+  `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
+  that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
