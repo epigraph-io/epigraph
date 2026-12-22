@@ -1060,8 +1060,13 @@ async fn an_unretired_link_never_opens_the_humans_personal_group(pool: PgPool) {
 /// `operator_links` rows one roster read by `agent` touches, `(by sequential
 /// scan, by index)`, with sequential scans priced out (a small table is
 /// otherwise scanned whatever the query; a lookup without a usable key would
-/// still scan and show here).
+/// still scan and show here). A difference of two readings: the per-transaction
+/// statistics view still carries what earlier transactions of the same pooled
+/// connection counted until the server flushes it, about once a second.
 async fn links_touched(pool: &PgPool, agent: Uuid, group: Uuid) -> (i64, i64) {
+    const LINK_READS: &str = "SELECT COALESCE(seq_tup_read, 0), COALESCE(idx_tup_fetch, 0) \
+           FROM pg_stat_xact_user_tables \
+          WHERE schemaname = 'public' AND relname = 'operator_links'";
     let mut tx = pool.begin().await.expect("begin");
     sqlx::query(
         "SELECT set_config('epigraph.principal_id', $1, true), \
@@ -1073,21 +1078,22 @@ async fn links_touched(pool: &PgPool, agent: Uuid, group: Uuid) -> (i64, i64) {
     .execute(&mut *tx)
     .await
     .expect("stamp");
+    let start: (i64, i64) = sqlx::query_as(LINK_READS)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("table statistics");
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM public.epigraph_group_member_roster($1)")
         .bind(group)
         .fetch_one(&mut *tx)
         .await
         .expect("the roster answers");
     assert_eq!(n, 1, "the agent reads its human's team");
-    let touched = sqlx::query_as(
-        "SELECT seq_tup_read, COALESCE(idx_tup_fetch, 0) FROM pg_stat_xact_user_tables \
-          WHERE schemaname = 'public' AND relname = 'operator_links'",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .expect("table statistics");
+    let end: (i64, i64) = sqlx::query_as(LINK_READS)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("table statistics");
     tx.rollback().await.expect("rollback");
-    touched
+    (end.0 - start.0, end.1 - start.1)
 }
 
 /// The acting arm looks up the caller's OWN link and never walks the link
