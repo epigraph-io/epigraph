@@ -1930,9 +1930,8 @@ enum Command {
     /// (`register-team-authority-reader`), a human must be a live admin of the
     /// group asked about. A repeat changes and records nothing.
     GrantAuthorityScope(AuthorityScopeArgs),
-    /// Revoke `groups:authority`, and no other scope, from ONE `service` or
-    /// `human` OAuth client of any status, from both arrays, with a
-    /// `security_events` row. A live access token keeps the scope until it
+    /// Revoke `groups:authority`, and no other scope, from ONE OAuth client of
+    /// any kind and any status, from both arrays, with a `security_events` row. A live access token keeps the scope until it
     /// expires. A repeat changes and records nothing.
     RevokeAuthorityScope(AuthorityScopeArgs),
     /// Set or correct the recorded SUBMITTER (`metadata.epigraph_submitted_by`)

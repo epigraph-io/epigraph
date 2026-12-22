@@ -6,8 +6,8 @@
 //! What is pinned:
 //! * exactly one scope, `groups:authority`: every other scope is refused by
 //!   name, before any connection is opened;
-//! * `service` and `human` clients only, `active` only for a grant; a
-//!   refusal writes neither a scope nor an audit row, on the harness
+//! * a grant takes `active` `service` and `human` clients only, a revoke any
+//!   client; a refusal writes neither a scope nor an audit row, on the harness
 //!   superuser and on a NOSUPERUSER maintenance login alike;
 //! * both scope arrays end up holding it, every other element kept in order;
 //!   one audit row per CHANGE, none for a dry run or a repeat;
@@ -405,19 +405,24 @@ async fn a_login_outside_maintenance_is_refused(pool: PgPool) {
     assert_eq!(audits(&pool).await.len(), 0);
 }
 
-/// The inverse: any status (taking authority away is always safe), only this
-/// scope, one audit row per change, and the same client kinds.
+/// The inverse: any status and any client kind (taking authority away is
+/// always safe, and `approve-client` can give an `agent` client the scope),
+/// only this scope, one audit row per change.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_revoke_removes_only_this_scope_on_any_status(pool: PgPool) {
     let (role, dsn) = login(&pool, true).await;
+    let owner = Seed::of("human").insert(&pool).await;
     let mut rows = 0;
     for (kind, status) in [
         ("service", "active"),
+        ("human", "pending"),
         ("human", "suspended"),
         ("service", "revoked"),
+        ("agent", "active"),
     ] {
         let client = Seed {
             status,
+            owner: (kind == "agent").then_some(owner),
             allowed: &["a:read", SCOPE, "b:write"],
             granted: &[SCOPE, "b:write"],
             ..Seed::of(kind)
@@ -442,24 +447,10 @@ async fn a_revoke_removes_only_this_scope_on_any_status(pool: PgPool) {
         let (event, _, d) = audited.last().expect("the row");
         assert_eq!(event, "oauth.client_scope_revoked");
         assert_eq!(d["command"], REVOKE);
+        assert_eq!(d["client"]["client_type"], kind);
+        assert_eq!(d["client"]["status"], status);
     }
-    let owner = Seed::of("human").insert(&pool).await;
-    let agent = Seed {
-        granted: &[SCOPE],
-        owner: Some(owner),
-        ..Seed::of("agent")
-    }
-    .insert(&pool)
-    .await;
-    let refused = act(&dsn, REVOKE, agent, SCOPE, true);
     drop_role(&pool, &role).await;
-    assert_ne!(refused.code, 0, "{}", refused.show());
-    assert!(
-        refused.stderr.contains("its type is \"agent\""),
-        "{}",
-        refused.show()
-    );
-    assert_eq!(audits(&pool).await.len(), rows);
 }
 
 // ── End to end: grant, mint, read ────────────────────────────────────────────

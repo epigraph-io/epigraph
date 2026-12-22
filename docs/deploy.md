@@ -2124,8 +2124,9 @@ hands it out by itself; a new client can also be approved with it
 
 * `groups:authority` only. Every other scope is refused by name, before
   connecting;
-* `service` and `human` clients. An `agent` client is refused. A GRANT needs
-  the client `active`; a revoke works on any status;
+* a GRANT needs an `active` `service` or `human` client; an `agent` client is
+  refused. A revoke works on any kind and any status (`approve-client` can
+  have given an `agent` client the scope);
 * the scope is added to, or removed from, BOTH `allowed_scopes` and
   `granted_scopes`, and every other element of each array is kept in order;
 * a dry run unless `--apply`. Each change writes one `security_events` row

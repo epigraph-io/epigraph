@@ -16,11 +16,14 @@
 //!
 //! * **One scope.** Anything but [`AUTHORITY_SCOPE`], to the byte, is refused
 //!   by name before connecting. This verb is not a general scope editor.
-//! * **`service` and `human` clients.** An `agent` client answers through the
-//!   client that owns it and is refused.
+//! * **`service` and `human` clients, for a grant.** An `agent` client answers
+//!   through the client that owns it and is refused.
 //! * **Active clients only, for a grant**, for the reason
 //!   [`super::client_scope`] gives: any other client would carry the scope the
-//!   moment it was reactivated or approved. A revoke works on any status.
+//!   moment it was reactivated or approved.
+//! * **A revoke works on any client**, whatever its kind or status: it only
+//!   takes authority away, and `approve-client` can have given the scope to an
+//!   `agent` client.
 //! * **Both arrays, one scope.** Added to (or removed from) `allowed_scopes`
 //!   AND `granted_scopes`, every other element kept in order. Held in one
 //!   array only is a change, not a repeat.
@@ -101,9 +104,9 @@ pub fn validate(scope: &str, reason: &str) -> anyhow::Result<()> {
 /// Commits when `apply` is true and rolls back otherwise.
 ///
 /// # Errors
-/// [`validate`]'s refusals; an unknown client; a client that is neither
-/// `service` nor `human`; a grant to a client that is not `active`; or a
-/// failed statement. Nothing is committed in any of these cases.
+/// [`validate`]'s refusals; an unknown client; a grant to a client that is
+/// neither `service` nor `human`, or that is not `active`; or a failed
+/// statement. Nothing is committed in any of these cases.
 pub async fn run(
     conn: &mut PgConnection,
     op: ScopeOp,
@@ -121,10 +124,10 @@ pub async fn run(
     else {
         bail!("no OAuth client has id {client} (oauth_clients.id); nothing was written");
     };
-    if !matches!(row.client_type.as_str(), "service" | "human") {
+    if op == ScopeOp::Grant && !matches!(row.client_type.as_str(), "service" | "human") {
         bail!(
-            "refusing client {client} ({:?}): its type is {:?}, and only a service or a human \
-             client carries {scope}. Nothing was written.",
+            "refusing to grant {scope} to client {client} ({:?}): its type is {:?}, and this \
+             command grants it to a service or a human client only. Nothing was written.",
             row.client_name,
             row.client_type
         );
