@@ -23,10 +23,15 @@
 //! the marker only while that digest equals the digest of the plan it locks
 //! ([`StoredPortability::effective`]); otherwise the generation is unmarked
 //! (host-bound) until its owning team marks it again. A marker stored without
-//! a digest (one an ingest supplied) is therefore unmarked for a run.
+//! a digest is therefore unmarked for a run.
 //!
-//! A new generation carries only the metadata its own ingest supplies, so a
-//! lineage's next generation is host-bound until it is marked again.
+//! Only `set_workflow_portability` writes the two keys. An ingest drops both
+//! from the metadata its caller supplies
+//! (`epigraph-ingest-executor/src/workflow.rs::workflow_row_metadata`): the
+//! digest is computable from an extraction, so a supplied pair would count for
+//! a run with no authority check and no audit row. Nothing copies a parent's
+//! marker either, so a lineage's next generation is host-bound until it is
+//! marked itself.
 //!
 //! The finders (`find_workflow`, `find_workflow_hierarchical`,
 //! `list_workflows`) test the stored marker text alone, with the same rule in

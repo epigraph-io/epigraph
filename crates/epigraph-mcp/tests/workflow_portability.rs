@@ -33,6 +33,14 @@
 //! * `a_plan_with_no_digest_cannot_be_marked`: a plan with an unindexed edge
 //!   has no `wfd1`, so marking it is refused with nothing written; clearing
 //!   still works.
+//! * `an_ingest_stores_no_caller_supplied_marker`: `ingest_workflow` drops a
+//!   marker (and a digest) from the caller's metadata, so it is not stored,
+//!   listed or runnable as portable, even beside the plan's own `wfd1`
+//!   computed ahead of the ingest. The REST twin is
+//!   `epigraph-api/tests/workflow_ingest_group_tenancy.rs`'s
+//!   `a_rest_ingest_stores_no_caller_supplied_portability_marker`.
+//! * `a_new_generation_starts_unmarked`: neither inherited from a marked
+//!   parent nor carried over in a copy of the parent's stored metadata.
 //!
 //! # Verified to fail
 //!
@@ -50,7 +58,11 @@
 //! stored marker for a run whatever its digest (the code before the review's
 //! fix) fails `a_marker_counts_only_for_the_plan_it_was_set_on` at the
 //! refusal after `add_step`; storing an empty digest for a plan with none
-//! fails `a_plan_with_no_digest_cannot_be_marked` at its refusal.
+//! fails `a_plan_with_no_digest_cannot_be_marked` at its refusal. Before
+//! ingest dropped the keys, `an_ingest_stores_no_caller_supplied_marker` failed
+//! with the self-digested marker stored, listed AND run as portable, and
+//! `a_new_generation_starts_unmarked` with generation 2 carrying generation
+//! 0's marker.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -658,7 +670,8 @@ async fn run_count(pool: &PgPool) -> i64 {
 /// `wfd1` of the plan it was set on, and `start_workflow_run` counts it only
 /// for that plan, whatever changed the plan (`add_step` here, then a cascade's
 /// re-point of an `executes` edge written directly), and a marker stored
-/// without a digest (as an ingest stores one) never counts for a run.
+/// without a digest (no tool stores one; the row is seeded directly) never
+/// counts for a run.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_marker_counts_only_for_the_plan_it_was_set_on(pool: PgPool) {
     let (agent, auth, view) = seed_caller(&pool, &SCOPES).await;
@@ -761,9 +774,10 @@ async fn a_marker_counts_only_for_the_plan_it_was_set_on(pool: PgPool) {
         "{err}"
     );
 
-    // A marker stored without a digest, as an ingest's metadata stores it.
-    let ingested = generation_of(&pool, "port-ingested", 0, agent, group, Some("portable")).await;
-    let err = start(&server, &view, Some(ingested), None, Some("portable"))
+    // A marker stored without a digest, seeded directly.
+    let undigested =
+        generation_of(&pool, "port-no-digest", 0, agent, group, Some("portable")).await;
+    let err = start(&server, &view, Some(undigested), None, Some("portable"))
         .await
         .expect_err("an undigested marker does not count for a run");
     assert!(err.contains("stored without a plan digest"), "{err}");
@@ -804,4 +818,216 @@ async fn a_plan_with_no_digest_cannot_be_marked(pool: PgPool) {
         .expect("clearing needs no digest");
     assert_eq!(out["portability"], serde_json::Value::Null);
     assert_eq!(out["wfd1"], serde_json::Value::Null);
+}
+
+/// An `ingest_workflow` extraction of `name` as a client sends it: one phase
+/// with one step reading `step`, `metadata` and `tags` as given. Its goal
+/// carries [`GOAL`], so the finder helpers match it.
+fn ingest_extraction(
+    name: &str,
+    step: &str,
+    metadata: serde_json::Value,
+    tags: &[&str],
+) -> epigraph_ingest::workflow::WorkflowExtraction {
+    serde_json::from_value(serde_json::json!({
+        "source": {"canonical_name": name, "goal": format!("{GOAL} {name}"),
+                   "generation": 0, "tags": tags, "metadata": metadata},
+        "thesis_derivation": "TopDown",
+        "phases": [{"title": "Body", "summary": format!("{name} phase"), "steps": [
+            {"compound": step, "rationale": "ordered", "operations": [], "generality": [],
+             "confidence": 0.8}]}],
+        "relationships": []
+    }))
+    .expect("the extraction")
+}
+
+/// The `wfd1` a caller computes for its own extraction BEFORE it ingests it:
+/// every input is the caller's (names, texts, and ids derived from both).
+fn wfd1_ahead(extraction: &epigraph_ingest::workflow::WorkflowExtraction) -> String {
+    let plan = epigraph_ingest::workflow::builder::build_ingest_plan(extraction);
+    epigraph_ingest::workflow::frozen_plan::wfd1(
+        &extraction.source.canonical_name,
+        extraction.source.generation,
+        plan.claims
+            .iter()
+            .map(|c| epigraph_ingest::workflow::frozen_plan::DigestItem {
+                level: u32::from(c.level),
+                claim_id: c.id,
+                content: &c.content,
+            }),
+    )
+}
+
+/// What the tools make of `wf`'s marker: (stored marker, stored digest,
+/// `find_workflow_hierarchical` lists it as portable, `list_workflows` does,
+/// `start_workflow_run` runs it as portable).
+async fn as_portable(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    wf: Uuid,
+) -> (
+    Option<serde_json::Value>,
+    Option<serde_json::Value>,
+    bool,
+    bool,
+    bool,
+) {
+    let md = metadata_of(pool, wf).await;
+    let found = find_h(server, viewer, false, Some("portable"))
+        .await
+        .expect("the finder runs");
+    let listed = list(server, viewer, None, 50, Some("portable")).await;
+    let listed = listed["workflows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a workflows array: {listed}"))
+        .clone();
+    let names =
+        |rows: &[serde_json::Value]| rows.iter().any(|r| r.to_string().contains(&wf.to_string()));
+    (
+        md.get("portability").cloned(),
+        md.get("portability_wfd1").cloned(),
+        names(&found),
+        names(&listed),
+        start(server, viewer, Some(wf), None, Some("portable"))
+            .await
+            .is_ok(),
+    )
+}
+
+/// Only `set_workflow_portability` writes the marker: `ingest_workflow` drops
+/// both keys from the caller's `source.metadata` (every other key is kept), so
+/// a supplied marker is not stored, not listed and not runnable as portable,
+/// even with the plan's own `wfd1` computed ahead of the ingest beside it.
+/// Marked by the owning team afterwards, the same row is all three.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_stores_no_caller_supplied_marker(pool: PgPool) {
+    let (_agent, auth, view) = seed_caller(&pool, &SCOPES).await;
+    let server = app_role_server(&pool).await;
+
+    for (name, digested, tags) in [
+        ("port-self-digested", true, &[][..]),
+        ("port-self-marked", false, &["tagged"][..]),
+    ] {
+        let mut metadata = serde_json::json!({"portability": "portable", "owner_team": "infra"});
+        let ahead = wfd1_ahead(&ingest_extraction(name, "one step", metadata.clone(), tags));
+        if digested {
+            metadata["portability_wfd1"] = serde_json::json!(ahead);
+        }
+        let out = epigraph_mcp::tools::workflow_ingest::ingest_workflow(
+            &server,
+            &view,
+            serde_json::from_value(serde_json::json!({
+                "extraction": ingest_extraction(name, "one step", metadata, tags),
+                "embed": false,
+            }))
+            .expect("the tool's parameters"),
+            Some(&auth),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{name} is ingested, not refused: {}", e.message));
+        let out = first_text(&out);
+        let wf = Uuid::parse_str(out["workflow_id"].as_str().expect("id")).expect("uuid");
+        let md = metadata_of(&pool, wf).await;
+        assert_eq!(md["owner_team"], "infra", "other keys are kept: {md}");
+
+        let run = start(&server, &view, Some(wf), None, None)
+            .await
+            .expect("the plan runs with no filter");
+        assert_eq!(
+            run["wfd1"], ahead,
+            "CALIBRATION: the digest computed ahead is the stored plan's"
+        );
+
+        assert_eq!(
+            as_portable(&pool, &server, &view, wf).await,
+            (None, None, false, false, false),
+            "{name}: (marker, digest, found, listed, runs) as portable"
+        );
+
+        // POSITIVE CONTROL: only the marker kept it out.
+        set(&server, &view, &auth, wf, Some("portable"))
+            .await
+            .expect("the owning team marks it");
+        assert_eq!(
+            as_portable(&pool, &server, &view, wf).await,
+            (
+                Some(serde_json::json!("portable")),
+                Some(serde_json::json!(ahead)),
+                true,
+                true,
+                true
+            ),
+            "{name}: marked by its owning team"
+        );
+    }
+}
+
+/// A NEW GENERATION starts unmarked: the parent's marker was set on the
+/// parent's plan. Nothing copies it (generation 1, whose ingest supplies no
+/// metadata, under a marked generation 0), and a client that carries the
+/// parent's stored metadata into its extraction does not either (generation
+/// 2). The marked generation keeps its marker.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_generation_starts_unmarked(pool: PgPool) {
+    let (_agent, auth, view) = seed_caller(&pool, &SCOPES).await;
+    let server = app_role_server(&pool).await;
+    let name = "port-lineage";
+
+    let out = epigraph_mcp::tools::workflow_ingest::ingest_workflow(
+        &server,
+        &view,
+        serde_json::from_value(serde_json::json!({
+            "extraction": ingest_extraction(name, "step v0", serde_json::json!({}), &[]),
+            "embed": false,
+        }))
+        .expect("the tool's parameters"),
+        Some(&auth),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("generation 0: {}", e.message));
+    let g0 = Uuid::parse_str(first_text(&out)["workflow_id"].as_str().expect("id")).expect("uuid");
+    set(&server, &view, &auth, g0, Some("portable"))
+        .await
+        .expect("the owning team marks generation 0");
+    let parents = metadata_of(&pool, g0).await;
+    assert!(
+        parents.get("portability").is_some() && parents.get("portability_wfd1").is_some(),
+        "CALIBRATION: both keys are there to copy: {parents}"
+    );
+
+    for (generation, step, metadata) in [
+        (1, "step v1", serde_json::json!({})),
+        (2, "step v2", parents.clone()),
+    ] {
+        let out = epigraph_mcp::tools::workflow_ingest::improve_workflow_hierarchy(
+            &server,
+            &view,
+            serde_json::from_value(serde_json::json!({
+                "parent_canonical_name": name,
+                "extraction": ingest_extraction(name, step, metadata, &[]),
+            }))
+            .expect("the tool's parameters"),
+            Some(&auth),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("generation {generation}: {}", e.message));
+        let out = first_text(&out);
+        assert_eq!(out["new_generation"], generation, "{out}");
+        let id = Uuid::parse_str(out["workflow_id"].as_str().expect("id")).expect("uuid");
+        assert_eq!(
+            as_portable(&pool, &server, &view, id).await,
+            (None, None, false, false, false),
+            "generation {generation}: (marker, digest, found, listed, runs) as portable"
+        );
+        let err = start(&server, &view, None, Some(name), Some("portable"))
+            .await
+            .expect_err("the live head is the new, unmarked generation");
+        assert!(err.contains("unmarked (host-bound)"), "{err}");
+    }
+
+    assert_eq!(metadata_of(&pool, g0).await, parents, "untouched");
+    start(&server, &view, Some(g0), None, Some("portable"))
+        .await
+        .expect("the marked generation still runs as portable");
 }

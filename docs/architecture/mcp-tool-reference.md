@@ -368,6 +368,11 @@ used to be clamped. Re-ingesting the same
 `canonical_name` + `generation` is a no-op: it writes nothing at all, not
 even the goal embedding.
 
+**Metadata.** `source.metadata` is stored on the workflow row, except the keys
+the server owns, which are dropped without an error: the submitter, and
+`portability` / `portability_wfd1`, which only `set_workflow_portability`
+writes. A REST ingest drops the same keys.
+
 **Scoping.** Thesis, phase and step claims are scoped to this
 `canonical_name`, so texts another workflow already uses do not conflict.
 Operation atoms are shared across workflows and documents by text. Within one
@@ -1854,9 +1859,12 @@ agent harness outside the host product finds only the workflows it can run
 | `"host:<name>"` | it needs host `<name>` (1-64 lowercase letters, digits, `.`, `_` or `-`) |
 | absent, or any other value | unmarked: host-bound |
 
-`portability: null` clears the marker (and its digest). A new generation
-carries only the metadata its own ingest supplies, so it is host-bound until
-it is marked.
+`portability: null` clears the marker (and its digest). This tool is the only
+writer of the two keys: every workflow ingest, over MCP and REST, silently
+drops `portability` and `portability_wfd1` from the metadata its caller
+supplies. To publish a portable workflow, ingest it, then mark it. A new
+generation does not inherit its parent's marker, which was set on the
+parent's plan, so it is host-bound until it is marked itself.
 
 **Bound to the plan.** A generation's plan can change in place after it is
 marked: `add_step` and `delete_step` edit the head generation's `executes`
@@ -1869,10 +1877,8 @@ computes it), and refuses to mark a plan that has no digest (an item the
 caller cannot read, an unindexed or retracted `executes` edge, a `plan_index`
 gap or duplicate). `start_workflow_run` counts the marker only while the plan
 it locks has that digest; otherwise the generation is unmarked (host-bound)
-there until its owning team marks it again. A marker an ingest stored
-without a digest is likewise unmarked for a run. That ingest already needed
-authority over the lineage: migration 183's INSERT policy requires the row's
-owner group to be one the ingester writes.
+there until its owning team marks it again. A marker stored without a digest
+is likewise unmarked for a run.
 
 **The filter.** `find_workflow`, `find_workflow_hierarchical`,
 `list_workflows` and `start_workflow_run` take an optional `portability`

@@ -3942,3 +3942,141 @@ async fn over_mcp_a_private_generations_edges_are_hidden_from_a_non_member(pool:
         "the member sees both plans"
     );
 }
+
+/// The REST ingest stores no caller-supplied portability marker (the MCP twin
+/// is `epigraph-mcp/tests/workflow_portability.rs`): neither the marker alone
+/// nor one beside the plan's own `wfd1`, computed ahead of the ingest, is
+/// stored, listed by the MCP portability filter or runnable as portable. The
+/// same row marked with `set_workflow_portability` is all three.
+///
+/// It also pins what the REST reads promise about the marker: the search takes
+/// no portability filter (a `portability` query parameter changes nothing),
+/// and `metadata.portability` there and `properties.portability` on
+/// `GET /api/v1/workflows/{id}` are the stored text.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rest_ingest_stores_no_caller_supplied_portability_marker(pool: PgPool) {
+    use epigraph_ingest::workflow::{builder, frozen_plan, WorkflowExtraction};
+
+    let w = world(&pool).await;
+    // Every search below takes the text path, whatever `world` embedded.
+    sqlx::query("UPDATE workflows SET goal_embedding = NULL")
+        .execute(&pool)
+        .await
+        .expect("clear goal embeddings");
+    let tok = token(w.h, WRITE_SCOPES);
+    let viewer = epigraph_db::Viewer::resolve(&pool, w.h)
+        .await
+        .expect("viewer");
+    let start = |wf: Uuid, portability: Option<&str>| {
+        let params = epigraph_mcp::types::StartWorkflowRunParams {
+            workflow_id: Some(wf.to_string()),
+            canonical_name: None,
+            portability: portability.map(str::to_string),
+        };
+        epigraph_mcp::tools::workflow_run::start_workflow_run(&w.c_server, &viewer, params)
+    };
+
+    for (name, digested) in [("acme-rest-digested", true), ("acme-rest-marked", false)] {
+        let mut body = declared(extraction(name, 0, &[&[]]), w.g, Some(false));
+        let typed: WorkflowExtraction =
+            serde_json::from_value(extraction(name, 0, &[&[]])).expect("the extraction");
+        let plan = builder::build_ingest_plan(&typed);
+        let ahead = frozen_plan::wfd1(
+            name,
+            0,
+            plan.claims.iter().map(|c| frozen_plan::DigestItem {
+                level: u32::from(c.level),
+                claim_id: c.id,
+                content: &c.content,
+            }),
+        );
+        body["source"]["metadata"] = json!({"portability": "portable", "owner_team": "infra"});
+        if digested {
+            body["source"]["metadata"]["portability_wfd1"] = json!(ahead);
+        }
+        let wf = uuid_of(&w.api.ingest_ok(&tok, &body).await["workflow_id"]);
+
+        // (REST marker by id, REST search's marker, stored digest, listed as
+        // portable over MCP, runs as portable over MCP).
+        let observed = || async {
+            let (status, by_id) = w.api.get(&format!("/api/v1/workflows/{wf}"), &tok).await;
+            assert_eq!(status, StatusCode::OK, "{by_id}");
+            assert_eq!(by_id["properties"]["owner_team"], "infra", "{by_id}");
+            let (status, found) = w
+                .api
+                .get(
+                    &format!(
+                        "/api/v1/workflows/hierarchical/search?q={name}&portability=host-bound"
+                    ),
+                    &tok,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            let row = found["workflows"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|r| uuid_of(&r["workflow_id"]) == wf))
+                .unwrap_or_else(|| panic!("REST search is unfiltered: {found}"))
+                .clone();
+            let listed = epigraph_mcp::tools::workflow_hierarchical::find_workflow_hierarchical(
+                &w.c_server,
+                &viewer,
+                epigraph_mcp::types::FindWorkflowHierarchicalParams {
+                    portability: Some("portable".to_string()),
+                    query: name.to_string(),
+                    limit: Some(50),
+                    resolve_to_latest: None,
+                    min_truth: Some(0.0),
+                },
+            )
+            .await
+            .expect("the search runs");
+            let listed = tool_json(&listed)["workflows"]
+                .as_array()
+                .expect("workflows")
+                .iter()
+                .any(|r| uuid_of(&r["workflow_id"]) == wf);
+            (
+                by_id["properties"]["portability"].clone(),
+                row["metadata"]["portability"].clone(),
+                by_id["properties"]["portability_wfd1"].clone(),
+                listed,
+                start(wf, Some("portable")).await.is_ok(),
+            )
+        };
+
+        let run = tool_json(&start(wf, None).await.expect("runs with no filter"));
+        assert_eq!(
+            run["wfd1"], ahead,
+            "CALIBRATION: the digest computed ahead is the stored plan's"
+        );
+        assert_eq!(
+            observed().await,
+            (Value::Null, Value::Null, Value::Null, false, false),
+            "{name}: (by id, search, digest, listed, runs) as portable"
+        );
+
+        // POSITIVE CONTROL: only the marker kept it out.
+        epigraph_mcp::tools::workflow_hierarchical::set_workflow_portability(
+            &w.c_server,
+            &viewer,
+            epigraph_mcp::types::SetWorkflowPortabilityParams {
+                workflow_id: wf.to_string(),
+                portability: Some("portable".to_string()),
+            },
+            Some(&http_auth(w.h)),
+        )
+        .await
+        .expect("a writer of the owning team marks it");
+        assert_eq!(
+            observed().await,
+            (
+                json!("portable"),
+                json!("portable"),
+                json!(ahead),
+                true,
+                true
+            ),
+            "{name}: marked by its owning team"
+        );
+    }
+}
