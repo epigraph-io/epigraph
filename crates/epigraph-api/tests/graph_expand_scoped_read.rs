@@ -378,6 +378,57 @@ async fn communities_expand_omits_a_stranger_claim_and_serves_the_viewers_own(po
     );
 }
 
+/// `graph::expand`'s edges (`GraphViewRepository::edges_among`): an edge only
+/// another group can read, between two served nodes, is neither returned nor
+/// counted in `filtered_edge_count`.
+///
+/// Both claims are public and the state's scoped pool bypasses row security,
+/// so only the edge predicate can withhold the hidden edge. Two edges private
+/// to the VIEWER's own group are the calibration: one the allowlist admits is
+/// served, one it does not is counted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn communities_expand_neither_serves_nor_counts_a_hidden_edge(pool: PgPool) {
+    let (viewer_agent, viewer_group) = seed_agent_with_group(&pool, "gx-ce-mine").await;
+    let (_stranger, stranger_group) = seed_agent_with_group(&pool, "gx-ce-theirs").await;
+    let x = seed_public_claim(&pool, viewer_agent, "gx ce: member x").await;
+    let y = seed_public_claim(&pool, viewer_agent, "gx ce: member y").await;
+    edge_owned(&pool, x, y, "supports", "group", viewer_group).await;
+    edge_owned(&pool, x, y, "refines", "group", viewer_group).await;
+    edge_owned(&pool, y, x, "supports", "group", stranger_group).await;
+    edge_owned(&pool, y, x, "refines", "group", stranger_group).await;
+    let run = seed_run(&pool, 2).await;
+    join_cluster(&pool, &run, x).await;
+    join_cluster(&pool, &run, y).await;
+
+    for (allowlist, served, counted) in [
+        ("supports", vec!["supports"], 1),
+        ("all", vec!["refines", "supports"], 0),
+    ] {
+        let out = communities_expand(
+            ViewerExtractor(viewer_for(&pool, viewer_agent).await),
+            State(split_state(&pool).await),
+            Path(run.cluster_id),
+            Query(ExpandParams {
+                budget: 200,
+                relationships: Some(allowlist.to_string()),
+            }),
+        )
+        .await
+        .expect("both members are public, so this must SERVE")
+        .0;
+        assert_eq!(out.nodes.len(), 2, "CALIBRATION: both members are served");
+        let mut edges: Vec<(Uuid, Uuid, &str)> = out
+            .edges
+            .iter()
+            .map(|e| (e.source, e.target, e.relationship.as_str()))
+            .collect();
+        edges.sort_by_key(|e| e.2);
+        let expected: Vec<(Uuid, Uuid, &str)> = served.into_iter().map(|r| (x, y, r)).collect();
+        assert_eq!(edges, expected, "allowlist {allowlist:?}");
+        assert_eq!(out.filtered_edge_count, counted, "allowlist {allowlist:?}");
+    }
+}
+
 // ── arm 2: GET /api/v1/graph/neighborhoods/:id/expand, both modes ──
 
 /// `graph_neighborhood::expand` in BOTH modes off one fixture.
