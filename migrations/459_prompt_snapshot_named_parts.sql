@@ -23,12 +23,13 @@
 --         supplies. The kernel compares it and never interprets it;
 --       * `runner_version` and `host_sha` become `host_meta`, a JSON object
 --         the kernel stores and never reads for a decision;
---       * `parts_key` is the digest of the part set
---         (`epigraph_prompt_parts_key`), and `..._one_per_state` is now
---         unique over (agent, context, model, parts_key, in_prompt, refused).
---         A trigger on the child checks, at the end of every insert
---         statement, that the snapshot's stored parts hash to its parts_key,
---         so a part cannot be added to a recorded snapshot.
+--       * `parts_key` is the digest of the stored parts, the refused names
+--         and `in_prompt` (`epigraph_prompt_parts_key`), and
+--         `..._one_per_state` is now unique over (agent, context, model,
+--         parts_key). A digest, not the lists: 64 names of 63 characters
+--         do not fit a btree row. A trigger on the child checks, at the end
+--         of every insert statement, that the snapshot's stored parts hash to
+--         its parts_key, so a part cannot be added to a recorded snapshot.
 --     Every row keeps its id, so `agent_succession.snapshot_id` and
 --     `paper_ingest_records` are untouched.
 -- (c) `epigraph_register_agent_identity` re-stated (signature, result shape,
@@ -182,19 +183,23 @@ END $$;
 -- ===================================================================
 -- (a) THE DIGEST AND THE CHILD TABLE
 -- ===================================================================
-CREATE FUNCTION public.epigraph_prompt_parts_key(p_names text[], p_hashes bytea[])
+CREATE FUNCTION public.epigraph_prompt_parts_key(
+    p_names text[], p_hashes bytea[], p_refused text[], p_in_prompt jsonb)
 RETURNS bytea
 LANGUAGE sql IMMUTABLE
 SET search_path = pg_catalog, pg_temp AS $$
-    SELECT sha256(convert_to(COALESCE(
-               string_agg(u.n || ':' || encode(u.h, 'hex'), E'\n' ORDER BY u.n COLLATE "C"),
-               ''), 'UTF8'))
-      FROM unnest(p_names, p_hashes) AS u(n, h)
+    SELECT sha256(convert_to(
+               COALESCE(string_agg(u.n || ':' || u.v || E'\n', '' ORDER BY u.n COLLATE "C"), '')
+               || p_in_prompt::text, 'UTF8'))
+      FROM (SELECT s.n, encode(s.h, 'hex') FROM unnest(p_names, p_hashes) AS s(n, h)
+            UNION ALL
+            SELECT r.n, 'refused' FROM unnest(p_refused) AS r(n)) AS u(n, v)
 $$;
-COMMENT ON FUNCTION public.epigraph_prompt_parts_key(text[], bytea[]) IS
-    'The digest of a prompt snapshot''s part set (459): SHA-256 of its `name:blob_hash` lines '
-    'in name order. No parts: the digest of the empty string.';
-REVOKE EXECUTE ON FUNCTION public.epigraph_prompt_parts_key(text[], bytea[]) FROM PUBLIC;
+COMMENT ON FUNCTION public.epigraph_prompt_parts_key(text[], bytea[], text[], jsonb) IS
+    'The digest of a prompt snapshot''s parts (459): SHA-256 of one line per part in name '
+    'order, `name:blob_hash` or `name:refused`, then in_prompt as jsonb prints it.';
+REVOKE EXECUTE ON FUNCTION public.epigraph_prompt_parts_key(text[], bytea[], text[], jsonb)
+    FROM PUBLIC;
 
 CREATE TABLE public.agent_prompt_snapshot_parts (
     snapshot_id uuid  NOT NULL REFERENCES public.agent_prompt_snapshots(id) ON DELETE RESTRICT,
@@ -219,7 +224,7 @@ ALTER TABLE public.agent_prompt_snapshots
     RENAME CONSTRAINT agent_prompt_snapshots_group_folder TO agent_prompt_snapshots_context_key;
 ALTER TABLE public.agent_prompt_snapshots
     ADD COLUMN host_meta jsonb NOT NULL DEFAULT '{}'::jsonb,
-    ADD COLUMN parts_key bytea NOT NULL DEFAULT pg_catalog.sha256(''::bytea);
+    ADD COLUMN parts_key bytea;
 
 INSERT INTO public.agent_prompt_snapshot_parts (snapshot_id, part_name, blob_hash)
 SELECT s.id, f.part_name, f.blob_hash
@@ -239,12 +244,14 @@ UPDATE public.agent_prompt_snapshots s
                              ORDER BY r.n COLLATE "C"),
        parts_key = (SELECT public.epigraph_prompt_parts_key(
                                COALESCE(array_agg(p.part_name), '{}'::text[]),
-                               COALESCE(array_agg(p.blob_hash), '{}'::bytea[]))
+                               COALESCE(array_agg(p.blob_hash), '{}'::bytea[]),
+                               s.blob_refused, s.in_prompt)
                       FROM public.agent_prompt_snapshot_parts p
                      WHERE p.snapshot_id = s.id);
 ALTER TABLE public.agent_prompt_snapshots ENABLE TRIGGER agent_prompt_snapshots_guard;
 
 ALTER TABLE public.agent_prompt_snapshots
+    ALTER COLUMN parts_key SET NOT NULL,
     DROP COLUMN identity_md,
     DROP COLUMN global_claude_md,
     DROP COLUMN group_claude_md,
@@ -259,7 +266,7 @@ ALTER TABLE public.agent_prompt_snapshots
         jsonb_typeof(host_meta) = 'object' AND length(host_meta::text) <= 4096),
     ADD CONSTRAINT agent_prompt_snapshots_parts_key CHECK (octet_length(parts_key) = 32),
     ADD CONSTRAINT agent_prompt_snapshots_one_per_state UNIQUE
-        (agent_id, context_key, model, parts_key, in_prompt, blob_refused);
+        (agent_id, context_key, model, parts_key);
 COMMENT ON COLUMN public.agent_prompt_snapshots.context_key IS
     'The key the host files this prompt under (459; 161''s group_folder). Opaque: compared, '
     'never interpreted.';
@@ -267,7 +274,7 @@ COMMENT ON COLUMN public.agent_prompt_snapshots.host_meta IS
     'What the host says about itself at the FIRST start in this state (459), e.g. its versions. '
     'Stored and shown; no decision reads it.';
 COMMENT ON COLUMN public.agent_prompt_snapshots.parts_key IS
-    'epigraph_prompt_parts_key of the snapshot''s rows in agent_prompt_snapshot_parts (459).';
+    'epigraph_prompt_parts_key of the snapshot''s part rows, blob_refused and in_prompt (459).';
 
 -- The child is closed once the backfill is in: append-only for every role, and
 -- a snapshot's parts are written whole, in one statement.
@@ -292,7 +299,8 @@ BEGIN
      WHERE s.id IS NULL
         OR s.parts_key IS DISTINCT FROM (
                SELECT public.epigraph_prompt_parts_key(array_agg(p.part_name),
-                                                       array_agg(p.blob_hash))
+                                                       array_agg(p.blob_hash),
+                                                       s.blob_refused, s.in_prompt)
                  FROM public.agent_prompt_snapshot_parts p
                 WHERE p.snapshot_id = n.snapshot_id)
         OR EXISTS (SELECT 1 FROM public.agent_prompt_snapshot_parts p
@@ -764,7 +772,8 @@ BEGIN
         v_hashes := v_hashes || v_hash;
     END LOOP;
 
-    v_parts_key := public.epigraph_prompt_parts_key(v_names, v_hashes);  -- 459
+    -- 459: also over the refused names and in_prompt: the whole state.
+    v_parts_key := public.epigraph_prompt_parts_key(v_names, v_hashes, v_refused, v_in_prompt);
     INSERT INTO public.agent_prompt_snapshots
            (agent_id, context_key, model, prompt_hash, parts_key, in_prompt, blob_refused,
             host_meta, group_id)  -- 388, 459
@@ -783,8 +792,7 @@ BEGIN
         SELECT s.id, s.group_id INTO v_snapshot, v_prev_group  -- 388: and its group
           FROM public.agent_prompt_snapshots s
          WHERE s.agent_id = v_child AND s.context_key = p_group_folder AND s.model = p_model
-           AND s.parts_key = v_parts_key  -- 459
-           AND s.in_prompt = v_in_prompt AND s.blob_refused = v_refused;
+           AND s.parts_key = v_parts_key;  -- 459
         -- 388: a snapshot recorded with no group takes the first group the
         -- host names for it; a recorded group is never changed (the guard).
         v_group_set := v_prev_group IS NULL AND v_group IS NOT NULL;
@@ -2290,8 +2298,8 @@ DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
         EXECUTE 'GRANT SELECT, INSERT ON public.agent_prompt_snapshot_parts '
                 'TO epigraph_maintenance';
-        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_prompt_parts_key(text[], bytea[]) '
-                'TO epigraph_maintenance';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_prompt_parts_key(text[], bytea[], '
+                'text[], jsonb) TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_agent_prompt_history(uuid) '
                 'OWNER TO epigraph_maintenance';
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_agent_prompt_history(uuid) '

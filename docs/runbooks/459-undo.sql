@@ -32,7 +32,7 @@ BEGIN
     SELECT array_agg(f.sig ORDER BY f.sig) INTO v_bad
       FROM (VALUES
               ('public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)',
-               'b3b215c121566f05b1c1872fda0f873e', '5a7f1f4fb43469a77a76f43476aa1727'),
+               '6092a74d4a949316fb22331310c01928', '5a7f1f4fb43469a77a76f43476aa1727'),
               ('public.epigraph_agent_prompt_history(uuid)',
                'a1206ba3f0f994b4631da8ffef326513', '60d01670c08e08d2291927a148e1b520'),
               ('public.epigraph_agent_prompt_history_meta(uuid, integer, uuid, timestamptz, uuid, integer)',
@@ -2036,7 +2036,7 @@ BEGIN
     RETURN;
 END $$;
 
-DROP FUNCTION IF EXISTS public.epigraph_prompt_parts_key(text[], bytea[]);
+DROP FUNCTION IF EXISTS public.epigraph_prompt_parts_key(text[], bytea[], text[], jsonb);
 
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN

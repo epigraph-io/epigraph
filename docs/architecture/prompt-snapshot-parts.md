@@ -16,14 +16,16 @@ host could not attest its prompt, and a fifth file needed a kernel migration.
 | `identity_md`, `global_claude_md`, `group_claude_md`, `learned_md` | rows of `agent_prompt_snapshot_parts (snapshot_id, part_name, blob_hash)` |
 | `group_folder` | `context_key`: supplied by the host; compared, never interpreted |
 | `runner_version`, `host_sha` | `host_meta`: a JSON object, stored and returned, never decided on |
-| one row per (agent, folder, model, the four hashes, in_prompt, refused) | one row per (agent, context, model, `parts_key`, in_prompt, refused) |
+| one row per (agent, folder, model, the four hashes, in_prompt, refused) | one row per (agent, context, model, `parts_key`) |
 
-`parts_key` is the SHA-256 of the sorted `name:blob_hash` lines
-(`epigraph_prompt_parts_key`). It lets a plain unique constraint cover a set of
-child rows. Two rules keep it true: the registration computes it, and a trigger
-on the child table checks at the end of every insert statement that the
-snapshot's stored parts hash to its `parts_key`. So a part cannot be added to a
-recorded snapshot, and a set cannot be written in halves.
+`parts_key` is a SHA-256 over one line per part in name order, `name:blob_hash`
+or `name:refused`, and then `in_prompt` (`epigraph_prompt_parts_key`). It lets a
+plain unique constraint cover a set of child rows, and it keeps the index row
+small whatever the number and length of the names. Two rules keep it true: the
+registration computes it, and a trigger on the child table checks at the end of
+every insert statement that the snapshot's stored parts hash to its
+`parts_key`. So a part cannot be added to a recorded snapshot, and a set cannot
+be written in halves.
 
 `host_meta` is not part of the key: a new host build with an unchanged prompt
 is the same snapshot, as before, and the row keeps the first start's metadata.

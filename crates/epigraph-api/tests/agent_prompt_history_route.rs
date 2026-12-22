@@ -1019,8 +1019,9 @@ async fn snapshot_at(
     sqlx::query_scalar(
         "INSERT INTO agent_prompt_snapshots \
              (agent_id, context_key, group_id, model, prompt_hash, in_prompt, first_seen, \
-              last_seen) \
-         VALUES ($1, $2, $5, 'test-model-7', $3, '{}'::jsonb, $4, $4) RETURNING id",
+              last_seen, parts_key) \
+         VALUES ($1, $2, $5, 'test-model-7', $3, '{}'::jsonb, $4, $4, \
+                 public.epigraph_prompt_parts_key('{}', '{}', '{}', '{}')) RETURNING id",
     )
     .bind(agent)
     .bind(format!("g-{tag}"))

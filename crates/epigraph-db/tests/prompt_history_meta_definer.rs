@@ -125,8 +125,10 @@ async fn scope_snapshots_to_writers(pool: &PgPool, writers: &[Uuid]) {
 async fn snapshot_row(pool: &PgPool, agent: Uuid, tag: &str, first_seen: DateTime<Utc>) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO agent_prompt_snapshots \
-             (agent_id, context_key, model, prompt_hash, in_prompt, first_seen, last_seen) \
-         VALUES ($1, $2, 'model-x', $3, '{}'::jsonb, $4, $4) RETURNING id",
+             (agent_id, context_key, model, prompt_hash, in_prompt, first_seen, last_seen, \
+              parts_key) \
+         VALUES ($1, $2, 'model-x', $3, '{}'::jsonb, $4, $4, \
+                 public.epigraph_prompt_parts_key('{}', '{}', '{}', '{}')) RETURNING id",
     )
     .bind(agent)
     .bind(format!("g-{tag}"))

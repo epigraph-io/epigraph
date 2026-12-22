@@ -4,8 +4,9 @@
 //!   a host built before 459 sends still registers, and the same files in
 //!   either form are ONE snapshot; a mixed or malformed document is refused
 //!   22023 and writes nothing;
-//! * the one-per-state key covers the part names and hashes, not the host's
-//!   metadata;
+//! * the one-per-state key covers the part names and hashes, the refused
+//!   names and `in_prompt`, not the host's metadata, and holds the documented
+//!   maximum of parts;
 //! * a recorded snapshot's part set is closed: no late, partial, changed or
 //!   deleted part, for a superuser included;
 //! * the listing keeps every column of 268, so an API built before 459 reads
@@ -278,7 +279,8 @@ async fn the_document_before_459_and_the_parts_document_are_one_snapshot(pool: P
 }
 
 /// The key is the part SET: the same file under another name, another file
-/// under the same name, and one part fewer are each a new snapshot. Host
+/// under the same name, one part fewer, one part refused instead of stored or
+/// absent, and other parts in the prompt are each a new snapshot. Host
 /// metadata is not in it: a new host build bumps the recorded snapshot.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_state_key_covers_names_and_hashes_and_not_the_host_metadata(pool: PgPool) {
@@ -299,14 +301,20 @@ async fn the_state_key_covers_names_and_hashes_and_not_the_host_metadata(pool: P
         json!({"a": blob("y"), "b": blob("x")}),
         json!({"a": blob("x"), "c": blob("y")}),
         json!({"a": blob("x")}),
+        json!({"a": blob("x"), "b": {"refused": true}}),
+        json!({"a": {"refused": true}, "b": {"refused": true}}),
         json!({}),
     ] {
-        let r = register_raw(&pool, key, None, "g", doc(parts.clone(), json!({"v": 1})))
-            .await
-            .expect("another part set");
-        assert!(r.snapshot_created, "{parts}");
-        assert!(!seen.contains(&r.snapshot_id), "{parts}");
-        seen.push(r.snapshot_id);
+        for in_prompt in [json!({}), json!({"a": true}), json!({"a": false})] {
+            let mut d = doc(parts.clone(), json!({"v": 1}));
+            d["in_prompt"] = in_prompt;
+            let r = register_raw(&pool, key, None, "g", d.clone())
+                .await
+                .expect("another state");
+            assert!(r.snapshot_created, "{d}");
+            assert!(!seen.contains(&r.snapshot_id), "{d}");
+            seen.push(r.snapshot_id);
+        }
     }
     let again = register_raw(
         &pool,
@@ -325,6 +333,45 @@ async fn the_state_key_covers_names_and_hashes_and_not_the_host_metadata(pool: P
             .await
             .expect("the snapshot");
     assert_eq!(meta, json!({"v": 1}), "the FIRST start's metadata");
+}
+
+/// The documented maximum registers, and registers again to the same snapshot:
+/// 64 parts with 63-character names, refused or stored, every one named in
+/// `in_prompt`, under a context key of 255 characters.
+#[sqlx::test(migrations = "../../migrations")]
+async fn sixty_four_parts_with_the_longest_names_register(pool: PgPool) {
+    // Unlike one another, so no compression makes the names fit an index row.
+    let names: Vec<String> = (0..64)
+        .map(|i| format!("p{}", &hash_hex(&[i])[..62]))
+        .collect();
+    assert!(names.iter().all(|n| n.len() == 63), "CALIBRATION");
+    let in_prompt: serde_json::Map<String, Value> =
+        names.iter().map(|n| (n.clone(), json!(true))).collect();
+    for stored in [0, 64] {
+        let parts: serde_json::Map<String, Value> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let entry = if i < stored {
+                    blob(&format!("part {i}\n"))
+                } else {
+                    json!({"refused": true})
+                };
+                (n.clone(), entry)
+            })
+            .collect();
+        let doc = json!({"parts": parts, "host_meta": {}, "in_prompt": in_prompt.clone()});
+        let (key, context) = (random32(), "\u{1d54f}".repeat(255));
+        let a = register_raw(&pool, key, None, &context, doc.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{stored} stored: {e}"));
+        assert!(a.snapshot_created);
+        assert_eq!(parts_of(&pool, a.snapshot_id).await.len(), stored);
+        let b = register_raw(&pool, key, None, &context, doc)
+            .await
+            .expect("again");
+        assert_eq!((b.snapshot_id, b.snapshot_created), (a.snapshot_id, false));
+    }
 }
 
 /// A document in neither form is refused 22023 and writes nothing. POSITIVE
@@ -667,6 +714,9 @@ async fn the_approved_rows_keep_their_ids_and_values_and_the_undo_restores_them(
             assert_eq!(new[same], old[same], "{same}");
         }
         assert_eq!(new["context_key"], old["group_folder"]);
+        let mut refused = old["blob_refused"].as_array().expect("a list").clone();
+        refused.sort_by_key(ToString::to_string);
+        assert_eq!(new["blob_refused"], json!(refused), "in name order");
         for k in ["runner_version", "host_sha"] {
             assert_eq!(new["host_meta"].get(k).unwrap_or(&Value::Null), &old[k]);
         }
