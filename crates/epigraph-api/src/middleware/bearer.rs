@@ -410,6 +410,10 @@ macro_rules! require_scope_extractor {
 require_scope_extractor!(RequireScopeAdmin, "claims:admin");
 require_scope_extractor!(RequireScopeWrite, "claims:write");
 require_scope_extractor!(RequireScopeWebhooksWrite, "webhooks:write");
+require_scope_extractor!(RequireScopeTasksRead, "tasks:read");
+require_scope_extractor!(RequireScopeTasksWrite, "tasks:write");
+require_scope_extractor!(RequireScopeAgentsRead, "agents:read");
+require_scope_extractor!(RequireScopeAgentsWrite, "agents:write");
 // Group management. `groups:write` creates a group (the creator becomes its sole
 // admin); `groups:admin` manages an EXISTING keyed or community group's
 // membership and is checked alongside a live `role='admin'` membership in that

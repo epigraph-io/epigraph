@@ -72,7 +72,6 @@ use std::path::{Path, PathBuf};
 /// Baseline at introduction: 85 calls in 35 files.
 const INLINE_CHECK_SCOPES: &[(&str, usize)] = &[
     ("admin.rs", 2),
-    ("agent_keys.rs", 3),
     ("agent_prompt_history.rs", 2),
     ("agents.rs", 4),
     ("audit.rs", 1),
@@ -100,7 +99,6 @@ const INLINE_CHECK_SCOPES: &[(&str, usize)] = &[
     ("recall_events.rs", 1),
     ("revoke_signature.rs", 1),
     ("structural.rs", 2),
-    ("tasks.rs", 6),
     ("team_groups.rs", 1),
     ("versioning.rs", 3),
     ("webhooks.rs", 1),

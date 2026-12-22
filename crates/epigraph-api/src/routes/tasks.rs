@@ -13,6 +13,8 @@ use epigraph_db::{TaskRepository, TaskRow};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(feature = "db")]
+use crate::middleware::bearer::{RequireScopeTasksRead, RequireScopeTasksWrite};
 use crate::{errors::ApiError, state::AppState};
 
 // =============================================================================
@@ -99,20 +101,13 @@ pub struct FailTaskRequest {
 ///
 /// POST /api/v1/tasks
 ///
-/// Requires `tasks:write` scope when OAuth2-authenticated.
+/// Requires `tasks:write`; a request with no `AuthContext` is refused (401).
 #[cfg(feature = "db")]
 pub async fn create_task(
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    RequireScopeTasksWrite(_auth): RequireScopeTasksWrite,
     Json(request): Json<CreateTaskRequest>,
 ) -> Result<Json<TaskResponse>, ApiError> {
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".to_string(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["tasks:write"])?;
-
     let now = Utc::now();
     let row = TaskRow {
         id: Uuid::new_v4(),
@@ -162,16 +157,9 @@ pub async fn create_task(
 #[cfg(feature = "db")]
 pub async fn get_task(
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    RequireScopeTasksRead(_auth): RequireScopeTasksRead,
     Path(id): Path<Uuid>,
 ) -> Result<Json<TaskResponse>, ApiError> {
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".to_string(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["tasks:read"])?;
-
     let row = TaskRepository::get_by_id(&state.db_pool, id)
         .await?
         .ok_or_else(|| ApiError::NotFound {
@@ -238,16 +226,9 @@ fn workflow_list_limit(requested: Option<i64>) -> Option<i64> {
 #[cfg(feature = "db")]
 pub async fn list_tasks(
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    RequireScopeTasksRead(_auth): RequireScopeTasksRead,
     Query(params): Query<ListTasksQuery>,
 ) -> Result<Json<Vec<TaskResponse>>, ApiError> {
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".to_string(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["tasks:read"])?;
-
     let rows = match (params.state.as_deref(), params.workflow_id) {
         // Filter by workflow_id (and by state when given), in SQL. `limit`
         // used to be ignored here, and the state filter ran in memory after
@@ -295,21 +276,14 @@ pub async fn list_tasks(
 ///
 /// POST /api/v1/tasks/:id/assign
 ///
-/// Requires `tasks:write` scope when OAuth2-authenticated.
+/// Requires `tasks:write`; a request with no `AuthContext` is refused (401).
 #[cfg(feature = "db")]
 pub async fn assign_task(
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    RequireScopeTasksWrite(_auth): RequireScopeTasksWrite,
     Path(id): Path<Uuid>,
     Json(request): Json<AssignTaskRequest>,
 ) -> Result<Json<TaskResponse>, ApiError> {
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".to_string(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["tasks:write"])?;
-
     // Verify task exists
     let _ = TaskRepository::get_by_id(&state.db_pool, id)
         .await?
@@ -347,21 +321,14 @@ pub async fn assign_task(
 ///
 /// POST /api/v1/tasks/:id/complete
 ///
-/// Requires `tasks:write` scope when OAuth2-authenticated.
+/// Requires `tasks:write`; a request with no `AuthContext` is refused (401).
 #[cfg(feature = "db")]
 pub async fn complete_task(
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    RequireScopeTasksWrite(_auth): RequireScopeTasksWrite,
     Path(id): Path<Uuid>,
     Json(request): Json<CompleteTaskRequest>,
 ) -> Result<Json<TaskResponse>, ApiError> {
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".to_string(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["tasks:write"])?;
-
     // Verify task exists
     let _ = TaskRepository::get_by_id(&state.db_pool, id)
         .await?
@@ -399,21 +366,14 @@ pub async fn complete_task(
 ///
 /// POST /api/v1/tasks/:id/fail
 ///
-/// Requires `tasks:write` scope when OAuth2-authenticated.
+/// Requires `tasks:write`; a request with no `AuthContext` is refused (401).
 #[cfg(feature = "db")]
 pub async fn fail_task(
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    RequireScopeTasksWrite(_auth): RequireScopeTasksWrite,
     Path(id): Path<Uuid>,
     Json(request): Json<FailTaskRequest>,
 ) -> Result<Json<TaskResponse>, ApiError> {
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".to_string(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["tasks:write"])?;
-
     // Verify task exists
     let _ = TaskRepository::get_by_id(&state.db_pool, id)
         .await?

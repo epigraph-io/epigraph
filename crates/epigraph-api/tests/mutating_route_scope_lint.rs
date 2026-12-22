@@ -323,6 +323,10 @@ const EXTRACTORS: &[(&str, &str)] = &[
     ("RequireScopeWrite", "claims:write"),
     ("RequireScopeAdmin", "claims:admin"),
     ("RequireScopeWebhooksWrite", "webhooks:write"),
+    ("RequireScopeTasksRead", "tasks:read"),
+    ("RequireScopeTasksWrite", "tasks:write"),
+    ("RequireScopeAgentsRead", "agents:read"),
+    ("RequireScopeAgentsWrite", "agents:write"),
     ("RequireScopeGroupsWrite", "groups:write"),
     ("RequireScopeGroupsAdmin", "groups:admin"),
 ];
