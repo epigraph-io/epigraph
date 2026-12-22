@@ -1048,7 +1048,7 @@ mod tests {
             "strength": result.strength.unwrap_or(0.5),
             "cosine_similarity": pair.similarity,
             "validation_method": "llm_rerank",
-            "validation_model": "claude-sonnet-5-5",
+            "validation_model": "claude-sonnet-5-6",
             "rationale": result.rationale,
             "source_doi": pair.source_doi,
             "target_doi": pair.target_doi,

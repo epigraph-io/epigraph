@@ -51,7 +51,7 @@ OPTIONS:
                              (source_id, target_id) columns. Mutually exclusive
                              with --source-filter / --target-filter.
   --provider <NAME>          LLM provider [default: epigraph (auto-detect)]
-  --model <NAME>             Model override [default: ENRICHMENT_MODEL or claude-sonnet-5-5]
+  --model <NAME>             Model override [default: ENRICHMENT_MODEL or claude-sonnet-5-6]
   -n, --dry-run              Evaluate and report, don't create edges
   -h, --help                 Show this message
 

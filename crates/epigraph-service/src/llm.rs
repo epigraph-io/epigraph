@@ -341,11 +341,13 @@ const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
 
 /// The model a request names when neither the caller nor `ENRICHMENT_MODEL`
 /// does.
-const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 
 /// `max_tokens` of every request. Thinking counts toward it, and a model that
 /// thinks by default does so even though the request never asks for it, so the
-/// cap leaves room for both the thinking and the JSON answer.
+/// cap leaves room for both the thinking and the JSON answer. An answer that
+/// fitted the earlier 4096 cap is about 5300 tokens on the current tokenizer
+/// (about 30% more for the same text); this is three times that.
 const MAX_OUTPUT_TOKENS: u32 = 16_000;
 
 impl AnthropicClient {
@@ -508,8 +510,8 @@ impl LlmProvider for AnthropicClient {
         }
 
         // Extract the answer by block type, never by position: a model that
-        // thinks by default (Claude Sonnet 5.5 does) may put `thinking` blocks
-        // before the `text` block.
+        // thinks without being asked (`DEFAULT_MODEL` always does) may put
+        // `thinking` blocks before the `text` block.
         let text = resp_json["content"]
             .as_array()
             .and_then(|blocks| blocks.iter().find(|block| block["type"] == "text"))
@@ -738,7 +740,7 @@ mod tests {
         let client = AnthropicClient::new("test-key".to_string(), None).unwrap();
         let body = client.build_request_body("Hello world");
 
-        assert_eq!(body["model"], "claude-sonnet-5-5");
+        assert_eq!(body["model"], "claude-sonnet-5-6");
         assert_eq!(body["max_tokens"], 16_000);
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "Hello world");
@@ -807,7 +809,7 @@ mod tests {
     fn test_anthropic_client_with_oauth() {
         let client = AnthropicClient::with_oauth("sk-ant-oat01-test".to_string(), None).unwrap();
         assert!(client.is_oauth());
-        assert_eq!(client.model_name(), "claude-sonnet-5-5");
+        assert_eq!(client.model_name(), "claude-sonnet-5-6");
     }
 
     #[test]
@@ -848,7 +850,7 @@ mod tests {
             .expect("credentials are set")
             .expect("an Anthropic client");
         assert!(client.is_oauth(), "the OAuth token wins over the API key");
-        assert_eq!(client.model_name(), "claude-sonnet-5-5");
+        assert_eq!(client.model_name(), "claude-sonnet-5-6");
 
         std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
         std::env::remove_var("ANTHROPIC_API_KEY");
@@ -864,7 +866,7 @@ mod tests {
             .expect("credentials are set")
             .expect("an Anthropic client");
         assert!(!client.is_oauth(), "no OAuth token: the API key is used");
-        assert_eq!(client.model_name(), "claude-sonnet-5-5");
+        assert_eq!(client.model_name(), "claude-sonnet-5-6");
 
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
