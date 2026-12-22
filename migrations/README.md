@@ -3501,7 +3501,8 @@ restart.
   `epigraph_admin_deprecate_workflow_row(uuid, uuid, uuid, jsonb)` (111's shape) re-checks
   the session principal's live `claims:admin` grant through the token's client, refuses an
   elevated session, sets `truth_value = 0.05` and nothing else, and writes the
-  `workflows.admin_write` audit row itself; the MCP `deprecate_workflow` admin arm calls it.
+  `workflows.admin_write` audit row itself. No request path calls it since operator ruling
+  99bf36ee: a workflow retirement has no admin arm.
   NOT backed by the database: the entry points' submitter, operator and delegate arms for a
   caller that does not write the row's owner group; such a caller's `truth_value` UPDATE
   matches no row, so both `deprecate_workflow` entry points (MCP hierarchical and flat, REST

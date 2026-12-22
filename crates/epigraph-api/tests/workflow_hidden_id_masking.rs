@@ -872,8 +872,10 @@ async fn delete_admin_rows(pool: &PgPool) -> Vec<(Option<Uuid>, Value)> {
 ///   nothing, are refused exactly as for an unknown name, naming
 ///   nothing hidden, with the step untouched.
 /// * A live `claims:admin` holder OUTSIDE the group is refused the same way,
-///   with nothing written and no `workflows.admin_write` row: a retirement has
-///   no admin arm (operator ruling 99bf36ee).
+///   with nothing written and no `workflows.admin_write` row. It cannot read
+///   the workflow, so this pins the masking, not the absence of an admin arm
+///   (operator ruling 99bf36ee), which `workflow_deprecate_owner_group_admin`
+///   pins over workflows the admin can read.
 /// * The member (the submitter) is admitted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_step_over_a_hidden_workflow_is_masked_and_admits_only_writers_of_its_group(

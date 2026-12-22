@@ -382,10 +382,15 @@ provenance and grants nothing. On every transport the workflow's OWNER GROUP
 controls it: a live writer (or admin) of that group may later add steps or
 add a generation, and only a live ADMIN of it may delete a step or deprecate
 it, whoever submitted it. Being the submitter, its operator or an agent
-acting for either grants nothing. Over HTTP a `claims:admin` token whose
-client record still grants it `claims:admin` also passes: the audited admin
-path, recorded as a `workflows.admin_write` security event naming the admin;
-`claims:admin` in the token alone is refused.
+acting for either grants nothing.
+
+Adding steps or a generation (never a retirement) has one more arm: over HTTP
+a `claims:admin` token whose client record still grants it `claims:admin`
+also passes. That is the audited admin path, recorded as a
+`workflows.admin_write` security event naming the admin; `claims:admin` in the
+token alone is refused. Deleting a step and deprecating the workflow are
+retirements and have no admin path on any transport (operator ruling
+99bf36ee).
 
 - A re-ingest never changes the recorded submitter. A re-ingest of a
   workflow you cannot read (a group plan outside your groups) returns no
@@ -1482,9 +1487,10 @@ naming it.
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included. Its workflow authority rules (the
-submitter, operator and delegate arms) are superseded by ownership P1: the
-workflow's owner group controls it ("Submitter and authority" under
-ingest_workflow).
+submitter, operator and delegate arms, and the claims:admin arm over deleting
+steps) are superseded by ownership P1 and operator ruling 99bf36ee: the
+workflow's owner group controls it, and only its live ADMIN takes a step out
+("Submitter and authority" under ingest_workflow).
 
 Store a new workflow with ordered steps and prerequisites. Returns a
 workflow_id from the hierarchical `workflows` table — NOT a claim id, so
@@ -2223,7 +2229,8 @@ refused with nothing written.
 that owns it (`not_owner` when the caller reads the edge but does not write
 its group; "not found" when it cannot read it). The older text below says the
 patch also asks for ownership of the edge's source claim, or `claims:admin`;
-no such check runs, and the served description no longer says it.
+the edge-owner rule (migrations 117 and 120) replaced that check, and the
+served description no longer says it.
 
 An `executes` edge from a workflow is the plan's, not the edge owner's, because
 rewriting or withdrawing it changes the plan's membership. The same rule covers
