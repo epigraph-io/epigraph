@@ -5440,8 +5440,8 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "workflow.rs",
         "set_portability",
-        "UPDATE `workflows` SET `metadata` (its portability key only) by primary key (backlog \
-         893cb6d6), for `set_workflow_portability` (MCP) on the act's own caller-stamped \
+        "UPDATE `workflows` SET `metadata` (its portability marker and plan-digest keys only) by \
+         primary key (backlog 893cb6d6), for `set_workflow_portability` (MCP) on the act's own caller-stamped \
          transaction, after the tool's workflow-authority gate. A write, so the control is 183's \
          `workflows_update` and 237's owner-scoped `workflows_update_owner` against the \
          connection's GUCs; `rows_affected` tells the caller a refused set, which it refuses. No \

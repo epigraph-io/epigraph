@@ -438,13 +438,16 @@ pub async fn list_workflows(
 /// 893cb6d6), on one transaction stamped with the caller.
 ///
 /// Settable by the OWNING TEAM: the caller must pass the workflow authority
-/// gate every workflow write passes (`require_workflow_authority`), and the
-/// UPDATE is owner-scoped (237's `workflows_update_owner`), so it lands only
-/// for a writer of the row's owner group. A caller the gate admits on another
-/// arm (the submitter, its operator or delegate, the admin) who does not write
-/// that group matches no row and is refused with nothing written, rather than
-/// told a marker was stored. The value it replaces is read under the row lock
-/// after the gate (also owner-scoped), so the audit row's
+/// gate every workflow write passes (`require_workflow_authority`) AND write
+/// the row's owner group now: a live writer or admin membership of it plus the
+/// transaction's own stamp (`epigraph_ingest_executor::caller_writes_group_now`,
+/// never a fact about the login). A caller the gate admits on another arm (the
+/// submitter, its operator or delegate, the admin) who does not write that
+/// group is refused with nothing written, rather than told a marker was stored.
+/// The locking read and the UPDATE are owner-scoped as well (237's
+/// `workflows_update_owner`), which a row-security-exempt login skips; the
+/// explicit check is the one that holds on every login. The value it replaces
+/// is read under the row lock after the gate, so the audit row's
 /// `portability_before` is the value this UPDATE replaced.
 ///
 /// A marker is stored with the `wfd1` digest of the frozen plan it marks, as
@@ -509,6 +512,18 @@ pub async fn set_workflow_portability(
         .await
         .map_err(internal_error)?
         .ok_or_else(not_owner)?;
+    // The owning-team rule itself, asked of the locked row's owner group: the
+    // row policy above is skipped by a login exempt from row security.
+    let (_, owner_group) = epigraph_db::WorkflowRepository::tenancy_of(&mut *tx, workflow_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_owner)?;
+    if !epigraph_ingest_executor::caller_writes_group_now(&mut tx, caller.agent_id(), owner_group)
+        .await
+        .map_err(internal_error)?
+    {
+        return Err(not_owner());
+    }
     let digest = match marker.as_ref() {
         None => None,
         Some(_) => Some(
