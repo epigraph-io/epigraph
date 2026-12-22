@@ -117,8 +117,12 @@
 //! WHOLE row (`to_jsonb`). That file is the review. An `--apply` takes it back
 //! as `--reviewed`, with `--ruling`, `--reason` and `--operator`, and:
 //!
-//! 1. in one `REPEATABLE READ` transaction, under an advisory lock, on a
-//!    session that bypasses row security (refused otherwise: `edges` and
+//! 1. in one `REPEATABLE READ` transaction, first locks `edges` in `SHARE`
+//!    mode when a selected class deletes (any but D2), before its snapshot: a
+//!    writer whose edge lost its slot to a factor about to be deleted either
+//!    commits first and is seen, or waits. EVERY edge write waits until the
+//!    apply ends, so run it in a quiet hour. Then, under an advisory lock, on
+//!    a session that bypasses row security (refused otherwise: `edges` and
 //!    `claims` are row-secured, and a hidden edge would look dangling), locks
 //!    the reviewed ids `FOR UPDATE` and re-classifies;
 //! 2. refuses, before writing anything, unless the live selection equals the
@@ -1029,6 +1033,16 @@ pub async fn run(
         .execute(&mut *tx)
         .await
         .with_context(|| format!("setting {name} to {value:?}"))?;
+    }
+    if opts.apply && opts.classes.iter().any(|c| !c.rekeys()) {
+        // Before the first SELECT, which takes the snapshot: an edge written
+        // by a transaction still open would be in no count, its trigger
+        // having minted nothing while the row to delete holds its slot. This
+        // waits for such writers, then keeps new ones out until the commit.
+        sqlx::query("LOCK TABLE public.edges IN SHARE MODE")
+            .execute(&mut *tx)
+            .await
+            .context("locking edges against concurrent writes; nothing was written")?;
     }
     require_bypass(&mut tx).await?;
     if let Some(r) = &reviewed {

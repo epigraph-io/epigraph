@@ -1333,3 +1333,118 @@ async fn factor_audit_stops_at_its_timeouts(pool: PgPool) {
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &fx.role).await;
 }
+
+/// Review of #1422, finding 3: an edge whose transaction is still open when a
+/// class D apply starts minted nothing, because the factor to delete holds its
+/// slot. The apply waits for that writer (here: past its lock timeout, and
+/// writes nothing); once the edge is committed, the factor is that edge's only
+/// coupling and the review no longer holds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_does_not_strand_an_edge_being_written(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let a = fixture::seed_public_claim(&pool, author, "a racing claim").await;
+    let b = fixture::seed_public_claim(&pool, author, "another racing claim").await;
+    let old = edge(&pool, a, b, "corroborates", "{}").await;
+    retract(&pool, old).await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&dsn, operator, "D", &dry, None);
+    assert!(r.stdout.contains("SELECTED-FACTORS\t1\n"), "{}", r.show());
+
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'corroborates')",
+    )
+    .bind(b)
+    .bind(a)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let out = dir.join("apply.jsonl");
+    let bound = ["--lock-timeout", "300ms"];
+    let r = audit_with(&dsn, operator, "D", &out, Some(&dry), &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking edges") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    writer.commit().await.unwrap();
+    let r = audit(&dsn, operator, "D", &out, Some(&dry));
+    assert!(
+        r.code == 1 && r.stderr.contains("1 missing") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+/// The other order: a writer that starts while an apply is waiting for
+/// `edges` is not in the apply's snapshot unless the lock comes before it. The
+/// apply blocks on an open writer, which then commits; the apply must see that
+/// edge and refuse, not delete the factor.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_sees_the_writer_it_waited_for(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let a = fixture::seed_public_claim(&pool, author, "a waited claim").await;
+    let b = fixture::seed_public_claim(&pool, author, "another waited claim").await;
+    let old = edge(&pool, a, b, "corroborates", "{}").await;
+    retract(&pool, old).await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    assert_eq!(audit(&dsn, operator, "D", &dry, None).code, 0);
+
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'corroborates')",
+    )
+    .bind(b)
+    .bind(a)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let out = dir.join("apply.jsonl");
+    let apply = {
+        let (dsn, dry, out) = (dsn.clone(), dry.clone(), out.clone());
+        std::thread::spawn(move || {
+            let bound = ["--lock-timeout", "60s"];
+            audit_with(&dsn, operator, "D", &out, Some(&dry), &bound)
+        })
+    };
+    let mut waiting = false;
+    for _ in 0..300 {
+        waiting = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND mode = 'ShareLock' \
+                              AND relation = 'public.edges'::regclass \
+                              AND database = (SELECT oid FROM pg_database \
+                                               WHERE datname = current_database()))",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    writer.commit().await.unwrap();
+    let r = apply.join().expect("the apply's thread");
+    assert!(waiting, "PREMISE: the apply waited: {}", r.show());
+    assert!(
+        r.code == 1 && r.stderr.contains("1 missing") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
