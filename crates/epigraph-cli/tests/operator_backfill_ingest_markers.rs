@@ -1887,19 +1887,29 @@ async fn the_legacy_principal_is_registered_once(pool: PgPool) {
 /// database without the marker migrations (198, 199, 208) and with no
 /// `legacy-ingest` principal. It must still report the census, say what is
 /// missing, and refuse `--apply` with nothing written.
+///
+/// The admin-borrow migration is left out with them: it extends the role CHECK
+/// 208 states and refuses to apply where 208 has not, so no database holds it
+/// without 208. It is matched by name because its number is not final.
 #[sqlx::test(migrations = false)]
 async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool) {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
     let dir = std::env::temp_dir().join(format!("backfill-premarker-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("dir");
+    let mut needs_208 = 0;
     for e in std::fs::read_dir(&src).expect("migrations") {
         let p = e.expect("entry").path();
         let n = p.file_name().expect("name").to_string_lossy().to_string();
         if !n.ends_with(".sql") || ["198_", "199_", "208_"].iter().any(|v| n.starts_with(v)) {
             continue;
         }
+        if n.ends_with("_admin_borrow_recorded_arm.sql") {
+            needs_208 += 1;
+            continue;
+        }
         std::fs::copy(&p, dir.join(&n)).expect("copy");
     }
+    assert_eq!(needs_208, 1, "the migration that extends 208's role CHECK");
     let mut m = sqlx::migrate::Migrator::new(dir.as_path())
         .await
         .expect("migrator");
@@ -1912,7 +1922,7 @@ async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool
             .expect("migration connection");
     m.run(&mut conn)
         .await
-        .expect("every migration but 198, 199, 208");
+        .expect("every migration but 198, 199, 208 and the one that extends 208");
     sqlx::Connection::close(conn).await.expect("close");
     let present: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version IN (198, 199, 208)")
