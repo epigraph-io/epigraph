@@ -93,6 +93,20 @@ ignore = [
                          #   or an ES* algorithm in production re-opens this
                          #   entry. Revisit when a jsonwebtoken release
                          #   moves to elliptic-curve 0.14 (a minor could).
+    "RUSTSEC-2026-0620", # curve25519-dalek 4.1.3: wrong scalar multiplication
+                         #   in the AVX-512 backend; fixed only in 5.1.0.
+                         #   2026-12-22 operator ruling: accepted, with a
+                         #   stable toolchain pin. NEVER COMPILED: 4.0.0 to
+                         #   4.1.3 builds that backend only on a nightly
+                         #   compiler, and rust-toolchain.toml pins `stable`.
+                         #   `cargo audit` cannot see the toolchain, so the
+                         #   blocking ratchet is
+                         #   crates/epigraph-auth/tests/stable_toolchain_pin.rs
+                         #   (the pin, and no locked release that is exposed on
+                         #   stable). Re-opens if a deployed binary is built
+                         #   with nightly. The upgrade also needs
+                         #   ed25519-dalek 3, x25519-dalek 3 and jsonwebtoken
+                         #   12: docs/audits/curve25519-dalek-5.md.
 
     # ── FIXED, not suppressed (issue #287) ──────────────────────────────────
     # RUSTSEC-2024-0363 (sqlx 0.7.4 binary-protocol cast),
@@ -160,13 +174,6 @@ ignore = [
     # feature turns on in every server binary. The floor is a blocking ratchet
     # in crates/epigraph-auth/tests/dependency_security_floor.rs. They were
     # never suppressed; do not add them.
-    #
-    # ── OPEN, not suppressed: needs an operator decision ────────────────────
-    # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3, wrong scalar multiplication in
-    # the AVX-512 backend; fixed only in 5.1.0). Not reachable from a stable
-    # toolchain: 4.1.3 compiles that backend only on nightly. The upgrade also
-    # needs ed25519-dalek 3, x25519-dalek 3 and jsonwebtoken 12. Exposure,
-    # options and recommendation: docs/audits/curve25519-dalek-5.md.
 ]
 
 # ── GitHub advisories with no RustSec ID (Dependabot only) ─────────────────

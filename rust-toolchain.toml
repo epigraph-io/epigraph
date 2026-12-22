@@ -1,0 +1,10 @@
+# The toolchain rustup uses for every cargo command in this checkout, whatever
+# the host's default is. `stable` is what CI builds and lints with; the build
+# floor is `rust-version` in Cargo.toml.
+#
+# Never a nightly: a nightly compiler builds curve25519-dalek 4.1.3's AVX-512
+# backend (RUSTSEC-2026-0620), and `.cargo/audit.toml` ignores that advisory on
+# the condition that this pin holds.
+# crates/epigraph-auth/tests/stable_toolchain_pin.rs enforces it.
+[toolchain]
+channel = "stable"

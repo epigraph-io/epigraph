@@ -1,9 +1,9 @@
 # Audit: curve25519-dalek 4 and RUSTSEC-2026-0620 (AVX-512 backend)
 
 **Status:** point-in-time audit, written 2026-12-22: exposure, options and a
-recommendation. The decision is the operator's and is not made here:
-`cargo audit` keeps reporting the advisory until one of the options in
-section 4 is taken.
+recommendation. Decided the same day (operator ruling): option 1 of section 4,
+accept with an ignore entry and a stable toolchain pin. The upgrade (option 2)
+is not done.
 
 ## 1. The advisory
 
@@ -38,10 +38,12 @@ What this repository builds with:
 - every CI workflow uses `stable` or the declared MSRV (1.88);
 - no file in the repository names a nightly toolchain or sets
   `curve25519_dalek_backend`, `target-cpu` or `target-feature`;
-- `docs/deploy.md` builds release binaries with whatever `cargo` the host has,
-  and there is no `rust-toolchain.toml`. **A host whose default toolchain is
-  nightly, on an AVX-512 IFMA CPU, would run the affected code.** That is the
-  one condition an operator has to check (`rustc --version` on the build host).
+- `docs/deploy.md` builds release binaries on the host. Before this audit no
+  `rust-toolchain.toml` existed, so **a host whose default toolchain was
+  nightly, on an AVX-512 IFMA CPU, would have run the affected code.** The pin
+  closes that for a rustup-managed `cargo`. `cargo +nightly`, `RUSTUP_TOOLCHAIN`
+  and a `cargo` that rustup does not manage still bypass it, so check
+  `rustc --version` in the checkout on the build host.
 
 ## 3. The upgrade: possible, not straightforward
 
@@ -86,9 +88,10 @@ The same change would remove crypto-bigint 0.5 (RUSTSEC-2026-0387, ignored in
 
 1. **Accept for now, with an ignore entry** in `.cargo/audit.toml` that states
    the condition in section 2, as RUSTSEC-2026-0459 and -0387 are handled. The
-   audit job goes green. Pair it with a stable `rust-toolchain.toml` (or a check
-   in the deploy runbook), because `cargo audit` cannot see the toolchain and
-   would no longer warn.
+   audit job goes green. Pair it with a stable `rust-toolchain.toml`, because
+   `cargo audit` cannot see the toolchain and would no longer warn. **Taken:**
+   `crates/epigraph-auth/tests/stable_toolchain_pin.rs` blocks a merge that
+   drops the pin or locks a release exposed on stable (5.0.0 is one).
 2. **Upgrade** the four crates in one reviewed change, with the vectors above.
    Clears this advisory and -0387, and most of RUSTSEC-2023-0071.
 3. **Force the serial backend** (`--cfg curve25519_dalek_backend="serial"`).
