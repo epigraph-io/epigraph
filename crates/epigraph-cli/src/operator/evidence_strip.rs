@@ -97,6 +97,14 @@
 //! then reads the licences it acts on: one recorded before that is honoured,
 //! and one being recorded is waited for.
 //!
+//! PAUSE INGEST AND LICENCE WORK for the apply. An `asserts` edge or a paper
+//! row still being written holds no lock a batch could wait on, and a table
+//! lock would deadlock with the acts that take evidence rows before papers and
+//! edges, as a batch does. So a batch that has its row locks looks for another
+//! session with an open write on `papers` or `edges` and, on finding one,
+//! rolls back and stops the run (exit 2). A write that begins later is
+//! ordered after the batch.
+//!
 //! The manifest holds ids, hashes and signatures only, never a title or a
 //! passage.
 //!
@@ -1426,6 +1434,7 @@ async fn batch_from(
     ] {
         sqlx::query(sql).bind(ids).execute(&mut *tx).await?;
     }
+    refuse_open_writers(&mut tx).await?;
     let papers = read_papers(&mut tx).await?;
     let locked: Vec<EvidenceRow> = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM public.evidence ev WHERE ev.id = ANY($1) ORDER BY ev.id"
@@ -1502,6 +1511,30 @@ async fn batch_from(
     tx.commit().await?;
     done.stripped = n;
     Ok(Some(done))
+}
+
+/// Refuse while another session has an open write on the tables a licence is
+/// read from: what it has written is invisible here, and may be the paper or
+/// the `asserts` edge that keeps a passage. Takes no lock itself.
+async fn refuse_open_writers(conn: &mut PgConnection) -> anyhow::Result<()> {
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT l.virtualtransaction) FROM pg_catalog.pg_locks l \
+          WHERE l.locktype = 'relation' AND l.granted \
+            AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d \
+                               WHERE d.datname = current_database()) \
+            AND l.relation IN ('public.papers'::regclass, 'public.edges'::regclass) \
+            AND l.mode IN ('RowExclusiveLock', 'ShareRowExclusiveLock', 'ExclusiveLock') \
+            AND l.pid IS DISTINCT FROM pg_backend_pid()",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if open > 0 {
+        bail!(
+            "{open} other session(s) have an open write on papers or edges, which may license a \
+             row of this batch; pause ingest and licence work, then start again from a dry run"
+        );
+    }
+    Ok(())
 }
 
 fn strips(verdicts: Vec<Verdict>) -> Vec<Strip> {

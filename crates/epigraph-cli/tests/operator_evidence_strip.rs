@@ -1344,3 +1344,41 @@ async fn a_text_the_dry_run_did_not_show_is_kept(pool: PgPool) {
         stale.show()
     );
 }
+
+/// An ingest that has written a licensed paper asserting the claim, and not
+/// committed, is invisible to the licence check: the batch must not go on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_open_write_on_the_papers_or_edges_stops_the_run(pool: PgPool) {
+    let dir = scratch();
+    let work = "urn:epigraph:doc:split-w-0011223344556677";
+    let (server, _, key_file) = signer(&pool, &dir, 70).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 71).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-open-write").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: open write").await;
+    paper(&pool, work, "Work", Some("CC-BY-NC-4.0"), None).await;
+    paper(&pool, OPEN, "Open", Some("CC0"), None).await;
+    asserts(&pool, claim, work).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("W", "unknown");
+    let id = old_row(&pool, claim, (cli, &cli_key), "unknown", "level_3", &body).await;
+    guard(&pool, "ENABLE").await;
+    let (manifest, server) = (dir.join("open.jsonl"), server.to_string());
+    let mut args = vec!["strip-evidence-passages", "--apply", "--expect-count", "1"];
+    args.extend(["--manifest-out", s(&manifest), "--reason", "test"]);
+    args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+    let before = whole(&pool, id).await;
+
+    let mut ingest = pool.begin().await.unwrap();
+    asserts(&mut *ingest, claim, OPEN).await;
+    let run = apply_op(&pool, &args).await;
+    assert_eq!(run.code, 2, "{}", run.show());
+    assert!(
+        run.stdout.contains("1 other session(s) have an open write"),
+        "{}",
+        run.show()
+    );
+    assert_eq!(whole(&pool, id).await, before);
+    ingest.commit().await.unwrap();
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
+}

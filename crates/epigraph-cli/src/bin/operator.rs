@@ -1576,6 +1576,8 @@ enum Command {
     /// needs --expect-count (its `to_strip`), --confirm-strip (its digest of
     /// the rows), --manifest-out (ids, hashes and the replaced signatures
     /// only), --reason, --signing-key-file and --signer. A bare `Page <n>` body is taken only from a --bare-signer.
+    /// Pause ingest and licence work first: a batch stops the run (exit 2)
+    /// while another session has an open write on papers or edges.
     /// NOT REVERSIBLE from the graph: the text is read from the source again.
     /// Claims and figure rows are never touched.
     StripEvidencePassages {
