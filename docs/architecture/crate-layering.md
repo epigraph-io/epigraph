@@ -14,6 +14,9 @@ CLI. They are peers over one transport-neutral service crate:
   another**;
 - `epigraph-service` never depends on a front end.
 
+Exception: the Atlas feature crates of section 2 hold computation that the API
+and the CLI both use, outside `epigraph-service` (backlog f5b980b5).
+
 This is the option the operator chose for two backlog findings, which have one
 ruling: 6ffcb138 (one surface-ownership rule, so that MCP and HTTP share one
 implementation and one authorization model) and 93e01896 (no
