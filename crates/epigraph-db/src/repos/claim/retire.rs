@@ -903,6 +903,11 @@ fn live_duplicate_on_destination_sql(
 /// `experiment_result`) on the retired claim, in either direction: the
 /// execution ran against that version (backlog 4cca5b35).
 ///
+/// A supersession of a workflow STEP also leaves on it, in either direction,
+/// the execution records stored as claims: every edge whose other endpoint is
+/// a claim labelled with one of [`EXECUTION_RECORD_CLAIM_LABELS`], and every
+/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`] edge.
+///
 /// Neither direction moves an edge onto the replacement when a live edge
 /// there already states the same `(source, target, relationship)` fact to
 /// every reader of the moved edge ([`live_duplicate_on_destination_sql`],
@@ -1006,6 +1011,31 @@ async fn migrate_superseded_edges(
         .map(|s| (*s).to_string())
         .collect();
 
+    // Execution records stored as claims stay on the STEP they ran (see
+    // `EXECUTION_RECORD_CLAIM_LABELS`). Read before the re-points below, which
+    // can move the `executes` edge that marks the step.
+    let is_step: bool = sqlx::query_scalar(
+        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read classifies the retired claim for the edge migration that follows.
+        SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1 AND step_lineage_id IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM edges
+                        WHERE source_type = 'workflow' AND target_type = 'claim'
+                          AND relationship = 'executes'
+                          AND (target_id = $1 OR target_id = ANY($2)))"#,
+    )
+    .bind(old_uuid)
+    .bind(chain)
+    .fetch_one(&mut *conn)
+    .await?;
+    let step_only = |set: &[&str]| -> Vec<String> {
+        if is_step {
+            set.iter().map(|s| (*s).to_string()).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let record_labels = step_only(EXECUTION_RECORD_CLAIM_LABELS);
+    let record_relationships = step_only(STEP_EXECUTION_RECORD_RELATIONSHIPS);
+
     // Migrate incoming edges: redirect edges pointing TO old claim to point
     // to new claim. `NOT (source_type = 'claim' AND source_id = ANY($10))` is
     // mark_duplicate's self-loop guard, carried over so the two replacement
@@ -1032,6 +1062,10 @@ async fn migrate_superseded_edges(
            AND NOT (relationship = 'same_as' AND properties ? 'dedup') \
            AND NOT (properties ? $8 OR labels @> ARRAY[$9]::text[]) \
            AND NOT (source_type = ANY($11)) \
+           AND NOT (relationship = ANY($15)) \
+           AND NOT (source_type = 'claim' \
+                    AND EXISTS (SELECT 1 FROM claims r \
+                                 WHERE r.id = edges.source_id AND r.labels && $14)) \
            AND NOT {} \
          RETURNING id",
         live_duplicate_on_destination_sql("source_id", true, "$12", "$13"),
@@ -1050,6 +1084,8 @@ async fn migrate_superseded_edges(
         .bind(&execution_records)
         .bind(&folded)
         .bind(&symmetric)
+        .bind(&record_labels)
+        .bind(&record_relationships)
         .fetch_all(&mut *conn)
         .await?;
 
@@ -1064,6 +1100,10 @@ async fn migrate_superseded_edges(
            AND NOT (target_type = 'claim' AND target_id = ANY($5)) \
            AND NOT (relationship = 'same_as' AND properties ? 'dedup') \
            AND NOT (target_type = ANY($6)) \
+           AND NOT (relationship = ANY($10)) \
+           AND NOT (target_type = 'claim' \
+                    AND EXISTS (SELECT 1 FROM claims r \
+                                 WHERE r.id = edges.target_id AND r.labels && $9)) \
            AND NOT {} \
          RETURNING id",
         live_duplicate_on_destination_sql("target_id", false, "$7", "$8"),
@@ -1077,6 +1117,8 @@ async fn migrate_superseded_edges(
         .bind(&execution_records)
         .bind(&folded)
         .bind(&symmetric)
+        .bind(&record_labels)
+        .bind(&record_relationships)
         .fetch_all(&mut *conn)
         .await?;
 

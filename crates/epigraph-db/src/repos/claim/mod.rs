@@ -1736,10 +1736,30 @@ pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
 /// set is closed: `task`, `event`, `experiment` and `analysis` nodes are
 /// plans, announcements or interpretations, not records of one execution, and
 /// keep moving with the head until a decision names them. An execution record
-/// stored as a CLAIM (an actual, an observation) carries no row marker this
-/// rule can read; it is not covered here.
+/// stored as a CLAIM (an actual, an observation) is told by its label, and
+/// only on a workflow step: see [`EXECUTION_RECORD_CLAIM_LABELS`].
 pub(crate) const EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] =
     &["activity", "span", "experiment_result"];
+
+/// Labels that mark a CLAIM as the record of one execution: what was actually
+/// done (`actual`) and what was seen (`observation`). When the retired claim is
+/// a workflow STEP, [`migrate_superseded_edges`] leaves every edge between it
+/// and a claim carrying one of these labels on the retired step, in either
+/// direction and whatever the relationship (backlog 4cca5b35).
+///
+/// The rule is limited to steps, unlike [`EXECUTION_RECORD_ENDPOINT_TYPES`]:
+/// an observation also supports ordinary claims, and that support follows a
+/// restated hypothesis. A step is a claim with a `step_lineage_id`, or one a
+/// workflow `executes` (tested on the retired claim and its replacements,
+/// because a plain supersede moves that edge and a replay must classify the
+/// pair the same way). Superseding the record claim itself is not covered: its
+/// edges follow its revision, still pointing at the step that ran.
+pub(crate) const EXECUTION_RECORD_CLAIM_LABELS: &[&str] = &["actual", "observation"];
+
+/// Relationships that state how an execution differed from the step it ran.
+/// Left on a retired workflow step in either direction, whatever the other
+/// endpoint; the same step test as [`EXECUTION_RECORD_CLAIM_LABELS`].
+pub(crate) const STEP_EXECUTION_RECORD_RELATIONSHIPS: &[&str] = &["deviates_from"];
 
 /// Relationships every replacement of a NON-PUBLIC claim leaves on the retired
 /// claim, in either direction: a supersession ([`migrate_superseded_edges`]),
