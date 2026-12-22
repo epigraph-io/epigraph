@@ -21,10 +21,9 @@
 //!
 //! This is the ONE place outside the service and MCP crates that builds a
 //! [`Ctx`]; `epigraph-mcp/tests/write_identity_ratchet.rs` holds it to that.
-//! `write_identity` answers the context's own agent when it is given no token,
-//! which here would author as the signer, so a handler must pass
-//! `Some(&auth)`: both take it from the scope extractor, which has already
-//! refused a request with none.
+//! A handler passes `Some(&auth)`, which it takes from the scope extractor (a
+//! request with no token is already refused there). One that passed none would
+//! be refused too: the context only attests, so it never authors as itself.
 
 // UNSCOPED-POOL-EXEMPT: The bootstrap of the author's stamp, circular as in `middleware/bearer.rs`.
 // The pool handed to the `Ctx` resolves the author's viewer, and the owner group with its team write

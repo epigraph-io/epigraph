@@ -138,6 +138,10 @@ pub struct Ctx {
     /// Written only on success, so a failed resolution is retried on the next
     /// call. Shared by every clone.
     agent_db_id: Arc<Mutex<Option<uuid::Uuid>>>,
+    /// This process only ATTESTS ([`Self::for_attesting_signer`]): its own
+    /// agent signs and is never an author, so every path that would author as
+    /// it is refused ([`Self::refuse_own_authorship`]).
+    attests_only: bool,
 }
 
 impl Ctx {
@@ -160,6 +164,7 @@ impl Ctx {
             identity_public_key: None,
             llm_identity,
             agent_db_id: Arc::new(Mutex::new(None)),
+            attests_only: false,
         }
     }
 
@@ -175,10 +180,10 @@ impl Ctx {
     /// key it would find no agent and create one, which would then sign under
     /// the wrong id.
     ///
-    /// `Self::write_identity(None, ..)` on this context names the SIGNER, so a
-    /// caller of this constructor must always pass the request's token. The
-    /// one caller outside this crate is pinned by the MCP crate's
-    /// `tests/write_identity_ratchet.rs`.
+    /// [`Self::write_identity`] with no token, and
+    /// [`Self::admin_borrowed_server_identity`], are refused on this context:
+    /// both would answer the SIGNER. The one caller outside this crate is
+    /// pinned by the MCP crate's `tests/write_identity_ratchet.rs`.
     #[must_use]
     pub fn for_attesting_signer(
         pool: PgPool,
@@ -188,7 +193,21 @@ impl Ctx {
     ) -> Self {
         let mut ctx = Self::new(pool, signer, None).with_scoped_pool(scoped);
         ctx.agent_db_id = Arc::new(Mutex::new(Some(signer_id)));
+        ctx.attests_only = true;
         ctx
+    }
+
+    /// Refuse a write that would be authored by this process's own agent when
+    /// that agent only attests ([`Self::for_attesting_signer`]).
+    fn refuse_own_authorship(&self) -> Result<(), ServiceError> {
+        if self.attests_only {
+            return Err(ServiceError::Denied(
+                "this server signs writes and authors none, so a write needs the caller's own \
+                 token; nothing was written"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Attach a [`epigraph_db::ScopedPool`]: the only way `self.scoped`
@@ -253,7 +272,8 @@ impl Ctx {
     ///   is named there, so there is no author to write as (batch HTTP-id,
     ///   backlog 1646c653).
     /// * `None` (stdio, and the operator CLIs that drive the tool functions
-    ///   directly): this server's own agent, exactly as before batch H-b.
+    ///   directly): this server's own agent, exactly as before batch H-b. A
+    ///   context that only attests ([`Self::for_attesting_signer`]) refuses.
     ///
     /// `viewer` is the request's own viewer, and over HTTP it MUST name the same
     /// principal: `request_viewer` resolved it from the same `auth`, so a
@@ -264,7 +284,8 @@ impl Ctx {
     ///
     /// # Errors
     ///
-    /// [`ServiceError::Denied`] for a token with no agent principal,
+    /// [`ServiceError::Denied`] for a token with no agent principal, or for no
+    /// token on a context that only attests,
     /// [`ServiceError::Internal`] when `viewer`'s principal is not the token's, and
     /// whatever [`Self::agent_id`] returns on stdio.
     pub async fn write_identity(
@@ -276,6 +297,7 @@ impl Ctx {
         // transport, before anything else: nothing below would see it.
         crate::write_identity::refuse_elevated(viewer)?;
         let Some(auth) = auth else {
+            self.refuse_own_authorship()?;
             return Ok(crate::write_identity::WriteIdentity::from_resolved(
                 self.agent_id().await?,
             ));
@@ -329,7 +351,8 @@ impl Ctx {
     ///
     /// # Errors
     ///
-    /// [`ServiceError::Denied`] when `auth` does not carry `claims:admin`,
+    /// [`ServiceError::Denied`] on a context that only attests
+    /// ([`Self::for_attesting_signer`]), when `auth` does not carry `claims:admin`,
     /// names no agent principal, or its client record grants no live
     /// `claims:admin` to that principal (`ADM02`); [`ServiceError::InternalLogged`]
     /// when the grant cannot be read; and whatever [`Self::agent_id`] returns.
@@ -338,6 +361,7 @@ impl Ctx {
         auth: &epigraph_auth::AuthContext,
         conn: &mut sqlx::PgConnection,
     ) -> Result<crate::write_identity::WriteIdentity, ServiceError> {
+        self.refuse_own_authorship()?;
         if !auth.has_scope("claims:admin") {
             return Err(ServiceError::Denied(
                 "only a claims:admin caller may act under this server's own agent's stamp; \

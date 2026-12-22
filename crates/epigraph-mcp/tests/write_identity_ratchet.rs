@@ -512,8 +512,8 @@ fn the_workspace_scan_matches_every_spelling_of_the_server_agent() {
 /// One reviewed exception, `epigraph-api`'s `mcp_write_host.rs`: the HTTP
 /// twins of the MCP write tools run the service crate's cores, which need a
 /// context. It is built in that file only, exactly once, through `Ctx::for_attesting_signer`, whose
-/// agent is the API's SIGNER; the author is always the request's token's
-/// (backlog fff61b9e). Every other needle still applies to that file.
+/// agent is the API's SIGNER; the author is always the request's token's, and
+/// that context refuses to author with no token (backlog fff61b9e). Every other needle still applies to that file.
 ///
 /// Verified load-bearing by planting: a call to
 /// `admin_borrowed_server_identity(` in an `epigraph-cli` source file fails
