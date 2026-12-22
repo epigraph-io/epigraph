@@ -47,6 +47,7 @@ pub mod claim_theme;
 pub mod claim_version;
 pub mod claim_visibility;
 pub mod claim_withdrawal;
+pub mod cluster_neighborhood;
 pub mod cluster_run;
 pub mod community;
 pub mod compound_valuation;
@@ -245,6 +246,7 @@ pub use claim_visibility::{
 pub use claim_withdrawal::{
     ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND,
 };
+pub use cluster_neighborhood::{ClusterNeighborhoodRepository, NewNeighborhood};
 pub use cluster_run::{
     BridgeEdgeRow, ClaimPlacement, ClusterRunRepository, ClusterRunRow, LouvainClaimNode,
     NewGraphCluster, ALGO_LOUVAIN_BRIDGE,
