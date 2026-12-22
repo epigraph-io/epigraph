@@ -228,11 +228,11 @@ const RESIDUAL_UNSTAMPED_WRITES: &[(&str, &str, usize, &str)] = &[
         "epigraph-service/ingest_walk.rs",
         "server.pool.begin",
         1,
-        "`begin_ingest_tx`'s PRIVILEGED arm: a plain transaction, taken ONLY when the server has \
-         no `ScopedPool` AND was built with `Ctx::on_a_privileged_pool(reason)`. Its \
+        "`begin_ingest_tx`'s PRIVILEGED arm: a transaction off the raw pool, taken ONLY when the \
+         server has no `ScopedPool` AND was built with `Ctx::on_a_privileged_pool(reason)`. Its \
          one caller is the operator `ingest-document` CLI, which runs on `MaintenancePool` \
-         (BYPASSRLS) where there is no tenancy context to stamp. A server on an ordinary pool \
-         with neither never reaches it — it gets `begin_author_stamped_tx`'s refusal.",
+         (BYPASSRLS); `stamp_privileged_ingest` then stamps its acting agent on it. A server on an \
+         ordinary pool with neither never reaches it — it gets `begin_author_stamped_tx`'s refusal.",
     ),
     // `tools/matching.rs` / `EdgeRepository::create_symmetric_if_absent` (1)
     // left in U012 WITHOUT being stamped: the matcher edge moved inside

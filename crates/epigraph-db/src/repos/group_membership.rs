@@ -906,9 +906,12 @@ impl GroupMembershipRepository {
     /// as `epigraph.principal_id` itself, transaction-locally
     /// (`set_config(..., true)`), and passes the stamped value to the definer.
     /// The definer's argument IS the `set_config` result, so the stamp is in
-    /// place before the call; and the statement is its own implicit
-    /// transaction on a pool connection, so the stamp ends with it. Against a
-    /// database below 236 the stamp changes nothing.
+    /// place before the call. On a pool, or on a connection outside a
+    /// transaction, the statement is its own implicit transaction, so the
+    /// stamp ends with it. **Inside a caller's transaction it does not**: it
+    /// lasts until that transaction or an enclosing savepoint rolls back, so
+    /// `Viewer::resolve_conn` tells such a caller to run it in a savepoint it
+    /// rolls back. Against a database below 236 the stamp changes nothing.
     ///
     /// The stamp is not an authority (any holder of the application DSN can
     /// set it); what 236 removes is the ambient answer for an agent the
@@ -916,9 +919,9 @@ impl GroupMembershipRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(pool))]
-    pub async fn list_live_for_agent(
-        pool: &PgPool,
+    #[instrument(skip(executor))]
+    pub async fn list_live_for_agent<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         agent_id: Uuid,
     ) -> Result<Vec<(Uuid, String)>, DbError> {
         let rows: Vec<(Uuid, String)> = sqlx::query_as(
@@ -928,7 +931,7 @@ impl GroupMembershipRepository {
               CROSS JOIN LATERAL public.epigraph_live_memberships(s.principal) m",
         )
         .bind(agent_id)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await?;
 
         Ok(rows)
@@ -942,7 +945,10 @@ impl GroupMembershipRepository {
     /// On a database without migration 234 (SQLSTATE 42883, the function does
     /// not exist) this answers EMPTY and logs once per call: it never adds
     /// authority it cannot verify, and it never breaks every read of a binary
-    /// deployed one step ahead of its migration.
+    /// deployed one step ahead of its migration. Inside a caller's transaction
+    /// that EMPTY answer leaves the transaction (or its innermost savepoint)
+    /// ABORTED: the caller must roll back to a savepoint before its next
+    /// statement, whatever this returned.
     ///
     /// # The statement stamps `agent_id` as its own principal (migration 346)
     ///
@@ -951,14 +957,15 @@ impl GroupMembershipRepository {
     /// runs inside `Viewer::resolve`, before any stamp exists, so it stamps
     /// `agent_id` for its one statement exactly as
     /// [`Self::list_live_for_agent`] does (`set_config(..., true)`, passed
-    /// to the definer as its argument, gone at the statement's end). Against
-    /// a database below 346 the stamp changes nothing. Callers pass the
-    /// principal they are resolving.
+    /// to the definer as its argument; gone at the statement's end outside a
+    /// transaction, and only at a rollback inside one). Against a database
+    /// below 346 the stamp changes nothing. Callers pass the principal they
+    /// are resolving.
     ///
     /// # Errors
     /// Returns `DbError` if the query fails for any other reason.
-    pub async fn list_operator_readable_teams(
-        pool: &PgPool,
+    pub async fn list_operator_readable_teams<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         agent_id: Uuid,
     ) -> Result<Vec<Uuid>, DbError> {
         let rows: Result<Vec<Uuid>, sqlx::Error> = sqlx::query_scalar(
@@ -969,7 +976,7 @@ impl GroupMembershipRepository {
               WHERE t.via = 'operator'",
         )
         .bind(agent_id)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await;
         match rows {
             Ok(v) => Ok(v),

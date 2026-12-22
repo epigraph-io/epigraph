@@ -7,9 +7,9 @@
 //! INSERT, then `evidence`, then `update_trace_id`. Two failures followed from
 //! that single fact.
 //!
-//! 1. **`42501`.** `apply_session_gucs` is private to `epigraph-db` with exactly
-//!    two callers, `ScopedPool::acquire_as` and `ScopedPool::begin_as`, so a
-//!    process holding only a `PgPool` cannot stamp a connection at all. Once the
+//! 1. **`42501`.** `apply_session_gucs` is private to `epigraph-db`, and this
+//!    server reaches it only through `ScopedPool`, so one built from a bare
+//!    `PgPool` stamped no connection at all. Once the
 //!    deployed DSN moved to `epigraph_app`, `epigraph_writable_groups` was `{}`
 //!    on every MCP connection and migration 077's strict `WITH CHECK` on
 //!    `reasoning_traces` refused the trace — on a connection where the claim had

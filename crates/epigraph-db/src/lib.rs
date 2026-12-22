@@ -98,9 +98,9 @@ pub use pool::{
     create_pool_with_options, maintenance_database_url, maintenance_verdict,
     probe_maintenance_privilege, probe_maintenance_privilege_conn,
     request_unit_maintenance_dsn_check, resolve_maintenance_url, stamp_borrow_actor,
-    MaintenanceConn, MaintenanceDsnSource, MaintenancePrivilege, MaintenanceSession,
-    MaintenanceVerdict, ScopedConn, ScopedPool, ScopedPoolOptions, ScopedRead, ScopedTx,
-    SessionGucMode, ACCESS_RECORDER_GUC, BORROW_ACTOR_GUC, MAINTENANCE_DATABASE_URL,
+    stamp_transaction_as, MaintenanceConn, MaintenanceDsnSource, MaintenancePrivilege,
+    MaintenanceSession, MaintenanceVerdict, ScopedConn, ScopedPool, ScopedPoolOptions, ScopedRead,
+    ScopedTx, SessionGucMode, ACCESS_RECORDER_GUC, BORROW_ACTOR_GUC, MAINTENANCE_DATABASE_URL,
     MAINTENANCE_SURFACE_NOT_SERVED, REQUEST_UNIT_HOLDS_MAINTENANCE_DSN,
 };
 pub use refusal_codes::{
