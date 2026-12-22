@@ -180,15 +180,6 @@ async fn every_gated_route_refuses_a_token_without_its_scope(pool: PgPool) {
             .await;
         w.assert_admitted(method, &uri, READ_WRITE, &empty).await;
     }
-    // `POST /api/v1/ingest/paper` downloads a paper into the server's work
-    // directory and runs host scripts, LLM extraction included: `claims:admin`.
-    for uri in ["/api/v1/ingest/paper", "/api/v1/ingest/paper-url"] {
-        w.assert_refused(Method::POST, uri, READ_ONLY, "claims:admin", &empty)
-            .await;
-        w.assert_refused(Method::POST, uri, READ_WRITE, "claims:admin", &empty)
-            .await;
-        w.assert_admitted(Method::POST, uri, ADMIN, &empty).await;
-    }
     // `POST /api/v1/analyze/unconstrained` writes nothing but spends the
     // server's LLM credential on the caller's prompt: `claims:admin`
     // (backlog f2973ec9). The refusal is a 403 from the extractor, so it holds

@@ -1479,7 +1479,6 @@ undocumented, not anonymous.
 |---|---|---|
 | `GET /api/v1/admin/stats` | `claims:admin` | **403**, not 401. Its `webhooks.webhook_count` field is the cross-tenant count of `webhook_subscriptions`, so the whole aggregate is admin-only. |
 | `GET /api/v1/claims/needing-embeddings` | `claims:admin`, and then a maintenance surface | **403** without the scope. With it, `501` MOVED naming `embed_backfill` (section 5). |
-| `POST /api/v1/ingest/paper`, `POST /api/v1/ingest/paper-url` | `claims:admin` | **403**. With the scope, a `source` that is not an arXiv id or arXiv DOI is **400** and an unknown body field (such as the removed `output_dir`) is **422**, before any file is written. |
 | `POST /api/v1/analyze/unconstrained` | `claims:admin` | **403**, checked before the body is parsed, so no provider call is made. |
 | `POST /api/v1/groups`, `POST /api/v1/communities` | `groups:write` | 403 |
 | `POST`/`DELETE /api/v1/groups/:id/members`, `POST /api/v1/communities/:id/members` | `groups:admin` **and** live membership | 403 |
@@ -1549,6 +1548,17 @@ re-run safe), or use the MCP `batch_submit_claims` tool.
 
 The route is no longer mounted (404), and migration 394 drops the
 `edges_staging` table it read. Write an edge through `POST /api/v1/edges`.
+
+### `POST /api/v1/ingest/paper` and `POST /api/v1/ingest/paper-url` (removed)
+
+Neither route is mounted any more: a POST to either answers 404 (backlog
+43dcc20e). They took an arXiv id, downloaded the PDF and ran Python extraction
+scripts on the API host. The server no longer downloads or extracts a paper.
+Fetch the text and extract it on the client, then submit the
+`DocumentExtraction` with the MCP `ingest_document_inline` tool, or with
+`ingest_document` when the JSON is a file the MCP server can read.
+`GET /api/v1/ingest/already-ingested` and
+`POST /api/v1/ingest/structure-source` are separate routes and stay.
 
 ### Absent, not blanked
 

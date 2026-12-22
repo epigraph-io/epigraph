@@ -267,7 +267,7 @@ targeted grep across `routes/` for each suspected gap. Read this as: the gaps in
 | `get_provenance_chain` | No route (`/claims/:id/provenance` is the single-hop view) |
 | `query_undecomposed_claims` | No route |
 | `check_already_ingested` | No route. Blocks any HTTP-side idempotent ingest |
-| `ingest_document` / `_inline` / `_spine` | `/ingest/paper` and `/ingest/paper-url` are different operations |
+| `ingest_document` / `_inline` / `_spine` | No route. `/ingest/paper` and `/ingest/paper-url` were different operations and have since been removed (backlog 43dcc20e) |
 | `structure_source` | No route. Pure function, trivially exposable |
 | `verify_claim`, `update_with_evidence` | No route |
 | `consolidate_claims`, `sweep_semantic_duplicates` | No route |

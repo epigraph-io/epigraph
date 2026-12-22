@@ -107,7 +107,6 @@ pub mod health;
 #[cfg(feature = "db")]
 pub mod hypothesis;
 pub mod independence;
-pub mod ingest;
 #[cfg(feature = "db")]
 pub mod lineage;
 #[cfg(feature = "db")]
@@ -639,8 +638,6 @@ pub fn create_router_with_extensions(
             "/api/v1/webhooks/:id",
             get(webhooks::get_webhook).delete(webhooks::delete_webhook),
         )
-        .route("/api/v1/ingest/paper", post(ingest::ingest_paper))
-        .route("/api/v1/ingest/paper-url", post(ingest::ingest_paper))
         .route("/api/v1/papers", post(papers::create_paper))
         // A named author confirms or declines an ingester's naming of them
         // (migration 208's definer, as the caller; MCP twin
@@ -1805,8 +1802,6 @@ pub fn create_router_with_extensions(
             "/api/v1/webhooks/:id",
             get(webhooks::get_webhook).delete(webhooks::delete_webhook),
         )
-        .route("/api/v1/ingest/paper", post(ingest::ingest_paper))
-        .route("/api/v1/ingest/paper-url", post(ingest::ingest_paper))
         .route("/api/v1/papers", post(papers::create_paper))
         .route("/api/v1/edges", post(edges::create_edge))
         .route(
