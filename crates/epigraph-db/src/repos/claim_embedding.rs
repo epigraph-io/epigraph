@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 /// One registered embedding space: a provider's model at one dimension.
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
-pub struct EmbeddingSpace {
+pub struct RegisteredSpace {
     pub id: Uuid,
     pub name: String,
     /// `openai`, `jina` or `local`.
@@ -36,7 +36,7 @@ impl EmbeddingSpaceRepository {
     pub async fn by_name<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         name: &str,
-    ) -> Result<Option<EmbeddingSpace>, DbError> {
+    ) -> Result<Option<RegisteredSpace>, DbError> {
         Ok(sqlx::query_as(
             "SELECT id, name, provider, model, dimension, weights_hash, retired_at \
                FROM embedding_spaces WHERE name = $1",

@@ -16,7 +16,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use anyhow::{bail, Context};
-use epigraph_db::{ClaimVectorRepository, EmbeddingSpace, WorkflowRepository};
+use epigraph_db::{ClaimVectorRepository, RegisteredSpace, WorkflowRepository};
 use epigraph_embeddings::{EmbeddingService, LocalSpace, LoopbackProvider, LoopbackSettings};
 
 /// Outcome of one run of the workflows leg.
@@ -79,7 +79,7 @@ pub async fn backfill_workflow_goal_embeddings(
 /// # Errors
 /// As above.
 pub async fn connect_local_space(
-    space: &EmbeddingSpace,
+    space: &RegisteredSpace,
     settings: &LoopbackSettings,
 ) -> anyhow::Result<LoopbackProvider> {
     if space.retired_at.is_some() {

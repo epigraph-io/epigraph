@@ -348,7 +348,7 @@ pub use behavioral_execution::{
     BehavioralExecutionRepository, BehavioralExecutionRow, DeviationReasonSummary,
     RecentExecutionRow,
 };
-pub use claim_embedding::{ClaimVectorRepository, EmbeddingSpace, EmbeddingSpaceRepository};
+pub use claim_embedding::{ClaimVectorRepository, EmbeddingSpaceRepository, RegisteredSpace};
 pub use claim_encryption::{ClaimEncryptionRepository, ClaimEncryptionRow};
 pub use edge_encryption::{EdgeEncryptionRepository, EdgeEncryptionRow};
 pub use edge_signature::{
