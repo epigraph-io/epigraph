@@ -1910,6 +1910,15 @@ The tools apply it as follows:
   `wfd1`. A finder can therefore list a generation whose plan changed after it
   was marked; `start_workflow_run` then refuses it under `"portable"`.
 
+**REST.** The filter and the digest check are features of the MCP tools, by
+design. The REST finders (`GET /api/v1/workflows`,
+`GET /api/v1/workflows/search`, `GET /api/v1/workflows/hierarchical/search`)
+take no portability filter. The marker a REST read returns
+(`metadata.portability` from the hierarchical search, `properties.portability`
+from `GET /api/v1/workflows/{id}`) is the raw stored text, not a guarantee
+that the plan runs in any harness: it is not checked against the plan. Use
+`start_workflow_run` with `portability: "portable"` for that.
+
 **Who may set it.** The owning team. The caller must pass the workflow
 authority gate every workflow edit passes (`require_workflow_authority`). The
 UPDATE itself is owner-scoped by migration 237's `workflows_update_owner`, so
