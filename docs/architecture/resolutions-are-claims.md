@@ -52,7 +52,10 @@ other challenges it; neither fails.
   open again, and the next resolution is in force at once.
 
 "The earlier one stands while disputed" is a working reading, not a settled
-policy. Changing it means replacing that one function.
+policy. Changing it means replacing that one function. For "the newest stands
+while disputed", its loop would also follow a pending challenge that
+`claim_resolutions.auto_challenge_id` names. It must not follow other pending
+challenges: at that moment the challenge being filed has no row yet.
 
 When what is in force changes, the state of the settled challenge follows it,
 through `epigraph_resolve_challenge`, naming the person whose act changed it.
