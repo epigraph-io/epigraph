@@ -1,7 +1,7 @@
 //! Migration 443's `epigraph_revoke_claim_signature` (backlog 02962931), the
 //! arms the HTTP suite (`epigraph-api/tests/revoke_signature_app_role.rs`)
-//! cannot reach: a session with no principal, two concurrent revocations, and
-//! the undo.
+//! cannot reach: a session with no principal, the concurrent interleavings, and
+//! the undo. The elevated session is `revoke_claim_signature_elevated.rs`'s.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -192,6 +192,50 @@ async fn crossed_revocations_do_not_deadlock(pool: PgPool) {
     }
     for claim in [a, b] {
         assert_eq!(outcome(&pool, claim).await, (false, 1));
+    }
+}
+
+/// A re-sign that commits while a revocation waits is judged as the row now
+/// stands: a caller that named the old signature revokes nothing, and one that
+/// named none revokes, and audits, the NEW signature.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revocation_racing_a_re_sign_judges_the_new_signature(pool: PgPool) {
+    for (prefix, status) in [
+        (Some(vec![0xab_u8, 0xab]), "prefix_mismatch"),
+        (None, "revoked"),
+    ] {
+        let (revoker, client, claim) = seed(&pool).await;
+        let mut re_sign = pool.begin().await.expect("begin");
+        sqlx::query("UPDATE claims SET signature = decode(repeat('cd', 64), 'hex') WHERE id = $1")
+            .bind(claim)
+            .execute(&mut *re_sign)
+            .await
+            .expect("re-sign");
+        let call = tokio::spawn(revoke_with(
+            pool.clone(),
+            Some(revoker),
+            client,
+            claim,
+            None,
+            prefix,
+        ));
+        await_waiters(&pool, 1).await;
+        re_sign.commit().await.expect("commit the re-sign");
+        assert_eq!(call.await.expect("join"), status);
+
+        let audited: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT previous_signature FROM claim_signature_revocations WHERE claim_id = $1",
+        )
+        .bind(claim)
+        .fetch_all(&pool)
+        .await
+        .expect("audit rows");
+        if status == "revoked" {
+            assert_eq!(audited, [vec![0xcd_u8; 64]], "the new signature is audited");
+            assert_eq!(outcome(&pool, claim).await, (false, 1));
+        } else {
+            assert_eq!(outcome(&pool, claim).await, (true, 0), "nothing written");
+        }
     }
 }
 

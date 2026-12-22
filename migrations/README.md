@@ -7413,7 +7413,7 @@ the commit that closes it. No block is open.
   a scope act: it does not ask for write authority over the claim's owning group. **Residual:** the
   principal is a session setting, as for every rule keyed on it. No table, policy or existing
   function changes. Pinned by `epigraph-api/tests/revoke_signature_app_role.rs`,
-  `epigraph-db/tests/revoke_claim_signature_443.rs` and
+  `epigraph-db/tests/revoke_claim_signature_443.rs`, `revoke_claim_signature_elevated.rs` and
   `schema_contract.rs::migration_443_revoke_signature_definer_is_owned_and_granted`. Undo:
   `docs/runbooks/443-undo.sql` (roll the binary back FIRST). **Deploy order:** migrate, then the
   binary; the binary on a database below 443 fails each revocation (42883), nothing written.
