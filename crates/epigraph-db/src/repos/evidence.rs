@@ -1355,7 +1355,9 @@ impl EvidenceRepository {
     ) -> Result<Vec<EvidenceEdgeRow>, DbError> {
         let sql = viewer.splice(
             "SELECT ed.id as edge_id, ev.id as evidence_id, \
-                    ev.raw_content, (ed.properties->>'strength')::float8 as strength, \
+                    ev.raw_content, \
+                    CASE WHEN jsonb_typeof(ed.properties->'strength') = 'number' \
+                         THEN (ed.properties->>'strength')::float8 END as strength, \
                     ev.created_at \
              FROM edges ed \
              JOIN evidence ev ON ev.id = ed.source_id \
