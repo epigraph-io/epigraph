@@ -1182,19 +1182,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "set_source_reliability",
         &["PerspectiveRepository::set_source_reliability_conn"],
     ),
-    // write on a transaction stamped with the caller's viewer; the system
-    // agent and its declaration are agents reads.
-    (
-        "policies.rs",
-        "create_challenge",
-        &[
-            "ClaimRepository::default_decl_for_author_pool",
-            "PolicyRepository::find_challenge_by_hash",
-            "PolicyRepository::insert_challenge",
-            "PolicyRepository::lock_challenge_create",
-            "workflows::get_or_create_system_agent",
-        ],
-    ),
     // lifecycle (every privatization.rs entry).
     (
         "privatization.rs",

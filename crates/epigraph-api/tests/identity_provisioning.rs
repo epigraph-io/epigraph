@@ -659,7 +659,7 @@ fn every_production_token_mint_carries_an_agent_id() {
 /// (`oauth/register.rs` requires it; `oauth/token.rs` decodes it to verify the
 /// client assertion). So such a client already HAS a signing identity, and the
 /// kernel resolves that identity elsewhere by `agents.public_key`
-/// (`routes/policies.rs`, `routes/workflows.rs`).
+/// (`routes/workflows.rs`).
 ///
 /// `ensure_for_client` used to derive a placeholder unconditionally, so the
 /// token's `agent_id` named a `key_kind='derived'` row while the agent's own

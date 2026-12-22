@@ -6860,7 +6860,7 @@ impl ClaimRepository {
     ///
     /// The two-key form keeps this lock space disjoint from the single-key
     /// locks elsewhere; `'epigraph.claim_dedup'` keeps it disjoint from
-    /// `policies.rs::create_challenge`'s `'epigraph.policy_challenge'`.
+    /// other two-key locks.
     ///
     /// A caller that creates many claims in one transaction holds one lock per
     /// distinct pair until it commits. It takes them all FIRST, in key order,
@@ -6896,11 +6896,6 @@ impl ClaimRepository {
     ///   deterministic-id create of that atom, leaves two rows of the pair.
     ///   Taking this lock without adding a pair find would close neither
     ///   case, so the gap stays open here and is tracked separately.
-    /// - `policies.rs::create_challenge` finds on the pair PLUS the
-    ///   `policy:challenge` label and serializes its own callers under
-    ///   `'epigraph.policy_challenge'`. A non-challenge row of the same pair
-    ///   does not satisfy its find, so the shared key would not change its
-    ///   outcome.
     ///
     /// A concurrent writer of the same pair that does not take this lock can
     /// still add a row that a lock holder's find did not see.

@@ -5,8 +5,8 @@
 // `cfg(not(feature = "db"))` counterpart in the same commit or CI fails.
 //
 // Their behaviour is NOT uniform. The previous version of this note claimed
-// they "return 501 Not Implemented"; that was false. Eight sites return 501
-// (spans.rs, entities.rs) and a few return 503 (clusters.rs, versioning.rs),
+// they "return 501 Not Implemented"; that was false. Five sites return 501
+// (entities.rs) and a few return 503 (clusters.rs, versioning.rs),
 // but many FABRICATE placeholder data -- e.g. `claims::get_claim` returns
 // "Placeholder claim content" with an invented truth_value and a random
 // agent_id. A no-db binary therefore serves synthetic epistemic data through
@@ -123,8 +123,6 @@ pub mod papers;
 pub mod perspective;
 #[cfg(feature = "db")]
 pub mod placement;
-#[cfg(feature = "db")]
-pub mod policies;
 pub mod privatization;
 /// Deterministic 2-D PCA used by `/themes/:id/embeddings` so that endpoint can
 /// serve theme-splitting clients without disclosing raw embedding vectors.
@@ -983,12 +981,6 @@ pub fn create_router_with_extensions(
             "/api/v1/graph/neighborhoods/:id/expand",
             get(graph_neighborhood::expand),
         )
-        // Policy challenges — create requires auth + `claims:write`. The admin
-        // outcome, decay-sweep and resolve writes were deleted (backlog ec968070).
-        .route(
-            "/api/v1/policy-challenges",
-            post(policies::create_challenge),
-        )
         // Cross-source match candidates — write/list endpoints, require auth + scope
         .route(
             "/api/v1/match_candidates",
@@ -1307,14 +1299,6 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/workflows/:id/plan",
             get(workflows::get_workflow_plan),
-        )
-        .route(
-            "/api/v1/policies/network",
-            get(policies::list_network_policies),
-        )
-        .route(
-            "/api/v1/policy-challenges/:id",
-            get(policies::get_challenge),
         )
         .route("/api/v1/methods/search", get(experiments::find_methods))
         .route(

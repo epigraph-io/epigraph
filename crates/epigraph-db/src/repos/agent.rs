@@ -1984,7 +1984,7 @@ impl AgentRepository {
     ///    (`oauth/register.rs` requires it; `oauth/token.rs` decodes it to
     ///    verify the client assertion). Such a client already HAS a signing
     ///    identity, and elsewhere the kernel resolves that identity by
-    ///    `agents.public_key` (`routes/policies.rs`, `routes/workflows.rs`). If
+    ///    `agents.public_key` (`routes/workflows.rs`). If
     ///    a derived placeholder were minted instead, the token's `agent_id`
     ///    would name a different row than the agent's own claims are authored
     ///    under — so under PR-03/PR-07, where the JWT principal becomes the

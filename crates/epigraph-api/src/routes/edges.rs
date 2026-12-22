@@ -3830,7 +3830,7 @@ mod db_tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    /// Insert a system agent (mirrors `policies.rs::ensure_system_agent`) and
+    /// Insert a system agent (mirrors `workflows.rs::ensure_system_agent`) and
     /// return its id. Each call uses a fresh random pubkey so tests don't
     /// collide on the unique constraint.
     async fn ensure_system_agent(pool: &PgPool) -> Uuid {

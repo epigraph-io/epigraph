@@ -93,7 +93,6 @@ const INLINE_CHECK_SCOPES: &[(&str, usize)] = &[
     ("groups.rs", 1),
     ("mcp_twins.rs", 1),
     ("papers.rs", 1),
-    ("policies.rs", 1),
     ("privatization.rs", 2),
     ("provenance.rs", 1),
     ("reasoning.rs", 1),

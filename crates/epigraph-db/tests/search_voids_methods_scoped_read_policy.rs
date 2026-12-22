@@ -1,10 +1,11 @@
 //! The POLICY half of PR-29: on a genuinely filtered session, each of the eight
-//! RLS-relevant reads the converted `search.rs` / `methods.rs` handlers run returns the viewer's own rows through a viewer-stamped
-//! connection and NOTHING through an unstamped one.
+//! RLS-relevant reads the converted `search.rs` / `methods.rs` handlers run
+//! returns the viewer's own rows through a viewer-stamped connection and
+//! NOTHING through an unstamped one.
 //!
 //! Four are PR-29's own (below); the fifth, the density aggregate behind
-//! `GET /api/v1/voids/density`, was deleted with that route (backlog a9ef44ac). Four more came with the `theme_id` /
-//! `rank_by=theme_core` pin on `search.rs`: the pinned flat statement under
+//! `GET /api/v1/voids/density`, was deleted with that route (backlog a9ef44ac).
+//! Four more came with the `theme_id` / `rank_by=theme_core` pin on `search.rs`: the pinned flat statement under
 //! both rankings, the theme-pin resolution `ClaimThemeRepository::get_summary`,
 //! and the pinned diverse candidate pull
 //! `ClaimThemeRepository::claims_in_theme_exact_at_dim`.

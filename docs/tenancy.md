@@ -613,7 +613,7 @@ is an unbound writer: refused `OPL01` once armed, so a path that forgot to
 stamp its viewer fails closed instead of writing as the author its request
 named (with the valve open, the author is then the one checked). The REST
 handlers that take the author from the request (`POST /api/v1/claims`,
-`/api/v1/submit/packet`, `/api/v1/hypothesis`, `/api/v1/policy-challenges`)
+`/api/v1/submit/packet`, `/api/v1/hypothesis`)
 write on a transaction stamped with the caller's viewer, so the caller is the
 writer the trigger binds; any other claim write on an unstamped application
 connection (a CLI run on an application DSN, a job with no viewer) is refused
@@ -710,9 +710,8 @@ ownerships).
 Which agent IS that shared system agent is recorded, not derived. Migration
 148's `system_agents` maps a role (`workflow-ingest`) to an agent; it is written
 only by a maintenance session (`epigraph-operator register-system-agent`),
-audited (`operator.system_agent_registered`) and immutable. Both resolvers
-(the executor's `get_or_create_system_agent`, which the REST policy route
-delegates to) read it first:
+audited (`operator.system_agent_registered`) and immutable. The one
+resolver (the executor's `get_or_create_system_agent`) reads it first:
 
 * a registered row wins, always: no key lookup, no create;
 * no row on an ARMED database refuses before writing anything (the session

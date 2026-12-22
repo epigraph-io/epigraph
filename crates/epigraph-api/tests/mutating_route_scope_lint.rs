@@ -252,7 +252,6 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("papers::create_paper", Scope("claims:write")),
     ("perspective::create_perspective", Scope("claims:write")),
     ("perspective::set_source_reliability", Scope("claims:write")),
-    ("policies::create_challenge", Scope("claims:write")),
     ("privatization::abort_plan", Exempt(INSTANCE_ADMIN)),
     ("privatization::apply_plan", Exempt(INSTANCE_ADMIN)),
     ("privatization::approve_plan", Exempt(INSTANCE_ADMIN)),

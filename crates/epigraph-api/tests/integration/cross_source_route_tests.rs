@@ -1988,7 +1988,7 @@ async fn get_with_token(
 ///
 /// `claims:write` alone is the wrong scope for a read: `check_scopes` is
 /// strictly conjunctive, with no write-implies-read ladder (see
-/// `policies_auth_test.rs::list_candidates_with_wrong_scope_returns_403`).
+/// `match_candidates_auth_test.rs::list_candidates_with_wrong_scope_returns_403`).
 ///
 /// The four requests pin, in order:
 /// - the sibling refuses this token (the parity being asserted);

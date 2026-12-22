@@ -15,8 +15,8 @@
 //! 2. `legacy_public_key(` is called only by that module, the executor's one
 //!    resolver (its unarmed, unregistered fallback) and the operator CLI's
 //!    identity line;
-//! 3. `epigraph-api`'s `routes/workflows.rs::get_or_create_system_agent` holds
-//!    no `get_by_public_key` and no `did_key_for_author`: it delegates;
+//! 3. `get_or_create_system_agent` is DEFINED only by the executor (the
+//!    `epigraph-api` wrapper left with its one caller, backlog a9ef44ac);
 //! 4. `legacy_seed_name(` is called only by that module and the executor's one
 //!    resolver (a second resolver spelling the derivation as
 //!    `did_key_for_author(None, SystemAgentRole::WorkflowIngest.legacy_seed_name())`
@@ -50,6 +50,10 @@ const LEGACY_KEY_HEX_PREFIX: &str = "bf97389e";
 
 /// The only file that may name the public constant.
 const LITERAL_HOME: &str = "epigraph-db/src/repos/system_agent.rs";
+
+/// Rule 3: the one resolver's definition, and the only file that may hold it.
+const RESOLVER_DEFINITION: &str = "fn get_or_create_system_agent(";
+const RESOLVER_HOME: &str = "epigraph-ingest-executor/src/system_agent.rs";
 
 /// The only callers of `legacy_public_key(`.
 const LEGACY_KEY_CALLERS: &[&str] = &[
@@ -141,35 +145,6 @@ fn files_containing(files: &[(String, String)], needle: &str) -> BTreeSet<String
 }
 
 /// The body of the first `fn <name>(` in `src`, by brace matching.
-fn fn_body<'a>(src: &'a str, name: &str) -> Option<&'a str> {
-    let start = src.find(&format!("fn {name}("))?;
-    let open = start + src[start..].find('{')?;
-    let mut depth = 0usize;
-    for (i, c) in src[open..].char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&src[open..=open + i]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn api_resolver_violations(src: &str) -> Vec<&'static str> {
-    let body = fn_body(src, "get_or_create_system_agent")
-        .expect("routes/workflows.rs::get_or_create_system_agent exists");
-    let body = production_code(body);
-    ["get_by_public_key", "did_key_for_author"]
-        .into_iter()
-        .filter(|n| body.contains(n))
-        .collect()
-}
-
 #[test]
 fn only_the_registry_module_names_the_public_constant() {
     let files = source_files();
@@ -226,14 +201,12 @@ fn no_production_source_carries_the_legacy_key_literal() {
 }
 
 #[test]
-fn the_api_resolver_delegates() {
-    let path = crates_root().join("epigraph-api/src/routes/workflows.rs");
-    let src = std::fs::read_to_string(path).expect("routes/workflows.rs");
+fn the_resolver_is_defined_once() {
     assert_eq!(
-        api_resolver_violations(&src),
-        Vec::<&str>::new(),
-        "routes/workflows.rs::get_or_create_system_agent must delegate to \
-         epigraph_ingest_executor::get_or_create_system_agent, not look a key up itself"
+        files_containing(&source_files(), RESOLVER_DEFINITION),
+        BTreeSet::from([RESOLVER_HOME.to_string()]),
+        "a second `get_or_create_system_agent` is defined outside `{RESOLVER_HOME}`. Call \
+         epigraph_ingest_executor::get_or_create_system_agent instead of wrapping or copying it."
     );
 }
 
@@ -254,11 +227,11 @@ pub(crate) async fn get_or_create_system_agent(pool: &sqlx::PgPool) -> Result<Uu
     todo!()
 }
 "#;
-    assert_eq!(
-        api_resolver_violations(pre_148),
-        vec!["get_by_public_key", "did_key_for_author"]
-    );
     let files = vec![("x/src/a.rs".to_string(), pre_148.to_string())];
+    assert_eq!(
+        files_containing(&files, RESOLVER_DEFINITION),
+        BTreeSet::from(["x/src/a.rs".to_string()])
+    );
     assert_eq!(
         files_containing(&files, LITERAL),
         BTreeSet::from(["x/src/a.rs".to_string()])

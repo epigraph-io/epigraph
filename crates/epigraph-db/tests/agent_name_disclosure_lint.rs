@@ -70,12 +70,6 @@ const DISCLOSURE_CALLS: &[&str] = &[
 /// the rule does not admit, each with the reason.
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
-        "epigraph-api/src/routes/policies.rs",
-        "ensure_system_agent",
-        "a WRITER: finds the policy system agent by public key and INSERTs its constant name; \
-         the bare `display_name` is the INSERT column list, nothing is read back for output",
-    ),
-    (
         "epigraph-api/src/routes/workflows.rs",
         "ensure_system_agent",
         "a WRITER: finds the workflow system agent by public key and INSERTs its constant name; \
