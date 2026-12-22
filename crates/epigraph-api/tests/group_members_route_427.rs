@@ -3,7 +3,9 @@
 //! APPLICATION ROLE: a live member of a group reads its direct and
 //! role-derived members with their roles; a non-member, a lapsed member and
 //! an id that names no group get the SAME 403 body; the route needs
-//! `groups:read`.
+//! `groups:read`. Its handler also admits an agent live-linked to a live
+//! direct member, but no token brings an operated agent to it today, which
+//! the last test pins.
 //!
 //! Both pools of the `AppState` are `epigraph_app` (no BYPASSRLS), as in
 //! production. Fixtures are seeded on the superuser `#[sqlx::test]` pool.
@@ -22,9 +24,12 @@ use uuid::Uuid;
 
 mod viewer_fixture;
 
+#[path = "../../epigraph-db/tests/support/delegation_fixture.rs"]
+mod delegation;
+
 const ROLE: &str = "role:group-members-route-test";
 
-async fn app_role_router(pool: &PgPool) -> axum::Router {
+async fn app_role_state(pool: &PgPool) -> AppState {
     let url = viewer_fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
@@ -33,7 +38,11 @@ async fn app_role_router(pool: &PgPool) -> axum::Router {
     let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
     let mut state = AppState::with_db(raw, ApiConfig::default());
     state.scoped = Some(scoped);
-    create_router(state)
+    state
+}
+
+async fn app_role_router(pool: &PgPool) -> axum::Router {
+    create_router(app_role_state(pool).await)
 }
 
 fn token_with_scopes(agent_id: Uuid, scopes: &[&str]) -> String {
@@ -275,4 +284,155 @@ async fn a_personal_group_lists_only_the_caller(pool: PgPool) {
         !listed.is_empty() && listed.iter().all(|m| m.0 == human),
         "only the caller: {listed:?}"
     );
+}
+
+/// The handler as `agent` with `viewer`: `(status, body)`. Called directly,
+/// because the bearer layer lets no token of an operated agent through (the
+/// test below); this proves the route's own decision, not the bearer layer's.
+async fn handler_as(
+    state: &AppState,
+    viewer: epigraph_db::Viewer,
+    agent: Uuid,
+    group: Uuid,
+) -> (StatusCode, Value) {
+    use axum::response::IntoResponse;
+    let auth = epigraph_auth::AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: None,
+        client_type: epigraph_auth::ClientType::Agent,
+        scopes: vec!["groups:read".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
+    let resp = epigraph_api::routes::groups::list_members(
+        epigraph_api::middleware::bearer::ViewerExtractor(viewer),
+        axum::extract::State(state.clone()),
+        axum::Extension(auth),
+        axum::extract::Path(group),
+    )
+    .await
+    .into_response();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// An agent live-linked to a live direct member reads its person's team, and
+/// with the SAME viewer (the team still in its stamp) gets the 403 body an
+/// unknown id gets once the link retires or the person leaves. Red while only
+/// a live member is admitted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_handler_admits_an_agent_acting_for_a_member_until_that_ends(pool: PgPool) {
+    let t = team(&pool).await;
+    let state = app_role_state(&pool).await;
+    let retired = delegation::linked_principal(&pool, t.writer, "gmr-agent-a").await;
+    let orphaned = delegation::linked_principal(&pool, t.writer, "gmr-agent-b").await;
+    // Every viewer is resolved while both links are live, so each later call
+    // still stamps the team (a `Viewer` is not `Clone`: one per call).
+    let mut calls = Vec::new();
+    for agent in [retired, retired, retired, orphaned, orphaned] {
+        let v = epigraph_db::Viewer::resolve(&pool, agent)
+            .await
+            .expect("resolve");
+        assert!(
+            v.group_bind().is_some_and(|g| g.contains(&t.group)),
+            "PREMISE: the stamp holds the team"
+        );
+        calls.push(v);
+    }
+    let mut calls = calls.into_iter();
+    let mut next = || calls.next().expect("a resolved viewer");
+    let mut want = vec![
+        (t.owner, "admin".to_string(), "direct".to_string()),
+        (t.writer, "writer".to_string(), "direct".to_string()),
+        (t.derived, "writer".to_string(), "role-derived".to_string()),
+    ];
+    want.sort();
+
+    let (status, body) = handler_as(&state, next(), retired, t.group).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(members(&body), want, "the person's team, without the agent");
+    let unknown = handler_as(&state, next(), retired, Uuid::new_v4()).await;
+    assert_eq!(unknown.0, StatusCode::FORBIDDEN, "{unknown:?}");
+    delegation::retire_link(&pool, retired).await;
+    assert_eq!(
+        handler_as(&state, next(), retired, t.group).await,
+        unknown,
+        "a retired link"
+    );
+
+    let (status, body) = handler_as(&state, next(), orphaned, t.group).await;
+    assert_eq!(status, StatusCode::OK, "CALIBRATION: still linked: {body}");
+    delegation::revoke_membership(&pool, t.writer, t.group).await;
+    assert_eq!(
+        handler_as(&state, next(), orphaned, t.group).await,
+        unknown,
+        "the person left the team"
+    );
+}
+
+/// No token brings an operated agent to this route: its own token is refused
+/// (operated agents are stdio-only), and a LIVE delegated run token that
+/// carries `groups:read` is refused at admission, because the scope lies
+/// outside the delegated ceiling. Red if the ceiling is widened, which must be
+/// a decision of its own: it opens every `groups:read` surface, not this one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_token_brings_an_operated_agent_to_the_route(pool: PgPool) {
+    let d = delegation::live_delegation(&pool, "gmr-dlg").await;
+    let group = viewer_fixture::verb_team_group(&pool, "Synthetic Dlg Team", d.operator).await;
+    let state = app_role_state(&pool)
+        .await
+        .with_run_tokens(epigraph_db::RunTokens::On);
+    let call = |scopes: Vec<String>, delegated_by: Option<Uuid>, path: String| {
+        let state = state.clone();
+        async move {
+            let (token, _) = state
+                .jwt_config
+                .issue_access_token(
+                    d.delegator_client,
+                    scopes,
+                    "agent",
+                    None,
+                    Some(d.principal),
+                    chrono::Duration::minutes(15),
+                    epigraph_auth::AccessTokenBinding {
+                        delegated_by,
+                        ..epigraph_auth::AccessTokenBinding::NONE
+                    },
+                )
+                .expect("mint");
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = create_router(state).oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).to_string())
+        }
+    };
+    let route = format!("/api/v1/groups/{group}/members");
+    let groups_read = vec!["groups:read".to_string()];
+    let (status, body) = call(
+        vec!["claims:read".to_string()],
+        Some(d.delegator),
+        "/api/v1/evidence".to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PREMISE: a live delegation: {body}");
+    let (status, body) = call(groups_read.clone(), Some(d.delegator), route.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a delegated token: {body}");
+    let (status, body) = call(groups_read, None, route).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "its own token: {body}");
+    assert!(body.contains("stdio-only"), "its own token: {body}");
 }

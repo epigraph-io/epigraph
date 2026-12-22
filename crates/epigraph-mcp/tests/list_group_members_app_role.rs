@@ -1,6 +1,7 @@
 //! MCP `list_group_members` (migration 427, backlog a73da110) on the
 //! APPLICATION ROLE: a live member of a group lists its direct and
-//! role-derived members with their roles; anyone else gets the refusal an id
+//! role-derived members with their roles, and so does a stdio agent
+//! live-linked to a live direct member; anyone else gets the refusal an id
 //! that names no group gets.
 //!
 //! The server is built from ONE `ScopedPool` downgraded to `epigraph_app`
@@ -11,6 +12,9 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+#[path = "../../epigraph-db/tests/support/delegation_fixture.rs"]
+mod delegation;
+
 mod common;
 use common::*;
 
@@ -19,6 +23,7 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools::team_groups::list_group_members;
+use epigraph_mcp::tools::viewer::request_viewer;
 use epigraph_mcp::types::ListGroupMembersParams;
 use rmcp::model::ErrorCode;
 use sqlx::PgPool;
@@ -213,5 +218,70 @@ async fn a_personal_group_lists_only_the_caller(pool: PgPool) {
     assert!(
         !listed.is_empty() && listed.iter().all(|m| m.0 == human),
         "only the caller: {listed:?}"
+    );
+}
+
+/// The operated agent as it really calls: a stdio process (no token) whose
+/// own signer is live-linked to a person, with the viewer the tool dispatch
+/// resolves for it. It lists its person's team and is not on the list. With
+/// that same viewer (the team still in its stamp) it is refused as an unknown
+/// id once the link retires, and likewise once the person leaves the team.
+/// Red while only a live member is admitted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stdio_agent_acting_for_a_member_lists_the_team_until_that_ends(pool: PgPool) {
+    let t = team(&pool).await;
+    let server = app_server(&pool).await;
+    let agent = server.server_agent_id().await.expect("the stdio signer");
+    let mut conn = pool.acquire().await.expect("acquire");
+    let out = epigraph_db::AgentRepository::link_operator(&mut conn, agent, t.writer)
+        .await
+        .expect("link the signer");
+    drop(conn);
+    assert!(out.link_live, "PREMISE: a live link: {out:?}");
+    let viewer = request_viewer(&server, None).await.expect("stdio viewer");
+    assert_eq!(viewer.principal(), Some(agent), "PREMISE: the signer calls");
+
+    let ask = |group: Uuid| {
+        let (server, viewer) = (&server, &viewer);
+        async move {
+            let params = ListGroupMembersParams {
+                group_id: group.to_string(),
+            };
+            list_group_members(server, viewer, params, None)
+                .await
+                .map(|r| members(&first_text(&r)))
+                .map_err(|e| (e.code, e.message.to_string()))
+        }
+    };
+    let refused = |group: Uuid| {
+        Err((
+            ErrorCode::INVALID_PARAMS,
+            format!("group {group} not found"),
+        ))
+    };
+    let mut want = vec![
+        (t.owner, "admin".to_string(), "direct".to_string()),
+        (t.writer, "writer".to_string(), "direct".to_string()),
+        (t.derived, "writer".to_string(), "role-derived".to_string()),
+    ];
+    want.sort();
+    assert_eq!(ask(t.group).await, Ok(want), "the person's team");
+    let unknown = Uuid::new_v4();
+    assert_eq!(ask(unknown).await, refused(unknown), "an unknown id");
+
+    delegation::retire_link(&pool, agent).await;
+    assert_eq!(ask(t.group).await, refused(t.group), "a retired link");
+
+    sqlx::query("UPDATE operator_links SET retired = false WHERE agent_id = $1")
+        .bind(agent)
+        .execute(&pool)
+        .await
+        .expect("restore the link");
+    assert!(ask(t.group).await.is_ok(), "CALIBRATION: the link is back");
+    delegation::revoke_membership(&pool, t.writer, t.group).await;
+    assert_eq!(
+        ask(t.group).await,
+        refused(t.group),
+        "the person left the team"
     );
 }
