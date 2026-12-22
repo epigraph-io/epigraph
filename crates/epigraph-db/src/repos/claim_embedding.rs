@@ -117,34 +117,53 @@ impl ClaimVectorRepository {
         .await?)
     }
 
-    /// Store `vector` (a pgvector literal) for `claim` in `space`, unless the
-    /// claim already has one there. `true` when this call stored it.
+    /// Store `vector` (a pgvector literal) for `claim` in `space`. `true` when
+    /// this call stored it; `false` when there was nothing to store: the claim
+    /// already has a vector there, or was retired or sealed since its text was
+    /// read.
     ///
-    /// The database holds the rules (420's row guard): the session writes the
-    /// claim's group or is a maintenance session, the claim is current and not
-    /// sealed, the space is not retired, and the vector has its dimension. The
-    /// guard locks the claim row, so a transaction that stores vectors for
-    /// several claims takes them in `claim_id` order.
+    /// The claim is locked in a statement of its own first, as in
+    /// [`ClaimRepository::store_embedding_if_unsealed`](super::claim::ClaimRepository::store_embedding_if_unsealed),
+    /// so the insert sees a retirement or a seal that committed while this call
+    /// waited. A transaction that stores vectors for several claims takes them
+    /// in `claim_id` order.
     ///
     /// # Errors
-    /// Returns `DbError` when the guard refuses the row or the query fails.
-    #[instrument(skip(executor, vector))]
-    pub async fn store_if_missing<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    /// Returns `DbError` when 420's row guard refuses the row (the session does
+    /// not write the claim's group, the space is retired, the vector has
+    /// another dimension), when the claim does not exist, or when a query fails.
+    #[instrument(skip(conn, vector))]
+    pub async fn store_if_missing<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
         claim: Uuid,
         space: Uuid,
         vector: &str,
     ) -> Result<bool, DbError> {
+        let mut tx = conn.begin().await?;
+        sqlx::query(
+            "-- VISIBILITY-EXEMPT: WRITE path. Locks the row the next statement checks; \
+             the row is not returned to a caller.\n\
+             SELECT 1 FROM claims WHERE id = $1 FOR UPDATE",
+        )
+        .bind(claim)
+        .fetch_optional(&mut *tx)
+        .await?;
+        // Phrased as "not known retired or sealed", so a claim this session
+        // cannot see still reaches the guard and its refusal, not a `false`.
         let stored = sqlx::query(
-            "INSERT INTO claim_embeddings (claim_id, space_id, vector) \
-             VALUES ($1, $2, $3::vector) \
+            "-- VISIBILITY-EXEMPT: WRITE path. 420's row guard authorises the insert.\n\
+             INSERT INTO claim_embeddings (claim_id, space_id, vector) \
+             SELECT $1::uuid, $2::uuid, $3::vector \
+              WHERE NOT EXISTS (SELECT 1 FROM claims c WHERE c.id = $1 AND c.is_current IS FALSE) \
+                AND NOT EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = $1) \
              ON CONFLICT (claim_id, space_id) DO NOTHING",
         )
         .bind(claim)
         .bind(space)
         .bind(vector)
-        .execute(executor)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(stored.rows_affected() > 0)
     }
 }

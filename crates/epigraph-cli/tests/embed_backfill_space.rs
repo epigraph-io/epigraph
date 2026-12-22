@@ -16,6 +16,10 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use epigraph_cli::embed_backfill::{backfill_space, connect_local_space, SpaceBackfillSummary};
+use epigraph_core::ClaimId;
+use epigraph_db::{ClaimRepository, ClaimVectorRepository, EmbeddingSpaceRepository};
+use epigraph_embeddings::LoopbackSettings;
 use sqlx::PgPool;
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
@@ -159,6 +163,34 @@ impl Drop for World {
     }
 }
 
+/// Seals `claim` as the seal does for what this file reads: its ciphertext row.
+/// The content is left in place, so a run that reads it is seen.
+async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) \
+         VALUES ($1, 0, 'active')",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seed key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, \
+                                       encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', ''::bytea)",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seal");
+}
+
+async fn retire(pool: &PgPool, claim: Uuid) {
+    let retired = ClaimRepository::deprecate_claim(pool, ClaimId::from_uuid(claim)).await;
+    assert_eq!(retired.expect("retire"), 1);
+}
+
 async fn seed_claim(pool: &PgPool) -> Uuid {
     let (agent, group) = viewer_fixture::seed_agent_with_group(pool, "local-space").await;
     viewer_fixture::seed_group_claim(pool, agent, group, "text that stays on this host").await
@@ -253,4 +285,56 @@ async fn an_unknown_an_external_and_a_retired_space_are_refused(pool: PgPool) {
         .expect("retire the space");
     let out = world.run(&["--space", SPACE]).await;
     world.assert_refused(&out, "is retired").await;
+}
+
+/// A claim retired or sealed after the selection is skipped, not failed; a
+/// refusal that is not about the claim's state still fails.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_retired_or_sealed_after_the_selection_is_skipped(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-skip").await;
+    let seed = |text: &'static str| viewer_fixture::seed_group_claim(&pool, agent, group, text);
+    let kept = seed("kept").await;
+    let retired = seed("retired").await;
+    let sealed = seed("sealed").await;
+
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let rows = ClaimVectorRepository::find_claims_missing(&pool, &viewer, world.space, 10)
+        .await
+        .expect("select");
+    assert_eq!(rows.len(), 3);
+    retire(&pool, retired).await;
+    seal(&pool, sealed, group).await;
+
+    let space = EmbeddingSpaceRepository::by_name(&pool, SPACE)
+        .await
+        .expect("read space")
+        .expect("registered");
+    let settings = LoopbackSettings {
+        base_url: world.server.uri(),
+        weights_path: world.weights.clone(),
+    };
+    let provider = connect_local_space(&space, &settings)
+        .await
+        .expect("connect");
+    let done = backfill_space(&pool, &provider, world.space, rows.clone()).await;
+    assert_eq!(
+        done,
+        SpaceBackfillSummary {
+            written: 1,
+            skipped: 2,
+            failed: 0,
+        }
+    );
+    let stored: Vec<Uuid> = world.stored().await.into_iter().map(|r| r.0).collect();
+    assert_eq!(stored, [kept]);
+
+    // The served vectors have 4 dimensions; this space takes 1536.
+    let other = EmbeddingSpaceRepository::by_name(&pool, "openai-3-small-1536")
+        .await
+        .expect("read space")
+        .expect("seeded by migration 420");
+    let kept_only = rows.into_iter().filter(|(id, _)| *id == kept).collect();
+    let done = backfill_space(&pool, &provider, other.id, kept_only).await;
+    assert_eq!((done.written, done.skipped, done.failed), (0, 0, 1));
 }

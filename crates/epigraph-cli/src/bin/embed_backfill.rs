@@ -218,9 +218,12 @@ async fn run_space(
             .context("--space needs --local-embedding-weights")?,
     };
     let provider = connect_local_space(&space, &settings).await?;
-    let (written, failed) = backfill_space(pool, &provider, space.id, claims).await;
-    println!("embed_backfill: {written} claims embedded in space {name}, {failed} failed");
-    if failed > 0 {
+    let done = backfill_space(pool, &provider, space.id, claims).await;
+    println!(
+        "embed_backfill: {} claims embedded in space {name}, {} skipped, {} failed",
+        done.written, done.skipped, done.failed
+    );
+    if done.failed > 0 {
         std::process::exit(2);
     }
     Ok(())

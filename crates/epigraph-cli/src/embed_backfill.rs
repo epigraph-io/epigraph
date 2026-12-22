@@ -117,33 +117,41 @@ pub async fn connect_local_space(
     Ok(provider)
 }
 
+/// Outcome of [`backfill_space`]. The three add up to the rows given.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpaceBackfillSummary {
+    pub written: usize,
+    /// Claims retired, sealed or given a vector since they were selected.
+    pub skipped: usize,
+    pub failed: usize,
+}
+
 /// Embed each `(id, content)` row with `provider` and store it in `space`.
-/// Returns `(written, failed)`; a claim that gained a vector meanwhile is
-/// neither. A failure is logged to stderr and never aborts the run.
+/// A failure is logged to stderr and never aborts the run.
 pub async fn backfill_space(
     pool: &PgPool,
     provider: &dyn EmbeddingService,
     space: Uuid,
     rows: Vec<(Uuid, String)>,
-) -> (usize, usize) {
-    let (mut written, mut failed) = (0, 0);
+) -> SpaceBackfillSummary {
+    let mut summary = SpaceBackfillSummary::default();
     for (claim_id, content) in rows {
         let vector = match provider.generate(&content).await {
             Ok(v) => epigraph_db::pgvector_literal(&v),
             Err(e) => {
-                failed += 1;
+                summary.failed += 1;
                 eprintln!("{claim_id}: embedding failed: {e}");
                 continue;
             }
         };
         match ClaimVectorRepository::store_if_missing(pool, claim_id, space, &vector).await {
-            Ok(true) => written += 1,
-            Ok(false) => {}
+            Ok(true) => summary.written += 1,
+            Ok(false) => summary.skipped += 1,
             Err(e) => {
-                failed += 1;
+                summary.failed += 1;
                 eprintln!("{claim_id}: store failed: {e}");
             }
         }
     }
-    (written, failed)
+    summary
 }

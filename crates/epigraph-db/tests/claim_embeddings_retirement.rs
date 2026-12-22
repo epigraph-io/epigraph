@@ -280,3 +280,54 @@ async fn a_retirement_that_waited_for_a_vector_store_deletes_that_vector(pool: P
         assert_eq!(state(&pool, claim).await, (false, 0), "{case}");
     }
 }
+
+/// The other order: a store that waited for a retirement or a seal stores
+/// nothing and reports that, instead of the row guard's refusal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_store_that_waited_for_a_retirement_or_a_seal_stores_nothing(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "emb-race-2").await;
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) \
+         VALUES ($1, 0, 'active')",
+    )
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("seed key epoch");
+    for case in ["retire", "seal"] {
+        let claim = viewer_fixture::seed_group_claim(&pool, agent, group, case).await;
+        let mut first = pool.begin().await.expect("begin");
+        if case == "retire" {
+            ClaimRepository::deprecate_claim(&mut *first, ClaimId::from_uuid(claim))
+                .await
+                .expect("retire");
+        } else {
+            sqlx::query(
+                "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, \
+                                               encrypted_content) \
+                 VALUES ($1, $2, 0, 'fully_private', ''::bytea)",
+            )
+            .bind(claim)
+            .bind(group)
+            .execute(&mut *first)
+            .await
+            .expect("the ciphertext row");
+            sqlx::query("UPDATE claims SET content = '[sealed:race]' WHERE id = $1")
+                .bind(claim)
+                .execute(&mut *first)
+                .await
+                .expect("blank the claim");
+        }
+        let storing = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                ClaimVectorRepository::store_if_missing(&pool, claim, SMALL, &small_vector()).await
+            }
+        });
+        until_a_session_waits(&pool).await;
+        first.commit().await.expect("commit");
+        let stored = storing.await.expect("join");
+        assert!(matches!(stored, Ok(false)), "{case}: {stored:?}");
+        assert_eq!(state(&pool, claim).await.1, 0, "{case}");
+    }
+}

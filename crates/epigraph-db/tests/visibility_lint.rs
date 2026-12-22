@@ -4100,10 +4100,10 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "claim_embedding.rs",
         "store_if_missing",
-        "WRITE of one `claim_embeddings` row, returning only whether it was stored. Its authority \
+        "WRITE of one `claim_embeddings` row, returning only whether it was stored. It locks the \
+         claim first and stores nothing for one it can see is retired or sealed. Its authority \
          is the database's: 420's row guard refuses (42501) a session that neither writes the \
-         claim's owning group nor is a maintenance session, before it says anything about the \
-         claim's state.",
+         claim's owning group nor is a maintenance session.",
     ),
     // Backlog 57943a39: a verifier holding key BYTES asks whether they are a
     // signature verifier.
