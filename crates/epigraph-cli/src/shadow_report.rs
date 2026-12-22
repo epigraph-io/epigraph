@@ -1,7 +1,7 @@
-//! The belief shadow report (atom-level belief program, SPEC §1.3, §3.2,
-//! §7.1, §8, §10.4): what every claim serves today beside what it would
-//! serve under the atom fold (AEF) and the per-viewer compound derivation,
-//! and the corpus statistics the cutover is reviewed on.
+//! The belief shadow report (atom-level belief program): what every claim
+//! serves today beside what it would serve under the atom fold (AEF) and the
+//! per-viewer compound derivation, and the corpus statistics the cutover is
+//! reviewed on.
 //!
 //! # It writes nothing
 //!
@@ -15,13 +15,14 @@
 //! # Two viewers
 //!
 //! Claim values are computed as the report viewer: the maintenance viewer
-//! for corpus statistics, or the anonymous viewer for the public floor (SPEC
-//! §8 T2). Recall events are always read as the events viewer (maintenance):
-//! `recall_events` is keyed on the querying agent, so an anonymous read would
-//! return almost none of them and the replay would pass vacuously. A returned
-//! id the report viewer cannot read is counted `unresolved`, never as a loss.
+//! for corpus statistics, or the anonymous viewer for the public floor
+//! (what a reader in no group is served). Recall events are always read as the
+//! events viewer (maintenance): `recall_events` is keyed on the querying
+//! agent, so an anonymous read would return almost none of them and the replay
+//! would pass vacuously. A returned id the report viewer cannot read is
+//! counted `unresolved`, never as a loss.
 //!
-//! # Today and the candidate (SPEC §3.2, §7.1)
+//! # Today and the candidate
 //!
 //! * Today: the gate score is the served cache (else `truth_value`),
 //!   `contested` is a live refuting edge, `confirmed` is uncontested and a
@@ -37,9 +38,10 @@
 //!   spine); progressive serves it only when the compound is ready (no
 //!   visible leaf served `Legacy`) and today's value otherwise.
 //! * A spine compound's profile Bel is a Fréchet floor, not a conjunction
-//!   (SPEC §2.2), so every compound tally (role counts and |Δ| quantiles,
-//!   vacates, the `confirmed` set, the strict-entry replay, top movers)
-//!   keeps spines (`compound_spine`) apart from conjunctions.
+//!   (at the top of a document's claim tree a conjunction has Bel ≈ 0 by
+//!   construction and says nothing), so every compound tally (role counts and
+//!   |Δ| quantiles, vacates, the `confirmed` set, the strict-entry replay, top
+//!   movers) keeps spines (`compound_spine`) apart from conjunctions.
 //!
 //! # Where the SQL lives
 //!
@@ -47,7 +49,7 @@
 //! per-claim conflict K, the `attributed_v1` row ids) are the report's own and
 //! feed nothing else. The cache read dispatches on role in the same function
 //! (it reads `claim_role::roles_batch`), so the role-blind belief-read
-//! ratchet (SPEC §7.3) classifies it.
+//! ratchet classifies it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -69,7 +71,7 @@ use epigraph_engine::compound_belief::{
 };
 use epigraph_engine::source_dependence::ATTRIBUTED_METHOD;
 
-/// The `confirmed` partition's threshold (SPEC §3.2): the served belief
+/// The `confirmed` partition's threshold: the served belief
 /// profile's `gates.confirmed_score` (built-in default 0.75), the same
 /// parameter recall's `confirmed` partition reads, so the report's `today`
 /// replay and recall cannot disagree on what "confirmed" means.
@@ -81,7 +83,8 @@ pub fn confirmed_score() -> f64 {
 }
 /// A recall event's gate when its params carry no `min_truth`.
 pub const DEFAULT_MIN_TRUTH: f64 = 0.3;
-/// The tolerance of the served-versus-fold comparison (SPEC §1.3).
+/// The tolerance of the served-versus-fold comparison: a larger gap means the
+/// cache is not the atom's fold, a smaller one is floating-point noise.
 pub const MISMATCH_TOLERANCE: f64 = 1e-9;
 
 /// Which claims the report covers.
@@ -194,7 +197,8 @@ pub struct Candidate {
 }
 
 /// A compound's product-frame `BetP` beside today's gate score: its own line
-/// of the decomposition, never a stage (SPEC §10.4).
+/// of the decomposition, never a stage, because the stages are in Bel and must
+/// sum to the change in Bel.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
 pub struct BetpLine {
     pub today: f64,
@@ -202,9 +206,9 @@ pub struct BetpLine {
     pub delta: f64,
 }
 
-/// A claim's drift decomposition (SPEC §10.4): an atom's in `BetP` from S0
-/// (or today) to its AEF fold, a compound's in Bel from today's own-fold to
-/// its derivation (see `compound_drift`).
+/// A claim's drift decomposition, the change split by cause: an atom's in
+/// `BetP` from S0 (or today) to its AEF fold, a compound's in Bel from today's
+/// own-fold to its derivation (see `compound_drift`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Drift {
     /// What the stages are measured in: `betp` for an atom (its fold's
@@ -260,7 +264,8 @@ pub struct Flips {
     pub from: u64,
 }
 
-/// The recall replay under one mode (SPEC §10.4, extended).
+/// The recall replay under one mode: past recall events re-gated on the
+/// mode's values, to count what each would have lost.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct ReplaySummary {
     pub events: usize,
@@ -296,7 +301,7 @@ pub struct RankMove {
     pub recall_exposure: u64,
 }
 
-/// What strict mode changes for compounds (SPEC §10.4 strict-entry replay).
+/// What entering strict mode changes for compounds (the strict-entry replay).
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct StrictEntry {
     pub compounds: usize,
@@ -321,7 +326,8 @@ pub struct Quantiles {
     pub max: f64,
 }
 
-/// The served value against the atom's own fold (SPEC §1.3), over the atoms
+/// The served value against the atom's own fold (an atom has one value, its
+/// fold, so a served cache that differs is a mismatch), over the atoms
 /// whose fold this run serves: an atom with AEF input the viewer can see,
 /// whose role the target fold covers. (A leaf under `aef_standalone` keeps
 /// today's value; its line still shows its gap, but it is no mismatch of the
@@ -335,7 +341,7 @@ pub struct FoldMismatch {
     pub mismatched: usize,
     pub share: f64,
     /// Whether this run is the one the one-atom-value-on-prod criterion
-    /// reads (SPEC §1.3): the anonymous viewer under the `aef` target fold.
+    /// reads: the anonymous viewer under the `aef` target fold.
     pub measures_floor: bool,
 }
 
@@ -343,7 +349,8 @@ pub struct FoldMismatch {
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
 pub struct SheafStats {
     pub edge_count: usize,
-    /// The share of the coverage denominator (SPEC §1.3) this set covers.
+    /// The share of the coverage denominator
+    /// ([`SheafShadow::coverage_denominator`]) this set covers.
     pub coverage: f64,
     pub h1: f64,
     pub h1_normalized: f64,
@@ -384,13 +391,15 @@ pub struct SheafShadow {
     pub progressive: SheafStats,
     pub strict: SheafStats,
     pub pairs_outside_scope: usize,
-    /// The coverage denominator (SPEC §1.3).
+    /// The coverage denominator: `atom_atom_edges` plus
+    /// `compound_ended_replaced`, the same for every set of intervals.
     pub coverage_denominator: usize,
     /// Atom-to-atom edges today's cohomology evaluates.
     pub atom_atom_edges: usize,
     /// Edges with a compound end.
     pub compound_ended_edges: usize,
-    /// Of those, the ones atom edges replaced (SPEC §7.1 P4).
+    /// Of those, the ones atom edges replaced (P4: every atom edge
+    /// the compound's edge was retargeted to is wired).
     pub compound_ended_replaced: usize,
     pub progressive_changes: ObstructionChanges,
     pub strict_changes: ObstructionChanges,
@@ -420,7 +429,7 @@ pub struct Mover {
 }
 
 /// Claims whose served value becomes vacuous (Bel under .01, Pl over .99)
-/// where it was not (SPEC §10.4 vacate count).
+/// where it was not (the vacate count).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub struct Vacate {
     pub atoms: usize,
@@ -759,7 +768,7 @@ async fn attributed_rows(
         .collect())
 }
 
-/// The drift decomposition's stages, in telescoping order (SPEC §10.4). The
+/// The drift decomposition's stages, in telescoping order. The
 /// ones this report cannot separate are `null`, and the next separable
 /// stage absorbs them; `recompute_betp --dry-run` gives the full one. Every
 /// stage is present, so a reader can tell "not separated here" (null) from
@@ -791,7 +800,7 @@ fn telescope(
         .collect()
 }
 
-/// A compound's drift stages, in Bel (SPEC §10.4): (a) the legacy own-fold,
+/// A compound's drift stages, in Bel: (a) the legacy own-fold,
 /// (b) R-DEP without attribution, (c) R-DEP with attribution, (d) (c) met by
 /// the `not_all` valuation.
 const COMPOUND_DRIFT_STAGES: [&str; 4] = ["a", "b", "c", "d"];
@@ -905,7 +914,9 @@ async fn drift(
     })
 }
 
-/// Evaluate atoms and standalones (SPEC §3.2 atom column, §7.1 P1).
+/// Evaluate atoms and standalones: one with AEF input the viewer can see (P1),
+/// whose role the target fold covers, takes its fold; any other keeps today's
+/// value.
 async fn eval_atoms(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
@@ -1013,7 +1024,9 @@ async fn eval_atoms(
     Ok(out)
 }
 
-/// Evaluate compounds (SPEC §3.2 compound column, §3.6, §7.1 P2).
+/// Evaluate compounds: derived from the visible leaves and met by the
+/// compound's own `not_all` valuation; progressive serves that only when no
+/// visible leaf is served `Legacy` (P2).
 async fn eval_compounds(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
@@ -1180,7 +1193,7 @@ fn quantiles(mut v: Vec<f64>) -> Quantiles {
 }
 
 /// The key a claim is tallied under: its role, with spine compounds (served
-/// a profile, SPEC §2.2) apart from conjunctions.
+/// a profile of its leaves, not a conjunction) apart from conjunctions.
 const fn role_key(role: ClaimRole) -> &'static str {
     match role {
         ClaimRole::Compound { spine: true } => "compound_spine",
@@ -1294,7 +1307,7 @@ fn flip(f: &mut Flips, before: bool, after: bool, weight: u64) {
     }
 }
 
-/// The recall replay under one candidate mode (SPEC §10.4, extended): per
+/// The recall replay under one candidate mode: per
 /// event, a returned claim is **lost** when it passes the event's
 /// `min_truth` today and fails it under the candidate; one that fails today
 /// is `already_failing` (no loss of the cutover's). `confirmed` and
@@ -1369,10 +1382,10 @@ fn places(recs: &HashMap<Uuid, Rec>, key: fn(&Rec) -> f64) -> HashMap<Uuid, usiz
 }
 
 /// What strict mode changes for the conjunction compounds, or (`spine`) the
-/// spine compounds (SPEC §10.4, strict-entry replay): `confirmed` flips and
+/// spine compounds (the strict-entry replay): `confirmed` flips and
 /// moves of more than `threshold` places in the corpus ordering (`today`:
 /// today's gate score; `strict`: strict's rank key, Bel for a compound and
-/// the fold's `BetP` for an atom, the ordering SPEC §3.2 serves), each also
+/// the fold's `BetP` for an atom, the ordering strict serves), each also
 /// weighted by recall exposure and, when it was measured, by graph-view
 /// exposure.
 fn strict_entry(
@@ -1475,7 +1488,7 @@ struct SheafEdge {
     source_id: Uuid,
     target_id: Uuid,
     relationship: String,
-    /// Replaced by atom edges (SPEC §7.1 P4: `retargeted_to` present and
+    /// Replaced by atom edges (P4: `retargeted_to` present and
     /// `retarget_unwired` empty).
     replaced: bool,
     /// The atom edges that replaced it.
@@ -1630,7 +1643,8 @@ fn count_change(
     }
 }
 
-/// The sheaf shadow (SPEC §1.3, §7.2 sheaf row, §10.4).
+/// The sheaf shadow: the sheaf tool's cohomology as served today, beside the
+/// same computation over each candidate mode's intervals.
 ///
 /// * `served_as_tool`: today's cohomology exactly as the sheaf tool computes
 ///   it (every edge `get_epistemic_edge_pairs` returns, intervals from the
@@ -1651,7 +1665,8 @@ fn count_change(
 /// edge whose endpoints both have a value under it (an atom with AEF input
 /// and no cache gains one).
 ///
-/// Coverage (SPEC §1.3) is over a fixed denominator: the atom-atom edges
+/// Coverage is over a fixed denominator, so a mode cannot raise it by dropping
+/// the edges it does not evaluate: the atom-atom edges
 /// today's cohomology evaluates plus the compound-ended edges atom edges
 /// replaced. A mode covers an atom-atom edge it evaluates, and a replaced
 /// edge when it evaluates every edge in its `retargeted_to`. A compound-ended
@@ -1819,7 +1834,7 @@ async fn stored_conflict(
         .collect())
 }
 
-/// The conflict set (SPEC §7.2 conflicts row; §10.4): today, claims with a
+/// The conflict set: today, claims with a
 /// stored K at least `min_k`; under strict, an atom the report folded is in
 /// it by its fold's K, any other atom keeps today's membership, and every
 /// compound is out. A dropped compound is explained when one of its visible
@@ -2046,7 +2061,7 @@ where
     let page_size = opts.page_size.max(1);
     let mut totals = Totals::default();
     totals.summary.settings = RunSettings::of(opts);
-    // The one-atom-value-on-prod measure (SPEC §1.3) is the public floor
+    // The one-atom-value-on-prod measure is the public floor
     // viewer's (a scoped viewer in no group) under the `aef` fold.
     totals.summary.fold_mismatch.measures_floor = matches!(opts.target_fold, AtomFoldMode::Aef)
         && viewer.group_bind().is_some_and(<[Uuid]>::is_empty);

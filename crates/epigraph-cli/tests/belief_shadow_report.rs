@@ -1,6 +1,6 @@
-//! The belief shadow report (atom-level belief program; SPEC §1.3 one atom
-//! value on the served cache, §3.2 statistics, §7.1 readiness, §8 T2 floor
-//! viewer, §10.4 recall replay and strict-entry replay).
+//! The belief shadow report (atom-level belief program): one atom value on the
+//! served cache, the served statistics, readiness, the floor viewer, and the
+//! recall and strict-entry replays.
 //!
 //! Every expected value is an absolute number from a fixture whose masses
 //! are written here, a twin fixture, or a value another path serves for the
@@ -701,7 +701,7 @@ async fn edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) {
 /// equal to its fold (and `k` out of scope) the shadow's cohomology is the
 /// served one. A writer outside the plan then rewrites t's interval: the
 /// served cohomology moves and the shadow's does not. Strict drops the
-/// compound-ended edge; the coverage denominator (SPEC §1.3) is the
+/// compound-ended edge; the coverage denominator is the
 /// atom-atom edge `s -> t` (`k -> s` is not replaced by atom edges, so its
 /// drop is reported, not counted against coverage), and strict evaluates
 /// it: coverage 1.
@@ -1198,7 +1198,8 @@ async fn the_vacate_count_keeps_atoms_and_compounds_apart(pool: PgPool) {
 
 // ── readiness: a Legacy leaf holds progressive at today's value ─────────────
 
-/// Readiness (SPEC §7.1 P2) is what separates progressive from strict.
+/// Readiness (P2: no visible leaf is served `Legacy`) is what separates
+/// progressive from strict.
 ///
 /// * `kl`: a compound over `e` (support .95) and `g`, a leaf with no rows and
 ///   a kept cache (Bel .9, Pl 1, `BetP` .95): `g` is served `Legacy`, so `kl`
@@ -1279,7 +1280,7 @@ async fn a_compound_over_a_legacy_leaf_is_not_ready_and_progressive_keeps_today(
 
 // ── contested: each disjunct of the roll-up ─────────────────────────────────
 
-/// A compound is contested (SPEC §3.2) when a visible leaf is, when NR is
+/// A compound is contested when a visible leaf is, when NR is
 /// under .5, when its `not_all` valuation is at least .5, or on a live
 /// refuting edge of its own. Each compound here trips exactly one of the
 /// first three; every compound serves .5 today, uncontested:
@@ -1375,7 +1376,7 @@ async fn each_contested_disjunct_flips_a_compound_into_contested(pool: PgPool) {
 
 // ── the strict-entry replay's rank moves and exposure weights ───────────────
 
-/// The strict-entry replay (SPEC §10.4): `confirmed` flips and rank moves of
+/// The strict-entry replay: `confirmed` flips and rank moves of
 /// compounds, each also weighted by recall and graph-view exposure. Leaves
 /// serve their `truth_value` .8 today and their fold's `BetP` under strict.
 ///
@@ -1461,7 +1462,8 @@ async fn the_strict_entry_replay_weights_flips_and_rank_moves_by_exposure(pool: 
 
 // ── the first-10 metric ─────────────────────────────────────────────────────
 
-/// SPEC §10.4: no event may lose more than one of its first ten. Losers (a
+/// The replay's bound: no event may lose more than one of its first ten
+/// results. Losers (a
 /// cache of .7 over a refutation .8, so the fold's .1) sit at positions 0, 1
 /// and 10 of an 11-id event at `min_truth` .5, with eight passing atoms
 /// (.9 support, served .95) between them: 3 lost, 2 of them in the first ten.
@@ -1565,7 +1567,7 @@ async fn make_spine(pool: &PgPool, id: Uuid) {
     .expect("spine level");
 }
 
-/// A spine compound is served a profile (SPEC §2.2), whose Bel is a Fréchet
+/// A spine compound is served a profile of its leaves, whose Bel is a Fréchet
 /// floor, never a conjunction; the compound tallies the cutover is reviewed
 /// on count conjunctions, and spines on their own.
 ///
@@ -1653,7 +1655,7 @@ async fn spine_compounds_are_tallied_apart_from_conjunctions(pool: PgPool) {
 /// Under `aef_standalone` only standalones fold under the AEF; a leaf keeps
 /// today's value, so its fold is not what the run serves and is not in the
 /// mismatch denominator, and the compound numbers read leaf folds the run
-/// does not serve. The fold mismatch is the floor-viewer measure (SPEC §1.3)
+/// does not serve. The fold mismatch is the floor-viewer measure
 /// only for the anonymous viewer under `aef`.
 ///
 /// * `st`: a standalone with a support .9 (fold `BetP` .95) and a stale cache
@@ -1722,9 +1724,9 @@ async fn the_target_fold_bounds_the_fold_mismatch_and_flags_compound_statistics(
 
 // ── the drift decomposition: the clamp stage and compounds ──────────────────
 
-/// SPEC §10.4 names a clamp-residue stage (0c) between (0b) and (1); the
-/// report cannot separate it, so it is present and null, and the next stage
-/// absorbs it.
+/// The drift decomposition has a clamp-residue stage (0c) between (0b) and
+/// (1); the report cannot separate it, so it is present and null, and the next
+/// stage absorbs it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_drift_decomposition_carries_the_clamp_stage_as_null(pool: PgPool) {
     let author = agent(&pool).await;
@@ -1751,7 +1753,7 @@ async fn the_drift_decomposition_carries_the_clamp_stage_as_null(pool: PgPool) {
     );
 }
 
-/// A compound's decomposition (SPEC §10.4), in Bel: (a) the legacy own-fold
+/// A compound's decomposition, in Bel: (a) the legacy own-fold
 /// (today's cache), (b) R-DEP without attribution (not separable here,
 /// null), (c) R-DEP with attribution, (d) (c) met by the `not_all`
 /// valuation; and the product-frame `BetP` as its own line.
@@ -1829,7 +1831,7 @@ async fn edge_with(
 }
 
 /// Every obstruction that vanishes or appears under a candidate mode has a
-/// cause (SPEC §1.3, §10.4). `contradicts` caps its target's Bel at
+/// cause. `contradicts` caps its target's Bel at
 /// 1 - .9 x Bel(source); a `supports` edge floors it at .8 x Bel(source).
 /// Atoms marked (w) were written through the single atom-cache writer.
 ///
