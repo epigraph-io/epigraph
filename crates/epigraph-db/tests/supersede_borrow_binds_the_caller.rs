@@ -300,8 +300,10 @@ async fn a_borrow_whose_caller_is_in_scope_lands(pool: PgPool) {
 /// writer is the author). An act that credits an agent which is neither the
 /// stamp nor a named borrow (the unbound U) is a successor attributed to an
 /// unrelated agent, and the trigger binds that author: `OPL01`, nothing
-/// written. (Before P3 the successor inherited X, so the U-recording act
-/// landed with only the stamp checked.)
+/// written. (Before P3 the successor inherited X, so that act passed the
+/// binding, and migration 432 refused its act edge `AUT02`; the binding now
+/// refuses it first, at the successor's INSERT. 432's own refusal is pinned
+/// by `authored_source_guard.rs`.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn with_no_borrow_named_the_stamp_is_bound_as_before(pool: PgPool) {
     let w = world(&pool).await;

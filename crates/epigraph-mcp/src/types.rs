@@ -18,7 +18,7 @@ macro_rules! novelty_threshold_doc {
              dedup). Default 0.05: a nearer match returns the EXISTING claim id instead of \
              inserting a new claim, and ",
             $corroborates,
-            " (an evidence row, its BBA combined into the claim's belief, an AUTHORED edge \
+            " (an evidence row, its BBA combined into the claim's belief, a CORROBORATED edge \
              from you; the claim's truth_value, labels and content stay its owner's): the \
              response carries deduplicated.by='novelty_gate' and corroboration.evidence_id. \
              If you cannot write that claim, or it has a different visibility than this \
@@ -1063,6 +1063,12 @@ pub struct FindWorkflowParams {
 
     #[schemars(description = "Maximum number of workflows to return (default 5)")]
     pub limit: Option<i64>,
+
+    #[schemars(
+        description = "Portability filter: \"portable\" (only workflows their owning team marked portable), \"host:<name>\" (marked as needing that host) or \"host-bound\" (every workflow NOT marked portable). Unmarked hierarchical workflows and every flat workflow claim count as host-bound. Omit for no filter."
+    )]
+    #[serde(default)]
+    pub portability: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1291,6 +1297,12 @@ pub struct ListWorkflowsParams {
         description = "When true, also list deprecated workflows: a hierarchical lineage every generation of which that you can read was retired by deprecate_workflow (its `retired_at` is set; each entry reports `retired_at` and `head_deprecated`) and a flat workflow claim that is no longer current. A lineage whose head is deprecated but which still has a live generation is listed either way. Defaults to false."
     )]
     pub include_deprecated: Option<bool>,
+
+    #[schemars(
+        description = "Portability filter, as find_workflow's: \"portable\", \"host:<name>\" or \"host-bound\" (unmarked counts as host-bound). A lineage is tested on its live generation (live_workflow_id; the head when none is live). \"portable\" and \"host:<name>\" list no flat workflow claims. Omit for no filter."
+    )]
+    #[serde(default)]
+    pub portability: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1312,6 +1324,12 @@ pub struct FindWorkflowHierarchicalParams {
         description = "Minimum truth value (belief) to surface; defaults to 0.3. Rows deprecate_workflow retired (`retired_at` set) are hidden unless min_truth is at or below 0.05: pass 0.0 to include deprecated workflows. Exception: with resolve_to_latest=true the lineage head of each matched canonical_name is always returned, flagged `lineage_head_deprecated` when it is retired, whatever min_truth is."
     )]
     pub min_truth: Option<f64>,
+
+    #[schemars(
+        description = "Portability filter, as find_workflow's: \"portable\", \"host:<name>\" or \"host-bound\" (unmarked counts as host-bound). Every returned row passes it; with resolve_to_latest a lineage head that does not pass is left out, and the rows that do still say whether they are the head. Omit for no filter."
+    )]
+    #[serde(default)]
+    pub portability: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1404,6 +1422,26 @@ pub struct StartWorkflowRunParams {
     )]
     #[serde(default)]
     pub canonical_name: Option<String>,
+
+    #[schemars(
+        description = "Refuse to start, writing nothing, unless the generation to lock passes this portability filter (\"portable\", \"host:<name>\" or \"host-bound\"; unmarked counts as host-bound). With canonical_name the live head is tested; an older generation is never substituted. A marker counts only while this plan has the wfd1 it was set on; a plan edited since is unmarked."
+    )]
+    #[serde(default)]
+    pub portability: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetWorkflowPortabilityParams {
+    #[schemars(
+        description = "The `workflows`-table id of the generation to mark (one generation; a later generation starts unmarked)."
+    )]
+    pub workflow_id: String,
+
+    #[schemars(
+        description = "\"portable\" (runs in any agent harness: its steps name no host container path, chat tool or host-only tool) or \"host:<name>\" (needs that host), or null to clear the marker (unmarked is host-bound). A marker is bound to the plan's current wfd1."
+    )]
+    #[serde(default)]
+    pub portability: Option<String>,
 }
 
 // ── Graph ──
@@ -1749,8 +1787,10 @@ pub struct SubmitClaimResponse {
 /// and the independent corroboration a Dempster-Shafer belief is built to
 /// count was lost. Now the submission's evidence is attached to the existing
 /// claim instead (`novelty_gate::corroborate`): an evidence row, its BBA
-/// combined into the claim's belief, and an `AUTHORED` edge from the caller
-/// marked `corroboration: true`. No claim row is written, and the existing
+/// combined into the claim's belief, and a `CORROBORATED` edge from the
+/// caller marked `corroboration: true` (not `AUTHORED`: the caller re-asserted
+/// the claim, it did not write it; ownership spec P4). No claim row is
+/// written, and the existing
 /// claim's `truth_value`, labels and content are its owner's and unchanged.
 ///
 /// When the caller may not attach to that claim, or attaching would move its
@@ -2828,6 +2868,10 @@ pub struct FindWorkflowResult {
     /// workflow that the caller can read (backlog 41d7b27a), `[]` when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<WorkflowReference>>,
+    /// The portability marker (backlog 893cb6d6): `"portable"` or
+    /// `"host:<name>"`, null when unmarked (host-bound). A flat workflow claim
+    /// has no marker: null.
+    pub portability: Option<String>,
 }
 
 /// The promotion gate's verdict on a workflow variant as discovery shows it.

@@ -97,8 +97,9 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("community_members", COMMUNITY),
     ("entities", REGISTRY),
     ("entity_types", REGISTRY),
-    ("experiment_results", OPERATIONAL),
-    ("experiments", OPERATIONAL),
+    // `experiments` and `experiment_results` left this list with migration 426
+    // (backlog 75d6dd3c): both carry their parent's tenancy under FORCEd row
+    // security.
     ("graph_cluster_runs", DERIVED_CLUSTER),
     ("graph_clusters", DERIVED_CLUSTER),
     ("match_candidates", MATCH),
@@ -120,6 +121,9 @@ const CLOSED: &[&str] = &[
     // Migration 149: an authority table (which client's agent writes for which
     // human), written only through maintenance definers.
     "author_binding_clients",
+    // Migration 431: an authority table (which service client's agent reads
+    // a team's authority answer), written only through maintenance definers.
+    "team_authority_readers",
     // Migration 165: an authority table (which role confers which group),
     // written only by maintenance definers or a guarded maintenance statement.
     "group_role_bindings",
@@ -168,6 +172,9 @@ const NO_WRITE: &[&str] = &[
     // Migration 149: written only through maintenance definers; the
     // application role holds SELECT only.
     "author_binding_clients",
+    // Migration 431: written only through maintenance definers; the
+    // application role holds no privilege at all.
+    "team_authority_readers",
     "authorization_votes",
     "authorizers",
     // Migration 345: belief-propagation messages, written only on a

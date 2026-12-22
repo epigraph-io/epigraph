@@ -566,14 +566,24 @@ async fn merge_properties_preserves_siblings_and_overwrites_target(pool: sqlx::P
         .await
         .unwrap();
 
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+        .bind(Uuid::from(persisted.id))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let writer = crate::visibility::Viewer::test_scoped(agent_id, vec![owner]);
+    let mut conn = pool.acquire().await.unwrap();
+
     // Merge a promotion verdict — `level` must survive.
-    ClaimRepository::merge_properties(
-        &pool,
+    let written = ClaimRepository::merge_properties(
+        &mut conn,
+        &writer,
         persisted.id,
         &serde_json::json!({"promotion": {"promotable": true, "lower_bound": 0.72}}),
     )
     .await
     .unwrap();
+    assert!(written);
     let row: (serde_json::Value,) = sqlx::query_as("SELECT properties FROM claims WHERE id = $1")
         .bind(Uuid::from(persisted.id))
         .fetch_one(&pool)
@@ -584,13 +594,15 @@ async fn merge_properties_preserves_siblings_and_overwrites_target(pool: sqlx::P
 
     // Re-merge with promotable=false (a demotion) — overwrites the promotion
     // sub-object, `level` still preserved.
-    ClaimRepository::merge_properties(
-        &pool,
+    let written = ClaimRepository::merge_properties(
+        &mut conn,
+        &writer,
         persisted.id,
         &serde_json::json!({"promotion": {"promotable": false}}),
     )
     .await
     .unwrap();
+    assert!(written);
     let row2: (serde_json::Value,) = sqlx::query_as("SELECT properties FROM claims WHERE id = $1")
         .bind(Uuid::from(persisted.id))
         .fetch_one(&pool)
@@ -604,6 +616,19 @@ async fn merge_properties_preserves_siblings_and_overwrites_target(pool: sqlx::P
         row2.0["promotion"]["promotable"], false,
         "promotion sub-object overwritten — bidirectional, no stale mark"
     );
+
+    // A viewer that does not write the claim's group matches no row, on this
+    // superuser harness too: the predicate is the statement's own.
+    let stranger = crate::visibility::Viewer::test_scoped(Uuid::new_v4(), vec![Uuid::new_v4()]);
+    let written = ClaimRepository::merge_properties(
+        &mut conn,
+        &stranger,
+        persisted.id,
+        &serde_json::json!({"promotion": {"promotable": true}}),
+    )
+    .await
+    .unwrap();
+    assert!(!written, "a non-writer writes nothing");
 }
 
 #[sqlx::test(migrations = "../../migrations")]

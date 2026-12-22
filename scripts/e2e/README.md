@@ -107,7 +107,8 @@ precisely why production admits writes a clean schema refuses.
 | `drive.sh <binary> <label> <a\|b>` | `set-config` + `run-e2e` + the embedding verdict, in one call. |
 | `set-config.sh a\|b` | Switches the schema configuration. Reads `helper.sql` and `fn2.sql`. |
 | `auth-lib.sh` (sourced) | The write listener the probes share (backlog dcfec6b6): `e2e_auth_init` makes a per-run HS256 secret (memory and the server's environment only, never disk or an argv), a WRITER agent with its personal group, and a `claims:read,claims:write` bearer for it (`E2E_AUTH`, curl arguments); `e2e_writer_exec` starts the server with that secret and no unauthenticated flag; `e2e_mint` / `e2e_new_agent` make further callers. Each run's writer is a fresh agent, so a probe's "own" rows are that caller's, read back off a write as before (README trap 1). |
-| `test-auth-lib.sh` | Self-test of `auth-lib.sh` and of the six probes' use of it (CI runs it): no database, no network. |
+| `probe-lib.sh` (sourced) | Checks that fail the run: `e2e_check` / `e2e_check_like` print one PASS or FAIL line, `e2e_finish` exits 1 on any FAIL. And `e2e_register_human`: migration 122 links an agent only to a REGISTERED human operator. `probe-operator.sh` (all arms), `probe-httpid.sh` (`oauth`, `retired`, `startup`), `probe-batch-h.sh` (`op_http`, `review_http`'s workflow half, `cascade`) and `probe-http-labels.sh` hold checks. Every other arm still prints rows for a reader to compare with its "(expect ...)" text, and exits 0 whatever they say. |
+| `test-auth-lib.sh` | Self-test of `auth-lib.sh`, of the six probes' use of it, and of `probe-lib.sh` (CI runs it): no database, no network. |
 
 `probe-workflow.sh`'s `b2a` mode **seeds on B, then drops the orphan policies and
 measures on A**. That is the R3 remediation itself.
@@ -549,15 +550,13 @@ decision or conversion before the operator drops `claims_privacy`,
    - `evolve_step`: 42501 on A. Its population was step claims authored by
      `workflow-ingest-system`; since workflow writes moved to the caller, new
      steps are authored by their caller, and `evolve_step` writes as its caller
-     under the lineage authority gate (submitter, its operator, an agent acting
-     for the submitter or for the submitter's operator through a live operator
-     link, a writer of the
-     workflow's owner group, or the audited admin path).
-   - `refresh_workflow_promotion`'s `merge_properties`: same population, same H3
-     question. Its A behaviour is measured: on a member's own group-private
-     variant the tool fails at this write with the opaque -32603 and writes
-     nothing (`epigraph-mcp/tests/write_tool_source_reads_app_role.rs`,
-     `refresh_promotion_on_a_members_private_variant_fails_at_the_unstamped_write`).
+     under the lineage authority gate (a live writer of the workflow's owner
+     group, or the audited admin path; since ownership P1 the recorded
+     submitter admits nobody).
+   - `refresh_workflow_promotion`: CONVERTED (backlog d7368e01). The verdict is
+     written on the caller's stamped transaction and needs a writer of the
+     variant's owner group; another group's variant is refused `not_claim_writer`
+     (`epigraph-mcp/tests/write_tool_source_reads_app_role.rs`).
    - `mark_duplicate`: CONVERTED in batch H-b (gate read, dedup and cascade on
      one caller-stamped transaction); both retraction cascades are stamped from
      the caller with a savepoint per edge and per target. A downstream claim the
@@ -618,6 +617,11 @@ decision or conversion before the operator drops `claims_privacy`,
    policies admit it; on A the stamped write now refuses it (403). The authority
    decision is #374 / H3.
 8. **H3, hierarchical workflows: PARTLY closed by batch H-b, forward-only.**
+   SUPERSEDED by ownership P1: the workflow's OWNER GROUP controls it on every
+   transport (a live writer edits it and publishes the next generation, plus the
+   audited admin path over HTTP; only a live admin of the group retires it, with
+   no `claims:admin` arm, ruling 99bf36ee), and the recorded submitter admits
+   nobody. What batch H-b did, as measured then:
    `add_step` / `delete_step` (MCP and HTTP) and every NEW GENERATION check the
    caller against the workflow's recorded submitter (the submitter, its
    operator, or the audited admin arm; over HTTP only, stdio unchanged). A new
@@ -632,9 +636,9 @@ decision or conversion before the operator drops `claims_privacy`,
    generation of a legacy lineage records no submitter either, and stdio is
    unchanged. The `--allow-unauthenticated-http` context (claims:admin, no
    client record) now gets ADM02 on legacy rows.
-   `evolve_step`, `refresh_workflow_promotion` and `report_hierarchical_outcome`
-   (item 4; the last is an unguarded read-modify-write of `workflows.metadata`
-   counters) are not covered. Measured by
+   `evolve_step` and `report_hierarchical_outcome` (item 4; the last is an
+   unguarded read-modify-write of `workflows.metadata` counters) are not
+   covered. Measured by
    `epigraph-mcp/tests/workflow_caller_authority.rs`, the API
    `workflow_lineage_and_admin_arm_are_checked_over_http` and
    `a_legacy_workflow_is_refused_to_a_stranger_over_http`, and

@@ -92,6 +92,12 @@ const ARMED_REFUSE_ONLY: &[(&str, &str)] = &[
     // record's tenancy; an elevated session reads it as its plain viewer does
     // and writes none, as for recorded runs.
     ("provenance_log", "T-PLAN"),
+    // T-PLAN (migration 426, backlog 75d6dd3c): an experiment carries its
+    // hypothesis's tenancy and a result its experiment's; an elevated session
+    // reads them as its plain viewer does and writes none, as for recorded
+    // runs.
+    ("experiments", "T-PLAN"),
+    ("experiment_results", "T-PLAN"),
     // T-PAPER (migration 246, backlog 34864fb5): a paper row carries its
     // ingest's tenancy; an elevated session reads it as its plain viewer does
     // and writes none, as for workflow rows.
@@ -117,6 +123,8 @@ const ARMED_AFTER_126: &[&str] = &[
     "claim_embeddings",
     "provenance_log",
     "workflow_runs",
+    "experiments",
+    "experiment_results",
 ];
 
 /// No elevated policy, each for a reason. None grants the application a write
@@ -758,6 +766,16 @@ async fn restore_126_tables(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("the 430 undo applies at head");
+    // 426 re-states 405's `epigraph_node_tenancy` (the experiment arms),
+    // whose body 405's undo checks, so its undo runs before 405's.
+    let undo_426 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/426-undo.sql"),
+    )
+    .expect("426-undo.sql");
+    sqlx::raw_sql(&undo_426)
+        .execute(pool)
+        .await
+        .expect("the 426 undo applies at head");
     // 421's follow arm on `agents` names 405's `scope_group_id`, which 405's
     // undo drops, so 421's undo runs first.
     let undo_421 = std::fs::read_to_string(
@@ -854,14 +872,24 @@ async fn rerunning_126_changes_nothing(pool: PgPool) {
         .into_iter()
         .filter(|(t, _)| !t.starts_with("harvester_"))
         .collect();
-    // `restore_126_tables` runs 421's undo first, which drops
-    // `provenance_log`'s policies, and 420's, which drops `claim_embeddings`
-    // with its policies; the rest of head's census holds.
+    // `restore_126_tables` runs 430's undo, which changes no policy, then
+    // 426's, which drops the `experiments` and `experiment_results` policies,
+    // then 421's, which drops `provenance_log`'s, and 420's, which drops
+    // `claim_embeddings` with its policies; the rest of head's census holds.
     assert_eq!(
         before,
         expected()
             .into_iter()
-            .filter(|(t, s)| !s.is_empty() && t != "claim_embeddings" && t != "provenance_log")
+            .filter(|(t, s)| {
+                !s.is_empty()
+                    && !matches!(
+                        t.as_str(),
+                        "claim_embeddings"
+                            | "provenance_log"
+                            | "experiments"
+                            | "experiment_results"
+                    )
+            })
             .collect()
     );
 }

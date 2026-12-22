@@ -48,19 +48,25 @@ async fn find_workflow_labels_promotable_as_self_reported(pool: PgPool) {
     let unevaluated =
         seed_workflow_claim(&pool, &format!("{phrase} unevaluated"), &["c", "d"]).await;
     // What `refresh_workflow_promotion` writes onto the variant claim.
-    ClaimRepository::merge_properties(
-        &pool,
+    let owner = fixture::adopt_claim(&pool, evaluated).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let written = ClaimRepository::merge_properties(
+        &mut conn,
+        &owner,
         ClaimId::from_uuid(evaluated),
         &serde_json::json!({"promotion": {"promotable": true, "lower_bound": 0.72}}),
     )
     .await
     .expect("write the promotion verdict");
+    assert!(written, "FIXTURE: the verdict is written");
+    drop(conn);
 
     let server = build_test_server(pool.clone());
     let result = epigraph_mcp::tools::workflows::find_workflow(
         &server,
         &viewer,
         epigraph_mcp::types::FindWorkflowParams {
+            portability: None,
             goal: phrase.clone(),
             limit: Some(10),
             min_truth: Some(0.0),

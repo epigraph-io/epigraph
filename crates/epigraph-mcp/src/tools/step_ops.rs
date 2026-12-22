@@ -115,9 +115,10 @@ fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> McpError {
 
 /// The caller's authority over the head of `canonical_name` (batch H-b, H3;
 /// see `tools::workflow_authority`): `need` over its owner group (a writer
-/// for `add_step`, an admin for `delete_step`), or the audited admin arm. An unknown name is left to the executor,
-/// which reports it as not found. Returns the head and the grant, so an admin
-/// write can be audited on the same transaction once it has been made.
+/// for `add_step`, an admin for `delete_step`), or, for `add_step` only, the
+/// audited admin arm. An unknown name is left to the executor, which reports it
+/// as not found. Returns the head and the grant, so the write can be recorded
+/// on the same transaction once it has been made.
 #[allow(clippy::too_many_arguments)]
 async fn require_authority_over(
     server: &EpiGraphMcpFull,
@@ -362,9 +363,8 @@ pub async fn delete_step(
     )
     .await
     .map_err(map_step_err)?;
-    // The arm that admitted the caller is recorded with the write: the admin
-    // arm's audit row, or the provenance row of any other arm (stdio included,
-    // backlog 222289f3).
+    // The write's provenance row, naming the owner-group arm that admitted it
+    // (stdio included, backlog 222289f3): a retirement has no admin arm.
     if let Some((head, grant)) = authority {
         crate::tools::workflow_authority::record_workflow_write(
             &mut tx,

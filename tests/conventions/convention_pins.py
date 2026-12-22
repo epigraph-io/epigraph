@@ -187,6 +187,45 @@ PINS: tuple[Pin, ...] = (
         needle='`CLAUDE.md`, "Belief values: f64, reproducible per platform only"',
         incident="de039f69",
     ),
+    # --- CLAUDE.md, "MIRA independence" (and its architecture note) --------
+    Pin(
+        id="mira-core-names-no-mira-term",
+        file="CLAUDE.md",
+        section_start="## MIRA independence",
+        section_end=None,
+        needle=(
+            "the kernel, the API, the MCP server and the migrations name no MIRA "
+            "IRI or term"
+        ),
+        incident="1116d02e",
+    ),
+    Pin(
+        id="mira-adapter-only-through-public-api",
+        file="CLAUDE.md",
+        section_start="## MIRA independence",
+        section_end=None,
+        needle=(
+            "A MIRA adapter lives in its own package and talks to EpiGraph only "
+            "through the public REST and MCP API"
+        ),
+        incident="1116d02e",
+    ),
+    Pin(
+        id="mira-lint-named-in-claude-md",
+        file="CLAUDE.md",
+        section_start="## MIRA independence",
+        section_end=None,
+        needle="`.github/scripts/mira-independence-lint.py`",
+        incident="1116d02e",
+    ),
+    Pin(
+        id="mira-architecture-note-rule",
+        file="docs/architecture/mira-independence.md",
+        section_start="## 1. The rule",
+        section_end=None,
+        needle="Nothing in the kernel is keyed to MIRA",
+        incident="1116d02e",
+    ),
     # --- Backlog evidence tier (docs/conventions, pointed at from CLAUDE.md) -
     Pin(
         id="backlog-candidate-label-defined",

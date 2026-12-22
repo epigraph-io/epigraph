@@ -123,6 +123,7 @@ pub mod webhook;
 pub mod workflow;
 pub mod workflow_execution;
 pub mod workflow_outcome_metrics;
+pub mod workflow_portability;
 pub mod workflow_run;
 
 // Re-export all repositories for convenience
@@ -268,7 +269,7 @@ pub use event::{EventCursor, EventQuery, EventRepository, EventRow};
 pub use evidence::{
     DatasetEvidence, DerivationEvidence, EvidenceAtTimeRow, EvidenceClaimLink, EvidenceDetailRow,
     EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceListFilter, EvidenceListRow,
-    EvidenceRepository, EvidenceSearchResult, EvidenceTenancy,
+    EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, FigureClaimSearchResult,
 };
 pub use experiment::{
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
@@ -357,7 +358,8 @@ pub use evidence_encryption::{EvidenceEncryptionRepository, EvidenceEncryptionRo
 pub use group::{GroupRepository, GroupRow};
 pub use group_key_epoch::{GroupKeyEpochRepository, KeyEpochRow, RotateOutcome};
 pub use group_membership::{
-    Control, ControlVerb, GroupMembershipRepository, MembershipRow, RevokeOutcome,
+    Control, ControlVerb, GroupMembershipRepository, MembershipRow, RevokeOutcome, TeamAuthority,
+    TeamAuthorityOutcome,
 };
 pub use instance_admin::{InstanceAdminRepository, InstanceAdminRow};
 pub use job::{JobRepository, JobRow, JobTxError, ReapedRow, StrandedPlanRow};
@@ -380,6 +382,7 @@ pub use supersede_delta::{EdgeKeyedBba, FactorlessEdge, SupersedeDeltaRepository
 pub use system_agent::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use task::{TaskRepository, TaskRow};
 pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};
+pub use workflow_portability::{PortabilityFilter, PortabilityMarker, StoredPortability};
 pub use workflow_run::{WorkflowRunRepository, WorkflowRunRow};
 
 /// Compare what a write could SEE with what it CHANGED, and refuse loudly when

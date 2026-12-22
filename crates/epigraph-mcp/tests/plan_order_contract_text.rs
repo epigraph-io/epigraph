@@ -158,3 +158,13 @@ fn get_workflow_plan_names_chain_order_outside_the_digest() {
         "add_step points at chain_order"
     );
 }
+
+/// `get_workflow_plan` names the row's `owner_group_id` (the group that owns
+/// the generation) and says it is outside the digest, as `chain_order` is.
+#[test]
+fn get_workflow_plan_names_the_row_owner_group_outside_the_digest() {
+    let d = description("get_workflow_plan");
+    let needle =
+        "submitter, owner_group_id: the group that owns this generation, outside the digest)";
+    assert!(d.contains(needle), "missing {needle:?}; got: {d}");
+}

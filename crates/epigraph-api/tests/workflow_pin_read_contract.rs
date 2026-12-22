@@ -45,9 +45,10 @@
 //!   and neither application role may UPDATE or DELETE `operator_links`). So
 //!   the test characterizes the refusal: after the curator's acting link is
 //!   ended the documented way (its writer row in the operator group revoked),
-//!   `operator_of_author` still names the FIRST operator, who keeps the
-//!   operator arm over the curator's workflows on REST and on MCP, and the
-//!   second human never gains it. A linked curator cannot publish over REST:
+//!   `operator_of_author` still names the FIRST operator. Neither human gains
+//!   any authority over the curator's workflows from the link, on REST or on
+//!   MCP: only a writer of the owner group has it. So a handover brings a new
+//!   curator (`role_handover_curator.rs`). A linked curator cannot publish over REST:
 //!   the ingest route refuses its token, before and after the acting link
 //!   ends.
 //! * (f) Who can publish once operator binding is ARMED, with the ingest
@@ -73,10 +74,10 @@
 //!   group-private plan a member's report resolves the steps, and a
 //!   non-member, which reads none of the plan's `executes` edges, is answered
 //!   404 (MCP: the unknown-id error) with nothing written.
-//! * `executes` edge mutation: any principal that writes G (an `admin` or a
-//!   plain `writer` row) can rewrite `plan_index` and retract an `executes`
-//!   edge of a G-private workflow, over REST and over the stdio MCP tools; a
-//!   reader and a non-member cannot, on either.
+//! * `executes` edge mutation: only a live ADMIN of G rewrites `plan_index` or
+//!   retracts an `executes` edge of a G-private workflow, over REST and over
+//!   the stdio MCP tools; a plain writer, a reader and a non-member cannot, on
+//!   either (ruling a0d4b610).
 //!
 //! # How a workflow becomes group-private here
 //!
@@ -1085,7 +1086,8 @@ async fn workflow_authority_keeps_the_first_operator_because_a_relink_is_refused
     let (s, b) = api.add_step(&o2_t, name, "second operator, before").await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
 
-    // The re-link the handover needs is refused through every shipped path.
+    // A re-link is refused through every shipped path, so a handover brings a
+    // new curator instead (`role_handover_curator.rs`).
     assert_relink_refused(&pool, curator, o2).await;
     // End the acting link the documented way, then try the re-link again.
     revoke_membership(&pool, og1, curator).await;
@@ -1649,15 +1651,14 @@ async fn stdio_delete_edge(
     Ok(())
 }
 
-/// CHARACTERIZATION. Nothing in the edge mutation paths looks at
-/// `relationship`: any principal that writes G rewrites an `executes` edge's
-/// `plan_index` and retracts another, on REST with real tokens and on the
-/// stdio MCP tools; a reader of G and a non-member are refused on both and
-/// write nothing. "Writes G" is an `admin` or a plain `writer` row, and both
-/// are exercised. A retracted edge stays in the edge listing with `valid_to`
-/// set, so a reader that does not filter on `valid_to` still counts it.
+/// An `executes` edge of a G-private plan is rewritten and retracted through
+/// the generic edge tools only by a live ADMIN of G (ruling a0d4b610), on REST
+/// with real tokens and on the stdio MCP tools; a plain WRITER and a reader of
+/// G are refused `WEX02`, a non-member is told "not found", and none of them
+/// writes. A retracted edge stays in the edge listing with `valid_to` set, so
+/// a reader that does not filter on `valid_to` still counts it.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: PgPool) {
+async fn only_a_group_admin_rewrites_plan_index_and_retracts_an_executes_edge(pool: PgPool) {
     let w = private_workflow(&pool, small_extraction("acme-mutable-plan", 4)).await;
     let reader_t = token(w.reader, WRITE_SCOPES);
     let edges = w.api.executes_edges(&reader_t, w.workflow_id).await;
@@ -1673,9 +1674,12 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
     let patch = json!({"properties": {"plan_index": 7}});
 
     // ── REST ──
-    // A reader can see the edge but does not write G: 403. A non-member cannot
-    // see it at all: 404.
+    // A reader and a plain writer can see the edge but do not administer G:
+    // 403 WEX02. A non-member cannot see it at all: 404.
+    let (plain_writer, _) = fixture::seed_agent_with_group(&pool, "workflow-plan-writer").await;
+    add_member(&pool, w.g, plain_writer, "writer").await;
     for (who, label, refused) in [
+        (plain_writer, "plain writer", StatusCode::FORBIDDEN),
         (w.reader, "reader", StatusCode::FORBIDDEN),
         (w.stranger, "non-member", StatusCode::NOT_FOUND),
     ] {
@@ -1692,6 +1696,11 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
             status, refused,
             "{label} must not patch the executes edge: {body}"
         );
+        assert_eq!(
+            body.to_string().contains("WEX02"),
+            refused == StatusCode::FORBIDDEN,
+            "{label}: {body}"
+        );
         let (status, body) = w
             .api
             .call(
@@ -1705,14 +1714,16 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
             status, refused,
             "{label} must not retract the executes edge: {body}"
         );
+        assert_eq!(
+            body.to_string().contains("WEX02"),
+            refused == StatusCode::FORBIDDEN,
+            "{label}: {body}"
+        );
     }
     assert_eq!(executes_edge_state(&pool, first).await, (Some(0), true));
     assert_eq!(executes_edge_state(&pool, second).await, (Some(1), true));
 
-    // G's creator (an `admin` row) patches; a member with a plain `writer`
-    // row retracts.
-    let (plain_writer, _) = fixture::seed_agent_with_group(&pool, "workflow-plan-writer").await;
-    add_member(&pool, w.g, plain_writer, "writer").await;
+    // G's creator (an `admin` row) patches and retracts.
     let (status, body) = w
         .api
         .call(
@@ -1733,14 +1744,14 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
         .call(
             Method::DELETE,
             &format!("/api/v1/edges/{second}"),
-            &token(plain_writer, WRITE_SCOPES),
+            &token(w.writer, WRITE_SCOPES),
             None,
         )
         .await;
     assert_eq!(
         status,
         StatusCode::NO_CONTENT,
-        "a plain writer of G retracts it: {body}"
+        "G's admin retracts it: {body}"
     );
 
     let after = w.api.executes_edges(&reader_t, w.workflow_id).await;
@@ -1765,6 +1776,9 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
 
     // ── stdio MCP (`do_patch_edge`, `do_delete_edge`) ──
     // Each server acts as its own agent, as a container's `epigraph-mcp` does.
+    let mcp_admin = mcp_server(&pool, 0xB2).await;
+    let admin_agent = stdio_agent(&pool, &mcp_admin, 0xB2).await;
+    add_member(&pool, w.g, admin_agent, "admin").await;
     let mcp_writer = mcp_server(&pool, 0xC3).await;
     let writer_agent = stdio_agent(&pool, &mcp_writer, 0xC3).await;
     add_member(&pool, w.g, writer_agent, "writer").await;
@@ -1774,9 +1788,11 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
     let mcp_stranger = mcp_server(&pool, 0xE5).await;
     stdio_agent(&pool, &mcp_stranger, 0xE5).await;
 
-    // A reader of G sees the edge, so its refusal is the named owner refusal;
-    // a non-member does not, so its refusal is "not found". Neither writes.
-    for (server, label, owner_refusal) in [
+    // A reader and a plain writer of G see the edge, so their refusal is the
+    // coded WEX02; a non-member does not, so its refusal is "not found". None
+    // of them writes.
+    for (server, label, coded) in [
+        (&mcp_writer, "MCP plain writer", true),
         (&mcp_reader, "MCP reader", true),
         (&mcp_stranger, "MCP non-member", false),
     ] {
@@ -1790,28 +1806,24 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
             ("retract", stdio_delete_edge(server, fourth).await.err()),
         ] {
             let e = refusal.unwrap_or_else(|| panic!("{label} must not {what} the executes edge"));
-            let not_owner = e.data.as_ref().map(|d| d["error"] == "not_owner");
+            let wex02 = e.data.as_ref().map(|d| d["code"] == "WEX02");
             assert_eq!(
-                not_owner == Some(true),
-                owner_refusal,
-                "{label}: refused as not_owner = {owner_refusal}: {e:?}"
+                wex02 == Some(true),
+                coded,
+                "{label}: refused WEX02 = {coded}: {e:?}"
             );
-            assert_eq!(
-                e.message.contains("not found"),
-                !owner_refusal,
-                "{label}: {e:?}"
-            );
+            assert_eq!(e.message.contains("not found"), !coded, "{label}: {e:?}");
         }
     }
     assert_eq!(executes_edge_state(&pool, third).await, (Some(2), true));
     assert_eq!(executes_edge_state(&pool, fourth).await, (Some(3), true));
 
-    stdio_patch_edge(&mcp_writer, third, json!({"plan_index": 9}))
+    stdio_patch_edge(&mcp_admin, third, json!({"plan_index": 9}))
         .await
-        .expect("a plain writer of G patches plan_index over stdio");
-    stdio_delete_edge(&mcp_writer, fourth)
+        .expect("an admin of G patches plan_index over stdio");
+    stdio_delete_edge(&mcp_admin, fourth)
         .await
-        .expect("a plain writer of G retracts over stdio");
+        .expect("an admin of G retracts over stdio");
     assert_eq!(
         executes_edge_state(&pool, third).await,
         (Some(9), true),

@@ -1894,9 +1894,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "connection_origin_conn",
         "READ of no table at all: `host(inet_client_addr())` and the session's \
          `application_name`, the server's view of the CONNECTION it runs on. There is nothing to \
-         filter, so no viewer. Its only caller is `epigraph-operator grant-client-scope` / \
-         `revoke-client-scope` (batch OA1), which records the two values beside the login and the \
-         kernel uid in the `security_events` row it writes on the same transaction.",
+         filter, so no viewer. Its callers are `epigraph-operator` verbs (the client \
+         verbs, `restrict-claims`, `withdraw-claims`, the workflow verbs and others), on the \
+         maintenance connection, for their own audit records.",
     ),
     (
         "security_event.rs",
@@ -2611,14 +2611,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "workflow.rs",
         "admin_deprecate_row",
         "WRITE through migration 237's SECURITY DEFINER `epigraph_admin_deprecate_workflow_row` \
-         (re-bodied by 364), for the workflow authority gate's admin arm only (the \
+         (re-bodied by 364). No request path calls it since operator ruling 99bf36ee (a \
+         retirement has no admin arm); the binding serves the definer's own tests (the \
          `admin_patch_claim_conn` shape). The function takes the admin from the session's \
          `epigraph.principal_id`, re-checks the token's live `claims:admin` grant in \
          `oauth_clients` through `client_id`, and writes `workflows.retired_at` (now, where it \
          is NULL; nothing else) plus its `workflows.admin_write` \
          `security_events` audit row on the caller's transaction; it returns a changed-row \
-         count. There is no read to filter, and the target is the one row \
-         `require_workflow_authority`'s admin arm admitted.",
+         count. There is no read to filter.",
     ),
     (
         "workflow.rs",
@@ -2804,19 +2804,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "oauth_client.rs",
         "lock_by_id_conn",
         "READ, `FOR UPDATE`, of one `oauth_clients` row: the table has no tenancy at all, the \
-         same absent-column argument as `get_by_id_conn` above. Its only caller is \
-         `epigraph-operator grant-client-scope` / `revoke-client-scope` (batch OA1), which runs \
-         on the maintenance DSN alone and refuses a login outside `epigraph_maintenance`; the \
-         row lock is what makes the scope change it computes a compare-and-swap.",
+         same absent-column argument as `get_by_id_conn` above. Its callers are \
+         `epigraph-operator`'s client verbs (`grant-client-scope`, `grant-authority-scope`, \
+         `approve-client` and their siblings), which run on the maintenance DSN alone and refuse \
+         a login outside `epigraph_maintenance`; the row lock is what makes the change each \
+         computes a compare-and-swap.",
     ),
     (
         "oauth_client.rs",
         "set_scopes_conn",
         "WRITE of `allowed_scopes` and `granted_scopes` on one `oauth_clients` row, a table with \
          no tenancy (see `get_by_id_conn`). The authority is the caller's, not a row predicate: \
-         `epigraph-operator`'s scope commands (batch OA1) reach it only on the maintenance DSN, \
-         only for a HUMAN client and only for an admin-only scope, and write their \
-         `security_events` row on the same transaction.",
+         `epigraph-operator`'s scope commands reach it only on the maintenance DSN, for one \
+         scope at a time (`grant-client-scope`: an admin-only scope on a HUMAN client; \
+         `grant-authority-scope`: `groups:authority` on a service or human client), and write \
+         their `security_events` row on the same transaction.",
     ),
     (
         "privatization.rs",
@@ -3381,6 +3383,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "group_membership.rs",
+        "team_authority_conn",
+        "READ of NO table directly: ONE (group, agent) pair's live role and live operator, \
+         through migration 431's `epigraph_team_authority` definer. Its gate is the CALLER, not \
+         the row: the definer answers only a registered team-authority reader or a live admin \
+         of the group (the session principal) and refuses everyone else, writing one audit row \
+         per call. It returns one row and lists nothing, so a viewer predicate has no row set \
+         to filter.",
+    ),
+    (
+        "group_membership.rs",
         "live_team_writer_groups_conn",
         "READ of the CALLER's own live writer/admin memberships (migration 077's \
          `epigraph_live_memberships` definer, the read `Viewer::resolve` is built from) joined \
@@ -3632,7 +3644,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "retract_by_id",
         "WRITE. `UPDATE edges SET valid_to = now()` on one edge by primary key, on the caller's \
          stamped connection (the MCP `delete_edge` tool, the HTTP DELETE route), after \
-         `refuse_public_plan_executes`. Authority is edges_tenancy on that connection: its USING \
+         `refuse_plan_executes`. Authority is edges_tenancy on that connection: its USING \
          decides whether the row is reachable at all (an unreachable edge is `false`, i.e. not \
          found), and its WITH CHECK decides whether it may be kept.",
     ),
@@ -3640,16 +3652,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "edge.rs",
         "update_valid_to_and_properties",
         "WRITE. One `UPDATE edges` by primary key, on the caller's stamped connection (`patch_edge`, \
-         the HTTP PATCH route), after `refuse_public_plan_executes`. edges_tenancy on that \
+         the HTTP PATCH route), after `refuse_plan_executes`. edges_tenancy on that \
          connection authorises the row; an unreachable edge is `DbError::NotFound`.",
     ),
     (
         "edge.rs",
-        "refuse_public_plan_executes",
-        "WRITE GUARD (backlog 526f35fd). Reads one `edges` row by primary key, joined to its source \
-         `workflows` row, on the caller's own stamped connection, before the generic patch or \
-         retraction: refuses (WEX01) a public `executes` edge of a public plan. The read is bounded \
-         by the caller's own row security and answers a refusal, not data.",
+        "refuse_plan_executes",
+        "WRITE GUARD (backlog 526f35fd, 8aa55f85). Reads one `edges` row by primary key, joined to \
+         its source `workflows` row where the session stamp reads that row, on the caller's own \
+         stamped connection, before the generic patch or retraction: refuses (WEX01) a public \
+         `executes` edge of a public plan, and (WEX02) any other `executes` edge of a workflow to a \
+         caller that is no live admin of the workflow's owner group. An unreadable plan row \
+         answers not found. The read answers a refusal, not data.",
     ),
     (
         "edge.rs",
@@ -4133,6 +4147,28 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          privileged session, the key's own agent (the stamped principal) or an admin (AK03, \
          42501). `agent_keys` has no tenancy columns and no row security; the gate is the stamped principal, not a viewer filter.",
     ),
+    // OWN-19: the two reads `Viewer::resolve` is built from take a generic
+    // executor, so `Viewer::resolve_conn` can run them on the transaction the
+    // resolved viewer is about to stamp.
+    (
+        "group_membership.rs",
+        "list_live_for_agent",
+        "READ of NO table directly: the live `(group_id, role)` rows of ONE named principal, \
+         through migration 077's `epigraph_live_memberships` definer. It is what a Viewer is \
+         built FROM, so it runs before one exists and cannot take one. The filter is the \
+         definer's: since migration 236 it answers only for the session principal, which the \
+         statement itself stamps as `agent_id`, so it can return no other agent's rows and no \
+         tenanted content.",
+    ),
+    (
+        "group_membership.rs",
+        "list_operator_readable_teams",
+        "READ of NO table directly: the team ids ONE named principal reads through its live \
+         human, from migration 234's `epigraph_readable_teams` definer (`via = 'operator'`). As \
+         `list_live_for_agent`, it is half of the read a Viewer is built FROM, so none exists \
+         yet; since migration 346 the definer answers only for the session principal, which the \
+         statement itself stamps as `agent_id`. It returns group ids, never tenanted content.",
+    ),
     // Atlas P3a (migration 197): untenanted layout reads. Each is ONE statement
     // over `atlas_layout_*` (no claim_id, no FK to claims, no visibility or
     // owner_group_id) and `claim_themes` (no visibility or owner_group_id
@@ -4316,13 +4352,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     // `trace.rs::create` below: the control on a write is the table's
     // `WITH CHECK` against the connection's stamp, not an in-query predicate.
     // SQL unchanged in every one.
-    (
-        "claim_version.rs",
-        "create",
-        "INSERT INTO `claim_versions` (RLS, FORCEd). Widened so HTTP supersede records the \
-         version inside its viewer-stamped transaction under a SAVEPOINT; on the raw pool the \
-         unstamped INSERT was refused on every configuration and the 201 went out with no row.",
-    ),
     (
         "behavioral_execution.rs",
         "create",
@@ -4561,9 +4590,10 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "experiment.rs",
         "update_status",
         "Writes `status` (and the experiment's start/completion times) on one `experiments` or \
-         `experiment_results` row by id. Neither relation carries a `visibility` or \
-         `owner_group_id` column (see `get_for_hypothesis` below), so a `&Viewer` would be a \
-         parameter the statement could not spend; the API's callers gate on the hypothesis first. \
+         `experiment_results` row by id. Since migration 426 (backlog 75d6dd3c) each row \
+         carries its parent's tenancy under FORCEd row security, and the UPDATE is admitted \
+         only for a session that writes the row's owner group, so a `&Viewer` would add nothing \
+         the policy does not already apply; the API's callers gate on the hypothesis first. \
          Widened from `&PgPool` so `bin/experiment.rs::analyze` marks the result and the \
          experiment complete on the transaction that files the analysis and its BBA \
          (backlog 2e64b8a2). The SQL is unchanged; every `&PgPool` caller is unchanged.",
@@ -4572,14 +4602,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "experiment.rs",
         "get_for_hypothesis",
         "Reads `experiments` by `hypothesis_id`, and the statement's FROM is `experiments` alone \
-         -- it joins nothing. `experiments` is one of the relations migration 062's `tier_a` \
-         roots do NOT reach: measured at migration head 92 it carries neither a `visibility` nor \
-         an `owner_group_id` column, and row-level security is off on it \
-         (`pg_class.relrowsecurity` and `relforcerowsecurity` both false, against `claims` which \
-         is true/true). So this site has no column to attach a predicate to and no policy for a \
-         session GUC to select, and a `&Viewer` here would be a parameter the statement could \
-         not spend. THE VISIBLE ROW SET IS UNCHANGED BY THE CONVERSION, which is the honest \
-         statement: its caller `routes/hypothesis.rs::hypothesis_status` reads this beside four \
+         -- it joins nothing. Measured at migration head 92, `experiments` carried neither a \
+         `visibility` nor an `owner_group_id` column and no row security, so this site had no \
+         column to attach a predicate to. Since migration 426 (backlog 75d6dd3c) each row \
+         carries its hypothesis's tenancy under FORCEd row security, so the session stamp's \
+         policy filters the read and a `&Viewer` would repeat it. THE VISIBLE ROW SET WAS \
+         UNCHANGED BY THE CONVERSION, which is the honest statement: its caller `routes/hypothesis.rs::hypothesis_status` reads this beside four \
          tenancy-carrying reads, and the reason it now shares their connection is that the \
          handler's answer should be assembled under ONE tenancy stamp, not that this read was \
          leaking. SCOPE: \
@@ -4891,13 +4919,9 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          control depends on the connection. The update_truth_value_conn wrapper's non-test \
          callers pass their stamped transaction, so there it is claims_tenancy's WITH CHECK \
          against that connection's GUCs, as for update_labels_conn. \
-         routes/conventions.rs::forget_convention calls it twice. On a PRIVATE convention it \
-         passes its stamped transaction (claims_tenancy's WITH CHECK, after the handler's \
-         writer-only check). On a PUBLIC convention it is the one non-test raw-pool caller, \
-         NOT under a stamped WITH CHECK, after the stamped transaction commits: its gate is \
-         the handler's earlier ClaimRepository::get_by_id(&mut *tx, &viewer, ..) on that \
-         transaction, which refuses a claim the caller cannot see before any write runs \
-         (viewer_spend_lint's forget_convention row). A new \
+         routes/conventions.rs::forget_convention calls it once, on its stamped transaction, \
+         only for a writer of the convention's owner group (backlog d7368e01), so no non-test \
+         caller passes the raw pool. A new \
          raw-pool caller needs its own gate. A `&Viewer` would be spendable only through \
          splice_write, which is not this change's. SCOPE: executor only; the SQL is \
          unchanged.",
@@ -5386,10 +5410,10 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "experiment.rs",
         "create",
-        "INSERT of one `experiments` or `experiment_results` row. Neither relation carries a \
-         `visibility` or `owner_group_id` column (see `get_for_hypothesis`), so a `&Viewer` would \
-         be a parameter the statement could not spend; the API's callers gate on the hypothesis \
-         first. Widened so `routes/experiment_loop.rs` writes the row with its edge on ONE \
+        "INSERT of one `experiments` or `experiment_results` row, which takes its parent's \
+         tenancy at INSERT and is admitted only for a session that writes that group (migration \
+         426, backlog 75d6dd3c), so a `&Viewer` would have nothing to add; the API's callers gate \
+         on the hypothesis first. Widened so `routes/experiment_loop.rs` writes the row with its edge on ONE \
          stamped transaction. SCOPE: executor only; the SQL is unchanged.",
     ),
     // `ExperimentRepository::get` and `ExperimentResultRepository::get`.
@@ -5397,7 +5421,8 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "experiment.rs",
         "get",
         "READ of one `experiments` or `experiment_results` row by id; the FROM is that table \
-         alone and it joins nothing, and neither carries tenancy columns or row security. \
+         alone and it joins nothing. Since migration 426 (backlog 75d6dd3c) each row carries its \
+         parent's tenancy under FORCEd row security, so the session stamp's policy filters it. \
          `routes/experiment_loop.rs` reads the RESULT row (`ExperimentResultRepository::get`) on \
          the caller's stamped transaction after `require_experiment_hypothesis` has read the \
          hypothesis through the viewer and tied the result to the experiment. No API route reads \
@@ -5408,8 +5433,9 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "experiment.rs",
         "add_measurements",
-        "UPDATE of one `experiment_results` row by id (appends measurements). The relation \
-         carries no `visibility` or `owner_group_id` column and no row security; \
+        "UPDATE of one `experiment_results` row by id (appends measurements). The row carries \
+         its experiment's tenancy under FORCEd row security (migration 426, backlog 75d6dd3c), \
+         and the UPDATE is admitted only for a session that writes its owner group; \
          `routes/experiment_loop.rs::add_measurements` runs it after the hypothesis write gate, \
          on the caller's stamped transaction. SCOPE: executor only; the SQL is unchanged.",
     ),
@@ -5474,6 +5500,36 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          control is 183's `workflows_update` and 237's owner-scoped `workflows_update_owner` \
          against the connection's GUCs; `rows_affected` tells the caller a refused set, which \
          refuses the ingest. No read for a viewer to filter; no content leaves.",
+    ),
+    (
+        "workflow.rs",
+        "set_portability",
+        "UPDATE `workflows` SET `metadata` (its portability marker and plan-digest keys only) by \
+         primary key (backlog 893cb6d6), for `set_workflow_portability` (MCP) on the act's own caller-stamped \
+         transaction, after the tool's workflow-authority gate. A write, so the control is 183's \
+         `workflows_update` and 237's owner-scoped `workflows_update_owner` against the \
+         connection's GUCs; `rows_affected` tells the caller a refused set, which it refuses. No \
+         read for a viewer to filter; no content leaves.",
+    ),
+    (
+        "workflow.rs",
+        "stored_portability",
+        "READ of `workflows` only: the `metadata` portability marker and its plan digest by \
+         primary key (backlog 893cb6d6), asked by `set_workflow_portability` and \
+         `start_workflow_run` (MCP) on the act's own caller-stamped transaction, so 183's \
+         `workflows_read` row security bounds it: a hidden row reads `None`, the same answer as a \
+         missing one (both answer not-found). A viewer predicate would restate the policy; no \
+         content leaves.",
+    ),
+    (
+        "workflow.rs",
+        "lock_stored_portability",
+        "LOCKING READ (`FOR UPDATE`) of `workflows` only: the portability marker and its plan \
+         digest by primary key (backlog 893cb6d6), asked by `set_workflow_portability` (MCP) \
+         after its workflow-authority gate on the act's own caller-stamped transaction. A \
+         locking read must pass 183's `workflows_read` and 237's owner-scoped \
+         `workflows_update_owner`, so only a writer of the owner group reads (and locks) the \
+         row; anyone else reads `None` and is refused. No content leaves.",
     ),
     (
         "workflow.rs",
@@ -6078,7 +6134,7 @@ const REPOS: Surface = Surface {
     state_types: &[],
     pool_fields: &[],
     state_db_methods: &[],
-    viewer_ctors: &["Viewer::resolve("],
+    viewer_ctors: &["Viewer::resolve(", "Viewer::resolve_conn("],
     conn_ctors: &[],
     conn_closure_macros: &[],
     marker_spend: call_spends_viewer,
@@ -6426,6 +6482,32 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Self::link_to_claims_signed_conn",
             "Self::same_tenancy_duplicate",
             "sqlx::query_scalar(INSERT).fetch_one",
+        ],
+    ),
+    // session: as `claim.rs::search_by_embedding_scoped`: the evidence kNN behind
+    // `GET /api/v1/search/evidence` (backlogs b00aa40e, 28b79b1e).
+    (
+        "evidence.rs",
+        "search_by_embedding",
+        &[
+            "?.fetch_all",
+            "?.fetch_all",
+            "begin_exact_vector_scan",
+            "begin_iterative_hnsw",
+        ],
+    ),
+    // session: as `claim.rs::search_by_embedding_scoped`: the figure-evidence kNN behind the
+    // image query route (backlog c5f3bf83). The two `?.fetch_all` are `build!()` runs of the
+    // viewer-spliced `sql` (`{VISIBILITY:c}` and `{VISIBILITY:e}`, `viewer.group_bind()` bound
+    // inside the macro); the scan helpers are named by path here, hence the `vector_scan::` prefix.
+    (
+        "evidence.rs",
+        "search_figure_claims_by_embedding",
+        &[
+            "?.fetch_all",
+            "?.fetch_all",
+            "vector_scan::begin_exact_vector_scan",
+            "vector_scan::begin_iterative_hnsw",
         ],
     ),
     // write: the `FOR UPDATE` row lock before the `{WRITABLE}` update; it returns nothing.

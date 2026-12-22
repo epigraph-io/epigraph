@@ -181,6 +181,10 @@ DECLARE t text;
           -- ---- workflow runs (425) ---------------------------------------
           -- FORCEd by 425 at creation, same precedent and reason.
           'workflow_runs',
+          -- ---- experiments and their results (426) -----------------------
+          -- FORCEd by 426 with their tenancy columns, same precedent and reason.
+          'experiments',
+          'experiment_results',
           -- ---- recorded claims:admin borrows (436) -----------------------
           -- FORCEd by 436 at creation, same precedent and reason.
           'admin_borrow_acts'];

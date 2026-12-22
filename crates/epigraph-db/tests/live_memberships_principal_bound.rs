@@ -457,6 +457,11 @@ async fn the_unbound_twin_is_maintenance_only_and_every_caller_is_listed(pool: P
             // readers-losing and built-on counts); maintenance-owned, no
             // application EXECUTE, reached only from 396's narrowing definers.
             "epigraph_reads_group(uuid,uuid)".to_string(),
+            // 431: ONE (group, agent) pair's live role, answered only to a
+            // registered team-authority reader or a live admin of the group
+            // (checked first, for the session principal); maintenance-owned,
+            // one row per call, audited.
+            "epigraph_team_authority(uuid,uuid)".to_string(),
             "epigraph_writable_teams(uuid)".to_string(),
         ],
         "the twin's callers"

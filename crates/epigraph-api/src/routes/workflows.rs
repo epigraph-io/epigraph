@@ -388,6 +388,9 @@ pub struct HierarchicalWorkflowResult {
     pub generation: i32,
     pub goal: String,
     pub parent_id: Option<uuid::Uuid>,
+    /// The row's stored metadata. A `portability` key in it is the raw stored
+    /// text, not checked against the plan (only MCP `start_workflow_run`
+    /// checks it).
     pub metadata: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// The row's belief. Not its lifecycle: see `retired_at`.
@@ -832,6 +835,8 @@ fn workflow_recall_to_json(r: &epigraph_db::WorkflowRecallResult) -> serde_json:
 }
 
 /// GET /api/v1/workflows/search - Search workflows by semantic goal similarity.
+///
+/// Takes no portability filter, by design: see [`find_workflow_hierarchical`].
 #[cfg(feature = "db")]
 pub async fn search_workflows(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1027,6 +1032,8 @@ pub async fn search_workflows(
 }
 
 /// GET /api/v1/workflows - List workflows.
+///
+/// Takes no portability filter, by design: see [`find_workflow_hierarchical`].
 #[cfg(feature = "db")]
 pub async fn list_workflows(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1096,7 +1103,9 @@ pub async fn list_workflows(
 /// - `content`: goal text (hierarchical) or claim content (flat, may be JSON)
 /// - `goal`: goal text (hierarchical) or `null` (flat)
 /// - `truth_value`: workflow truth / claim truth_value
-/// - `properties`: metadata JSONB (hierarchical) or claim properties (flat)
+/// - `properties`: metadata JSONB (hierarchical) or claim properties (flat).
+///   `properties.portability` is the raw stored marker, not a run guarantee:
+///   the digest check is MCP `start_workflow_run`'s
 /// - `canonical_name`: canonical_name (hierarchical) or `null` (flat)
 #[cfg(feature = "db")]
 pub async fn get_workflow(
@@ -1169,7 +1178,8 @@ pub async fn get_workflow(
 /// the edges' `plan_index` values give, with content, stored hash, the
 /// seed-aware `content_hash_ok`, tenancy, truth, `is_current` and
 /// `heads_diverged`; the `workflows` row's name, generation, goal, parent,
-/// truth and recorded submitter; integrity counts (`hidden_count`,
+/// truth, recorded submitter and owner group (`owner_group_id`, outside the
+/// digest; each item also carries its own); integrity counts (`hidden_count`,
 /// `unindexed_edges`, `plan_index_gaps`, `duplicate_plan_indices`,
 /// `retracted_edges`); and a `wfd1` `digest_echo` only when every count is
 /// zero. Lineage heads are never read as content: an `evolve_step` shows as
@@ -1583,6 +1593,14 @@ pub async fn report_outcome(
 /// (`retired_at` set, whatever `min_truth` is) sorts after the live rows of
 /// its group.
 ///
+/// The portability filter and the check of a marker against the plan's digest
+/// are features of the MCP tools (`find_workflow_hierarchical`,
+/// `list_workflows`, `find_workflow`, `start_workflow_run`). This route takes
+/// no portability filter, by design. The `metadata.portability` it returns is
+/// the raw stored text, not a guarantee that the plan runs in any harness: the
+/// plan may have changed since it was marked. MCP `start_workflow_run` is the
+/// check that decides.
+///
 /// Use `GET /api/v1/workflows/search` for flat-JSON workflows.
 #[cfg(feature = "db")]
 #[utoipa::path(
@@ -1646,6 +1664,7 @@ pub async fn find_workflow_hierarchical(
             min_truth,
             limit,
             params.resolve_to_latest,
+            None,
         )
         .await
         .map_err(|e| {
@@ -1670,6 +1689,7 @@ pub async fn find_workflow_hierarchical(
             limit,
             min_truth,
             params.resolve_to_latest,
+            None,
         )
         .await
         .map_err(|e| ApiError::InternalError {
@@ -2552,10 +2572,8 @@ pub async fn deprecate_workflow(
     // (`retire_if_live` below): a row in another group than its claim is
     // retired only by an admin of THAT group too, never on the strength of
     // the claim's group. One claim or row it does not administer refuses the
-    // whole request, nothing written. A `claims:admin` token is no arm here:
-    // these writes run on the caller's own stamp through no audited admin
-    // definer, so they would match nothing for a group the caller does not
-    // write.
+    // whole request, nothing written. A `claims:admin` token is no arm of a
+    // retirement (operator ruling 99bf36ee).
     let caller = viewer.principal().ok_or_else(|| ApiError::Unauthorized {
         reason: "deprecate_workflow requires a caller principal".into(),
     })?;
@@ -3076,6 +3094,13 @@ pub async fn ingest_workflow(
             field: "relationships".to_string(),
             reason,
         })?;
+    // Ownership spec P4: a `CORROBORATED` relationship is the re-assertion
+    // acts' alone.
+    epigraph_ingest::common::schema::refuse_corroborated_relationships(&extraction.relationships)
+        .map_err(|reason| ApiError::ValidationError {
+        field: "relationships".to_string(),
+        reason,
+    })?;
     // A relationship path that names no phase, step or operation would be
     // skipped by the plan builder without a word (backlog cb063a98).
     epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(
@@ -3284,8 +3309,8 @@ pub async fn ingest_workflow(
 /// caller writes into a group it does not write through any of these routes.
 ///
 /// The authority over an EXISTING workflow (a live writer of its owner group
-/// for an edit, a live admin of it for a retirement, or the audited admin
-/// arm; [`workflow_authority`]) is checked by every route on this
+/// for an edit, or the audited admin arm; a live admin of it for a retirement,
+/// which has no other arm; [`workflow_authority`]) is checked by every route on this
 /// transaction, before the write.
 ///
 /// # Errors
@@ -3773,10 +3798,11 @@ fn api_needs_text(need: epigraph_db::Control) -> &'static str {
 /// whose module doc records the rule). Refuse unless the caller holds `need`
 /// over workflow `workflow_id`'s OWNER GROUP (ownership P1, "teams own";
 /// backlog ee290133): a WRITER for an edit (`add_step`, `evolve_step`, a new
-/// generation), an ADMIN for a retirement (`delete_step` through
-/// [`DELETE_STEP_NEEDS`], `deprecate`), or the AUDITED admin arm:
-/// `claims:admin` in the token AND a live grant on the token's client record
-/// (migration 111's predicate), never the scope alone.
+/// generation), which the AUDITED admin arm also admits (`claims:admin` in the
+/// token AND a live grant on the token's client record, migration 111's
+/// predicate, never the scope alone); an ADMIN for a retirement (`delete_step`
+/// through [`DELETE_STEP_NEEDS`]), which has no admin arm: only a live admin of
+/// the owner group retires a workflow (operator ruling 99bf36ee).
 ///
 /// The owner-group arm: the caller reads the row and
 /// `GroupMembershipRepository::owner_group_control_conn` at
@@ -3826,20 +3852,30 @@ async fn workflow_authority(
             arm: ApiWorkflowArm::OwnerGroup(group, control),
         });
     }
-    let subject = format!("workflow {workflow_id}");
-    if api_admin_arm(conn, auth, caller, &subject, &refuse).await? {
-        return Ok(ApiWorkflowGrant {
-            owner,
-            arm: ApiWorkflowArm::Admin,
-        });
-    }
+    let (holds, admin) = match need {
+        epigraph_db::Control::Writer => {
+            let subject = format!("workflow {workflow_id}");
+            if api_admin_arm(conn, auth, caller, &subject, &refuse).await? {
+                return Ok(ApiWorkflowGrant {
+                    owner,
+                    arm: ApiWorkflowArm::Admin,
+                });
+            }
+            (
+                " and holds no live claims:admin",
+                ", or the audited claims:admin path",
+            )
+        }
+        // A retirement: the token's scope is not consulted, and the refusal
+        // offers no admin path (ruling 99bf36ee).
+        epigraph_db::Control::Admin => ("", ""),
+    };
     let group = view
         .as_ref()
         .map_or_else(String::new, |(_, g)| format!(" (owner group {g})"));
     Err(refuse(format!(
-        "workflow {workflow_id}{group}: the caller is not {} on this session and holds no live \
-         claims:admin. This route requires {}, whoever submitted the workflow, or the audited \
-         claims:admin path. Nothing was written.",
+        "workflow {workflow_id}{group}: the caller is not {} on this session{holds}. This route \
+         requires {}, whoever submitted the workflow{admin}. Nothing was written.",
         api_needs_text(need),
         api_needs_text(need),
     )))
@@ -3993,9 +4029,10 @@ async fn record_api_caller_workflow_write(
         })
 }
 
-/// The AUDITED admin arm of [`workflow_authority`], after the owner-group
-/// arm on every row (a legacy platform row's only arm): `claims:admin` in the token AND a live grant on the token's client
-/// record (migration 111's predicate), never the scope alone. `Ok(true)`:
+/// The AUDITED admin arm of [`workflow_authority`] for an EDIT, after the
+/// owner-group arm on every row (a legacy platform row's only arm):
+/// `claims:admin` in the token AND a live grant on the token's client record
+/// (migration 111's predicate), never the scope alone. `Ok(true)`:
 /// admitted. `Ok(false)`: no token, no principal, or no `claims:admin` scope.
 /// A `claims:admin` token whose client record grants none is refused ADM02,
 /// through `refuse`, with `subject` naming the workflow (masked by `refuse`
@@ -4763,29 +4800,17 @@ pub async fn delete_step(
             "step_lineage_id": r.step_lineage_id,
             "retired_edge_ids": r.retired_edge_ids,
         });
-        if grant.is_admin() {
-            audit_api_admin_workflow_write(
-                &mut tx,
-                &auth,
-                acting,
-                "delete_step",
-                head,
-                grant.owner,
-                details,
-            )
-            .await?;
-        } else {
-            record_api_caller_workflow_write(
-                &mut tx,
-                Some(&auth),
-                acting,
-                "delete_step",
-                head,
-                grant,
-                details,
-            )
-            .await?;
-        }
+        // Never the admin arm: a retirement has none (ruling 99bf36ee).
+        record_api_caller_workflow_write(
+            &mut tx,
+            Some(&auth),
+            acting,
+            "delete_step",
+            head,
+            grant,
+            details,
+        )
+        .await?;
     }
     tx.commit().await.map_err(|e| ApiError::InternalError {
         message: format!("delete_step: could not commit: {e}"),
@@ -5256,13 +5281,16 @@ mod tests {
         let state = scoped_test_state(&pool).await;
         let promoted = seed_test_workflow(&pool, "promotion-basis-rest", &["s1", "s2"]).await;
         let plain = seed_test_workflow(&pool, "promotion-basis-rest-plain", &["s1"]).await;
-        // Through the repo layer, as the gate itself writes the verdict: a raw
-        // UPDATE on `claims` here would count as a route-layer write of a
-        // tenancy-scoped table (`viewer_route_table_lint`).
-        epigraph_db::ClaimRepository::merge_properties(
+        // Through the repo layer: a raw UPDATE on `claims` here would count as
+        // a route-layer write of a tenancy-scoped table
+        // (`viewer_route_table_lint`).
+        epigraph_db::ClaimRepository::set_properties(
             &pool,
             epigraph_core::ClaimId::from_uuid(promoted),
-            &serde_json::json!({"promotion": {"promotable": true, "lower_bound": 0.72}}),
+            serde_json::json!({
+                "generation": 0,
+                "promotion": {"promotable": true, "lower_bound": 0.72},
+            }),
         )
         .await
         .unwrap();

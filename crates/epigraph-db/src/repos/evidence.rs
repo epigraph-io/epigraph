@@ -2,6 +2,9 @@
 
 use crate::errors::DbError;
 use crate::repos::edge_signature::EdgeSigningKey;
+use crate::repos::vector_scan::{
+    begin_exact_vector_scan, begin_iterative_hnsw, exact_retry_or_first_pass,
+};
 use crate::repos::EdgeRepository;
 use epigraph_core::edge::relationships;
 use epigraph_core::{AgentId, ClaimId, Evidence, EvidenceId, EvidenceType};
@@ -1756,11 +1759,27 @@ impl EvidenceRepository {
     /// populates `supersedes = $old` to record lineage, so filtering on
     /// `supersedes IS NULL` would drop the replacement.
     ///
+    /// # Iterative HNSW scan, then exact (backlogs b00aa40e, 28b79b1e)
+    ///
+    /// Run as `ClaimRepository::nearest_by_embedding` runs: an iterative HNSW
+    /// scan ([`begin_iterative_hnsw`]) over `idx_evidence_embedding`, retried
+    /// as an exact scan when it comes back short
+    /// ([`exact_retry_or_first_pass`]; `vector_scan` module doc), each in a
+    /// transaction rolled back so the settings never reach the caller's later
+    /// reads. The visibility predicates (the evidence row's and its claim's)
+    /// run after the index scan, so a plain scan yielded at most
+    /// `hnsw.ef_search` rows before them: evidence the viewer cannot read,
+    /// nearer the query than its own, emptied the viewer's page, and the
+    /// shortfall told the viewer that hidden evidence sits near its query.
+    ///
+    /// Takes a connection rather than an executor because the settings need
+    /// a transaction (a savepoint on a caller's own transaction).
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer, query_embedding_pgvector))]
-    pub async fn search_by_embedding<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    #[instrument(skip(conn, viewer, query_embedding_pgvector))]
+    pub async fn search_by_embedding(
+        conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         query_embedding_pgvector: &str,
         limit: i64,
@@ -1787,16 +1806,159 @@ impl EvidenceRepository {
             "#,
             3,
         );
-        let mut q = sqlx::query_as::<_, EvidenceSearchResult>(&sql)
-            .bind(query_embedding_pgvector)
-            .bind(limit);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
+        // A macro, not a closure: see `ClaimRepository::search_by_embedding_scoped`.
+        macro_rules! build {
+            () => {{
+                let mut q = sqlx::query_as::<_, EvidenceSearchResult>(&sql)
+                    .bind(query_embedding_pgvector)
+                    .bind(limit);
+                if let Some(g) = viewer.group_bind() {
+                    q = q.bind(g);
+                }
+                q
+            }};
         }
-        let rows = q.fetch_all(executor).await?;
+
+        let mut tx = begin_iterative_hnsw(&mut *conn, limit).await?;
+        let fetched = build!().fetch_all(&mut *tx).await;
+        tx.rollback().await?;
+        let rows = fetched?;
+        if (rows.len() as i64) < limit {
+            let mut tx = begin_exact_vector_scan(&mut *conn).await?;
+            let retried = build!().fetch_all(&mut *tx).await;
+            tx.rollback().await?;
+            return exact_retry_or_first_pass(retried, rows, "evidence_search_by_embedding");
+        }
 
         Ok(rows)
     }
+
+    /// The claims whose FIGURE evidence is nearest to an image query vector,
+    /// one row per claim (its best figure), ranked by cosine similarity
+    /// (backlog c5f3bf83, `POST /api/v1/search/sketch`).
+    ///
+    /// [`Self::search_by_embedding`] restricted to `evidence_type = 'figure'`
+    /// and folded to claims: the same viewer predicate on the evidence row AND
+    /// its claim, the same `is_current` exclusion. The figure's image
+    /// (`raw_content`) is not projected; a caller that needs it reads the
+    /// evidence row.
+    ///
+    /// # Candidate pool
+    ///
+    /// The nearest `limit * FIGURE_CANDIDATES_PER_CLAIM` figure rows are
+    /// fetched, then each claim keeps its best one. When no claim carries more
+    /// than [`Self::FIGURE_CANDIDATES_PER_CLAIM`] - 1 figures, the k-th claim's
+    /// best figure lies inside the pool and the top `limit` claims are exact
+    /// (up to the ANN index's own approximation). The `ingest_literature` CLI
+    /// attaches at most three figures to a claim, but `submit_packet` takes
+    /// any number, so a claim with more can push a lower-ranked claim out of
+    /// the pool (never reorder the ones returned). The answer then comes back
+    /// short, and the exact retry below scans again for the same short
+    /// answer; it also runs whenever the viewer can read fewer than `limit`
+    /// figure claims. Its cost on a production-sized evidence table is
+    /// unmeasured.
+    ///
+    /// # The query vector's space
+    ///
+    /// The ranking means something only when the query and the stored figure
+    /// vectors come from the same model. A process whose text provider stored
+    /// figure vectors from their CAPTIONS (the OpenAI path in
+    /// `submit_packet`) holds no image-space vectors to compare against; this
+    /// function cannot tell, as no column records a vector's model.
+    ///
+    /// # Iterative HNSW scan, then exact
+    ///
+    /// Run as `ClaimRepository::search_by_embedding_scoped` runs (`vector_scan`
+    /// module doc): an iterative HNSW scan sized to the candidate pool, and an
+    /// exact retry when the answer comes back short, each in a transaction
+    /// rolled back. A plain scan of `idx_evidence_embedding` yields at most
+    /// `hnsw.ef_search` rows BEFORE the figure-type, `is_current` and
+    /// visibility filters run, so on a corpus where figures are a small share
+    /// of embedded evidence the answer would come back short or empty.
+    ///
+    /// Takes a connection rather than an executor because the settings need
+    /// a transaction (a savepoint on a caller's own transaction).
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn, viewer, query_embedding_pgvector))]
+    pub async fn search_figure_claims_by_embedding(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        query_embedding_pgvector: &str,
+        limit: i64,
+    ) -> Result<Vec<FigureClaimSearchResult>, DbError> {
+        let sql = viewer.splice(
+            r#"
+            WITH nearest AS (
+                SELECT
+                    e.id AS evidence_id,
+                    e.claim_id,
+                    c.content,
+                    e.properties ->> 'figure_id' AS figure_id,
+                    e.properties ->> 'caption' AS caption,
+                    1 - (e.embedding <=> $1::vector) AS similarity
+                FROM evidence e
+                JOIN claims c ON c.id = e.claim_id
+                WHERE e.embedding IS NOT NULL
+                  AND e.evidence_type = 'figure'
+                  AND COALESCE(c.is_current, true) = true
+                  /* {VISIBILITY:c} */
+                  /* {VISIBILITY:e} */
+                ORDER BY e.embedding <=> $1::vector
+                LIMIT $3
+            ),
+            best AS (
+                SELECT DISTINCT ON (n.claim_id) n.*
+                FROM nearest n
+                ORDER BY n.claim_id, n.similarity DESC, n.evidence_id
+            )
+            SELECT claim_id, content, evidence_id, figure_id, caption, similarity
+            FROM best
+            ORDER BY similarity DESC, claim_id
+            LIMIT $2
+            "#,
+            4,
+        );
+        let candidates = limit.saturating_mul(Self::FIGURE_CANDIDATES_PER_CLAIM);
+        // A macro, not a closure: a query borrowing its captures, held across
+        // `.await`, makes the future not `Send`.
+        macro_rules! build {
+            () => {{
+                let mut q = sqlx::query_as::<_, FigureClaimSearchResult>(&sql)
+                    .bind(query_embedding_pgvector)
+                    .bind(limit)
+                    .bind(candidates);
+                if let Some(g) = viewer.group_bind() {
+                    q = q.bind(g);
+                }
+                q
+            }};
+        }
+
+        let mut tx =
+            crate::repos::vector_scan::begin_iterative_hnsw(&mut *conn, candidates).await?;
+        let fetched = build!().fetch_all(&mut *tx).await;
+        tx.rollback().await?;
+        let rows = fetched?;
+        if (rows.len() as i64) < limit {
+            let mut tx = crate::repos::vector_scan::begin_exact_vector_scan(&mut *conn).await?;
+            let retried = build!().fetch_all(&mut *tx).await;
+            tx.rollback().await?;
+            return crate::repos::vector_scan::exact_retry_or_first_pass(
+                retried,
+                rows,
+                "search_figure_claims_by_embedding",
+            );
+        }
+        Ok(rows)
+    }
+
+    /// Figure rows fetched per requested claim by
+    /// [`Self::search_figure_claims_by_embedding`] (the `ingest_literature`
+    /// CLI attaches at most three figures to a claim; one more keeps the pool
+    /// exact for those, not for a `submit_packet` claim with more).
+    pub const FIGURE_CANDIDATES_PER_CLAIM: i64 = 4;
 
     /// Batch create multiple evidence items in a single transaction
     ///
@@ -1983,6 +2145,20 @@ pub struct EvidenceSearchResult {
     /// this (viewer-filtered) repo read instead of the unfiltered inline query
     /// it used before PR-07.
     pub evidence_type: String,
+    pub similarity: f64,
+}
+
+/// One claim answered by [`EvidenceRepository::search_figure_claims_by_embedding`]:
+/// the claim, its nearest figure evidence row, and that row's similarity.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct FigureClaimSearchResult {
+    pub claim_id: Uuid,
+    pub content: String,
+    pub evidence_id: Uuid,
+    /// `properties->>'figure_id'` of the matched figure (e.g. "Fig. 2a").
+    pub figure_id: Option<String>,
+    /// `properties->>'caption'`, absent when the licence kept none.
+    pub caption: Option<String>,
     pub similarity: f64,
 }
 

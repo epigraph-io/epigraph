@@ -8,13 +8,16 @@
 //!   `epigraph_detach_agent_from_role`, each audited); the application role
 //!   reads no row and writes none.
 //! * EVERY write an application session makes, stamped as an agent with a
-//!   LIVE attachment, and every claim insert, update or delete whose author
-//!   is one, is refused `ROL01` unless, at the statement's clock, the role
-//!   has a live human holder AND the agent's live-linked human is that
+//!   LIVE attachment, and every claim insert, re-open or re-attribution whose
+//!   author is one, is refused `ROL01` unless, at the statement's clock, the
+//!   role has a live human holder AND the agent's live-linked human is that
 //!   holder. One check, reached by a statement trigger on every table the
-//!   application role writes (a catalog ratchet pins the set), a row trigger
-//!   on `claims` for the author, and the claims trigger's writer-scope and
-//!   attribution checks.
+//!   application role writes (a catalog ratchet pins the set) and the claims
+//!   trigger's writer-scope and attribution checks.
+//! * Since 434 no row arm checks a claim's author on an UPDATE or DELETE:
+//!   in a holder gap, another principal (a writer of the claim's owner group)
+//!   changes, retires or deletes a claim credited to an attached agent; the
+//!   agent itself is still refused.
 //! * "A run in progress finishes, but its writes after the end are refused":
 //!   a write inside an OPEN transaction after the assignment's `valid_to`
 //!   passes is refused, because the check reads `clock_timestamp()`, not the
@@ -2486,43 +2489,27 @@ async fn update_truth_as(
     .await
 }
 
-/// THE AUTHOR ARM. A claim an attached agent AUTHORED is the agent's output,
-/// so after its holder's assignment ends no application session rewrites it,
-/// whoever is stamped: the human, or a session with no principal at all.
+/// NO AUTHOR ARM (434). After an attached agent's holder's assignment ends,
+/// another principal's truth UPDATE of the agent's claim lands: its human,
+/// and a session with no principal at all (valve off). The role-holder rule
+/// stays on the acting agent: the agent's own UPDATE of its claim is refused
+/// ROL01 (the statement arm).
 /// * POSITIVE CONTROL: the human's same UPDATE before the end lands.
-/// * CONTROLS after the end: the human updates its unattached agent's claim;
-///   the no-principal session updates the unattached agent's claim; the
-///   human updates a claim by a RETIRED identity attached to the same role
-///   (it can never run again: the one relief, shared with the attribution
-///   check); a privileged session updates the attached agent's claim.
 ///
-/// Verified to fail: without the author arm the human's and the
-/// no-principal session's rewrites of the attached agent's claim land.
+/// Verified to fail before 434: the row arm `claims_role_agent_author`
+/// refused the human's and the no-principal session's rewrites ROL01.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_attached_agents_claim_is_not_rewritten_by_anyone_after_the_end(pool: PgPool) {
+async fn others_rewrite_an_attached_agents_claim_after_the_end(pool: PgPool) {
     seed_role(&pool, ROLE).await;
     let (h, h_group) = human(&pool, "holder").await;
     let attached = agent_of(&pool, h, "curator").await;
-    let plain = agent_of(&pool, h, "plain").await;
-    let (gone, _) = fixture::seed_agent_with_group(&pool, "retired-curator").await;
-    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
-        let r = AgentRepository::link_retired_agent(&mut conn, gone, h).await;
-        (conn, r)
-    })
-    .await
-    .expect("a retired link");
     attach(&pool, ROLE, attached).await;
-    attach(&pool, ROLE, gone).await;
-    let gone_claim = insert_claim(&pool, gone, h_group)
-        .await
-        .expect("the retired identity's claim (unarmed setup)");
     let assignment = grant(&pool, ROLE, h, None).await;
     arm(&pool).await;
     let mut claims = Vec::new();
     for _ in 0..4 {
         claims.push(insert_claim(&pool, attached, h_group).await.expect("claim"));
     }
-    let plain_claim = insert_claim(&pool, plain, h_group).await.expect("claim");
 
     assert_eq!(
         update_truth_as(&pool, Some(h), h_group, claims[0])
@@ -2533,42 +2520,20 @@ async fn an_attached_agents_claim_is_not_rewritten_by_anyone_after_the_end(pool:
     );
     end_assignment(&pool, assignment).await;
 
-    assert_rol01(
-        &update_truth_as(&pool, Some(h), h_group, claims[1]).await,
-        "the human rewriting the attached agent's claim after the end",
-    );
-    assert_rol01(
-        &update_truth_as(&pool, None, h_group, claims[2]).await,
-        "a no-principal session rewriting the attached agent's claim after the end",
-    );
     for (who, claim, what) in [
-        (
-            Some(h),
-            plain_claim,
-            "the human, its unattached agent's claim",
-        ),
-        (
-            None,
-            plain_claim,
-            "a no-principal session, the unattached agent's claim",
-        ),
-        (Some(h), gone_claim, "the human, a retired identity's claim"),
+        (Some(h), claims[1], "the human"),
+        (None, claims[2], "a no-principal session"),
     ] {
+        let r = update_truth_as(&pool, who, h_group, claim).await;
         assert_eq!(
-            update_truth_as(&pool, who, h_group, claim).await.ok(),
-            Some(1),
-            "CONTROL after the end: {what}"
+            r.as_ref().ok(),
+            Some(&1),
+            "{what} rewrites the attached agent's claim after the end: {r:?}"
         );
     }
-    let privileged = sqlx::query(TRUTH_UPDATE)
-        .bind(claims[3])
-        .execute(&pool)
-        .await
-        .map(|r| r.rows_affected());
-    assert_eq!(
-        privileged.ok(),
-        Some(1),
-        "CONTROL: a privileged session rewrites the attached agent's claim"
+    assert_rol01(
+        &update_truth_as(&pool, Some(attached), h_group, claims[3]).await,
+        "the attached agent rewriting its own claim after the end",
     );
 }
 
@@ -2604,23 +2569,18 @@ async fn refresh_belief_cache_as(
     .await
 }
 
-/// THE AUTHOR ARM'S BOUNDARY, DECIDED. The author arm refuses another
-/// principal's change to what an attached agent SAID (any column but the
-/// derived caches); it does not refuse the DERIVED caches the database keeps
-/// on the claim row from everyone's evidence (the DS belief cache, the
-/// classification, the beta parameters, embeddings, theme, match-scan
-/// bookkeeping, `updated_at`). Otherwise, in a role's gap, nobody could submit
-/// evidence on any of its agents' claims (every submission refreshes the
-/// claim's cache in the same transaction), which the ruling does not ask:
-/// that is another principal acting, not the agent running.
+/// DERIVED CACHES IN A GAP. In a role's gap another principal refreshes the
+/// derived caches on an attached agent's claim (the DS belief cache every
+/// evidence submission writes in its transaction), and, with no author arm
+/// since 434, also changes what the claim says in the same statement; the
+/// attached agent's OWN refresh is refused ROL01 (it is the principal).
 /// * After the end, the human's belief-cache refresh of the attached agent's
 ///   claim (the real repository write) lands.
-/// * The attached agent's OWN refresh is refused (it is the principal).
-/// * A human statement that changes the cache AND an authored column is
-///   refused.
+/// * The attached agent's own refresh is refused.
+/// * A human statement that changes the cache AND an authored column lands.
 ///
-/// Verified to fail: the author arm applied to every column (the human's
-/// cache refresh is refused ROL01).
+/// Verified to fail before 434: the row arm refused the human's mixed
+/// statement ROL01.
 #[sqlx::test(migrations = "../../migrations")]
 async fn others_refresh_an_attached_agents_derived_caches_in_its_gap(pool: PgPool) {
     seed_role(&pool, ROLE).await;
@@ -2658,9 +2618,10 @@ async fn others_refresh_an_attached_agents_derived_caches_in_its_gap(pool: PgPoo
         (conn, r)
     })
     .await;
-    assert_rol01(
-        &mixed,
-        "the human changing the cache and the content of the attached agent's claim",
+    assert_eq!(
+        mixed.as_ref().ok(),
+        Some(&1),
+        "the human changes the cache and the content of the attached agent's claim: {mixed:?}"
     );
 }
 
@@ -2756,10 +2717,11 @@ fn op_bit(op: &str) -> i32 {
 /// UPDATE or DELETE (at table or column level) carries the shared role-holder
 /// write check as a BEFORE ... FOR EACH STATEMENT trigger on INSERT, UPDATE,
 /// DELETE and TRUNCATE, except an operation [`WRITE_CHECK_EXEMPT`] names with
-/// its reason; and `claims`
-/// carries the AUTHOR arm as a BEFORE UPDATE OR DELETE row trigger. So a
-/// table a later migration hands the application role is refused here until
-/// it is covered or its exemption is argued.
+/// its reason; and NO table carries it as a ROW trigger (434 dropped the
+/// claims author arm: the check is on the acting principal, never on a row's
+/// author). So a table a later migration hands the application role is
+/// refused here until it is covered or its exemption is argued, and a row arm
+/// re-added without a ruling is refused too.
 ///
 /// Verified to fail: without the triggers every app-writable table but the
 /// exempt one is reported uncovered.
@@ -2831,21 +2793,20 @@ async fn every_table_the_app_role_writes_carries_the_role_holder_write_check(poo
         stale.is_empty(),
         "exemptions that no longer apply (not app-writable, or checked after all): {stale:?}"
     );
-    let author_arm: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_trigger t \
-                         WHERE t.tgrelid = 'public.claims'::regclass AND NOT t.tgisinternal \
-                           AND t.tgenabled <> 'D' \
-                           AND t.tgfoid = to_regprocedure( \
-                                   'public.epigraph_role_agent_write_check()') \
-                           AND (t.tgtype & 1) = 1 AND (t.tgtype & 2) = 2 \
-                           AND (t.tgtype & 24) = 24)",
+    let row_arms: Vec<String> = sqlx::query_scalar(
+        "SELECT t.tgrelid::regclass::text || '.' || t.tgname FROM pg_trigger t \
+          WHERE NOT t.tgisinternal \
+            AND t.tgfoid = to_regprocedure('public.epigraph_role_agent_write_check()') \
+            AND (t.tgtype & 1) = 1 \
+          ORDER BY 1",
     )
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
-    .expect("author arm");
+    .expect("row arms");
     assert!(
-        author_arm,
-        "claims carries the author arm as a BEFORE UPDATE OR DELETE row trigger"
+        row_arms.is_empty(),
+        "the role-holder write check runs on the acting principal only; no ROW trigger may \
+         execute it (434): {row_arms:?}"
     );
 }
 
@@ -3314,7 +3275,7 @@ async fn migration_166_refuses_to_restate_a_body_it_was_not_written_from(pool: P
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Completion round: pins on the author arm
+// Completion round: other principals on an attached agent's claim
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `sql` (`$1` the target, `$2` a second agent id) on an `epigraph_app`
@@ -3360,8 +3321,10 @@ async fn run_as(
     .await
 }
 
-/// The author-arm classes: what another principal may not do to an attached
-/// agent's claim in its gap. `$1` is the claim, `$2` unused but bound.
+/// The classes of change to what a claim says (content, labels, properties,
+/// retirement, deletion). Since 434 another principal may make each of them to
+/// an attached agent's claim in its gap. `$1` is the claim, `$2` unused but
+/// bound.
 const AUTHOR_CLASSES: &[(&str, &str)] = &[
     (
         "content UPDATE",
@@ -3388,17 +3351,19 @@ const AUTHOR_CLASSES: &[(&str, &str)] = &[
     ),
 ];
 
-/// THE AUTHOR ARM, EVERY CLASS, FOR EVERY OTHER PRINCIPAL. After an attached
-/// agent's holder's assignment ends, neither its human nor a session with no
-/// principal (valve off) changes what the agent's claim says, relabels it,
-/// edits its properties, retires it or deletes it. Each refusal is ROL01.
+/// NO AUTHOR ARM, EVERY CLASS (434). After an attached agent's holder's
+/// assignment ends, its human and a session with no principal (valve off)
+/// each change what the agent's claim says, relabel it, edit its properties,
+/// retire it and delete it, exactly as they do an unattached agent's claim.
 /// (Re-attributing a claim is not in the table: 153 refuses every
 /// application re-attribution OPL02, attached or not.)
 /// * CONTROL, each class and each principal: the same statement on an
-///   UNATTACHED agent's claim lands (one row), so the refusal is the rule,
-///   not row security or a missing grant.
+///   UNATTACHED agent's claim lands (one row).
+///
+/// Verified to fail before 434: every class on the attached agent's claim was
+/// refused ROL01 by the row arm.
 #[sqlx::test(migrations = "../../migrations")]
-async fn no_other_principal_rewrites_an_attached_agents_claim_after_the_end(pool: PgPool) {
+async fn other_principals_rewrite_an_attached_agents_claim_after_the_end(pool: PgPool) {
     seed_role(&pool, ROLE).await;
     let (h, h_group) = human(&pool, "holder").await;
     let attached = agent_of(&pool, h, "curator").await;
@@ -3408,7 +3373,7 @@ async fn no_other_principal_rewrites_an_attached_agents_claim_after_the_end(pool
     arm(&pool).await;
     end_assignment(&pool, assignment).await;
 
-    let mut admitted = Vec::new();
+    let mut refused = Vec::new();
     for (who, label) in [(Some(h), "the human"), (None, "a no-principal session")] {
         for (what, sql) in AUTHOR_CLASSES {
             let own = insert_claim(&pool, plain, h_group).await.expect("claim");
@@ -3420,24 +3385,28 @@ async fn no_other_principal_rewrites_an_attached_agents_claim_after_the_end(pool
             );
             let target = insert_claim(&pool, attached, h_group).await.expect("claim");
             let r = run_as(&pool, who, h_group, sql, target, plain).await;
-            if code_of(&r).as_deref() != Some(ROL01) {
-                admitted.push(format!("{label}: {what}: {r:?}"));
+            if r.as_ref().ok() != Some(&1) {
+                refused.push(format!("{label}: {what}: {r:?}"));
             }
         }
     }
     assert!(
-        admitted.is_empty(),
-        "after the end every author-arm class must be refused ROL01; not refused: {admitted:#?}"
+        refused.is_empty(),
+        "after the end every class must land on the attached agent's claim; not admitted: \
+         {refused:#?}"
     );
 }
 
 /// The real supersede path (`ClaimRepository::supersede_act_conn`) retires the
 /// predecessor and inserts its successor in one transaction. A human's
-/// supersede of its attached agent's CURRENT claim, after the end, is refused
-/// ROL01 as a whole: retiring the predecessor changes what the agent's claim
-/// says. CONTROL: the same human supersedes its unattached agent's claim.
+/// supersede of its attached agent's CURRENT claim, after the end, lands: the
+/// retire is admitted since 434 (the claim follows its owner group), and since
+/// ownership P3 the successor is credited to the human that wrote it, so
+/// nothing names the attached agent in its gap. CONTROL: the same human
+/// supersedes its unattached agent's claim. NEGATIVE CONTROL: a successor that
+/// does name the attached agent as its author is still refused ROL01.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_humans_supersede_of_an_attached_agents_claim_is_refused_after_the_end(pool: PgPool) {
+async fn a_humans_supersede_of_an_attached_agents_claim_is_the_humans_after_the_end(pool: PgPool) {
     seed_role(&pool, ROLE).await;
     let (h, h_group) = human(&pool, "holder").await;
     let attached = agent_of(&pool, h, "curator").await;
@@ -3468,36 +3437,64 @@ async fn a_humans_supersede_of_an_attached_agents_claim_is_refused_after_the_end
                     epigraph_db::SupersedeActor::new(h, epigraph_db::SupersedeTool::SupersedeClaim),
                 )
                 .await;
+                let author: Option<Uuid> = match &r {
+                    Ok((successor, _)) => Some(
+                        sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+                            .bind(successor)
+                            .fetch_one(&mut *conn)
+                            .await
+                            .expect("the successor's author"),
+                    ),
+                    Err(_) => None,
+                };
                 sqlx::query("ROLLBACK")
                     .execute(&mut *conn)
                     .await
                     .expect("rollback");
                 unstamp(&mut conn).await;
-                (conn, r)
+                (conn, r.map(|_| author))
             })
             .await
         }
     };
-    supersede(own)
-        .await
-        .expect("CONTROL: the human supersedes its unattached agent's claim");
-    let refused = supersede(theirs).await;
-    assert!(
-        matches!(
-            refused,
-            Err(epigraph_db::DbError::RoleHolderRequired { .. })
-        ),
-        "the human's supersede of the attached agent's claim after the end: {refused:?}"
+    for (claim, what) in [
+        (own, "CONTROL: the unattached agent's claim"),
+        (theirs, "the attached agent's claim, after the end"),
+    ] {
+        assert_eq!(
+            supersede(claim)
+                .await
+                .unwrap_or_else(|e| panic!("the human supersedes {what}: {e:?}")),
+            Some(h),
+            "{what}: the successor is credited to the human that wrote it"
+        );
+    }
+
+    const NAME_THEM: &str = "INSERT INTO claims (id, content, content_hash, truth_value, \
+                                     agent_id, is_current, visibility, owner_group_id) \
+         SELECT gen_random_uuid(), 'a claim naming the attached agent', \
+                sha256('a claim naming the attached agent'::bytea), 0.5, $2::uuid, true, \
+                'public', c.owner_group_id FROM claims c WHERE c.id = $1";
+    let named = run_as(&pool, Some(h), h_group, NAME_THEM, theirs, attached).await;
+    assert_eq!(
+        code_of(&named).as_deref(),
+        Some(ROL01),
+        "NEGATIVE CONTROL: a new claim naming the attached agent in its gap: {named:?}"
     );
+    run_as(&pool, Some(h), h_group, NAME_THEM, theirs, plain)
+        .await
+        .expect("CONTROL: the same insert naming the unattached agent lands");
 }
 
 /// A multi-row truth UPDATE in the shape `ClaimRepository::
-/// batch_update_truth_values` issues fails AS A WHOLE when one of its claims
-/// is an attached agent's in that agent's gap (section 3's stated
-/// consequence), and touches nothing. CONTROL: the same batch over two
-/// unattached claims lands both.
+/// batch_update_truth_values` issues, by the human, lands on every claim
+/// when one of them is an attached agent's in that agent's gap: with no
+/// author arm (434) one attached author no longer fails another principal's
+/// whole batch. CONTROL: the same batch over two unattached claims lands both.
+///
+/// Verified to fail before 434: the batch failed whole ROL01.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_batch_truth_update_over_an_attached_agents_claim_fails_whole(pool: PgPool) {
+async fn a_batch_truth_update_over_an_attached_agents_claim_lands_whole(pool: PgPool) {
     const BATCH: &str = "UPDATE claims SET truth_value = CASE id WHEN $1 THEN 0.81 \
                                                                  WHEN $2 THEN 0.82 END, \
                                 updated_at = NOW() \
@@ -3520,18 +3517,20 @@ async fn a_batch_truth_update_over_an_attached_agents_claim_fails_whole(pool: Pg
         "CONTROL: the batch over two unattached claims lands both"
     );
     let own3 = insert_claim(&pool, plain, h_group).await.expect("claim");
-    assert_rol01(
-        &run_as(&pool, Some(h), h_group, BATCH, own3, theirs).await,
-        "a batch that includes the attached agent's claim, after the end",
+    let r = run_as(&pool, Some(h), h_group, BATCH, own3, theirs).await;
+    assert_eq!(
+        r.as_ref().ok(),
+        Some(&2),
+        "a batch that includes the attached agent's claim, after the end: {r:?}"
     );
-    let untouched: f64 = sqlx::query_scalar("SELECT truth_value FROM claims WHERE id = $1")
-        .bind(own3)
+    let theirs_truth: f64 = sqlx::query_scalar("SELECT truth_value FROM claims WHERE id = $1")
+        .bind(theirs)
         .fetch_one(&pool)
         .await
         .expect("truth");
     assert!(
-        (untouched - 0.5).abs() < 1e-9,
-        "the refused batch touched nothing: {untouched}"
+        (theirs_truth - 0.82).abs() < 1e-9,
+        "the batch wrote the attached agent's claim: {theirs_truth}"
     );
 }
 
@@ -3566,15 +3565,17 @@ async fn update_in_txn(
     .await
 }
 
-/// The author arm under a stale snapshot. Under REPEATABLE READ the gate's
-/// `unattached` for a claim's author may predate an attach, so the arm
-/// checks an ATTACHABLE author whatever the gate says: a human's change to
-/// what an unattached agent's claim says is refused ROL01 there.
-/// CONTROLS, same human, same level: its own claim's content, and the
-/// agent's claim's derived belief cache alone, land; under READ COMMITTED the
-/// content change to the agent's claim lands.
+/// No author check under a stale snapshot either (434). Under REPEATABLE READ
+/// a human's change to what an attachable agent's claim says lands, as do
+/// its own claim's content, the agent's claim's derived belief cache alone,
+/// and the same content change under READ COMMITTED: another principal's
+/// UPDATE never asks about the claim's author.
+///
+/// Verified to fail before 434: the row arm refused the REPEATABLE READ
+/// content change to the agent's claim ROL01 (it checked any attachable
+/// author off a fresh snapshot).
 #[sqlx::test(migrations = "../../migrations")]
-async fn under_repeatable_read_the_author_arm_checks_an_attachable_author(pool: PgPool) {
+async fn under_repeatable_read_another_principal_edits_an_attachable_agents_claim(pool: PgPool) {
     const CONTENT: &str = "UPDATE claims SET content = content || ' (edited)' WHERE id = $1";
     const CACHE: &str = "UPDATE claims SET belief = 0.3 WHERE id = $1";
     let (h, h_group) = human(&pool, "holder").await;
@@ -3583,11 +3584,13 @@ async fn under_repeatable_read_the_author_arm_checks_an_attachable_author(pool: 
     let theirs = insert_claim(&pool, plain, h_group).await.expect("claim");
     let own = insert_claim(&pool, h, h_group).await.expect("claim");
 
-    assert_rol01(
-        &update_in_txn(&pool, h, h_group, "REPEATABLE READ", CONTENT, theirs).await,
-        "a human's content change to an attachable agent's claim under REPEATABLE READ",
-    );
     for (what, level, sql, claim) in [
+        (
+            "an attachable agent's claim's content",
+            "REPEATABLE READ",
+            CONTENT,
+            theirs,
+        ),
         ("its own claim's content", "REPEATABLE READ", CONTENT, own),
         (
             "the agent's derived cache",
@@ -3606,7 +3609,7 @@ async fn under_repeatable_read_the_author_arm_checks_an_attachable_author(pool: 
         assert_eq!(
             r.as_ref().ok(),
             Some(&1),
-            "CONTROL: the human changes {what} under {level}: {r:?}"
+            "the human changes {what} under {level}: {r:?}"
         );
     }
 }
@@ -4124,6 +4127,218 @@ async fn the_360_undo_restores_the_catalog_below_360(pool: PgPool) {
     let node = role_node(&pool, ROLE).await;
     let r = owner_may_run_on(&pool, ATTESTOR, None, Some(node), Some(Uuid::new_v4())).await;
     assert_eq!(code_of(&r).as_deref(), Some(UNDEFINED_FUNCTION), "{r:?}");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 434: the claims row arm is dropped; the freeze is the acting agent's only
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The migration that drops 166's claims row arm (`claims_role_agent_author`).
+const ROW_ARM_DROP_MIGRATION: i64 = 434;
+
+/// A team group administered by the holder `h`, with the attached agent and a
+/// second human `w` as writers: the attached agent's claims are owned by the
+/// team, and `w` is another live writer of that owner group. Returns `team`.
+async fn team_with_writers(pool: &PgPool, h: Uuid, attached: Uuid, w: Uuid) -> Uuid {
+    let team =
+        fixture::verb_team_group(pool, &format!("role-agent-team-{}", Uuid::new_v4()), h).await;
+    fixture::verb_team_group_add(pool, team, attached, "writer").await;
+    fixture::verb_team_group_add(pool, team, w, "writer").await;
+    team
+}
+
+/// CONTROL OVER A CLAIM FOLLOWS ITS OWNER GROUP (434). In a role's gap (no
+/// live holder), another live writer of the owner group of a claim credited
+/// to a role-attached agent changes what the claim says, relabels it, edits
+/// its properties, retires it and deletes it: each lands, one row, and the
+/// content change is really stored. The role-holder freeze is the ACTING
+/// agent's only (the statement arm): it does not follow the claim's author
+/// onto another principal's write.
+/// * CALIBRATION, same gap: the attached agent's own claim write is refused
+///   ROL01, so the fixture really is a live attachment in a gap.
+/// * NEGATIVE CONTROL, same gap: a human outside the team, stamped with only
+///   its own group, changes nothing (row security refuses its content UPDATE
+///   and DELETE: no row, or 42501; the content is unchanged), so the drop did
+///   not open the claim to anyone. The database admits by the session's
+///   writable-group stamp; membership of the owner group is resolved where
+///   the stamp is made.
+///
+/// Verified to fail before 434: every class is refused ROL01, because the
+/// row arm `claims_role_agent_author` checked the claim's AUTHOR whoever was
+/// stamped. The negative control is verified by mutation: stamping the
+/// outsider with the team makes its edit land.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_group_writer_patches_a_claim_credited_to_a_gap_role_agent(pool: PgPool) {
+    seed_role(&pool, ROLE).await;
+    let (h, _) = human(&pool, "holder").await;
+    let (w, _) = human(&pool, "team-writer").await;
+    let (outsider, outsider_group) = human(&pool, "outsider").await;
+    let attached = agent_of(&pool, h, "curator").await;
+    let team = team_with_writers(&pool, h, attached, w).await;
+    attach(&pool, ROLE, attached).await;
+    let assignment = grant(&pool, ROLE, h, None).await;
+    arm(&pool).await;
+    end_assignment(&pool, assignment).await;
+
+    assert_rol01(
+        &write_as(&pool, attached, attached, team).await,
+        "CALIBRATION: the attached agent's own write in its gap",
+    );
+
+    let mut refused = Vec::new();
+    for (what, sql) in AUTHOR_CLASSES {
+        let target = insert_claim(&pool, attached, team).await.expect("claim");
+        let r = run_as(&pool, Some(w), team, sql, target, w).await;
+        if r.as_ref().ok() != Some(&1) {
+            refused.push(format!("{what}: {r:?}"));
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "in the gap, the owner group's writer must change the attached agent's claim; \
+         not admitted: {refused:#?}"
+    );
+
+    let target = insert_claim(&pool, attached, team).await.expect("claim");
+    let r = run_as(&pool, Some(w), team, AUTHOR_CLASSES[0].1, target, w).await;
+    assert_eq!(r.as_ref().ok(), Some(&1), "the content edit: {r:?}");
+    let content: String = sqlx::query_scalar("SELECT content FROM claims WHERE id = $1")
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .expect("content");
+    assert!(
+        content.ends_with(" (edited)"),
+        "the group writer's edit is stored: {content}"
+    );
+
+    let target = insert_claim(&pool, attached, team).await.expect("claim");
+    for (what, sql) in [
+        ("content UPDATE", AUTHOR_CLASSES[0].1),
+        ("DELETE", AUTHOR_CLASSES[4].1),
+    ] {
+        let r = run_as(&pool, Some(outsider), outsider_group, sql, target, outsider).await;
+        assert!(
+            r.as_ref().ok() == Some(&0) || code_of(&r).as_deref() == Some("42501"),
+            "NEGATIVE CONTROL: row security refuses an outsider's {what} of the team's claim \
+             (no row, or 42501): {r:?}"
+        );
+    }
+    let content: String = sqlx::query_scalar("SELECT content FROM claims WHERE id = $1")
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .expect("the claim is still there");
+    assert!(
+        !content.ends_with(" (edited)"),
+        "the outsider's edit is not stored: {content}"
+    );
+}
+
+/// THE STATEMENT ARM IS KEPT (434 drops only the row arm). In its gap, the
+/// attached agent itself, stamped as the principal, is refused ROL01 on an
+/// UPDATE of what its own claim says, on an UPDATE of the claim's derived
+/// belief cache alone, and on a DELETE; the claim is unchanged.
+/// * POSITIVE CONTROL: while its human holds the role, the agent's same
+///   content UPDATE lands.
+///
+/// Verified by mutation: with 434 also dropping `role_agent_write_check` on
+/// `claims`, the agent's own writes in the gap land.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_attached_agent_itself_is_still_refused_rol01_in_its_gap(pool: PgPool) {
+    const CACHE: &str = "UPDATE claims SET belief = 0.3 WHERE id = $1 AND $2::uuid IS NOT NULL";
+    seed_role(&pool, ROLE).await;
+    let (h, _) = human(&pool, "holder").await;
+    let (w, _) = human(&pool, "team-writer").await;
+    let attached = agent_of(&pool, h, "curator").await;
+    let team = team_with_writers(&pool, h, attached, w).await;
+    attach(&pool, ROLE, attached).await;
+    let assignment = grant(&pool, ROLE, h, None).await;
+    arm(&pool).await;
+    let claim = insert_claim(&pool, attached, team).await.expect("claim");
+
+    let held = run_as(&pool, Some(attached), team, AUTHOR_CLASSES[0].1, claim, w).await;
+    assert_eq!(
+        held.as_ref().ok(),
+        Some(&1),
+        "POSITIVE CONTROL: the agent edits its claim while its human holds the role: {held:?}"
+    );
+    end_assignment(&pool, assignment).await;
+    let before: (String, Option<f64>) =
+        sqlx::query_as("SELECT content, belief FROM claims WHERE id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+
+    for (what, sql) in [
+        ("content UPDATE", AUTHOR_CLASSES[0].1),
+        ("belief-cache-only UPDATE", CACHE),
+        ("DELETE", AUTHOR_CLASSES[4].1),
+    ] {
+        assert_rol01(
+            &run_as(&pool, Some(attached), team, sql, claim, w).await,
+            &format!("the attached agent's own {what} of its claim in its gap"),
+        );
+    }
+    let after: (String, Option<f64>) =
+        sqlx::query_as("SELECT content, belief FROM claims WHERE id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("the claim is still there");
+    assert_eq!(after, before, "the refused writes changed nothing");
+}
+
+/// `docs/runbooks/434-undo.sql`, applied twice to a database migrated through
+/// 434, returns the catalog to exactly what it was below 434 (166's
+/// `claims_role_agent_author` row trigger back, nothing else touched), and
+/// the row arm refuses again: the owner group's writer's edit of a gap role
+/// agent's claim is ROL01 after the undo.
+#[sqlx::test(migrations = false)]
+async fn the_434_undo_restores_the_claims_row_arm(pool: PgPool) {
+    migrate(&pool, &up_to_below(ROW_ARM_DROP_MIGRATION)).await;
+    let before = catalog(&pool).await;
+    migrate(&pool, &up_to_below(ROW_ARM_DROP_MIGRATION + 1)).await;
+    assert_ne!(
+        catalog(&pool).await,
+        before,
+        "CALIBRATION: 434 changed the catalog"
+    );
+
+    let undo = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        format!("../../docs/runbooks/{ROW_ARM_DROP_MIGRATION}-undo.sql"),
+    ))
+    .expect("the 434 undo runbook");
+    for run in 1..=2 {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the undo script applies (run {run}): {e}"));
+    }
+    let after = catalog(&pool).await;
+    let left: Vec<&String> = after.difference(&before).collect();
+    let lost: Vec<&String> = before.difference(&after).collect();
+    assert!(
+        left.is_empty() && lost.is_empty(),
+        "the undo does not restore the catalog below 434.\nleft behind or changed: {left:#?}\n\
+         missing or changed: {lost:#?}"
+    );
+
+    seed_role(&pool, ROLE).await;
+    let (h, _) = human(&pool, "holder").await;
+    let (w, _) = human(&pool, "team-writer").await;
+    let attached = agent_of(&pool, h, "curator").await;
+    let team = team_with_writers(&pool, h, attached, w).await;
+    attach(&pool, ROLE, attached).await;
+    let assignment = grant(&pool, ROLE, h, None).await;
+    arm(&pool).await;
+    end_assignment(&pool, assignment).await;
+    let target = insert_claim(&pool, attached, team).await.expect("claim");
+    assert_rol01(
+        &run_as(&pool, Some(w), team, AUTHOR_CLASSES[0].1, target, w).await,
+        "after the undo the row arm refuses the group writer's edit in the gap again",
+    );
 }
 
 /// The supersede act, as a privileged (maintenance) session runs it, with

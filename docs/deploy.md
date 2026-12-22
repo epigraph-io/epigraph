@@ -2115,6 +2115,67 @@ writes (migrations 111 and 112) and the MCP server-stamp borrow below.
 While the admin-scope switch is armed (migration 128), `grant-client-scope`
 refuses; `revoke-client-scope` still works.
 
+### `epigraph-operator grant-authority-scope` / `revoke-authority-scope`
+
+```
+EPIGRAPH_OPERATOR_MAINTENANCE_DSN=... \
+  epigraph-operator grant-authority-scope --client <oauth_clients.id> --scope groups:authority --reason "..."
+EPIGRAPH_OPERATOR_MAINTENANCE_DSN=... \
+  epigraph-operator grant-authority-scope --client <oauth_clients.id> --scope groups:authority --reason "..." --apply
+```
+
+The audited way to give an ACTIVE client `groups:authority`, the scope of the
+team-authority read (`GET /api/v1/groups/:id/authority/:agent_id`, migration
+431). It is in no canonical role and not in `scopes_supported`, so nothing
+hands it out by itself; a new client can also be approved with it
+(`approve-client`).
+
+* `groups:authority` only. Every other scope is refused by name, before
+  connecting;
+* a GRANT needs an `active` `service` or `human` client; an `agent` client is
+  refused. A revoke works on any kind and any status (`approve-client` can
+  have given an `agent` client the scope);
+* the scope is added to, or removed from, BOTH `allowed_scopes` and
+  `granted_scopes`, and every other element of each array is kept in order;
+* a dry run unless `--apply`. Each change writes one `security_events` row
+  (`oauth.client_scope_granted` / `oauth.client_scope_revoked`, with the same
+  `details` as `grant-client-scope`). A repeat prints `UNCHANGED`, changes
+  nothing and records nothing;
+* the admin-scope switch (migration 128) does not concern it: the scope is
+  not admin-only.
+
+**The scope alone answers nothing.** The database answers a registered reader
+or a live admin of the group asked about; everyone else gets `403` and an
+audited refusal.
+
+**Before deploying a host build that calls the team-authority read**, its
+resolver's service client needs both, in this order:
+
+1. `grant-authority-scope` (above, with `--apply`).
+2. One token mint by that client, if it has never minted: registration pins
+   the agent its first mint creates.
+3. `epigraph-operator register-team-authority-reader --client
+   <oauth_clients.id> --reason "..." --apply`.
+4. A fresh token. One minted before step 1 does not carry the scope. A client
+   that names scopes in its token request must name `groups:authority` too.
+
+Without them the read answers `403` and such a host refuses every item whose
+writer it cannot verify.
+
+Limits:
+
+* A human's existing refresh chain does not gain the scope: the person signs
+  in again, as for `grant-client-scope` above, through a client that names no
+  scopes or names `groups:authority`. The scope is not advertised, so a client
+  that requests the advertised list never receives it.
+* After a revoke, an access token already minted keeps the scope until it
+  expires. To stop a registered reader at once, use
+  `revoke-team-authority-reader` (final for that client) or `suspend-client`:
+  the database checks both on every read.
+* `bootstrap_clients` resets a canonical client's scopes to its role's, so a
+  grant on one lasts until its next run (the verb warns). Use a client of its
+  own.
+
 ### The MCP server-stamp borrow re-checks the live grant (`ADM02`)
 
 The borrow above (MCP `supersede_claim` / `mark_duplicate` by a
@@ -3021,8 +3082,9 @@ has a live attachment is refused `ROL01` unless, for every live attachment,
 the role has a live human holder and the agent's live-linked human is that
 holder. That also refuses an agent still linked to the previous holder after
 a handover: grant the role back to its human, or detach the agent and attach
-an identity linked to the new holder (not for a curator; see "A curator is
-re-linked, never replaced" below). `epigraph-mcp-full` asks the same question
+an identity linked to the new holder. An agent that publishes workflow lineages
+is replaced by a new one that joins the owner group instead; see "Handing a
+curated role over" below. `epigraph-mcp-full` asks the same question
 at boot, on every transport, and refuses to start on `may_run = false`.
 Attachments are written by a maintenance session
 (`epigraph-operator role-attach` / `role-detach`, dry run by default, over
@@ -3044,25 +3106,101 @@ enforces the rule against a writer that does not choose its own principal
 application DSN directly can stamp another identity of the same human; the
 migration's header states that limit in full.
 
-**A curator is re-linked, never replaced** (backlog `ee290133`). For an
-attached agent that submitted workflow lineages (a curator), detaching it and
-attaching an identity linked to the new holder is the wrong remedy: keep the
-same agent across holders and re-link it to the new holder. A new generation
-of a lineage inherits the lineage's recorded submitter, and only that
-submitter, its operator, a delegate (an agent live-linked to either), a live
-writer of the lineage's owner group, or the audited admin path over HTTP may
-add one (`crates/epigraph-mcp/src/tools/workflow_authority.rs`). A replacement
-identity linked to the new holder is none of the first three, so it can extend
-only the lineages owned by a group it writes; a lineage the curator published
-into any other group (its first holder's personal group, for example) stops at
-its last generation. No verb performs that re-link yet: an agent is linked to
-one operator, ever (`epigraph_link_operator` refuses a second with `55000`),
-and `crates/epigraph-api/tests/role_handover_curator.rs` (backlog `6a1825ef`)
-pins that a handover today cuts the curator off. Until a re-link path lands,
-the only remedy that keeps a curator's lineages extensible by the curator is
-granting the role back to its human. The `ROL01` hint the database returns
-(migration 166) still names only the two generic remedies; for a curator,
-this paragraph overrides it. The handover plan is backlog `cdfc586a`.
+#### Handing a curated role over
+
+A curator is an agent that publishes a team's workflow lineages. When the role
+it works for passes to another human, the new holder brings a NEW curator,
+admitted because it is a writer of the group that owns the lineages (backlogs
+`f5d657dd`, `cdfc586a`). The old curator is not carried across: an agent is
+linked to one operator, ever (`epigraph_link_operator` refuses a second with
+`55000`), and an attached agent derives the group, and writes at all, only
+while its own human holds the role (`ROL01`).
+
+Nothing about the lineages has to move. A workflow's owner group controls it:
+any live writer of that group may `add_step`, `evolve_step` and publish the
+next generation. The recorded submitter is provenance: a new generation still
+inherits it, and it admits nobody.
+
+Run the steps in this order, on the maintenance DSN. Every command is a dry
+run until `--apply`.
+
+The role grant (step 2) and the end (step 5) carry the custodian's flags once
+a live custodian exists: without them the database refuses the grant (`CUS03`
+without `--granted-by`, `ELV10` without `--act` when that grantor holds a
+passkey) and the end (`ELV10` without `--act` while any live custodian holds
+one). "`grant-role`: measure, then pick the variant" below and "Pending admin
+acts (migration 130)" say which apply. Establish which before step 2, and
+that a custodian will be there to confirm the `role.end` act when step 5 is
+reached: until it is applied the old side keeps its write access. Do not
+confirm that act early, because an act expires after 30 minutes.
+
+1. **Check that the team owns every lineage** the curator publishes. One owned
+   by the old holder's personal group admits only that group's writers; move
+   it first with `epigraph-operator reown-workflows` (its own section below).
+2. **Seat the new holder.** Grant the role, and add the human to the group as
+   an explicit writer. The database admits an operated agent to a roster only
+   where its human holds an explicit writer or admin row (`GRP03`); holding
+   the role is not enough.
+
+   ```bash
+   epigraph-operator grant-role --role role:<key> --holder <new holder> \
+       (--valid-to <RFC3339> | --open-ended) --reason "<why>" \
+       [--granted-by <live custodian>] [--act <id>] [--apply]
+   epigraph-operator group-member add --group <group id> --agent <new holder> \
+       --role writer --reason "<why>" [--apply]
+   ```
+
+3. **Provision the new curator and add it as a writer.** Start the identity
+   under its host once, so that it is registered, then link it to the new
+   holder. Do not reuse the old curator's key, and do not attach the new
+   curator to the role: its roster row is what admits it.
+
+   ```bash
+   epigraph-operator link --operator <new holder> --agent <new curator> [--apply]
+   epigraph-operator group-member add --group <group id> --agent <new curator> \
+       --role writer --reason "<why>" [--apply]
+   ```
+
+4. **Verify while the old curator still works.** `epigraph-operator
+   group-roster --group <group id>` prints a `DIRECT` writer line for the new
+   holder and for the new curator. Then have the new curator make one real
+   edit of each lineage, such as its next generation. Stop here if any is
+   refused: nothing has been taken away yet.
+5. **End the old side.** End the old holder's assignment (`epigraph-operator
+   list-role-assignments --role role:<key>` prints its id). That cuts off the
+   old holder and every agent that reached the group through the role.
+
+   ```bash
+   epigraph-operator end-role-assignment --assignment <old assignment> \
+       --reason "<why>" [--act <id>] [--apply]
+   ```
+
+   A roster row does NOT end with the assignment. If the old curator or the
+   old holder has a `DIRECT` line, which is so for every pair seated by steps
+   2 and 3 of an earlier handover, remove the curator's row first and then the
+   human's (the human's is refused `GRP03` while its agent is a member):
+
+   ```bash
+   epigraph-operator group-member remove --group <group id> --agent <old curator> \
+       --reason "<why>" [--apply]
+   epigraph-operator group-member remove --group <group id> --agent <old holder> \
+       --reason "<why>" [--apply]
+   ```
+
+6. **Check.** `group-roster` lists neither the old holder nor the old curator,
+   unless one of them keeps the group for another reason.
+
+Between handovers, a prompt or model change gives the curator's job a NEW
+identity, and a roster row does not pass to it (an attachment does): repeat
+step 3 for that identity, and remove the old identity's row.
+
+`delete_step` and `deprecate_workflow` need an ADMIN of the owner group, and an
+operated agent is never one (`GRP01`), so a human admin of the group makes
+those retirements before and after a handover.
+`crates/epigraph-api/tests/role_handover_curator.rs` runs steps 2 to 5 on the
+application role.
+
+#### Role bindings and legacy parents (migrations 179, 180)
 
 **Group bindings that admit only attached agents (migration 179).**
 `define-group-role` and `bind-group-role` take
@@ -3285,7 +3423,8 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
     trigger does not re-meet them.
   - An edge whose other end is a NODE with its own tenancy (the `NODE-TYPES`
     line lists them; at head a workflow, frame, context, perspective,
-    community or reasoning trace) is met with the node's own tuple. The
+    community, reasoning trace, experiment or experiment result) is met with
+    the node's own tuple. The
     trigger and `epigraph_node_tenancy` count such a node as public, so left
     alone an `executes` edge from a source-private workflow would go to the
     target alone: source-only members would lose it, and target-only members
@@ -3298,7 +3437,10 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
     trace, so the batch that moves the trace re-meets it whichever batch
     moves its other end, and an edge from a claim outside the run to a moving
     trace takes the exact meet as well (co-owned, `CO-OWNED-EDGE`; a public
-    one holds the claim, `public-row`).
+    one holds the claim, `public-row`). An experiment of a moving hypothesis
+    and its result (migration 426) follow it the same way: edges onto them,
+    the result-to-experiment edge included, are re-met by the batch that
+    moves the hypothesis, and the reversal restores them with it.
     A later act that re-tenants the claim again (another regroup, a
     restriction, the privatization pipeline's re-meet) puts such an edge back
     on the trigger's meet.
@@ -3691,7 +3833,7 @@ the flags.
 | Roles and custodians | `grant-role`, `end-role-assignment`, `list-role-assignments`, `custodial-supersede`, `role-attach`, `role-detach` |
 | Groups | `create-group`, `group-member add\|remove\|set-role`, `define-group-role`, `bind-group-role`, `end-group-role-binding`, `group-roster` |
 | Passkeys and elevation | `passkey-enroll`, `list-passkeys`, `revoke-passkey`, `end-elevation`, `list-elevations`, `verify-confirmations` |
-| OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes` |
+| OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes` |
 | Data hygiene | `delete-frames` |
 
 **`grant-role`: measure, then pick the variant.** The database decides which
@@ -5294,6 +5436,7 @@ here. Each migration's header is authoritative and holds its full undo.
 | 355 | Declares `papers.abstract_text` (`text`, nullable) and `papers.properties` (`jsonb NOT NULL DEFAULT '{}'`), with `epigraph_app` INSERT (not UPDATE) on both, as a deployed database already carries them. No order against the binaries. Where both columns already exist it runs no ALTER TABLE; where their INSERT grants exist too (255 ran after the columns appeared) it changes nothing, and where they do not it adds `epigraph_app` INSERT on them. A column that already exists with a different definition is left as it is, without a warning; only the end-state comparison below shows it. **After migrating**, the end-state catalog comparison should show no `papers` column or column-ACL difference from a fresh migrate. No undo: reversing it would mean dropping the columns, which destroys their data on a deployed database. |
 | 359 | The three `*_require_tenancy` trigger bodies' caller-reachable refusals carry a refusal code (`TEN03`–`TEN06`): 216's bodies re-stated with only the RAISE text changed (and row ids moved from the message to DETAIL) and every SQLSTATE kept. No order against the binaries: an older binary answers them as before; this change's binary answers each 400 with its code (a coded `23503` is an input refusal, an uncoded one keeps the foreign-key answer). **Precondition** (`55000`, nothing changed): each body must still be 216's (`md5(prosrc)` `f7b1d866f389d2ab9d92c214c3bdd91c` claims, `e2bfce6d72f7ddc4fdbe887239b0e130` derived, `892f65582789246ab3aeaf29213957a2` root); **measure first** that the deployed database's three bodies carry those md5s, and a database where one was re-stated otherwise needs a reconciling migration instead. Undo: `docs/runbooks/359-undo.sql` (re-states 216's bodies; refuses over a body a later migration re-stated). |
 | 410 | **Binding order.** Install the `delete-frames` built with 410 together with it: an older binary's `DELETE FROM frames` is refused 42501 over 410 and a 410 binary finds no definer before it (both roll back, nothing written). Moves DELETE on `frames` from the maintenance role to `epigraph_frame_purger`, the NOLOGIN owner of `epigraph_custodial_delete_frames`, which deletes only for a live `role:platform-custodian` and writes a `platform.frames_deleted` row. Needs a superuser migration login and the maintenance role (it refuses otherwise, nothing changed). `epigraph-tenancy-backfill verify` re-checks the owner, the revoke, the role's attributes, memberships and isolation, and reports a missing definer while 410 is recorded applied. Undo: `docs/runbooks/410-undo.sql`. |
+| 426 | `experiments` and `experiment_results` carry their hypothesis claim's tenancy (`owner_group_id`, `visibility`; a result takes its experiment's) under FORCEd row security, and follow the claim when it is re-tenanted; `epigraph_node_tenancy` meets an experiment or result edge endpoint with its own row, and a one-time re-meet narrows the existing edges onto group-private ones. Apply as the maintenance role or a superuser (`EXP01` otherwise, when either table holds rows). **Measure first:** the live schema of both tables (023 was applied out of band) and the rows whose parent is missing, which make it refuse (`EXP02`, nothing changed); `epigraph_node_tenancy` must still have 405's body (`55000` otherwise). **Migrate before, or with,** the binary built with it: that binary lists both tables in `FORCE_PROTECTED_SET` and requires 426's triggers at boot once 426's functions exist, and its operator CLIs account for the re-stamped experiments; an older operator CLI rolls back a batch that re-tenants a hypothesis with experiments. Undo: `docs/runbooks/426-undo.sql` after rolling the binary back, and before 405's undo. |
 | 436 | The MCP server's `claims:admin` borrow is recorded by a definer and the recorded borrow credits the calling admin across humans; a deferred cascade of a recorded borrow names the calling admin; 185's inherited-successor relief is removed. **Order:** the ownership P3 binary first; measure that no non-author wrote an inherited-shape successor in the last 30 days; migrate; an OPERATOR registers the HTTP MCP server's own agent (`epigraph-operator register-system-agent --role mcp-server --agent <id> --key-not-legacy-ok --reason TEXT --apply`, maintenance DSN); then deploy the binary that records the borrow (until the registration every borrow is refused `ABR02`, nothing written). A precondition refuses (`55000`) unless the trigger body is 389's (md5 `9c575e0cd939487c9d866b234c962868`), the deferral definer is 398's (md5 `7199c3168a4bcd884ac9edaeecb3fc82`) and the role CHECK is 208's. Undo: `436-undo.sql` before `398-undo.sql` and `389-undo.sql`. |
 
 The md5 values above are copied from the migrations' own preconditions. They

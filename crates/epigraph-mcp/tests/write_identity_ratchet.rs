@@ -768,8 +768,9 @@ const WRITE_BODIES_WITHOUT_AUTH: &[(&str, &str)] = &[
     ),
     (
         "refresh_workflow_promotion",
-        "writes workflows-table promotion properties with no author column; R3 checklist \
-         item 4 (still on the unstamped pool)",
+        "acts as the caller's stamped VIEWER, not a write identity: the promotion verdict is a \
+         property of an existing claim (no author column), written on one transaction stamped \
+         with that viewer (`begin_as`) and gated on its owner group",
     ),
     (
         "start_workflow_run",

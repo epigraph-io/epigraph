@@ -4,9 +4,12 @@
 //! How often does an agent create a claim while a near-identical one is
 //! already in the graph? The novelty gate (`tools::novelty_gate`) decides
 //! every `submit_claim` / `memorize` submission, and each submission writes
-//! exactly one AUTHORED edge, which now records the gate's band and the
-//! nearest distance (`novelty_gate::GateTelemetry`). This tool counts those
-//! edges, so the telemetry needs no table of its own.
+//! exactly one verb-edge, which records the gate's band and the nearest
+//! distance (`novelty_gate::GateTelemetry`): `AUTHORED` for an insertion,
+//! `CORROBORATED` for a corroboration or an exact resubmit (ownership spec
+//! P4; rows written before P4 carry `AUTHORED` for those too and are counted
+//! alike). This tool counts those edges, so the telemetry needs no table of
+//! its own.
 //!
 //! The band and distance are measured against the nearest claim the
 //! submission's own audience can read (`GateTelemetry::of_verdict`), never a
@@ -14,7 +17,7 @@
 //! is read by that audience.
 //!
 //! Read-only, on the caller's stamped read: a submission is counted only when
-//! the caller can read its AUTHORED edge and the claim it names.
+//! the caller can read its verb-edge and the claim it names.
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;

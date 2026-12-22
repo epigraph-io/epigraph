@@ -244,6 +244,11 @@ pub fn check_link_request(
     if let Some(reason) = epigraph_db::authored_act_only_refusal(&relationship) {
         return Err(invalid_params(reason));
     }
+    // The re-assertion record (ownership spec P4) likewise, in every
+    // spelling: only the re-assertion act writes `CORROBORATED`.
+    if let Some(reason) = epigraph_db::corroborated_act_only_refusal(&relationship) {
+        return Err(invalid_params(reason));
+    }
 
     // Tight allow-list — lowercase canonical epistemic relations, plus the
     // separate structural set (`cites`, `qualifies`, `SAME_MEANING_AS`,

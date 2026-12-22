@@ -643,6 +643,67 @@ async fn apply_then_reverse_restores_every_row_byte_for_byte(pool: PgPool) {
     assert_same(&before, &snapshot(&pool, true).await, "second reverse");
 }
 
+/// Backlog 75d6dd3c (migration 426): an experiment carries its hypothesis
+/// claim's pair and a result its experiment's, and 426's follow triggers
+/// re-stamp both when the claim moves. The batch's census accounts for those
+/// re-stamps (`tables::RunsFollow`): without that the follow's UPDATEs are
+/// unpredicted rows and the census rolls the batch back. Restricting the
+/// hypothesis takes its experiment and result into the target group, and the
+/// reversal brings both back to the public pair.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restricted_hypothesis_takes_its_experiments_with_it_and_reverse_restores_them(
+    pool: PgPool,
+) {
+    let fx = seed(&pool).await;
+    let x: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'design of A') RETURNING id",
+    )
+    .bind(fx.a)
+    .bind(fx.operator)
+    .fetch_one(&pool)
+    .await
+    .expect("seed experiment");
+    let res: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(x)
+    .fetch_one(&pool)
+    .await
+    .expect("seed result");
+    assert_eq!(
+        row(&pool, "experiments", x).await,
+        publ(WORLD),
+        "calibration"
+    );
+    assert_eq!(row(&pool, "experiment_results", res).await, publ(WORLD));
+
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(row(&pool, "experiments", x).await, grp(fx.target));
+    assert_eq!(row(&pool, "experiment_results", res).await, grp(fx.target));
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(row(&pool, "experiments", x).await, publ(WORLD));
+    assert_eq!(row(&pool, "experiment_results", res).await, publ(WORLD));
+}
+
 /// Backlog e7a58564: a run that crashed mid-append leaves its manifest ending
 /// in a torn line with no newline. `reown-reverse` refuses the file as it
 /// stands; with `--allow-truncated-tail` it drops that one line, says so on a

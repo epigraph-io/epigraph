@@ -924,6 +924,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 430 undo applies at head");
+    // 426 re-states 405's `epigraph_node_tenancy` (the experiment arms),
+    // whose body 405's undo checks, so its undo runs before 405's.
+    let undo_426 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/426-undo.sql"),
+    )
+    .expect("426-undo.sql");
+    sqlx::raw_sql(&undo_426)
+        .execute(&pool)
+        .await
+        .expect("the 426 undo applies at head");
     // 421's follow arm on `agents` names 405's `scope_group_id`, which 405's
     // undo drops, so 421's undo runs first.
     let undo_421 = std::fs::read_to_string(
@@ -1329,6 +1339,10 @@ async fn every_tier_a_table_has_both_columns(pool: PgPool) {
         // takes its record's pair from that migration itself, so it has no
         // ledger row either.
         .chain(std::iter::once("provenance_log"))
+        // Plus migration 426's `experiments` and `experiment_results` (backlog
+        // 75d6dd3c): each row takes its parent's pair from that migration
+        // itself, which refuses when it cannot, so neither has a ledger row.
+        .chain(["experiments", "experiment_results"])
         .collect();
     assert_eq!(
         observed, expected,

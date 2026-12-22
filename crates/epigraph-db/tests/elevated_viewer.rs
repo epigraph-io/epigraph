@@ -771,6 +771,20 @@ async fn an_elevated_viewer_gets_no_write_transaction(pool: PgPool) {
         other => panic!("begin_as must refuse an elevated viewer: {other:?}"),
     }
 
+    // The raw-connection twin of `begin_as` refuses it too, and stamps nothing.
+    let mut raw = pool.begin().await.expect("raw transaction");
+    match epigraph_db::stamp_transaction_as(&mut raw, &v).await {
+        Err(DbError::ElevatedReadOnly) => {}
+        other => panic!("stamp_transaction_as must refuse an elevated viewer: {other:?}"),
+    }
+    let principal: Option<String> =
+        sqlx::query_scalar("SELECT NULLIF(current_setting('epigraph.principal_id', true), '')")
+            .fetch_one(&mut *raw)
+            .await
+            .expect("principal");
+    assert_eq!(principal, None, "the refusal comes before the stamp");
+    raw.rollback().await.expect("rollback");
+
     let mut tx = app.begin_read_as(&v).await.expect("begin_read_as");
     let elevated: bool = sqlx::query_scalar("SELECT public.epigraph_is_elevated()")
         .fetch_one(&mut *tx)

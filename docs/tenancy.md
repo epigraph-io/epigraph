@@ -2085,6 +2085,10 @@ What to know before relying on it:
   refusal). Attach the identity to `role:platform-operations` only. If it is
   ALSO attached to another role (the custodian role, say), its human must
   hold every role it is attached to before it may write at all.
+* The attachment does not follow the role to its next holder: an attached
+  identity counts only while its OWN human holds the role. If the identity
+  publishes workflow lineages, follow `docs/deploy.md`, "Handing a curated
+  role over", when the role changes hands.
 * The job's later identities (a prompt or model change in the same folder)
   inherit the attachment and keep the group with no operator act. Moving the
   job to another folder, or running the same identity in a second folder,
@@ -2478,8 +2482,10 @@ protect.**
 
 The control is therefore not a `GRANT` here either. It is that **no code path
 interpolates untrusted input into a `SET`**: `apply_session_gucs` is private,
-takes the `&Viewer` itself, has exactly two callers (`acquire_as`, `begin_as`),
-and binds from `Viewer::resolve`'s output rather than from a request. That is a
+takes the `&Viewer` itself, is reached only through `ScopedPool` and
+`stamp_transaction_as` (the operator CLI's privileged ingest), each of which
+stamps the viewer it was handed, and binds from `Viewer::resolve`'s output rather
+than from a request. That is a
 structural convention, not a boundary, and it should be read as one.
 
 This is latent rather than live today — nothing in the tree sets those GUCs from

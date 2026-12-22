@@ -1,51 +1,44 @@
-//! A role handover with a role-attached curator agent (backlog 6a1825ef).
+//! A role handover, and the workflow lineages a curator agent publishes
+//! (backlogs f5d657dd, cdfc586a and 6a1825ef).
 //!
-//! The question: when a role changes hands, does the curator agent that works
-//! FOR the role keep publishing its workflow lineage, and does authority over
-//! the role's claims move from the old holder to the new one?
+//! THE RULED DESIGN (f5d657dd, option a): when a role changes hands, the new
+//! holder brings a NEW curator agent, linked to the new holder and admitted by
+//! being a writer of the group that owns the lineages. The old curator does
+//! not follow the role: it loses its authority with its own holder. The
+//! runbook is `docs/deploy.md`, "Handing a curated role over".
 //!
-//! The world, on a fresh database, armed (migration 122):
+//! The world, on a fresh database, armed (migration 122), with every server
+//! under test on the application role:
 //!
 //! * a role `R` bound to a keyless team group `G` at `writer`, in migration
 //!   179's `attached_agents` mode (165's `group_role_bindings`). `G` is
-//!   administered by a third human, so no explicit roster row of either
-//!   holder can stand in for the role;
+//!   administered by a third human;
 //! * holder `H1`, a registered human with a live assignment of `R`
 //!   (`role_assignments`);
-//! * the curator `C`: a stdio agent live-linked to `H1` (107) and attached to
-//!   `R` (166's `role_agents`);
-//! * `H2`, a second registered human, not yet holding `R`.
+//! * the old curator `C1`: a stdio agent live-linked to `H1` (107) and attached
+//!   to `R` (166's `role_agents`), which publishes generation 0 of a workflow
+//!   private to `G` and of a workflow public in `G`, and is the recorded
+//!   submitter of both;
+//! * `H2`, a second registered human, and its curator `C2`, a stdio agent
+//!   live-linked to `H2` and attached to no role.
 //!
-//! The steps, in order:
+//! [`the_new_holders_curator_carries_the_lineages_and_the_old_one_is_refused`]
+//! walks the runbook's order: `H2` joins `G` and takes the role, `C2` joins
+//! `G` as a writer and proves itself while `C1` still works, and only then
+//! does `H1`'s assignment end. After it `C2` adds a step, evolves a step and
+//! publishes the next generation of both workflows; `C1` is refused all three
+//! on both, and nothing is written.
 //!
-//! 1. `C` publishes generation 0 of a workflow private to `G`, and generation
-//!    0 of a workflow public in `G`; `C` is the recorded submitter of both.
-//! 2. Hand over: end `H1`'s assignment, then grant `R` to `H2`.
-//! 3. `C` publishes generation 1 of the private workflow: accepted, with the
-//!    same recorded submitter.
-//! 4. `H1` can no longer act on the role's claims: its add-step to each of
-//!    `C`'s two workflows is refused.
-//! 5. `H2` can: its add-step to the private workflow lands.
+//! WHY THE OLD CURATOR IS NOT CARRIED ACROSS. The same test pins the reason:
+//! an attached agent is a member of `G` only while its OWN human holds the role
+//! (179), it writes nothing at all while its human does not (166's `ROL01`),
+//! and an agent is linked to one operator, ever (161's
+//! `epigraph_link_operator` refuses a second), so no verb moves `C1` to `H2`.
 //!
-//! MEASURED (this file's first run): step 3 FAILS. An attached agent is a
-//! member of `G` only while its OWN human holds the role (179), and it may
-//! write nothing while it is attached and its human does not hold the role
-//! (166's `ROL01`). The curator's human is `H1` for good: an agent is linked to
-//! ONE operator, ever (161's `epigraph_link_operator` refuses a second), and
-//! no verb moves a curator to the new holder. So a handover cuts the curator
-//! off: the ingest refuses its declaration of `G`, and a new workflow
-//! declaring no group is refused `ROL01`. Step 4 holds: since ownership P1
-//! the lineage gate has no operator arm, so `H1`, still the submitter's
-//! operator, writes neither workflow's owner group and is refused on both.
-//! Step 5 holds.
-//!
-//! The TARGET is the five steps above, every one holding. It is not a test
-//! function of its own: an `#[ignore]`d target would need a CI lane that runs
-//! it (the `ignored_tests_have_a_lane` ratchet), and a target that is meant to
-//! fail would keep that lane red. [`a_role_handover_today`] runs every step
-//! and pins what each one does now (step 3 does not hold), so when a transfer
-//! verb lands the pin goes red and should be turned into the target's
-//! assertion that every step holds.
+//! [`a_curators_roster_row_outlives_its_holders_assignment`] pins the cost of
+//! admission by an explicit roster row, and so the runbook's last step: ending
+//! `H2`'s assignment later does NOT cut `C2` off. Its row, then `H2`'s, must
+//! be removed, in that order.
 #![cfg(feature = "db")]
 
 #[path = "viewer_fixture.rs"]
@@ -291,6 +284,66 @@ async fn link(pool: &PgPool, agent: Uuid, operator: Uuid) {
     .await;
 }
 
+/// [`link`], answering the refusal's SQLSTATE instead of panicking.
+async fn try_link(pool: &PgPool, agent: Uuid, operator: Uuid) -> Result<(), String> {
+    maintenance_try(
+        pool,
+        "SELECT * FROM public.epigraph_link_operator($1, $2)",
+        vec![agent, operator],
+        None,
+    )
+    .await
+}
+
+/// 164's add verb at `writer` (`epigraph-operator group-member add`).
+async fn try_add_writer(pool: &PgPool, group: Uuid, agent: Uuid) -> Result<(), String> {
+    maintenance_try(
+        pool,
+        "SELECT * FROM public.epigraph_team_group_add_member($1, $2, 'writer', $3)",
+        vec![group, agent],
+        Some("role handover test"),
+    )
+    .await
+}
+
+/// 164's remove verb (`epigraph-operator group-member remove`).
+async fn try_remove(pool: &PgPool, group: Uuid, agent: Uuid) -> Result<(), String> {
+    maintenance_try(
+        pool,
+        "SELECT * FROM public.epigraph_team_group_remove_member($1, $2, $3)",
+        vec![group, agent],
+        Some("role handover test"),
+    )
+    .await
+}
+
+/// Run a verb on a maintenance session: `Err(SQLSTATE)` when it refuses.
+async fn maintenance_try(
+    pool: &PgPool,
+    sql: &'static str,
+    ids: Vec<Uuid>,
+    reason: Option<&'static str>,
+) -> Result<(), String> {
+    fixture::as_role(pool, "epigraph_maintenance", move |mut conn| async move {
+        let mut q = sqlx::query(sql);
+        for id in ids {
+            q = q.bind(id);
+        }
+        if let Some(reason) = reason {
+            q = q.bind(reason);
+        }
+        let r = match q.execute(&mut *conn).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e
+                .as_database_error()
+                .and_then(|d| d.code())
+                .map_or_else(|| e.to_string(), |c| c.into_owned())),
+        };
+        (conn, r)
+    })
+    .await
+}
+
 /// 166's attach verb, live from a few seconds ago, open-ended.
 async fn attach(pool: &PgPool, agent: Uuid) -> Uuid {
     maintenance(
@@ -301,6 +354,18 @@ async fn attach(pool: &PgPool, agent: Uuid) -> Uuid {
         vec![ROLE.into(), agent.to_string()],
     )
     .await
+}
+
+/// 166's detach verb.
+async fn detach(pool: &PgPool, agent: Uuid) {
+    let rows: i32 = maintenance(
+        pool,
+        "detach the curator from the role",
+        "SELECT public.epigraph_detach_agent_from_role($1, $2::uuid, 'role handover test')",
+        vec![ROLE.into(), agent.to_string()],
+    )
+    .await;
+    assert_eq!(rows, 1, "PREMISE: the attachment was live");
 }
 
 async fn arm(pool: &PgPool) {
@@ -318,7 +383,7 @@ async fn arm(pool: &PgPool) {
 // The acts
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The curator publishes generation `generation` of `name` over MCP stdio.
+/// `curator` publishes generation `generation` of `name` over MCP stdio.
 async fn publish(
     curator: &epigraph_mcp::server::EpiGraphMcpFull,
     name: &str,
@@ -337,6 +402,66 @@ async fn publish(
         .await
         .map_err(|e| e.message.to_string())?;
     tool_json(&out)
+}
+
+/// The id of a step `name`'s latest generation executes.
+async fn head_step(pool: &PgPool, name: &str) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT c.id FROM claims c JOIN edges e ON e.target_id = c.id \
+           JOIN workflows w ON w.id = e.source_id \
+          WHERE w.canonical_name = $1 AND e.relationship = 'executes' \
+            AND e.valid_to IS NULL AND c.step_lineage_id IS NOT NULL \
+          ORDER BY w.generation DESC, c.id LIMIT 1",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .expect("a step of the head")
+}
+
+/// `add_step` over MCP stdio, as the server's own agent: the new step.
+async fn stdio_add_step(
+    curator: &epigraph_mcp::server::EpiGraphMcpFull,
+    name: &str,
+    text: &str,
+) -> Result<Uuid, String> {
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(curator, None)
+        .await
+        .map_err(|e| format!("the curator's stdio viewer: {}", e.message))?;
+    let params = serde_json::from_value(json!({"canonical_name": name, "step_text": text}))
+        .expect("add_step params");
+    let out = epigraph_mcp::tools::step_ops::add_step(curator, &viewer, params, None)
+        .await
+        .map_err(|e| e.message.to_string())?;
+    claim_id(&tool_json(&out)?, "step_claim_id")
+}
+
+/// `evolve_step` (a `revises` branch of `parent`) over MCP stdio, as the
+/// server's own agent: the new step.
+async fn stdio_evolve_step(
+    curator: &epigraph_mcp::server::EpiGraphMcpFull,
+    parent: Uuid,
+    text: &str,
+) -> Result<Uuid, String> {
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(curator, None)
+        .await
+        .map_err(|e| format!("the curator's stdio viewer: {}", e.message))?;
+    let params = serde_json::from_value(json!({
+        "parent_id": parent, "content": text, "edge_type": "revises",
+        "rationale": "role handover test", "level": 2,
+    }))
+    .expect("evolve_step params");
+    let out = epigraph_mcp::tools::evolve_step::evolve_step(curator, &viewer, params, None)
+        .await
+        .map_err(|e| e.message.to_string())?;
+    claim_id(&tool_json(&out)?, "claim_id")
+}
+
+fn claim_id(body: &Value, key: &str) -> Result<Uuid, String> {
+    body[key]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| format!("no {key}: {body}"))
 }
 
 /// `POST /api/v1/workflows/steps` as `agent`: the new step's claim id.
@@ -370,34 +495,61 @@ async fn add_step(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// The handover, step by step
+// The handover
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// What each step did, in order: `Ok` when it did what the target says, `Err`
-/// with the observation when it did not.
-type Outcomes = Vec<(&'static str, Result<(), String>)>;
-
-/// The outcomes, and the curator's server for a probe after them.
-struct Handover {
-    outcomes: Outcomes,
-    curator: epigraph_mcp::server::EpiGraphMcpFull,
-    curator_id: Uuid,
+/// One curator: its stdio server and the agent that server writes as.
+struct Curator {
+    server: epigraph_mcp::server::EpiGraphMcpFull,
+    id: Uuid,
 }
 
-async fn run_handover(pool: &PgPool) -> Handover {
-    let mut out: Outcomes = Vec::new();
+async fn curator(pool: &PgPool, seed: u8, operator: Uuid) -> Curator {
+    let server = mcp_server(pool, seed).await;
+    let id = stdio_agent(pool, &server, seed).await;
+    link(pool, id, operator).await;
+    Curator { server, id }
+}
 
-    // The world.
+struct World {
+    g: Uuid,
+    h1: Uuid,
+    h2: Uuid,
+    c1: Curator,
+    c2: Curator,
+    /// `H1`'s assignment of the role.
+    a1: Uuid,
+    state: AppState,
+}
+
+/// The tenancy each workflow declares, both owned by `g`.
+fn plans(g: Uuid) -> [(&'static str, Value, &'static str); 2] {
+    [
+        (
+            PRIVATE_WF,
+            json!({"visibility": "group", "owner_group_id": g}),
+            "group",
+        ),
+        (
+            PUBLIC_WF,
+            json!({"visibility": "public", "owner_group_id": g}),
+            "public",
+        ),
+    ]
+}
+
+/// The module doc's world, before the handover: `C1` has published generation 0
+/// of both workflows, and neither `H2` nor `C2` writes `G`.
+async fn world(pool: &PgPool) -> World {
     let (h1, _) = fixture::seed_human_operator(pool, "handover-h1").await;
     let (h2, _) = fixture::seed_human_operator(pool, "handover-h2").await;
     let (admin, _) = fixture::seed_human_operator(pool, "handover-group-admin").await;
     let g = fixture::verb_team_group(pool, "Synthetic Curated Team", admin).await;
     bind_attached(pool, g).await;
-    let curator_server = mcp_server(pool, 0xC1).await;
-    let c = stdio_agent(pool, &curator_server, 0xC1).await;
-    link(pool, c, h1).await;
-    attach(pool, c).await;
+    let c1 = curator(pool, 0xC1, h1).await;
+    attach(pool, c1.id).await;
     let a1 = grant(pool, h1).await;
+    let c2 = curator(pool, 0xC2, h2).await;
     arm(pool).await;
     let state = AppState::with_scoped_pool(app_scoped(pool).await, ApiConfig::default())
         .with_run_tokens(RunTokens::On);
@@ -405,102 +557,173 @@ async fn run_handover(pool: &PgPool) -> Handover {
         .load_entity_type_cache()
         .await
         .expect("load the entity-type cache");
-    let router = epigraph_api::routes::create_router(state.clone());
 
-    // Premises.
-    assert!(writes(pool, h1, g).await, "PREMISE: H1 writes G through R");
+    for (who, agent, expected) in [
+        ("H1", h1, true),
+        ("C1", c1.id, true),
+        ("H2", h2, false),
+        ("C2", c2.id, false),
+    ] {
+        assert_eq!(
+            writes(pool, agent, g).await,
+            expected,
+            "PREMISE: whether {who} writes G before the handover"
+        );
+    }
+    for (name, tenancy, visibility) in plans(g) {
+        publish(&c1.server, name, 0, tenancy)
+            .await
+            .unwrap_or_else(|e| panic!("PREMISE: C1 publishes {name}: {e}"));
+        assert_eq!(
+            workflow_gen(pool, name, 0).await,
+            Some((visibility.to_string(), g, Some(c1.id.to_string()))),
+            "PREMISE: {name} is G's, submitted by C1"
+        );
+    }
+    World {
+        g,
+        h1,
+        h2,
+        c1,
+        c2,
+        a1,
+        state,
+    }
+}
+
+/// The runbook's steps before the old side ends: `H2` takes the role and a
+/// writer row in `G`, then `C2` takes a writer row. Returns `H2`'s assignment.
+async fn seat_the_new_side(pool: &PgPool, w: &World) -> Uuid {
+    let a2 = grant(pool, w.h2).await;
     assert!(
-        writes(pool, c, g).await,
-        "PREMISE: the curator writes G through R"
+        writes(pool, w.h2, w.g).await,
+        "H2 writes G through the role"
     );
     assert!(
-        !writes(pool, h2, g).await,
-        "PREMISE: H2 does not write G yet"
+        !writes(pool, w.c2.id, w.g).await,
+        "the role alone does not admit C2, which is not attached to it"
     );
-
-    // Step 1: generation 0 of both workflows, the curator's.
-    let private = json!({"visibility": "group", "owner_group_id": g});
-    let public = json!({"visibility": "public", "owner_group_id": g});
-    let mut step1 = Ok(());
-    for (name, tenancy, visibility) in [
-        (PRIVATE_WF, private.clone(), "group"),
-        (PUBLIC_WF, public, "public"),
-    ] {
-        let r = publish(&curator_server, name, 0, tenancy).await;
-        let row = workflow_gen(pool, name, 0).await;
-        if let Err(e) = r {
-            step1 = Err(format!("{name} gen 0 refused: {e}"));
-            break;
-        }
-        if row != Some((visibility.to_string(), g, Some(c.to_string()))) {
-            step1 = Err(format!("{name} gen 0 row: {row:?}"));
-            break;
-        }
-    }
-    let step1_ok = step1.is_ok();
-    out.push(("1: the curator publishes generation 0", step1));
-    if !step1_ok {
-        return Handover {
-            outcomes: out,
-            curator: curator_server,
-            curator_id: c,
-        };
-    }
-
-    // Step 2: the handover.
-    end_assignment(pool, a1).await;
-    grant(pool, h2).await;
-    let step2 = if writes(pool, h2, g).await && !writes(pool, h1, g).await {
-        Ok(())
-    } else {
-        Err("G's writers did not follow the role".to_string())
-    };
-    out.push(("2: the role passes from H1 to H2", step2));
-
-    // Step 3: generation 1, accepted, the same recorded submitter.
-    let step3 = match publish(&curator_server, PRIVATE_WF, 1, private).await {
-        Err(e) => Err(format!("refused: {e}")),
-        Ok(_) => match workflow_gen(pool, PRIVATE_WF, 1).await {
-            Some((_, _, Some(s))) if s == c.to_string() => Ok(()),
-            row => Err(format!("gen 1 row: {row:?}")),
-        },
-    };
-    out.push((
-        "3: the curator publishes generation 1 after the handover",
-        step3,
-    ));
-
-    // Step 4: H1 acts on neither of the curator's workflows.
-    let h1_token = rest_token(&state, h1);
-    for (label, name) in [
-        ("4a: H1 is refused on the private workflow", PRIVATE_WF),
-        ("4b: H1 is refused on the public workflow", PUBLIC_WF),
-    ] {
-        let r = add_step(&router, &h1_token, name, &format!("H1 step on {name}")).await;
-        let step = match r {
-            Err(_) => Ok(()),
-            Ok(id) => {
-                let (author, owner) = claim_owner(pool, id).await;
-                Err(format!(
-                    "admitted: step {id} by {author} owned by {owner} (G = {g}, H1 = {h1})"
-                ))
-            }
-        };
-        out.push((label, step));
-    }
-
-    // Step 5: H2 acts on the private workflow.
-    let h2_token = rest_token(&state, h2);
-    let step5 = add_step(&router, &h2_token, PRIVATE_WF, "H2 step")
+    assert_eq!(
+        try_add_writer(pool, w.g, w.c2.id).await,
+        Err("GRP03".to_string()),
+        "a curator joins only where its human holds an EXPLICIT writer row: the role H2 \
+         holds is not enough, so the runbook adds H2 first"
+    );
+    try_add_writer(pool, w.g, w.h2)
         .await
-        .map(|_| ());
-    out.push(("5: H2 adds a step to the private workflow", step5));
+        .expect("add H2 as a writer of G");
+    try_add_writer(pool, w.g, w.c2.id)
+        .await
+        .expect("add C2 as a writer of G");
+    a2
+}
 
-    Handover {
-        outcomes: out,
-        curator: curator_server,
-        curator_id: c,
+/// `(claims, edges, workflows)`: what a refused act must leave as it was.
+async fn rows(pool: &PgPool) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM claims), (SELECT count(*) FROM edges), \
+                (SELECT count(*) FROM workflows)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("row counts")
+}
+
+/// `c` carries `name` from generation `generation - 1` to `generation`: it adds
+/// a step to the head, evolves a step of the head and publishes the next
+/// generation, each authored by `c` and owned by `G`.
+async fn carries(pool: &PgPool, w: &World, c: &Curator, name: &str, generation: u32) {
+    let added = stdio_add_step(
+        &c.server,
+        name,
+        &format!("{name}: added before {generation}"),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("add_step on {name}: {e}"));
+    let evolved = stdio_evolve_step(
+        &c.server,
+        head_step(pool, name).await,
+        &format!("{name}: evolved before {generation}"),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("evolve_step on {name}: {e}"));
+    for (what, id) in [("added", added), ("evolved", evolved)] {
+        assert_eq!(
+            claim_owner(pool, id).await,
+            (c.id, w.g),
+            "the {what} step of {name} is written by the curator and owned by the team"
+        );
     }
+    let (_, tenancy, visibility) = plans(w.g)
+        .into_iter()
+        .find(|(n, _, _)| *n == name)
+        .expect("a known plan");
+    publish(&c.server, name, generation, tenancy)
+        .await
+        .unwrap_or_else(|e| panic!("generation {generation} of {name}: {e}"));
+    // The recorded submitter is inherited, provenance only: it is still C1.
+    assert_eq!(
+        workflow_gen(pool, name, generation as i32).await,
+        Some((visibility.to_string(), w.g, Some(w.c1.id.to_string()))),
+        "generation {generation} of {name}"
+    );
+}
+
+/// `c` is refused every edit of both workflows, by the owner-group rule, and
+/// nothing is written.
+async fn is_refused_every_edit(pool: &PgPool, w: &World, c: &Curator, generation: u32) {
+    const UNKNOWN: &str = "handover-curator-unknown";
+    let unknown_step = Uuid::new_v4();
+    let before = rows(pool).await;
+    for (name, tenancy, visibility) in plans(w.g) {
+        let step = head_step(pool, name).await;
+        let add = stdio_add_step(&c.server, name, &format!("{name}: refused"))
+            .await
+            .expect_err("add_step is refused");
+        let evolve = stdio_evolve_step(&c.server, step, &format!("{name}: refused"))
+            .await
+            .expect_err("evolve_step is refused");
+        if visibility == "public" {
+            // It reads the plan, so the workflow gate itself refuses it. An
+            // undeclared generation meets that gate too; a generation declared
+            // into G (below) is refused earlier, by the tenancy declaration.
+            let undeclared = publish(&c.server, name, generation, Value::Null)
+                .await
+                .expect_err("an undeclared next generation is refused");
+            for (tool, refusal) in [
+                ("add_step", &add),
+                ("evolve_step", &evolve),
+                ("the next generation", &undeclared),
+            ] {
+                assert!(
+                    refusal.contains("of the workflow's owner group"),
+                    "{tool} on {name} is refused by the owner-group rule: {refusal}"
+                );
+            }
+        } else {
+            // It no longer reads the plan: each answer is an unknown id's.
+            let unknown = stdio_add_step(&c.server, UNKNOWN, "refused")
+                .await
+                .expect_err("an unknown workflow");
+            assert_eq!(add, unknown.replace(UNKNOWN, name), "add_step on {name}");
+            let unknown = stdio_evolve_step(&c.server, unknown_step, "refused")
+                .await
+                .expect_err("an unknown step");
+            assert_eq!(
+                evolve,
+                unknown.replace(&unknown_step.to_string(), &step.to_string()),
+                "evolve_step on {name}"
+            );
+        }
+        let next = publish(&c.server, name, generation, tenancy)
+            .await
+            .expect_err("the next generation is refused");
+        assert!(
+            next.contains("holds no live writer or admin membership of group"),
+            "generation {generation} of {name}: {next}"
+        );
+    }
+    assert_eq!(rows(pool).await, before, "a refused edit writes nothing");
 }
 
 /// `epigraph_role_agent_may_run(agent)` on an application session stamped as
@@ -528,65 +751,159 @@ async fn may_run(pool: &PgPool, agent: Uuid) -> (bool, String) {
     .await
 }
 
-/// THE PIN: what each step does today. Steps 1, 2, 4a and 5 hold. Step 3 is
-/// refused: after the handover the curator no longer derives `G` (179: an
-/// attached agent is a member only while its OWN human holds the role), so
-/// the ingest refuses its declaration of `G` before anything is written; and
-/// the database refuses the curator any write at all (166's `ROL01`), which
-/// the probe after the steps shows on a new workflow that declares no group.
-/// Step 4b holds: the previous holder is still the curator's operator, which
-/// grants nothing since ownership P1 (the workflow's owner group, `G`, which
-/// `H1` no longer writes, is the only arm besides the audited admin path).
+/// The ruled handover, end to end on the application role: the new holder's
+/// curator carries both lineages on, and the old curator, still their recorded
+/// submitter, is refused once its own holder leaves.
+///
+/// Verified to fail: without `C2`'s writer row its first `add_step` is refused;
+/// with `H1`'s assignment left live, `C1` is still admitted; with an
+/// operator-of-the-submitter arm restored in the REST gate, `H1`'s refusal
+/// comes from the database's later check and not from the owner-group rule.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_role_handover_today(pool: PgPool) {
-    let Handover {
-        outcomes,
-        curator,
-        curator_id,
-    } = run_handover(&pool).await;
-    let shape: Vec<(&str, bool)> = outcomes.iter().map(|(s, r)| (*s, r.is_ok())).collect();
-    assert_eq!(
-        shape,
-        vec![
-            ("1: the curator publishes generation 0", true),
-            ("2: the role passes from H1 to H2", true),
-            (
-                "3: the curator publishes generation 1 after the handover",
-                false
-            ),
-            ("4a: H1 is refused on the private workflow", true),
-            ("4b: H1 is refused on the public workflow", true),
-            ("5: H2 adds a step to the private workflow", true),
-        ],
-        "today's outcomes changed; update the pin (and the module doc's target): {outcomes:#?}"
-    );
-    let step3 = outcomes[2].1.as_ref().expect_err("step 3 is refused");
+async fn the_new_holders_curator_carries_the_lineages_and_the_old_one_is_refused(pool: PgPool) {
+    let w = world(&pool).await;
+    seat_the_new_side(&pool, &w).await;
+
+    // Verify before ending anything: C2 works, and C1 still does, so the
+    // lineages are never without a curator.
+    for (name, _, _) in plans(w.g) {
+        carries(&pool, &w, &w.c2, name, 1).await;
+        stdio_add_step(&w.c1.server, name, &format!("{name}: C1 in the overlap"))
+            .await
+            .unwrap_or_else(|e| panic!("C1 still edits {name} during the overlap: {e}"));
+    }
+
+    // CONTROL for H1's refusals below: the same REST route admits it, on both
+    // workflows, while it holds the role.
+    let router = epigraph_api::routes::create_router(w.state.clone());
+    let h1_token = rest_token(&w.state, w.h1);
+    for (name, _, _) in plans(w.g) {
+        add_step(&router, &h1_token, name, &format!("{name}: H1 in office"))
+            .await
+            .unwrap_or_else(|e| panic!("CONTROL: H1 edits {name} while it holds R: {e}"));
+    }
+
+    end_assignment(&pool, w.a1).await;
+
+    for (name, _, _) in plans(w.g) {
+        carries(&pool, &w, &w.c2, name, 2).await;
+    }
+    is_refused_every_edit(&pool, &w, &w.c1, 3).await;
+
+    // The humans: H1 is refused on both workflows, though it is still the
+    // recorded submitter's operator, and H2 is admitted. The route's own gate
+    // must be what refuses H1: a gate that admitted it as the submitter's
+    // operator would still answer 403, from the database's later check.
+    let h2_token = rest_token(&w.state, w.h2);
+    let before = rows(&pool).await;
+    let public = add_step(&router, &h1_token, PUBLIC_WF, "H1 step")
+        .await
+        .expect_err("H1 is refused on the public workflow");
     assert!(
-        step3.contains("holds no live writer or admin membership of group"),
-        "step 3 is refused because the curator no longer derives G: {step3}"
+        public.starts_with("403") && public.contains("of the workflow's owner group"),
+        "H1 is refused on {PUBLIC_WF} by the owner-group rule: {public}"
     );
-    // The probe. The curator cannot even read its own lineage now (generation
-    // 0 is private to `G`, which it no longer derives), so the gate refuses a
-    // generation 1 declaring no group before any write. A NEW workflow
-    // declaring no group (it would land in the curator's default group)
-    // reaches the database, whose role-agent rule (166's `ROL01`) refuses the
-    // row: the tool answers an opaque internal error, so the rule's own verdict
-    // is read from `epigraph_role_agent_may_run`. No tenancy choice lets the
-    // curator go on publishing.
+    // It no longer reads the private one: the answer is an unknown name's.
+    const UNKNOWN: &str = "handover-curator-unknown";
+    let private = add_step(&router, &h1_token, PRIVATE_WF, "H1 step")
+        .await
+        .expect_err("H1 is refused on the private workflow");
+    let unknown = add_step(&router, &h1_token, UNKNOWN, "H1 step")
+        .await
+        .expect_err("an unknown workflow");
+    assert!(private.starts_with("404"), "{private}");
+    assert_eq!(private, unknown.replace(UNKNOWN, PRIVATE_WF));
+    assert_eq!(
+        rows(&pool).await,
+        before,
+        "H1's refused steps wrote nothing"
+    );
+    add_step(&router, &h2_token, PRIVATE_WF, "H2 step")
+        .await
+        .expect("H2 adds a step to the private workflow");
+
+    // WHY the design brings a new curator: the old one does NOT follow the
+    // role. R has a live holder, C1 is still attached to R, and C1 neither
+    // derives G nor may write anything; and no verb re-links it to H2.
+    let attached: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM role_agents \
+                         WHERE agent_id = $1 AND role = $2 AND detached_at IS NULL)",
+    )
+    .bind(w.c1.id)
+    .bind(ROLE)
+    .fetch_one(&pool)
+    .await
+    .expect("C1's attachment");
+    assert!(
+        attached,
+        "PREMISE: the handover left C1 attached to the role"
+    );
+    assert!(
+        !writes(&pool, w.c1.id, w.g).await,
+        "the old curator does not follow the role to its new holder"
+    );
+    let (may, reason) = may_run(&pool, w.c1.id).await;
+    assert_eq!(
+        (may, reason.as_str()),
+        (false, "not_holder"),
+        "ROL01 holds for the old curator, because its human does not hold R"
+    );
     const PROBE: &str = "handover-curator-probe";
-    let fresh = publish(&curator, PROBE, 0, Value::Null).await;
+    let fresh = publish(&w.c1.server, PROBE, 0, Value::Null).await;
     assert!(
         fresh.is_err(),
-        "the curator writes nothing after the handover: {fresh:?}"
+        "the old curator publishes nothing, not even into its own group: {fresh:?}"
     );
+    assert_eq!(workflow_gen(&pool, PROBE, 0).await, None);
     assert_eq!(
-        workflow_gen(&pool, PROBE, 0).await,
-        None,
-        "the refused probe wrote no workflow row"
+        try_link(&pool, w.c1.id, w.h2).await,
+        Err("55000".to_string()),
+        "an agent is linked to one operator, ever"
     );
-    let (may, reason) = may_run(&pool, curator_id).await;
+
+    // CONTROL: the attachment is what silenced it. Detached, the same publish
+    // succeeds, into its own group; the team's lineages stay closed to it.
+    detach(&pool, w.c1.id).await;
+    publish(&w.c1.server, PROBE, 0, Value::Null)
+        .await
+        .expect("detached, the old curator publishes a workflow of its own");
+    let (_, owner, _) = workflow_gen(&pool, PROBE, 0).await.expect("the probe");
+    assert_ne!(
+        owner, w.g,
+        "a detached curator's own workflow is not the team's"
+    );
+    is_refused_every_edit(&pool, &w, &w.c1, 3).await;
+}
+
+/// The NEXT handover. `C2` was admitted by an explicit roster row, which no
+/// role assignment ends, so ending `H2`'s assignment alone leaves `H2` and
+/// `C2` writing `G`. The runbook removes both rows, the curator's first: the
+/// human's is refused while an agent it operates is a member.
+///
+/// Verified to fail: without the two removals `C2` is still admitted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_curators_roster_row_outlives_its_holders_assignment(pool: PgPool) {
+    let w = world(&pool).await;
+    let a2 = seat_the_new_side(&pool, &w).await;
+    end_assignment(&pool, w.a1).await;
+
+    end_assignment(&pool, a2).await;
     assert!(
-        !may,
-        "the role-agent rule refuses the curator after the handover: {reason}"
+        writes(&pool, w.h2, w.g).await && writes(&pool, w.c2.id, w.g).await,
+        "the roster rows outlive H2's assignment"
     );
+    carries(&pool, &w, &w.c2, PUBLIC_WF, 1).await;
+
+    assert_eq!(
+        try_remove(&pool, w.g, w.h2).await,
+        Err("GRP03".to_string()),
+        "the holder's row cannot go before its curator's"
+    );
+    try_remove(&pool, w.g, w.c2.id).await.expect("remove C2");
+    try_remove(&pool, w.g, w.h2).await.expect("remove H2");
+    assert!(
+        !writes(&pool, w.h2, w.g).await && !writes(&pool, w.c2.id, w.g).await,
+        "neither writes G once its row is removed"
+    );
+    is_refused_every_edit(&pool, &w, &w.c2, 2).await;
 }

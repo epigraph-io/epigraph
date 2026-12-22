@@ -1,6 +1,6 @@
 //! Backlog 222289f3: the stdio workflow mutation tools (`add_step`,
 //! `delete_step`, `improve_workflow_hierarchy`, `deprecate_workflow`,
-//! `evolve_step`) check the stdio caller's authority over the TARGET lineage,
+//! `evolve_step`, and since backlog 893cb6d6 `set_workflow_portability`) check the stdio caller's authority over the TARGET lineage,
 //! as their HTTP twins check theirs.
 //!
 //! Before this change `tools::workflow_authority::require_workflow_authority`
@@ -9,14 +9,16 @@
 //! agent was made a writer of. So a stdio agent that could not even READ a
 //! group-private lineage (every read of it answered "not found") could add a
 //! step to it, soft-delete its steps, mint its next generation, or deprecate
-//! it; the REST twins refused the same outsider (it is not the submitter).
+//! it; the REST twins refused the same outsider.
 //!
 //! The rule on stdio, decided on the stdio identity (this server's agent):
 //!
-//! * the caller must READ the row on its OWN stamp, and for a group row WRITE
-//!   its owner group; a row it cannot read is refused without its id;
-//! * a row with a recorded submitter admits only the submitter or the
-//!   submitter's operator (there is no admin arm without a token);
+//! * the caller must READ the row on its OWN stamp; a row it cannot read is
+//!   refused without its id;
+//! * it must be a live writer of the row's OWNER GROUP to edit, and a live
+//!   admin of it to retire (`delete_step`, `deprecate_workflow`), on public and
+//!   group rows alike. The recorded submitter and its operator are no arm
+//!   (ownership P1), and there is no admin arm without a token;
 //! * every admitted write records one `workflows.caller_write` row naming the
 //!   acting agent, with `transport = "stdio"` and no token.
 //!
@@ -37,7 +39,7 @@ use epigraph_mcp::tools::evolve_step::EvolveStepParams;
 use epigraph_mcp::tools::step_ops::{AddStepParams, DeleteStepParams};
 use epigraph_mcp::types::{
     DeprecateWorkflowParams, ImproveWorkflowHierarchyParams, IngestWorkflowParams,
-    LinkHierarchicalParams,
+    LinkHierarchicalParams, SetWorkflowPortabilityParams,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -308,6 +310,23 @@ async fn every_tool(
         Err(e) => Some(e.message.to_string()),
     };
     vec![
+        // First, while the plan is as ingested; clearing needs no plan digest,
+        // so the outcome is the authority rule's alone.
+        (
+            "set_workflow_portability",
+            refused(
+                tools::workflow_hierarchical::set_workflow_portability(
+                    server,
+                    viewer,
+                    SetWorkflowPortabilityParams {
+                        workflow_id: wf.to_string(),
+                        portability: None,
+                    },
+                    auth,
+                )
+                .await,
+            ),
+        ),
         (
             "add_step",
             refused(
@@ -420,9 +439,11 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
         let Some(message) = outcome else {
             unreachable!()
         };
-        // `deprecate_workflow` takes the id as its parameter and echoes it.
+        // `deprecate_workflow` and `set_workflow_portability` take the id as
+        // their parameter and echo it (the unknown-id answer, word for word).
         assert!(
-            *tool == "deprecate_workflow" || !message.contains(&wf.to_string()),
+            matches!(*tool, "deprecate_workflow" | "set_workflow_portability")
+                || !message.contains(&wf.to_string()),
             "{tool}: the refusal must not name the hidden workflow: {message}"
         );
     }
@@ -516,6 +537,7 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
     .expect("caller writes");
     let actions: Vec<&str> = rows.iter().filter_map(|d| d["action"].as_str()).collect();
     for tool in [
+        "set_workflow_portability",
         "add_step",
         "delete_step",
         "evolve_step",
@@ -537,8 +559,8 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
 }
 
 /// A PUBLIC lineage submitted by another stdio agent: the outsider reads it,
-/// but is neither its submitter nor the submitter's operator, so every stdio
-/// mutation tool refuses it, as the REST twins refuse a non-submitter.
+/// but is no member of its owner group, so every stdio mutation tool refuses
+/// it, as the REST twins do.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stdio_non_submitter_cannot_mutate_a_public_lineage(pool: PgPool) {
     let member_server = app_role_server(&pool, MEMBER_SEED).await;
@@ -586,7 +608,7 @@ async fn a_stdio_non_submitter_cannot_mutate_a_public_lineage(pool: PgPool) {
         };
         assert!(
             message.contains("of the workflow's owner group"),
-            "{tool}: refused by the submitter rule, not for another reason: {message}"
+            "{tool}: refused by the owner-group rule, not for another reason: {message}"
         );
     }
     assert_eq!(snapshot(&pool, name).await, before, "nothing written");
@@ -693,7 +715,8 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
     let outcomes = every_tool(&pool, &member_server, &viewer, name, "revoked", None).await;
     for (tool, message) in all_refused(&outcomes) {
         assert!(
-            tool == "deprecate_workflow" || !message.contains(&wf.to_string()),
+            matches!(tool, "deprecate_workflow" | "set_workflow_portability")
+                || !message.contains(&wf.to_string()),
             "{tool}: the refusal must not name the now-hidden workflow: {message}"
         );
         let expected = match tool {
@@ -706,6 +729,9 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
             // Resolves its target on the caller's view first, and the hidden
             // step reads as absent.
             "evolve_step" => "not found",
+            // Reads the row on the caller's stamp before the gate: the
+            // unknown-id answer.
+            "set_workflow_portability" => "no hierarchical workflow with id",
             _ => "can read",
         };
         assert!(
@@ -1011,7 +1037,7 @@ async fn rung0_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
 /// * every stdio mutation tool (`add_step`, `delete_step`,
 ///   `improve_workflow_hierarchy`, `evolve_step`, `deprecate_workflow`) is
 ///   admitted on that lineage, each recorded as one `workflows.caller_write`
-///   row with `arm = "submitter"`, `transport = "stdio"` and the identity
+///   row with `arm = "owner_group_writer"`, `transport = "stdio"` and the identity
 ///   agent as `acting_agent`. FAILS if the gate refuses this server: every
 ///   tool answers with the declared-signer refusal.
 ///
