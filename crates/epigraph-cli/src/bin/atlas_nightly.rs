@@ -22,7 +22,9 @@
 //! `epigraph_cli::atlas_nightly::offbox`) and `--apply`, the clustering it
 //! needs goes through that command on ids and embeddings only: the themes
 //! over the cap are split by W1's `theme_cap_split.py offbox` (when
-//! `--theme-cap-split` names the script), and a theme new to a map that does
+//! `--theme-cap-split` names the script; a `ClusterGraph` job is then
+//! enqueued for `drain_jobs`, and the summary's `themes.split.report` lists
+//! the steps still owed under `rebuild_next`), and a theme new to a map that does
 //! not fit one leaf gets its meaning tree computed off the box and is built
 //! the same night. Without the hook both are reported, as before.
 //!
@@ -45,7 +47,8 @@
 //! Exit 0: every map built, unchanged or skipped (a dry run included).
 //! Exit 1: a map failed, a configured off-box call failed (`themes.split`
 //! or a map's `offbox` says `failed`; the night still built what it could),
-//! the emptied themes could not be settled (`themes.seal_emptied`),
+//! the emptied themes could not be settled (`themes.seal_emptied`) or a
+//! split's `ClusterGraph` not enqueued (`themes.split.cluster_graph`),
 //! or a refusal before any map ran (the timer's `OnFailure=` alert fires). Exit 2: an argument error. Exit 75: another
 //! copy holds the lock; nothing ran (retry once it has finished).
 

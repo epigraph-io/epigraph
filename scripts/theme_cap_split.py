@@ -126,6 +126,8 @@ neighbourhoods for every theme, then a new layout run. Both commands print,
 and the manifest records, `touched_theme_ids` (every parent and every new
 part, to check the new run against), and print the REQUIRED follow-up steps
 (`REBUILD_STEPS`; docs/runbooks/atlas-nightly.md, "After a theme-cap split").
+`offbox` prints them too; the Atlas nightly, which runs it, enqueues the
+`ClusterGraph` job itself.
 `reverse` deletes the new parts' rows, and rows that reference them cascade.
 
 Usage:
@@ -918,6 +920,8 @@ def main(argv=None):
                               "split_run": manifest["split_run"],
                               "parts_digest": manifest["parts_digest"],
                               "review": REVIEW_OFFBOX,
+                              "touched_theme_ids": manifest.get("touched_theme_ids", []),
+                              "rebuild_next": REBUILD_STEPS if manifest["themes"] else [],
                               "themes": [{"parent_id": t["parent_id"],
                                           "kept": len(t["kept_claim_ids"]),
                                           "new_parts": [{"theme_id": n["theme_id"],

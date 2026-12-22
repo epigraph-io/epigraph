@@ -221,24 +221,28 @@ newer run was published while the night ran; nothing was written) or
   `malformed` when the trees came back but were refused) or `dry_run`
   (`would_compute`).
 
-At the top level, `themes.split` (only with `--theme-cap-split`, when a theme
-is over the cap): `status` `applied` or `nothing to split` (the script's own
-status; its `report`, with `skipped_changed`, and `still_over_cap` after it),
-`failed` (with `error`) or `dry_run` (`would_split`).
-
-`themes.seal_emptied` (every night) (backlog 288801f8): the themes with no centroid, which
-take no claims. A privatization seal leaves one when it seals a theme's last
-embedded member. `--apply` re-seeds those that hold an embedded member again
-(`reseeded`) and RETIRES the rest (`retired`): the theme row is deleted,
-with its layout, map-level and neighbourhood rows, and its members, none of
-which has an embedding, become unthemed until they are embedded. Only a
-theme named by a seal's own record is touched; any other theme with no
-centroid is listed under `unrecorded` and left alone. A dry run lists
-`would_reseed` and `would_retire`. `status` `failed` (with `error`) wrote
-nothing, and the exit status is 1. A retired theme does not come back with
-an unseal; the unsealed claim is themed by the next assignment. If a retired
-theme was a part of a theme-cap split, `theme_cap_split.py reverse` refuses
-that split's manifest (a part is missing).
+At the top level:
+- `themes.split` (only with `--theme-cap-split`, when a theme is over the
+  cap): `status` `applied` or `nothing to split` (the script's own status; its
+  `report`, with `skipped_changed`, `touched_theme_ids` and `rebuild_next`,
+  and `still_over_cap` after it), `failed` (with `error`) or `dry_run`
+  (`would_split`). After a split that committed, `cluster_graph` says what
+  became of the clustering job it needs: `enqueued` (with `job_id`),
+  `already_pending`, or `failed` (with `error`; the exit status is 1). See
+  "After a theme-cap split" for the steps still owed.
+- `themes.seal_emptied` (backlog 288801f8): the themes with no centroid, which
+  take no claims. A privatization seal leaves one when it seals a theme's last
+  embedded member. `--apply` re-seeds those that hold an embedded member again
+  (`reseeded`) and RETIRES the rest (`retired`): the theme row is deleted,
+  with its layout, map-level and neighbourhood rows, and its members, none of
+  which has an embedding, become unthemed until they are embedded. Only a
+  theme named by a seal's own record is touched; any other theme with no
+  centroid is listed under `unrecorded` and left alone. A dry run lists
+  `would_reseed` and `would_retire`. `status` `failed` (with `error`) wrote
+  nothing, and the exit status is 1. A retired theme does not come back with
+  an unseal; the unsealed claim is themed by the next assignment. If a retired
+  theme was a part of a theme-cap split, `theme_cap_split.py reverse` refuses
+  that split's manifest (a part is missing).
 
 A theme whose update FAILS does not fail the night. A leaf over the edge
 limit no longer fails one (above: several claims are split, one claim is
@@ -257,8 +261,8 @@ operator build does not clear (it would store the same leaf again), so file
 it (it names the level) and do not rebuild.
 
 Exit codes: 0 when every map was written, unchanged, skipped or a dry run;
-1 when a map failed, a configured off-box call failed, the emptied themes could not be settled
-(`themes.seal_emptied`), or the night refused
+1 when a map failed, a configured off-box call failed, a theme step failed
+(`themes.seal_emptied`, `themes.split.cluster_graph`), or the night refused
 to start (the timer's alert fires);
 2 for an argument error; 75 when another copy (the timer's, or an
 operator's) holds the nightly lock: NOTHING ran, it prints `{"locked": true}`
@@ -332,6 +336,12 @@ every id in `touched_theme_ids` has neighbourhoods in it
 (`SELECT theme_id, count(*) FROM graph_neighborhoods WHERE run_id = '<run_id>'
 AND theme_id = ANY('{<ids>}'::uuid[]) GROUP BY 1`; a part with no current
 member that is a leaf in the decomposition tree has none, which is correct).
+
+When the NIGHTLY made the split (`--theme-cap-split`), it has enqueued the
+`ClusterGraph` job already (`themes.split.cluster_graph` in its summary), and
+`epigraph-jobs-drain.timer` runs it. The last two steps, the labels and the
+layout, stay the operator's: run them once that job has completed. The ids and
+steps are in `themes.split.report`.
 
 After `theme_cap_split.py reverse --manifest M`, run the same steps: the
 parts are gone, and the parent's neighbourhoods and position in the newest

@@ -15,6 +15,7 @@ use epigraph_db::{
     ClaimThemeRepository, Viewer,
 };
 use epigraph_engine::atlas_flow::weigh_leaf_edges;
+use epigraph_jobs::{EpiGraphJob, PostgresJobQueue};
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
@@ -1095,6 +1096,29 @@ async fn settle_emptied(conn: &mut PgConnection, apply: bool) -> Value {
     }
 }
 
+/// The clustering run a committed theme split needs (backlog 30633061): the
+/// split's parents and parts have stale or no graph neighbourhoods until a new
+/// run, so its job is enqueued for `drain_jobs`, unless one is already pending
+/// (it will read the split too; one already RUNNING may not, and does not
+/// count). The parameters are `theme_cap_split.py`'s `REBUILD_STEPS`' own.
+async fn enqueue_rebuild(conn: &mut PgConnection) -> Value {
+    let job = EpiGraphJob::ClusterGraph {
+        resolution: 1.0,
+        retain_runs: 3,
+    };
+    let enqueued = match job.into_job() {
+        Ok(row) => PostgresJobQueue::enqueue_unique_pending_on(conn, row)
+            .await
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    match enqueued {
+        Ok(Some(id)) => json!({"status": "enqueued", "job_id": id.as_uuid()}),
+        Ok(None) => json!({"status": "already_pending"}),
+        Err(e) => json!({"status": "failed", "error": e}),
+    }
+}
+
 /// The whole night: the theme assignment (and, with the off-box hook, W1's
 /// split of the themes over the cap), then every map. Returns the summary
 /// and whether every map succeeded and every configured off-box call worked
@@ -1158,14 +1182,18 @@ pub async fn run_night(
         Some(_) if over_cap.is_empty() => {}
         Some(off) if opts.apply => {
             let ids: Vec<Uuid> = over_cap.iter().map(|(t, _)| *t).collect();
-            match off.split_themes(&ids, opts.theme_cap).await {
+            let split = off.split_themes(&ids, opts.theme_cap).await;
+            let left = AtlasMeaningRepository::themes_over_member_cap(conn, viewer, opts.theme_cap)
+                .await?;
+            // Whether a split committed. A script that failed may have been
+            // killed AFTER its commit: then a theme it was given is no longer
+            // over the cap.
+            let committed = match &split {
+                Ok(r) => r["status"] == "applied",
+                Err(_) => ids.iter().any(|t| !left.iter().any(|(l, _)| l == t)),
+            };
+            match split {
                 Ok(r) => {
-                    let left = AtlasMeaningRepository::themes_over_member_cap(
-                        conn,
-                        viewer,
-                        opts.theme_cap,
-                    )
-                    .await?;
                     // The script's own status: "applied", or "nothing to
                     // split" when no exported theme needed (or could take) a
                     // split.
@@ -1177,6 +1205,11 @@ pub async fn run_night(
                     ok = false;
                     themes["split"] = json!({"status": "failed", "error": format!("{e:#}")});
                 }
+            }
+            if committed {
+                let rebuild = enqueue_rebuild(conn).await;
+                ok &= rebuild["status"] != "failed";
+                themes["split"]["cluster_graph"] = rebuild;
             }
         }
         Some(_) => {
