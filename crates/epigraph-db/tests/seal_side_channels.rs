@@ -2509,7 +2509,10 @@ async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPo
         retire: vec![retired],
         unrecorded: vec![fresh],
     };
-    let (listed, untouched, settled, again) =
+    let (_scoped, bypass) = viewer_fixture::bypass(&pool).await;
+    let viewer = &bypass;
+    let public = &viewer_fixture::public_viewer(&pool).await;
+    let (listed, untouched, ungranted, settled, again) =
         viewer_fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
             let listed = ClaimThemeRepository::seal_emptied_themes(&mut conn).await;
             let untouched: i64 =
@@ -2517,13 +2520,23 @@ async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPo
                     .fetch_one(&mut *conn)
                     .await
                     .expect("count the themes with no centroid");
-            let settled = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn).await;
-            let again = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn).await;
-            (conn, (listed, untouched, settled, again))
+            // A viewer that may not write the leftover member: rolled back, so
+            // the settle below starts from the same state.
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            let ungranted = ClaimThemeRepository::settle_seal_emptied_themes(&mut tx, public).await;
+            tx.rollback().await.expect("rollback");
+            let settled = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, viewer).await;
+            let again = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, viewer).await;
+            (conn, (listed, untouched, ungranted, settled, again))
         })
         .await;
     assert_eq!(listed.expect("list"), want);
     assert_eq!(untouched, 3, "the listing writes nothing");
+    assert_eq!(
+        ungranted.expect("settle without write authority").retire,
+        Vec::<Uuid>::new(),
+        "a theme keeps its row while it holds a member the viewer may not write"
+    );
     assert_eq!(settled.expect("settle"), want);
     assert_eq!(
         again.expect("settle again"),
@@ -2554,7 +2567,7 @@ async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPo
 
     viewer_fixture::grant_app_privileges(&pool, "epigraph_app").await;
     let refused = viewer_fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
-        let r = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn).await;
+        let r = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, viewer).await;
         (conn, r)
     })
     .await;

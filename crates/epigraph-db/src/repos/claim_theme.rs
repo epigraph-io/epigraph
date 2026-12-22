@@ -1533,6 +1533,9 @@ impl ClaimThemeRepository {
     /// A theme counts as emptied by a seal only when a
     /// [`SEAL_THEMES_TOUCHED_EVENT`] record names it. A NULL centroid alone
     /// is not enough: [`Self::create`] writes a theme before its centroid.
+    /// Takes no viewer, because a filtered answer would be wrong in the
+    /// unsafe direction: a theme whose embedded members the caller cannot see
+    /// would be listed for retirement. The session check below stands instead.
     ///
     /// # Errors
     /// `DbError::InvalidData` on a session that is not privileged (it could
@@ -1590,6 +1593,10 @@ impl ClaimThemeRepository {
     /// is returned, not acted on). An unseal does not bring a retired theme
     /// back; the unsealed claim is themed by the same sweep.
     ///
+    /// `viewer` gates the untheme by write authority (`WRITABLE`): a theme with
+    /// a member it may not write keeps that member and its row. The nightly
+    /// passes its maintenance viewer, which may write every claim.
+    ///
     /// Members are updated before theme rows, the order a seal takes the same
     /// locks in. A theme that gains a member between the two statements keeps
     /// its row and is left out of the returned `retire`; the next call settles
@@ -1600,6 +1607,7 @@ impl ClaimThemeRepository {
     /// statement; nothing is written either way.
     pub async fn settle_seal_emptied_themes(
         conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
     ) -> Result<SealEmptiedThemes, DbError> {
         let mut tx = conn.begin().await.map_err(DbError::from)?;
         let mut found = Self::seal_emptied_themes(&mut tx).await?;
@@ -1624,14 +1632,16 @@ impl ClaimThemeRepository {
             found.reseed.sort_unstable();
         }
         if !found.retire.is_empty() {
-            sqlx::query(
-                "UPDATE public.claims SET theme_id = NULL, updated_at = now() \
-                  WHERE theme_id = ANY($1) AND embedding IS NULL",
-            )
-            .bind(&found.retire)
-            .execute(&mut *tx)
-            .await
-            .map_err(DbError::from)?;
+            let sql = viewer.splice_write(
+                "UPDATE public.claims AS c SET theme_id = NULL, updated_at = now() \
+                  WHERE c.theme_id = ANY($1) AND c.embedding IS NULL /* {WRITABLE:c} */",
+                2,
+            );
+            let mut untheme = sqlx::query(&sql).bind(&found.retire);
+            if let Some(w) = viewer.writable_bind() {
+                untheme = untheme.bind(w);
+            }
+            untheme.execute(&mut *tx).await.map_err(DbError::from)?;
             found.retire = sqlx::query_scalar(
                 r"
                 DELETE FROM public.claim_themes t

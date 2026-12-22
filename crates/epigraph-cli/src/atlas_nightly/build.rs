@@ -1081,9 +1081,9 @@ fn offbox_failed(report: &Value) -> bool {
 /// ([`ClaimThemeRepository::settle_seal_emptied_themes`]), or without `apply`
 /// only listed. A failure is reported and wrote nothing; the maps do not
 /// depend on it.
-async fn settle_emptied(conn: &mut PgConnection, apply: bool) -> Value {
+async fn settle_emptied(conn: &mut PgConnection, viewer: &Viewer, apply: bool) -> Value {
     let settled = if apply {
-        ClaimThemeRepository::settle_seal_emptied_themes(conn).await
+        ClaimThemeRepository::settle_seal_emptied_themes(conn, viewer).await
     } else {
         ClaimThemeRepository::seal_emptied_themes(conn).await
     };
@@ -1144,7 +1144,7 @@ pub async fn run_night(
     // 0. The themes a seal left with no centroid (backlog 288801f8), before
     //    the assignment, so a re-seeded one takes claims tonight, and before
     //    the maps are read, so no map is built over a retired one.
-    let emptied = settle_emptied(conn, opts.apply).await;
+    let emptied = settle_emptied(conn, viewer, opts.apply).await;
     ok &= emptied["status"] != "failed";
     // 1. Themes: assign new claims to the nearest existing theme, each batch
     //    committed before any build snapshot is taken.
