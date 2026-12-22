@@ -2653,6 +2653,7 @@
     let all = [];
     let pages = 0;
     let wanted = null;
+    let retired = false;
     let here = null;
     const draw = (next) => {
       while (box.firstChild) box.removeChild(box.firstChild);
@@ -2688,6 +2689,9 @@
         all = all.concat(Array.isArray(body.sources) ? body.sources : []);
         pages += 1;
         draw(body.next);
+        if (claimId && !wanted) {
+          setPanelStatus(retired ? 'That claim is no longer current, so it is not counted here.' : 'The source of that claim is not available.');
+        }
         if (!wanted) return;
         if (here) here.scrollIntoView({ block: 'nearest' });
         else if (body.next && pages < FIND_PAGES) await load(body.next);
@@ -2704,11 +2708,12 @@
         try {
           const body = await getJSON(cfg.claim + encodeURIComponent(claimId), signal);
           const prov = body.provenance;
-          wanted = prov && prov.status === 'ok' ? VIEWS.overviewSourceKey(prov.data) : null;
+          // The list counts current claims only.
+          retired = Boolean(body.claim && body.claim.is_current === false);
+          wanted = !retired && prov && prov.status === 'ok' ? VIEWS.overviewSourceKey(prov.data) : null;
         } catch (e) {
           if (isAbort(e)) return;
         }
-        if (!wanted) box.appendChild(el('p', 'small muted', 'The source of that claim is not available.'));
       }
       await load(null);
     };
