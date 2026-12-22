@@ -185,8 +185,9 @@ pub struct SweepInputs {
 
 /// Run the matcher over `seeds`, then (when `inputs.stamp`) stamp them so the
 /// next sweep moves forward. A pipeline error returns before the stamp, so a
-/// failed run leaves its seeds due. The pair scorer reads on `scorer`, the
-/// sweep's maintenance session (its connection and bypass viewer together).
+/// failed run leaves its seeds due. The blockers and the pair scorer both read
+/// on `scorer`, the sweep's maintenance session (its connection and bypass
+/// viewer together).
 ///
 /// # Errors
 /// `run_pipeline` failing, or the stamp update failing.

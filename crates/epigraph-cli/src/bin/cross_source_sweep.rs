@@ -204,8 +204,8 @@ async fn main() -> anyhow::Result<()> {
     // EXCEPT for --count-only: that's an analysis run, not a real sweep, and
     // stamping would skip the picked claims from the next legitimate sweep
     // for 7 days.
-    // The pair scorer reads as a viewer (backlog c6a964f8). The sweep is
-    // corpus-wide, so it gets the maintenance session's bypass, held for the
+    // The blockers and the pair scorer read as a viewer (backlog c6a964f8).
+    // The sweep is corpus-wide, so it gets the maintenance session's bypass, held for the
     // whole run. DedupSweep is reused rather than adding a reason
     // (viewer_ratchet.rs holds the set): cross-source matching is the sweep
     // that finds the same finding stated by two sources.

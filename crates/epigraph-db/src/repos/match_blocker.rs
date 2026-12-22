@@ -35,7 +35,7 @@ impl MatchBlockerRepository {
     /// The seed's vector is a scalar subquery, not a join: a CROSS JOIN form
     /// (`c1` x `c2` with `WHERE c1.id = $1`) keeps the planner from seeing a
     /// constant operand and it seq-scans, where the subquery lets it use the
-    /// HNSW index (`idx_claims_embedding_hnsw_cosine`).
+    /// HNSW index (`idx_claims_embedding_hnsw`).
     ///
     /// A seed with no embedding gives a NULL distance to every claim, so the
     /// rows are then up to `limit` embedded claims in no particular order.
