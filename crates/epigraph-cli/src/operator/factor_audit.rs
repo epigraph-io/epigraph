@@ -68,6 +68,10 @@
 //!
 //! `--class` takes the full names or their letters (`A`, `A2`, `B`, `C1`,
 //! `C2`, `C3`, `D`, `D2`, `E`); `X` and `OK` are never selectable.
+//! `--unframed-only` narrows class A, alone, to the rows with no `frame_id`
+//! (a framed writer mints a factor with no source edge by design); the dry
+//! run prints how many framed rows it left (`FRAMED-KEPT`), and an apply must
+//! pass the option exactly as its review did.
 //!
 //! # What an apply does, by class
 //!
@@ -549,6 +553,8 @@ async fn fetch_selected(
 #[derive(Clone, Debug)]
 pub struct Options {
     pub classes: Vec<Class>,
+    /// Class A only: select the rows with no `frame_id`, leave the framed.
+    pub unframed_only: bool,
     pub manifest_out: PathBuf,
     pub apply: bool,
     /// `--reviewed`: the dry run's manifest (apply only).
@@ -563,10 +569,14 @@ pub struct Options {
 /// Refuse obviously bad options before connecting.
 ///
 /// # Errors
-/// Under `--apply`: no `--reviewed`, an empty ruling or reason.
+/// Under `--apply`: no `--reviewed`, an empty ruling or reason;
+/// `--unframed-only` with any class but A.
 pub fn validate(opts: &Options) -> anyhow::Result<()> {
     if opts.classes.is_empty() {
         bail!("name at least one --class");
+    }
+    if opts.unframed_only && opts.classes != [Class::A] {
+        bail!("--unframed-only narrows class A alone: pass exactly --class A with it");
     }
     if opts.apply {
         if opts.reviewed.is_none() {
@@ -890,6 +900,20 @@ pub async fn run(
             if m.header.get("mode").and_then(Value::as_str) != Some("dry_run") {
                 bail!("{}: --reviewed must be a dry run's manifest", p.display());
             }
+            // Absent in a manifest written before the option: not narrowed.
+            let was_unframed = m
+                .header
+                .get("unframed_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if was_unframed != opts.unframed_only {
+                bail!(
+                    "{}: the reviewed dry run had --unframed-only {was_unframed}, this apply {}; \
+                     nothing was written: apply with the review's own options",
+                    p.display(),
+                    opts.unframed_only
+                );
+            }
             let mut ids = BTreeMap::new();
             for l in &m.deleted {
                 ids.insert(
@@ -933,14 +957,19 @@ pub async fn run(
     for c in all.iter().filter(|c| c.class == X_CLASS) {
         *x_from.entry(c.kit_class.clone()).or_default() += 1;
     }
-    let live: Vec<Classified> = all
+    let (live, framed_kept): (Vec<Classified>, Vec<Classified>) = all
         .into_iter()
         .filter(|c| names.contains(&c.class.as_str()))
-        .collect();
+        .partition(|c| !(opts.unframed_only && c.framed));
     writeln!(
         out,
-        "factor-audit: classes={} mode={}",
+        "factor-audit: classes={}{} mode={}",
         names.join(","),
+        if opts.unframed_only {
+            " (unframed only)"
+        } else {
+            ""
+        },
         if opts.apply { "APPLY" } else { "DRY-RUN" }
     )?;
     if let Some(r) = &reviewed {
@@ -1016,11 +1045,20 @@ pub async fn run(
             );
         }
     }
+    if opts.unframed_only {
+        writeln!(
+            out,
+            "FRAMED-KEPT\t{}\t{}\t(framed rows of the class, not selected by --unframed-only)",
+            Class::A.name(),
+            framed_kept.len()
+        )?;
+    }
     print_selection(out, &sel, &x_from, &mut report, opts.sample)?;
     let header = json!({
         "kind": MANIFEST_KIND,
         "mode": if opts.apply { "apply" } else { "dry_run" },
         "classes": names,
+        "unframed_only": opts.unframed_only,
         "operator": opts.operator,
         "ruling": opts.ruling,
         "reason": opts.reason,
@@ -1200,6 +1238,7 @@ pub async fn run(
             "tool": "epigraph-operator",
             "command": "factor-audit",
             "classes": names,
+            "unframed_only": opts.unframed_only,
             "ruling": opts.ruling,
             "reason": opts.reason,
             "operator_person": opts.operator,
@@ -1409,6 +1448,7 @@ mod tests {
     fn an_apply_needs_the_reviewed_dry_run_a_ruling_and_a_reason() {
         let base = Options {
             classes: vec![Class::B],
+            unframed_only: false,
             manifest_out: PathBuf::from("m"),
             apply: true,
             reviewed: Some(PathBuf::from("dry")),
@@ -1435,8 +1475,23 @@ mod tests {
                 apply: false,
                 ..base.clone()
             },
+            Options {
+                unframed_only: true,
+                ..base.clone()
+            },
+            Options {
+                classes: vec![Class::A, Class::A2],
+                unframed_only: true,
+                ..base.clone()
+            },
         ] {
             assert!(validate(&o).is_err(), "{o:?}");
         }
+        assert!(validate(&Options {
+            classes: vec![Class::A],
+            unframed_only: true,
+            ..base
+        })
+        .is_ok());
     }
 }

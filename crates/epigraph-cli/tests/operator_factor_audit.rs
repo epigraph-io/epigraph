@@ -93,6 +93,18 @@ fn scratch_dir() -> PathBuf {
 
 /// A dry run (`apply = None`) or an apply of the reviewed dry run.
 fn audit(dsn: &str, operator: Uuid, classes: &str, out: &Path, apply: Option<&Path>) -> Run {
+    audit_with(dsn, operator, classes, out, apply, &[])
+}
+
+/// [`audit`] with more options.
+fn audit_with(
+    dsn: &str,
+    operator: Uuid,
+    classes: &str,
+    out: &Path,
+    apply: Option<&Path>,
+    extra: &[&str],
+) -> Run {
     let op = operator.to_string();
     let mut args = vec![
         "factor-audit",
@@ -116,6 +128,7 @@ fn audit(dsn: &str, operator: Uuid, classes: &str, out: &Path, apply: Option<&Pa
             "pre-217 factor audit",
         ]);
     }
+    args.extend(extra);
     run_op(dsn, &args)
 }
 
@@ -962,4 +975,101 @@ async fn factor_audit_rekeys_a_stranded_factor_and_class_d_never_deletes_it(pool
     );
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;
+}
+
+/// Backlog e5d08af5. `--class A --unframed-only` selects the unframed rows of
+/// class A alone; an apply without the option its review had (or the other
+/// way round) is refused; the framed row stays; the reversal is exact; and no
+/// other class takes the option.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_unframed_only_leaves_framed_rows(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let framed = fx.forged.iter().find(|f| f.0 == "A").unwrap().1;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "unframed author").await;
+    let k = [
+        fixture::seed_public_claim(&pool, author, "an unframed claim").await,
+        fixture::seed_public_claim(&pool, author, "another unframed claim").await,
+    ];
+    let unframed = forge_factor(&pool, k, "{}", "a hand-written unframed factor").await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let only = ["--unframed-only"];
+
+    for classes in ["B", "A,B"] {
+        let out = dir.join("bad.jsonl");
+        let r = audit_with(&fx.dsn, fx.operator, classes, &out, None, &only);
+        assert!(
+            r.code == 1 && r.stderr.contains("narrows class A alone") && !out.exists(),
+            "{classes}: {}",
+            r.show()
+        );
+    }
+
+    let whole = dir.join("whole.jsonl");
+    let r = audit(&fx.dsn, fx.operator, "A", &whole, None);
+    assert!(r.stdout.contains("SELECTED-FACTORS\t2\n"), "{}", r.show());
+    let dry = dir.join("dry.jsonl");
+    let r = audit_with(&fx.dsn, fx.operator, "A", &dry, None, &only);
+    assert!(
+        r.code == 0
+            && r.stdout.contains("SELECTED-FACTORS\t1\n")
+            && r.stdout.contains("FRAMED-KEPT\tA_null_source_edge\t1\t")
+            && r.stdout
+                .contains(&format!("SAMPLE\tA_null_source_edge\t{unframed}"))
+            && !r.stdout.contains(&framed.to_string()),
+        "{}",
+        r.show()
+    );
+
+    // The option is part of the review, both ways.
+    let refused = dir.join("refused.jsonl");
+    for (reviewed, extra) in [(&dry, &[][..]), (&whole, &only[..])] {
+        let r = audit_with(&fx.dsn, fx.operator, "A", &refused, Some(reviewed), extra);
+        assert!(
+            r.code == 1
+                && r.stderr
+                    .contains("the reviewed dry run had --unframed-only"),
+            "{}",
+            r.show()
+        );
+        assert!(!refused.exists(), "no apply manifest");
+    }
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+
+    let applied = dir.join("apply.jsonl");
+    let r = audit_with(&fx.dsn, fx.operator, "A", &applied, Some(&dry), &only);
+    assert!(
+        r.code == 0 && r.stdout.contains("deleted: 1"),
+        "{}",
+        r.show()
+    );
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM factors WHERE id = ANY($1)")
+        .bind(vec![framed, unframed])
+        .fetch_all(&pool)
+        .await
+        .expect("read");
+    assert_eq!(left, vec![framed], "the framed row stays");
+    let header: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(&applied)
+            .expect("manifest")
+            .lines()
+            .next()
+            .expect("header"),
+    )
+    .expect("json");
+    assert_eq!(header["unframed_only"], true);
+    let audited: bool = sqlx::query_scalar(
+        "SELECT (details->>'unframed_only')::boolean FROM security_events \
+          WHERE event_type = 'operator.factors_audited'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the audit row");
+    assert!(audited, "the audit row names the narrowing");
+
+    let rev = reverse(&fx.dsn, fx.operator, &applied, true);
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(factors(&pool).await, before, "restored byte-for-byte");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &fx.role).await;
 }

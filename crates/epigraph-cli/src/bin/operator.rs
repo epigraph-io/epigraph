@@ -1278,6 +1278,9 @@ enum Command {
         /// C1, C2, C3, D, D2, E, or their full names.
         #[arg(long = "class", required = true)]
         classes: Vec<String>,
+        /// With `--class A` alone: select only the rows with no frame.
+        #[arg(long)]
+        unframed_only: bool,
         /// The person's agent id the act is attributed to (the audit row).
         #[arg(long)]
         operator: Uuid,
@@ -3048,6 +3051,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     // factor-audit's options, refused before any connection.
     if let Command::FactorAudit {
         classes,
+        unframed_only,
         operator: op,
         manifest_out,
         apply,
@@ -3059,6 +3063,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     {
         factor_audit::validate(&factor_audit::Options {
             classes: factor_audit::parse_classes(classes)?,
+            unframed_only: *unframed_only,
             manifest_out: manifest_out.clone(),
             apply: *apply,
             reviewed: reviewed.clone(),
@@ -4860,6 +4865,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         },
         Command::FactorAudit {
             classes,
+            unframed_only,
             operator: op,
             manifest_out,
             apply,
@@ -4870,6 +4876,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         } => {
             let opts = factor_audit::Options {
                 classes: factor_audit::parse_classes(&classes)?,
+                unframed_only,
                 manifest_out,
                 apply,
                 reviewed,
