@@ -14,6 +14,8 @@
 //!   caller that can read those claims.
 #![cfg(feature = "db")]
 
+#[allow(dead_code)]
+mod common;
 mod viewer_fixture;
 
 use axum::extract::{Path, Query, State};
@@ -33,8 +35,8 @@ use viewer_fixture::{
     database_url_for, downgraded_pool, seed_agent_with_group, seed_group_claim, seed_public_claim,
 };
 
-/// Both pools on `epigraph_app` (no BYPASSRLS), and the raw one closed.
-async fn state_without_a_raw_pool(pool: &PgPool) -> AppState {
+/// Both pools on `epigraph_app` (no BYPASSRLS).
+async fn app_role_state(pool: &PgPool) -> AppState {
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(pool)
@@ -56,6 +58,12 @@ async fn state_without_a_raw_pool(pool: &PgPool) -> AppState {
         .load_entity_type_cache()
         .await
         .expect("load the entity-type cache");
+    state
+}
+
+/// [`app_role_state`] with the raw pool closed.
+async fn state_without_a_raw_pool(pool: &PgPool) -> AppState {
+    let state = app_role_state(pool).await;
     state.db_pool.close().await;
     assert!(
         sqlx::query("SELECT 1")
@@ -277,6 +285,29 @@ async fn a_caller_who_may_not_settle_the_losing_claim_writes_nothing(pool: PgPoo
     let _ = resolve(&pool, &state, owner, (open, public_loser))
         .await
         .expect("CONTROL: the owner resolves the pair the stranger was refused");
+}
+
+/// PostgreSQL text refuses a NUL byte, so this lesson's INSERT fails after the
+/// challenge was filed and accepted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lesson_that_cannot_be_stored_rolls_the_resolution_back(pool: PgPool) {
+    let state = state_without_a_raw_pool(&pool).await;
+    let (owner, group) = seed_agent_with_group(&pool, "rollback-owner").await;
+    let winner = seed_group_claim(&pool, owner, group, "winner").await;
+    let loser = seed_group_claim(&pool, owner, group, "loser").await;
+
+    let failed = resolve_pair(&pool, &state, owner, (winner, loser), winner, "nul\0").await;
+    assert!(
+        matches!(failed, Err(ApiError::InternalError { .. })),
+        "{failed:?}"
+    );
+    assert_eq!(challenges(&pool).await, 0, "the challenge rolled back");
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = 'conflict.resolved'")
+            .fetch_one(&pool)
+            .await
+            .expect("events");
+    assert_eq!(events, 0, "no event for a resolution that did not commit");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -561,4 +592,144 @@ async fn silence_check_reads_without_the_raw_pool(pool: PgPool) {
     let _ = conflicts::silence_check(viewer(&pool, agent).await, State(state))
         .await
         .expect("silence check");
+}
+
+// -- every read-predicate leg, and the router --
+
+/// One hidden row per leg, read on the test's privileged pool, where row
+/// security hides nothing and only the predicate can.
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_leg_of_the_read_predicates_hides_its_row(pool: PgPool) {
+    use epigraph_db::{ChallengeRepository, CounterfactualRepository, LearningEventRepository};
+    let (owner, group) = seed_agent_with_group(&pool, "legs-owner").await;
+    let (stranger, _) = seed_agent_with_group(&pool, "legs-stranger").await;
+    let open = public_claim_in(&pool, owner, group, "open").await;
+    let private = seed_group_claim(&pool, owner, group, "private").await;
+    let ViewerExtractor(insider) = viewer(&pool, owner).await;
+    let ViewerExtractor(outsider) = viewer(&pool, stranger).await;
+
+    // (leg, challenged claim, the challenge's own visibility, claim a, claim b)
+    let rows = [
+        ("none", open, "public", Some(open), Some(open)),
+        ("a", open, "public", Some(private), Some(open)),
+        ("b", open, "public", Some(open), Some(private)),
+        ("challenged claim", private, "public", None, None),
+        ("challenge", open, "group", None, None),
+    ];
+    for (leg, challenged, visibility, a, b) in rows {
+        let challenge =
+            ChallengeRepository::create(&pool, challenged, Some(owner), "factual_error", "why")
+                .await
+                .expect("challenge");
+        // The triggers keep a challenge's tenancy equal to its claim's; off for
+        // this one statement, so each leg is the only thing hiding its row.
+        for sql in [
+            "ALTER TABLE challenges DISABLE TRIGGER USER".to_string(),
+            format!(
+                "UPDATE challenges SET visibility = '{visibility}', owner_group_id = '{group}' \
+                 WHERE id = '{challenge}'"
+            ),
+            "ALTER TABLE challenges ENABLE TRIGGER USER".to_string(),
+        ] {
+            sqlx::query(&sql).execute(&pool).await.expect("tenancy");
+        }
+        LearningEventRepository::insert(&pool, challenge, a, b, "r", leg, None)
+            .await
+            .expect("lesson");
+    }
+    let all = LearningEventRepository::list(&pool, &insider, None, None, None, 10)
+        .await
+        .expect("list");
+    assert_eq!(all.len(), 5, "CONTROL: the owner reads every row");
+    let seen = LearningEventRepository::list(&pool, &outsider, None, None, None, 10)
+        .await
+        .expect("list");
+    let seen: Vec<&str> = seen.iter().map(|row| row.lesson.as_str()).collect();
+    assert_eq!(seen, ["none"], "each hidden leg hides its row");
+
+    for (leg, (a, b)) in [("a", (private, open)), ("b", (open, private))] {
+        let scenario = json!({});
+        CounterfactualRepository::store(&pool, None, a, b, &scenario, &scenario, None)
+            .await
+            .expect("store");
+        for (who, total) in [(&insider, 1), (&outsider, 0)] {
+            let rows = CounterfactualRepository::get_for_claims(&pool, who, a, b)
+                .await
+                .expect("get");
+            assert_eq!(rows.len(), total, "leg {leg}");
+        }
+        sqlx::query("DELETE FROM counterfactual_scenarios")
+            .execute(&pool)
+            .await
+            .expect("one leg at a time");
+    }
+}
+
+/// The same flows through `create_router`, with bearer tokens.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_routes_answer_the_same_through_the_router(pool: PgPool) {
+    use reqwest::Method;
+    const WRITE: &[&str] = &["claims:read", "claims:write"];
+    const ADMIN: &[&str] = &["claims:read", "claims:admin"];
+    let app = epigraph_api::routes::create_router(app_role_state(&pool).await);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}/api/v1", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let send = |agent: Uuid, scopes: &[&str], method: Method, path: String, payload: Value| {
+        let request = reqwest::Client::new()
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(common::mint_token_with_agent(scopes, agent))
+            .json(&payload);
+        async move {
+            let answer = request.send().await.expect("send");
+            let status = answer.status().as_u16();
+            (status, answer.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let (owner, group) = seed_agent_with_group(&pool, "router-owner").await;
+    let (stranger, _) = seed_agent_with_group(&pool, "router-stranger").await;
+    let private = seed_group_claim(&pool, owner, group, "private winner").await;
+    let open = public_claim_in(&pool, owner, group, "winner").await;
+    let loser = public_claim_in(&pool, owner, group, "loser").await;
+
+    let resolve = |agent, scopes, winner: Uuid| {
+        let path = format!("/conflicts/{winner}/{loser}/resolve");
+        let payload = json!({"winner_id": winner, "resolution": "r", "lesson": "l"});
+        send(agent, scopes, Method::POST, path, payload)
+    };
+    assert_eq!(resolve(owner, WRITE, open).await.0, 403, "no claims:admin");
+    assert_eq!(resolve(stranger, ADMIN, open).await.0, 403, "not a writer");
+    assert_eq!(resolve(stranger, ADMIN, private).await.0, 404, "unreadable");
+    assert_eq!(challenges(&pool).await, 0);
+    for winner in [open, private] {
+        let (status, out) = resolve(owner, ADMIN, winner).await;
+        assert_eq!(status, 200, "{out}");
+    }
+    for (agent, lessons) in [(owner, 2), (stranger, 1)] {
+        let path = "/learning-events".to_string();
+        let (status, out) = send(agent, WRITE, Method::GET, path, json!({})).await;
+        assert_eq!((status, &out["total"]), (200, &json!(lessons)), "{out}");
+    }
+
+    let pair = format!("/conflicts/{open}/{private}/counterfactuals");
+    let scenarios = json!({"scenario_a": {}, "scenario_b": {}});
+    for (agent, stored, total) in [(stranger, 404, 0), (owner, 200, 1), (stranger, 404, 0)] {
+        let (status, out) = send(agent, WRITE, Method::POST, pair.clone(), scenarios.clone()).await;
+        assert_eq!(status, stored, "{out}");
+        let (status, out) = send(agent, WRITE, Method::GET, pair.clone(), json!({})).await;
+        assert_eq!((status, &out["total"]), (200, &json!(total)), "{out}");
+    }
+
+    let new = json!({"activity_type": "ingestion", "agent_id": owner, "properties": {}});
+    let (status, out) = send(owner, WRITE, Method::POST, "/activities".into(), new).await;
+    assert_eq!(status, 201, "{out}");
+    let activity = format!("/activities/{}", out["id"].as_str().expect("id"));
+    let done = format!("{activity}/complete");
+    let (status, out) = send(owner, WRITE, Method::PUT, done, json!({"properties": {}})).await;
+    assert_eq!(status, 200, "{out}");
+    let (status, out) = send(owner, WRITE, Method::GET, activity, json!({})).await;
+    assert_eq!(status, 200, "{out}");
+    assert!(!out["ended_at"].is_null(), "{out}");
 }
