@@ -388,6 +388,9 @@ pub struct HierarchicalWorkflowResult {
     pub generation: i32,
     pub goal: String,
     pub parent_id: Option<uuid::Uuid>,
+    /// The row's stored metadata. A `portability` key in it is the raw stored
+    /// text, not checked against the plan (only MCP `start_workflow_run`
+    /// checks it).
     pub metadata: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// The row's belief. Not its lifecycle: see `retired_at`.
@@ -832,6 +835,8 @@ fn workflow_recall_to_json(r: &epigraph_db::WorkflowRecallResult) -> serde_json:
 }
 
 /// GET /api/v1/workflows/search - Search workflows by semantic goal similarity.
+///
+/// Takes no portability filter, by design: see [`find_workflow_hierarchical`].
 #[cfg(feature = "db")]
 pub async fn search_workflows(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1027,6 +1032,8 @@ pub async fn search_workflows(
 }
 
 /// GET /api/v1/workflows - List workflows.
+///
+/// Takes no portability filter, by design: see [`find_workflow_hierarchical`].
 #[cfg(feature = "db")]
 pub async fn list_workflows(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1096,7 +1103,9 @@ pub async fn list_workflows(
 /// - `content`: goal text (hierarchical) or claim content (flat, may be JSON)
 /// - `goal`: goal text (hierarchical) or `null` (flat)
 /// - `truth_value`: workflow truth / claim truth_value
-/// - `properties`: metadata JSONB (hierarchical) or claim properties (flat)
+/// - `properties`: metadata JSONB (hierarchical) or claim properties (flat).
+///   `properties.portability` is the raw stored marker, not a run guarantee:
+///   the digest check is MCP `start_workflow_run`'s
 /// - `canonical_name`: canonical_name (hierarchical) or `null` (flat)
 #[cfg(feature = "db")]
 pub async fn get_workflow(
@@ -1584,6 +1593,14 @@ pub async fn report_outcome(
 /// (`retired_at` set, whatever `min_truth` is) sorts after the live rows of
 /// its group.
 ///
+/// The portability filter and the check of a marker against the plan's digest
+/// are features of the MCP tools (`find_workflow_hierarchical`,
+/// `list_workflows`, `find_workflow`, `start_workflow_run`). This route takes
+/// no portability filter, by design. The `metadata.portability` it returns is
+/// the raw stored text, not a guarantee that the plan runs in any harness: the
+/// plan may have changed since it was marked. MCP `start_workflow_run` is the
+/// check that decides.
+///
 /// Use `GET /api/v1/workflows/search` for flat-JSON workflows.
 #[cfg(feature = "db")]
 #[utoipa::path(
@@ -1647,6 +1664,7 @@ pub async fn find_workflow_hierarchical(
             min_truth,
             limit,
             params.resolve_to_latest,
+            None,
         )
         .await
         .map_err(|e| {
@@ -1671,6 +1689,7 @@ pub async fn find_workflow_hierarchical(
             limit,
             min_truth,
             params.resolve_to_latest,
+            None,
         )
         .await
         .map_err(|e| ApiError::InternalError {

@@ -368,6 +368,11 @@ used to be clamped. Re-ingesting the same
 `canonical_name` + `generation` is a no-op: it writes nothing at all, not
 even the goal embedding.
 
+**Metadata.** `source.metadata` is stored on the workflow row, except the keys
+the server owns, which are dropped without an error: the submitter, and
+`portability` / `portability_wfd1`, which only `set_workflow_portability`
+writes. A REST ingest drops the same keys.
+
 **Scoping.** Thesis, phase and step claims are scoped to this
 `canonical_name`, so texts another workflow already uses do not conflict.
 Operation atoms are shared across workflows and documents by text. Within one
@@ -1855,6 +1860,95 @@ item the way the outcome reports' step_index resolution is.
 Not found when no such workflow exists or when you can see none of its
 executes edges (e.g. a plan whose items are all private to a group you are not
 in; a mixed public/private plan reads with gaps).
+
+## set_workflow_portability
+
+Marks one hierarchical workflow generation as portable or host-bound, so an
+agent harness outside the host product finds only the workflows it can run
+(backlog 893cb6d6).
+
+**The marker.** It is stored in the `workflows` row's `metadata` under
+`portability`:
+
+| Stored value | Meaning |
+|---|---|
+| `"portable"` | the owning team says the generation runs in any agent harness: its steps name no host container path, chat tool or host-only tool |
+| `"host:<name>"` | it needs host `<name>` (1-64 lowercase letters, digits, `.`, `_` or `-`) |
+| absent, or any other value | unmarked: host-bound |
+
+`portability: null` clears the marker (and its digest). This tool is the only
+writer of the two keys: every workflow ingest, over MCP and REST, silently
+drops `portability` and `portability_wfd1` from the metadata its caller
+supplies. To publish a portable workflow, ingest it, then mark it. A new
+generation does not inherit its parent's marker, which was set on the
+parent's plan, so it is host-bound until it is marked itself.
+
+**Bound to the plan.** A generation's plan can change in place after it is
+marked: `add_step` and `delete_step` edit the head generation's `executes`
+edges, and a supersede, dedup or merge cascade can re-point one onto another
+claim. Whoever makes that edit may not be able to clear the marker (the
+UPDATE is owner-scoped), so the marker is bound to the plan instead. The
+setter stores, beside it, the `wfd1` digest of the frozen plan as the caller
+reads it (`portability_wfd1`, as `get_workflow_plan`'s `digest_echo`
+computes it), and refuses to mark a plan that has no digest (an item the
+caller cannot read, an unindexed or retracted `executes` edge, a `plan_index`
+gap or duplicate). `start_workflow_run` counts the marker only while the plan
+it locks has that digest; otherwise the generation is unmarked (host-bound)
+there until its owning team marks it again. A marker stored without a digest
+is likewise unmarked for a run.
+
+**The filter.** `find_workflow`, `find_workflow_hierarchical`,
+`list_workflows` and `start_workflow_run` take an optional `portability`
+filter, and every reader applies the same rule (in SQL
+`workflow_portability::portability_predicate`, in Rust
+`PortabilityFilter::admits`):
+
+- `"portable"`: rows stored as exactly `"portable"`.
+- `"host:<name>"`: rows stored as exactly that text.
+- `"host-bound"`: every row NOT stored as `"portable"`, unmarked rows included.
+
+The tools apply it as follows:
+
+- A flat workflow claim has no marker, so it is host-bound. `"portable"` and
+  `"host:<name>"` skip the flat legs of `find_workflow` and `list_workflows`.
+- `find_workflow_hierarchical` filters the matched rows in SQL, before the
+  limit. With `resolve_to_latest` it reads the true lineage head first, then
+  drops a head the filter does not admit, so the rows it keeps still say
+  whether they are the head.
+- `list_workflows` tests each lineage on its live generation (the one
+  `start_workflow_run` locks by `canonical_name`), or on the head when no
+  generation is live.
+- `start_workflow_run` refuses, writing nothing, when the generation it would
+  lock does not pass. By `canonical_name` it tests the live head and never
+  substitutes an older generation. It tests the marker that counts for the
+  plan it locks (above), so it is the authoritative check.
+- The finders (`find_workflow`, `find_workflow_hierarchical`,
+  `list_workflows`) test the stored marker text alone: SQL cannot compute
+  `wfd1`. A finder can therefore list a generation whose plan changed after it
+  was marked; `start_workflow_run` then refuses it under `"portable"`.
+
+**REST.** The filter and the digest check are features of the MCP tools, by
+design. The REST finders (`GET /api/v1/workflows`,
+`GET /api/v1/workflows/search`, `GET /api/v1/workflows/hierarchical/search`)
+take no portability filter. The marker a REST read returns
+(`metadata.portability` from the hierarchical search, `properties.portability`
+from `GET /api/v1/workflows/{id}`) is the raw stored text, not a guarantee
+that the plan runs in any harness: it is not checked against the plan. Use
+`start_workflow_run` with `portability: "portable"` for that.
+
+**Who may set it.** The owning team. The caller must pass the workflow
+authority gate every workflow edit passes (`require_workflow_authority`) and
+hold a live writer or admin membership of the row's owner group, which the
+tool checks itself after the gate. The UPDATE, and the locking read of the
+value it replaces, are owner-scoped as well by migration 237's
+`workflows_update_owner`. A caller the gate admits
+on another arm (the submitter, its operator or delegate) who does not write
+that group is refused with nothing written. The admin arm is reached only
+after the owner-group-writer arm has failed, so an admin it admits never
+writes the owner group and is always refused: a marker is never set through
+the admin arm. A workflow the caller cannot read is answered as not found.
+Every write that lands records its arm and the before and after markers and
+digests on the same transaction (`workflows.caller_write`).
 
 ## verify_claim
 

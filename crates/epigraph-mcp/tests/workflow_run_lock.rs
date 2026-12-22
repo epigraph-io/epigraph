@@ -125,6 +125,7 @@ async fn start(
         server,
         viewer,
         StartWorkflowRunParams {
+            portability: None,
             workflow_id: workflow_id.map(|w| w.to_string()),
             canonical_name: canonical_name.map(str::to_string),
         },
