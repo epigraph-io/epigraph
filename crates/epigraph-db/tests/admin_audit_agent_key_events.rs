@@ -200,8 +200,8 @@ async fn the_definer_accepts_the_agent_key_events_and_no_others(pool: PgPool) {
     let config = proconfig(&pool).await;
     assert_eq!(
         config,
-        ["search_path=pg_catalog, public, pg_temp"],
-        "190's path, pg_temp last"
+        ["search_path=pg_catalog, pg_temp"],
+        "447's path, pg_temp last"
     );
 }
 

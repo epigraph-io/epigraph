@@ -7399,6 +7399,32 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **447**: `definers_pg_catalog_path_sweep` (backlog 368ce622, after 190's, 224's and 352's
+  families). Pins the 165 SECURITY DEFINER functions whose bodies already name every public
+  relation, type and function as `public.<name>` to `SET search_path = pg_catalog, pg_temp` (172's
+  form), from `public, pg_temp` (150) or `pg_catalog, public, pg_temp` (15). `ALTER FUNCTION`
+  only: no body, owner, ACL, volatility or other setting moves
+  (`epigraph_unretract_mass_function` keeps its `epigraph.mf_unretract_id`). On the old path an
+  unqualified built-in call resolves over `public` too, so a
+  `public.jsonb_build_object(text, text, text, uuid, text, name)` decided what the
+  `operator.human_registered` audit row records, as the definer's owner. A precondition checks the
+  md5 of every body and the path it has (55000, nothing changed, over anything else), because the
+  new path is right only over the body that was scanned. `PUBLIC_PATH_REGISTER` keeps 14
+  (`HIGH_WATER` 179 -> 14). Five need their body changed first: `epigraph_foreign_belief_cache`
+  names three tables unqualified, `epigraph_inherit_tenancy_stmt` and
+  `epigraph_propagate_tenancy` build `UPDATE %I` from a bare table name, and
+  `epigraph_attach_agent_to_role` and `epigraph_register_agent_identity` render a `regclass` as
+  text. The other nine are re-stated by other work: 447's header lists them. **A later migration
+  that re-states one of the 165 writes `SET search_path = pg_catalog, pg_temp`** (`CREATE OR
+  REPLACE` replaces the path). Pinned by `epigraph-db/tests/definer_search_path_ratchet.rs`
+  (`the_447_sweep_pins_only_bodies_that_do_not_depend_on_public`,
+  `migration_447_changes_only_the_listed_paths`, `migration_447_refuses_another_body_or_path`,
+  `the_447_undo_restores_each_old_path`,
+  `the_human_operator_audit_ignores_a_public_overload_from_447`,
+  `every_sql_definer_off_public_validates_on_its_pinned_path`). **Measure first:**
+  `docs/runbooks/447-precheck.sql` (read-only) returns one row per function 447 would refuse;
+  expect none. Undo: `docs/runbooks/447-undo.sql` (each function on its own old path; md5-guarded,
+  idempotent, any order with the older undos). No binary depends on it; no deploy order.
 
 ## `-- no-transaction` migrations
 

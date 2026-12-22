@@ -64,6 +64,17 @@
 //!   [`migration_352_refuses_to_apply_over_another_body`] and
 //!   [`the_352_undo_restores_the_family_on_its_public_path`]: what 352
 //!   changed, its md5 precondition, and its undo runbook.
+//! * [`the_447_sweep_pins_only_bodies_that_do_not_depend_on_public`]: 447 pins
+//!   every remaining definer whose body already qualifies each public name, by
+//!   path alone; this is the scan that says which, over whole bodies.
+//!   [`migration_447_changes_only_the_listed_paths`],
+//!   [`migration_447_refuses_another_body_or_path`] and
+//!   [`the_447_undo_restores_each_old_path`]: what 447 changed, its md5 and
+//!   path precondition with its precheck runbook, and its undo runbook.
+//!   [`the_human_operator_audit_ignores_a_public_overload_from_447`] is the
+//!   resolution it closes, below and at 447.
+//! * [`every_sql_definer_off_public_validates_on_its_pinned_path`][]: PostgreSQL
+//!   itself resolves every SQL-language body on the path it is pinned to.
 //!
 //! Each catalog check is CALIBRATED in-test: probe definers of each wrong shape
 //! are created on the test database and must be reported.
@@ -87,7 +98,8 @@
 //! `CAST(x AS some_type)` (it reads a type only after `::` or before `%`); the
 //! second and later relations of a comma-joined `FROM a, b`, and the relation
 //! after `DELETE .. USING`; quoted identifiers. No pg_catalog-only body at
-//! 190, 224 or 352 uses any of these forms.
+//! 190, 224 or 352 uses any of these forms, and 447's stricter scan
+//! ([`public_path_dependent_forms`]) covers them for the bodies 447 pins.
 //!
 //! Uses the non-macro `sqlx::query` forms so the offline `.sqlx/` cache is not
 //! extended for one test.
@@ -102,187 +114,20 @@ static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 /// Definers whose pinned path names `public` (every other schema too), by
 /// `schema.name(argument types)`. May only shrink: see the module docs.
 const PUBLIC_PATH_REGISTER: &[&str] = &[
-    "public.epigraph_act_for_ceremony(uuid)",
-    "public.epigraph_admin_acts_of_principal(integer)",
-    "public.epigraph_admin_audit_write(uuid, uuid, uuid, text, jsonb)",
-    "public.epigraph_admin_group_ids()",
-    "public.epigraph_admin_patch_claim(uuid, uuid, uuid, text, text[], text[], jsonb, uuid)",
-    "public.epigraph_admin_scope_enforcement_audit()",
-    "public.epigraph_admin_scope_enforcement_guard()",
-    "public.epigraph_admin_scopes_armed()",
-    "public.epigraph_agent_is_retired(uuid)",
     "public.epigraph_agent_prompt_history(uuid)",
-    "public.epigraph_allow_author_binding_client(uuid, uuid, text)",
-    "public.epigraph_allowlisted_operator(uuid)",
-    "public.epigraph_arm_operator_binding()",
     "public.epigraph_attach_agent_to_role(text, uuid, timestamp with time zone, timestamp with time zone, text)",
-    "public.epigraph_author_binding(uuid)",
-    "public.epigraph_author_binding_clients_audit()",
-    "public.epigraph_author_binding_clients_guard_insert()",
-    "public.epigraph_author_binding_clients_guard_update()",
-    "public.epigraph_author_binding_clients_refuse_delete()",
-    "public.epigraph_backfill_legacy_agent_keys()",
-    "public.epigraph_bind_group_role(text, uuid, text, boolean, text)",
-    "public.epigraph_bind_group_role(text, uuid, text, text, text)",
-    "public.epigraph_cascade_delete_edge_bbas(uuid[], text)",
-    "public.epigraph_cascade_delete_node_edges()",
-    "public.epigraph_claim_tenancy_by_ids(uuid[])",
     "public.epigraph_claims_require_operator_binding()",
-    "public.epigraph_claims_require_tenancy()",
-    "public.epigraph_community_add_member(uuid, uuid, uuid)",
-    "public.epigraph_community_remove_member(uuid, uuid, uuid)",
-    "public.epigraph_complete_passkey_enrollment(uuid, bytea, jsonb, uuid, text, boolean, boolean)",
-    "public.epigraph_confirm_admin_act(uuid, bytea, bigint, boolean, jsonb)",
-    "public.epigraph_confirm_elevation(uuid, bytea, bigint, boolean, jsonb)",
-    "public.epigraph_consume_admin_act(uuid, text, bytea, uuid, jsonb)",
-    "public.epigraph_countersign_authorship(uuid, uuid, text, uuid)",
-    "public.epigraph_create_elevation_ticket(uuid, uuid, text, text, bytea)",
-    "public.epigraph_create_passkey_enrollment(uuid, text, text)",
-    "public.epigraph_create_passkey_enrollment(uuid, text, text, uuid)",
-    "public.epigraph_create_team_group(text, uuid, text)",
-    "public.epigraph_dedup_move_bbas(uuid, uuid, uuid[])",
-    "public.epigraph_define_group_role(text, text, uuid, text, boolean, text)",
-    "public.epigraph_define_group_role(text, text, uuid, text, text, text)",
-    "public.epigraph_derived_require_tenancy()",
-    "public.epigraph_detach_agent_from_role(text, uuid, text)",
-    "public.epigraph_edges_tenancy()",
-    "public.epigraph_elevated_access_audit(timestamp with time zone, integer)",
-    "public.epigraph_elevated_access_guard_change()",
-    "public.epigraph_elevated_access_guard_insert()",
-    "public.epigraph_elevated_access_ready()",
-    "public.epigraph_elevation_live(uuid, uuid)",
-    "public.epigraph_elevation_session_is_live(uuid)",
-    "public.epigraph_elevation_sessions_audit()",
-    "public.epigraph_elevation_sessions_guard_insert()",
-    "public.epigraph_elevation_sessions_guard_update()",
-    "public.epigraph_elevation_tickets_audit()",
-    "public.epigraph_elevation_tickets_guard_insert()",
-    "public.epigraph_elevation_tickets_guard_update()",
-    "public.epigraph_end_elevation(uuid, text)",
-    "public.epigraph_end_elevations_on_assignment_revoke()",
-    "public.epigraph_end_elevations_on_client_revoke()",
-    "public.epigraph_end_elevations_on_family_revoke()",
-    "public.epigraph_end_elevations_on_operator_revoke()",
-    "public.epigraph_end_elevations_on_passkey_revoke()",
-    "public.epigraph_end_expired_elevations(uuid, uuid)",
-    "public.epigraph_end_group_role_binding(uuid, text)",
-    "public.epigraph_end_role_assignment(uuid, text)",
-    "public.epigraph_end_role_assignment(uuid, text, uuid)",
-    "public.epigraph_enrollment_for_ceremony(uuid)",
-    "public.epigraph_ensure_personal_group(uuid)",
-    "public.epigraph_family_of_person_is_live(uuid, uuid, uuid)",
-    "public.epigraph_foreign_aggregate_audit(uuid, uuid, text, jsonb, jsonb)",
-    "public.epigraph_foreign_aggregate_target(uuid)",
     "public.epigraph_foreign_belief_cache(uuid, double precision, double precision, double precision, double precision, double precision, uuid)",
-    "public.epigraph_foreign_belief_clear(uuid)",
-    "public.epigraph_foreign_claim_classification(uuid, text, uuid)",
-    "public.epigraph_foreign_claim_frame(uuid, uuid, integer)",
-    "public.epigraph_grant_role(text, uuid, timestamp with time zone, timestamp with time zone, uuid, text)",
-    "public.epigraph_grant_role(text, uuid, timestamp with time zone, timestamp with time zone, uuid, text, uuid)",
-    "public.epigraph_group_memberships_operator_scope()",
-    "public.epigraph_group_role_bindings_audit()",
-    "public.epigraph_group_role_bindings_guard_insert()",
-    "public.epigraph_group_role_bindings_guard_update()",
-    "public.epigraph_group_role_bindings_refuse_delete()",
-    "public.epigraph_group_role_roster(uuid, timestamp with time zone)",
-    "public.epigraph_group_roster_admits_principal(uuid)",
-    "public.epigraph_has_live_passkey(uuid)",
-    "public.epigraph_holds_role(uuid, text, timestamp with time zone)",
-    "public.epigraph_human_of(uuid, boolean)",
-    "public.epigraph_human_operators_audit()",
-    "public.epigraph_human_operators_guard_insert()",
-    "public.epigraph_human_operators_guard_update()",
-    "public.epigraph_human_operators_mirror_instance_admins()",
     "public.epigraph_inherit_tenancy_stmt()",
-    "public.epigraph_instance_admins_frozen()",
-    "public.epigraph_is_elevated()",
-    "public.epigraph_is_group_creator(uuid)",
-    "public.epigraph_is_human_operator(uuid)",
-    "public.epigraph_is_instance_admin(uuid)",
-    "public.epigraph_is_legacy_fleet_parent(uuid)",
-    "public.epigraph_link_legacy_authors(uuid, uuid[], timestamp with time zone)",
-    "public.epigraph_link_operator(uuid, uuid)",
-    "public.epigraph_link_retired_agent(uuid, uuid)",
-    "public.epigraph_link_retired_shared_signer(uuid, uuid, uuid[])",
-    "public.epigraph_live_elevating_assignment(uuid, timestamp with time zone)",
-    "public.epigraph_live_role_assignment(uuid, text, timestamp with time zone)",
-    "public.epigraph_lock_public_claim_for_attach(uuid)",
-    "public.epigraph_node_tenancy(uuid, text)",
-    "public.epigraph_operates_agents(uuid)",
-    "public.epigraph_operator_actor(uuid)",
-    "public.epigraph_operator_binding_armed()",
-    "public.epigraph_operator_binding_enforced()",
-    "public.epigraph_operator_links_audit()",
-    "public.epigraph_operator_links_operator_is_human()",
-    "public.epigraph_operator_links_refuse_allowlisted_agent()",
-    "public.epigraph_operator_links_refuse_role_holder()",
-    "public.epigraph_operator_of_author(uuid)",
-    "public.epigraph_operator_scope_exempt()",
     "public.epigraph_operator_writes_group(uuid, uuid)",
-    "public.epigraph_passkey_enrollments_audit()",
-    "public.epigraph_passkey_enrollments_guard_insert()",
-    "public.epigraph_passkey_enrollments_guard_update()",
-    "public.epigraph_pending_admin_acts_audit()",
-    "public.epigraph_pending_admin_acts_guard_insert()",
-    "public.epigraph_pending_admin_acts_guard_update()",
-    "public.epigraph_person_authenticators_audit()",
-    "public.epigraph_person_authenticators_guard_insert()",
-    "public.epigraph_person_authenticators_guard_update()",
-    "public.epigraph_platform_audit(timestamp with time zone, integer)",
-    "public.epigraph_platform_roles_guard_update()",
     "public.epigraph_propagate_tenancy()",
-    "public.epigraph_propose_admin_act(text, jsonb, text, text)",
-    // 250: its delete fires 001's INVOKER `cascade_delete_edges`, whose
-    // unqualified `DELETE FROM edges` resolves on the definer's path.
-    "public.epigraph_prune_telemetry_events(integer)",
-    "public.epigraph_record_admin_scope_would_strip(uuid, text, text[])",
     "public.epigraph_record_cascade_deferral(text, uuid, uuid, uuid, uuid[], jsonb, text)",
-    "public.epigraph_record_custodial_act(uuid, uuid, text, text, uuid, jsonb)",
-    "public.epigraph_record_custodial_act(uuid, uuid, text, text, uuid, jsonb, uuid)",
-    "public.epigraph_record_elevated_access(text, jsonb, integer, uuid[])",
     "public.epigraph_record_legacy_succession(uuid, uuid, text, text)",
-    "public.epigraph_redeem_elevation_ticket(uuid, bytea, uuid)",
-    "public.epigraph_refuse_role_node_subject()",
     "public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)",
-    "public.epigraph_register_human_operator(uuid, text, uuid)",
-    "public.epigraph_reown_legacy_edges_to_signer(integer, uuid[])",
-    "public.epigraph_reown_legacy_writer_bbas(integer)",
-    "public.epigraph_require_attributable(uuid, uuid, boolean)",
-    "public.epigraph_require_bound_author(uuid)",
-    "public.epigraph_require_bound_writer(uuid)",
-    "public.epigraph_require_operator_scope(uuid, uuid)",
-    "public.epigraph_require_role_holder(uuid)",
     "public.epigraph_require_writer_scope(uuid, uuid)",
-    "public.epigraph_resolve_challenge(uuid, text, jsonb)",
-    "public.epigraph_retract_mass_function(uuid, text, uuid, uuid)",
-    "public.epigraph_revoke_author_binding_client(uuid, text)",
-    "public.epigraph_revoke_human_operator(uuid, text)",
-    "public.epigraph_revoke_passkey(uuid, text)",
-    "public.epigraph_role_agent_gate(uuid, timestamp with time zone)",
     "public.epigraph_role_agent_may_run(uuid)",
-    "public.epigraph_role_agent_write_check()",
-    "public.epigraph_role_agents_audit()",
     "public.epigraph_role_agents_follow_lineage()",
-    "public.epigraph_role_agents_guard_insert()",
-    "public.epigraph_role_agents_guard_update()",
-    "public.epigraph_role_assignment_for(uuid, text, timestamp with time zone)",
-    "public.epigraph_role_assignments_audit()",
-    "public.epigraph_role_assignments_guard_insert()",
-    "public.epigraph_role_assignments_guard_update()",
     "public.epigraph_role_derived_memberships(uuid, timestamp with time zone)",
-    "public.epigraph_root_require_tenancy()",
-    "public.epigraph_session_writes_node(uuid, text)",
-    "public.epigraph_set_admin_act_challenge(uuid, jsonb)",
-    "public.epigraph_set_admin_scope_enforcement(boolean, text)",
-    "public.epigraph_set_elevation_ticket_challenge(uuid, jsonb)",
-    "public.epigraph_set_passkey_enrollment_challenge(uuid, jsonb)",
-    "public.epigraph_team_group_add_member(uuid, uuid, text, text)",
-    "public.epigraph_team_group_remove_member(uuid, uuid, text)",
-    "public.epigraph_team_group_roster_verbs_only()",
-    "public.epigraph_team_group_set_member_role(uuid, uuid, text, text)",
-    "public.epigraph_ticket_for_ceremony(uuid)",
-    "public.epigraph_unretract_mass_function(uuid, text, uuid, uuid)",
-    "public.epigraph_writer_group()",
 ];
 
 /// [`PUBLIC_PATH_REGISTER`]'s length, which must equal it. Raising it is a
@@ -303,7 +148,10 @@ const PUBLIC_PATH_REGISTER: &[&str] = &[
 // 172's form.
 // 180 -> 179: 354 drops `epigraph_inherit_fragment_tenancy_stmt` with the
 // harvester tables.
-const HIGH_WATER: usize = 179;
+// 179 -> 14: 447 pins the 165 definers whose bodies already qualify every
+// public name (path only, no body re-stated). What is left either needs its
+// body changed first or is re-stated by other work: 447's header lists each.
+const HIGH_WATER: usize = 14;
 
 /// The family 190 re-states on 172's form, plus 172's own rotate definer.
 /// `(signature, the application role executes it)`.
@@ -2318,4 +2166,428 @@ async fn the_352_measure_first_query_reads_the_whole_family(pool: PgPool) {
             "{sig}: the query's md5 is the one 352 checks"
         );
     }
+}
+
+/// The rows of 447's list, read from the migration itself:
+/// `signature -> (md5 of the body, the path below 447)`.
+fn pins_447() -> BTreeMap<String, (String, String)> {
+    let sql = repo_text("migrations/447_definers_pg_catalog_path_sweep.sql");
+    let mut out = BTreeMap::new();
+    let mut sig: Option<String> = None;
+    for l in sql.lines().map(str::trim) {
+        if let Some(s) = l.strip_prefix("('public.") {
+            sig = s.strip_suffix("',").map(|s| format!("public.{s}"));
+        } else if let Some(s) = sig.take() {
+            let parts: Vec<&str> = l.split('\'').collect();
+            assert_eq!(parts.len(), 5, "447's row for {s}: {l}");
+            assert_eq!(parts[1].len(), 32, "447's md5 for {s}: {l}");
+            out.insert(s, (parts[1].to_string(), parts[3].to_string()));
+        }
+    }
+    out
+}
+
+/// The single-quoted literals of `src` outside comments.
+fn string_literals(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = src;
+    while let Some(i) = rest.find(['\'', '-', '/']) {
+        let tail = &rest[i..];
+        if tail.starts_with("--") {
+            rest = tail.find('\n').map_or("", |n| &tail[n..]);
+        } else if tail.starts_with("/*") {
+            rest = tail.find("*/").map_or("", |n| &tail[n + 2..]);
+        } else if let Some(body) = tail.strip_prefix('\'') {
+            // A doubled quote ends one piece and starts the next, which is
+            // enough here: every piece is searched.
+            let end = body.find('\'').unwrap_or(body.len());
+            out.push(body[..end].to_lowercase());
+            rest = body.get(end + 1..).unwrap_or("");
+        } else {
+            rest = &tail[1..];
+        }
+    }
+    out
+}
+
+/// Every form in one body whose meaning changes when `public` leaves the
+/// path. Stricter than [`unqualified_public_refs`]: any identifier that is a
+/// public relation, type or function name counts wherever it stands (a
+/// comma-joined `FROM a, b`, `DELETE .. USING`, a `DECLARE`d type and a
+/// `CAST` included), as do a quoted identifier (not read further), a
+/// relation spliced into dynamic SQL (`UPDATE %I`), and a `reg*` value
+/// rendered as text (`public.claims` once `public` is off the path).
+fn public_path_dependent_forms(
+    src: &str,
+    rels: &BTreeSet<String>,
+    types: &BTreeSet<String>,
+    fns: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let code = code_only(src);
+    let mut out = BTreeSet::new();
+    for w in words(&code) {
+        if w.before == Some('.') {
+            continue;
+        }
+        // `claims.id` names a relation the statement already lists.
+        if rels.contains(w.word) && w.after != Some('.') {
+            out.insert(format!("relation {}", w.word));
+        }
+        if types.contains(w.word) && !rels.contains(w.word) {
+            out.insert(format!("type {}", w.word));
+        }
+        if fns.contains(w.word) && w.after == Some('(') {
+            out.insert(format!("function {}", w.word));
+        }
+    }
+    if code.contains('"') {
+        out.insert("quoted identifier".to_string());
+    }
+    let squeezed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    if ["regclass", "regproc", "regprocedure", "regtype"]
+        .iter()
+        .any(|t| squeezed.contains(&format!("::{t}::text")))
+    {
+        out.insert("reg* rendered as text".to_string());
+    }
+    for lit in string_literals(src) {
+        let tokens: Vec<&str> = lit.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if ["from", "join", "update", "into", "only", "using", "table"].contains(&pair[0])
+                && (pair[1].starts_with("%i") || pair[1].starts_with("%s"))
+            {
+                out.insert(format!("dynamic {} {}", pair[0], pair[1]));
+            }
+        }
+    }
+    out
+}
+
+/// The scan 447 rests on, over the bodies it was written against: of the
+/// definers whose path lists `public` below 447, exactly five hold a form
+/// that depends on it, and 447 pins none of the five. A plpgsql body is not
+/// resolved until it runs, so this, not `CREATE`, is what says the new path
+/// is safe for a branch no test reaches.
+#[sqlx::test(migrations = false)]
+async fn the_447_sweep_pins_only_bodies_that_do_not_depend_on_public(pool: PgPool) {
+    migrate(&pool, &below(447))
+        .await
+        .expect("migrate below 447");
+    let (rels, mut types, fns) = public_names(&pool).await;
+    // The extension base types too (`vector`), which `public_names` omits.
+    let base: Vec<String> = sqlx::query_scalar(
+        "SELECT t.typname::text FROM pg_catalog.pg_type t \
+          WHERE t.typnamespace = 'public'::regnamespace AND t.typtype = 'b' \
+            AND t.typcategory <> 'A'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("public base types");
+    types.extend(base);
+    let forms = |src: &str| public_path_dependent_forms(src, &rels, &types, &fns);
+
+    for (src, form) in [
+        ("SELECT 1 FROM public.agents a, claims c", "relation claims"),
+        ("DELETE FROM public.edges e USING claims", "relation claims"),
+        ("DECLARE v vector; BEGIN END", "type vector"),
+        (
+            "SELECT CAST(x AS epigraph_candidate_state)",
+            "type epigraph_candidate_state",
+        ),
+        ("PERFORM epigraph_bypass()", "function epigraph_bypass"),
+        (
+            "EXECUTE format('UPDATE %I t SET x = 1', t)",
+            "dynamic update %i",
+        ),
+        ("v := r.rel::regclass::text", "reg* rendered as text"),
+        ("SELECT 1 FROM \"claims\"", "quoted identifier"),
+    ] {
+        assert!(
+            forms(src).contains(form),
+            "CALIBRATION: {src} is reported as {form}: {:?}",
+            forms(src)
+        );
+    }
+    assert_eq!(
+        forms(
+            "-- FROM claims, it's\nRAISE EXCEPTION 'no FROM claims here'; \
+             SELECT claims.id FROM public.claims; PERFORM public.epigraph_bypass()"
+        ),
+        BTreeSet::new(),
+        "CALIBRATION: comments, messages and qualified names are not reported"
+    );
+
+    let defs = definers(&pool).await;
+    let on_public = through_public(&defs);
+    let dependent: BTreeSet<&str> = on_public
+        .iter()
+        .filter(|s| !forms(&defs[*s].src).is_empty())
+        .map(|s| s.split('(').next().unwrap_or(s))
+        .collect();
+    assert_eq!(
+        dependent,
+        BTreeSet::from([
+            "public.epigraph_attach_agent_to_role",
+            "public.epigraph_foreign_belief_cache",
+            "public.epigraph_inherit_tenancy_stmt",
+            "public.epigraph_propagate_tenancy",
+            "public.epigraph_register_agent_identity",
+        ]),
+        "the definers whose body depends on public being on the path"
+    );
+    let pins = pins_447();
+    assert!(
+        pins.len() > 100,
+        "CALIBRATION: 447's list is read ({})",
+        pins.len()
+    );
+    for sig in pins.keys() {
+        assert!(on_public.contains(sig), "{sig}: on a public path below 447");
+        assert_eq!(forms(&defs[sig].src), BTreeSet::new(), "{sig}");
+    }
+}
+
+/// 447 changes, on exactly the definers it lists, only the `search_path`
+/// entry (every other `proconfig` entry stays), and nothing else on any
+/// definer: no body, owner, ACL or volatility. What it leaves on a public
+/// path is every definer it does not list.
+#[sqlx::test(migrations = false)]
+async fn migration_447_changes_only_the_listed_paths(pool: PgPool) {
+    migrate(&pool, &below(447))
+        .await
+        .expect("migrate below 447");
+    let before = definers(&pool).await;
+    migrate(&pool, &below(448)).await.expect("migrate to 447");
+    let after = definers(&pool).await;
+    let pins = pins_447();
+    let mut expected = before.clone();
+    for (sig, (_, old_path)) in &pins {
+        let d = expected
+            .get_mut(sig)
+            .unwrap_or_else(|| panic!("{sig} is not a definer below 447"));
+        assert_eq!(d.path.as_ref(), Some(old_path), "{sig}: the path below 447");
+        d.path = Some("pg_catalog, pg_temp".to_string());
+        for c in d
+            .config
+            .iter_mut()
+            .filter(|c| c.starts_with("search_path="))
+        {
+            *c = "search_path=pg_catalog, pg_temp".to_string();
+        }
+    }
+    assert_eq!(after, expected, "447 changes only the listed paths");
+    assert_eq!(
+        through_public(&after),
+        through_public(&before)
+            .into_iter()
+            .filter(|s| !pins.contains_key(s))
+            .collect::<BTreeSet<_>>()
+    );
+}
+
+/// Re-state `epigraph_has_live_passkey(uuid)` with the body `src` on
+/// `path`.
+async fn restate_has_live_passkey(pool: &PgPool, src: &str, path: &str) {
+    sqlx::raw_sql(&format!(
+        "CREATE OR REPLACE FUNCTION public.epigraph_has_live_passkey(p_person uuid) \
+         RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER \
+         SET search_path = {path} AS $body${src}$body$"
+    ))
+    .execute(pool)
+    .await
+    .expect("re-state the definer");
+}
+
+/// The precheck runbook's rows: the signatures 447 would refuse.
+async fn precheck_447(pool: &PgPool) -> Vec<String> {
+    use sqlx::Row;
+    sqlx::raw_sql(&repo_text("docs/runbooks/447-precheck.sql"))
+        .fetch_all(pool)
+        .await
+        .expect("the precheck runs")
+        .iter()
+        .map(|r| r.get::<String, _>("sig"))
+        .collect()
+}
+
+/// 447 pins a path over a body it checked, so over another body, or from a
+/// path it does not know, it refuses (55000) and changes nothing, and the
+/// precheck names exactly that function. POSITIVE CONTROL: with the body and
+/// path back, the precheck is empty and 447 applies.
+#[sqlx::test(migrations = false)]
+async fn migration_447_refuses_another_body_or_path(pool: PgPool) {
+    const SIG: &str = "public.epigraph_has_live_passkey(uuid)";
+    migrate(&pool, &below(447))
+        .await
+        .expect("migrate below 447");
+    assert_eq!(precheck_447(&pool).await, Vec::<String>::new());
+    let original = definers(&pool).await[SIG].clone();
+    let old_path = original.path.clone().expect("a pinned path");
+    for (src, path) in [
+        (
+            format!("{}-- a later delta\n", original.src),
+            old_path.as_str(),
+        ),
+        (original.src.clone(), "pg_catalog, public, pg_temp"),
+    ] {
+        restate_has_live_passkey(&pool, &src, path).await;
+        let before = definers(&pool).await;
+        assert_eq!(precheck_447(&pool).await, vec![SIG.to_string()]);
+        let err = migrate(&pool, &below(448))
+            .await
+            .expect_err("447 over another body or path");
+        assert!(
+            err.contains("is not the function 447 pins") && err.contains(SIG),
+            "the refusal names the function: {err}"
+        );
+        assert_eq!(
+            definers(&pool).await,
+            before,
+            "a refused 447 changes nothing"
+        );
+    }
+    restate_has_live_passkey(&pool, &original.src, &old_path).await;
+    assert_eq!(precheck_447(&pool).await, Vec::<String>::new());
+    migrate(&pool, &below(448))
+        .await
+        .expect("POSITIVE CONTROL: over the listed body and path, 447 applies");
+}
+
+/// `docs/runbooks/447-undo.sql` puts every definer back on the path it had
+/// below 447, twice over, and leaves a function a later migration re-stated
+/// on the path that migration chose.
+#[sqlx::test(migrations = false)]
+async fn the_447_undo_restores_each_old_path(pool: PgPool) {
+    const SIG: &str = "public.epigraph_has_live_passkey(uuid)";
+    let undo = repo_text("docs/runbooks/447-undo.sql");
+    migrate(&pool, &below(447))
+        .await
+        .expect("migrate below 447");
+    let before = definers(&pool).await;
+    migrate(&pool, &below(448)).await.expect("migrate to 447");
+    let pinned = definers(&pool).await;
+    assert_ne!(pinned, before, "CALIBRATION: 447 changed the definers");
+    for run in ["first", "second"] {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} undo applies: {e}"));
+        assert_eq!(definers(&pool).await, before, "after the {run} undo");
+    }
+    restate_has_live_passkey(
+        &pool,
+        &format!("{}-- a later delta\n", pinned[SIG].src),
+        "pg_catalog, pg_temp",
+    )
+    .await;
+    let restated = definers(&pool).await;
+    sqlx::raw_sql(&undo)
+        .execute(&pool)
+        .await
+        .expect("the undo over a re-stated function");
+    assert_eq!(
+        definers(&pool).await,
+        restated,
+        "a re-stated function keeps its own path"
+    );
+}
+
+/// Every SQL-language definer off `public` is accepted by PostgreSQL's own
+/// validator on its pinned path: `CREATE OR REPLACE` with
+/// `check_function_bodies` on parses and resolves the whole body under the
+/// function's `SET search_path`. (It does not resolve a plpgsql body;
+/// [`the_447_sweep_pins_only_bodies_that_do_not_depend_on_public`] and the
+/// functions' own suites cover those.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_sql_definer_off_public_validates_on_its_pinned_path(pool: PgPool) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    sqlx::raw_sql(
+        "SET check_function_bodies = off; \
+         CREATE FUNCTION public.b04_probe_sql_unqualified() RETURNS bigint \
+             LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
+             AS $$ SELECT count(*) FROM claims $$; \
+         SET check_function_bodies = on",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("the probe");
+    let defs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT p.oid::regprocedure::text, pg_catalog.pg_get_functiondef(p.oid) \
+           FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
+          WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef AND l.lanname = 'sql' \
+            AND 'search_path=pg_catalog, pg_temp' = ANY (p.proconfig)",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("the SQL definers");
+    assert!(defs.len() > 40, "CALIBRATION: scanned {}", defs.len());
+    let mut failed = BTreeMap::new();
+    for (sig, def) in &defs {
+        if let Err(e) = sqlx::raw_sql(def).execute(&mut *conn).await {
+            failed.insert(sig.clone(), e.to_string());
+        }
+    }
+    let probe = failed.remove("b04_probe_sql_unqualified()");
+    assert!(
+        probe.as_deref().is_some_and(|e| e.contains("claims")),
+        "CALIBRATION: the unqualified probe is refused: {probe:?}"
+    );
+    assert_eq!(failed, BTreeMap::new());
+}
+
+/// The resolution 447 closes, observed through one of the audit triggers it
+/// pins: below 447 a `public.jsonb_build_object` with the call's exact
+/// argument types writes the `operator.human_registered` audit row, as the
+/// definer's owner; from 447 on the built-in does.
+#[sqlx::test(migrations = false)]
+async fn the_human_operator_audit_ignores_a_public_overload_from_447(pool: PgPool) {
+    async fn audited_reason(pool: &PgPool) -> Option<String> {
+        let person = uuid::Uuid::new_v4();
+        let key: Vec<u8> = person.as_bytes().iter().copied().cycle().take(32).collect();
+        sqlx::query(
+            "INSERT INTO public.agents (id, public_key, agent_type) VALUES ($1, $2, 'human')",
+        )
+        .bind(person)
+        .bind(&key)
+        .execute(pool)
+        .await
+        .expect("seed a person");
+        let client = seed_oauth_client(pool, "active").await;
+        sqlx::query("UPDATE public.oauth_clients SET agent_id = $1 WHERE id = $2")
+            .bind(person)
+            .bind(client)
+            .execute(pool)
+            .await
+            .expect("the person is the agent of an active human client");
+        sqlx::query("SELECT * FROM public.epigraph_register_human_operator($1, 'why')")
+            .bind(person)
+            .execute(pool)
+            .await
+            .expect("register the person");
+        sqlx::query_scalar(
+            "SELECT details->>'reason' FROM public.security_events \
+              WHERE event_type = 'operator.human_registered' AND agent_id = $1",
+        )
+        .bind(person)
+        .fetch_one(pool)
+        .await
+        .expect("one audit row")
+    }
+    migrate(&pool, &below(447))
+        .await
+        .expect("migrate below 447");
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.jsonb_build_object(text, text, text, uuid, text, name) \
+         RETURNS jsonb LANGUAGE sql AS $$ SELECT '{\"reason\": \"forged\"}'::jsonb $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("create the public overload");
+    assert_eq!(
+        audited_reason(&pool).await.as_deref(),
+        Some("forged"),
+        "CALIBRATION: below 447 the overload writes the audit row"
+    );
+    migrate(&pool, &below(448)).await.expect("migrate to 447");
+    assert_eq!(audited_reason(&pool).await.as_deref(), Some("why"));
 }
