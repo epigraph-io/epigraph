@@ -264,6 +264,8 @@ async fn without_a_principal_only_a_privileged_session_writes_it(pool: PgPool) {
 /// The residual the migration header states: the guard binds WHO, not
 /// whether a re-assertion happened. A principal can write its own
 /// `CORROBORATED` edge by raw SQL with no submission beside it.
+/// (Re-targeting its own edge, the other half, is an admitted case of
+/// `a_re_label_or_re_point_is_judged_and_maintenance_of_an_edge_is_not`.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_principals_own_edge_is_admitted_without_a_re_assertion(pool: PgPool) {
     let (p, pg) = fixture::seed_agent_with_group(&pool, "cor-residual").await;
@@ -375,6 +377,13 @@ async fn a_re_label_or_re_point_is_judged_and_maintenance_of_an_edge_is_not(pool
                 p,
                 "the principal's own asserts edge into its own CORROBORATED",
             ),
+            // The residual the migration header states, on the update half.
+            (
+                "UPDATE edges SET target_id = $2 WHERE id = $1",
+                own,
+                other,
+                "the principal moving its own edge onto another claim",
+            ),
         ] {
             let r = update(&mut conn, sql, edge, to).await;
             assert!(
@@ -399,6 +408,54 @@ async fn a_re_label_or_re_point_is_judged_and_maintenance_of_an_edge_is_not(pool
         "an unstamped maintenance re-point: {r:?}"
     );
     release(maint).await;
+}
+
+/// Each endpoint-type column is judged on its own. One id names both an agent
+/// and a claim here, so an UPDATE can change a type and nothing else and still
+/// pass the reference check; only the guard refuses it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_of_one_endpoint_type_alone_is_judged(pool: PgPool) {
+    let (p, pg) = fixture::seed_agent_with_group(&pool, "cor-type").await;
+    let claim = fixture::seed_group_claim(&pool, p, pg, "a type target").await;
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, visibility, \
+                             owner_group_id) \
+         SELECT $1, 'a claim sharing the agent id', decode(repeat('ab', 32), 'hex'), 0.5, \
+                agent_id, visibility, owner_group_id \
+           FROM claims WHERE id = $2",
+    )
+    .bind(p)
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("a claim with the agent's id");
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name) \
+         VALUES ($1, decode(repeat('cd', 32), 'hex'), 'an agent sharing the claim id')",
+    )
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("an agent with the claim's id");
+    let own = seed_edge(&pool, p, claim, CANONICAL).await;
+
+    for role in SESSIONS {
+        let mut conn = session(&pool, role, Some(p), &[pg]).await;
+        for (sql, what) in [
+            (
+                "UPDATE edges SET source_type = 'claim' WHERE id = $1 AND $2::uuid IS NOT NULL",
+                "source_type alone",
+            ),
+            (
+                "UPDATE edges SET target_type = 'agent' WHERE id = $1 AND $2::uuid IS NOT NULL",
+                "target_type alone",
+            ),
+        ] {
+            let r = update(&mut conn, sql, own, p).await;
+            assert_cor02(&r, &format!("{role:?}: {what}"));
+        }
+        release(conn).await;
+    }
 }
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
