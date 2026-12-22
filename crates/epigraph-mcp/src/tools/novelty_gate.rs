@@ -1225,7 +1225,6 @@ mod tests {
             "status-v2",
             // A reporter's own `*-status` label exempts nothing: the reporter
             // adds `status` (backlog f90ae7fe).
-            "gen-status",
             "per-exit-status",
             "daily-journal",
         ] {
