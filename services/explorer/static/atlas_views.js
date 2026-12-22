@@ -9,11 +9,17 @@
  *   directly, then web sources, each in the order the API gave (most claims
  *   first). A paper links out only through a doi.org URL; an agent links
  *   only to a same-origin path. Counts are the API's, never summed.
- * - Timeline: one lane, x is the filing time (created_at) on a linear scale.
+ * - Timeline: x is the filing time (created_at) on a linear scale over the
+ *   range in view, which zooms and pans inside the loaded claims' range. One
+ *   lane, or one lane per source from /bff/atlas/timeline/sources: the
+ *   document that created the claim, else the person, else the agent.
  *   Ticks follow the span: years, quarters, months, weeks or days, all in
- *   UTC. Arcs join linked claims of the lane, from the earlier claim to the
+ *   UTC. Arcs join linked claims, within a lane or across lanes, from the earlier claim to the
  *   later one; their tone comes from the relationship (support or oppose),
  *   never from a belief figure. Colour (truth_value) stays atlas.js's.
+ * - Deep links: `tc-<claim>` is a claim in its theme's Timeline, `xc-<claim>`
+ *   the source of a claim in its theme's Sources. Both hold a claim id only:
+ *   theme ids do not survive a re-clustering.
  * - Provenance (the claim panel's section from /bff/atlas/claim): rows of
  *   text and links. Who filed the claim reads human, then agent, then model
  *   and prompt snapshot. A claim a document's ingest created lists that
@@ -47,6 +53,14 @@
     { kind: 'web', title: 'Web sources' },
   ];
   const TONES = { supports: 'support', corroborates: 'support', refutes: 'oppose', contradicts: 'oppose' };
+
+  /** Least span the Timeline zooms to: the finest tick is a day. */
+  const MIN_SPAN = 2 * DAY;
+  /** Most lanes drawn; the sources past it share the last lane. */
+  const MAX_LANES = 12;
+  /** Most claim ids in one lane-sources request (the route's cap). */
+  const LANE_IDS = 25;
+  const VIEW_HASH_RE = /^#(tc|xc)-([0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 
   function uuid(v) {
     return typeof v === 'string' && UUID_RE.test(v) ? v : null;
@@ -86,10 +100,28 @@
     return viewUrl(base, { theme_id: themeId, after });
   }
 
-  /** One theme's timeline page; a theme is required. */
-  function timelineUrl(base, themeId, after) {
+  /** One theme's timeline page, from an instant on when `from` is given; a theme is required. */
+  function timelineUrl(base, themeId, after, from) {
     if (!uuid(themeId)) return null;
-    return viewUrl(base, { theme_id: themeId, after });
+    return viewUrl(base, { theme_id: themeId, from, after });
+  }
+
+  /** The sources of up to LANE_IDS claims. */
+  function laneSourcesUrl(base, ids) {
+    if (!Array.isArray(ids) || !ids.length || ids.length > LANE_IDS || !ids.every(uuid)) return null;
+    return viewUrl(base, { ids: ids.join(',') });
+  }
+
+  /** `{view: 'timeline'|'sources', key: 'c-…'}` for a view's deep link, else null. */
+  function parseViewHash(hash) {
+    const m = typeof hash === 'string' ? VIEW_HASH_RE.exec(hash) : null;
+    return m ? { view: m[1] === 'tc' ? 'timeline' : 'sources', key: 'c-' + m[2] } : null;
+  }
+
+  /** The deep link of a claim in a view; null for an unknown view or id. */
+  function viewHash(view, claimId) {
+    const prefix = view === 'timeline' ? '#tc-' : view === 'sources' ? '#xc-' : null;
+    return prefix && uuid(claimId) ? prefix + claimId.replace(/-/g, '') : null;
   }
 
   // ---- sources -------------------------------------------------------------
@@ -151,6 +183,22 @@
       groups.find((g) => g.kind === s.kind).items.push(item);
     }
     return groups.filter((g) => g.items.length);
+  }
+
+  /**
+   * The key (as sourceGroups keys them) of the entry that counts a claim in
+   * Sources, from the claim's provenance: a document that recorded it, else
+   * the agent that filed it. The overview counts a claim under its document
+   * whichever ingest created it, so a repeated claim is under the document.
+   */
+  function overviewSourceKey(p) {
+    if (!p || typeof p !== 'object') return null;
+    if (p.source === 'literature') return p.paper && uuid(p.paper.id) ? 'paper:' + p.paper.id : null;
+    if (p.source !== 'agent') return null;
+    const doc = (Array.isArray(p.corroborated_by) ? p.corroborated_by : []).find((d) => d && uuid(d.id));
+    if (doc) return 'paper:' + doc.id;
+    const agent = p.filed_by && p.filed_by.agent;
+    return agent && uuid(agent.id) ? 'agent:' + agent.id : null;
   }
 
   // ---- timeline ------------------------------------------------------------
@@ -216,19 +264,8 @@
     return Object.prototype.hasOwnProperty.call(TONES, r) ? TONES[r] : 'neutral';
   }
 
-  /**
-   * Positions for one lane `width` wide: {dots, arcs, ticks, granule, min,
-   * max}; a tick is {t, label, x} on the same scale as the dots. A dot is {id, key, label, t, x, truth}; claims without an id or a
-   * readable time are left out, the rest are ordered by time (ties keep the
-   * page order). An arc is {id, from, to, x1, x2, rise, relationship, tone}
-   * and always runs from the earlier dot to the later one, whichever way the
-   * link points; a link with an end off the lane is left out.
-   */
-  function timelineLayout(claims, links, opts) {
-    const o = opts || {};
-    const width = Math.max(1, o.width || 600);
-    const pad = Math.max(0, Math.min(width / 2, o.pad === undefined ? 16 : o.pad));
-    const maxRise = Math.max(1, o.maxRise || 60);
+  /** The distinct claims with an id and a readable time, oldest first. */
+  function timelineDots(claims) {
     const seen = new Set();
     const dots = [];
     (Array.isArray(claims) ? claims : []).forEach((c, i) => {
@@ -238,22 +275,170 @@
       dots.push({ id: c.id, key: typeof c.key === 'string' ? c.key : null, label: typeof c.label === 'string' ? c.label : '', t, i, truth: c.truth_value });
     });
     dots.sort((a, b) => a.t - b.t || a.i - b.i);
-    const min = dots.length ? dots[0].t : null;
-    const max = dots.length ? dots[dots.length - 1].t : null;
-    const span = dots.length ? max - min : 0;
     dots.forEach((d, i) => {
       d.order = i;
-      d.x = span > 0 ? pad + ((d.t - min) / span) * (width - 2 * pad) : width / 2;
       delete d.i;
     });
-    const byId = new Map(dots.map((d) => [d.id, d]));
+    return dots;
+  }
+
+  // ---- the range in view ---------------------------------------------------
+
+  /** {min, max} of the claims' times, or null without one. */
+  function timeRange(claims) {
+    const dots = timelineDots(claims);
+    return dots.length ? { min: dots[0].t, max: dots[dots.length - 1].t } : null;
+  }
+
+  /** `[min, min + span]` moved inside `full`; `full` itself when it does not fit. */
+  function within(full, min, span) {
+    if (!(span < full.max - full.min)) return { min: full.min, max: full.max };
+    const lo = Math.min(Math.max(min, full.min), full.max - span);
+    return { min: lo, max: lo + span };
+  }
+
+  /** `view` with its span divided by `factor`, about its middle, at least MIN_SPAN, inside `full`. */
+  function zoomRange(view, full, factor) {
+    const span = Math.max(MIN_SPAN, (view.max - view.min) / factor);
+    return within(full, (view.min + view.max) / 2 - span / 2, span);
+  }
+
+  /** `view` moved by `share` of its own span (negative is earlier), inside `full`. */
+  function panRange(view, full, share) {
+    const span = view.max - view.min;
+    return within(full, view.min + share * span, span);
+  }
+
+  /**
+   * The range that shows a claim with every claim it links to, with a margin,
+   * inside the claims' whole range; null when none of those is loaded, so an
+   * unlinked claim keeps the range it is seen in.
+   */
+  function frameRange(claims, links, id) {
+    const at = new Map(timelineDots(claims).map((d) => [d.id, d.t]));
+    if (!at.has(id)) return null;
+    let min = at.get(id);
+    let max = min;
+    let linked = false;
+    for (const l of Array.isArray(links) ? links : []) {
+      if (!l || (l.source_id !== id && l.target_id !== id)) continue;
+      const t = at.get(l.source_id === id ? l.target_id : l.source_id);
+      if (t === undefined) continue;
+      linked = true;
+      min = Math.min(min, t);
+      max = Math.max(max, t);
+    }
+    if (!linked) return null;
+    const span = Math.max(MIN_SPAN, (max - min) * 1.2);
+    return within(timeRange(claims), (min + max) / 2 - span / 2, span);
+  }
+
+  // ---- lanes per source ----------------------------------------------------
+
+  /** `prev` ({byClaim, sources, tried}) with a lane-sources answer to `asked` added. */
+  function mergeLaneSources(prev, body, asked) {
+    const out = {
+      byClaim: new Map(prev ? prev.byClaim : []),
+      sources: new Map(prev ? prev.sources : []),
+      tried: new Set(prev ? prev.tried : []),
+    };
+    for (const id of asked || []) out.tried.add(id);
+    for (const s of (body && body.sources) || []) {
+      if (s && uuid(s.id) && ['paper', 'person', 'agent'].includes(s.kind) && s.key === s.kind + ':' + s.id) out.sources.set(s.key, s);
+    }
+    for (const c of (body && body.claims) || []) {
+      if (c && uuid(c.id) && out.sources.has(c.source)) out.byClaim.set(c.id, c.source);
+    }
+    return out;
+  }
+
+  /** The next claims whose source was not asked for yet, at most LANE_IDS. */
+  function laneIdsToAsk(claims, state) {
+    return timelineDots(claims)
+      .map((d) => d.id)
+      .filter((id) => !state || !state.tried.has(id))
+      .slice(0, LANE_IDS);
+  }
+
+  function laneOfSource(s) {
+    if (s.kind === 'paper') {
+      return {
+        key: s.key,
+        label: text(s.name) || text(s.doi) || 'Untitled document',
+        href: typeof s.doi_href === 'string' && DOI_HREF_RE.test(s.doi_href) ? s.doi_href : null,
+        external: true,
+      };
+    }
+    return { key: s.key, label: text(s.name) || (s.kind === 'person' ? 'Unnamed person' : 'Unnamed agent'), href: localHref(s.href), external: false };
+  }
+
+  /**
+   * One lane per source of `claims`: {lanes: [{key, label, href, external,
+   * count}], laneOf: Map(claim id → lane index)}. Most claims first (ties:
+   * the earliest claim first); the sources past MAX_LANES share an "Other
+   * sources" lane, and claims without a known source always get a lane of
+   * their own at the end, never another source's. `count` is of these claims.
+   */
+  function sourceLanes(claims, state) {
+    const by = new Map();
+    const unknown = [];
+    for (const d of timelineDots(claims)) {
+      const key = state ? state.byClaim.get(d.id) : undefined;
+      if (key === undefined) unknown.push(d.id);
+      else if (by.has(key)) by.get(key).push(d.id);
+      else by.set(key, [d.id]);
+    }
+    const ranked = Array.from(by).sort((a, b) => b[1].length - a[1].length);
+    const lanes = [];
+    const laneOf = new Map();
+    const add = (lane, ids) => {
+      for (const id of ids) laneOf.set(id, lanes.length);
+      lanes.push(Object.assign(lane, { count: ids.length }));
+    };
+    const own = ranked.length > MAX_LANES ? MAX_LANES - 1 : ranked.length;
+    for (const [key, ids] of ranked.slice(0, own)) add(laneOfSource(state.sources.get(key)), ids);
+    const rest = ranked.slice(own);
+    if (rest.length) add({ key: 'other', label: 'Other sources (' + rest.length + ')', href: null, external: false }, rest.flatMap((r) => r[1]));
+    if (unknown.length) add({ key: 'unknown', label: 'Source not known', href: null, external: false }, unknown);
+    return { lanes, laneOf };
+  }
+
+  /**
+   * Positions in a drawing `width` wide: {dots, arcs, ticks, granule, min,
+   * max}; a tick is {t, label, x} on the same scale as the dots. A dot is
+   * {id, key, label, t, x, lane, truth}; claims without an id or a readable
+   * time are left out, the rest are ordered by time (ties keep the page
+   * order). `opts.range` ({min, max}) is the range in view, by default the
+   * claims' whole range: dots outside it are left out. `opts.laneOf` maps a
+   * claim id to its lane index (0 without it). An arc is {id, from, to, x1,
+   * x2, lane1, lane2, rise, relationship, tone} and always runs from the
+   * earlier dot to the later one, whichever way the link points; one end may
+   * lie outside the range (its x is then off the drawing), but a link with
+   * both ends outside, or an end that is no claim here, is left out.
+   */
+  function timelineLayout(claims, links, opts) {
+    const o = opts || {};
+    const width = Math.max(1, o.width || 600);
+    const pad = Math.max(0, Math.min(width / 2, o.pad === undefined ? 16 : o.pad));
+    const maxRise = Math.max(1, o.maxRise || 60);
+    const all = timelineDots(claims);
+    const view = all.length ? o.range || { min: all[0].t, max: all[all.length - 1].t } : { min: null, max: null };
+    const { min, max } = view;
+    const span = all.length ? max - min : 0;
+    const xOf = (t) => (span > 0 ? pad + ((t - min) / span) * (width - 2 * pad) : width / 2);
+    for (const d of all) {
+      d.x = xOf(d.t);
+      d.lane = (o.laneOf && o.laneOf.get(d.id)) || 0;
+    }
+    const inView = (d) => d.t >= min && d.t <= max;
+    const byId = new Map(all.map((d) => [d.id, d]));
     const arcs = [];
     const arcIds = new Set();
     for (const l of Array.isArray(links) ? links : []) {
       if (!l || !uuid(l.id) || arcIds.has(l.id)) continue;
       const a = byId.get(l.source_id);
       const b = byId.get(l.target_id);
-      if (!a || !b || a === b) continue;
+      if (!a || !b || a === b || !(inView(a) || inView(b))) continue;
       arcIds.add(l.id);
       const [from, to] = a.order <= b.order ? [a, b] : [b, a];
       arcs.push({
@@ -262,14 +447,15 @@
         to: to.id,
         x1: from.x,
         x2: to.x,
+        lane1: from.lane,
+        lane2: to.lane,
         rise: Math.min(maxRise, Math.max(4, (to.x - from.x) / 2)),
         relationship: typeof l.relationship === 'string' ? l.relationship : '',
         tone: arcTone(l.relationship),
       });
     }
     const tk = ticks(min, max, o.maxTicks || 6);
-    const tickX = (t) => (span > 0 ? pad + ((t - min) / span) * (width - 2 * pad) : width / 2);
-    return { dots, arcs, ticks: tk.ticks.map((k) => ({ t: k.t, label: k.label, x: tickX(k.t) })), granule: tk.granule, min, max };
+    return { dots: all.filter(inView), arcs, ticks: tk.ticks.map((k) => ({ t: k.t, label: k.label, x: xOf(k.t) })), granule: tk.granule, min, max };
   }
 
   /** `prev` with a later page appended: each claim and link once. */
@@ -403,14 +589,27 @@
 
   return {
     SOURCE_GROUPS,
+    MAX_LANES,
+    LANE_IDS,
     viewUrl,
     sourcesUrl,
     timelineUrl,
+    laneSourcesUrl,
+    parseViewHash,
+    viewHash,
+    overviewSourceKey,
     countWords,
     sourceGroups,
     granule,
     ticks,
     arcTone,
+    timeRange,
+    zoomRange,
+    panRange,
+    frameRange,
+    mergeLaneSources,
+    laneIdsToAsk,
+    sourceLanes,
     timelineLayout,
     mergePages,
     dayLabel,

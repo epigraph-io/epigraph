@@ -162,6 +162,126 @@ test('later pages append each claim and link once', () => {
   assert.equal(V.dayLabel('soon'), '');
 });
 
+// ---- zoom, lanes per source and deep links ---------------------------------
+
+const DAY = 86400000;
+const at = (v) => Date.parse(v);
+
+test('zoom and pan stay inside the claims range and stop at two days', () => {
+  const full = { min: 0, max: 100 * DAY };
+  const half = V.zoomRange(full, full, 2);
+  assert.deepEqual(half, { min: 25 * DAY, max: 75 * DAY });
+  assert.deepEqual(V.zoomRange(half, full, 0.5), full, 'out again');
+  assert.deepEqual(V.zoomRange(half, full, 0.1), full, 'never wider than the claims');
+  let v = full;
+  for (let i = 0; i < 20; i++) v = V.zoomRange(v, full, 2);
+  assert.equal(v.max - v.min, 2 * DAY);
+  assert.deepEqual(V.panRange(half, full, 0.5), { min: 50 * DAY, max: 100 * DAY });
+  assert.deepEqual(V.panRange(half, full, 9), { min: 50 * DAY, max: 100 * DAY }, 'stops at the end, same span');
+  assert.deepEqual(V.panRange(half, full, -9), { min: 0, max: 50 * DAY });
+  const short = { min: 5, max: 5 + DAY };
+  assert.deepEqual(V.zoomRange(short, short, 2), short, 'a range under two days does not zoom');
+});
+
+test('a zoomed layout rescales, regranulates, and keeps arcs that leave the view', () => {
+  const claims = [claim(1, '2026-01-01T00:00:00Z'), claim(2, '2026-02-01T00:00:00Z'), claim(3, '2026-02-05T00:00:00Z'), claim(4, '2026-06-01T00:00:00Z')];
+  const links = [link(1, 'supports', 2, 3), link(2, 'refutes', 3, 4), link(3, 'cites', 1, 4)];
+  const range = { min: at('2026-02-01T00:00:00Z'), max: at('2026-02-05T00:00:00Z') };
+  const lay = V.timelineLayout(claims, links, { width: 600, pad: 0, range });
+  assert.deepEqual(lay.dots.map((d) => [d.id, d.x]), [[id(2), 0], [id(3), 600]]);
+  assert.equal(lay.granule, 'day');
+  assert.deepEqual(lay.ticks.map((t) => t.label), ['1 Feb', '2 Feb', '3 Feb', '4 Feb', '5 Feb']);
+  assert.deepEqual(lay.arcs.map((a) => [a.from, a.to]), [[id(2), id(3)], [id(3), id(4)]], 'an arc with both ends outside is not drawn');
+  assert.ok(lay.arcs[1].x2 > 600, 'the far end lies off the drawing');
+  assert.equal(V.timelineLayout(claims, links, { width: 600 }).granule, 'month', 'unzoomed');
+});
+
+test('framing a claim shows every claim it links to, either way', () => {
+  const claims = [claim(1, '2026-01-01T00:00:00Z'), claim(2, '2026-03-01T00:00:00Z'), claim(3, '2026-03-11T00:00:00Z'), claim(4, '2026-03-21T00:00:00Z'), claim(5, '2026-12-01T00:00:00Z')];
+  const links = [link(1, 'supports', 3, 2), link(2, 'refutes', 4, 3), link(3, 'cites', 1, 5), link(4, 'cites', 3, 99)];
+  const r = V.frameRange(claims, links, id(3));
+  assert.deepEqual(r, { min: at('2026-02-27T00:00:00Z'), max: at('2026-03-23T00:00:00Z') });
+  const first = V.frameRange(claims, links, id(1));
+  assert.equal(first.min, at('2026-01-01T00:00:00Z'), 'held inside the claims range');
+  assert.equal(V.frameRange(claims, [], id(3)), null, 'a claim with no link keeps the range it is seen in');
+  assert.equal(V.frameRange(claims, [link(1, 'cites', 3, 99)], id(3)), null, 'nor does a link to a claim not loaded count');
+  assert.equal(V.frameRange(claims, links, id(9)), null);
+});
+
+const src = (kind, n, name, more) => Object.assign({ key: kind + ':' + id(n), kind, id: id(n), name, doi: null, doi_href: null, href: null }, more);
+
+test('lanes per source: most claims first, unknown sources apart, arcs across lanes', () => {
+  const claims = [claim(1, '2026-01-01T00:00:00Z'), claim(2, '2026-02-01T00:00:00Z'), claim(3, '2026-03-01T00:00:00Z'), claim(4, '2026-04-01T00:00:00Z')];
+  assert.deepEqual(V.laneIdsToAsk(claims, null), [id(1), id(2), id(3), id(4)]);
+  let state = V.mergeLaneSources(
+    null,
+    {
+      claims: [{ id: id(1), source: 'person:' + id(20) }, { id: id(2), source: 'paper:' + id(21) }, { id: id(4), source: 'paper:' + id(99) }],
+      sources: [
+        src('person', 20, 'Hal', { href: '//evil.example/x' }),
+        src('paper', 21, null, { doi: '10.1/x', doi_href: 'javascript:alert(1)' }),
+        Object.assign(src('agent', 22, 'x'), { key: 'agent:other' }),
+      ],
+    },
+    [id(1), id(2), id(4)],
+  );
+  assert.deepEqual(V.laneIdsToAsk(claims, state), [id(3)], 'a claim is not asked for twice');
+  state = V.mergeLaneSources(state, { claims: [{ id: id(3), source: 'paper:' + id(21) }], sources: [src('paper', 21, null, { doi: '10.1/x' })] }, [id(3)]);
+  const { lanes, laneOf } = V.sourceLanes(claims, state);
+  assert.deepEqual(lanes.map((l) => [l.label, l.count, l.href]), [['10.1/x', 2, null], ['Hal', 1, null], ['Source not known', 1, null]]);
+  const lay = V.timelineLayout(claims, [link(1, 'supports', 1, 2)], { width: 600, laneOf });
+  assert.deepEqual(lay.dots.map((d) => d.lane), [1, 0, 0, 2]);
+  assert.deepEqual([lay.arcs[0].lane1, lay.arcs[0].lane2], [1, 0]);
+  assert.deepEqual(V.sourceLanes(claims, null).lanes.map((l) => [l.key, l.count]), [['unknown', 4]], 'nothing is guessed before the answer');
+});
+
+test('lanes past the cap share one lane, and no claim is dropped', () => {
+  const n = V.MAX_LANES + 3;
+  const claims = [];
+  const body = { claims: [], sources: [] };
+  for (let i = 1; i <= n; i++) {
+    claims.push(claim(i, '2026-01-' + String(i).padStart(2, '0') + 'T00:00:00Z'));
+    body.sources.push(src('agent', 40 + i, 'agent ' + i, { href: '/explorer/agent/' + id(40 + i) }));
+    body.claims.push({ id: id(i), source: 'agent:' + id(40 + i) });
+  }
+  const { lanes, laneOf } = V.sourceLanes(claims, V.mergeLaneSources(null, body, []));
+  assert.equal(lanes.length, V.MAX_LANES);
+  assert.equal(lanes[0].href, '/explorer/agent/' + id(41));
+  assert.deepEqual([lanes[lanes.length - 1].label, lanes[lanes.length - 1].count], ['Other sources (4)', 4]);
+  assert.equal(laneOf.size, n);
+  assert.equal(lanes.reduce((a, l) => a + l.count, 0), n);
+});
+
+test('view deep links hold one full claim id and nothing else', () => {
+  const simple = id(1).replace(/-/g, '');
+  assert.equal(V.viewHash('timeline', id(1)), '#tc-' + simple);
+  assert.equal(V.viewHash('sources', id(1)), '#xc-' + simple);
+  assert.equal(V.viewHash('map', id(1)), null);
+  assert.equal(V.viewHash('timeline', 'nope'), null);
+  assert.deepEqual(V.parseViewHash('#tc-' + simple), { view: 'timeline', key: 'c-' + simple });
+  assert.deepEqual(V.parseViewHash('#xc-' + id(1)), { view: 'sources', key: 'c-' + id(1) });
+  for (const bad of ['#c-' + simple, '#t-' + simple, '#tc-' + simple.slice(0, 8), '#tc-' + simple.toUpperCase(), '#tc-' + simple + '0', 'tc-' + simple, '', null]) {
+    assert.equal(V.parseViewHash(bad), null, String(bad));
+  }
+});
+
+test('timeline and lane requests carry only checked parts', () => {
+  assert.equal(V.timelineUrl('/b', T, null, '2026-01-01T00:00:00.000Z'), '/b?theme_id=' + T + '&from=2026-01-01T00%3A00%3A00.000Z');
+  assert.equal(V.laneSourcesUrl('/b', [id(1), id(2)]), '/b?ids=' + id(1) + '%2C' + id(2));
+  assert.equal(V.laneSourcesUrl('/b', []), null);
+  assert.equal(V.laneSourcesUrl('/b', [id(1), 'nope']), null);
+  assert.equal(V.laneSourcesUrl('/b', Array.from({ length: V.LANE_IDS + 1 }, (_, i) => id(i))), null);
+  assert.equal(V.laneSourcesUrl('//evil.example', [id(1)]), null);
+});
+
+test('a claim is found in Sources under the entry that counts it', () => {
+  assert.equal(V.overviewSourceKey({ source: 'literature', paper: { id: id(1) } }), 'paper:' + id(1));
+  const agent = { source: 'agent', filed_by: { agent: { id: id(2) }, human: { id: id(3) } }, corroborated_by: [] };
+  assert.equal(V.overviewSourceKey(agent), 'agent:' + id(2), 'the overview lists agents, not people');
+  assert.equal(V.overviewSourceKey(Object.assign({}, agent, { corroborated_by: [{ id: id(4) }] })), 'paper:' + id(4));
+  for (const bad of [null, {}, { source: 'dataset' }, { source: 'literature', paper: { id: 'x' } }]) assert.equal(V.overviewSourceKey(bad), null);
+});
+
 // ---- provenance (the claim panel's section from /bff/atlas/claim) ---------
 
 const person = (n, name) => ({ id: id(n), name, href: '/explorer/agent/' + id(n) });
