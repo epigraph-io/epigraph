@@ -153,6 +153,14 @@ pub const AGENT_SCOPE_REFUSED: &str = "AGS01";
 /// authority refusal ([`Answer::Guard`]).
 pub const AUTHORED_SOURCE_REFUSED: &str = "AUT02";
 
+/// `COR02: ` as `42501` (migration 438): a session inserted, re-labelled or
+/// re-pointed a `CORROBORATED` edge that is not its own principal ->
+/// claim in that spelling (or, unstamped, is not privileged). Raised by a
+/// trigger any edge write can reach, so it is answered for every caller as an
+/// authority refusal ([`Answer::Guard`]). `COR01` is the application's own
+/// refusal of the name on the generic writers.
+pub const CORROBORATED_SOURCE_REFUSED: &str = "COR02";
+
 /// `AGS02: ` (migrations 356 and 370, SQLSTATE `55000`): the agent-scope
 /// guard and maintenance verbs refuse a scope row (a human or role node as
 /// the agent, a back-dated `valid_from`, a role attachment that is not live).
@@ -380,6 +388,8 @@ pub const REGISTRY: &[RefusalCode] = &[
     // Migration 391: an AUTHORED edge from an agent the session does not
     // write as, by any statement. Only as 42501.
     in_42501(AUTHORED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
+    // Migration 438: the same for a CORROBORATED edge. Only as 42501.
+    in_42501(CORROBORATED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
     // Migrations 356 and 370: the agent-scope guard's refusal, answered by
     // the operator CLI that calls the maintenance verbs (`agent-scopes`).
     prefix(AGENT_SCOPE_GUARD_REFUSED, Answer::Route),
