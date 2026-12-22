@@ -354,12 +354,14 @@ async fn corroborate_submission(
         return Ok(None);
     };
     let existing =
-        crate::tools::novelty_gate::read_back_existing(server, viewer, existing_id).await?;
+        crate::tools::novelty_gate::read_back_after_attach(server, viewer, existing_id).await;
     Ok(Some(SubmitClaimResponse {
         claim_id: existing_id.to_string(),
         // The existing claim's own truth_value: a corroboration never writes it.
-        truth_value: existing.truth_value.value(),
-        content_hash: ContentHasher::to_hex(&existing.content_hash),
+        truth_value: existing.as_ref().map(|c| c.truth_value.value()),
+        content_hash: existing
+            .as_ref()
+            .map(|c| ContentHasher::to_hex(&c.content_hash)),
         embedded: false,
         belief: None,
         plausibility: None,
@@ -1131,8 +1133,8 @@ async fn finish_submission(
 
     Ok(SubmitClaimResponse {
         claim_id: claim_uuid.to_string(),
-        truth_value: final_truth,
-        content_hash: ContentHasher::to_hex(&content_hash),
+        truth_value: Some(final_truth),
+        content_hash: Some(ContentHasher::to_hex(&content_hash)),
         embedded,
         belief: ds.as_ref().map(|d| d.belief),
         plausibility: ds.as_ref().map(|d| d.plausibility),

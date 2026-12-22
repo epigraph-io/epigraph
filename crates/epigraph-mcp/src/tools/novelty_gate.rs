@@ -555,6 +555,29 @@ pub async fn read_back_existing(
     Ok(existing)
 }
 
+/// [`read_back_existing`] for a claim [`corroborate`] has just attached this
+/// submission's evidence to. That write is COMMITTED, so a failed read must not
+/// turn the call into an error (the caller would be told nothing was written):
+/// it is logged and answered `None`, and the response leaves the claim's own
+/// fields null.
+pub async fn read_back_after_attach(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    existing_id: Uuid,
+) -> Option<epigraph_core::Claim> {
+    match read_back_existing(server, viewer, existing_id).await {
+        Ok(claim) => Some(claim),
+        Err(e) => {
+            tracing::warn!(
+                claim_id = %existing_id,
+                error = %e.message,
+                "evidence was attached to the existing claim, but reading the claim back failed"
+            );
+            None
+        }
+    }
+}
+
 /// [`crate::types::Corroboration::Refused`]'s reason when the caller cannot
 /// write the matched claim's group and the claim is not one it may attach to
 /// as a non-owner (a public claim, migration 114).

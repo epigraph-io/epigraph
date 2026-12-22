@@ -198,7 +198,8 @@ pub async fn memorize(
         if let crate::tools::novelty_gate::CorroborationOutcome::Attached { evidence_id } = outcome
         {
             let existing =
-                crate::tools::novelty_gate::read_back_existing(server, viewer, existing_id).await?;
+                crate::tools::novelty_gate::read_back_after_attach(server, viewer, existing_id)
+                    .await;
             let deduplicated = memorize_dedup_block(
                 DedupBy::NoveltyGate,
                 existing_id,
@@ -212,7 +213,7 @@ pub async fn memorize(
             return success_json(&MemorizeResponse {
                 claim_id: existing_id.to_string(),
                 // The existing claim's own: a corroboration never writes it.
-                truth_value: existing.truth_value.value(),
+                truth_value: existing.map(|c| c.truth_value.value()),
                 embedded: false,
                 tags,
                 belief: None,
@@ -473,7 +474,7 @@ pub async fn memorize(
 
     success_json(&MemorizeResponse {
         claim_id: claim_uuid.to_string(),
-        truth_value: final_truth,
+        truth_value: Some(final_truth),
         embedded,
         tags,
         belief: ds.as_ref().map(|d| d.belief),
