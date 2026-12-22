@@ -67,6 +67,9 @@ RUN="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 
 q() { PGPASSWORD="$E2E_SU_PW" psql -h "$E2E_SU_HOST" -p "$E2E_SU_PORT" -U "$E2E_SU_USER" -d "$E2E_DB" -tA -c "$1"; }
 
+# shellcheck source=probe-lib.sh
+. "$E2E/probe-lib.sh"
+
 echo "### binary: $BIN"
 LOCKFIFO="$E2E/.oplock.$LABEL"
 rm -f "$LOCKFIFO"; mkfifo "$LOCKFIFO"
@@ -81,13 +84,16 @@ echo "### serialized on advisory lock 918273645"
 "$E2E/set-config.sh" "$CFG" >/dev/null 2>&1
 echo "### $(q "SELECT 'config: ' || CASE WHEN EXISTS(SELECT 1 FROM pg_policy WHERE polname='claims_privacy') THEN 'B (prod-faithful)' ELSE 'A (clean series)' END")"
 
-# An operator agent with its personal group, minted through 105's definer.
+# A REGISTERED human operator with its personal group, minted through 105's
+# definer. Registration (migration 122) comes before any link: without it every
+# arm below would be refused for that reason and not for the one it measures.
 new_operator() {
   local id
   id="$(q "SELECT gen_random_uuid()")"
   q "INSERT INTO agents (id, public_key, agent_type, display_name)
      VALUES ('$id', decode(md5('$id') || md5('$id' || 'x'), 'hex'), 'human', 'e2e-operator-$LABEL')" >/dev/null
   q "SELECT public.epigraph_ensure_personal_group('$id')" >/dev/null
+  e2e_register_human "$id" >/dev/null || echo "FAIL: operator $id was not registered" >&2
   printf '%s' "$id"
 }
 
@@ -118,7 +124,7 @@ agent_of_model() {
   q "SELECT count(*) FROM operator_links l WHERE l.operator_id = '$1'"
 }
 
-verdict() { if [ "$1" = true ]; then echo "   PASS: $2"; else echo "   FAIL: $2"; fi; }
+verdict() { e2e_check "$2" true "$1"; }
 
 # ---------------------------------------------------------------------------
 echo
@@ -210,7 +216,9 @@ OK=false
 if [ -n "$CL4" ] && [ "$AUTH4" = AGENT ] && [ "$OWN4" = OPERATOR-GROUP ] && [ "$BBA4" -ge 1 ]; then OK=true; fi
 verdict "$OK" "authored by the linked agent, owned by the operator's personal group, DS-wired"
 if [ -n "${OPENAI_API_KEY:-}" ]; then
-  [ "$EMB4" = 1 ] && verdict true "embedded" || verdict false "embedded (OPENAI_API_KEY set, but no vector)"
+  e2e_check "embedded (OPENAI_API_KEY set)" 1 "$EMB4"
 else
   echo "   SKIP: embedded (no OPENAI_API_KEY; the embedder fails before the database, README trap 4)"
 fi
+
+e2e_finish

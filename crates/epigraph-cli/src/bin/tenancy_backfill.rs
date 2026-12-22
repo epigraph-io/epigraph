@@ -1271,6 +1271,10 @@ const MET_ENDPOINTS: &[(&str, &str, &str)] = &[
     ("community", "communities", "m"),
     // 405: a group author node carries its ingest's tenancy.
     ("agent", "agents", "g"),
+    // 426: an experiment carries its hypothesis's tenancy, a result its
+    // experiment's.
+    ("experiment", "experiments", "q"),
+    ("experiment_result", "experiment_results", "k"),
 ];
 
 /// The `(group, visibility)` expressions of one [`MET_ENDPOINTS`] join alias,
@@ -1295,10 +1299,11 @@ fn endpoint_tenancy_cols(ty: &str, alias: &str) -> (String, String) {
 }
 
 /// Which of the oracle's later arms a database has, read from the catalog:
-/// 246's `paper` arm, 258's four registry arms and 405's `agent` arm. A type
-/// whose arm is absent is met as `('public', world)`, as that database's
-/// oracle meets it (and, below 246, `papers` has no tenancy columns to read;
-/// below 405, `agents` has no `scope_group_id`).
+/// 246's `paper` arm, 258's four registry arms, 405's `agent` arm and 426's
+/// `experiment` and `experiment_result` arms. A type whose arm is absent is
+/// met as `('public', world)`, as that database's oracle meets it (and, below
+/// 246, `papers` has no tenancy columns to read; below 405, `agents` has no
+/// `scope_group_id`; below 426, neither experiment table has tenancy columns).
 #[derive(Debug, Clone, Copy)]
 struct OracleArms {
     /// 246's `paper` arm ([`paper_endpoints_met`]).
@@ -1308,6 +1313,9 @@ struct OracleArms {
     registries: bool,
     /// 405's `agent` arm ([`agent_endpoints_met`]).
     agents: bool,
+    /// 426's `experiment` and `experiment_result` arms
+    /// ([`experiment_endpoints_met`]).
+    experiments: bool,
 }
 
 impl OracleArms {
@@ -1316,6 +1324,7 @@ impl OracleArms {
             papers: paper_endpoints_met(pool).await?,
             registries: registry_endpoints_met(pool).await?,
             agents: agent_endpoints_met(pool).await?,
+            experiments: experiment_endpoints_met(pool).await?,
         })
     }
 
@@ -1326,6 +1335,8 @@ impl OracleArms {
             self.papers
         } else if ty == "agent" {
             self.agents
+        } else if ty == "experiment" || ty == "experiment_result" {
+            self.experiments
         } else {
             true
         }
@@ -1535,6 +1546,20 @@ async fn agent_endpoints_met(pool: &PgPool) -> anyhow::Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p \
                          WHERE p.oid = to_regprocedure('public.epigraph_node_tenancy(uuid, text)') \
                            AND p.prosrc LIKE '%p_type = ''agent''%')",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether migration 426 is applied: `epigraph_node_tenancy` meets an
+/// `experiment` (and an `experiment_result`) endpoint with its own row. Read
+/// from the catalog (the oracle's body), as [`registry_endpoints_met`]; below
+/// 426 neither table has tenancy columns to read.
+async fn experiment_endpoints_met(pool: &PgPool) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p \
+                         WHERE p.oid = to_regprocedure('public.epigraph_node_tenancy(uuid, text)') \
+                           AND p.prosrc LIKE '%p_type = ''experiment''%')",
     )
     .fetch_one(pool)
     .await?)
@@ -3185,11 +3210,17 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // `epigraph_bypass()` or `epigraph_definer_bypass()` (the owner). Under a
     // non-member owner, or one without INSERT on the table, every write of a
     // record that declares `properties.external` (an import, a supersession
-    // of such a record) is refused 42501: fail CLOSED (loud). Its DELETE
-    // matches no row and raises nothing, so a record deleted under such an
-    // owner leaves its crosswalk rows behind (quiet). They keep the
-    // identity's key in that owner group, so once the owner is corrected a
-    // new import of it is refused 23505 until they are removed.
+    // of such a record) is refused 42501: fail CLOSED (loud). On 423's body
+    // its DELETE matched no row and raised nothing, so a record deleted (or
+    // updated to declare no identity) under such an owner left its crosswalk
+    // rows behind, holding the identity's key in that owner group. Since 429
+    // (backlog 8d65c171) the body refuses 42501 first, naming its owner,
+    // whenever row security applies to the owner and neither bypass helper
+    // admits the session, so the DELETE, the declaration-dropping UPDATE and
+    // every write fail CLOSED (loud). A BYPASSRLS non-member owner is not
+    // refused: row security never hides the rows from it, so it keeps the
+    // crosswalk correct, with more authority than intended (only this entry
+    // reports it).
     ("epigraph_sync_external_identifiers", 423),
     // 424 (backlog 510d3fe3), the attestor's read of the prompt frame stored
     // under a key it names. It reads the FORCEd `agent_prompt_blobs` through
@@ -3199,6 +3230,27 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // every key that already holds a different frame: fail CLOSED (loud), but
     // with a misleading "read it again" reason, which this entry reports.
     ("epigraph_agent_prompt_stored_frame", 424),
+    // 426 (backlog 75d6dd3c), an experiment's stamp from its hypothesis claim
+    // and a result's from its experiment. Their reads of the FORCEd `claims`
+    // and `experiments` are admitted for every writer by
+    // `epigraph_definer_bypass()` (the owner). Under a non-member owner they
+    // are filtered to what the session itself reads, so a row on a parent the
+    // session cannot read is refused 23503 instead of 42501: fail CLOSED
+    // (loud).
+    ("epigraph_experiment_inherit_tenancy", 426),
+    ("epigraph_experiment_result_inherit_tenancy", 426),
+    // 426, the experiments-follow-their-hypothesis and
+    // results-follow-their-experiment re-stamps (AFTER UPDATE of the parent's
+    // pair). Their UPDATEs are admitted by the tables' row policy through
+    // `epigraph_bypass()` (a maintenance session's re-tenant follows under any
+    // owner) or `epigraph_definer_bypass()` (the owner). Under a non-member
+    // owner a re-tenant made from any other session (a maintenance-owned
+    // definer the application calls, for one) matches no row and raises
+    // nothing: fail OPEN (quiet). The narrowed hypothesis's experiments keep
+    // the old pair and stay readable to its old readers; only the operator
+    // CLIs' `tables::RunsFollow` check would notice.
+    ("epigraph_claim_experiments_follow", 426),
+    ("epigraph_experiment_results_follow", 426),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -6951,6 +7003,11 @@ mod definer_register_tests {
         "epigraph_provenance_log_follow",
         // 423: the external-identity crosswalk's sync trigger.
         "epigraph_sync_external_identifiers",
+        // 426: the experiment and result tenancy stamps and their follows.
+        "epigraph_experiment_inherit_tenancy",
+        "epigraph_experiment_result_inherit_tenancy",
+        "epigraph_claim_experiments_follow",
+        "epigraph_experiment_results_follow",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each
@@ -7226,6 +7283,7 @@ mod met_endpoints_tests {
             papers: true,
             registries: true,
             agents: true,
+            experiments: true,
         };
         let sql = endpoint_side_sql("source", "s", all);
         assert!(
@@ -7242,5 +7300,38 @@ mod met_endpoints_tests {
         let sql = endpoint_side_sql("source", "s", below_405);
         assert!(!sql.contains("public.agents"), "{sql}");
         assert!(!sql.contains("scope_group_id"), "{sql}");
+    }
+
+    /// The `experiment` and `experiment_result` arms read each row's own pair,
+    /// and only on a database whose oracle has them (426).
+    #[test]
+    fn the_experiment_arms_read_their_rows_and_only_where_the_oracle_has_them() {
+        let all = OracleArms {
+            papers: true,
+            registries: true,
+            agents: true,
+            experiments: true,
+        };
+        let sql = endpoint_side_sql("target", "t", all);
+        assert!(
+            sql.contains("LEFT JOIN public.experiments tq ON e2.target_type = 'experiment'"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "LEFT JOIN public.experiment_results tk ON e2.target_type = 'experiment_result'"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("tq.owner_group_id") && sql.contains("tk.visibility"),
+            "{sql}"
+        );
+        let below_426 = OracleArms {
+            experiments: false,
+            ..all
+        };
+        let sql = endpoint_side_sql("target", "t", below_426);
+        assert!(!sql.contains("public.experiment"), "{sql}");
     }
 }

@@ -153,4 +153,5 @@ q "SELECT 'claims='||(SELECT count(*) FROM claims)
         ||' mass_functions='||(SELECT count(*) FROM mass_functions)
         ||' labelled='||(SELECT count(*) FROM claims WHERE 'probe-label' = ANY(labels))"
 echo "=== WARN / refusal lines ==="
-grep -iE "42501|row-level|scoped_write|refus" "$E2E/probe.$LABEL.log" | tail -12
+# `|| true`: no such line is the good outcome, and grep's 1 was the exit code.
+grep -iE "42501|row-level|scoped_write|refus" "$E2E/probe.$LABEL.log" | tail -12 || true
