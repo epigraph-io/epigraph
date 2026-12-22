@@ -335,19 +335,25 @@
 
   // ---- lanes per source ----------------------------------------------------
 
-  /** `prev` ({byClaim, sources, tried}) with a lane-sources answer to `asked` added. */
+  /**
+   * `prev` ({byClaim, sources, tried}) with a lane-sources answer to `asked`
+   * added. An answer that `stopped` early did not get to every claim, so only
+   * the claims it names count as tried.
+   */
   function mergeLaneSources(prev, body, asked) {
     const out = {
       byClaim: new Map(prev ? prev.byClaim : []),
       sources: new Map(prev ? prev.sources : []),
       tried: new Set(prev ? prev.tried : []),
     };
-    for (const id of asked || []) out.tried.add(id);
+    if (!body || body.stopped !== true) for (const id of asked || []) out.tried.add(id);
     for (const s of (body && body.sources) || []) {
       if (s && uuid(s.id) && ['paper', 'person', 'agent'].includes(s.kind) && s.key === s.kind + ':' + s.id) out.sources.set(s.key, s);
     }
     for (const c of (body && body.claims) || []) {
-      if (c && uuid(c.id) && out.sources.has(c.source)) out.byClaim.set(c.id, c.source);
+      if (!c || !uuid(c.id)) continue;
+      out.tried.add(c.id);
+      if (out.sources.has(c.source)) out.byClaim.set(c.id, c.source);
     }
     return out;
   }

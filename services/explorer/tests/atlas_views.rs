@@ -594,6 +594,10 @@ async fn lane_sources_name_the_creating_document_then_the_person_then_the_agent(
     );
     assert_eq!(v["unavailable"], json!([OFF]));
     assert_eq!(
+        v["stopped"], false,
+        "a claim the viewer cannot read is not a stop"
+    );
+    assert_eq!(
         v["sources"],
         json!([
             {"key": format!("agent:{AGENT}"), "kind": "agent", "id": AGENT, "name": "ingest bot",
@@ -647,6 +651,7 @@ async fn lane_sources_stop_at_the_first_overload_and_never_guess() {
         v["unavailable"],
         json!([ids[0], ids[1], ids[4], ids[6], ids[7], ids[8]])
     );
+    assert_eq!(v["stopped"], true, "the page must stop asking too");
     for late in &ids[6..] {
         assert!(
             requests(&app, &format!("{CLAIMS}/{late}")).await.is_empty(),
@@ -677,5 +682,7 @@ async fn lane_sources_take_one_to_twenty_five_ids() {
         .get_as(&format!("{LANES}?ids={}", many[..25].join(",")), &sid)
         .await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.body);
-    assert_eq!(res.json()["unavailable"].as_array().unwrap().len(), 25);
+    let v = res.json();
+    assert_eq!(v["unavailable"].as_array().unwrap().len(), 25);
+    assert_eq!(v["stopped"], false, "25 unreadable claims are not a stop");
 }

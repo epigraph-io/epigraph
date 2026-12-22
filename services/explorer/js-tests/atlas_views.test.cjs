@@ -235,6 +235,14 @@ test('lanes per source: most claims first, unknown sources apart, arcs across la
   assert.deepEqual(V.sourceLanes(claims, null).lanes.map((l) => [l.key, l.count]), [['unknown', 4]], 'nothing is guessed before the answer');
 });
 
+test('an answer that stopped early leaves the claims it did not name to ask', () => {
+  const claims = [1, 2, 3].map((n) => claim(n, '2026-01-0' + n + 'T00:00:00Z'));
+  const body = { claims: [{ id: id(1), source: 'agent:' + id(20) }], sources: [src('agent', 20, 'A')], unavailable: [id(2), id(3)] };
+  const asked = [id(1), id(2), id(3)];
+  assert.deepEqual(V.laneIdsToAsk(claims, V.mergeLaneSources(null, Object.assign({ stopped: true }, body), asked)), [id(2), id(3)]);
+  assert.deepEqual(V.laneIdsToAsk(claims, V.mergeLaneSources(null, Object.assign({ stopped: false }, body), asked)), []);
+});
+
 test('lanes past the cap share one lane, and no claim is dropped', () => {
   const n = V.MAX_LANES + 3;
   const claims = [];

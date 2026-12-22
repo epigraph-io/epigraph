@@ -2965,11 +2965,15 @@
           if (!ids.length || tl.lanes !== 'source') break;
           const body = await getJSON(VIEWS.laneSourcesUrl(cfg.laneSources, ids), signal);
           tl.sources = VIEWS.mergeLaneSources(tl.sources, body, ids);
-          draw();
+          if (body.stopped === true) {
+            trouble = 'The lookup stopped early, so not every source was asked for. Try again in a moment.';
+            break;
+          }
           if (!(body.claims || []).length) {
             trouble = 'Some sources could not be looked up.';
             break;
           }
+          draw();
         }
       } catch (e) {
         if (isAbort(e)) return;

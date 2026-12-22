@@ -21,7 +21,9 @@
 //! - `unavailable` lists every id without an answer. It is one list for "not
 //!   readable", "absent", "failed" and "not reached", so it tells none of
 //!   them apart. The first refusal or failure that is not about its own claim
-//!   (a 429, a 5xx, a timeout) stops the reads.
+//!   (a 429, a 5xx, a timeout) starts no more reads and sets `stopped`, so the
+//!   page stops asking too. A 403 or 404 never sets it: that would tell a
+//!   hidden claim from a claim without a source.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -85,6 +87,8 @@ struct LaneBody {
     claims: Vec<LaneClaim>,
     sources: Vec<LaneSource>,
     unavailable: Vec<Uuid>,
+    /// The reads ended early: overload, a failure or the route budget.
+    stopped: bool,
 }
 
 /// Comma-separated UUIDs, each kept once: 1 to [`LANE_IDS_CAP`] of them.
@@ -158,7 +162,8 @@ async fn lane_sources(
     let mut sources: BTreeMap<String, LaneSource> = BTreeMap::new();
     let mut stop = false;
     for chunk in ids.chunks(LANE_READS_AT_ONCE) {
-        if stop || tokio::time::Instant::now() >= deadline {
+        stop = stop || tokio::time::Instant::now() >= deadline;
+        if stop {
             break;
         }
         let reads = futures::future::join_all(
@@ -195,5 +200,6 @@ async fn lane_sources(
         unavailable: ids.into_iter().filter(|i| !answered.contains(i)).collect(),
         claims,
         sources: sources.into_values().collect(),
+        stopped: stop,
     })
 }
