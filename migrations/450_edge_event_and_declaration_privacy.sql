@@ -28,7 +28,7 @@
 -- an unfiltered page, on a database without it.
 --
 -- ===================================================================
--- 2. THE DECLARATION (sections B to D)
+-- 2. THE DECLARATION (sections B to E)
 -- ===================================================================
 --
 -- 260 records an edge's declared tenancy only when BOTH endpoints are public.
@@ -70,6 +70,13 @@
 --    re-bind (318) moves the tuple and the declaration together; who may
 --    change a declaration at all is `edges_owner_immutable`'s (260). A
 --    re-meet, a re-point and a narrowing all pass.
+-- d. NEW restrictive INSERT policy `edges_declared_by_a_writer`: a declared
+--    owner must be a group the writer can write (`epigraph_writable_groups()`,
+--    077's write set). 077 asks that of the STORED owner alone, and the two
+--    differ when an endpoint is private. INSERT only: no later write of an
+--    application session changes a recorded declaration (260's trigger keeps
+--    OLD's on a re-point, `edges_owner_immutable` refuses the rest, `TEN01`),
+--    and the owner a re-meet stores is the declared one or an endpoint's.
 --
 -- An edge nobody declared has a NULL record, meets neither rule and follows
 -- its endpoints exactly as before, in both directions.
@@ -257,6 +264,20 @@ CREATE TRIGGER edges_tenancy_declared_guard
     BEFORE UPDATE ON public.edges
     FOR EACH ROW
     WHEN (NEW.declared_owner_group_id IS NOT NULL
+-- ===================================================================
+-- E. A DECLARED OWNER IS A GROUP THE WRITER CAN WRITE
+-- ===================================================================
+-- Checked after the BEFORE triggers, so on the captured declaration. The
+-- co-owner is not asked about: naming a second group only narrows the edge
+-- (077's rule for a stored co-owner, unchanged).
+DROP POLICY IF EXISTS edges_declared_by_a_writer ON public.edges;
+CREATE POLICY edges_declared_by_a_writer ON public.edges AS RESTRICTIVE FOR INSERT TO PUBLIC
+    WITH CHECK (
+        (SELECT public.epigraph_bypass())
+        OR (SELECT public.epigraph_definer_bypass())
+        OR declared_owner_group_id IS NULL
+        OR declared_owner_group_id = ANY ((SELECT public.epigraph_writable_groups())::uuid[]));
+
           AND (OLD.visibility, OLD.owner_group_id, OLD.co_owner_group_id,
                OLD.declared_owner_group_id, OLD.declared_co_owner_group_id)
               IS DISTINCT FROM

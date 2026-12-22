@@ -298,6 +298,136 @@ async fn declaring_to_ones_own_group_does_not_admit_a_foreign_endpoint(pool: PgP
     assert_eq!(code, "42501");
 }
 
+/// `agent` joins `group` with `role`.
+async fn join(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+/// Run one statement on `edge` (`$1`) and `arg` (`$2`) as `agent`, on the
+/// application role; the rows it changed.
+async fn app_exec(
+    pool: &PgPool,
+    agent: Uuid,
+    sql: &str,
+    edge: Uuid,
+    arg: Uuid,
+) -> Result<u64, sqlx::Error> {
+    let p = pool.clone();
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        stamp(&mut conn, &p, agent).await;
+        let r = sqlx::query(sql)
+            .bind(edge)
+            .bind(arg)
+            .execute(&mut *conn)
+            .await
+            .map(|d| d.rows_affected());
+        (conn, r)
+    })
+    .await
+}
+
+/// A declared owner must be a group the writer can write, on a private
+/// endpoint as between public ones; reading the group is not enough. A writer
+/// of both groups declares, and still owns the edge once its endpoint is
+/// public.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_owner_is_a_group_the_writer_can_write(pool: PgPool) {
+    let w = world(&pool).await;
+    let p2 = fixture::seed_public_claim(&pool, w.a, "another public end").await;
+    let c = fixture::seed_group_claim(&pool, w.a, w.g, "private to G").await;
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM edges")
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+    };
+    let before = count().await;
+    for role in [None, Some("reader")] {
+        if let Some(role) = role {
+            join(&pool, w.h, w.a, role).await;
+        }
+        for (ends, co) in [((c, w.p), None), ((c, w.p), Some(w.g)), ((w.p, p2), None)] {
+            let (code, msg) = refusal(declare_as(&pool, w.a, ends, w.h, co).await);
+            assert_eq!(code, "42501", "{role:?} {co:?}: {msg}");
+            assert!(msg.contains("row-level security"), "{role:?} {co:?}: {msg}");
+        }
+    }
+    assert_eq!(count().await, before, "nothing was written");
+
+    // The writer's own group, naming another as the co-owner, is its own.
+    let own = declare_as(&pool, w.a, (c, w.p), w.g, Some(w.h))
+        .await
+        .expect("a declaration to the writer's own group");
+    assert_eq!(declaration(&pool, own).await, (Some(w.g), Some(w.h)));
+
+    let (both, _) = fixture::seed_agent_with_group(&pool, "agent-both").await;
+    join(&pool, w.g, both, "writer").await;
+    join(&pool, w.h, both, "writer").await;
+    let edge = declare_as(&pool, both, (c, p2), w.h, None)
+        .await
+        .expect("a writer of both groups declares");
+    assert_eq!(tuple(&pool, edge).await, t(w.g, "group", Some(w.h)));
+    publicize(&pool, w.a, c).await;
+    assert_eq!(tuple(&pool, edge).await, t(w.h, "group", None));
+    let retired = app_exec(
+        &pool,
+        both,
+        "UPDATE edges SET valid_to = now() WHERE id = $1 AND $2::uuid IS NOT NULL",
+        edge,
+        edge,
+    )
+    .await
+    .expect("retire");
+    assert_eq!(retired, 1, "its writer can still retire it");
+}
+
+/// No UPDATE of an application session reaches what the INSERT is refused: an
+/// owner or a declaration named outright is refused, with or without a
+/// re-point, and a plain re-point keeps the declaration.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_update_cannot_declare_to_another_group(pool: PgPool) {
+    let w = world(&pool).await;
+    let p2 = fixture::seed_public_claim(&pool, w.a, "another public end").await;
+    let c = fixture::seed_group_claim(&pool, w.a, w.g, "private to G").await;
+    let declared = declare_as(&pool, w.a, (c, w.p), w.g, None)
+        .await
+        .expect("declare");
+    let derived = fixture::seed_edge(&pool, c, p2).await;
+    for (edge, record) in [(declared, (Some(w.g), None)), (derived, (None, None))] {
+        for sql in [
+            "UPDATE edges SET owner_group_id = $2 WHERE id = $1",
+            "UPDATE edges SET co_owner_group_id = $2 WHERE id = $1",
+            "UPDATE edges SET declared_owner_group_id = $2 WHERE id = $1",
+            "UPDATE edges SET declared_owner_group_id = $2, owner_group_id = $2 WHERE id = $1",
+            "UPDATE edges SET declared_owner_group_id = $2, source_id = target_id, \
+                    target_id = source_id WHERE id = $1",
+        ] {
+            let (code, msg) = refusal(app_exec(&pool, w.a, sql, edge, w.h).await);
+            assert_eq!(code, "42501", "{sql}: {msg}");
+            assert!(msg.starts_with("TEN01: "), "{sql}: {msg}");
+        }
+        assert_eq!(declaration(&pool, edge).await, record);
+        assert_eq!(tuple(&pool, edge).await, t(w.g, "group", None));
+    }
+    let p3 = fixture::seed_public_claim(&pool, w.a, "a third public end").await;
+    let sql = "UPDATE edges SET source_id = $2 WHERE id = $1";
+    let n = app_exec(&pool, w.a, sql, declared, p3)
+        .await
+        .expect("a plain re-point");
+    assert_eq!(n, 1);
+    assert_eq!(declaration(&pool, declared).await, (Some(w.g), None));
+    assert_eq!(tuple(&pool, declared).await, t(w.g, "group", None));
+}
+
 /// Two owners are what a row can name. A declaration that needs three is
 /// refused rather than stored more visible than it was declared.
 #[sqlx::test(migrations = "../../migrations")]
@@ -501,8 +631,8 @@ fn repo_file(path: &str) -> String {
     .unwrap_or_else(|e| panic!("read {path}: {e}"))
 }
 
-/// The md5 of 260's body, the triggers and the functions 450 touches.
-async fn objects(pool: &PgPool) -> (String, Vec<String>, Vec<String>) {
+/// The md5 of 260's body, and the triggers, functions and policies of 450.
+async fn objects(pool: &PgPool) -> (String, Vec<String>, Vec<String>, Vec<String>) {
     let md5 = sqlx::query_scalar(
         "SELECT md5(prosrc) || ' ' || pg_get_userbyid(proowner) || ' ' \
                 || has_function_privilege('public', oid, 'EXECUTE') \
@@ -525,7 +655,14 @@ async fn objects(pool: &PgPool) -> (String, Vec<String>, Vec<String>) {
     .fetch_all(pool)
     .await
     .expect("functions");
-    (md5, triggers, functions)
+    let policies: Vec<String> = sqlx::query_scalar(
+        "SELECT policyname::text FROM pg_policies \
+          WHERE schemaname = 'public' AND tablename = 'edges' ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("policies");
+    (md5, triggers, functions, policies)
 }
 
 /// `docs/runbooks/450-undo.sql` puts 260's body back and drops what 450 added,
@@ -541,7 +678,7 @@ async fn the_450_undo_restores_260s_record_and_450_re_applies(pool: PgPool) {
     let undo = repo_file("docs/runbooks/450-undo.sql");
     for _ in 0..2 {
         sqlx::raw_sql(&undo).execute(&pool).await.expect("the undo");
-        let (md5, triggers, functions) = objects(&pool).await;
+        let (md5, triggers, functions, policies) = objects(&pool).await;
         assert!(
             md5.starts_with("8310ef58797fcf7412743ba9aa61fb0b epigraph_maintenance f"),
             "260's body, owner and ACL: {md5}"
@@ -565,3 +702,5 @@ async fn the_450_undo_restores_260s_record_and_450_re_applies(pool: PgPool) {
     tx.commit().await.expect("commit");
     assert_eq!(objects(&pool).await, at_450);
 }
+        let gone: Vec<_> = at_450.3.iter().filter(|x| !policies.contains(x)).collect();
+        assert_eq!(gone, ["edges_declared_by_a_writer"]);

@@ -8,6 +8,7 @@
 -- error (42883) on a database without it.
 --
 -- WHAT IT DOES:
+--   * drops the policy `edges_declared_by_a_writer`;
 --   * drops the triggers `edges_declaration_capture` and
 --     `edges_tenancy_declared_guard` and their functions (TEN08 with them);
 --   * puts 260's `epigraph_edges_record_declaration()` body back (TEN07 goes);
@@ -42,6 +43,7 @@ BEGIN
     END IF;
 END $$;
 
+DROP POLICY IF EXISTS edges_declared_by_a_writer ON public.edges;
 DROP TRIGGER IF EXISTS edges_tenancy_declared_guard ON public.edges;
 DROP FUNCTION IF EXISTS public.epigraph_edges_declared_guard();
 DROP TRIGGER IF EXISTS edges_declaration_capture ON public.edges;
