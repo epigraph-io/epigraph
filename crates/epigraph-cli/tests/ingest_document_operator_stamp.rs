@@ -27,8 +27,10 @@
 //! * the stamp narrows nothing: a signer that writes NO group still ingests
 //!   into its own personal group, and one that reaches a team only through its
 //!   human still ingests into that team;
-//! * the recorded writer of the ingest's edges is the signer's home group, and
-//!   its claims are credited to the signer.
+//! * the recorded writer of the ingest's edges is the signer's home group, which
+//!   also owns its public claim-to-claim edges (the world does when no principal
+//!   is stamped), and its claims are credited to the signer;
+//! * the belief half, a second transaction, carries the same principal.
 
 mod viewer_fixture;
 
@@ -267,17 +269,32 @@ async fn assert_withheld(pool: &PgPool, login: Login, claim: Uuid, run: &Run) {
     );
 }
 
-/// `(relationship, source_type, writer_group_id)` of every edge ending on
-/// `claim`.
-async fn edges_onto(pool: &PgPool, claim: Uuid) -> Vec<(String, String, Option<Uuid>)> {
+/// `(relationship, source_type, writer_group_id, owner_group_id)` of an edge.
+type EdgeRow = (String, String, Option<Uuid>, Uuid);
+
+/// Every edge ending on `claim`.
+async fn edges_onto(pool: &PgPool, claim: Uuid) -> Vec<EdgeRow> {
     sqlx::query_as(
-        "SELECT relationship::text, source_type::text, writer_group_id FROM edges \
+        "SELECT relationship::text, source_type::text, writer_group_id, owner_group_id FROM edges \
           WHERE target_id = $1 AND target_type = 'claim' ORDER BY 1, 2",
     )
     .bind(claim)
     .fetch_all(pool)
     .await
     .expect("edges onto the claim")
+}
+
+/// The one owner of the `source -relationship->` edges in `edges`; at least one
+/// must exist.
+fn edge_owner(edges: &[EdgeRow], source: &str, relationship: &str) -> Uuid {
+    let mut owners: Vec<Uuid> = edges
+        .iter()
+        .filter(|(r, s, _, _)| r == relationship && s == source)
+        .map(|e| e.3)
+        .collect();
+    owners.dedup();
+    assert_eq!(owners.len(), 1, "{source} -{relationship}->: {edges:?}");
+    owners[0]
 }
 
 /// The signer writes the team; a colleague wrote the claim.
@@ -295,16 +312,20 @@ async fn labels_merge_onto_a_claim_the_signer_controls(pool: PgPool, login: Logi
     // signer's home group as its writer, and the claim keeps its author.
     let edges = edges_onto(&pool, claim).await;
     assert!(
-        edges.iter().any(|(r, _, _)| r == "asserts"),
+        edges.iter().any(|(r, _, _, _)| r == "asserts"),
         "{login:?}: {edges:?}"
     );
-    for (relationship, source, writer) in &edges {
+    for (relationship, source, writer, _) in &edges {
         assert_eq!(
             *writer,
             Some(s.home),
             "{login:?}: {source} -{relationship}-> claim records the operator as writer: {edges:?}"
         );
     }
+    // D8 (migrations 120, 413): a public claim-to-claim edge is its writer's; a
+    // structural one stays the world's.
+    assert_eq!(edge_owner(&edges, "claim", "decomposes_to"), s.home);
+    assert_eq!(edge_owner(&edges, "paper", "asserts"), Uuid::nil());
     let author: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
         .bind(claim)
         .fetch_one(&pool)
@@ -366,7 +387,7 @@ async fn labels_are_withheld_from_a_claim_the_signer_does_not_control(pool: PgPo
     let edges = edges_onto(&pool, claim).await;
     for (want, source) in [("asserts", "paper"), ("decomposes_to", "claim")] {
         assert!(
-            edges.iter().any(|(r, st, _)| r == want && st == source),
+            edges.iter().any(|(r, st, _, _)| r == want && st == source),
             "{login:?}: the {source} -{want}-> edge still lands on the claim: {edges:?}"
         );
     }
@@ -417,14 +438,19 @@ async fn an_unresolved_principal_withholds_the_labels_and_says_so(pool: PgPool) 
     let edges = edges_onto(&pool, claim).await;
     assert!(!edges.is_empty(), "the ingest still landed");
     assert!(
-        edges.iter().all(|(_, _, writer)| writer.is_none()),
+        edges.iter().all(|(_, _, writer, _)| writer.is_none()),
         "no writer is invented for an unresolved principal: {edges:?}"
     );
+    assert_eq!(edge_owner(&edges, "claim", "decomposes_to"), Uuid::nil());
 }
 
 /// A signer whose only membership is `reader` of its own personal group
 /// writes NO group, so a row check would refuse every row of this ingest. The
 /// privileged ingest writes them, credited to the signer, as it did unstamped.
+///
+/// Also reads the principal the BELIEF half (its own transaction) writes under,
+/// through a probe trigger on the rows it writes: on this login no stored row
+/// shows it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_signer_that_writes_no_group_still_ingests(pool: PgPool) {
     let s = signer(&pool).await;
@@ -433,6 +459,18 @@ async fn a_signer_that_writes_no_group_still_ingests(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("demote the signer in its own group");
+    for ddl in [
+        "CREATE TABLE public.stamp_probe (principal text)",
+        "CREATE FUNCTION public.stamp_probe_record() RETURNS trigger LANGUAGE plpgsql \
+         SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN \
+         INSERT INTO public.stamp_probe \
+         VALUES (COALESCE(current_setting('epigraph.principal_id', true), '')); \
+         RETURN NEW; END $$",
+        "CREATE TRIGGER stamp_probe AFTER INSERT ON public.mass_functions \
+         FOR EACH ROW EXECUTE FUNCTION public.stamp_probe_record()",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.expect("probe");
+    }
 
     let run = ingest(
         &pool,
@@ -450,6 +488,16 @@ async fn a_signer_that_writes_no_group_still_ingests(pool: PgPool) {
     assert!(
         rows.iter().all(|r| *r == (s.agent, s.home)),
         "credited to the signer, owned by its home group: {rows:?}"
+    );
+    let principals: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT principal FROM public.stamp_probe")
+            .fetch_all(&pool)
+            .await
+            .expect("probe rows");
+    assert_eq!(
+        principals,
+        vec![s.agent.to_string()],
+        "every belief row is written under the signer's principal"
     );
     assert_eq!(run.json["claims_missing_bba"], 0, "{}", run.json);
 }
