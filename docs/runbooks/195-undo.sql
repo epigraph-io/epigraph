@@ -1,3 +1,7 @@
+-- IF MIGRATION 444 IS APPLIED, run docs/runbooks/444-undo.sql FIRST: 444 re-states
+-- bodies this file restores or drops, over columns it renamed, and its undo refuses
+-- to run once they have changed.
+--
 -- ===================================================================
 -- 195-undo.sql: take migration 195 (a detach is sticky per identity and
 -- cuts off the lineage below it; a revert always restricts) back out, in ONE

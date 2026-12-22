@@ -1,3 +1,7 @@
+-- IF MIGRATION 444 IS APPLIED, run docs/runbooks/444-undo.sql FIRST: 444 re-states
+-- bodies this file restores or drops, over columns it renamed, and its undo refuses
+-- to run once they have changed.
+--
 -- ===================================================================
 -- 180-undo.sql: take migration 180 (legacy fleet parents accepted by AID03,
 -- and the after-the-fact succession record) back out, in ONE transaction, on

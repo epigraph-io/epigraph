@@ -1,3 +1,7 @@
+-- IF MIGRATION 444 IS APPLIED, run docs/runbooks/444-undo.sql FIRST: 444 re-states
+-- bodies this file restores or drops, over columns it renamed, and its undo refuses
+-- to run once they have changed.
+--
 -- ===================================================================
 -- 249-undo.sql: take migration 249 (the role-attached derivation answers a
 -- past instant from what was recorded by then) back out, in ONE transaction,

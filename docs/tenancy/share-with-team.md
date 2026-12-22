@@ -304,11 +304,12 @@ with the last of its claims, see its row below) and `harvester_enriched_concepts
 | `provenance_log`, `factors`, `bp_messages`, `trace_parents`, `source_artifacts`, `experiment_results`, `analyses`, `gap_analyses` | various | not reached by any share unit; listed so that the ratchet's "no columns" set is explicit |
 | `harvester_enriched_concepts` | none (no foreign key in or out) | tenanted since migration 347 (root posture: declared at write, row security as `harvester_fragments`), but not reached by any share unit: no claim, fragment or source names a concept, so a share moves none |
 
-### 2.6 Control plane: never shared (21 tables with RLS, plus credentials)
+### 2.6 Control plane: never shared (22 tables with RLS, plus credentials)
 
-The 21 tables with RLS:
+The 22 tables with RLS:
 * `groups`, `group_memberships`, `group_key_epochs`, `group_role_bindings`
-* `agents`, `agent_prompt_blobs`, `agent_prompt_snapshots`, `agent_succession`
+* `agents`, `agent_prompt_blobs`, `agent_prompt_snapshots`, `agent_prompt_snapshot_parts`,
+  `agent_succession`
 * `operator_links`, `instance_admins`, `platform_roles`, `role_assignments`, `role_agents`
 * `person_authenticators`, `passkey_enrollments`
 * `elevation_tickets`, `elevation_sessions`, `elevated_access`, `pending_admin_acts`

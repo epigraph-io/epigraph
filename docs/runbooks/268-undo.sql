@@ -1,3 +1,7 @@
+-- IF MIGRATION 444 IS APPLIED, run docs/runbooks/444-undo.sql FIRST: 444 re-states
+-- bodies this file restores or drops, over columns it renamed, and its undo refuses
+-- to run once they have changed.
+--
 -- Undo migration 268 (agent_prompt_history_meta): drop the content-free,
 -- paged prompt-history definer.
 --

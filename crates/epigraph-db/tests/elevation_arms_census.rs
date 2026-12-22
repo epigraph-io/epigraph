@@ -156,6 +156,12 @@ const EXCLUDED: &[(&str, &str)] = &[
          read only through the prompt-history definer, which has its own admin arm",
     ),
     (
+        "agent_prompt_snapshot_parts",
+        "the parts of an agent prompt snapshot (444): written only by the attestor's \
+         registration definer, read only through the prompt-history definers, which have their \
+         own admin arm",
+    ),
+    (
         "agent_succession",
         "agent lineage (161): written only by the attestor's registration definer, read \
          only through the prompt-history definer, which has its own admin arm",
