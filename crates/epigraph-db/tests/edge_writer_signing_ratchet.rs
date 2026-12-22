@@ -797,6 +797,14 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // The AUTHORED edge of a resolution claim (backlog 915dc064), on the act's
+    // transaction; signed with the front end's key at INSERT.
+    site(
+        "crates/epigraph-service/src/resolutions.rs",
+        "write_claim",
+        1,
+        Signed,
+    ),
     // The claim write path's best-effort verb-edge emit, moved from the MCP
     // server's `claim_helper.rs` with backlog 371bd58a.
     site(

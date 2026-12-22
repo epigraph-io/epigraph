@@ -184,7 +184,9 @@ DECLARE t text;
           -- ---- experiments and their results (426) -----------------------
           -- FORCEd by 426 with their tenancy columns, same precedent and reason.
           'experiments',
-          'experiment_results'];
+          'experiment_results',
+          -- Migration 453 (backlog 915dc064).
+          'claim_resolutions'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

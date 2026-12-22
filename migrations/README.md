@@ -7399,6 +7399,25 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **453**: `resolutions_are_claims` (backlog 915dc064; design `docs/architecture/resolutions-are-claims.md`).
+  Accepting or rejecting a challenge, or resolving a conflict, writes a resolution CLAIM and one row
+  of the new append-only `claim_resolutions` that says what it settled; resolving again writes a
+  second claim and one pending challenge on the resolution in force, instead of overwriting. The
+  application writes the claim and the challenge; the row is written only by the definer
+  `epigraph_resolution_record`, after `epigraph_resolution_begin` (who may, and where the claim
+  belongs; it holds one advisory lock to the end of the transaction). Which resolution stands is one
+  function, `epigraph_resolution_in_force`. `claim_resolutions` carries its claim's tenancy under
+  FORCE, plus a RESTRICTIVE read policy: every claim the row names must be readable. Two AFTER UPDATE
+  triggers on `claims` move a resolution with the claims it names when they narrow or change owner,
+  and refuse to make it wider (`RSV06`). Refusals `RSV01`-`RSV07`; the authority refusals keep
+  `CR01`-`CR06`. 168's `epigraph_resolve_challenge` and 170's guard are unchanged, and stay the only
+  writers of the resolution columns. No belief input is written for a settled claim, and **no
+  backfill**: a challenge settled before has no resolution claim until it is resolved again, and that
+  row keeps the old answer in `prior_decision`. Pinned by
+  `epigraph-service/tests/resolutions_are_claims.rs` on the application role (concurrent opposite
+  resolutions included). Undo: `docs/runbooks/453-undo.sql`, binary first. **Deploy order: BEFORE the
+  binary**, which calls the new definers and answers 42883 without them; an older binary keeps working
+  on it. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

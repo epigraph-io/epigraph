@@ -1998,6 +1998,22 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // and its UPDATE by 077's WITH CHECK (the outsider's row is not the
     // owner's), so every resolution is refused "not found" or 42501 (loud).
     ("epigraph_resolve_challenge", 168),
+    // 453 (backlog 915dc064): the resolution claims. Under a non-member owner
+    // `_begin` finds no hidden earlier resolution and `_record`'s INSERT is
+    // refused by the table's WITH CHECK, so every resolution errors with
+    // nothing written (loud); `_status` reads public resolutions only; and the
+    // two trigger bodies miss a private resolution, so a claim that narrows
+    // would leave a resolution of it public (silent, the reason to check).
+    ("epigraph_resolution_home", 453),
+    ("epigraph_resolution_in_force", 453),
+    ("epigraph_resolution_challenge_state", 453),
+    ("epigraph_resolution_status", 453),
+    ("epigraph_resolution_begin", 453),
+    ("epigraph_resolution_project", 453),
+    ("epigraph_resolution_record", 453),
+    ("epigraph_resolution_tenancy", 453),
+    ("epigraph_claim_resolutions_follow", 453),
+    ("epigraph_claim_resolution_width_guard", 453),
     // 184 (ruling R-79), the audited BBA retraction. Fails CLOSED under a
     // non-member owner: its `security_events` audit INSERT and its UPDATE of
     // another group's row are refused by the tenancy policies, and the retract
@@ -4542,6 +4558,59 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_resolve_challenge",
         "public.epigraph_resolve_challenge(uuid, text, jsonb)",
         true,
+    ),
+    // 453: resolving calls `_begin` and `_record`, and every reader of a
+    // resolution calls `_status`, on the request DSN; the rest run only inside
+    // them or a trigger.
+    (
+        "epigraph_resolution_home",
+        "public.epigraph_resolution_home(uuid, uuid, uuid)",
+        false,
+    ),
+    (
+        "epigraph_resolution_in_force",
+        "public.epigraph_resolution_in_force(text)",
+        false,
+    ),
+    (
+        "epigraph_resolution_challenge_state",
+        "public.epigraph_resolution_challenge_state(uuid)",
+        false,
+    ),
+    (
+        "epigraph_resolution_status",
+        "public.epigraph_resolution_status(uuid)",
+        true,
+    ),
+    (
+        "epigraph_resolution_begin",
+        "public.epigraph_resolution_begin(uuid, uuid, uuid, uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_resolution_project",
+        "public.epigraph_resolution_project(uuid)",
+        false,
+    ),
+    (
+        "epigraph_resolution_record",
+        "public.epigraph_resolution_record(uuid, uuid, uuid, uuid, uuid, text, uuid, jsonb)",
+        true,
+    ),
+    (
+        "epigraph_resolution_tenancy",
+        "public.epigraph_resolution_tenancy(uuid)",
+        false,
+    ),
+    (
+        "epigraph_claim_resolutions_follow",
+        "public.epigraph_claim_resolutions_follow()",
+        false,
+    ),
+    (
+        "epigraph_claim_resolution_width_guard",
+        "public.epigraph_claim_resolution_width_guard()",
+        false,
     ),
     // 184: `retract_bba` / `unretract_bba` call them on the request DSN; each
     // decides the caller's own authority over the BBA.
