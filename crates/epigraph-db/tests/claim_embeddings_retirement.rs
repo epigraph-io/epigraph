@@ -362,7 +362,12 @@ fn small_vector() -> String {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_retirement_that_waited_for_a_vector_store_deletes_that_vector(pool: PgPool) {
     let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "emb-race").await;
-    for case in ["deprecate_claim", "supersede"] {
+    for case in [
+        "deprecate_claim",
+        "deprecate_claim_if_current",
+        "retire_for_workflow_deprecation",
+        "supersede",
+    ] {
         let claim = viewer_fixture::seed_group_claim(&pool, agent, group, case).await;
         let mut store = pool.begin().await.expect("begin");
         assert!(ClaimVectorRepository::store_if_missing(
@@ -377,10 +382,21 @@ async fn a_retirement_that_waited_for_a_vector_store_deletes_that_vector(pool: P
             let pool = pool.clone();
             async move {
                 let id = ClaimId::from_uuid(claim);
-                if case == "deprecate_claim" {
-                    ClaimRepository::deprecate_claim(&pool, id).await.map(drop)
-                } else {
-                    ClaimRepository::supersede(
+                match case {
+                    "deprecate_claim" => {
+                        ClaimRepository::deprecate_claim(&pool, id).await.map(drop)
+                    }
+                    "deprecate_claim_if_current" => {
+                        ClaimRepository::deprecate_claim_if_current(&pool, id)
+                            .await
+                            .map(drop)
+                    }
+                    "retire_for_workflow_deprecation" => {
+                        ClaimRepository::retire_for_workflow_deprecation(&pool, id)
+                            .await
+                            .map(drop)
+                    }
+                    _ => ClaimRepository::supersede(
                         &pool,
                         id,
                         "the successor",
@@ -389,7 +405,7 @@ async fn a_retirement_that_waited_for_a_vector_store_deletes_that_vector(pool: P
                         SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
                     )
                     .await
-                    .map(drop)
+                    .map(drop),
                 }
             }
         });

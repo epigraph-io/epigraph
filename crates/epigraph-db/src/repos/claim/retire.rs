@@ -709,11 +709,11 @@ impl ClaimRepository {
     /// # Errors
     /// Returns `DbError` if the statement fails, including a `42501` refusal
     /// by `claims_tenancy`'s `WITH CHECK` on a session that may not write it.
-    pub async fn deprecate_claim_if_current<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn deprecate_claim_if_current<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
         id: ClaimId,
     ) -> Result<u64, DbError> {
-        Self::deprecate_claim_if_current_by(executor, id, None).await
+        Self::deprecate_claim_if_current_by(conn, id, None).await
     }
 
     /// [`Self::deprecate_claim_if_current`] naming the agent the retirement
@@ -724,12 +724,20 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// As [`Self::deprecate_claim_if_current`].
-    pub async fn deprecate_claim_if_current_by<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn deprecate_claim_if_current_by<
+        'c,
+        A: sqlx::Acquire<'c, Database = sqlx::Postgres>,
+    >(
+        conn: A,
         id: ClaimId,
         actor: Option<Uuid>,
     ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
+        let mut tx = conn.begin().await?;
+        sqlx::query(LOCK_CLAIM_TO_RETIRE)
+            .bind(uuid)
+            .execute(&mut *tx)
+            .await?;
         let sql = format!(
             "{drop_space_vectors}\
              UPDATE claims \
@@ -743,8 +751,9 @@ impl ClaimRepository {
             .bind(uuid)
             .bind(RETIRED_KIND_WITHDRAWAL)
             .bind(actor)
-            .execute(executor)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 
@@ -762,11 +771,19 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// As [`Self::deprecate_claim_if_current`].
-    pub async fn retire_for_workflow_deprecation<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn retire_for_workflow_deprecation<
+        'c,
+        A: sqlx::Acquire<'c, Database = sqlx::Postgres>,
+    >(
+        conn: A,
         id: ClaimId,
     ) -> Result<u64, DbError> {
         let uuid: Uuid = id.into();
+        let mut tx = conn.begin().await?;
+        sqlx::query(LOCK_CLAIM_TO_RETIRE)
+            .bind(uuid)
+            .execute(&mut *tx)
+            .await?;
         let sql = format!(
             "{drop_space_vectors}\
              UPDATE claims \
@@ -783,8 +800,9 @@ impl ClaimRepository {
             .bind(uuid)
             .bind(Self::WORKFLOW_DEPRECATION_RETIRED_KEY)
             .bind(RETIRED_KIND_WITHDRAWAL)
-            .execute(executor)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 
