@@ -108,6 +108,16 @@ pub const CUS04: &str = "CUS04";
 /// `claims:admin`, but its client record grants no live `claims:admin` to the
 /// principal. The agent-key routes answer it on the admin audit write.
 pub const ADM02: &str = "ADM02";
+/// `ABR01: ` as `22004` (migration 436): a `claims:admin` borrow is
+/// recorded with its caller, the caller's client and the claim. Unreachable
+/// from [`crate::SecurityEventRepository::record_admin_borrow`] (it binds
+/// three `Uuid`s); listed so a raw caller's NULL reads as the definer's.
+pub const ABR01: &str = "ABR01";
+/// `ABR02: ` as `42501` (migration 436): the session principal recording a
+/// `claims:admin` borrow is not the registered 'mcp-server' system agent (an
+/// operator has not registered the MCP server's agent, or the borrow is not
+/// on the server's stamp).
+pub const ABR02: &str = "ABR02";
 /// `AK02: ` as `42501` (migrations 161, 162, 163, 239): a `signing` (or
 /// `identity-legacy`) agent key is attested state, changed only by the host's
 /// identity registration or a maintenance session.
@@ -352,6 +362,14 @@ pub const REGISTRY: &[RefusalCode] = &[
     // the admin grant check (111, 112, 237, 252), all as 42501.
     in_42501(AK02, Answer::Route), in_42501(AK03, Answer::Route),
     in_42501(ADM02, Answer::Route),
+    // Migration 436: the claims:admin borrow's recorder, answered by the MCP
+    // borrow that calls it (`begin_claim_act`).
+    RefusalCode {
+        code: ABR01,
+        carrier: Carrier::Prefix { sqlstate: Some("22004") },
+        answer: Answer::Route,
+    },
+    in_42501(ABR02, Answer::Route),
     // Migrations 161, 268 and 276: the prompt history's reader.
     sqlstate(PROMPT_HISTORY_REFUSED, Answer::Route),
     // Migration 120's cascade-deferral definer, answered by the supersede

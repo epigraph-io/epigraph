@@ -168,6 +168,12 @@ const EXCLUDED: &[(&str, &str)] = &[
          read only by maintenance and its definers; a scope only narrows a door, never widens it",
     ),
     (
+        "admin_borrow_acts",
+        "recorded claims:admin borrows (436): no application privilege on the table; written \
+         only by the borrow's recorder definer and read only by the claims trigger, keyed on \
+         the writing transaction",
+    ),
+    (
         "paper_ingest_records",
         "recorded paper ingest entries (366): no application privilege on the table; written \
          only by the walk's recorder definer (the walk refuses an elevated request) and read \

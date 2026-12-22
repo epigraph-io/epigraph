@@ -558,23 +558,21 @@ no other current successor; and, on an application session, that predecessor
 has never been restated by that author before, current or retired (migration
 123: before it, "no other CURRENT successor" alone re-admitted a predecessor
 whose successor had been retired, so retire-and-restate doubled the current
-claims under the identity each round). Since migration 185 (ruling R-85) the
-act's INSERT of such a successor is checked on its WRITER alone (bound, and a
-writer of the owner group): the author it inherits is not attributed to the
-writer's human, so a bound writer of the group may restate a claim whose
-author is bound to no human, a retired identity, or another human's agent,
-once per claim, ever, and in the claim's own group. The act records that
-writer as the successor's `AUTHORED` act edge. Since ownership P3 (backlog
-3d02368f) the supersede act no longer writes an inherited-author successor at
-all: `ClaimRepository::supersede_act_conn` credits the successor to its
-writer (the stamped actor, or on a claims:admin borrow the calling admin), so
-the act meets the writer branch of this rule with author == writer, and the
-predecessor keeps its author. The inherited-author rule above still governs
-any other INSERT that names a predecessor's author (a raw or pre-P3 shape);
-successors written before P3 keep the author they inherited (no backfill). A
-live role-attached inherited
-author is still checked for `ROL01`; a RE-OPEN of such a successor is not the
-act and is still attributed. A fresh claim never names a retired identity,
+claims under the identity each round). The supersede act
+(`ClaimRepository::supersede_act_conn`, since ownership P3, backlog 3d02368f)
+credits the successor to its writer (the stamped actor, or on a claims:admin
+borrow the calling admin) and records that writer as the successor's
+`AUTHORED` act edge, so the act meets the writer branch of this rule with
+author == writer, and the predecessor keeps its author; successors written
+before P3 keep the author they inherited (no backfill). Since migration 436
+(backlog 09c2f9d0) an application INSERT of the inherited shape gets no
+relief: a writer that is not the successor's author is checked like any other
+writer (bound, a writer of the owner group) and the author is attributed to
+the writer's human, so another human's agent is refused `OPL02` (migration
+185, ruling R-85, had checked such an INSERT on its writer alone). A retired
+inherited author is still relieved of `ROL01` inside
+`epigraph_require_attributable`; a RE-OPEN of such a successor is attributed
+the same way. A fresh claim never names a retired identity,
 however `supersedes` is posed (at a current claim, at a claim in another
 group, as a second successor, at an already-restated claim, or at the claim
 itself). A privileged session keeps
@@ -626,7 +624,20 @@ server agent whose stamp it borrows: the borrowed transaction names the caller
 in `epigraph.borrow_actor_id` (transaction-local) and the trigger binds that
 agent in place of the principal (migration 389), so an admin bound to no human
 (`OPL01`), or whose human does not write the claim's group (`OPL02`), is
-refused there however the server agent is bound.
+refused there however the server agent is bound. The one exception is a
+RECORDED borrow (migration 436): `begin_claim_act` calls the definer
+`epigraph_record_admin_borrow` on the borrowed transaction, which refuses
+unless the session principal is the registered 'mcp-server' system agent
+(`ABR02`) and the caller's client is a live `claims:admin` grant (`ADM02`),
+writes a `claims.admin_borrow` audit row, and records (transaction,
+predecessor, caller). A successor of that predecessor written on that
+transaction by that server agent is credited to the recorded caller, which
+must still be bound (`OPL01`) but is not held to its own human's writer scope:
+the audited admin grant is the authority, and row security still holds the
+act to the server agent's writable groups. Nothing unrecorded is admitted, and
+the record is not keyed on the login. The server agent's registration is an
+operator step (`epigraph-operator register-system-agent --role mcp-server`);
+until it is made every borrow is refused `ABR02`.
 
 **A linked agent writes only where its own operator writes (`OPL02`).** A claim
 written by a live-linked agent must be owned by a group its operator holds a

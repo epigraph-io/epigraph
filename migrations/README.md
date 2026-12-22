@@ -7196,6 +7196,43 @@ the commit that closes it. No block is open.
   definers, so a pre-435 binary on a 435 database refuses a submitter-only caller there (nothing
   written) but still admits it to evolve_step, new generations and link_alternative until the
   binary is deployed.
+- **436**: `admin_borrow_recorded_arm` (backlog 96c04e99 part and 09c2f9d0 part 1, under the
+  ownership umbrella 2e2c3ec3: teams own, writers get credit). The MCP server's `claims:admin`
+  borrow (a supersede, retract or dedup act on a transaction stamped as the server's own agent)
+  is RECORDED, and the recorded borrow credits the calling admin across humans; nothing
+  unrecorded does. (a) `system_agents_role_known` gains 'mcp-server' (148's registry, unchanged
+  otherwise). (b) `admin_borrow_acts (txid, claim, caller, server_agent, client_id,
+  recorded_at)`, keyed (txid, claim), FORCEd with privileged policies only (356's posture); the
+  application role holds no privilege on it. (c) `epigraph_record_admin_borrow(p_caller,
+  p_client_id, p_claim)`, maintenance-owned SECURITY DEFINER, EXECUTE to `epigraph_app`:
+  refuses ABR01 (22004) a NULL argument, ABR02 (42501) unless the session principal is the
+  registered 'mcp-server' agent (no bypass or superuser arm), ADM02 (42501) unless the client
+  is an active `oauth_clients` row bound to the caller granting `claims:admin`; then writes one
+  `security_events` row 'claims.admin_borrow' and the record, on `txid_current()`. A
+  RESTRICTIVE insert policy reserves that event type to the definer and a privileged session.
+  (d) 389's `epigraph_claims_require_operator_binding()` re-stated: a record for
+  (txid_current(), NEW.supersedes) whose server agent is the session principal makes its
+  caller the writer, and a successor credited to that caller keeps the bound-author check
+  (OPL01) and skips the caller's writer scope (OPL02); and 185's inherited-successor relief is
+  REMOVED (a writer that is not the author always meets `epigraph_require_attributable`; a
+  privileged session's custodial revision is unchanged). 389's `epigraph.borrow_actor_id`
+  setting stays (a later change replaces it). GUARD: runs only over 389's body (md5 of
+  `prosrc` 9c575e0cd939487c9d866b234c962868) and 208's CHECK, and fails 55000 otherwise.
+  Pinned by `epigraph-db/tests/admin_borrow_recorded_arm.rs` (the cross-human recorded borrow
+  lands with one audit row; a setting-only borrow, a record of another claim or of an earlier
+  transaction, and a record of another caller are refused OPL02; an unbound admin OPL01; the
+  inherited successor of another human's writer OPL02; the author and a custodial revision
+  land; the application role cannot touch the record or forge its audit row; the recorder's
+  refusals on the application role AND the superuser harness; the md5 precondition and the
+  undo). The binary records every borrow in `begin_claim_act`
+  (`crates/epigraph-mcp/src/tools/supersede.rs`). Undo: `docs/runbooks/436-undo.sql` (roll
+  the binary back FIRST; restores 389's body, drops the recorder, the table and the policy, and
+  narrows the CHECK only while no 'mcp-server' row exists; run it before `389-undo.sql`). **Deploy order:** (1) the ownership
+  P3 binary is live; (2) measure the inherited-shape successors a non-author wrote in the last
+  30 days (must be 0); (3) migrate; (4) an OPERATOR registers the HTTP MCP server's own agent
+  on the maintenance DSN: `epigraph-operator register-system-agent --role mcp-server --agent
+  <id> --key-not-legacy-ok --reason TEXT --apply` (no migration names an agent); (5) deploy
+  the binary. Until step 4 every borrow is refused ABR02 and writes nothing.
 
 ## `-- no-transaction` migrations
 

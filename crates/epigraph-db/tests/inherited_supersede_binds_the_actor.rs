@@ -13,8 +13,10 @@
 //! writer of the owner group), but it also ran the attribution check on the
 //! inherited author: an inherited author that belongs to no human was refused
 //! `OPL01`, and one of another human `OPL02`, although the actor is bound and
-//! writes the group. Under R-85 the inherited author of the act's INSERT is no
-//! longer attributed to the writer; the writer is what is checked.
+//! writes the group. The act's INSERT is checked on its writer. Since
+//! migration 436 a raw INSERT of the inherited shape by a writer who is not
+//! its author gets no relief: it meets the attribution check like any other
+//! write (`admin_borrow_recorded_arm.rs`).
 //!
 //! The three refusals the inherited author caused, one test each: an author
 //! bound to no human (`OPL01`), another human's live agent (`OPL02`), and

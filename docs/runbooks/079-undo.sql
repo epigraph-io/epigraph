@@ -180,7 +180,10 @@ DECLARE t text;
           'external_identifiers',
           -- ---- workflow runs (425) ---------------------------------------
           -- FORCEd by 425 at creation, same precedent and reason.
-          'workflow_runs'];
+          'workflow_runs',
+          -- ---- recorded claims:admin borrows (436) -----------------------
+          -- FORCEd by 436 at creation, same precedent and reason.
+          'admin_borrow_acts'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

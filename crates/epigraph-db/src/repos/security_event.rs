@@ -204,6 +204,51 @@ impl SecurityEventRepository {
         Ok(())
     }
 
+    /// The `event_type` of the row [`Self::record_admin_borrow`] writes.
+    pub const ADMIN_BORROW: &'static str = "claims.admin_borrow";
+
+    /// Record a `claims:admin` BORROW of this MCP server's stamp on the
+    /// borrowed transaction itself, through migration 436's SECURITY DEFINER
+    /// `epigraph_record_admin_borrow`, so the record commits or rolls back
+    /// with the act it admits.
+    ///
+    /// `conn` must be the borrowed transaction: stamped as the MCP server's
+    /// own agent, which must be the registered `mcp-server` system agent. The
+    /// definer re-checks that `client_id` (the token's `sub`, an
+    /// `oauth_clients.id`) is active, bound to `caller` and grants
+    /// `claims:admin` (migration 111's `ADM02` predicate), writes one
+    /// [`Self::ADMIN_BORROW`] `security_events` row attributed to `caller`,
+    /// and one `admin_borrow_acts` row for (this transaction, `claim`). Once
+    /// the operator binding is armed, the claims trigger reads that row: a
+    /// successor of `claim` written on this transaction and credited to
+    /// `caller` is bound on `caller` (`OPL01`) and not held to `caller`'s own
+    /// writer scope. Row security still holds the act to the server agent's
+    /// writable groups.
+    ///
+    /// The one caller is the MCP server's `tools::supersede::begin_claim_act`
+    /// (`crates/epigraph-mcp/tests/write_identity_ratchet.rs` pins it).
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` carrying the definer's refusal, nothing
+    /// written: `42501` (`ABR02`) when the session principal is not the
+    /// registered `mcp-server` agent, `42501` (`ADM02`) when the client grants
+    /// `caller` no live `claims:admin`, and `23505` for a second record of
+    /// `claim` on the same transaction.
+    pub async fn record_admin_borrow(
+        conn: &mut sqlx::PgConnection,
+        caller: Uuid,
+        client_id: Uuid,
+        claim: Uuid,
+    ) -> Result<(), DbError> {
+        sqlx::query("SELECT public.epigraph_record_admin_borrow($1, $2, $3)")
+            .bind(caller)
+            .bind(client_id)
+            .bind(claim)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
     /// The `event_type` of [`Self::workflow_caller_write`]'s row.
     pub const WORKFLOW_CALLER_WRITE: &'static str = "workflows.caller_write";
 

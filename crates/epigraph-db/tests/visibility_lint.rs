@@ -2385,6 +2385,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          of a write the caller just made on the same transaction.",
     ),
     (
+        "security_event.rs",
+        "record_admin_borrow",
+        "WRITE through migration 436's SECURITY DEFINER `epigraph_record_admin_borrow`: one \
+         `security_events` row and one `admin_borrow_acts` record for a `claims:admin` borrow, \
+         after the definer re-checks the token's `oauth_clients` grant and that the session \
+         principal is the registered MCP server agent. There is no read to filter; the record \
+         admits only the act the same borrowed transaction then makes.",
+    ),
+    (
         "person_team_group.rs",
         "accept_conn",
         "WRITE through migration 263's principal-bound app-callable definer \
