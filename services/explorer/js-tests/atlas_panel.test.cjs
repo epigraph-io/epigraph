@@ -392,6 +392,39 @@ test('a failed read of the followed claim keeps the pages already loaded', async
   assert.match(page.status(), /not among the current claims/);
 });
 
+test('a failed restart at the followed claim keeps the pages already loaded and can be tried again', async () => {
+  let down = true;
+  const page = await open('#tc-' + simple(450), {
+    count: 500,
+    answer: (u) => (down && u.pathname === '/b/timeline' && u.searchParams.get('from') ? DOWN : undefined),
+  });
+  assert.equal(page.dots().length, 300);
+  assert.match(page.text(), /The API is unavailable/);
+  assert.doesNotMatch(page.text(), /Starts at the claim you followed/, 'these pages start at the beginning');
+  await page.press('Show later claims');
+  const last = new URL(page.asked('/b/timeline').pop(), 'http://atlas.test').searchParams;
+  assert.deepEqual([last.get('after'), last.get('from')], ['300', null], 'paging goes on from the pages kept');
+  assert.equal(page.dots().length, 400);
+
+  const again = await open('#tc-' + simple(450), {
+    count: 500,
+    answer: (u) => (down && u.pathname === '/b/timeline' && u.searchParams.get('from') ? DOWN : undefined),
+  });
+  down = false;
+  await again.press('Retry');
+  assert.deepEqual(selected(again), ['Claim 450']);
+});
+
+test('a failed page of the search keeps the pages before it', async () => {
+  const page = await open('#tc-' + simple(450), {
+    count: 500,
+    answer: (u) => (u.pathname === '/b/timeline' && u.searchParams.get('after') === '100' ? DOWN : undefined),
+  });
+  assert.equal(page.dots().length, 100);
+  assert.match(page.text(), /The API is unavailable/);
+  assert.ok(page.has('Retry'));
+});
+
 // ---- the followed claim's source -------------------------------------------
 
 test('Sources marks the followed claim’s source only while the claim is current', async () => {

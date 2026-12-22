@@ -3016,18 +3016,28 @@
       if (!Number.isFinite(at)) return;
       // `from` is inclusive. The step back only guards against rounding: a
       // Date holds milliseconds, and claims are filed to the microsecond.
+      const kept = { page: tl.page, next, pages, truncated };
       from = new Date(at - 1).toISOString();
       tl.page = { claims: [], links: [] };
       next = null;
       pages = 0;
       truncated = false;
-      do await load();
-      while (!has() && next && pages < FIND_PAGES);
+      try {
+        await load();
+      } catch (e) {
+        // Nothing replaces the pages already read until the restart answers.
+        tl.page = kept.page;
+        ({ next, pages, truncated } = kept);
+        from = null;
+        throw e;
+      }
+      while (!has() && next && pages < FIND_PAGES) await load();
     };
     const start = async () => {
       try {
         await find();
       } catch (e) {
+        if (!isAbort(e) && tl.page.claims.length) draw();
         failed(e);
         return;
       }
