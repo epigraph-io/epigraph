@@ -35,7 +35,7 @@ BEGIN
      WHERE p.oid = to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)');
     IF v_share IS NULL OR v_share NOT IN ('e91ecd3ee073d5fa6734d4d5d5155a0b', '6429264d66a3639b738ea09a7532109c')
        OR v_pub IS NULL OR v_pub NOT IN ('7bb0d6d2fd023bb89f3f924d75fa1093', 'a6b211023c1fde20494d75aa92f51879')
-       OR v_nar IS NULL OR v_nar NOT IN ('83aa920866a6d65d243f2e8e952898b7', 'c181aea8c6c1ec508265a2f48d540fbf') THEN
+       OR v_nar IS NULL OR v_nar NOT IN ('d3a3ea6ce2147630dfbc5f3a1d1802fe', 'c181aea8c6c1ec508265a2f48d540fbf') THEN
         RAISE EXCEPTION '439-undo: epigraph_share_claims_with_team (prosrc md5 %), '
                         'epigraph_publicize_claims (%) or epigraph_narrow_claims (%) is neither '
                         '439''s nor its predecessor''s (430''s, 413''s, 396''s) body; a later '

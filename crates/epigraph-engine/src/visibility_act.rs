@@ -219,7 +219,8 @@
 //! it only when the act removes no current reader (`readers_losing = 0`) or
 //! when it falls inside the undo window of the caller's own publicize or
 //! share of those claims, and nobody outside the narrower audience has built
-//! on them since (R8); every other narrowing is refused with `SHR11` and stays
+//! on them since (R8). The window alone also admits a claim someone else
+//! wrote, while the caller's act is still the latest (migration 439); every other narrowing is refused with `SHR11` and stays
 //! an operator act (`docs/tenancy/share-with-team.md` section 4.5). The
 //! claim-derived rows follow the claim through the propagation trigger; the
 //! definer re-meets the edges on the claims' evidence, never widening one.
@@ -316,7 +317,8 @@ pub async fn share_claims_with_team(
     Ok(outcomes)
 }
 
-/// `narrow_claims` (migration 396): the caller's own claims back to their
+/// `narrow_claims` (migrations 396 and 439): the caller's own claims, or those
+/// the caller's own act moved, back to their
 /// group (`NarrowTo::Group`) or to its home group (`NarrowTo::Private`), on
 /// the caller's stamped transaction. See the module doc, "Narrowing".
 ///

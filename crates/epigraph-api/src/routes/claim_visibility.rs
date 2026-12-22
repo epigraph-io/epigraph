@@ -346,8 +346,8 @@ pub async fn publicize_claims(
 /// # Errors
 /// 400 bad request, 404 a claim the caller cannot read, 403 `SHR11` (current
 /// readers would lose it outside the undo window), `SHR13` (built on inside
-/// it), not a person, not the caller's own claim or not a member of its
-/// group, 409 a claim not in the state the narrowing leaves or sealed;
+/// it), not a person, neither the caller's claim nor its act, or not a member of
+/// its group, 409 a claim not in the state the narrowing leaves or sealed;
 /// nothing changes on any of them.
 pub async fn narrow_claims(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,

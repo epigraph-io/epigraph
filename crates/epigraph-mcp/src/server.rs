@@ -1699,7 +1699,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Narrow YOUR OWN claims (yours, or an agent's you operate): to: \"group\" takes PUBLIC claims back to their owning group (you must be a live member of it), to: \"private\" takes TEAM claims back to your home group. A person only. Allowed only when no current reader loses the claims, or inside the undo window of your OWN publicize_claims or share_claims_with_team of them while nobody outside the narrower audience has built on them; else refused SHR11 or SHR13 and nothing changes. All or nothing; audited. Details: docs/architecture/mcp-tool-reference.md#narrow_claims"
+        description = "Narrow YOUR claims (yours, or an agent's you operate), or undo YOUR OWN share or publicize of someone else's: to: \"group\" takes PUBLIC claims back to their owning group (you must be a live member of it), to: \"private\" takes TEAM claims back to your home group. A person only. Allowed only when no current reader loses the claims (yours only), or inside the undo window of your OWN publicize_claims or share_claims_with_team of them while nobody outside the narrower audience has built on them; else refused SHR11 or SHR13 and nothing changes. All or nothing; audited. Details: docs/architecture/mcp-tool-reference.md#narrow_claims"
     )]
     async fn narrow_claims(
         &self,
