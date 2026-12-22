@@ -1,0 +1,201 @@
+//! The author nodes the document ingest created, and how it finds them again.
+//!
+//! An author of a document is a person the ingest knows by ORCID or, without
+//! one, by name only. The ingest matches on its OWN record of which author a
+//! node is ([`AuthorRecord`]), kept inside the guarded marker of the
+//! `authored` edge it writes from each node it creates. It matches neither on
+//! a node's `public_key` alone, which identifies a row and not a person, nor
+//! on `agents.orcid`, which an agent states about itself: that column is
+//! never read or written here, so a profile that states an ORCID, disclosed
+//! or not, changes nothing an ingest does or reports.
+//!
+//! A `team` or `private` ingest's authors are its owning group's own nodes
+//! (migration 405), which only that path creates, one per
+//! `(scope_group_id, scoped_name_key)`; that row is the record there.
+
+use crate::errors::DbError;
+use crate::repos::ingest_written::{
+    ingest_written_edge_sql, AUTHOR_NAME_FIELD, AUTHOR_ORCID_FIELD, INGEST_WRITTEN_PROPERTY,
+};
+use crate::visibility::Viewer;
+use uuid::Uuid;
+
+/// Reads (and the lock) behind the document ingest's author matching.
+pub struct IngestAuthorRepository;
+
+impl IngestAuthorRepository {
+    /// The public author node the ingest recorded for this canonical ORCID.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn by_orcid_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        orcid: &str,
+    ) -> Result<Option<Uuid>, DbError> {
+        Self::by_record(conn, viewer, AUTHOR_ORCID_FIELD, orcid).await
+    }
+
+    /// The public author node the ingest recorded for this normalised name
+    /// (known by name only: never a node recorded with an ORCID).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn by_name_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        name: &str,
+    ) -> Result<Option<Uuid>, DbError> {
+        Self::by_record(conn, viewer, AUTHOR_NAME_FIELD, name).await
+    }
+
+    /// Whether or not the recording edge is still in force: a retracted
+    /// authorship says the node did not write that paper, not that it is
+    /// somebody else. The containment test is served by the GIN index on
+    /// `edges.properties`. The oldest node wins, so a pair left by a race an
+    /// operator has to resolve is at least read the same way every time.
+    async fn by_record(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        field: &str,
+        value: &str,
+    ) -> Result<Option<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT a.id FROM edges e JOIN agents a ON a.id = e.source_id \
+              WHERE e.properties @> $1 \
+                AND e.source_type = 'agent' AND e.target_type = 'paper' \
+                AND e.relationship = 'authored' AND a.scope_group_id IS NULL \
+                /* {EDGE_VISIBILITY:e} */ \
+              ORDER BY a.created_at, a.id LIMIT 1",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(serde_json::json!({ INGEST_WRITTEN_PROPERTY: { field: value } }));
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(&mut *conn).await?)
+    }
+
+    /// Which of `agents` the ingest recorded as an author it created, by ORCID
+    /// or by name, on an edge `viewer` may read.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn recorded_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        agents: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                "SELECT DISTINCT e.source_id FROM edges e \
+                  WHERE e.source_id = ANY($1::uuid[]) AND e.source_type = 'agent' \
+                    AND e.target_type = 'paper' AND e.relationship = 'authored' \
+                    AND (e.properties -> '{INGEST_WRITTEN_PROPERTY}') \
+                        ?| ARRAY['{AUTHOR_ORCID_FIELD}', '{AUTHOR_NAME_FIELD}'] \
+                    /* {{EDGE_VISIBILITY:e}} */"
+            ),
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(agents);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
+    /// Whether the ingest created `agent`, for a node older than
+    /// [`AuthorRecord`]: on an ingest-written, name-path `authored` edge of
+    /// it, either of two marks of ONE transaction, the walk's, having made both
+    /// the node and the document's rows.
+    ///
+    /// * The edge is no younger than the node. An edge not signed at INSERT
+    ///   carries its transaction's start, and the walk made the node after
+    ///   that; a node that was there before the ingest is older than every
+    ///   edge the ingest gave it.
+    /// * The node's `agent.registered` event and the paper row carry the same
+    ///   transaction start, to the microsecond. This is the mark on an edge
+    ///   signed at INSERT, which carries the later instant of its signing.
+    ///   Neither timestamp is a caller's to choose.
+    ///
+    /// Neither holds for a node made by a RE-ingest whose edge was signed: it
+    /// is not vouched for here.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn created_by_ingest_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        agent: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM edges e JOIN agents a ON a.id = e.source_id \
+                   JOIN papers p ON p.id = e.target_id \
+                  WHERE e.source_id = $1 AND e.source_type = 'agent' \
+                    AND e.target_type = 'paper' AND e.relationship = 'authored' \
+                    AND {marked} AND NOT (e.properties ? '{explicit}') \
+                    AND (e.created_at <= a.created_at \
+                         OR EXISTS (SELECT 1 FROM events ev \
+                                     WHERE ev.created_at = p.created_at \
+                                       AND ev.event_type = 'agent.registered' \
+                                       AND ev.actor_id = a.id)) \
+                    /* {{EDGE_VISIBILITY:e}} */)",
+                marked = ingest_written_edge_sql("e"),
+                explicit = crate::AUTHORED_EXPLICIT_KEY,
+            ),
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(agent);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(&mut *conn).await?)
+    }
+
+    /// The node holding `key`, with its stored name: the public node whose
+    /// `public_key` it is, or `scope`'s own node keyed by it. The name is for
+    /// comparing with the document's spelling, never for output.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn key_holder_conn(
+        conn: &mut sqlx::PgConnection,
+        scope: Option<Uuid>,
+        key: &[u8; 32],
+    ) -> Result<Option<(Uuid, Option<String>)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT id, display_name FROM agents \
+              WHERE ($1::uuid IS NULL AND public_key = $2 AND scope_group_id IS NULL) \
+                 OR (scope_group_id = $1 AND scoped_name_key = $2)",
+        )
+        .bind(scope)
+        .bind(key.as_slice())
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
+    /// Serialise ingests that are about to create the node of one of
+    /// `identities`, until `conn`'s transaction ends. All at once and in one
+    /// order, so two ingests sharing several authors cannot deadlock. Re-read
+    /// after it: another ingest may have committed the node meanwhile.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the statement fails.
+    pub async fn lock_identities_conn(
+        conn: &mut sqlx::PgConnection,
+        identities: &[String],
+    ) -> Result<(), DbError> {
+        let mut sorted: Vec<&String> = identities.iter().collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        for identity in sorted {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("epigraph:ingest-author:{identity}"))
+                .execute(&mut *conn)
+                .await?;
+        }
+        Ok(())
+    }
+}

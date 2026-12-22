@@ -126,6 +126,41 @@ pub const INGEST_WRITTEN_PROPERTY: &str = "ingest_written";
 /// whose ingest wrote the edge (the walk's write identity, a uuid string).
 pub const INGEST_WRITTEN_BY_FIELD: &str = "by";
 
+/// Members of the [`INGEST_WRITTEN_PROPERTY`] object on an author's
+/// `agent -authored-> paper` edge: the ingest's record of WHICH author the
+/// node it created is ([`AuthorRecord`]). Inside the marker, so migration
+/// 198's guard covers them: no application session can add or change one.
+pub const AUTHOR_ORCID_FIELD: &str = "author_orcid";
+/// The spelling an ORCID-matched author was ingested under (see
+/// [`AUTHOR_ORCID_FIELD`]).
+pub const AUTHOR_SPELLING_FIELD: &str = "author_spelling";
+/// The normalised name of an author known by name only (see
+/// [`AUTHOR_ORCID_FIELD`]).
+pub const AUTHOR_NAME_FIELD: &str = "author_name";
+
+/// Who the document ingest recorded an author node to be, on the `authored`
+/// edge it writes from that node. Written only for a node the ingest itself
+/// created (`crate::IngestAuthorRepository` reads it back).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorRecord {
+    /// Matched on this canonical ORCID, spelled `spelling` in this document.
+    Orcid { orcid: String, spelling: String },
+    /// Known by this normalised name only.
+    Name { name: String },
+}
+
+impl AuthorRecord {
+    fn fields(&self) -> Vec<(&'static str, &str)> {
+        match self {
+            Self::Orcid { orcid, spelling } => vec![
+                (AUTHOR_ORCID_FIELD, orcid),
+                (AUTHOR_SPELLING_FIELD, spelling),
+            ],
+            Self::Name { name } => vec![(AUTHOR_NAME_FIELD, name)],
+        }
+    }
+}
+
 /// The transaction-local setting a writer declares to write
 /// [`INGEST_WRITTEN_PROPERTY`]. Migration 198's guard reads it.
 pub const INGEST_WRITTEN_SETTING: &str = "epigraph.ingest_written_edge";
@@ -283,6 +318,31 @@ pub(crate) async fn declare_ingest_written(
     Ok(())
 }
 
+/// [`create_ingest_written_edge_if_absent_conn`] for a document's author:
+/// `agent -authored-> paper`, whose marker also carries `record`, the
+/// ingest's own statement of which author the node is. `None` for an author
+/// whose node the ingest did not create (an `agent_id`, or an earlier node
+/// kept only because this document already lists it).
+///
+/// # Errors
+/// As [`create_ingest_written_edge_if_absent_conn`].
+#[allow(clippy::too_many_arguments)]
+pub async fn create_ingest_author_edge_if_absent_conn(
+    conn: &mut sqlx::PgConnection,
+    key: Option<EdgeSigningKey<'_>>,
+    tool: &'static str,
+    by: Uuid,
+    agent_id: Uuid,
+    paper_id: Uuid,
+    properties: Option<serde_json::Value>,
+    record: Option<&AuthorRecord>,
+) -> Result<(EdgeRow, bool), DbError> {
+    write_ingest_edge_conn(
+        conn, key, tool, by, agent_id, "agent", paper_id, "paper", "authored", properties, record,
+    )
+    .await
+}
+
 /// Write one ingest edge, marked [`INGEST_WRITTEN_PROPERTY`] =
 /// `{"tool": tool, "by": by}` (`by`: the walk's write identity), unless `by`
 /// already wrote this fact: one row of the fact PER PRINCIPAL, through
@@ -312,6 +372,37 @@ pub async fn create_ingest_written_edge_if_absent_conn(
     relationship: &str,
     properties: Option<serde_json::Value>,
 ) -> Result<(EdgeRow, bool), DbError> {
+    write_ingest_edge_conn(
+        conn,
+        key,
+        tool,
+        by,
+        source_id,
+        source_type,
+        target_id,
+        target_type,
+        relationship,
+        properties,
+        None,
+    )
+    .await
+}
+
+/// The one writer behind the two functions above.
+#[allow(clippy::too_many_arguments)]
+async fn write_ingest_edge_conn(
+    conn: &mut sqlx::PgConnection,
+    key: Option<EdgeSigningKey<'_>>,
+    tool: &'static str,
+    by: Uuid,
+    source_id: Uuid,
+    source_type: &str,
+    target_id: Uuid,
+    target_type: &str,
+    relationship: &str,
+    properties: Option<serde_json::Value>,
+    record: Option<&AuthorRecord>,
+) -> Result<(EdgeRow, bool), DbError> {
     use sqlx::Acquire;
     if !INGEST_WRITTEN_SHAPES
         .iter()
@@ -332,10 +423,11 @@ pub async fn create_ingest_written_edge_if_absent_conn(
             })
         }
     };
-    props.insert(
-        INGEST_WRITTEN_PROPERTY.to_string(),
-        serde_json::json!({ "tool": tool, INGEST_WRITTEN_BY_FIELD: by.to_string() }),
-    );
+    let mut marker = ingest_written_marker(tool, by);
+    for (field, value) in record.iter().flat_map(|r| r.fields()) {
+        marker[field] = serde_json::Value::String(value.to_string());
+    }
+    props.insert(INGEST_WRITTEN_PROPERTY.to_string(), marker);
     // An author's `authored` edge is also the authorship the ingest records
     // (its pending `ingested_by`, a replacement's `replaces_author`):
     // declared to migration 399's guard for this shape only.

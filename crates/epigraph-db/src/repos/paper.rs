@@ -1602,7 +1602,7 @@ impl PaperRepository {
                         e.properties ->> '{name}', \
                         {pending}, \
                         CASE WHEN {pending} THEN e.properties ->> '{ingested_by}' END, \
-                        {written_by} \
+                        {written_by}, e.properties -> '{marker}' \
                    FROM edges e \
                   WHERE e.target_id = $1 AND e.target_type = 'paper' \
                     AND e.source_type = 'agent' AND e.relationship = 'authored' \
@@ -1615,6 +1615,7 @@ impl PaperRepository {
                 ingested_by = AUTHORED_INGESTED_BY_KEY,
                 written_by = crate::repos::ingest_written::ingest_written_by_sql("e"),
                 in_force = crate::repos::edge::EDGE_IN_FORCE,
+                marker = crate::repos::ingest_written::INGEST_WRITTEN_PROPERTY,
             ),
             2,
         );
@@ -1627,6 +1628,7 @@ impl PaperRepository {
             bool,
             Option<String>,
             Option<String>,
+            Option<serde_json::Value>,
         );
         let mut q = sqlx::query_as::<_, Row>(&sql).bind(paper_id);
         if let Some(g) = viewer.group_bind() {
@@ -1636,8 +1638,25 @@ impl PaperRepository {
             .await?
             .into_iter()
             .map(
-                |(edge_id, agent_id, position, explicit, author_name, pending, by, written)| {
+                |(
+                    edge_id,
+                    agent_id,
+                    position,
+                    explicit,
+                    author_name,
+                    pending,
+                    by,
+                    written,
+                    marker,
+                )| {
+                    let field = |f: &str| {
+                        let value = marker.as_ref()?.get(f)?.as_str()?;
+                        Some(value.to_string())
+                    };
                     PaperAuthorEdge {
+                        orcid: field(crate::repos::ingest_written::AUTHOR_ORCID_FIELD),
+                        orcid_spelling: field(crate::repos::ingest_written::AUTHOR_SPELLING_FIELD),
+                        recorded_name: field(crate::repos::ingest_written::AUTHOR_NAME_FIELD),
                         edge_id,
                         agent_id,
                         position,
@@ -1980,6 +1999,23 @@ pub struct PaperAuthorEdge {
     /// ingest-written marker (`crate::ingest_written_by_sql`); `None` for an
     /// edge the walk did not mark (written before the marker existed).
     pub written_by: Option<Uuid>,
+    /// The canonical ORCID the ingest matched this author on, from its
+    /// marker's author record (`crate::AuthorRecord`).
+    pub orcid: Option<String>,
+    /// On an ORCID-matched author, the spelling it was ingested under.
+    pub orcid_spelling: Option<String>,
+    /// The normalised name the ingest recorded for an author it knows by
+    /// name only.
+    pub recorded_name: Option<String>,
+}
+
+impl PaperAuthorEdge {
+    /// Written by the ingest's name path: neither for an `agent_id` nor
+    /// matched on an ORCID.
+    #[must_use]
+    pub fn by_name(&self) -> bool {
+        !self.explicit && self.orcid.is_none()
+    }
 }
 
 /// What [`PaperRepository::list_authors_bounded`] returns: per paper, its

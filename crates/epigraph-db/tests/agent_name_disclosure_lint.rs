@@ -125,6 +125,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          refusal that names the agent's id, never its name or ORCID",
     ),
     (
+        "epigraph-db/src/repos/ingest_author.rs",
+        "key_holder_conn",
+        "an internal check of the document ingest's author matching: the stored name is compared \
+         with the document's own spelling and never returned to a caller; the ingest reports an \
+         agent id and the document's spelling only",
+    ),
+    (
         "epigraph-db/src/repos/agent.rs",
         "ensure_for_client",
         "the PROVISIONING writer (spec 9): reads the locked client row and the agent it adopts; \
