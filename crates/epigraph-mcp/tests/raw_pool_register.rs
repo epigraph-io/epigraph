@@ -28,8 +28,9 @@
 //!
 //! Over production source (comments, string literals and every `#[cfg(test)]`
 //! item blanked out first), in `crates/epigraph-mcp/src`,
-//! `crates/epigraph-engine/src` and `crates/epigraph-service/src` (where the
-//! MCP server's tenancy entry points live since backlog 30133ca8):
+//! `crates/epigraph-engine/src`, `crates/epigraph-service/src` (where the MCP
+//! server's tenancy entry points live since backlog 30133ca8) and
+//! `crates/epigraph-atlas/src` (`atlas_flow`, moved out of the engine):
 //!
 //! 1. a field access `<expr>.pool` (`server.pool`, `self.pool`, `srv.pool`,
 //!    `x.pool.clone()`), once per occurrence;
