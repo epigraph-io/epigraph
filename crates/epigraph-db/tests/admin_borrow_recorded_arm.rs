@@ -221,8 +221,8 @@ enum Borrow {
     /// The production borrow: name `caller` in the setting, then record the
     /// borrow of the claim being superseded through `client`.
     Recorded { client: Uuid },
-    /// The record alone, the setting unset: the record is the whole
-    /// authority (a later change retires the setting).
+    /// The record alone, the setting unset: the whole authority to the claims
+    /// trigger, not yet to the act edge's guard (432).
     RecordOnly { client: Uuid },
     /// 389's transport alone: the setting names the caller, nothing records.
     SettingOnly,
@@ -488,21 +488,61 @@ async fn a_recorded_admin_borrow_credits_the_caller_across_humans(pool: PgPool) 
         "the audit row names the server agent and the admin's client"
     );
 
-    // The record stands on its own: with 389's setting unset, the recorded
-    // caller is still the writer (not the stamp V, whose attribution of A
-    // would be refused `OPL02`).
+    // To the claims trigger the record stands on its own: with 389's setting
+    // unset, the recorded caller is still the writer (not the stamp V, whose
+    // attribution of A would be refused `OPL02`).
     let other = insert_claim(&pool, w.x, w.g).await.expect("claim");
-    let new = borrowed_supersede(
+    let new = record_only_successor(&pool, &w, other)
+        .await
+        .unwrap_or_else(|e| panic!("the record alone credits the admin: {e:?}"));
+    assert_eq!(author_of(&pool, new).await, w.a, "credited to the admin");
+
+    // The whole act still needs the setting beside the record: migration 432
+    // admits its act edge only from the predecessor's `retired_by`, which
+    // 398's guard still takes from the setting. The record alone is refused
+    // there (`AUT02`), nothing written; the binary sets both. A later change
+    // has both guards read the record.
+    let third = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    let r = borrowed_supersede(
         &pool,
         w.v,
         w.g,
         w.a,
         Borrow::RecordOnly { client: w.a_client },
-        other,
+        third,
     )
+    .await;
+    assert!(
+        matches!(&r, Err(DbError::Refused { message, .. }) if message.starts_with("AUT02: ")),
+        "the act edge on the record alone: {r:?}"
+    );
+    assert!(is_current(&pool, third).await, "nothing retired");
+}
+
+/// On the V-stamped application role, with 389's setting unset: record A's
+/// borrow of `old`, retire it and insert its successor credited to A by raw
+/// SQL, so the claims trigger alone judges (no act edge). Commits on success.
+async fn record_only_successor(pool: &PgPool, w: &World, old: Uuid) -> Result<Uuid, sqlx::Error> {
+    as_app_stamped(pool, Some(w.v), w.g, |mut conn| async move {
+        let r = {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            SecurityEventRepository::record_admin_borrow(&mut tx, w.a, w.a_client, old)
+                .await
+                .expect("the server agent records the admin's borrow");
+            sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+                .bind(old)
+                .execute(&mut *tx)
+                .await
+                .expect("retire");
+            let r = insert_inherited(&mut *tx, old, w.a, w.g).await;
+            if r.is_ok() {
+                tx.commit().await.expect("commit");
+            }
+            r
+        };
+        (conn, r)
+    })
     .await
-    .unwrap_or_else(|e| panic!("the record alone credits the admin: {e:?}"));
-    assert_eq!(author_of(&pool, new).await, w.a, "credited to the admin");
 }
 
 /// NOTHING UNRECORDED: 389's setting alone, naming the same admin on the same
@@ -1087,16 +1127,9 @@ async fn a_record_does_not_survive_a_restamp(pool: PgPool) {
     assert!(is_current(&pool, old).await, "nothing retired");
     assert_eq!(successors(&pool, old).await, 0, "no successor");
 
-    let new = borrowed_supersede(
-        &pool,
-        w.v,
-        w.g,
-        w.a,
-        Borrow::RecordOnly { client: w.a_client },
-        old,
-    )
-    .await
-    .unwrap_or_else(|e| panic!("CONTROL: the same record, not re-stamped: {e:?}"));
+    let new = record_only_successor(&pool, &w, old)
+        .await
+        .unwrap_or_else(|e| panic!("CONTROL: the same record, not re-stamped: {e:?}"));
     assert_eq!(author_of(&pool, new).await, w.a, "credited to the admin");
 }
 
