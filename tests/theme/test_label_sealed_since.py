@@ -180,12 +180,15 @@ def test_only_a_complete_run_prints_the_next_cutoff(db, seed_agent, monkeypatch,
         db.commit()
 
 
-def test_a_seal_in_flight_is_selected_by_this_read_or_from_its_cutoff(db):
+@pytest.mark.parametrize("isolation", ["read committed", "repeatable read", "serializable"])
+def test_a_seal_in_flight_is_selected_by_this_read_or_from_its_cutoff(db, isolation):
     """Two seals whose transactions both began before the read. One already
     holds the privatization lock: the read waits for it and returns its theme.
     The other takes the lock afterwards: the read misses it, and the cutoff the
     read returned selects it. The lock is free once the read returns, so the
-    relabelling that follows blocks no seal.
+    relabelling that follows blocks no seal. That holds whatever isolation level
+    the reader's login defaults to: above READ COMMITTED the read's snapshot
+    would predate the lock, and the first seal would be lost to both reads.
 
     Each stand-in seal writes its record as the Rust seal does, stamped with
     the time of the INSERT, under the lock (seal_side_channels.rs pins that
@@ -202,6 +205,13 @@ def test_a_seal_in_flight_is_selected_by_this_read_or_from_its_cutoff(db):
         since = cur.fetchone()[0]
     db.commit()
     seal_a, seal_b, reader = (psycopg2.connect(script_dsn()) for _ in range(3))
+    with reader.cursor() as cur:
+        cur.execute("SELECT set_config('default_transaction_isolation', %s, false)", (isolation,))
+    reader.commit()
+    with reader.cursor() as cur:
+        cur.execute("SHOW transaction_isolation")
+        assert cur.fetchone()[0] == isolation, "calibration: the reader's default took"
+    reader.commit()
     result = []
     thread = threading.Thread(
         target=lambda: result.append(L.sealed_theme_ids_since(reader, since)), daemon=True
@@ -239,6 +249,40 @@ def test_a_seal_in_flight_is_selected_by_this_read_or_from_its_cutoff(db):
         with db.cursor() as cur:
             cur.execute("DELETE FROM claim_themes WHERE id::text = ANY(%s)", ([first, second],))
         db.commit()
+
+
+def test_the_read_gives_the_lock_up_when_a_table_is_locked(db):
+    """While the read holds the privatization lock every seal waits for it, and
+    gives up after 3 s. So the read must not itself queue behind a table lock
+    for the time it allows a seal: it fails within a second or so, and the
+    privatization lock is free again."""
+    sealer, reader = (psycopg2.connect(script_dsn()) for _ in range(2))
+    raised = []
+
+    def read():
+        try:
+            L.sealed_theme_ids_since(reader, "2026-12-01T00:00:00Z")
+        except psycopg2.Error as e:
+            raised.append(e)
+
+    thread = threading.Thread(target=read, daemon=True)
+    try:
+        with db.cursor() as cur:
+            cur.execute("LOCK TABLE claim_themes IN ACCESS EXCLUSIVE MODE")
+        thread.start()
+        thread.join(2.5)
+        assert not thread.is_alive(), "the read still holds the lock while it waits for the table"
+        assert [type(e) for e in raised] == [psycopg2.errors.LockNotAvailable], raised
+        with sealer.cursor() as cur:
+            cur.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtext(%s))", (L.PRIVATIZATION_LOCK_KEY,)
+            )
+            assert cur.fetchone()[0], "a seal can take the lock"
+    finally:
+        db.rollback()
+        thread.join(30)
+        sealer.close()
+        reader.close()
 
 
 def test_relabel_sealed_since_refuses_a_session_that_cannot_read_the_records(db):

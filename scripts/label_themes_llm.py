@@ -61,7 +61,9 @@ Chaining runs: a run that relabelled every theme it listed prints
 `next-cutoff <timestamp>` on stdout. Pass that as the next run's
 --relabel-sealed-since and no seal is missed, one in flight during the run
 included (sealed_theme_ids_since). A dry run, a run cut by --limit and a run
-with a failure print none: repeat them with the same cutoff. Seals written by a
+with a failure print none: repeat them with the same cutoff. That relies on the server clock: if it steps back
+between the cutoff reading and a later seal, that seal can be stamped before
+the cutoff, so after such a step pass an earlier one. Seals written by a
 build from before the record carried its own write time stamped the seal
 TRANSACTION's start instead, so the first cutoff after that build is replaced
 must be earlier than its last seal's start; the overlap is harmless, as a
@@ -166,12 +168,20 @@ def sealed_theme_ids_since(conn, since):
     as the cutoff, then reads the records, each a statement of its own so the
     read sees what committed before the lock was granted. The transaction is
     ended before returning: the lock must not be held through the LLM calls,
-    where every seal would time out on it. So `conn` must have no work of the
-    caller's pending and must not be in autocommit, which would drop the lock
-    at once."""
+    where every seal would time out on it. For the same reason no statement
+    waits more than a second for another lock once this one is held. So `conn`
+    must have no work of the caller's pending and must not be in autocommit,
+    which would drop the lock at once.
+
+    The transaction runs at READ COMMITTED whatever the login's default: at a
+    higher level the first statement fixes the snapshot, before the lock is
+    granted, and a seal that committed during the wait is in neither this read
+    nor the next one's."""
     if conn.autocommit:
         raise ValueError("sealed_theme_ids_since needs a transaction to hold its lock")
     with conn.cursor() as cur:
+        # First in the transaction; Postgres refuses a change after a query.
+        cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         cur.execute(
             "SELECT public.epigraph_bypass() "
             "    OR COALESCE((SELECT r.rolsuper OR r.rolbypassrls "
@@ -185,6 +195,8 @@ def sealed_theme_ids_since(conn, since):
         # A privatization batch is bounded at 60 s per statement.
         cur.execute("SET LOCAL lock_timeout = '120s'")
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (PRIVATIZATION_LOCK_KEY,))
+        # A seal gives up on the lock after 3 s, so never queue that long here.
+        cur.execute("SET LOCAL lock_timeout = '1s'")
         cur.execute("SELECT clock_timestamp()::text")
         cutoff = cur.fetchone()[0]
         cur.execute(
