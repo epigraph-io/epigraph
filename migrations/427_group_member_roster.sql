@@ -62,7 +62,7 @@
 --     through its 'operator' arm: an active team or community the linked
 --     person, a live human operator, holds an unrevoked DIRECT row of.
 --
--- The acting arm is 234's derivation, called and not copied, so an agent reads
+-- The acting arm is 234's derivation, called and not copied, so a LINKED agent reads
 -- the roster of a team exactly while it reads the team through its person, and
 -- loses it when the link retires, the person leaves the group or the person's
 -- registration is revoked. The stamp is never the proof: any holder of the
