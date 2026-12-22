@@ -21,7 +21,10 @@
 //! ([`passage_retention_permitted`]), which is migration 349's rule. When NO
 //! paper row has the DOI (a re-keyed paper), a paper asserting the claim
 //! (now, or in a retracted `asserts` edge) keeps the row if its licence
-//! permits; with none of those the licence is unknown.
+//! permits; with none of those the licence is unknown. When the DOI has paper
+//! rows but none records a licence, a paper asserting the claim whose licence
+//! permits holds the row: the passage may be that paper's. A licence recorded
+//! under the DOI answers for its own text, whatever another paper permits.
 //!
 //! A PLACEHOLDER DOI (`unknown`, `n/a`: [`is_placeholder_document_key`]) names
 //! no document, so the paper row under it answers for none of the works merged
@@ -550,6 +553,9 @@ const HELD_UNNAMED: &str =
 const HELD_UNSETTLED: &str =
     "placeholder DOI: the papers asserting its claim do not settle its licence";
 
+const HELD_ASSERTER: &str =
+    "its DOI's paper has no licence recorded, and a paper asserting its claim permits retention";
+
 /// A paper asserting a row's claim.
 #[derive(Debug, Clone)]
 struct Asserter {
@@ -617,7 +623,10 @@ async fn judge(
     // Whose licence its DOI does not answer.
     let unanswered: Vec<Uuid> = rows
         .iter()
-        .filter(|r| of_doi(r).is_none() || r.has_placeholder_doi())
+        .filter(|r| {
+            r.has_placeholder_doi()
+                || of_doi(r).is_none_or(|papers| papers.iter().all(|p| p.licence.is_none()))
+        })
         .map(|r| r.claim_id)
         .collect();
     let asserters = read_asserters(conn, &unanswered).await?;
@@ -747,7 +756,13 @@ fn judge_row(
         old_signature: r.signature,
         old_signer: r.signer_id,
     });
-    if strip.basis.holds() {
+    if !placeholder
+        && papers.iter().all(|p| p.licence.is_none())
+        && asserting.iter().any(|a| a.paper.permits())
+    {
+        // No paper row at all was answered above.
+        Verdict::Kept(HELD_ASSERTER, strip)
+    } else if strip.basis.holds() {
         Verdict::Kept(strip.basis.label(), strip)
     } else if !named {
         Verdict::Kept(HELD_UNNAMED, strip)

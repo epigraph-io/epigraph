@@ -1128,3 +1128,28 @@ async fn asserts(db: impl sqlx::PgExecutor<'_>, claim: Uuid, doi: &str) {
     .await
     .expect("asserts");
 }
+
+/// The DOI's own paper records nothing, and a licensed work asserts the claim:
+/// the passage may be that work's. A licence recorded as closed under the DOI
+/// answers for its own text.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_licensed_work_asserting_the_claim_holds_a_row_nobody_licensed(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 65).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-asserter").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: asserter").await;
+    paper(&pool, CLOSED, "Closed", None, None).await;
+    paper(&pool, OPEN, "Work", Some("CC-BY-4.0"), None).await;
+    asserts(&pool, claim, OPEN).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("W", CLOSED);
+    let id = old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_3", &body).await;
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    let held = format!("a paper asserting its claim permits retention: 1 (e.g. {id})\n");
+    assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
+    assert!(dry.stdout.contains(&held), "{}", dry.show());
+    licence(&pool, CLOSED, "CC-BY-NC-4.0").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+}
