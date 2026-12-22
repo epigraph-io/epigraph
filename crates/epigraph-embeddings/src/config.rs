@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 /// Default embedding dimension for `OpenAI` text-embedding-3-small
 pub const DEFAULT_OPENAI_DIMENSION: usize = 1536;
 
+/// The `embedding_spaces` name (migration 420) of `claims.embedding`:
+/// `text-embedding-3-small` at 1536. Boot logs name the space with it.
+pub const OPENAI_SMALL_SPACE: &str = "openai-3-small-1536";
+
 /// Default embedding dimension for the offline (`local`) configuration
 pub const DEFAULT_LOCAL_DIMENSION: usize = 384;
 
@@ -65,8 +69,9 @@ impl EmbeddingConfig {
 
     /// Create an offline configuration (no API, rate limiting off).
     ///
-    /// No provider in this crate runs a local model; this is the configuration
-    /// the deterministic `MockProvider` is usually built from in tests.
+    /// This is the configuration the deterministic `MockProvider` is usually
+    /// built from in tests. The local model (`LoopbackProvider`) does not read
+    /// it: its model and dimension come from its embedding space.
     #[must_use]
     pub const fn local(dimension: usize) -> Self {
         Self {

@@ -28,6 +28,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # Tokenization for truncation logic
 tiktoken-rs = { version = "0.5", optional = true }
 
+# Weights hash of the local model
+sha2 = { workspace = true, optional = true }
+
 [dev-dependencies]
 tokio-test = "0.4"
 wiremock = "0.6"  # HTTP fixture for the OpenAI provider tests
@@ -36,10 +39,12 @@ proptest = { workspace = true }
 [features]
 # `openai` by default: every consumer already gets it through the workspace dep,
 # and CI's bare `cargo test -p epigraph-embeddings` must compile
-# tests/openai_provider_http.rs, which is `cfg(feature = "openai")`.
-default = ["openai"]
+# tests/openai_provider_http.rs, which is `cfg(feature = "openai")`. `local`
+# likewise, for tests/loopback_provider_http.rs.
+default = ["openai", "local"]
 openai = ["reqwest", "tiktoken-rs"]  # Enable OpenAI API support
 jina = ["reqwest"]  # Enable Jina multimodal embedding API support
+local = ["reqwest", "sha2"]  # Local model on a loopback inference server
 
 [[test]]
 name = "embeddings_tests"

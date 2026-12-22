@@ -29,8 +29,9 @@
 //! # Architecture
 //!
 //! The embedding service is designed with:
-//! - **Provider abstraction**: `OpenAI` and Jina backends, plus a deterministic
-//!   `MockProvider` for tests and keyless development (there is no local model)
+//! - **Provider abstraction**: `OpenAI` and Jina backends, a local model on a
+//!   loopback server (`LoopbackProvider`), and a deterministic `MockProvider`
+//!   for tests and keyless development
 //! - **Caching**: Prevent duplicate API calls for identical text
 //! - **Rate limiting**: Respect API rate limits to prevent throttling
 //! - **Normalization**: All embeddings are unit vectors for consistent similarity
@@ -71,6 +72,8 @@ pub use service::{EmbeddingService, MultimodalEmbeddingService, MultimodalInput,
 pub use providers::{
     JinaProvider, MockMultimodalProvider, MockProvider, OpenAiProvider, RetryPolicy,
 };
+#[cfg(feature = "local")]
+pub use providers::{LocalSpace, LoopbackProvider, LoopbackSettings};
 
 // Re-export utility types
 pub use cache::EmbeddingCache;
