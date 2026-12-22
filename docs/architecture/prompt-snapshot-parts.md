@@ -30,6 +30,8 @@ snapshot cannot be recorded without its parts.
 
 `host_meta` is not part of the key: a new host build with an unchanged prompt
 is the same snapshot, as before, and the row keeps the first start's metadata.
+It is stored as sent, nulls included; absent or `null` is `{}`. The old document
+form drops its two keys when they are null.
 
 A part name matches `^[a-z][a-z0-9_]{0,62}$`; a snapshot has at most 64 parts.
 A refused file is named in `blob_refused` and has no part row. An absent file

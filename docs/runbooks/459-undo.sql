@@ -10,8 +10,8 @@
 --
 -- WHAT IT REFUSES (55000, nothing changed): a snapshot the old shape cannot
 -- hold, i.e. a part or a refused name other than the four files, or host
--- metadata other than a `runner_version` and `host_sha` string of at most 255
--- characters. Such rows are append-only history; decide about them by hand.
+-- metadata other than a `runner_version` and `host_sha` that is null or a
+-- string of at most 255 characters. Such rows are append-only history; decide about them by hand.
 --
 -- Every snapshot keeps its id. No row count is checked: 459's count was a
 -- condition for the reshape, and rows recorded since are kept.
@@ -32,7 +32,7 @@ BEGIN
     SELECT array_agg(f.sig ORDER BY f.sig) INTO v_bad
       FROM (VALUES
               ('public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)',
-               '6092a74d4a949316fb22331310c01928', '5a7f1f4fb43469a77a76f43476aa1727'),
+               'd8dcfe0f95361cac92f9f563be4d447f', '5a7f1f4fb43469a77a76f43476aa1727'),
               ('public.epigraph_agent_prompt_history(uuid)',
                'a1206ba3f0f994b4631da8ffef326513', '60d01670c08e08d2291927a148e1b520'),
               ('public.epigraph_agent_prompt_history_meta(uuid, integer, uuid, timestamptz, uuid, integer)',
@@ -88,7 +88,7 @@ BEGIN
                     WHERE p.snapshot_id = s.id AND p.part_name <> ALL (c_files))
         OR EXISTS (SELECT 1 FROM jsonb_each(s.host_meta) m
                     WHERE m.key NOT IN ('runner_version', 'host_sha')
-                       OR jsonb_typeof(m.value) <> 'string'
+                       OR jsonb_typeof(m.value) NOT IN ('string', 'null')
                        OR length(m.value #>> '{}') > 255);
     IF v_bad IS NOT NULL THEN
         RAISE EXCEPTION '459-undo: snapshot(s) % hold parts or host metadata the four file '

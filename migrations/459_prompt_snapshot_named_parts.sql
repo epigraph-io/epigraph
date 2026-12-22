@@ -521,10 +521,8 @@ BEGIN
                            'host_sha', p_snapshot ->> 'host_sha'));
     ELSE
         v_parts := p_snapshot -> 'parts';
-        v_host_meta := jsonb_strip_nulls(p_snapshot -> 'host_meta');
-        IF v_host_meta IS NULL OR jsonb_typeof(v_host_meta) = 'null' THEN
-            v_host_meta := '{}'::jsonb;
-        END IF;
+        -- As sent; absent or null is no metadata.
+        v_host_meta := COALESCE(NULLIF(p_snapshot -> 'host_meta', 'null'::jsonb), '{}'::jsonb);
     END IF;
     IF v_parts IS NULL OR jsonb_typeof(v_parts) <> 'object' THEN
         RAISE EXCEPTION 'epigraph_register_agent_identity: snapshot.parts must be a JSON object'

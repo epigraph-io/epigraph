@@ -279,6 +279,35 @@ async fn the_document_before_459_and_the_parts_document_are_one_snapshot(pool: P
     }
 }
 
+/// The host's metadata is stored as sent, nulls included, at every depth;
+/// absent or null is the empty object. The document from before 459 stores its
+/// two values, without a null one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_host_metadata_is_stored_as_sent(pool: PgPool) {
+    let parts = |meta: Value| json!({"parts": {}, "host_meta": meta, "in_prompt": {}});
+    let sent = json!({"a": null, "b": {"c": null, "d": [null, 1]}, "host_sha": null});
+    let mut old = legacy("r", "l");
+    old["host_sha"] = Value::Null;
+    for (doc, want) in [
+        (parts(sent.clone()), sent),
+        (parts(json!({})), json!({})),
+        (parts(Value::Null), json!({})),
+        (json!({"parts": {}, "in_prompt": {}}), json!({})),
+        (old, json!({"runner_version": "runner-1"})),
+    ] {
+        let r = register_raw(&pool, random32(), None, "g", doc.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{doc}: {e}"));
+        let got: Value =
+            sqlx::query_scalar("SELECT host_meta FROM agent_prompt_snapshots WHERE id = $1")
+                .bind(r.snapshot_id)
+                .fetch_one(&pool)
+                .await
+                .expect("the snapshot");
+        assert_eq!(got, want, "{doc}");
+    }
+}
+
 /// The key is the part SET: the same file under another name, another file
 /// under the same name, one part fewer, one part refused instead of stored or
 /// absent, and other parts in the prompt are each a new snapshot. Host
@@ -1036,12 +1065,27 @@ async fn the_undo_restores_the_catalog_and_refuses_what_it_cannot_hold(pool: PgP
     refused("a later re-statement").await;
     sqlx::raw_sql(&def).execute(&pool).await.expect("restore");
 
+    // POSITIVE CONTROL: a null of the two old values is one the columns hold.
+    let doc = json!({"parts": {}, "in_prompt": {},
+                     "host_meta": {"runner_version": null, "host_sha": "abc"}});
+    let held = register_raw(&pool, random32(), None, "g", doc)
+        .await
+        .expect("register");
+
     for run in 1..=2 {
         sqlx::raw_sql(UNDO)
             .execute(&pool)
             .await
             .unwrap_or_else(|e| panic!("undo run {run}: {e}"));
         assert_eq!(catalog(&pool).await, below, "run {run}");
+        let host: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT runner_version, host_sha FROM agent_prompt_snapshots WHERE id = $1",
+        )
+        .bind(held.snapshot_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the held snapshot");
+        assert_eq!(host, (None, Some("abc".to_string())), "run {run}");
     }
 }
 
