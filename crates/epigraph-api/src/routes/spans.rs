@@ -132,6 +132,8 @@ pub(crate) const NOT_SPOKEN_FOR: &str =
 /// be stored as given, so any `claims:write` holder could credit another
 /// agent's identity with activity it never performed.
 ///
+/// `POST /api/v1/hypothesis` takes its author by the same rule.
+///
 /// `conn` is the caller's stamped connection; the binding read is a
 /// `SECURITY DEFINER` function that does not depend on the stamp.
 #[cfg(feature = "db")]

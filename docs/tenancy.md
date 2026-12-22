@@ -612,7 +612,7 @@ An APPLICATION session with NO principal (a write on an unstamped connection)
 is an unbound writer: refused `OPL01` once armed, so a path that forgot to
 stamp its viewer fails closed instead of writing as the author its request
 named (with the valve open, the author is then the one checked). The REST
-handlers that take the author from the request (`POST /api/v1/claims`,
+handlers whose request may name an author (`POST /api/v1/claims`,
 `/api/v1/submit/packet`, `/api/v1/hypothesis`, `/api/v1/policy-challenges`)
 write on a transaction stamped with the caller's viewer, so the caller is the
 writer the trigger binds; any other claim write on an unstamped application

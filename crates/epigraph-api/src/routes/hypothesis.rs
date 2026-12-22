@@ -46,7 +46,9 @@ pub struct CreateHypothesisRequest {
     pub statement: String,
     pub research_question: Option<String>,
     pub search_radius: Option<f64>,
-    pub agent_id: Uuid,
+    /// The hypothesis's author: the caller when omitted; otherwise the caller
+    /// itself, or an agent it operates.
+    pub agent_id: Option<Uuid>,
 }
 
 /// POST /api/v1/hypothesis — Create a hypothesis claim with VOI assessment.
@@ -79,6 +81,19 @@ pub async fn create_hypothesis(
         reason: "a hypothesis must be owned by a principal".into(),
     })?;
 
+    // A hypothesis is authored by its caller, or by an agent the caller
+    // operates (`attributed_agent`, the rule spans, events and
+    // `POST /api/v1/edges` share). Any other `agent_id` is a 403 here, before
+    // the statement is embedded and before anything is written. The caller
+    // itself needs no binding read.
+    let author = match request.agent_id {
+        Some(named) if named != principal => {
+            let mut read = state.read_as(&viewer).await?;
+            crate::routes::spans::attributed_agent(&mut read, &viewer, Some(named)).await?
+        }
+        _ => principal,
+    };
+
     // 1. Embed the hypothesis
     let embedder = state.embedding_service().ok_or(ApiError::InternalError {
         message: "Embedding service not configured".into(),
@@ -105,18 +120,13 @@ pub async fn create_hypothesis(
     // unauthenticated body field lets a caller place rows into a group it is
     // not a member of.
     //
-    // AUTHORSHIP IS A SEPARATE QUESTION AND IS STILL OPEN. `claims.agent_id`
-    // continues to come from the body; nothing here checks that the caller may
-    // author as it, and this handler deliberately does not invent that check --
-    // see `routes/claims.rs::create_claim`, which documents the same decoupling
-    // and the in-repo consumer that constrains any answer. Tracked as
-    // `D-PR16-claim-authorship-is-not-a-credential` in
-    // `docs/tenancy/progress.json`, with an owner.
+    // The author may differ from the principal (an operator recording its
+    // agent's hypothesis); the owner is the principal's group either way.
     //
     // THE CLAIM IS WRITTEN ON A TRANSACTION STAMPED WITH THE VIEWER, so that
-    // migration 122's claims trigger binds the authenticated caller whenever
-    // the body's `agent_id` names someone else (the caller must be bound, and
-    // may name only an author of its own human). The frame bind, the prior and
+    // migration 122's claims trigger binds the authenticated caller when the
+    // author is an agent it operates (the caller must be bound, and may name
+    // only an author of its own human). The frame bind, the prior and
     // the VOI score go on the SAME transaction: row security admits each only
     // for an owner group in the session's writable set.
     //
@@ -135,7 +145,7 @@ pub async fn create_hypothesis(
             statement: &request.statement,
             research_question: request.research_question.as_deref(),
             search_radius: request.search_radius.unwrap_or(0.3),
-            agent_id: request.agent_id,
+            agent_id: author,
             decl,
             vector: &epigraph_db::pgvector_literal(&embedding),
             // Stored only from the provider that owns `claims.embedding`

@@ -1566,11 +1566,15 @@ receives nothing.
   re-mint through `/oauth/token`.
 - **Ownership comes from the token, not the body.** `claims.owner_group_id`
   for a hypothesis is derived from the authenticated principal, as in
-  `routes/claims.rs::create_claim`. `claims.agent_id` still comes from the
-  body, so a *delegating* caller (authenticated as A, posting `agent_id: B`)
-  writes rows authored by B and owned by A's personal group. That is
-  deliberate: `agent_id` records who said it, and `owner_group_id` records
-  who is accountable for the row.
+  `routes/claims.rs::create_claim`.
+- **A hypothesis is authored by its caller.** The body's `agent_id` is
+  optional and defaults to the caller. It may name another agent only when
+  the caller is the human operating that agent through a live binding (the
+  rule `POST /api/v1/spans`, `/api/v1/events` and `/api/v1/edges` apply); the
+  row is then authored by the agent and owned by the operator's personal
+  group. Any other `agent_id` is a `403` and nothing is written. The
+  experiment routes are stricter: an experiment and its analysis are authored
+  by the caller only.
 - **The VOI score is scoped to the hypothesis's readers.** `voi.score`,
   `voi.neighbor_count`, `voi.avg_belief_gap` and `neighborhood_size`
   aggregate an embedding-neighbourhood scan of `claims`, and the score is
