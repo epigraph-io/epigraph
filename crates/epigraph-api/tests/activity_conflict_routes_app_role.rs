@@ -155,18 +155,50 @@ async fn resolve(
     caller: Uuid,
     (winner, loser): (Uuid, Uuid),
 ) -> Result<Json<Value>, ApiError> {
+    let lesson = "prefer direct measurements";
+    resolve_pair(pool, state, caller, (winner, loser), winner, lesson).await
+}
+
+async fn resolve_pair(
+    pool: &PgPool,
+    state: &AppState,
+    caller: Uuid,
+    pair: (Uuid, Uuid),
+    winner: Uuid,
+    lesson: &str,
+) -> Result<Json<Value>, ApiError> {
     conflicts::resolve_conflict(
         viewer(pool, caller).await,
         State(state.clone()),
         Some(Extension(auth(caller, &["claims:admin"]))),
-        Path((winner, loser)),
+        Path(pair),
         body(json!({
             "winner_id": winner,
             "resolution": "the winner was measured directly",
-            "lesson": "prefer direct measurements",
+            "lesson": lesson,
         })),
     )
     .await
+}
+
+/// A public claim owned by `group`: anyone reads it, its writers settle it.
+async fn public_claim_in(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
+    let id = seed_public_claim(pool, agent, content).await;
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("own the public claim");
+    id
+}
+
+/// Every challenge in the database, whatever claim it is on.
+async fn challenges(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM challenges")
+        .fetch_one(pool)
+        .await
+        .expect("count challenges")
 }
 
 const CHALLENGES_ON: &str = "SELECT count(*) FROM challenges WHERE claim_id = $1";
@@ -245,6 +277,42 @@ async fn a_caller_who_may_not_settle_the_losing_claim_writes_nothing(pool: PgPoo
     let _ = resolve(&pool, &state, owner, (open, public_loser))
         .await
         .expect("CONTROL: the owner resolves the pair the stranger was refused");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_winner_that_is_neither_claim_is_a_400(pool: PgPool) {
+    let state = state_without_a_raw_pool(&pool).await;
+    let (owner, group) = seed_agent_with_group(&pool, "winner-owner").await;
+    let a = seed_group_claim(&pool, owner, group, "claim a").await;
+    let b = seed_group_claim(&pool, owner, group, "claim b").await;
+
+    let refused = resolve_pair(&pool, &state, owner, (a, b), Uuid::new_v4(), "lesson").await;
+    assert!(
+        matches!(&refused, Err(ApiError::ValidationError { field, .. }) if field == "winner_id"),
+        "{refused:?}"
+    );
+    assert_eq!(challenges(&pool).await, 0, "no challenge");
+
+    // CONTROL: the second claim of the path may win, and the first then loses.
+    let _ = resolve_pair(&pool, &state, owner, (a, b), b, "lesson")
+        .await
+        .expect("CONTROL: claim b wins");
+    assert_eq!(count(&pool, CHALLENGES_ON, a).await, 1);
+    assert_eq!(challenges(&pool).await, 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_paired_with_itself_is_a_400(pool: PgPool) {
+    let state = state_without_a_raw_pool(&pool).await;
+    let (owner, group) = seed_agent_with_group(&pool, "itself-owner").await;
+    let claim = seed_group_claim(&pool, owner, group, "one claim").await;
+
+    let refused = resolve(&pool, &state, owner, (claim, claim)).await;
+    assert!(
+        matches!(&refused, Err(ApiError::ValidationError { field, .. }) if field == "claim_b_id"),
+        "{refused:?}"
+    );
+    assert_eq!(challenges(&pool).await, 0, "no challenge");
 }
 
 async fn learning_events(

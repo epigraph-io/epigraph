@@ -315,6 +315,7 @@ const RESOLVE_NOT_CLAIM_WRITER: &str = "resolving a conflict accepts a challenge
 /// the event is best-effort under a savepoint.
 ///
 /// # Errors
+/// - 400: a claim paired with itself, or a `winner_id` that is neither claim
 /// - 403: no `claims:admin`, an elevated (read-only) request, or a caller that
 ///   does not write the losing claim's owning group
 /// - 404: a claim that does not exist or that the caller cannot read
@@ -339,10 +340,21 @@ pub async fn resolve_conflict(
             reason: "resolving a conflict needs an authenticated resolver".to_string(),
         });
     };
+    if claim_a_id == claim_b_id {
+        return Err(ApiError::ValidationError {
+            field: "claim_b_id".to_string(),
+            reason: "a conflict is between two different claims".to_string(),
+        });
+    }
     let loser_id = if request.winner_id == claim_a_id {
         claim_b_id
-    } else {
+    } else if request.winner_id == claim_b_id {
         claim_a_id
+    } else {
+        return Err(ApiError::ValidationError {
+            field: "winner_id".to_string(),
+            reason: "winner_id must be one of the two conflicting claims".to_string(),
+        });
     };
 
     let mut tx = state.write_as(&viewer, "resolve_conflict").await?;
