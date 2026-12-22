@@ -117,6 +117,11 @@ const CLAUSES: &[(&str, &str, &str)] = &[
         "the refusal's machine-readable rule",
     ),
     (
+        "supersede_claim",
+        "data.error=\"borrow_server_cannot_write_group\"",
+        "a claims:admin borrow onto a group the server's agent cannot write either",
+    ),
+    (
         "find_agent",
         "or made a public assertion",
         "a person who made a public assertion is visible to everyone",

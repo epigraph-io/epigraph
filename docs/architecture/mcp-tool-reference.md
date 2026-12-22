@@ -2253,6 +2253,14 @@ truth_value and its cached belief, plausibility and pignistic_prob;
 belief_cascade.targets names only those the cascade found a BBA or cache to
 repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim.
 
+**A borrow this server's agent cannot use.** A `claims:admin` caller that does
+not write the claim's group acts as this server's agent. When the database
+refuses that agent's write to the group too, the call answers
+`INVALID_REQUEST` with `data.error="borrow_server_cannot_write_group"`,
+`claim_id`, `owner_group_id` and `retryable: false`, and nothing is written.
+Supersede the claim as an agent that writes the group, or through the
+operator's audited `custodial-supersede` on the maintenance connection.
+
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`
 (a compound's cached belief folds its own BBAs), `truth_value` and the cached
