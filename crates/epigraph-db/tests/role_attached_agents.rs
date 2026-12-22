@@ -3399,13 +3399,14 @@ async fn other_principals_rewrite_an_attached_agents_claim_after_the_end(pool: P
 
 /// The real supersede path (`ClaimRepository::supersede_act_conn`) retires the
 /// predecessor and inserts its successor in one transaction. A human's
-/// supersede of its attached agent's CURRENT claim, after the end, is refused
-/// ROL01 as a whole: the successor INHERITS the attached agent as its author,
-/// and the claims trigger's attribution check refuses naming it in the gap
-/// (the retire alone is admitted since 434). CONTROL: the same human
-/// supersedes its unattached agent's claim.
+/// supersede of its attached agent's CURRENT claim, after the end, lands: the
+/// retire is admitted since 434 (the claim follows its owner group), and since
+/// ownership P3 the successor is credited to the human that wrote it, so
+/// nothing names the attached agent in its gap. CONTROL: the same human
+/// supersedes its unattached agent's claim. NEGATIVE CONTROL: a successor that
+/// does name the attached agent as its author is still refused ROL01.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_humans_supersede_of_an_attached_agents_claim_is_refused_after_the_end(pool: PgPool) {
+async fn a_humans_supersede_of_an_attached_agents_claim_is_the_humans_after_the_end(pool: PgPool) {
     seed_role(&pool, ROLE).await;
     let (h, h_group) = human(&pool, "holder").await;
     let attached = agent_of(&pool, h, "curator").await;
@@ -3436,27 +3437,53 @@ async fn a_humans_supersede_of_an_attached_agents_claim_is_refused_after_the_end
                     epigraph_db::SupersedeActor::new(h, epigraph_db::SupersedeTool::SupersedeClaim),
                 )
                 .await;
+                let author: Option<Uuid> = match &r {
+                    Ok((successor, _)) => Some(
+                        sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+                            .bind(successor)
+                            .fetch_one(&mut *conn)
+                            .await
+                            .expect("the successor's author"),
+                    ),
+                    Err(_) => None,
+                };
                 sqlx::query("ROLLBACK")
                     .execute(&mut *conn)
                     .await
                     .expect("rollback");
                 unstamp(&mut conn).await;
-                (conn, r)
+                (conn, r.map(|_| author))
             })
             .await
         }
     };
-    supersede(own)
-        .await
-        .expect("CONTROL: the human supersedes its unattached agent's claim");
-    let refused = supersede(theirs).await;
-    assert!(
-        matches!(
-            refused,
-            Err(epigraph_db::DbError::RoleHolderRequired { .. })
-        ),
-        "the human's supersede of the attached agent's claim after the end: {refused:?}"
+    for (claim, what) in [
+        (own, "CONTROL: the unattached agent's claim"),
+        (theirs, "the attached agent's claim, after the end"),
+    ] {
+        assert_eq!(
+            supersede(claim)
+                .await
+                .unwrap_or_else(|e| panic!("the human supersedes {what}: {e:?}")),
+            Some(h),
+            "{what}: the successor is credited to the human that wrote it"
+        );
+    }
+
+    const NAME_THEM: &str = "INSERT INTO claims (id, content, content_hash, truth_value, \
+                                     agent_id, is_current, visibility, owner_group_id) \
+         SELECT gen_random_uuid(), 'a claim naming the attached agent', \
+                sha256('a claim naming the attached agent'::bytea), 0.5, $2::uuid, true, \
+                'public', c.owner_group_id FROM claims c WHERE c.id = $1";
+    let named = run_as(&pool, Some(h), h_group, NAME_THEM, theirs, attached).await;
+    assert_eq!(
+        code_of(&named).as_deref(),
+        Some(ROL01),
+        "NEGATIVE CONTROL: a new claim naming the attached agent in its gap: {named:?}"
     );
+    run_as(&pool, Some(h), h_group, NAME_THEM, theirs, plain)
+        .await
+        .expect("CONTROL: the same insert naming the unattached agent lands");
 }
 
 /// A multi-row truth UPDATE in the shape `ClaimRepository::
