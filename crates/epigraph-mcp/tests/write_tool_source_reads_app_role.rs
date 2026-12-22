@@ -768,3 +768,62 @@ async fn refresh_promotion_refuses_a_foreign_public_variant_on_both_roles(pool: 
         assert_eq!(promotion_of(&pool, variant).await, None, "{role}");
     }
 }
+
+/// Another group's PRIVATE variant behind a PUBLIC `variant_of` edge:
+/// the caller reads the edge, so the refresh reaches its write, but not the
+/// claim. The answer is "not found" and never `not_claim_writer`, which would
+/// confirm the claim. On both roles. Mutation caught: the unreadable arm
+/// removed from `refresh_workflow_promotion`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn refresh_promotion_does_not_confirm_an_unreadable_variant(pool: PgPool) {
+    let (_caller, _auth, viewer, _group) = member(&pool).await;
+    let (author, _a, _v, theirs) = member(&pool).await;
+    let parent = private_claim(&pool, author, theirs, "unreadable workflow parent", 0.5).await;
+    let variant = private_claim(&pool, author, theirs, "unreadable workflow variant", 0.5).await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'variant_of') RETURNING id",
+    )
+    .bind(variant)
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .expect("variant_of edge");
+    sqlx::query(
+        "UPDATE edges SET visibility = 'public', owner_group_id = $2, co_owner_group_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(edge)
+    .bind(fixture::world_group(&pool).await)
+    .execute(&pool)
+    .await
+    .expect("make the edge public");
+    for (role, server) in [
+        ("app", app_role_server(&pool).await),
+        ("superuser", build_test_server(pool.clone())),
+    ] {
+        let assessed = epigraph_mcp::tools::workflows::evaluate_workflow_promotion(
+            &server,
+            &viewer,
+            promotion_params(variant),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{role}: evaluate answers: {e:?}"));
+        assert_eq!(
+            first_text(&assessed)["parent_id"],
+            parent.to_string(),
+            "PREMISE: {role}: the caller reads the edge"
+        );
+        let e = epigraph_mcp::tools::workflows::refresh_workflow_promotion(
+            &server,
+            &viewer,
+            promotion_params(variant),
+        )
+        .await
+        .expect_err("an unreadable variant is not refreshed");
+        assert!(e.message.contains("not found"), "{role}: {e:?}");
+        let data = e.data.clone().unwrap_or_default();
+        assert_ne!(data["rule"], "not_claim_writer", "{role}: {e:?}");
+        assert_eq!(promotion_of(&pool, variant).await, None, "{role}");
+    }
+}

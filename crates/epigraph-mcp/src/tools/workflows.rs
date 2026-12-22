@@ -460,8 +460,9 @@ pub async fn refresh_workflow_promotion(
     .await
     .map_err(crate::errors::db_caller_error)?;
     if !written {
-        // A claim the caller can read is named; one it cannot answers as a
-        // missing id does.
+        // A claim the caller can read is named. One it cannot read is reached
+        // through a `variant_of` edge it CAN read (a public edge), and is
+        // answered as not found, so the refusal does not confirm it.
         let readable = ClaimRepository::tenancy_of_conn(&mut tx, viewer, &[variant_id])
             .await
             .map_err(internal_error)?;
