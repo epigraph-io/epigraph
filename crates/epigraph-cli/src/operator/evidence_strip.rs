@@ -1,0 +1,1119 @@
+//! `strip-evidence-passages`: replace the verbatim source passage an old
+//! literature evidence row stores with the citation, locator and BLAKE3 hash a
+//! licence-gated ingest writes today, and re-sign the row; and
+//! `verify-evidence-strip`, its read-only check (backlog a27d2afa).
+//!
+//! # What is stripped
+//!
+//! An `evidence` row of type `reference` with `properties.type =
+//! 'literature'`, in one of the two shapes written before the licence gate:
+//!
+//! * MARKER (the document ingest): `Source: <title> (DOI: <doi>). Passage:
+//!   '<passage>'`, target `level_<n>`;
+//! * BARE (the `ingest_literature` CLI): the passage alone, target `Page <n>`
+//!   or `Full document`.
+//!
+//! Both only when no paper row under the row's DOI (every stored spelling,
+//! every scope) has a licence that permits retention
+//! ([`passage_retention_permitted`]), which is migration 349's rule. When NO
+//! paper row has the DOI (a re-keyed paper), a paper asserting the claim
+//! answers instead, and with none of those the licence is unknown.
+//!
+//! The strip cannot be undone from the graph, so the match is exact and
+//! everything else is counted and left alone: a sealed row, a row whose
+//! `content_hash` is not the BLAKE3 of its body, a marker row that does not
+//! parse back to itself, another writer's literature shape, a body that keeps
+//! a passage beside its hash. Figure rows are counted, never touched. So are
+//! claims: a paragraph (level 2) claim's own content is not evidence.
+//!
+//! # What is written
+//!
+//! [`withheld_passage_body`], the ingest's own formatter, with a locator that
+//! ends in `source_verifiable: false`: these rows never recorded a byte span.
+//! A BARE row stored no title; it takes one only from a paper row every reader
+//! of the evidence can read, else [`NO_TITLE`]. The licence named is taken by
+//! the same rule. In one statement: body, `content_hash`, `signature` over it,
+//! `signer_id`, and both embedding columns set to NULL (a stored vector was
+//! derived from the removed text; `reembed` derives a new one). Id, claim,
+//! edges, tenancy and `created_at` stay.
+//!
+//! `signer_id` becomes the server's: a row whose signer was another agent
+//! (the CLI's) reads as the server's from then on. The manifest keeps the
+//! replaced signer and signature, and the census counts rows by signer.
+//!
+//! # Run shape
+//!
+//! Maintenance DSN only. The dry run is READ-ONLY. `--apply` needs
+//! `--expect-count` (the dry run's `to_strip`), `--manifest-out` (a new file),
+//! `--reason`, `--signing-key-file` (64 hex characters, in a file only its
+//! owner can read; never an argument, never printed) and `--signer`, the agent
+//! that key signs for: refused unless the database admits that key for that
+//! agent now. Nothing is ever registered. Batches run in evidence-id order,
+//! each in its own transaction; its lines are `fsync`ed to the manifest BEFORE
+//! its COMMIT and a `committed_batch` line follows it. `--max-batches` stops
+//! early, and a re-run (new count, new manifest) takes the rest. A run holds
+//! the advisory lock [`LOCK_NAME`]. One `security_events` row per run.
+//!
+//! The manifest holds ids, hashes and signatures only, never a title or a
+//! passage.
+//!
+//! # There is no reverse verb
+//!
+//! The passage is gone from the graph; its text is recovered by reading the
+//! source again (a re-ingest under a licence that permits it). A re-ingest
+//! writes evidence for the claims it CREATES, not for one it converges onto,
+//! so it does not rewrite a stripped row. The manifest's hashes identify the
+//! exact passage and body each row held.
+
+use anyhow::{anyhow, bail, Context};
+use epigraph_crypto::{
+    AgentSigner, ContentHasher, SignatureScheme, SignatureVerifier, SignedEntity,
+};
+use epigraph_db::repos::agent_key::KeyAdmissionEnd;
+use epigraph_db::repos::paper::canonical_document_key;
+use epigraph_db::AgentKeyRepository;
+use epigraph_ingest::common::licence::{passage_retention_permitted, withheld_passage_body};
+use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
+use serde_json::{json, Value};
+use sqlx::{Connection, PgConnection, PgPool};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// The manifest's `manifest` key.
+pub const OPERATION: &str = "strip-evidence-passages";
+/// The manifest format version this build writes and reads.
+pub const VERSION: i64 = 1;
+/// `security_events.event_type` of an applied run.
+pub const EVENT_APPLY: &str = "evidence.passage_strip";
+/// The session advisory lock an applied run holds throughout.
+pub const LOCK_NAME: &str = "epigraph-operator:strip-evidence-passages";
+/// The largest batch a run takes.
+pub const MAX_BATCH: usize = 5_000;
+/// The title a BARE row's new body names when no paper row its readers can
+/// read has one.
+pub const NO_TITLE: &str = "title not recorded";
+
+const PASSAGE_OPEN: &str = "Passage: '";
+const KEY_FILE_MAX_BYTES: u64 = 1024;
+
+/// The run's options.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub apply: bool,
+    pub expect_count: Option<u64>,
+    pub manifest_out: Option<PathBuf>,
+    pub reason: String,
+    pub signing_key_file: Option<PathBuf>,
+    pub signer: Option<Uuid>,
+    pub batch_size: usize,
+    pub max_batches: Option<usize>,
+    pub lock_timeout: String,
+    pub statement_timeout: String,
+}
+
+/// Refuse a bad option set before any connection.
+///
+/// # Errors
+/// `--batch-size` out of range; under `--apply`, any of its required options
+/// missing, or a manifest path that exists.
+pub fn validate(o: &Options) -> anyhow::Result<()> {
+    if o.batch_size == 0 || o.batch_size > MAX_BATCH {
+        bail!("--batch-size must be 1..={MAX_BATCH}");
+    }
+    if o.apply {
+        if o.expect_count.is_none() {
+            bail!("--apply needs --expect-count <the dry run's to_strip>");
+        }
+        let Some(path) = &o.manifest_out else {
+            bail!("--apply needs --manifest-out <a new file>");
+        };
+        if path.exists() {
+            bail!(
+                "--manifest-out {} exists; a manifest is never overwritten",
+                path.display()
+            );
+        }
+        if o.reason.trim().is_empty() {
+            bail!("--apply needs --reason <text>");
+        }
+        if o.signing_key_file.is_none() {
+            bail!("--apply needs --signing-key-file <the server signer's key file>");
+        }
+        if o.signer.is_none() {
+            bail!("--apply needs --signer <the agent that key signs for>");
+        }
+    }
+    Ok(())
+}
+
+/// Read an Ed25519 private key file. No error carries its content.
+///
+/// # Errors
+/// Not a regular file (a symlink included), another user's, open to group or
+/// others, or not 64 hex characters.
+pub fn read_key_file(path: &Path) -> anyhow::Result<AgentSigner> {
+    use std::os::unix::fs::MetadataExt;
+    let shown = path.display();
+    let named = std::fs::symlink_metadata(path).with_context(|| format!("signing key {shown}"))?;
+    if !named.file_type().is_file() {
+        bail!("signing key {shown} is not a regular file (a symlink is never followed)");
+    }
+    let file = File::open(path).with_context(|| format!("signing key {shown}"))?;
+    let meta = file.metadata()?;
+    if (meta.dev(), meta.ino()) != (named.dev(), named.ino()) {
+        bail!("signing key {shown} was replaced while it was being opened");
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        bail!("signing key {shown} is not owned by this process's user");
+    }
+    if meta.mode() & 0o077 != 0 {
+        bail!("signing key {shown} is open to group or others (want mode 0600 or 0400)");
+    }
+    let mut text = String::new();
+    file.take(KEY_FILE_MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| anyhow!("signing key {shown} is not readable text"))?;
+    let decoded = hex::decode(text.trim())
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+    let Some(mut secret) = decoded else {
+        bail!("signing key {shown} is not 64 hex characters");
+    };
+    let signer = AgentSigner::from_bytes(&secret)
+        .map_err(|_| anyhow!("signing key {shown} is not a usable Ed25519 key"));
+    secret.fill(0);
+    signer
+}
+
+/// Refuse a key the database does not admit for `signer` now.
+async fn require_admitted(pool: &PgPool, signer: Uuid, key: &[u8; 32]) -> anyhow::Result<()> {
+    let admission = AgentKeyRepository::signer_key_admission(pool, signer, key).await?;
+    if admission.end == KeyAdmissionEnd::NotAdmitted {
+        bail!(
+            "refusing: the signing key (public half {}) is not one the database admits for \
+             agent {signer} now; name the agent this key signs for. Nothing was written",
+            hex::encode(key)
+        );
+    }
+    Ok(())
+}
+
+/// What an old body is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shape<'a> {
+    /// Already the citation, locator and hash.
+    Withheld,
+    /// The document ingest's old body.
+    Marker { title: &'a str, passage: &'a str },
+    /// The CLI's old body: the passage alone.
+    Bare { passage: &'a str },
+    /// Neither; the label it is counted under.
+    Other(&'static str),
+}
+
+fn is_withheld(body: &str) -> bool {
+    let tail_ok = body.ends_with(". Passage not retained (licence unknown).")
+        || (body.contains(". Passage not retained (licence: ") && body.ends_with(")."));
+    let hashed = body.split("Passage BLAKE3: ").skip(1).any(|rest| {
+        rest.get(..64)
+            .is_some_and(|h| h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    });
+    body.starts_with("Source: ") && tail_ok && hashed && !body.contains(PASSAGE_OPEN)
+}
+
+/// `Page <n>` / `Full document`, the CLI's two targets, in the wording its
+/// locators use now.
+fn cli_locator(target: &str) -> Option<String> {
+    if target == "Full document" {
+        return Some("full document".to_string());
+    }
+    let n = target.strip_prefix("Page ")?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| format!("page {n}"))
+}
+
+fn is_level(target: &str) -> bool {
+    target
+        .strip_prefix("level_")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Classify a literature body by its writer's exact shape.
+#[must_use]
+pub fn classify<'a>(body: &'a str, doi: &str, target: &str) -> Shape<'a> {
+    if is_withheld(body) {
+        return Shape::Withheld;
+    }
+    if is_level(target) {
+        let parsed = body.strip_prefix("Source: ").and_then(|rest| {
+            let (title, tail) = rest.split_once(&format!(" (DOI: {doi}). {PASSAGE_OPEN}"))?;
+            Some((title, tail.strip_suffix('\'')?))
+        });
+        return match parsed {
+            Some((title, _)) if title.contains(". Passage BLAKE3: ") => {
+                Shape::Other("keeps a passage beside its hash")
+            }
+            Some((title, passage)) => Shape::Marker { title, passage },
+            None if body.contains(". Passage BLAKE3: ") => {
+                Shape::Other("keeps a passage beside its hash")
+            }
+            None => Shape::Other("a level_<n> row that does not parse as a marker body"),
+        };
+    }
+    if cli_locator(target).is_none() {
+        return Shape::Other("another writer's extraction target");
+    }
+    if body.trim().is_empty() {
+        return Shape::Other("an empty body");
+    }
+    if body.starts_with("Source: ") {
+        return Shape::Other("a Page/Full document row whose body is a citation");
+    }
+    Shape::Bare { passage: body }
+}
+
+#[derive(Debug, Clone)]
+struct Paper {
+    title: Option<String>,
+    licence: Option<String>,
+    visibility: String,
+    owner: Uuid,
+}
+
+impl Paper {
+    /// Whether every reader of a row in this tenancy may read the paper row.
+    fn readable_by_readers_of(&self, visibility: &str, owner: Uuid) -> bool {
+        self.visibility == "public" || (visibility == "group" && self.owner == owner)
+    }
+}
+
+/// Every paper row by canonical document key, so a DOI finds its rows under
+/// any stored spelling.
+type Papers = HashMap<String, Vec<Paper>>;
+
+async fn read_papers(conn: &mut PgConnection) -> anyhow::Result<Papers> {
+    type Row = (String, Option<String>, Option<String>, String, Uuid);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT doi, title, licence, visibility::text, owner_group_id FROM public.papers \
+          ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Papers::new();
+    for (doi, title, licence, visibility, owner) in rows {
+        let filled = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
+        out.entry(canonical_document_key(&doi))
+            .or_default()
+            .push(Paper {
+                title: filled(title),
+                licence: filled(licence),
+                visibility,
+                owner,
+            });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct EvidenceRow {
+    id: Uuid,
+    claim_id: Uuid,
+    evidence_type: String,
+    raw_content: Option<String>,
+    content_hash: Vec<u8>,
+    signature: Option<Vec<u8>>,
+    signer_id: Option<Uuid>,
+    visibility: String,
+    owner_group_id: Uuid,
+    doi: Option<String>,
+    target: Option<String>,
+    has_vector: bool,
+    sealed: bool,
+}
+
+const COLUMNS: &str = "\
+    ev.id, ev.claim_id, ev.evidence_type::text AS evidence_type, ev.raw_content, \
+    ev.content_hash, ev.signature, ev.signer_id, ev.visibility::text AS visibility, \
+    ev.owner_group_id, ev.properties->>'doi' AS doi, \
+    ev.properties->>'extraction_target' AS target, \
+    (ev.embedding IS NOT NULL OR ev.embedding_3072 IS NOT NULL) AS has_vector, \
+    (ev.raw_content IS NOT DISTINCT FROM '[sealed]' \
+     OR EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = ev.claim_id) \
+     OR EXISTS (SELECT 1 FROM public.evidence_encryption ee WHERE ee.evidence_id = ev.id)) \
+        AS sealed";
+
+/// The next page of literature rows after `after`, in id order.
+async fn page(
+    conn: &mut PgConnection,
+    after: Uuid,
+    limit: usize,
+) -> anyhow::Result<Vec<EvidenceRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM public.evidence ev \
+          WHERE ev.id > $1 AND ev.properties->>'type' = 'literature' \
+          ORDER BY ev.id LIMIT $2"
+    ))
+    .bind(after)
+    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// One row to strip, computed.
+#[derive(Debug)]
+struct Strip {
+    id: Uuid,
+    claim: Uuid,
+    kind: &'static str,
+    old_content_hash: Vec<u8>,
+    old_signature: Option<Vec<u8>>,
+    old_signer: Option<Uuid>,
+    passage_hash: String,
+    body: String,
+    had_vector: bool,
+    untitled: bool,
+}
+
+#[derive(Debug)]
+enum Verdict {
+    Strip(Box<Strip>),
+    /// Left alone, under this census label.
+    Leave(&'static str),
+    Withheld,
+}
+
+const LEAVE_LICENSED: &str = "licensed: a paper under its DOI permits retention";
+const LEAVE_ASSERTER: &str =
+    "licensed: no paper has its DOI, and a paper asserting its claim permits retention";
+
+/// Judge a page of rows.
+async fn judge(
+    conn: &mut PgConnection,
+    papers: &Papers,
+    rows: Vec<EvidenceRow>,
+) -> anyhow::Result<Vec<Verdict>> {
+    let of_doi = |r: &EvidenceRow| {
+        r.doi
+            .as_deref()
+            .and_then(|d| papers.get(&canonical_document_key(d)))
+    };
+    let orphans: Vec<Uuid> = rows
+        .iter()
+        .filter(|r| of_doi(r).is_none())
+        .map(|r| r.claim_id)
+        .collect();
+    let mut asserted_licensed: HashSet<Uuid> = HashSet::new();
+    if !orphans.is_empty() {
+        let found: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT DISTINCT e.target_id, p.licence FROM public.edges e \
+               JOIN public.papers p ON p.id = e.source_id \
+              WHERE e.source_type = 'paper' AND e.target_type = 'claim' \
+                AND e.relationship = 'asserts' AND e.target_id = ANY($1) \
+                AND (e.valid_to IS NULL OR e.valid_to > now())",
+        )
+        .bind(&orphans)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (claim, licence) in found {
+            if passage_retention_permitted(licence.as_deref()) {
+                asserted_licensed.insert(claim);
+            }
+        }
+    }
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let under_doi = of_doi(&r).map_or(&[][..], Vec::as_slice);
+            judge_row(r, under_doi, &asserted_licensed)
+        })
+        .collect())
+}
+
+fn judge_row(r: EvidenceRow, papers: &[Paper], asserted_licensed: &HashSet<Uuid>) -> Verdict {
+    if r.sealed {
+        return Verdict::Leave("sealed");
+    }
+    let Some(body) = r.raw_content.as_deref() else {
+        return Verdict::Withheld;
+    };
+    let doi = r.doi.as_deref().unwrap_or("");
+    let target = r.target.as_deref().unwrap_or("");
+    let shape = classify(body, doi, target);
+    if shape == Shape::Withheld {
+        return Verdict::Withheld;
+    }
+    if papers
+        .iter()
+        .any(|p| passage_retention_permitted(p.licence.as_deref()))
+    {
+        return Verdict::Leave(LEAVE_LICENSED);
+    }
+    if papers.is_empty() && asserted_licensed.contains(&r.claim_id) {
+        return Verdict::Leave(LEAVE_ASSERTER);
+    }
+    if doi.trim().is_empty() {
+        return Verdict::Leave("no DOI");
+    }
+    if r.evidence_type != "reference" {
+        return Verdict::Leave("not a reference row");
+    }
+    // What the row's own readers may read of the paper.
+    let readable = || {
+        papers
+            .iter()
+            .filter(|p| p.readable_by_readers_of(&r.visibility, r.owner_group_id))
+    };
+    let (kind, title, passage, locator) = match shape {
+        Shape::Marker { title, passage } => ("marker", Some(title), passage, target.to_string()),
+        Shape::Bare { passage } => (
+            "bare",
+            readable().find_map(|p| p.title.as_deref()),
+            passage,
+            cli_locator(target).unwrap_or_else(|| target.to_string()),
+        ),
+        Shape::Other(label) => return Verdict::Leave(label),
+        Shape::Withheld => return Verdict::Withheld,
+    };
+    if ContentHasher::hash(body.as_bytes()).as_slice() != r.content_hash.as_slice() {
+        return Verdict::Leave("content_hash is not its body's BLAKE3");
+    }
+    let passage_hash = ContentHasher::to_hex(&ContentHasher::hash(passage.as_bytes()));
+    let licence = readable().find_map(|p| p.licence.as_deref());
+    let title = title.filter(|t| !t.trim().is_empty() && !t.contains(PASSAGE_OPEN));
+    let new_body = withheld_passage_body(
+        title.unwrap_or(NO_TITLE),
+        doi,
+        &format!("{locator}, {NOT_SOURCE_VERIFIABLE}"),
+        &passage_hash,
+        licence,
+    );
+    if !is_withheld(&new_body) {
+        return Verdict::Leave("its DOI or licence cannot be written in the withheld shape");
+    }
+    Verdict::Strip(Box::new(Strip {
+        id: r.id,
+        claim: r.claim_id,
+        kind,
+        passage_hash,
+        body: new_body,
+        had_vector: r.has_vector,
+        untitled: title.is_none(),
+        old_content_hash: r.content_hash,
+        old_signature: r.signature,
+        old_signer: r.signer_id,
+    }))
+}
+
+/// The read-only census.
+#[derive(Debug, Default, Clone)]
+pub struct Census {
+    /// Rows `--apply` strips.
+    pub to_strip: u64,
+    pub by_kind: BTreeMap<&'static str, u64>,
+    /// Of [`Self::to_strip`], by the agent whose signature is replaced.
+    pub by_signer: BTreeMap<String, u64>,
+    /// Of [`Self::to_strip`], rows whose stored vector is cleared.
+    pub vectors: u64,
+    /// Of [`Self::to_strip`], rows whose new body names [`NO_TITLE`].
+    pub untitled: u64,
+    pub withheld: u64,
+    pub left: BTreeMap<&'static str, u64>,
+    /// Figure rows holding an image or caption (never touched).
+    pub figures: i64,
+}
+
+/// The census, on a read-only snapshot.
+///
+/// # Errors
+/// A statement fails (including `statement_timeout`).
+pub async fn census(conn: &mut PgConnection, statement_timeout: &str) -> anyhow::Result<Census> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(statement_timeout)
+        .execute(&mut *tx)
+        .await?;
+    let papers = read_papers(&mut tx).await?;
+    let mut c = Census {
+        figures: sqlx::query_scalar(
+            "SELECT count(*) FROM public.evidence ev \
+              WHERE ev.properties->>'type' = 'figure' \
+                AND (ev.raw_content IS NOT NULL \
+                     OR btrim(COALESCE(ev.properties->>'caption', '')) <> '')",
+        )
+        .fetch_one(&mut *tx)
+        .await?,
+        ..Census::default()
+    };
+    let mut after = Uuid::nil();
+    loop {
+        let rows = page(&mut tx, after, MAX_BATCH).await?;
+        let Some(last) = rows.last() else { break };
+        after = last.id;
+        for v in judge(&mut tx, &papers, rows).await? {
+            match v {
+                Verdict::Withheld => c.withheld += 1,
+                Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
+                Verdict::Strip(s) => {
+                    c.to_strip += 1;
+                    *c.by_kind.entry(s.kind).or_default() += 1;
+                    *c.by_signer
+                        .entry(
+                            s.old_signer
+                                .map_or_else(|| "unsigned".to_string(), |a| a.to_string()),
+                        )
+                        .or_default() += 1;
+                    c.vectors += u64::from(s.had_vector);
+                    c.untitled += u64::from(s.untitled);
+                }
+            }
+        }
+    }
+    tx.rollback().await?;
+    Ok(c)
+}
+
+/// The census as printed lines.
+#[must_use]
+pub fn describe(c: &Census) -> Vec<String> {
+    let mut out = vec![format!("to_strip: {}", c.to_strip)];
+    for (kind, n) in &c.by_kind {
+        out.push(format!("  {kind}: {n}"));
+    }
+    out.push("  by the signer replaced:".to_string());
+    for (signer, n) in &c.by_signer {
+        out.push(format!("    {signer}: {n}"));
+    }
+    out.push(format!("  stored vectors cleared: {}", c.vectors));
+    out.push(format!(
+        "  new bodies saying \"{NO_TITLE}\": {}",
+        c.untitled
+    ));
+    out.push(format!("already without a passage: {}", c.withheld));
+    out.push("left alone:".to_string());
+    for (label, n) in &c.left {
+        out.push(format!("  {label}: {n}"));
+    }
+    out.push(format!(
+        "figure rows holding an image or caption (never touched here): {}",
+        c.figures
+    ));
+    out
+}
+
+struct Manifest {
+    file: File,
+    path: PathBuf,
+}
+
+impl Manifest {
+    fn create_new(path: &Path, header: &Value) -> anyhow::Result<Self> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| format!("creating manifest {}", path.display()))?;
+        let mut m = Self {
+            file,
+            path: path.to_path_buf(),
+        };
+        m.append(std::slice::from_ref(header))?;
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .with_context(|| format!("fsync of {}", dir.display()))?;
+        Ok(m)
+    }
+
+    fn append(&mut self, lines: &[Value]) -> anyhow::Result<()> {
+        let mut text = String::new();
+        for v in lines {
+            text.push_str(&serde_json::to_string(v)?);
+            text.push('\n');
+        }
+        self.file.write_all(text.as_bytes())?;
+        self.file
+            .sync_all()
+            .with_context(|| format!("fsync of {}", self.path.display()))
+    }
+}
+
+/// What a run did.
+#[derive(Debug, Default, Clone)]
+pub struct Report {
+    pub census: Census,
+    pub batches_committed: usize,
+    pub stripped: u64,
+    /// A batch that failed (the run stops there; earlier batches stand).
+    pub batch_failure: Option<String>,
+}
+
+/// The census, then (under `--apply`) the batches.
+///
+/// # Errors
+/// The census fails; under `--apply`, the key is refused, another run holds
+/// the lock, `--expect-count` is not the census's `to_strip`, or the manifest
+/// cannot be written. A failed BATCH is reported in [`Report::batch_failure`].
+pub async fn run(
+    pool: &PgPool,
+    o: &Options,
+    session_user: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<Report> {
+    let signing = if o.apply {
+        let (path, agent) = o
+            .signing_key_file
+            .as_ref()
+            .zip(o.signer)
+            .ok_or_else(|| anyhow!("validated"))?;
+        let key = read_key_file(path)?;
+        require_admitted(pool, agent, &key.public_key()).await?;
+        Some((key, agent))
+    } else {
+        None
+    };
+    let mut conn = pool.acquire().await?;
+    let Some((key, agent)) = signing else {
+        let c = census(&mut conn, &o.statement_timeout).await?;
+        for line in describe(&c) {
+            writeln!(out, "{line}")?;
+        }
+        writeln!(
+            out,
+            "DRY RUN: read-only; nothing was written. --apply --expect-count {} --manifest-out \
+             <new file> --signing-key-file <file> --signer <agent> --reason <text> strips the \
+             rows above. The graph cannot give a stripped passage back.",
+            c.to_strip
+        )?;
+        return Ok(Report {
+            census: c,
+            ..Report::default()
+        });
+    };
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+        .bind(LOCK_NAME)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !locked {
+        bail!("refusing: another run holds `{LOCK_NAME}`; nothing was written");
+    }
+    let result = apply(&mut conn, o, &key, agent, session_user, out).await;
+    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+        .bind(LOCK_NAME)
+        .execute(&mut *conn)
+        .await;
+    result
+}
+
+async fn apply(
+    conn: &mut PgConnection,
+    o: &Options,
+    key: &AgentSigner,
+    agent: Uuid,
+    session_user: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<Report> {
+    let c = census(conn, &o.statement_timeout).await?;
+    for line in describe(&c) {
+        writeln!(out, "{line}")?;
+    }
+    let expect = o.expect_count.ok_or_else(|| anyhow!("validated"))?;
+    if expect != c.to_strip {
+        bail!(
+            "refusing --apply: --expect-count {expect} is not the census's to_strip {}; re-run \
+             the dry run. Nothing was written",
+            c.to_strip
+        );
+    }
+    let path = o
+        .manifest_out
+        .as_ref()
+        .ok_or_else(|| anyhow!("validated"))?;
+    let mut manifest = Manifest::create_new(
+        path,
+        &json!({
+            "manifest": OPERATION,
+            "version": VERSION,
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "session_user": session_user,
+            "reason": o.reason,
+            "census_to_strip": c.to_strip,
+            "signer_id": agent,
+            "signer_public_key": hex::encode(key.public_key()),
+        }),
+    )?;
+    let mut report = Report {
+        census: c,
+        ..Report::default()
+    };
+    let mut after = Uuid::nil();
+    while o.max_batches.is_none_or(|m| report.batches_committed < m) {
+        let batch = report.batches_committed + 1;
+        let audit = (batch == 1).then_some(session_user);
+        match batch_from(conn, o, key, agent, after, audit, &mut manifest).await {
+            Ok(None) => break,
+            Ok(Some((last, 0))) => after = last,
+            Ok(Some((last, n))) => {
+                manifest.append(&[json!({ "committed_batch": batch })])?;
+                after = last;
+                report.batches_committed = batch;
+                report.stripped += n;
+            }
+            Err(e) => {
+                report.batch_failure = Some(format!("batch {batch}: {e:#}"));
+                break;
+            }
+        }
+    }
+    writeln!(
+        out,
+        "APPLIED: {} row(s) stripped and re-signed by {agent} in {} committed batch(es); \
+         manifest {}. Check with verify-evidence-strip --manifest",
+        report.stripped,
+        report.batches_committed,
+        path.display()
+    )?;
+    if let Some(f) = &report.batch_failure {
+        writeln!(
+            out,
+            "STOPPED on a failed batch (rolled back; earlier batches stand): {f}"
+        )?;
+    }
+    Ok(report)
+}
+
+/// Strip what the next page of literature rows holds. `None` past the last
+/// page; else the page's last id and how many rows were committed.
+async fn batch_from(
+    conn: &mut PgConnection,
+    o: &Options,
+    key: &AgentSigner,
+    agent: Uuid,
+    after: Uuid,
+    audit: Option<&str>,
+    manifest: &mut Manifest,
+) -> anyhow::Result<Option<(Uuid, u64)>> {
+    let mut tx = conn.begin().await?;
+    sqlx::query(
+        "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)",
+    )
+    .bind(&o.lock_timeout)
+    .bind(&o.statement_timeout)
+    .execute(&mut *tx)
+    .await?;
+    let papers = read_papers(&mut tx).await?;
+    let rows = page(&mut tx, after, o.batch_size).await?;
+    let Some(last) = rows.last().map(|r| r.id) else {
+        return Ok(None);
+    };
+    let ids: Vec<Uuid> = strips(judge(&mut tx, &papers, rows).await?)
+        .iter()
+        .map(|s| s.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(Some((last, 0)));
+    }
+    // Lock, then judge again in a LATER statement: a seal that committed
+    // while this waited is invisible to the locking statement's snapshot.
+    sqlx::query("SELECT 1 FROM public.evidence WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+    let locked: Vec<EvidenceRow> = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM public.evidence ev WHERE ev.id = ANY($1) ORDER BY ev.id"
+    ))
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let todo = strips(judge(&mut tx, &papers, locked).await?);
+    if todo.is_empty() {
+        return Ok(Some((last, 0)));
+    }
+    let mut lines = Vec::with_capacity(todo.len());
+    let (mut ids, mut bodies, mut hashes, mut signatures) = (vec![], vec![], vec![], vec![]);
+    for s in &todo {
+        let hash = ContentHasher::hash(s.body.as_bytes());
+        lines.push(json!({
+            "evidence_id": s.id,
+            "claim_id": s.claim,
+            "kind": s.kind,
+            "passage_blake3": s.passage_hash,
+            "old_content_hash": hex::encode(&s.old_content_hash),
+            "old_signer_id": s.old_signer,
+            "old_signature": s.old_signature.as_ref().map(hex::encode),
+            "new_content_hash": hex::encode(hash),
+        }));
+        ids.push(s.id);
+        bodies.push(s.body.as_str());
+        signatures.push(key.sign_entity(SignedEntity::Evidence, &hash).to_vec());
+        hashes.push(hash.to_vec());
+    }
+    let n = sqlx::query(
+        "UPDATE public.evidence ev \
+            SET raw_content = n.body, content_hash = n.hash, signature = n.sig, \
+                signer_id = $5, embedding = NULL, embedding_3072 = NULL \
+           FROM unnest($1::uuid[], $2::text[], $3::bytea[], $4::bytea[]) \
+                AS n(id, body, hash, sig) \
+          WHERE ev.id = n.id",
+    )
+    .bind(&ids)
+    .bind(&bodies)
+    .bind(&hashes)
+    .bind(&signatures)
+    .bind(agent)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n != todo.len() as u64 {
+        bail!("{n} of {} row(s) updated; rolled back", todo.len());
+    }
+    if let Some(session_user) = audit {
+        sqlx::query(
+            "INSERT INTO public.security_events (event_type, agent_id, success, details) \
+             VALUES ($1, NULL, true, $2)",
+        )
+        .bind(EVENT_APPLY)
+        .bind(json!({
+            "reason": o.reason,
+            "session_user": session_user,
+            "expect_count": o.expect_count,
+            "signer_id": agent,
+            "manifest": manifest.path.display().to_string(),
+        }))
+        .execute(&mut *tx)
+        .await?;
+    }
+    manifest.append(&lines)?;
+    tx.commit().await?;
+    Ok(Some((last, n)))
+}
+
+fn strips(verdicts: Vec<Verdict>) -> Vec<Strip> {
+    verdicts
+        .into_iter()
+        .filter_map(|v| match v {
+            Verdict::Strip(s) => Some(*s),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What a verification found.
+#[derive(Debug, Default, Clone)]
+pub struct VerifyReport {
+    pub recorded: u64,
+    pub verified: u64,
+    /// Rows that still hold the body the run read (their batch rolled back).
+    pub not_written: u64,
+    /// Rows that are gone, changed since, or do not verify.
+    pub failed: Vec<Uuid>,
+    /// The census's `to_strip` now.
+    pub remaining: u64,
+}
+
+impl VerifyReport {
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.failed.is_empty() && self.not_written == 0 && self.remaining == 0
+    }
+}
+
+/// Check every row a manifest names (its body hashes to the recorded
+/// `content_hash` and the recorded signer's signature over it verifies, the
+/// key still admitted for that agent), then count what is left to strip.
+/// Read-only.
+///
+/// # Errors
+/// The manifest cannot be read or is not this operation's, its key is not
+/// admitted, or a statement fails.
+pub async fn verify(
+    pool: &PgPool,
+    manifest: &Path,
+    statement_timeout: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<VerifyReport> {
+    let shown = manifest.display();
+    let mut lines =
+        BufReader::new(File::open(manifest).with_context(|| format!("reading {shown}"))?).lines();
+    let header: Value =
+        serde_json::from_str(&lines.next().ok_or_else(|| anyhow!("{shown} is empty"))??)?;
+    if header.get("manifest").and_then(Value::as_str) != Some(OPERATION)
+        || header.get("version").and_then(Value::as_i64) != Some(VERSION)
+    {
+        bail!("{shown} is not a version {VERSION} {OPERATION} manifest");
+    }
+    let text = |v: &Value, k: &str| -> anyhow::Result<String> {
+        Ok(v.get(k)
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("a line of {shown} has no {k}"))?
+            .to_string())
+    };
+    let agent: Uuid = text(&header, "signer_id")?.parse()?;
+    let key = <[u8; 32]>::try_from(hex::decode(text(&header, "signer_public_key")?)?.as_slice())
+        .map_err(|_| anyhow!("{shown}: signer_public_key is not 32 bytes"))?;
+    require_admitted(pool, agent, &key).await?;
+    let mut recorded: Vec<(Uuid, String, String)> = Vec::new();
+    for line in lines {
+        let v: Value = serde_json::from_str(&line?)?;
+        if v.get("evidence_id").is_some() {
+            recorded.push((
+                text(&v, "evidence_id")?.parse()?,
+                text(&v, "old_content_hash")?,
+                text(&v, "new_content_hash")?,
+            ));
+        }
+    }
+    let mut conn = pool.acquire().await?;
+    let mut r = VerifyReport {
+        recorded: recorded.len() as u64,
+        ..VerifyReport::default()
+    };
+    type Row = (Uuid, Option<String>, Vec<u8>, Option<Vec<u8>>, Option<Uuid>);
+    for chunk in recorded.chunks(MAX_BATCH) {
+        let ids: Vec<Uuid> = chunk.iter().map(|(id, _, _)| *id).collect();
+        let rows: HashMap<Uuid, Row> = sqlx::query_as::<_, Row>(
+            "SELECT id, raw_content, content_hash, signature, signer_id \
+               FROM public.evidence WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|row| (row.0, row))
+        .collect();
+        for (id, old, new) in chunk {
+            let Some((_, body, stored, signature, signer)) = rows.get(id) else {
+                r.failed.push(*id);
+                continue;
+            };
+            if hex::encode(stored) == *old {
+                r.not_written += 1;
+                continue;
+            }
+            let hash = ContentHasher::hash(body.as_deref().unwrap_or("").as_bytes());
+            let signed = signature
+                .as_deref()
+                .and_then(|s| <[u8; 64]>::try_from(s).ok())
+                .is_some_and(|s| {
+                    matches!(
+                        SignatureVerifier::verify_entity(&key, SignedEntity::Evidence, &hash, &s),
+                        Ok(Some(SignatureScheme::V1))
+                    )
+                });
+            if hex::encode(hash) == *new
+                && stored.as_slice() == hash.as_slice()
+                && *signer == Some(agent)
+                && signed
+            {
+                r.verified += 1;
+            } else {
+                r.failed.push(*id);
+            }
+        }
+    }
+    r.remaining = census(&mut conn, statement_timeout).await?.to_strip;
+    writeln!(
+        out,
+        "{} recorded row(s): {} verify under {agent}; {} never written (rolled back); {} \
+         missing, changed since or not verifying\nto_strip: {}",
+        r.recorded,
+        r.verified,
+        r.not_written,
+        r.failed.len(),
+        r.remaining
+    )?;
+    for id in &r.failed {
+        writeln!(out, "  FAILED {id}")?;
+    }
+    Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOI: &str = "10.5555/strip.1";
+
+    #[test]
+    fn only_a_writers_exact_shape_is_a_passage_to_strip() {
+        let marker = format!("Source: A (B) Title (DOI: {DOI}). Passage: 'it's (DOI: x). fine'");
+        assert_eq!(
+            classify(&marker, DOI, "level_3"),
+            Shape::Marker {
+                title: "A (B) Title",
+                passage: "it's (DOI: x). fine"
+            }
+        );
+        assert_eq!(
+            classify("a passage", DOI, "Page 12"),
+            Shape::Bare {
+                passage: "a passage"
+            }
+        );
+        let withheld =
+            withheld_passage_body("T", DOI, "level_3", &"a".repeat(64), Some("CC-BY-NC-4.0"));
+        assert_eq!(classify(&withheld, DOI, "level_3"), Shape::Withheld);
+        let kept = format!(
+            "Source: T (DOI: {DOI}). Locator: level_3. Passage BLAKE3: {}. Licence: CC0. \
+             Passage: 'kept'",
+            "a".repeat(64)
+        );
+        for (body, target) in [
+            // Another DOI than the row's own, no closing quote, a cut body.
+            (marker.as_str(), "Section 3.2"),
+            (marker.as_str(), "Page 3"),
+            (marker.trim_end_matches('\''), "level_3"),
+            ("a passage", "level_3"),
+            ("a passage", "Page twelve"),
+            ("a passage", "Page "),
+            ("a passage", "Chapter 2"),
+            ("a passage", ""),
+            ("  ", "Full document"),
+            (kept.as_str(), "level_3"),
+        ] {
+            assert!(
+                matches!(classify(body, DOI, target), Shape::Other(_)),
+                "{target:?}: {body}"
+            );
+        }
+        assert!(matches!(
+            classify(&marker, "10.5555/other", "level_3"),
+            Shape::Other(_)
+        ));
+    }
+
+    #[test]
+    fn a_key_file_is_read_only_when_private_and_never_echoed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("strip-key-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key");
+        let secret = hex::encode([7u8; 32]);
+        let write = |text: &str, mode: u32| {
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write(&format!("{secret}\n"), 0o600);
+        assert_eq!(
+            read_key_file(&path).unwrap().public_key(),
+            AgentSigner::from_bytes(&[7u8; 32]).unwrap().public_key()
+        );
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_key_file(&link).is_err(), "a symlink");
+        for (text, mode) in [(secret.clone(), 0o640), (format!("{secret}zz"), 0o600)] {
+            write(&text, mode);
+            let e = format!("{:#}", read_key_file(&path).err().expect("refused"));
+            assert!(!e.contains(&secret), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

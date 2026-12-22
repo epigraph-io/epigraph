@@ -31,6 +31,18 @@ fn each_verbs_help_opens_with_its_own_description() {
         ("reown-workflows", "Move listed workflow LINEAGES"),
         ("withdraw-claims", "Retire listed claims as WITHDRAWN"),
         (
+            "strip-evidence-passages",
+            "Replace the verbatim source passage in old literature evidence rows",
+        ),
+        (
+            "verify-evidence-strip",
+            "Check a `strip-evidence-passages` run from its manifest",
+        ),
+        (
+            "reown-workflow-edges",
+            "Move the world-owned public edges with a WORKFLOW end",
+        ),
+        (
             "withdraw-claims-reverse",
             "Reverse one applied `withdraw-claims` manifest",
         ),

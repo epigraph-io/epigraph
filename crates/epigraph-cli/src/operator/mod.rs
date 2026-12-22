@@ -322,6 +322,7 @@ pub mod default_group;
 pub mod delete_frames;
 pub mod elevation;
 pub mod evidence_edges;
+pub mod evidence_strip;
 pub mod factor_audit;
 pub mod frame_belief_profile;
 pub mod group_role;

@@ -1,0 +1,547 @@
+//! `epigraph-operator strip-evidence-passages` and `verify-evidence-strip`
+//! (backlog a27d2afa), driven through the real binary on the maintenance DSN
+//! against a `#[sqlx::test]` database migrated 001 -> head.
+//!
+//! Migration 349's guards refuse the old rows this verb exists for, so the
+//! seeding disables its two triggers and re-arms them: the strip itself runs
+//! under both, as on a live database.
+
+mod viewer_fixture;
+
+use epigraph_crypto::{AgentSigner, SignatureVerifier, SignedEntity};
+use serde_json::json;
+use sqlx::PgPool;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use uuid::Uuid;
+use viewer_fixture as fixture;
+
+const BIN: &str = env!("CARGO_BIN_EXE_epigraph-operator");
+const DSN_ENV: &str = "EPIGRAPH_OPERATOR_MAINTENANCE_DSN";
+const PASSAGE: &str = "Publisher's own prose, it's verbatim";
+const CLOSED: &str = "10.5555/closed.1";
+const OPEN: &str = "10.5555/open.1";
+const PRIVATE: &str = "10.5555/private.1";
+const GONE: &str = "10.5555/rekeyed.1";
+const GROUP_TITLE: &str = "A Title Only The Group Reads";
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn show(&self) -> String {
+        format!(
+            "exit={}\n--- stdout\n{}\n--- stderr\n{}",
+            self.code, self.stdout, self.stderr
+        )
+    }
+}
+
+async fn run_op(pool: &PgPool, args: &[&str]) -> Run {
+    let url = fixture::database_url_for(pool).await;
+    let out = Command::new(BIN)
+        .args(args)
+        .env("RUST_LOG", "warn")
+        .env_remove("DATABASE_URL")
+        .env_remove("MAINTENANCE_DATABASE_URL")
+        .env(DSN_ENV, &url)
+        .output()
+        .expect("spawn epigraph-operator");
+    Run {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn scratch() -> PathBuf {
+    let d = std::env::temp_dir().join(format!("operator-evidence-strip-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&d).expect("scratch dir");
+    d
+}
+
+fn s(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+/// The server signer: an agent holding a real Ed25519 key, and its key file.
+async fn signer(pool: &PgPool, dir: &Path, seed: u8) -> (Uuid, AgentSigner, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let key = AgentSigner::from_bytes(&[seed; 32]).expect("key");
+    let agent: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, agent_type, key_kind) \
+         VALUES ($1, 'system', 'ed25519') RETURNING id",
+    )
+    .bind(key.public_key().to_vec())
+    .fetch_one(pool)
+    .await
+    .expect("signer agent");
+    let file = dir.join(format!("key-{seed}"));
+    std::fs::write(&file, format!("{}\n", hex::encode([seed; 32]))).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (agent, key, file)
+}
+
+async fn paper(pool: &PgPool, doi: &str, title: &str, licence: Option<&str>, group: Option<Uuid>) {
+    sqlx::query(
+        "INSERT INTO papers (doi, title, licence, visibility, owner_group_id) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(doi)
+    .bind(title)
+    .bind(licence)
+    .bind(if group.is_some() { "group" } else { "public" })
+    .bind(group.unwrap_or_else(Uuid::nil))
+    .execute(pool)
+    .await
+    .expect("paper");
+}
+
+/// An old literature row on `claim`, signed by `by`, with a stored vector.
+async fn old_row(
+    pool: &PgPool,
+    claim: Uuid,
+    by: (Uuid, &AgentSigner),
+    doi: &str,
+    target: &str,
+    body: &str,
+) -> Uuid {
+    let hash = blake3::hash(body.as_bytes());
+    sqlx::query_scalar(
+        "INSERT INTO evidence (claim_id, evidence_type, content_hash, raw_content, signature, \
+                               signer_id, properties, embedding) \
+         VALUES ($1, 'reference', $2, $3, $4, $5, $6, \
+                 (SELECT array_agg(0.5)::vector FROM generate_series(1, 1536))) RETURNING id",
+    )
+    .bind(claim)
+    .bind(hash.as_bytes().to_vec())
+    .bind(body)
+    .bind(
+        by.1.sign_entity(SignedEntity::Evidence, hash.as_bytes())
+            .to_vec(),
+    )
+    .bind(by.0)
+    .bind(json!({"type": "literature", "doi": doi, "extraction_target": target}))
+    .fetch_one(pool)
+    .await
+    .expect("old evidence row")
+}
+
+fn marker(title: &str, doi: &str) -> String {
+    format!("Source: {title} (DOI: {doi}). Passage: '{PASSAGE}'")
+}
+
+async fn guard(pool: &PgPool, verb: &str) {
+    for name in ["insert", "update"] {
+        sqlx::query(&format!(
+            "ALTER TABLE evidence {verb} TRIGGER evidence_passage_licence_{name}"
+        ))
+        .execute(pool)
+        .await
+        .expect("evidence licence guard");
+    }
+}
+
+/// Everything about an evidence row the strip must not touch.
+async fn frame(pool: &PgPool, id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT to_jsonb(ev) - ARRAY['raw_content','content_hash','signature','signer_id', \
+                                     'embedding','embedding_3072'] \
+           FROM evidence ev WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("row")
+}
+
+/// The whole row.
+async fn whole(pool: &PgPool, id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar("SELECT to_jsonb(ev) FROM evidence ev WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("row")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes(pool: PgPool) {
+    let dir = scratch();
+    let (server, server_key, key_file) = signer(&pool, &dir, 41).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 42).await;
+    let by_cli = (cli, &cli_key);
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "strip").await;
+    let public = fixture::seed_public_claim(&pool, agent, "strip: a public claim").await;
+    let private = fixture::seed_group_claim(&pool, agent, group, "strip: a group claim").await;
+    let asserted = fixture::seed_public_claim(&pool, agent, "strip: asserted elsewhere").await;
+
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    // Stored under another spelling than its rows' DOI.
+    paper(
+        &pool,
+        &format!("https://doi.org/{OPEN}"),
+        "Open",
+        Some("CC-BY-4.0"),
+        None,
+    )
+    .await;
+    paper(
+        &pool,
+        PRIVATE,
+        GROUP_TITLE,
+        Some("Group licence note"),
+        Some(group),
+    )
+    .await;
+    // GONE has no paper row; the paper asserting the claim is licensed.
+    paper(&pool, "10.5555/new-key.1", "Rekeyed", Some("CC0"), None).await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT id, 'paper', $1, 'claim', 'asserts' FROM papers WHERE doi = '10.5555/new-key.1'",
+    )
+    .bind(asserted)
+    .execute(&pool)
+    .await
+    .expect("asserts");
+
+    guard(&pool, "DISABLE").await;
+    let row = |claim, doi, target, body: String| {
+        let pool = &pool;
+        async move { old_row(pool, claim, by_cli, doi, target, &body).await }
+    };
+    let bare = || PASSAGE.to_string();
+    // (row, the body it must become)
+    let hash = blake3::hash(PASSAGE.as_bytes()).to_hex();
+    let nv = "source_verifiable: false";
+    let stripped = [
+        (
+            row(public, CLOSED, "level_3", marker("As (Cited)", CLOSED)).await,
+            format!(
+                "Source: As (Cited) (DOI: {CLOSED}). Locator: level_3, {nv}. Passage BLAKE3: \
+                 {hash}. Passage not retained (licence: CC-BY-NC-4.0)."
+            ),
+        ),
+        (
+            row(public, CLOSED, "Page 7", bare()).await,
+            format!(
+                "Source: Closed (DOI: {CLOSED}). Locator: page 7, {nv}. Passage BLAKE3: {hash}. \
+                 Passage not retained (licence: CC-BY-NC-4.0)."
+            ),
+        ),
+        // A public row may not carry what a group's paper row says.
+        (
+            row(public, PRIVATE, "Full document", bare()).await,
+            format!(
+                "Source: title not recorded (DOI: {PRIVATE}). Locator: full document, {nv}. \
+                 Passage BLAKE3: {hash}. Passage not retained (licence unknown)."
+            ),
+        ),
+        // The group's own row may.
+        (
+            row(private, PRIVATE, "Full document", bare()).await,
+            format!(
+                "Source: {GROUP_TITLE} (DOI: {PRIVATE}). Locator: full document, {nv}. Passage \
+                 BLAKE3: {hash}. Passage not retained (licence: Group licence note)."
+            ),
+        ),
+        (
+            row(public, GONE, "level_2", marker("Orphan", GONE)).await,
+            format!(
+                "Source: Orphan (DOI: {GONE}). Locator: level_2, {nv}. Passage BLAKE3: {hash}. \
+                 Passage not retained (licence unknown)."
+            ),
+        ),
+    ];
+    let mut left = vec![
+        row(public, OPEN, "level_3", marker("Open", OPEN)).await,
+        row(public, OPEN, "Page 1", bare()).await,
+        row(asserted, GONE, "level_3", marker("Rekeyed", GONE)).await,
+        row(public, CLOSED, "Section 3.2", bare()).await,
+        row(
+            public,
+            CLOSED,
+            "level_3",
+            format!("Source: Cut (DOI: {CLOSED}). Passage: 'cut"),
+        )
+        .await,
+    ];
+    let mismatched = row(public, CLOSED, "Page 9", bare()).await;
+    sqlx::query("UPDATE evidence SET content_hash = decode(repeat('ab', 32), 'hex') WHERE id = $1")
+        .bind(mismatched)
+        .execute(&pool)
+        .await
+        .unwrap();
+    left.push(mismatched);
+    let sealed = row(public, CLOSED, "Page 8", bare()).await;
+    sqlx::query("INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 1, 'active')")
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("epoch");
+    sqlx::query(
+        "INSERT INTO evidence_encryption (evidence_id, group_id, epoch, privacy_tier, \
+                                          encrypted_content) \
+         VALUES ($1, $2, 1, 'fully_private', ''::bytea)",
+    )
+    .bind(sealed)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("seal");
+    left.push(sealed);
+    let figure = row(public, CLOSED, "Page 5", "aW1hZ2U=".to_string()).await;
+    sqlx::query(
+        "UPDATE evidence SET evidence_type = 'figure', \
+                properties = properties || '{\"type\": \"figure\"}' WHERE id = $1",
+    )
+    .bind(figure)
+    .execute(&pool)
+    .await
+    .expect("figure row");
+    left.push(figure);
+    guard(&pool, "ENABLE").await;
+
+    let mut frames = Vec::new();
+    for (id, _) in &stripped {
+        frames.push(frame(&pool, *id).await);
+    }
+    let mut left_before = Vec::new();
+    for id in &left {
+        left_before.push(whole(&pool, *id).await);
+    }
+    let claims = || async {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM claims c",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let claims_before = claims().await;
+
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    let first_body: String = sqlx::query_scalar("SELECT raw_content FROM evidence WHERE id = $1")
+        .bind(stripped[0].0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(first_body.contains(PASSAGE), "a dry run writes nothing");
+    let census = |n: u32| format!("to_strip: {n}\n");
+    assert!(dry.stdout.contains(&census(5)), "{}", dry.show());
+    assert!(dry.stdout.contains(&format!("{cli}: 5")), "{}", dry.show());
+
+    let manifest = dir.join("strip.jsonl");
+    let (server_arg, cli_arg) = (server.to_string(), cli.to_string());
+    let apply = |signer: &str, count: &str| {
+        [
+            "strip-evidence-passages",
+            "--apply",
+            "--expect-count",
+            count,
+            "--manifest-out",
+            s(&manifest),
+            "--reason",
+            "test",
+            "--signing-key-file",
+            s(&key_file),
+            "--signer",
+            signer,
+            "--batch-size",
+            "2",
+        ]
+        .map(str::to_string)
+        .to_vec()
+    };
+    let refuse = |args: Vec<String>| {
+        let pool = &pool;
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_op(pool, &args).await
+        }
+    };
+    let wrong_agent = refuse(apply(&cli_arg, "5")).await;
+    assert_eq!(wrong_agent.code, 1, "{}", wrong_agent.show());
+    assert!(
+        wrong_agent.stderr.contains("not one the database admits"),
+        "{}",
+        wrong_agent.show()
+    );
+    let wrong_count = refuse(apply(&server_arg, "4")).await;
+    assert_eq!(wrong_count.code, 1, "{}", wrong_count.show());
+    assert!(
+        wrong_count.stderr.contains("--expect-count 4"),
+        "{}",
+        wrong_count.show()
+    );
+    assert!(!manifest.exists(), "a refused run leaves no manifest");
+
+    let done = refuse(apply(&server_arg, "5")).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    let secret = hex::encode([41u8; 32]);
+    assert!(!done.show().contains(&secret), "the key is never printed");
+
+    for ((id, want), before) in stripped.iter().zip(&frames) {
+        type Row = (String, Vec<u8>, Vec<u8>, Uuid, bool);
+        let (body, stored, sig, signer_id, vector): Row = sqlx::query_as(
+            "SELECT raw_content, content_hash, signature, signer_id, embedding IS NOT NULL \
+               FROM evidence WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(&body, want);
+        let h = *blake3::hash(want.as_bytes()).as_bytes();
+        assert_eq!(stored, h);
+        assert_eq!(signer_id, server);
+        assert!(!vector, "the vector of the removed text is cleared");
+        assert!(
+            SignatureVerifier::verify_entity(
+                &server_key.public_key(),
+                SignedEntity::Evidence,
+                &h,
+                &<[u8; 64]>::try_from(sig.as_slice()).unwrap()
+            )
+            .unwrap()
+            .is_some(),
+            "signed by the server"
+        );
+        assert_eq!(&frame(&pool, *id).await, before);
+    }
+    for (id, before) in left.iter().zip(&left_before) {
+        assert_eq!(
+            &whole(&pool, *id).await,
+            before,
+            "a row left alone is untouched"
+        );
+    }
+    assert_eq!(claims().await, claims_before, "no claim changes");
+
+    // Hashes only, and the replaced signature.
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    for private in [
+        PASSAGE,
+        "Publisher",
+        GROUP_TITLE,
+        "As (Cited)",
+        secret.as_str(),
+    ] {
+        assert!(!text.contains(private), "{private:?} in the manifest");
+    }
+    let old = marker("As (Cited)", CLOSED);
+    let old_hash = blake3::hash(old.as_bytes());
+    let line = text
+        .lines()
+        .find(|l| l.contains(&stripped[0].0.to_string()))
+        .expect("the row's line");
+    for recorded in [
+        old_hash.to_hex().to_string(),
+        hash.to_string(),
+        cli.to_string(),
+        hex::encode(cli_key.sign_entity(SignedEntity::Evidence, old_hash.as_bytes())),
+    ] {
+        assert!(line.contains(&recorded), "{recorded} not in {line}");
+    }
+
+    let verify = ["verify-evidence-strip", "--manifest", s(&manifest)];
+    let ok = run_op(&pool, &verify).await;
+    assert_eq!(ok.code, 0, "{}", ok.show());
+    assert!(
+        ok.stdout.contains("5 recorded row(s): 5 verify"),
+        "{}",
+        ok.show()
+    );
+    assert!(ok.stdout.contains(&census(0)), "{}", ok.show());
+
+    // Another key's signature over the right hash does not pass.
+    sqlx::query("UPDATE evidence SET signature = $2 WHERE id = $1")
+        .bind(stripped[1].0)
+        .bind(
+            cli_key
+                .sign_entity(
+                    SignedEntity::Evidence,
+                    blake3::hash(stripped[1].1.as_bytes()).as_bytes(),
+                )
+                .to_vec(),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    let bad = run_op(&pool, &verify).await;
+    assert_eq!(bad.code, 3, "{}", bad.show());
+    assert!(
+        bad.stdout.contains(&format!("FAILED {}", stripped[1].0)),
+        "{}",
+        bad.show()
+    );
+}
+
+/// `--max-batches` stops early with what it committed recorded; a verification
+/// is not clean until a second run takes the rest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_stopped_early_is_finished_by_the_next(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 43).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 44).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-batches").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: batches").await;
+    guard(&pool, "DISABLE").await;
+    for n in 0..5 {
+        let body = format!("{PASSAGE} {n}");
+        old_row(&pool, claim, (cli, &cli_key), CLOSED, "Page 1", &body).await;
+    }
+    guard(&pool, "ENABLE").await;
+    let server = server.to_string();
+    for (n, extra, stripped, clean) in [
+        ("5", vec!["--max-batches", "1"], 2, false),
+        ("3", vec![], 3, true),
+    ] {
+        let manifest = dir.join(format!("strip-{n}.jsonl"));
+        let mut args = vec![
+            "strip-evidence-passages",
+            "--apply",
+            "--expect-count",
+            n,
+            "--manifest-out",
+            s(&manifest),
+            "--reason",
+            "test",
+            "--signing-key-file",
+            s(&key_file),
+            "--signer",
+            &server,
+            "--batch-size",
+            "2",
+        ];
+        args.extend(extra);
+        let r = run_op(&pool, &args).await;
+        assert_eq!(r.code, 0, "{}", r.show());
+        assert!(
+            r.stdout.contains(&format!("APPLIED: {stripped} row(s)")),
+            "{}",
+            r.show()
+        );
+        let v = run_op(
+            &pool,
+            &["verify-evidence-strip", "--manifest", s(&manifest)],
+        )
+        .await;
+        assert_eq!(v.code, if clean { 0 } else { 3 }, "{}", v.show());
+        assert!(
+            v.stdout.contains(&format!("{stripped} verify")),
+            "{}",
+            v.show()
+        );
+    }
+    let runs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events WHERE event_type = 'evidence.passage_strip'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(runs, 2, "one audit row per run");
+}
