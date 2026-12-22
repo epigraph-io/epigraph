@@ -13,15 +13,26 @@
 //!   recorded SUBMITTER of a row owned by a group it does not write (admitted
 //!   by the gate's submitter arm) is refused with nothing written instead of
 //!   being told a marker was stored.
+//! * `the_owning_team_rule_does_not_rest_on_row_security`: the same submitter
+//!   is refused on a login that skips row security, where the owner group's
+//!   own writer is admitted.
+//! * `the_audited_before_value_is_read_under_the_row_lock`: a marker another
+//!   transaction commits while the setter waits for the row is the value the
+//!   setter reports, and audits, as replaced.
 //! * `find_workflow_hierarchical_filters_and_keeps_head_flags_true`: every
 //!   returned row passes the filter, and with resolve_to_latest a portable
 //!   generation under an unmarked head is returned flagged as NOT the head,
 //!   with the head's generation, while the head itself is left out.
+//! * `find_workflow_hierarchical_text_search_filters_before_the_limit` and its
+//!   `_embedding_search_` twin: with limit 1 the portable row is returned
+//!   although an unmarked row ranks before it.
 //! * `list_workflows_filters_lineages_and_flat_claims`: a lineage is tested
 //!   on its live generation, "portable" lists no flat claim (and the walk ends
 //!   with a null cursor), "host-bound" lists them.
 //! * `find_workflow_filters_both_stores`: "portable" returns only the portable
 //!   hierarchical workflow, "host-bound" the flat claim and the unmarked one.
+//!   `find_workflow_filters_both_stores_by_embedding` is the same for the two
+//!   searches that run when the goal has an embedding.
 //! * `start_workflow_run_refuses_what_the_filter_does_not_admit`: by
 //!   canonical_name the live head is tested and never replaced by an older
 //!   portable generation; nothing is written on a refusal.
@@ -45,10 +56,24 @@
 //! # Verified to fail
 //!
 //! On the old code neither the tool nor any `portability` parameter existed.
-//! Measured by mutation, each restored after: removing the `matched == 0`
-//! refusal makes the submitter-arm call report success and
-//! `the_owning_team_sets_the_marker` fails; removing the `rows.retain` in
-//! `find_workflow_hierarchical` returns the unmarked head under "portable"
+//! Measured by mutation, each restored after:
+//!
+//! The setter's owner refusal has three guards: the explicit owner-group
+//! check, the empty owner-scoped locking read and the `matched == 0` refusal.
+//! Removing the explicit check alone lets the submitter mark the foreign row
+//! on the exempt login and
+//! `the_owning_team_rule_does_not_rest_on_row_security` fails;
+//! `the_owning_team_sets_the_marker` stays green, because on the application
+//! role any one guard refuses. It fails once all three are gone (the locking
+//! read replaced by the plain one). Dropping `FOR UPDATE` reports the value
+//! read before the rival committed and
+//! `the_audited_before_value_is_read_under_the_row_lock` fails.
+//!
+//! Passing no filter to the two searches of `find_workflow_hierarchical` fails
+//! both `_filters_before_the_limit` tests (no row is left); dropping the
+//! filter from `find_workflow`'s two embedding searches fails
+//! `find_workflow_filters_both_stores_by_embedding`. Removing the
+//! `rows.retain` in `find_workflow_hierarchical` returns the unmarked head under "portable"
 //! and `find_workflow_hierarchical_filters_and_keeps_head_flags_true` fails;
 //! making `flat_admitted` always true fails both
 //! `list_workflows_filters_lineages_and_flat_claims` and
@@ -72,6 +97,7 @@ use common::*;
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_mcp::embed::McpEmbedder;
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools::step_ops::AddStepParams;
 use epigraph_mcp::types::{
@@ -83,14 +109,30 @@ use uuid::Uuid;
 
 const GOAL: &str = "portability tool probe";
 
-async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+async fn app_role_pools(pool: &PgPool) -> (PgPool, ScopedPool) {
     let url = fixture::database_url_for(pool).await;
     let scoped =
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("app-role ScopedPool");
-    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    (fixture::downgraded_pool(pool, "epigraph_app").await, scoped)
+}
+
+async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
+    let (plain, scoped) = app_role_pools(pool).await;
     build_scoped_test_server(plain, scoped)
+}
+
+/// [`app_role_server`] whose embedder answers `vector` for every text. The key
+/// only makes it a non-mock embedder; the generator replaces the provider, so
+/// nothing leaves the process.
+async fn app_role_server_embedding(pool: &PgPool, vector: Vec<f32>) -> EpiGraphMcpFull {
+    let (plain, scoped) = app_role_pools(pool).await;
+    let signer = epigraph_crypto::AgentSigner::from_bytes(&[0xA7u8; 32]).expect("signer");
+    let embedder = McpEmbedder::new(plain.clone(), Some("unused".to_string()))
+        .with_scoped_pool(scoped.clone())
+        .with_generator(std::sync::Arc::new(move |_text: &str| Ok(vector.clone())));
+    EpiGraphMcpFull::new(plain, signer, embedder, false).with_scoped_pool(scoped)
 }
 
 /// Generation `generation` of the PUBLIC lineage `name`, submitted by
@@ -282,8 +324,8 @@ async fn the_owning_team_sets_the_marker(pool: PgPool) {
     assert!(metadata_of(&pool, wf).await.get("portability").is_none());
 
     // The recorded submitter of a row owned by ANOTHER group it does not
-    // write: the gate admits it on the submitter arm, the owner-scoped
-    // UPDATE matches nothing, and the call is refused with nothing written.
+    // write: the gate admits it on the submitter arm, the owner-group check
+    // refuses it, and nothing is written.
     let (other, _other_auth, _other_view) = seed_caller(&pool, &SCOPES).await;
     let other_group = personal_group_of(&pool, other).await;
     let foreign = generation_of(&pool, "port-foreign", 0, owner, other_group, None).await;
@@ -296,6 +338,95 @@ async fn the_owning_team_sets_the_marker(pool: PgPool) {
         .get("portability")
         .is_none());
     assert_eq!(caller_writes(&pool, foreign).await, 0);
+}
+
+/// The owning-team rule where row security does not apply: `build_test_server`
+/// runs on the fixture's superuser login, which skips 237's UPDATE policy, so
+/// only the setter's own owner-group check can refuse.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_owning_team_rule_does_not_rest_on_row_security(pool: PgPool) {
+    let exempt: bool = sqlx::query_scalar(
+        "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the login");
+    assert!(exempt, "CALIBRATION: this login skips row security");
+
+    let (owner, owner_auth, owner_view) = seed_caller(&pool, &SCOPES).await;
+    let group = personal_group_of(&pool, owner).await;
+    let own = generation_of(&pool, "port-exempt-own", 0, owner, group, None).await;
+    let (other, _auth, _view) = seed_caller(&pool, &SCOPES).await;
+    let other_group = personal_group_of(&pool, other).await;
+    let foreign = generation_of(&pool, "port-exempt-foreign", 0, owner, other_group, None).await;
+    let server = build_test_server(pool.clone());
+
+    set(&server, &owner_view, &owner_auth, own, Some("portable"))
+        .await
+        .expect("CALIBRATION: a writer of the owner group marks its row on this login");
+
+    let err = set(&server, &owner_view, &owner_auth, foreign, Some("portable"))
+        .await
+        .expect_err("the submitter does not write the owner group");
+    assert!(err.contains("owner group (its owning team)"), "{err}");
+    assert!(metadata_of(&pool, foreign)
+        .await
+        .get("portability")
+        .is_none());
+    assert_eq!(caller_writes(&pool, foreign).await, 0);
+}
+
+/// The value the audit row calls "before" is read under the row lock: a
+/// marker change that commits while the setter waits for the row is the one
+/// it reports as replaced.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_audited_before_value_is_read_under_the_row_lock(pool: PgPool) {
+    let (owner, auth, view) = seed_caller(&pool, &SCOPES).await;
+    let group = personal_group_of(&pool, owner).await;
+    let wf = generation_of(&pool, "port-lock", 0, owner, group, Some("host:old")).await;
+    let server = app_role_server(&pool).await;
+
+    let mut rival = pool.begin().await.expect("rival transaction");
+    sqlx::query(
+        "UPDATE workflows SET metadata = metadata || '{\"portability\": \"host:rival\"}'::jsonb \
+          WHERE id = $1",
+    )
+    .bind(wf)
+    .execute(&mut *rival)
+    .await
+    .expect("the rival's uncommitted marker");
+
+    let release = async {
+        let mut waiting = false;
+        for _ in 0..200 {
+            waiting = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("lock waiters");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        rival.commit().await.expect("the rival commits");
+        waiting
+    };
+    let (out, waited) = tokio::join!(set(&server, &view, &auth, wf, Some("portable")), release);
+    assert!(waited, "CALIBRATION: the setter waited for the rival's row");
+    let out = out.expect("marked after the rival");
+    assert_eq!(out["previous_portability"], "host:rival", "{out}");
+    let before: String = sqlx::query_scalar(
+        "SELECT details->'write'->>'portability_before' FROM security_events \
+          WHERE event_type = 'workflows.caller_write' AND details->>'workflow_id' = $1::text",
+    )
+    .bind(wf)
+    .fetch_one(&pool)
+    .await
+    .expect("the provenance row");
+    assert_eq!(before, "host:rival");
 }
 
 async fn find_h(
@@ -380,6 +511,102 @@ async fn find_workflow_hierarchical_filters_and_keeps_head_flags_true(pool: PgPo
         .await
         .expect_err("a malformed filter");
     assert!(err.contains("portability filter"), "{err}");
+}
+
+/// A unit query vector, and one at cosine similarity 0.8 to it: above the
+/// tool's 0.5 floor, and further away than the query vector itself.
+fn near_and_far() -> (Vec<f32>, Vec<f32>) {
+    let mut near = vec![0.0_f32; 1536];
+    near[0] = 1.0;
+    let mut far = vec![0.0_f32; 1536];
+    far[0] = 0.8;
+    far[1] = 0.6;
+    (near, far)
+}
+
+async fn embed_goal(pool: &PgPool, id: Uuid, vector: &[f32]) {
+    epigraph_db::WorkflowRepository::set_goal_embedding(pool, id, vector)
+        .await
+        .expect("goal embedding");
+}
+
+/// `find_workflow_hierarchical` for ONE row: its `search_path` and ids.
+async fn find_one_h(
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    query: &str,
+    portability: Option<&str>,
+) -> (String, std::collections::BTreeSet<String>) {
+    let out = epigraph_mcp::tools::workflow_hierarchical::find_workflow_hierarchical(
+        server,
+        viewer,
+        FindWorkflowHierarchicalParams {
+            query: query.to_string(),
+            limit: Some(1),
+            resolve_to_latest: Some(false),
+            min_truth: Some(0.0),
+            portability: portability.map(str::to_string),
+        },
+    )
+    .await
+    .expect("find_workflow_hierarchical");
+    let body = first_text(&out);
+    (
+        body["search_path"]
+            .as_str()
+            .expect("search_path")
+            .to_string(),
+        ids_of(body["workflows"].as_array().expect("workflows")),
+    )
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn find_workflow_hierarchical_text_search_filters_before_the_limit(pool: PgPool) {
+    let (agent, _auth, view) = seed_caller(&pool, &SCOPES).await;
+    let group = personal_group_of(&pool, agent).await;
+    // The text search returns the newest row first, so the portable row is last.
+    let portable = generation_of(&pool, "port-lim-a", 0, agent, group, Some("portable")).await;
+    let first = generation_of(&pool, "port-lim-b", 0, agent, group, None).await;
+    sqlx::query("UPDATE workflows SET created_at = created_at - interval '1 day' WHERE id = $1")
+        .bind(portable)
+        .execute(&pool)
+        .await
+        .expect("an older portable row");
+    let server = app_role_server(&pool).await;
+
+    assert_eq!(
+        find_one_h(&server, &view, GOAL, None).await,
+        ("ilike".to_string(), set_of(&[first])),
+        "CALIBRATION: unfiltered, an unmarked row takes the only place"
+    );
+    assert_eq!(
+        find_one_h(&server, &view, GOAL, Some("portable")).await,
+        ("ilike".to_string(), set_of(&[portable]))
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn find_workflow_hierarchical_embedding_search_filters_before_the_limit(pool: PgPool) {
+    let (agent, _auth, view) = seed_caller(&pool, &SCOPES).await;
+    let group = personal_group_of(&pool, agent).await;
+    let (near, far) = near_and_far();
+    let nearest = generation_of(&pool, "port-emb-a", 0, agent, group, None).await;
+    embed_goal(&pool, nearest, &near).await;
+    let portable = generation_of(&pool, "port-emb-b", 0, agent, group, Some("portable")).await;
+    embed_goal(&pool, portable, &far).await;
+
+    let server = app_role_server_embedding(&pool, near).await;
+
+    let query = "xyzzy matches no text";
+    assert_eq!(
+        find_one_h(&server, &view, query, None).await,
+        ("embedding".to_string(), set_of(&[nearest])),
+        "CALIBRATION: unfiltered, the nearer unmarked row takes the only place"
+    );
+    assert_eq!(
+        find_one_h(&server, &view, query, Some("portable")).await,
+        ("embedding".to_string(), set_of(&[portable]))
+    );
 }
 
 async fn list(
@@ -536,6 +763,56 @@ async fn find_workflow_filters_both_stores(pool: PgPool) {
     assert_eq!(ids_of(&bound), set_of(&[unmarked, flat]), "{bound:?}");
     let err = find(Some("everywhere")).await.expect_err("malformed");
     assert!(err.contains("portability filter"), "{err}");
+}
+
+/// The legs `find_workflow` runs when it HAS a query embedding (the normal
+/// production path): no later step filters their rows, so each must apply the
+/// filter itself. The goal matches no text, so no text fallback can answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn find_workflow_filters_both_stores_by_embedding(pool: PgPool) {
+    let (agent, _auth, view) = seed_caller(&pool, &SCOPES).await;
+    let group = personal_group_of(&pool, agent).await;
+    let (near, _far) = near_and_far();
+    let portable = generation_of(&pool, "port-ea", 0, agent, group, Some("portable")).await;
+    let unmarked = generation_of(&pool, "port-eb", 0, agent, group, None).await;
+    let flat = seed_workflow_claim(&pool, "embedding flat", &["a flat step"]).await;
+    embed_goal(&pool, portable, &near).await;
+    embed_goal(&pool, unmarked, &near).await;
+    let literal = epigraph_db::pgvector_literal(&near);
+    sqlx::query("UPDATE claims SET embedding = $2::vector WHERE id = $1")
+        .bind(flat)
+        .bind(&literal)
+        .execute(&pool)
+        .await
+        .expect("flat embedding");
+    let server = app_role_server(&pool).await;
+
+    let mut seen = Vec::new();
+    for portability in [None, Some("portable"), Some("host-bound")] {
+        let out = epigraph_mcp::tools::workflows::__test_only::find_workflow_with_pgvec(
+            &server,
+            &view,
+            FindWorkflowParams {
+                goal: "xyzzy matches no text".to_string(),
+                min_truth: Some(0.0),
+                limit: Some(20),
+                portability: portability.map(str::to_string),
+            },
+            Some(literal.clone()),
+        )
+        .await
+        .expect("find_workflow");
+        seen.push(ids_of(first_text(&out).as_array().expect("rows")));
+    }
+    assert_eq!(
+        seen,
+        [
+            set_of(&[portable, unmarked, flat]),
+            set_of(&[portable]),
+            set_of(&[unmarked, flat]),
+        ],
+        "[unfiltered, portable, host-bound]; portable={portable} unmarked={unmarked} flat={flat}"
+    );
 }
 
 async fn start(
