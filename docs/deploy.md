@@ -2045,8 +2045,10 @@ retires, and whether the human writes them.
   claim, an un-mark's on the transaction it commits on), the act's
   `marked_by` and cascade rows name the admin, and the recorded
   admin is credited with the successor across humans: its own writer scope is
-  not checked. An unrecorded borrow is still refused `OPL02` when the admin's
-  human does not write the claim's group. Over HTTP the database still decides a `claims:admin` write,
+  not checked. Since migration 440 that record is the only thing that names the
+  caller to the database, `claims.retired_by` and the act edge included: with
+  no record the act is the server agent's own, and one that credits anyone else
+  is refused. Over HTTP the database still decides a `claims:admin` write,
   so an admin whose stamp cannot write the row's group is refused (`403`,
   nothing written) on an application-role deployment.
 * The cascade is reported `{"status": "deferred"}` and applied by the replay
@@ -2899,7 +2901,7 @@ conditions are in "Pending admin acts (migration 130)").
 assignment), and `epigraph-tenancy-backfill` (an older `verify` is the safe
 one). If migration 153 is applied, run `docs/runbooks/153-undo.sql` first,
 and before it `docs/runbooks/185-undo.sql` if migration 185 is applied (and
-before that `389-undo.sql`, then `439-undo.sql` first, when those are). If
+before that `389-undo.sql`, `439-undo.sql` and `440-undo.sql`, newest first, when those are). If
 migration 130 is applied, run `130-undo.sql` first too (it adds act-taking
 overloads of 123's definers).
 
@@ -2997,7 +2999,7 @@ nothing, and stops the migration run.
 transaction: it restores 123's body of the function and re-asserts its owner.
 Run it before `123-undo.sql`. If migration 185 is applied, run
 `docs/runbooks/185-undo.sql` first: it restores 153's body of the same
-function (and before it `389-undo.sql`, and `439-undo.sql` before that, when
+function (and before it `389-undo.sql`, `439-undo.sql` before that and `440-undo.sql` first, when
 those are applied: each restores the previous body of the same function).
 
 ### Agent identities and the attestor login (migrations 161, 162, 163, 166, 179, 180)
@@ -5438,6 +5440,7 @@ here. Each migration's header is authoritative and holds its full undo.
 | 410 | **Binding order.** Install the `delete-frames` built with 410 together with it: an older binary's `DELETE FROM frames` is refused 42501 over 410 and a 410 binary finds no definer before it (both roll back, nothing written). Moves DELETE on `frames` from the maintenance role to `epigraph_frame_purger`, the NOLOGIN owner of `epigraph_custodial_delete_frames`, which deletes only for a live `role:platform-custodian` and writes a `platform.frames_deleted` row. Needs a superuser migration login and the maintenance role (it refuses otherwise, nothing changed). `epigraph-tenancy-backfill verify` re-checks the owner, the revoke, the role's attributes, memberships and isolation, and reports a missing definer while 410 is recorded applied. Undo: `docs/runbooks/410-undo.sql`. |
 | 426 | `experiments` and `experiment_results` carry their hypothesis claim's tenancy (`owner_group_id`, `visibility`; a result takes its experiment's) under FORCEd row security, and follow the claim when it is re-tenanted; `epigraph_node_tenancy` meets an experiment or result edge endpoint with its own row, and a one-time re-meet narrows the existing edges onto group-private ones. Apply as the maintenance role or a superuser (`EXP01` otherwise, when either table holds rows). **Measure first:** the live schema of both tables (023 was applied out of band) and the rows whose parent is missing, which make it refuse (`EXP02`, nothing changed); `epigraph_node_tenancy` must still have 405's body (`55000` otherwise). **Migrate before, or with,** the binary built with it: that binary lists both tables in `FORCE_PROTECTED_SET` and requires 426's triggers at boot once 426's functions exist, and its operator CLIs account for the re-stamped experiments; an older operator CLI rolls back a batch that re-tenants a hypothesis with experiments. Undo: `docs/runbooks/426-undo.sql` after rolling the binary back, and before 405's undo. |
 | 439 | The MCP server's `claims:admin` borrow is recorded by a definer and the recorded borrow credits the calling admin across humans; a deferred cascade of a recorded borrow names the calling admin; 185's inherited-successor relief is removed. **Order:** the ownership P3 binary first; measure that no non-author wrote an inherited-shape successor in the last 30 days; migrate; an OPERATOR registers the HTTP MCP server's own agent (`epigraph-operator register-system-agent --role mcp-server --agent <id> --key-not-legacy-ok --reason TEXT --apply`, maintenance DSN); then deploy the binary that records the borrow (until the registration every borrow is refused `ABR02`, nothing written). A precondition refuses (`55000`) unless the trigger body is 389's (md5 `9c575e0cd939487c9d866b234c962868`), the deferral definer is 398's (md5 `7199c3168a4bcd884ac9edaeecb3fc82`) and the role CHECK is 208's. Undo: `439-undo.sql` before `398-undo.sql` and `389-undo.sql`. |
+| 440 | The caller of a `claims:admin` borrow is read only from 439's record: the claims trigger (439's body), `claims.retired_by` (398's guard) and the supersession act edge (432's guard) stop reading the self-settable setting 389 introduced, and read the maintenance-owned `epigraph_admin_borrow_caller(uuid)`. **Order:** 439 applied, the MCP server's agent registered and the binary that RECORDS every borrow live; then migrate; check that the reader is owned by `epigraph_maintenance` (`epigraph-tenancy-backfill verify`; under another owner a borrowed retraction or dedup silently records the server agent as the retirer); then deploy the binary built with it, whose every retirement fails (`42883`, nothing written) until 440 is applied. A precondition refuses (`55000`) unless the three bodies are 439's (md5 `fd2cf2d66fc80c82bad7c9e881c67c65`), 398's (md5 `649d78efd1aab31af59f2369e75f753a`) and 432's (md5 `411aa3196f72ea6ba991de0db94ea8c2`). Undo: roll the binary back, then `440-undo.sql` before `439-undo.sql`, `432-undo.sql`, `398-undo.sql` and `389-undo.sql`. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.
@@ -5568,7 +5571,8 @@ change is a new migration.
 | `074-undo.sql` | 074 | — | 074 is a one-way door. Read this before applying 074 to anything you cannot rebuild. |
 | `079-undo.sql` | FORCE on every protected relation (the kill switch) | — | Run the copy from the tree you are rolling back to, and finish with its VERIFY query. A stale copy leaves a partially FORCEd set, and the API then refuses to boot. |
 | `084-undo.sql` | 084 (recreates the EMPTY shape of `ownership` only) | — | 084 is a one-way door. |
-| `439-undo.sql` | 439 (restores 389's trigger body and 398's deferral definer; drops the borrow recorder, `admin_borrow_acts` and its audit policy) | `398-undo.sql`, `389-undo.sql` | Roll back the binary that records the `claims:admin` borrow first. Narrows `system_agents_role_known` back only while no 'mcp-server' row is registered. |
+| `440-undo.sql` | 440 (restores 439's claims trigger body, 398's retirement record guard and 432's act-edge guard; drops the reader of the borrow record) | `439-undo.sql`, `432-undo.sql`, `398-undo.sql`, `389-undo.sql` | Roll back the binary that calls the reader first. Refuses while a later body of any of the three is in place. |
+| `439-undo.sql` | 439 (restores 389's trigger body and 398's deferral definer; drops the borrow recorder, `admin_borrow_acts` and its audit policy) | `398-undo.sql`, `389-undo.sql` | Refuses while 440 is in place. Roll back the binary that records the `claims:admin` borrow first. Narrows `system_agents_role_known` back only while no 'mcp-server' row is registered. |
 | `389-undo.sql` | 389 (restores 185's body) | `185-undo.sql` | |
 | `185-undo.sql` | 185 (restores 153's body) | `153-undo.sql` | |
 | `153-undo.sql` | 153 (restores 123's body) | `123-undo.sql` | |
@@ -5592,7 +5596,7 @@ change is a new migration.
 
 Chains to keep in order:
 
-- **439 → 389 → 185 → 153 → 123**, with **130** (and 131 before it) also before 123.
+- **440 → 439 → 389 → 185 → 153 → 123**, with **130** (and 131 before it) also before 123.
 - **180 → 166.**
 - **169 → 129 → 128 → 127.**
 - **The elevation stack:** 132 → 131 → 130 → 129 → 128 → 127 → 126 → 125 → 124.

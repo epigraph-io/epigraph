@@ -1499,12 +1499,15 @@ pub const RETIRED_KIND_WITHDRAWAL: &str = "withdrawal";
 /// whose WHERE does not require `is_current` never overwrites the record of
 /// an earlier retirement (a retraction, a revision) on a row it touches again.
 ///
-/// Who and when: on an application session migration 398's guard re-stamps
-/// `retired_by` (the session principal, or the caller on a `claims:admin`
-/// borrow) and `retired_at` (`now()`) whatever this supplies. A privileged
-/// session skips the guard, so the statement itself supplies them: the
-/// caller-named actor when there is one (the operator, the custodian, the
-/// marking agent), else the borrow's caller, else the session principal.
+/// Who and when: on an application session migration 398's guard (440's body)
+/// re-stamps `retired_by` (the RECORDED caller of a `claims:admin` borrow of
+/// this claim, else the session principal) and `retired_at` (`now()`) whatever
+/// this supplies. A privileged session skips the guard, so the statement itself
+/// supplies them: the caller-named actor when there is one (the operator, the
+/// custodian, the marking agent), else that recorded caller
+/// (`epigraph_admin_borrow_caller`, migration 440), else the session
+/// principal. No other session setting is read. The statement must update
+/// `claims` unaliased: the fragment names `claims.id`.
 #[must_use]
 pub fn retirement_record_set_sql(kind: &str, into: &str, actor: &str) -> String {
     format!(
@@ -1512,7 +1515,7 @@ pub fn retirement_record_set_sql(kind: &str, into: &str, actor: &str) -> String 
          retired_into = CASE WHEN is_current THEN {into} ELSE retired_into END, \
          retired_at = CASE WHEN is_current THEN now() ELSE retired_at END, \
          retired_by = CASE WHEN is_current THEN COALESCE({actor}::uuid, \
-             NULLIF(current_setting('epigraph.borrow_actor_id', true), '')::uuid, \
+             public.epigraph_admin_borrow_caller(claims.id), \
              public.epigraph_principal_id()) ELSE retired_by END"
     )
 }

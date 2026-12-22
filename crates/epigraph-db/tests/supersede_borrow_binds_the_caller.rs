@@ -7,30 +7,31 @@
 //! read from the session principal, so on the borrow it checked the SERVER
 //! agent's operator binding and scope, never the caller's: a caller bound to
 //! no human, or whose human does not write the group, superseded there as
-//! long as the server agent passed. 389 has the borrow name its caller in
-//! `epigraph.borrow_actor_id` (transaction-local, set by
-//! `epigraph_db::stamp_borrow_actor`) and the trigger bind THAT agent in place
-//! of the principal.
+//! long as the server agent passed. 389 had the borrow name its caller and the
+//! trigger bind THAT agent in place of the principal.
+//!
+//! 389 carried the name in a session setting. Since 439 the borrow is a record
+//! only `epigraph_record_admin_borrow` writes, and since 440 that record is
+//! the only thing read: these tests borrow through it. What the record adds
+//! (it credits the caller across humans) is `admin_borrow_recorded_arm.rs`'s;
+//! that the setting is dead is `borrow_is_only_the_record.rs`'s, which also
+//! holds the replacements of this file's two tests of the setting itself (a
+//! malformed value, and its lifetime).
 //!
 //! Every write is on the APPLICATION ROLE with real stamps, armed. The stamp
-//! is the "server" agent V (bound to human S, a writer of S's group G) and
+//! is the "server" agent V (bound to human S, a writer of S's group G, and the
+//! registered MCP server agent) and
 //! lists G as writable, so row security admits every row and the trigger
 //! alone decides. The predecessors are claims in G by X, S's live agent.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-use epigraph_db::AgentRepository;
+use epigraph_db::{AgentRepository, SecurityEventRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
-
-fn sqlstate(e: &sqlx::Error) -> Option<String> {
-    e.as_database_error()
-        .and_then(sqlx::error::DatabaseError::code)
-        .map(|c| c.to_string())
-}
 
 /// A `('public', group)` claim by `agent`, on whatever connection `exec` is.
 async fn insert_claim<'e, E>(exec: E, agent: Uuid, group: Uuid) -> Result<Uuid, sqlx::Error>
@@ -86,6 +87,40 @@ async fn add_writer(pool: &PgPool, group: Uuid, agent: Uuid) {
     .expect("writer membership");
 }
 
+/// Register `agent` as the 'mcp-server' system agent, whose stamp alone may
+/// record a borrow.
+async fn register_mcp_server(pool: &PgPool, agent: Uuid) {
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query("SELECT registered_now FROM public.epigraph_register_system_agent($1, $2, $3)")
+            .bind("mcp-server")
+            .bind(agent)
+            .bind("test fixture")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("the maintenance role registers the mcp-server system agent");
+        (conn, ())
+    })
+    .await;
+}
+
+/// An active OAuth client of `agent` granting `claims:admin`.
+async fn admin_client(pool: &PgPool, agent: Uuid) -> Uuid {
+    let client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, agent_id) \
+         VALUES ($1, $2, 'admin client', 'human', '{claims:admin}', '{claims:admin}', 'active', \
+                 $3)",
+    )
+    .bind(client)
+    .bind(format!("admin-{client}"))
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("seed the oauth client");
+    client
+}
+
 /// Run `f` on an `epigraph_app` connection stamped as `principal` (`None`:
 /// unstamped), with `group` readable AND writable, then unstamp.
 async fn as_app_stamped<F, Fut, T>(pool: &PgPool, principal: Option<Uuid>, group: Uuid, f: F) -> T
@@ -119,24 +154,35 @@ where
 }
 
 /// The supersede act on `old`, on an application transaction stamped as
-/// `stamp` with `group`, recording `caller` as the act edge; `borrow` names
-/// the caller in `epigraph.borrow_actor_id` through the real setter, as the
-/// MCP borrow does. Committed on success.
-async fn supersede_on_stamp(
+/// `stamp` with `group`, recording `caller` as the act edge; with `borrow`,
+/// `caller`'s borrow of `old` is recorded first, as the MCP borrow does; with
+/// `unstamp`, the principal is then cleared. Committed on success.
+async fn supersede(
     pool: &PgPool,
-    stamp: Option<Uuid>,
+    stamp: Uuid,
     group: Uuid,
     caller: Uuid,
-    borrow: bool,
+    (borrow, unstamp): (bool, bool),
     old: Uuid,
 ) -> Result<Uuid, epigraph_db::DbError> {
-    as_app_stamped(pool, stamp, group, |mut conn| async move {
+    let client = if borrow {
+        Some(admin_client(pool, caller).await)
+    } else {
+        None
+    };
+    as_app_stamped(pool, Some(stamp), group, |mut conn| async move {
         let r = {
             let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-            if borrow {
-                epigraph_db::stamp_borrow_actor(&mut tx, caller)
+            if let Some(client) = client {
+                SecurityEventRepository::record_admin_borrow(&mut tx, caller, client, old)
                     .await
-                    .expect("the borrow names its caller");
+                    .expect("the borrow is recorded");
+            }
+            if unstamp {
+                sqlx::query("SELECT set_config('epigraph.principal_id', '', true)")
+                    .execute(&mut *tx)
+                    .await
+                    .expect("clear the stamp");
             }
             let r = epigraph_db::ClaimRepository::supersede_act_conn(
                 &mut tx,
@@ -208,8 +254,6 @@ struct World {
     x: Uuid,
     /// Bound to no human, no member of G.
     u: Uuid,
-    /// C's live agent; C does not write G. Z is no member of G.
-    z: Uuid,
     /// B's live agent; B writes G, Y itself is no member of G (so a viewer of
     /// Y does not write G, which is when the MCP server borrows).
     y: Uuid,
@@ -219,52 +263,41 @@ struct World {
 async fn world(pool: &PgPool) -> World {
     let (s, g) = fixture::seed_human_operator(pool, "human-s").await;
     let (b, _) = fixture::seed_human_operator(pool, "human-b").await;
-    let (c, _) = fixture::seed_human_operator(pool, "human-c").await;
     let (v, _) = fixture::seed_agent_with_group(pool, "server-v").await;
     let (x, _) = fixture::seed_agent_with_group(pool, "s-agent-x").await;
     let (u, _) = fixture::seed_agent_with_group(pool, "unbound-u").await;
-    let (z, _) = fixture::seed_agent_with_group(pool, "c-agent-z").await;
     let (y, _) = fixture::seed_agent_with_group(pool, "b-agent-y").await;
     link_live(pool, v, s).await;
     link_live(pool, x, s).await;
-    link_live(pool, z, c).await;
     link_live(pool, y, b).await;
     // The live link enrolls V in its human's group G; B writes G too.
     add_writer(pool, g, b).await;
-    World { g, v, x, u, z, y }
+    World { g, v, x, u, y }
 }
 
-/// THE DEFECT, closed. On the stamp of V (bound, a writer of G), a borrow
-/// naming a caller the binding would refuse is refused, and nothing is
-/// written:
-/// * U, bound to no human: `OPL01`;
-/// * Z, whose human C does not write G: `OPL02`. The borrow here is the
-///   setting alone, with no `admin_borrow_acts` record, so migration 439's
-///   recorded arm does not apply and the caller's writer scope still binds.
+/// THE DEFECT, closed. On the stamp of V (bound, a writer of G), a borrow by U,
+/// who is bound to no human, is refused `OPL01`, and nothing is written.
 ///
-/// Red before 389 (185's trigger binds the principal V): both land.
+/// 389 also refused a caller whose human does not write G (`OPL02`). Ruling
+/// eeef48e0 lets a RECORDED borrow credit that caller (439), and an unrecorded
+/// one is no borrow any more: both halves are pinned in
+/// `admin_borrow_recorded_arm.rs`.
+///
+/// Red before 389 (185's trigger binds the principal V): it lands.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_borrow_is_refused_when_its_caller_would_be(pool: PgPool) {
     let w = world(&pool).await;
-    let for_u = insert_claim(&pool, w.x, w.g).await.expect("claim");
-    let for_z = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    register_mcp_server(&pool, w.v).await;
+    let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
     arm(&pool).await;
 
-    let r = supersede_on_stamp(&pool, Some(w.v), w.g, w.u, true, for_u).await;
+    let r = supersede(&pool, w.v, w.g, w.u, (true, false), old).await;
     assert!(
         matches!(r, Err(epigraph_db::DbError::OperatorLinkRequired { .. })),
-        "a borrow naming an unbound caller: {r:?}"
+        "a borrow by an unbound caller: {r:?}"
     );
-    assert!(is_current(&pool, for_u).await, "nothing retired");
-    assert_eq!(successors(&pool, for_u).await, 0, "no successor");
-
-    let r = supersede_on_stamp(&pool, Some(w.v), w.g, w.z, true, for_z).await;
-    assert!(
-        matches!(r, Err(epigraph_db::DbError::OperatorScopeRefused { .. })),
-        "a borrow naming a caller whose human does not write the group: {r:?}"
-    );
-    assert!(is_current(&pool, for_z).await, "nothing retired");
-    assert_eq!(successors(&pool, for_z).await, 0, "no successor");
+    assert!(is_current(&pool, old).await, "nothing retired");
+    assert_eq!(successors(&pool, old).await, 0, "no successor");
 }
 
 /// A caller INSIDE the scope still supersedes on the borrow: Y is bound to B,
@@ -275,10 +308,11 @@ async fn a_borrow_is_refused_when_its_caller_would_be(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_borrow_whose_caller_is_in_scope_lands(pool: PgPool) {
     let w = world(&pool).await;
+    register_mcp_server(&pool, w.v).await;
     let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
     arm(&pool).await;
 
-    let new = supersede_on_stamp(&pool, Some(w.v), w.g, w.y, true, old)
+    let new = supersede(&pool, w.v, w.g, w.y, (true, false), old)
         .await
         .unwrap_or_else(|e| panic!("Y's human writes the group: {e:?}"));
     assert_eq!(
@@ -295,29 +329,29 @@ async fn a_borrow_whose_caller_is_in_scope_lands(pool: PgPool) {
     assert!(!is_current(&pool, old).await, "the predecessor is retired");
 }
 
-/// With no borrow named, the trigger binds the principal exactly as 185
+/// With no borrow recorded, the trigger binds the principal exactly as 185
 /// does: on V's stamp, V's own act lands, credited to V (ownership P3: the
 /// writer is the author). An act that credits an agent which is neither the
-/// stamp nor a named borrow (the unbound U) is a successor attributed to an
+/// stamp nor a recorded borrower (the unbound U) is a successor attributed to an
 /// unrelated agent, and the trigger binds that author: `OPL01`, nothing
 /// written. (Before P3 the successor inherited X, so that act passed the
 /// binding, and migration 432 refused its act edge `AUT02`; the binding now
 /// refuses it first, at the successor's INSERT. 432's own refusal is pinned
 /// by `authored_source_guard.rs`.)
 #[sqlx::test(migrations = "../../migrations")]
-async fn with_no_borrow_named_the_stamp_is_bound_as_before(pool: PgPool) {
+async fn with_no_borrow_recorded_the_stamp_is_bound_as_before(pool: PgPool) {
     let w = world(&pool).await;
     let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
     let other = insert_claim(&pool, w.x, w.g).await.expect("claim");
     arm(&pool).await;
 
-    let new = supersede_on_stamp(&pool, Some(w.v), w.g, w.v, false, old)
+    let new = supersede(&pool, w.v, w.g, w.v, (false, false), old)
         .await
         .unwrap_or_else(|e| panic!("V is bound and writes the group: {e:?}"));
     assert_eq!(author_of(&pool, new).await, w.v, "credited to the stamp V");
     assert!(!is_current(&pool, old).await, "the predecessor is retired");
 
-    let r = supersede_on_stamp(&pool, Some(w.v), w.g, w.u, false, other).await;
+    let r = supersede(&pool, w.v, w.g, w.u, (false, false), other).await;
     assert!(
         matches!(r, Err(epigraph_db::DbError::OperatorLinkRequired { .. })),
         "a successor credited to an unbound agent the stamp did not borrow: {r:?}"
@@ -326,96 +360,23 @@ async fn with_no_borrow_named_the_stamp_is_bound_as_before(pool: PgPool) {
     assert_eq!(successors(&pool, other).await, 0, "no successor");
 }
 
-/// The borrow never stands in for a missing stamp: unstamped, a borrow naming
-/// the in-scope caller Y is still the no-principal refusal (`OPL01`), and
-/// nothing is written.
+/// The borrow never stands in for a missing stamp: once the principal is
+/// cleared, the in-scope caller Y's recorded borrow is no authority and the act
+/// is the no-principal refusal (`OPL01`), nothing written. (An unstamped
+/// session cannot record one at all: `ABR02`, `admin_borrow_recorded_arm.rs`.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_borrow_never_stands_in_for_a_missing_stamp(pool: PgPool) {
     let w = world(&pool).await;
+    register_mcp_server(&pool, w.v).await;
     let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
     arm(&pool).await;
 
-    let r = supersede_on_stamp(&pool, None, w.g, w.y, true, old).await;
+    let r = supersede(&pool, w.v, w.g, w.y, (true, true), old).await;
     assert!(
         matches!(r, Err(epigraph_db::DbError::OperatorLinkRequired { .. })),
-        "an unstamped session naming a borrow: {r:?}"
+        "a borrow whose stamp is gone: {r:?}"
     );
     assert!(is_current(&pool, old).await, "nothing retired");
-}
-
-/// A malformed borrow fails closed: text that is no uuid fails the trigger's
-/// cast (`22P02`) and the claim is not written. CONTROL: the same INSERT
-/// with the setting cleared lands.
-///
-/// Red before 389: the trigger never reads the setting, so the first INSERT
-/// lands.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_malformed_borrow_fails_closed(pool: PgPool) {
-    let w = world(&pool).await;
-    arm(&pool).await;
-    let (bad, good) = as_app_stamped(&pool, Some(w.v), w.g, |mut conn| async move {
-        let bad = {
-            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-            sqlx::query("SELECT set_config('epigraph.borrow_actor_id', 'not-a-uuid', true)")
-                .execute(&mut *tx)
-                .await
-                .expect("set");
-            insert_claim(&mut *tx, w.v, w.g).await
-        };
-        let good = {
-            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-            let r = insert_claim(&mut *tx, w.v, w.g).await;
-            tx.commit().await.expect("commit");
-            r
-        };
-        (conn, (bad, good))
-    })
-    .await;
-    assert_eq!(
-        bad.as_ref().err().and_then(sqlstate).as_deref(),
-        Some("22P02"),
-        "a malformed borrow: {bad:?}"
-    );
-    good.expect("CONTROL: the stamp writes its own claim with no borrow named");
-}
-
-/// The setter fails closed outside a transaction: `set_config(…, true)` there
-/// lasts one statement, so a borrow whose caller the database would never see
-/// is an error before anything is written. Inside one, the value is visible
-/// to the next statement and gone after ROLLBACK.
-#[sqlx::test(migrations = "../../migrations")]
-async fn the_borrow_setter_requires_a_transaction_and_ends_with_it(pool: PgPool) {
-    let caller = Uuid::new_v4();
-    let mut conn = pool.acquire().await.expect("acquire");
-    let err = epigraph_db::stamp_borrow_actor(&mut conn, caller)
-        .await
-        .expect_err("outside a transaction the setting does not survive");
-    assert!(
-        err.to_string().contains("not in a transaction"),
-        "the error names the reason: {err}"
-    );
-
-    let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-    epigraph_db::stamp_borrow_actor(&mut tx, caller)
-        .await
-        .expect("inside a transaction");
-    let seen: Option<String> =
-        sqlx::query_scalar("SELECT current_setting('epigraph.borrow_actor_id', true)")
-            .fetch_one(&mut *tx)
-            .await
-            .expect("read");
-    assert_eq!(seen, Some(caller.to_string()));
-    tx.rollback().await.expect("rollback");
-    let after: Option<String> =
-        sqlx::query_scalar("SELECT current_setting('epigraph.borrow_actor_id', true)")
-            .fetch_one(&mut *conn)
-            .await
-            .expect("read");
-    assert_eq!(
-        after.as_deref().unwrap_or(""),
-        "",
-        "the borrow ends with its transaction"
-    );
 }
 
 // =====================================================================
@@ -566,18 +527,19 @@ async fn a_borrow_binds_the_caller_in_place_of_the_stamp(pool: PgPool) {
     let w = world(&pool).await;
     let (stamp, _) = fixture::seed_agent_with_group(&pool, "unbound-stamp-w").await;
     add_writer(&pool, w.g, stamp).await;
+    register_mcp_server(&pool, stamp).await;
     let for_w = insert_claim(&pool, w.x, w.g).await.expect("claim");
     let for_y = insert_claim(&pool, w.x, w.g).await.expect("claim");
     arm(&pool).await;
 
-    let r = supersede_on_stamp(&pool, Some(stamp), w.g, stamp, false, for_w).await;
+    let r = supersede(&pool, stamp, w.g, stamp, (false, false), for_w).await;
     assert!(
         matches!(r, Err(epigraph_db::DbError::OperatorLinkRequired { .. })),
         "CONTROL: the unbound stamp, unborrowed: {r:?}"
     );
     assert!(is_current(&pool, for_w).await, "nothing retired");
 
-    let new = supersede_on_stamp(&pool, Some(stamp), w.g, w.y, true, for_y)
+    let new = supersede(&pool, stamp, w.g, w.y, (true, false), for_y)
         .await
         .unwrap_or_else(|e| panic!("the in-scope caller on an unbound stamp: {e:?}"));
     assert_eq!(

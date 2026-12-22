@@ -620,12 +620,9 @@ decide before arming: a write whose principal is an identity that can never be
 bound (a non-human OAuth client authoring on another agent's behalf, such as a
 decomposition tool posting atoms under the parent claim's author) is refused
 once armed. The MCP `claims:admin` borrow is bound on its CALLER, not on the
-server agent whose stamp it borrows: the borrowed transaction names the caller
-in `epigraph.borrow_actor_id` (transaction-local) and the trigger binds that
-agent in place of the principal (migration 389), so an admin bound to no human
-(`OPL01`), or whose human does not write the claim's group (`OPL02`), is
-refused there however the server agent is bound. The one exception is a
-RECORDED borrow (migration 439): `begin_claim_act` calls the definer
+server agent whose stamp it borrows (migration 389), so an admin bound to no
+human is refused there (`OPL01`) however the server agent is bound. The borrow
+is RECORDED (migration 439): `begin_claim_act` calls the definer
 `epigraph_record_admin_borrow` on the borrowed transaction, which refuses
 unless the session principal is the registered 'mcp-server' system agent
 (`ABR02`) and the caller's client is a live `claims:admin` grant (`ADM02`),
@@ -636,8 +633,14 @@ must still be bound (`OPL01`), hold its own declared `claim_write` scope in
 the group (`AGS01`) and meet the role-holder rule (`ROL01`), but is not held to
 its own human's membership of the group (`OPL02`): the audited admin grant is
 that authority, and row security still holds the act to the server agent's
-writable groups. Nothing unrecorded is admitted, and
-the record is not keyed on the login. Every borrowed claim has its own record
+writable groups. The record is the only thing that names the caller (migration
+440; the transaction setting 389 used, which any session could set, has no
+reader): the claims trigger, `claims.retired_by` (398's guard and the retiring
+statements) and the supersession act edge (432's guard) all read it, the last
+two through `epigraph_admin_borrow_caller(claim)`, which answers only for the
+recorded claim, in the recording transaction, under the recording principal.
+Without a record the act is the server agent's own, and the record is not
+keyed on the login. Every borrowed claim has its own record
 and audit row: a batch dedup records each source on its one transaction. The
 act names the calling admin in what it writes about itself (a mark's
 `marked_by`, the cascade deferral and the applied row its replay writes),

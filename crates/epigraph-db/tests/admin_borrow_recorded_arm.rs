@@ -15,9 +15,14 @@
 //! record's caller as the writer and, for a successor credited to it, keeps
 //! `OPL01` and skips `OPL02`.
 //!
+//! Since 440 the record is the only thing that names the caller: the
+//! `epigraph.borrow_actor_id` setting 389 introduced has no reader. The refused
+//! acts below still set it by hand, as a hostile session would, so that each
+//! refusal also shows the setting admits nothing
+//! (`borrow_is_only_the_record.rs` holds 440's own tests).
+//!
 //! Every act runs on the APPLICATION ROLE with real stamps, armed, through
-//! the real repository calls (`stamp_borrow_actor`,
-//! `SecurityEventRepository::record_admin_borrow`,
+//! the real repository calls (`SecurityEventRepository::record_admin_borrow`,
 //! `ClaimRepository::supersede_act_conn`). The stamp lists G as writable, so
 //! row security admits every row and the trigger alone decides. Each new
 //! refusal in the recorder is also proved on the SUPERUSER harness (the test
@@ -215,26 +220,34 @@ where
     (conn, out)
 }
 
-/// How the act's transaction is prepared before the supersede.
+/// Set the setting 389 read and 440 retired, by hand, for the rest of the
+/// transaction. Any session can; since 440 nothing reads it.
+async fn set_old_setting(tx: &mut sqlx::PgConnection, value: Uuid) {
+    sqlx::query("SELECT set_config('epigraph.borrow_actor_id', $1, true)")
+        .bind(value.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("any session can set a custom setting");
+}
+
+/// How the act's transaction is prepared before the supersede. Every variant
+/// but the first is a hostile one, and also sets the retired setting to the
+/// agent the act credits: it must admit nothing.
 #[derive(Clone, Copy)]
 enum Borrow {
-    /// The production borrow: name `caller` in the setting, then record the
-    /// borrow of the claim being superseded through `client`.
+    /// The production borrow: `caller`'s borrow of the claim being
+    /// superseded, recorded through `client`. The setting is not touched.
     Recorded { client: Uuid },
-    /// The record alone, the setting unset: the whole authority to the claims
-    /// trigger, not yet to the act edge's guard (432).
-    RecordOnly { client: Uuid },
-    /// 389's transport alone: the setting names the caller, nothing records.
+    /// Nothing recorded.
     SettingOnly,
-    /// The setting names the caller; the record is for ANOTHER claim.
+    /// The record is for ANOTHER claim.
     RecordedFor { client: Uuid, claim: Uuid },
-    /// The setting names the caller; the record names `recorded` (not the
-    /// caller the act credits).
+    /// The record names `recorded` (not the caller the act credits).
     RecordedCaller { client: Uuid, recorded: Uuid },
-    /// The record alone (the setting unset), then the SAME transaction is
-    /// re-stamped as `to` before the supersede: the session principal is no
-    /// longer the server agent that recorded the borrow.
-    RecordOnlyThenRestamped { client: Uuid, to: Uuid },
+    /// Recorded as in `Recorded`, then the SAME transaction is re-stamped as
+    /// `to` before the supersede: the session principal is no longer the
+    /// server agent that recorded the borrow.
+    RecordedThenRestamped { client: Uuid, to: Uuid },
 }
 
 /// The supersede act on `old`, credited to `caller` (ownership P3), on an
@@ -251,16 +264,11 @@ async fn borrowed_supersede(
     as_app_stamped(pool, Some(stamp), group, |mut conn| async move {
         let r = {
             let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-            if !matches!(
-                borrow,
-                Borrow::RecordOnly { .. } | Borrow::RecordOnlyThenRestamped { .. }
-            ) {
-                epigraph_db::stamp_borrow_actor(&mut tx, caller)
-                    .await
-                    .expect("the borrow names its caller");
+            if !matches!(borrow, Borrow::Recorded { .. }) {
+                set_old_setting(&mut tx, caller).await;
             }
             match borrow {
-                Borrow::Recorded { client } | Borrow::RecordOnly { client } => {
+                Borrow::Recorded { client } => {
                     SecurityEventRepository::record_admin_borrow(&mut tx, caller, client, old)
                         .await
                         .expect("the server agent records the admin's borrow");
@@ -276,7 +284,7 @@ async fn borrowed_supersede(
                         .await
                         .expect("the server agent records another caller's borrow");
                 }
-                Borrow::RecordOnlyThenRestamped { client, to } => {
+                Borrow::RecordedThenRestamped { client, to } => {
                     SecurityEventRepository::record_admin_borrow(&mut tx, caller, client, old)
                         .await
                         .expect("the server agent records the admin's borrow");
@@ -487,67 +495,11 @@ async fn a_recorded_admin_borrow_credits_the_caller_across_humans(pool: PgPool) 
         (w.v, w.a_client),
         "the audit row names the server agent and the admin's client"
     );
-
-    // To the claims trigger the record stands on its own: with 389's setting
-    // unset, the recorded caller is still the writer (not the stamp V, whose
-    // attribution of A would be refused `OPL02`).
-    let other = insert_claim(&pool, w.x, w.g).await.expect("claim");
-    let new = record_only_successor(&pool, &w, other)
-        .await
-        .unwrap_or_else(|e| panic!("the record alone credits the admin: {e:?}"));
-    assert_eq!(author_of(&pool, new).await, w.a, "credited to the admin");
-
-    // The whole act still needs the setting beside the record: migration 432
-    // admits its act edge only from the predecessor's `retired_by`, which
-    // 398's guard still takes from the setting. The record alone is refused
-    // there (`AUT02`), nothing written; the binary sets both. A later change
-    // has both guards read the record.
-    let third = insert_claim(&pool, w.x, w.g).await.expect("claim");
-    let r = borrowed_supersede(
-        &pool,
-        w.v,
-        w.g,
-        w.a,
-        Borrow::RecordOnly { client: w.a_client },
-        third,
-    )
-    .await;
-    assert!(
-        matches!(&r, Err(DbError::Refused { message, .. }) if message.starts_with("AUT02: ")),
-        "the act edge on the record alone: {r:?}"
-    );
-    assert!(is_current(&pool, third).await, "nothing retired");
 }
 
-/// On the V-stamped application role, with 389's setting unset: record A's
-/// borrow of `old`, retire it and insert its successor credited to A by raw
-/// SQL, so the claims trigger alone judges (no act edge). Commits on success.
-async fn record_only_successor(pool: &PgPool, w: &World, old: Uuid) -> Result<Uuid, sqlx::Error> {
-    as_app_stamped(pool, Some(w.v), w.g, |mut conn| async move {
-        let r = {
-            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-            SecurityEventRepository::record_admin_borrow(&mut tx, w.a, w.a_client, old)
-                .await
-                .expect("the server agent records the admin's borrow");
-            sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
-                .bind(old)
-                .execute(&mut *tx)
-                .await
-                .expect("retire");
-            let r = insert_inherited(&mut *tx, old, w.a, w.g).await;
-            if r.is_ok() {
-                tx.commit().await.expect("commit");
-            }
-            r
-        };
-        (conn, r)
-    })
-    .await
-}
-
-/// NOTHING UNRECORDED: 389's setting alone, naming the same admin on the same
-/// stamp, is still refused `OPL02`, and nothing is written. The setting is
-/// self-settable; the record is not.
+/// NOTHING UNRECORDED: the same admin on the same stamp, with no record and the
+/// retired setting naming it by hand, is refused `OPL02`, and nothing is
+/// written.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_unrecorded_borrow_is_still_bound_on_the_caller(pool: PgPool) {
     let w = world(&pool).await;
@@ -567,7 +519,7 @@ async fn an_unrecorded_borrow_is_still_bound_on_the_caller(pool: PgPool) {
 /// * a record of ANOTHER claim, on the same transaction, does not admit the
 ///   supersede of this one (`OPL02`);
 /// * a record of THIS claim from an EARLIER, committed transaction does not
-///   admit a later setting-only borrow (`OPL02`);
+///   admit a later, unrecorded one (`OPL02`);
 /// * a record naming caller A does not admit a successor credited to B (D's
 ///   agent, not the recorded caller): the writer branch binds the recorded
 ///   A, who does not write G (`OPL02`).
@@ -648,22 +600,18 @@ async fn a_record_admits_only_its_own_act(pool: PgPool) {
     assert_eq!(author_of(&pool, new).await, w.b);
 }
 
-/// THE RECORD, NOT THE SETTING, names the writer. A's borrow is recorded, then
-/// the transaction's `epigraph.borrow_actor_id` is re-pointed at Y, whose human
-/// E writes G: bound on Y, a successor credited to Y would land. The trigger
-/// binds the recorded A instead, who does not write G: `OPL02`, nothing
-/// written.
+/// THE RECORD, NOT THE SETTING, names the writer. A's borrow is recorded, with
+/// the retired `epigraph.borrow_actor_id` naming Y, whose human E writes G. The
+/// trigger binds the recorded A, who does not write G: a successor credited to
+/// Y is refused `OPL02`, nothing written. The setting with NO record is refused
+/// the same way (until 440 it landed, credited to Y).
 ///
-/// CONTROL: the same setting and the same credit with NO record land, so the
-/// refusal is the record's precedence and not Y's authority.
-///
-/// A regression guard: red with the trigger's `v_writer := v_recorded`
-/// removed.
+/// CONTROL: Y's own RECORDED borrow lands, so neither refusal is Y's authority.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_record_overrides_a_setting_that_names_another_writer(pool: PgPool) {
     let w = world(&pool).await;
     let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
-    let other = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    let y_client = seed_client(&pool, w.y, &["claims:admin"], "active").await;
     arm(&pool).await;
 
     let r = borrowed_supersede(
@@ -686,9 +634,24 @@ async fn a_record_overrides_a_setting_that_names_another_writer(pool: PgPool) {
     assert_eq!(successors(&pool, old).await, 0, "no successor");
     assert_eq!(borrow_events(&pool, w.a, old).await, 0, "no audit row");
 
-    let new = borrowed_supersede(&pool, w.v, w.g, w.y, Borrow::SettingOnly, other)
-        .await
-        .unwrap_or_else(|e| panic!("CONTROL: Y's human writes G: {e:?}"));
+    let r = borrowed_supersede(&pool, w.v, w.g, w.y, Borrow::SettingOnly, old).await;
+    assert!(
+        matches!(r, Err(DbError::OperatorScopeRefused { .. })),
+        "the setting naming Y, nothing recorded: {r:?}"
+    );
+    assert!(is_current(&pool, old).await, "nothing retired");
+    assert_eq!(successors(&pool, old).await, 0, "no successor");
+
+    let new = borrowed_supersede(
+        &pool,
+        w.v,
+        w.g,
+        w.y,
+        Borrow::Recorded { client: y_client },
+        old,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("CONTROL: Y's own recorded borrow: {e:?}"));
     assert_eq!(author_of(&pool, new).await, w.y);
 }
 
@@ -709,11 +672,9 @@ async fn deferral_naming(
     let id = as_app_stamped(pool, Some(w.v), w.g, |mut conn| async move {
         let r = {
             let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-            // The setting always names the agent asked for: it must admit
-            // nothing on its own.
-            epigraph_db::stamp_borrow_actor(&mut tx, named)
-                .await
-                .expect("the setting");
+            // The retired setting always names the agent asked for: it must
+            // admit nothing.
+            set_old_setting(&mut tx, named).await;
             for (caller, client, claim) in records {
                 SecurityEventRepository::record_admin_borrow(&mut tx, caller, client, claim)
                     .await
@@ -769,7 +730,7 @@ async fn deferral_naming(
 /// 439's delta to the cascade deferral definer (`CX02`): on the server agent's
 /// stamp, a deferral may name the caller of a borrow RECORDED for its own
 /// subject on its own transaction, and nobody else. Refused: no record (the
-/// self-settable setting names the caller all the same), a record of another
+/// retired setting names the caller all the same), a record of another
 /// claim, a record of another caller, a record made under another session
 /// principal, and a record from an earlier, committed transaction. The session
 /// principal itself is still admitted.
@@ -1113,7 +1074,7 @@ async fn a_record_does_not_survive_a_restamp(pool: PgPool) {
         w.v,
         w.g,
         w.a,
-        Borrow::RecordOnlyThenRestamped {
+        Borrow::RecordedThenRestamped {
             client: w.a_client,
             to: w.x,
         },
@@ -1127,9 +1088,16 @@ async fn a_record_does_not_survive_a_restamp(pool: PgPool) {
     assert!(is_current(&pool, old).await, "nothing retired");
     assert_eq!(successors(&pool, old).await, 0, "no successor");
 
-    let new = record_only_successor(&pool, &w, old)
-        .await
-        .unwrap_or_else(|e| panic!("CONTROL: the same record, not re-stamped: {e:?}"));
+    let new = borrowed_supersede(
+        &pool,
+        w.v,
+        w.g,
+        w.a,
+        Borrow::Recorded { client: w.a_client },
+        old,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("CONTROL: the same record, not re-stamped: {e:?}"));
     assert_eq!(author_of(&pool, new).await, w.a, "credited to the admin");
 }
 

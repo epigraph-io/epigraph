@@ -1903,13 +1903,19 @@ async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool
         if !n.ends_with(".sql") || ["198_", "199_", "208_"].iter().any(|v| n.starts_with(v)) {
             continue;
         }
-        if n.ends_with("_admin_borrow_recorded_arm.sql") {
+        // 439 extends 208's role CHECK; 440 re-states 439's trigger body.
+        if n.ends_with("_admin_borrow_recorded_arm.sql")
+            || n.ends_with("_borrow_caller_is_only_the_record.sql")
+        {
             needs_208 += 1;
             continue;
         }
         std::fs::copy(&p, dir.join(&n)).expect("copy");
     }
-    assert_eq!(needs_208, 1, "the migration that extends 208's role CHECK");
+    assert_eq!(
+        needs_208, 2,
+        "the migration that extends 208's role CHECK, and the one built on it"
+    );
     let mut m = sqlx::migrate::Migrator::new(dir.as_path())
         .await
         .expect("migrator");
@@ -1922,7 +1928,7 @@ async fn the_dry_run_works_before_the_marker_migrations_are_applied(pool: PgPool
             .expect("migration connection");
     m.run(&mut conn)
         .await
-        .expect("every migration but 198, 199, 208 and the one that extends 208");
+        .expect("every migration but 198, 199, 208 and the two that need 208");
     sqlx::Connection::close(conn).await.expect("close");
     let present: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version IN (198, 199, 208)")

@@ -413,8 +413,8 @@ fn only_begin_claim_act_borrows_the_server_stamp() {
 /// records a `claims:admin` borrow on the borrowed transaction, and the claims
 /// trigger then credits the recorded caller across humans. Its sanctioned calls
 /// in the whole workspace are two, both in `tools/supersede.rs`:
-/// `begin_claim_act`, right after `stamp_borrow_actor` on the same
-/// transaction, and `mark_duplicates_onto`, for the further sources of a batch
+/// `begin_claim_act`, on the transaction it stamped as the server agent and
+/// before it hands that transaction to any act, and `mark_duplicates_onto`, for the further sources of a batch
 /// on the transaction `begin_claim_act` opened, only for a source whose own
 /// gate borrowed, and before any mark. The repository only defines it (and
 /// names the SQL definer `epigraph_record_admin_borrow`). Another caller would
@@ -523,15 +523,25 @@ fn only_the_claim_acts_record_an_admin_borrow() {
         .map(|i| body_at + i)
         .expect("calibration: begin_claim_act's closing brace must be found");
     let body = &supersede[body_at..body_end];
-    let stamp = body
-        .find("stamp_borrow_actor(&mut tx")
-        .expect("begin_claim_act names the borrow's caller on its transaction");
+    let borrowed = body
+        .find(
+            "let mut tx = crate::claim_helper::begin_author_stamped_tx(server, server_agent, tool)",
+        )
+        .expect("begin_claim_act opens the borrowed transaction as the server agent");
     let record = body
         .find(NEEDLE)
         .expect("the one call must be inside begin_claim_act");
+    // Since 440 the record is the only thing that names the caller, so every
+    // way out of the function with the borrowed transaction is after it.
+    let handed_out = borrowed
+        + body[borrowed..]
+            .find("Ok((")
+            .expect("calibration: begin_claim_act returns the borrowed transaction");
     assert!(
-        stamp < record && body[record..].starts_with("record_admin_borrow(\n        &mut tx,"),
-        "begin_claim_act records the borrow on the same transaction, after stamp_borrow_actor"
+        borrowed < record
+            && record < handed_out
+            && body[record..].starts_with("record_admin_borrow(\n        &mut tx,"),
+        "begin_claim_act records the borrow on the borrowed transaction, before returning it"
     );
 
     let body_of = |start: &str| {

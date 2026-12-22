@@ -3302,6 +3302,13 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // fail CLOSED (loud), but with a misleading "register the server agent"
     // reason, which this entry reports.
     ("epigraph_record_admin_borrow", 439),
+    // 440 (backlog 96c04e99), the reader of that record. It reads the FORCEd
+    // `admin_borrow_acts` through `epigraph_definer_bypass()` (the owner).
+    // Under a non-member owner it finds no row and answers NULL: a borrowed
+    // supersede is refused AUT02 (loud), but a borrowed retraction or dedup
+    // SILENTLY records the lending server agent as `claims.retired_by`, which
+    // this entry reports.
+    ("epigraph_admin_borrow_caller", 440),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -3829,6 +3836,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_record_admin_borrow",
         "public.epigraph_record_admin_borrow(uuid, uuid, uuid)",
+        true,
+    ),
+    // 440: the borrow's recorded caller. The SECURITY INVOKER guards on
+    // `claims` and `edges` and every retiring statement call it as the
+    // application role; without EXECUTE every retirement is refused 42501.
+    (
+        "epigraph_admin_borrow_caller",
+        "public.epigraph_admin_borrow_caller(uuid)",
         true,
     ),
     // 413: the source-end ownership predicate. Read by the tenancy trigger and

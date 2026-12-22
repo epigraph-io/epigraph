@@ -487,20 +487,18 @@ pub struct BorrowedStamp {
 ///    refused and nothing commits. On the borrow, `supersede_claim` answers
 ///    that refusal with [`BORROW_SERVER_CANNOT_WRITE_GROUP`]
 ///    ([`borrowed_supersede_refusal`]). The borrow lends the server agent's
-///    ROW-LEVEL reach only: the borrowed transaction names the caller
-///    ([`epigraph_db::stamp_borrow_actor`]), and once the operator binding is
-///    armed the claims trigger binds THAT agent in place of the stamp
-///    (migration 389, backlog 199f9c76): a caller bound to no human is refused
-///    `OPL01`, and one whose human does not write the owning group `OPL02`,
-///    however the server agent is bound. Since migration 439 (ownership P5)
-///    the borrow is also RECORDED on the borrowed transaction
-///    ([`epigraph_db::SecurityEventRepository::record_admin_borrow`]: the
-///    server agent must be the registered 'mcp-server' system agent, the
-///    grant is re-checked, the borrow is audited), and a successor of the
-///    recorded claim credited to the recorded caller is held to the caller's
-///    binding (`OPL01`) but not to its own writer scope: the audited
-///    `claims:admin` borrow credits the calling admin across humans. Nothing
-///    unrecorded does. The record is for `claim` alone: a batch that borrows
+///    ROW-LEVEL reach only: the borrow is RECORDED on the borrowed transaction
+///    ([`epigraph_db::SecurityEventRepository::record_admin_borrow`],
+///    migration 439: the server agent must be the registered 'mcp-server'
+///    system agent, the grant is re-checked, the borrow is audited), and that
+///    record is the ONLY thing that names the caller to the database
+///    (migration 440): the claims trigger takes it as the writer of a
+///    successor of the claim, held to the caller's binding (`OPL01`) but not
+///    to its own writer scope, so the audited borrow credits the calling admin
+///    across humans; it is the claim's `retired_by`; and the supersede act edge
+///    is admitted from it. No session setting does any of that, so a caller the
+///    database did not record is nobody: the act is then the server agent's
+///    own. The record is for `claim` alone: a batch that borrows
 ///    for further claims on this transaction records each
 ///    ([`mark_duplicates_onto`]). What the act writes about itself (a mark's
 ///    `marked_by`, the cascade's trigger) names the CALLER, never the lending
@@ -602,24 +600,16 @@ async fn begin_claim_act<'p>(
         .await?;
     drop(caller_tx);
     let mut tx = crate::claim_helper::begin_author_stamped_tx(server, server_agent, tool).await?;
-    // The borrow lends the server agent's row-level reach, not its operator
-    // binding (migration 389, backlog 199f9c76): name the CALLER on the
-    // borrowed transaction, so the claims trigger binds the caller (bound, a
-    // writer of the owner group through its own human) in place of the
-    // server agent. Transaction-local: it ends with this transaction.
-    // `mark_duplicate`'s borrow sets it too: the dedup act's retiring UPDATE
-    // returns before the trigger's writer checks, and any write that does
-    // reach them is bound on the caller, as the supersede is.
-    epigraph_db::stamp_borrow_actor(&mut tx, caller.agent_id())
-        .await
-        .map_err(internal_error)?;
-    // RECORD the borrow on this transaction (migration 439, ownership P5):
-    // the maintenance-owned definer re-checks that this transaction's stamp is
-    // the registered MCP server agent and that the caller's client still
-    // grants `claims:admin` (ADM02, on THIS transaction's clock), and writes
-    // the audit row and the record the claims trigger reads. Only a recorded
-    // borrow credits the caller across humans; the record admits nothing but
-    // a successor of `claim` written on this transaction.
+    // RECORD the borrow on this transaction, BEFORE any act (migration 439,
+    // ownership P5): the maintenance-owned definer re-checks that this
+    // transaction's stamp is the registered MCP server agent and that the
+    // caller's client still grants `claims:admin` (ADM02, on THIS
+    // transaction's clock), and writes the audit row and the record. The
+    // record is all that names the caller to the database (migration 440): the
+    // claims trigger, `retired_by` and the act edge's guard read it when the
+    // act's statements run, for `claim` on this transaction only, so an act
+    // written before it, or on a claim it does not name, is the server
+    // agent's.
     epigraph_db::SecurityEventRepository::record_admin_borrow(
         &mut tx,
         caller.agent_id(),

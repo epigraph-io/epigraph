@@ -6225,7 +6225,7 @@ the commit that closes it. No block is open.
   `claims:admin` borrow (`supersede_claim` on a claim whose owning group the caller does not write)
   runs the act on a transaction stamped as the server's own agent, so 185's claims trigger bound
   the SERVER agent's operator binding and scope, never the caller's. The borrowed transaction now
-  names its caller in the transaction-local setting `epigraph.borrow_actor_id`
+  names its caller (until 440, which reads 439's record instead) in the transaction-local setting `epigraph.borrow_actor_id`
   (`epigraph_db::stamp_borrow_actor`, called only on that path, and failing closed outside a
   transaction), and the trigger binds that agent in place of the principal when it is set on a
   stamped session: bound (`OPL01`), a writer of the owner group through its own human (`OPL02`),
@@ -7271,7 +7271,7 @@ the commit that closes it. No block is open.
   agent's successor in a later transaction, and one onto a second successor of a claim retired
   earlier. A predecessor retired with no typed record (`retired_by` NULL) admits no act edge.
   Every other arm, AUT02 (42501) and the function's shape are 391's; arm (a) still admits the
-  custodial supersede on the maintenance session. **Known limit (open, 29e5a7dc stays open):** the
+  custodial supersede on the maintenance session. **Known limit (closed by 440):** the
   recorded retirer is only as trustworthy as the borrow setting 398 reads, a custom setting any
   holder of the application DSN can set. A session that sets it to some agent around its retiring
   UPDATE of a claim it writes and clears it before inserting the successor has that agent recorded
@@ -7420,7 +7420,7 @@ the commit that closes it. No block is open.
   (ROL01), and is relieved only of the membership test of the caller's writer scope (OPL02); and 185's inherited-successor relief is
   REMOVED (a writer that is not the author always meets `epigraph_require_attributable`; a
   privileged session's custodial revision is unchanged). 389's `epigraph.borrow_actor_id`
-  setting stays (a later change replaces it). (e) 398's `epigraph_record_cascade_deferral`
+  setting stays (440 retires it). (e) 398's `epigraph_record_cascade_deferral`
   re-stated: a non-privileged supersede, dedup or retraction deferral may name the caller of a
   borrow recorded for its own subject, on its own transaction, under its own session principal,
   as well as the session principal; anyone else is still CX02, so the deferred cascade and its
@@ -7443,6 +7443,36 @@ the commit that closes it. No block is open.
   on the maintenance DSN: `epigraph-operator register-system-agent --role mcp-server --agent
   <id> --key-not-legacy-ok --reason TEXT --apply` (no migration names an agent); (5) deploy
   the binary. Until step 4 every borrow is refused ABR02 and writes nothing.
+- **440**: `borrow_caller_is_only_the_record` (backlog 96c04e99, 5fb527c4 and the borrow half of
+  29e5a7dc). No value a session can set for itself names the caller of a `claims:admin` borrow:
+  389's `epigraph.borrow_actor_id` has no reader left, and 439's `admin_borrow_acts` record is
+  the only source. (a) `epigraph_admin_borrow_caller(p_claim) RETURNS uuid`, maintenance-owned
+  SECURITY DEFINER, EXECUTE to `epigraph_app`, revoked from PUBLIC: the caller recorded for this
+  claim, in this transaction, under this session principal, or NULL (439's trigger predicate; the
+  application role holds no privilege on the table, and the two guards below are SECURITY
+  INVOKER). (b) 439's `epigraph_claims_require_operator_binding()` loses the block that read the
+  setting: the writer is the session principal or the recorded caller. (c) 398's
+  `epigraph_claims_retirement_record_guard()` stamps `retired_by` with the recorded caller for the
+  retired claim, else the principal. (d) 432's `epigraph_edges_authored_source_guard()`, arm (e):
+  the act edge is from the recorded retirer AND from the recorded caller of the borrow the session
+  is in, else its principal, which closes 432's KNOWN LIMIT (the setting toggled around the
+  retiring statement). Not keyed on the login: on a privileged session, which 398 and 391 do not
+  judge, the application's retiring statements read the same reader. GUARD: runs only over the
+  three bodies named (md5 of `prosrc` fd2cf2d66fc80c82bad7c9e881c67c65,
+  649d78efd1aab31af59f2369e75f753a, 411aa3196f72ea6ba991de0db94ea8c2), and fails 55000 otherwise.
+  NOT CLAIMED: the principal is itself a stamp the application DSN's holder sets; the recorder's
+  live-grant check and audit row are the boundary there, as at 439. Pinned by
+  `epigraph-db/tests/borrow_is_only_the_record.rs` (the setting set by hand on the application
+  role, the maintenance role and the superuser changes nothing; the toggle forge is AUT02; the
+  record names the retirer on every retiring act; no function in the database and no source file
+  names the setting; the md5 preconditions and the undo). Undo: `docs/runbooks/440-undo.sql`
+  (roll the binary back FIRST; run it before `439-undo.sql`, `432-undo.sql`, `398-undo.sql` and
+  `389-undo.sql`; it refuses over a later body of any of the three). **Deploy order:** (1) 439 is
+  applied, the server agent registered, and the binary that records every borrow live; (2)
+  migrate; (3) check the reader's owner (`epigraph-tenancy-backfill verify`): under another owner
+  a borrowed supersede is refused AUT02 but a borrowed retraction or dedup silently records the
+  server agent; (4) deploy the binary built with 440, whose every retirement fails 42883 before
+  step 2. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
