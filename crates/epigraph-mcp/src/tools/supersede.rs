@@ -30,8 +30,8 @@ pub async fn supersede_claim(
 
     // The gate read, the authority decision and the stamped transaction the
     // act runs on (batch OA1): see [`begin_claim_act`]. `actor` is the
-    // principal that transaction is stamped as, which the cascade's audit row
-    // names; `caller` is the agent that called (the same agent unless a
+    // principal that transaction is stamped as; `caller` is the agent that
+    // called, which the cascade's audit row names (the same agent unless a
     // `claims:admin` caller borrowed this server's stamp, in which case the
     // operator binding is still checked on the caller: migration 389).
     // The act's edges are attested at INSERT with the server's key (backlog
@@ -91,7 +91,7 @@ pub async fn supersede_claim(
 
     let trigger = CascadeTrigger::new(
         CascadeCause::Supersede,
-        Some(actor),
+        Some(caller),
         auth.map(OauthPrincipal::from),
         old_id,
         Some(new_id),
@@ -493,7 +493,9 @@ pub struct BorrowedStamp {
 ///    recorded claim credited to the recorded caller is held to the caller's
 ///    binding (`OPL01`) but not to its own writer scope: the audited
 ///    `claims:admin` borrow credits the calling admin across humans. Nothing
-///    unrecorded does.
+///    unrecorded does. What the act writes about itself (a mark's
+///    `marked_by`, the cascade's trigger) names the CALLER, never the lending
+///    agent, which the borrow's audit row names.
 ///
 /// The caller's stamp is its WRITE IDENTITY (batch H-b, D1):
 /// `EpiGraphMcpFull::write_identity(auth, viewer)`: the caller's own agent
@@ -700,7 +702,7 @@ pub async fn retract_claim(
     let edge_key = server.edge_signing_key().await?;
     // A retraction RETIRES the claim: it needs an ADMIN of the owning group
     // (or `claims:admin`), not a writer (ownership P1).
-    let (mut tx, actor, _, _) = begin_claim_act(
+    let (mut tx, _, caller, _) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -727,7 +729,7 @@ pub async fn retract_claim(
 
     let trigger = CascadeTrigger::new(
         CascadeCause::Retraction,
-        Some(actor),
+        Some(caller),
         auth.map(OauthPrincipal::from),
         claim,
         Some(retracted_by),
@@ -889,7 +891,7 @@ pub(crate) async fn mark_duplicates_onto(
     // 2. The one transaction. The identity edges are attested at INSERT with
     // the server's key (backlog `dae795f8`), resolved before it opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, _, _) = begin_claim_act(
+    let (mut tx, actor, caller, _) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -914,7 +916,7 @@ pub(crate) async fn mark_duplicates_onto(
         .await
         .map_err(rolled_back)?;
     let provenance = DuplicateProvenance::new(tool, DuplicateProvenance::RULE_CALLER_ASSERTED)
-        .marked_by(Some(actor))
+        .marked_by(Some(caller))
         .reason(reason);
     for dup in dups {
         ClaimRepository::mark_duplicate_act_attributed_conn(
@@ -935,7 +937,7 @@ pub(crate) async fn mark_duplicates_onto(
         .map(|dup| {
             CascadeTrigger::new(
                 CascadeCause::Dedup,
-                Some(actor),
+                Some(caller),
                 auth.map(OauthPrincipal::from),
                 *dup,
                 Some(canon),
@@ -1018,7 +1020,7 @@ pub(crate) async fn mark_duplicate_pair(
     // The identity edge is attested at INSERT with the server's key (backlog
     // `dae795f8`), resolved before the act's transaction opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, _, _) = begin_claim_act(
+    let (mut tx, _, caller, _) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -1031,7 +1033,7 @@ pub(crate) async fn mark_duplicate_pair(
     .await?;
 
     let provenance = DuplicateProvenance::new(tool, DuplicateProvenance::RULE_CALLER_ASSERTED)
-        .marked_by(Some(actor))
+        .marked_by(Some(caller))
         .reason(reason);
     ClaimRepository::mark_duplicate_act_attributed_conn(
         &mut tx,
@@ -1045,7 +1047,7 @@ pub(crate) async fn mark_duplicate_pair(
 
     let trigger = CascadeTrigger::new(
         CascadeCause::Dedup,
-        Some(actor),
+        Some(caller),
         auth.map(OauthPrincipal::from),
         dup,
         Some(canon),
@@ -1111,7 +1113,7 @@ pub(crate) struct UnmarkExpectation {
 }
 
 /// What [`unmark_gate`] proved: the claim's canonical, its author and text,
-/// and the principal the un-mark acts as.
+/// and who the un-mark is attributed to.
 pub(crate) struct UnmarkGate {
     pub canonical: uuid::Uuid,
     /// The canonical, then each claim that replaced it since, ending with the
@@ -1125,7 +1127,9 @@ pub(crate) struct UnmarkGate {
     pub chain: Result<Vec<uuid::Uuid>, String>,
     author: uuid::Uuid,
     content: String,
-    actor: uuid::Uuid,
+    /// The agent that called. The un-mark is attributed to it on the
+    /// `claims:admin` borrow as off it.
+    caller: uuid::Uuid,
 }
 
 /// Every check `unmark_duplicate` makes before it writes, and nothing else:
@@ -1189,7 +1193,7 @@ pub(crate) async fn unmark_gate(
              written"
         )));
     }
-    let (mut tx, actor, _, _) = begin_claim_act(
+    let (mut tx, _, caller, _) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -1248,7 +1252,7 @@ pub(crate) async fn unmark_gate(
         chain,
         author,
         content,
-        actor,
+        caller,
     })
 }
 
@@ -1285,7 +1289,7 @@ pub(crate) async fn unmark_duplicate_expecting(
         chain,
         author,
         content,
-        actor,
+        caller,
     } = unmark_gate(server, viewer, auth, dup, expected).await?;
     let chain =
         chain.map_err(|why| invalid_params(format!("claim {dup} {why}; nothing was written")))?;
@@ -1299,7 +1303,7 @@ pub(crate) async fn unmark_duplicate_expecting(
 
     let trigger = CascadeTrigger::new(
         CascadeCause::Undedup,
-        Some(actor),
+        Some(caller),
         auth.map(OauthPrincipal::from),
         dup,
         Some(canonical),

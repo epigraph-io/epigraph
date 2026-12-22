@@ -209,8 +209,10 @@ pub struct ReplayOrigin {
 pub struct CascadeTrigger {
     /// Why the cascade runs.
     pub cause: CascadeCause,
-    /// The agent the caller's act was written as (the session principal of
-    /// the act's stamped transaction). This is the audit row's `agent_id`.
+    /// The agent that called: the session principal of the act's stamped
+    /// transaction, or on a recorded `claims:admin` borrow (migration 436) the
+    /// calling admin, not the agent that lent its stamp. This is the audit
+    /// row's `agent_id`.
     pub agent_id: Option<Uuid>,
     /// The OAuth principal behind the request, where present.
     pub oauth: Option<OauthPrincipal>,

@@ -215,6 +215,32 @@ async fn deferral(pool: &PgPool, body: &serde_json::Value) -> (Option<Uuid>, Str
     (who, cause)
 }
 
+/// Every `claims.admin_borrow` audit row, `(claim, caller, server agent)`,
+/// ordered by claim.
+async fn borrows(pool: &PgPool) -> Vec<(Uuid, Uuid, Uuid)> {
+    sqlx::query_as(
+        "SELECT (details->>'claim_id')::uuid, agent_id, (details->>'server_agent_id')::uuid \
+           FROM security_events WHERE event_type = 'claims.admin_borrow' ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("borrow audit rows")
+}
+
+/// The `marked_by` of the identity edge from `dup` to `canonical`.
+async fn marked_by(pool: &PgPool, dup: Uuid, canonical: Uuid) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT properties->'dedup'->'marked_by' FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'same_as' \
+            AND valid_to IS NULL",
+    )
+    .bind(dup)
+    .bind(canonical)
+    .fetch_one(pool)
+    .await
+    .expect("identity edge")
+}
+
 async fn replay_now(pool: &PgPool, label: &str) -> epigraph_engine::admin_cascade::ReplayReport {
     let url = fixture::database_url_for(pool).await;
     let maintenance = fixture::downgraded_pool(pool, "epigraph_maintenance").await;
@@ -844,10 +870,11 @@ async fn an_admin_borrowed_supersede_records_the_caller_not_the_server_agent(poo
     .await
     .expect("claims:admin admits it");
     let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(who, Some(a), "the deferral names the calling admin");
     assert_eq!(
-        who,
-        Some(server_agent),
-        "calibration: the stamp was borrowed"
+        borrows(&pool).await,
+        vec![(c, a, server_agent)],
+        "the stamp was borrowed, once"
     );
     let (new, author) = successor_of(&pool, &r).await;
     assert_eq!(
@@ -1004,24 +1031,25 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
         .await
         .unwrap_or_else(|e| panic!("the recorded admin borrow, across humans: {e:?}"));
     let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(who, Some(admin), "the deferral names the calling admin");
     assert_eq!(
-        who,
-        Some(server_agent),
-        "calibration: the stamp was borrowed"
+        borrows(&pool).await,
+        vec![(c, admin, server_agent)],
+        "the stamp was borrowed, once"
     );
     assert_landed_for(&pool, &r, c, x, admin).await;
     assert_eq!(borrow_events().await, 1, "the borrow is audited once");
 }
 
-/// `duplicate` is retired onto `canonical`, and the act's deferral names
-/// `stamp` (the principal the act's transaction was stamped as) with cause
-/// `dedup`.
+/// `duplicate` is retired onto `canonical`, and both the act's deferral
+/// (cause `dedup`) and the identity edge's `marked_by` name `caller`, the
+/// agent that called, on the `claims:admin` borrow as off it.
 async fn assert_dedup_landed(
     pool: &PgPool,
     r: &rmcp::model::CallToolResult,
     duplicate: Uuid,
     canonical: Uuid,
-    stamp: Uuid,
+    caller: Uuid,
     what: &str,
 ) {
     let (current, supersedes): (bool, Option<Uuid>) =
@@ -1039,8 +1067,13 @@ async fn assert_dedup_landed(
     let (who, cause) = deferral(pool, &first_text(r)).await;
     assert_eq!(
         (who, cause.as_str()),
-        (Some(stamp), "dedup"),
-        "{what}: the act's stamp"
+        (Some(caller), "dedup"),
+        "{what}: the deferral names the caller"
+    );
+    assert_eq!(
+        marked_by(pool, duplicate, canonical).await,
+        serde_json::json!(caller),
+        "{what}: the mark names the caller"
     );
 }
 
@@ -1096,15 +1129,7 @@ async fn an_armed_admin_borrowed_dedup_is_bound_as_an_unborrowed_dedup_is(pool: 
     )
     .await
     .unwrap_or_else(|e| panic!("a borrowed dedup by an unbound caller: {e:?}"));
-    assert_dedup_landed(
-        &pool,
-        &r,
-        first,
-        canonical,
-        server_agent,
-        "an unbound caller",
-    )
-    .await;
+    assert_dedup_landed(&pool, &r, first, canonical, admin, "an unbound caller").await;
 
     {
         let mut conn = pool.acquire().await.expect("acquire");
@@ -1126,15 +1151,7 @@ async fn an_armed_admin_borrowed_dedup_is_bound_as_an_unborrowed_dedup_is(pool: 
     )
     .await
     .unwrap_or_else(|e| panic!("a borrowed dedup by a caller in scope: {e:?}"));
-    assert_dedup_landed(
-        &pool,
-        &r,
-        second,
-        canonical,
-        server_agent,
-        "a caller in scope",
-    )
-    .await;
+    assert_dedup_landed(&pool, &r, second, canonical, admin, "a caller in scope").await;
 
     // CONTROL: off the borrow, armed, an unbound writer's own dedup lands on
     // its own stamp.
@@ -1306,9 +1323,10 @@ async fn claims_admin_admits_a_claim_the_caller_neither_wrote_nor_writes(pool: P
         .expect("claims:admin admits it");
     assert!(!is_current(&pool, c).await, "the act landed");
     let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(who, Some(a), "the deferral names the calling admin");
     assert_eq!(
-        who,
-        Some(server_agent),
+        borrows(&pool).await,
+        vec![(c, a, server_agent)],
         "a caller that cannot write the group acts on the server agent's stamp"
     );
 }
@@ -1385,7 +1403,12 @@ async fn a_claims_admin_token_without_a_live_grant_cannot_borrow_the_server_stam
         .expect("a live grant admits the borrow");
     assert!(!is_current(&pool, c).await, "the act landed");
     let (who, _) = deferral(&pool, &first_text(&r)).await;
-    assert_eq!(who, Some(server_agent));
+    assert_eq!(who, Some(a), "the deferral names the calling admin");
+    assert_eq!(
+        borrows(&pool).await,
+        vec![(c, a, server_agent)],
+        "only the admitted borrow left an audit row"
+    );
 }
 
 /// `consolidate_claims(mode='identity')` on the application role (backlog
@@ -1562,10 +1585,11 @@ async fn writer_is_author_an_admin_borrow_successor_is_authored_by_the_caller(po
     .await
     .expect("claims:admin admits it");
     let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(who, Some(a), "the deferral names the calling admin");
     assert_eq!(
-        who,
-        Some(server_agent),
-        "calibration: the stamp was borrowed"
+        borrows(&pool).await,
+        vec![(c, a, server_agent)],
+        "the stamp was borrowed, once"
     );
     let (new, author) = successor_of(&pool, &r).await;
     assert_eq!(
@@ -1622,10 +1646,11 @@ async fn writer_is_author_an_armed_same_human_borrow_is_authored_by_the_caller(p
     .await
     .unwrap_or_else(|e| panic!("the same human's borrow lands: {e:?}"));
     let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(who, Some(admin), "the deferral names the calling admin");
     assert_eq!(
-        who,
-        Some(server_agent),
-        "calibration: the stamp was borrowed"
+        borrows(&pool).await,
+        vec![(c, admin, server_agent)],
+        "the stamp was borrowed, once"
     );
     let (new, author) = successor_of(&pool, &r).await;
     assert_eq!(
