@@ -7415,8 +7415,8 @@ the commit that closes it. No block is open.
   Existing rows are not judged, and the pointer's shape by kind is not enforced yet. Pinned by
   `epigraph-db/tests/retirement_record_integrity_446.rs`. **Predeploy check** (must be 0, else 446
   refuses 55000 and changes nothing): `SELECT count(*) FROM claims c WHERE c.retired_into IS NOT
-  NULL AND NOT EXISTS (SELECT 1 FROM claims k WHERE k.id = c.retired_into)`. **Locks:** writes to
-  `claims` wait from the index build to COMMIT; build the index first with the header's `CREATE
+  NULL AND NOT EXISTS (SELECT 1 FROM claims k WHERE k.id = c.retired_into)`, on a login that reads
+  every claim (446 refuses 42501 on one that does not). **Locks:** writes to `claims` wait from the index build to COMMIT; build the index first with the header's `CREATE
   INDEX CONCURRENTLY` to keep the table scan out of it. Undo: `docs/runbooks/446-undo.sql` (before
   398's). **Deploy order:** either order with the binary. **Applied to throwaway databases only,
   NOT to any deployed database.**

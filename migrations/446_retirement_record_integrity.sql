@@ -24,6 +24,8 @@
 --
 --   (0) PRECONDITION (55000, nothing changed): no `retired_into` names a
 --       missing claim, and no index that is INVALID or differs has (1)'s name.
+--       A role that row security keeps from reading every claim is refused
+--       first (42501).
 --   (1) THE INDEX `claims_retired_into_idx`, partial on `retired_into IS NOT
 --       NULL`: the reverse lookup, and what the foreign key's delete check
 --       and its validation read.
@@ -93,6 +95,14 @@ DO $$
 DECLARE
     v_dangling bigint;
 BEGIN
+    -- `claims` is under FORCE ROW LEVEL SECURITY: a role it filters would count
+    -- only the rows it sees.
+    IF pg_catalog.row_security_active('public.claims') AND NOT public.epigraph_bypass() THEN
+        RAISE EXCEPTION '446: role % does not read every row of claims, so it cannot say that no '
+                        'retired_into is dangling; nothing was changed', current_user
+            USING ERRCODE = '42501',
+                  HINT = 'Run as a superuser, a BYPASSRLS role or the maintenance login.';
+    END IF;
     SELECT count(*) INTO v_dangling
       FROM public.claims c
      WHERE c.retired_into IS NOT NULL

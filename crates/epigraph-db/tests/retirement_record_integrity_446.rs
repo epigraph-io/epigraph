@@ -600,6 +600,22 @@ async fn it_refuses_a_dangling_pointer_and_its_undo_restores_the_state_below(poo
         .await
         .expect("below 446 a pointer at no claim lands");
     drop(conn);
+    // A role that row security filters does not get to count.
+    let mut tx = pool.begin().await.expect("begin");
+    tx.execute("SET LOCAL SESSION AUTHORIZATION epigraph_app")
+        .await
+        .expect("a filtered role");
+    let blind = sqlx::raw_sql(&repo_file("migrations/446_retirement_record_integrity.sql"))
+        .execute(&mut *tx)
+        .await
+        .map(drop);
+    tx.rollback().await.expect("rollback");
+    assert_refused(
+        blind,
+        "42501",
+        "does not read every row of claims",
+        "446 as a role that cannot see every claim",
+    );
     assert_refused(
         apply_446(&pool).await,
         "55000",
