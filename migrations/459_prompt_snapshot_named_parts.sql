@@ -58,20 +58,21 @@
 -- ===================================================================
 -- 3. THE COUNT GUARD
 --
--- The table must hold exactly 14 rows, the number the reshape was approved
--- for; any other number refuses 55000 and changes nothing. The one exception
--- is a database that never registered an identity (a fresh install, a test
--- database). Zero rows alone does not prove that: it is also what a truncated
--- or half-restored database shows. So zero is accepted only when the
--- registration's other traces are absent too: no `agent_succession` row, no
--- `agent_prompt_blobs` row and no `agent.identity_registered` security event.
+-- The table must hold exactly the recorded count (`c_expected` below), which
+-- the reshape was approved for; any other number refuses 55000 and changes
+-- nothing. The one exception is a database that never registered an identity
+-- (a fresh install, a test database). Zero rows alone does not prove that: it
+-- is also what a truncated or half-restored database shows. So zero is
+-- accepted only when the registration's other traces are absent too: no
+-- `agent_succession` row, no `agent_prompt_blobs` row and no
+-- `agent.identity_registered` security event.
 -- Zero rows with any of them is refused like any other wrong count. The
 -- counting role must see every row (superuser or BYPASSRLS, else 42501),
 -- because row security would otherwise make a full table look empty.
 --
 -- MEASURE FIRST, right before deploying, as a superuser:
 --   SELECT count(*) FROM agent_prompt_snapshots;
--- Every changed prompt adds a row, so the number can move. If it is not 14,
+-- Every changed prompt adds a row, so the number can move. If it has,
 -- 459 refuses: review the extra rows and correct the number HERE before
 -- 459 has been applied anywhere it matters.
 --

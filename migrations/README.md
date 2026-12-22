@@ -7411,7 +7411,7 @@ the commit that closes it. No block is open.
   (`epigraph_prompt_parts_key`). Every row keeps its id. `epigraph_register_agent_identity` takes
   `parts` and `host_meta` and still takes the pre-459 document; both forms of the same files are one
   snapshot, a mixed one is 22023. `epigraph_agent_prompt_history_meta` keeps 268's columns and
-  appends three. **Count guard:** the table must hold exactly 14 rows, else 55000 and nothing
+  appends three. **Count guard:** the table must hold exactly the recorded count, else 55000 and nothing
   applied; zero is accepted only where no identity was ever registered (no `agent_succession`, no
   `agent_prompt_blobs`, no `agent.identity_registered` event). md5 preconditions on the nine
   re-stated bodies. Pinned by `epigraph-db/tests/prompt_snapshot_parts.rs`. **Measure first**, as a

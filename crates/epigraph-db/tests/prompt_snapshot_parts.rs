@@ -14,8 +14,8 @@
 //!   after the migration;
 //! * the listing keeps every column of 268, so an API built before 459 reads
 //!   it unchanged;
-//! * the migration keeps every row and id, refuses any count but 14, and
-//!   tells a database that never registered an identity from one whose
+//! * the migration keeps every row and id, refuses any count but the recorded
+//!   one, and tells a database that never registered an identity from one whose
 //!   snapshots are gone;
 //! * it and its undo wait for a registration in flight instead of deadlocking;
 //! * it refuses a body it was not written from, and its undo restores the
@@ -1051,20 +1051,20 @@ async fn the_approved_rows_keep_their_ids_and_values_and_the_undo_restores_them(
 async fn a_count_other_than_the_approved_one_is_refused(pool: PgPool) {
     migrate_below(&pool, 459).await.expect("migrate below 459");
     seed(&pool, APPROVED - 1).await;
-    let err = migrate_below(&pool, 460).await.expect_err("13 rows");
+    let err = migrate_below(&pool, 460).await.expect_err("one row fewer");
     assert!(
-        err.contains("55000") && err.contains("holds 13 rows"),
+        err.contains("55000") && err.contains(&format!("holds {} rows", APPROVED - 1)),
         "{err}"
     );
-    assert_459_absent(&pool, "13 rows").await;
+    assert_459_absent(&pool, "one row fewer").await;
 
     seed(&pool, 2).await;
-    let err = migrate_below(&pool, 460).await.expect_err("15 rows");
+    let err = migrate_below(&pool, 460).await.expect_err("one row more");
     assert!(
-        err.contains("55000") && err.contains("holds 15 rows"),
+        err.contains("55000") && err.contains(&format!("holds {} rows", APPROVED + 1)),
         "{err}"
     );
-    assert_459_absent(&pool, "15 rows").await;
+    assert_459_absent(&pool, "one row more").await;
 
     let mut tx = pool.begin().await.expect("begin");
     sqlx::raw_sql(
@@ -1079,7 +1079,9 @@ async fn a_count_other_than_the_approved_one_is_refused(pool: PgPool) {
     .await
     .expect("remove one row");
     tx.commit().await.expect("commit");
-    migrate_below(&pool, 460).await.expect("CONTROL: 14 rows");
+    migrate_below(&pool, 460)
+        .await
+        .expect("CONTROL: the approved count");
 }
 
 /// Zero rows is accepted only where no identity was ever registered. A

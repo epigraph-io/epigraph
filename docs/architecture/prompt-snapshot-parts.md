@@ -75,7 +75,8 @@ name, without entries for absent files.
 ## The count guard
 
 The reshape rewrites append-only history, and it was approved for a known set
-of 14 rows. The migration counts them again and refuses any other number.
+of rows. The migration counts them again and refuses any number but the
+recorded count, `c_expected` in its guard.
 
 A fresh database has no rows and must migrate too. Zero rows alone does not
 prove a database is fresh, because a truncated or half-restored one also shows
@@ -84,8 +85,8 @@ zero. A registration leaves three other traces: `agent_succession` rows,
 snapshots is accepted only when all three are absent as well.
 
 Every changed prompt adds a row, so count again right before deploying. If the
-number moved, 459 refuses; review the new rows and correct the number in the
-file before it is applied. An installation with another count is refused too and
+number moved, 459 refuses; review the new rows and correct the recorded count
+in the file before it is applied. An installation with another count is refused too and
 needs the same review.
 
 ## Deploy order
