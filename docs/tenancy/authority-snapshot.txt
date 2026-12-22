@@ -313,8 +313,9 @@ function | epigraph_promote_hypothesis_factors(p_claim uuid) | owner=epigraph_ma
 function | epigraph_propagate_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=966f36d063494fb3a86fa3f7221ea894 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_propose_admin_act(p_kind text, p_args jsonb, p_reason text, p_jti text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=2058492076b9a1c2e93e62096ab2acc5 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_provenance_log_append_only() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=245fcedf9fc0145e0c598338d1e7b034 | config=search_path=pg_catalog, pg_temp | public_execute=false
-function | epigraph_provenance_log_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=b897bf6f924cf356696f8a322974e7d0 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_provenance_log_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=4b531b1582cd7a582d646d4a1f40f0e5 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_provenance_log_inherit_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=ecad4d76e72b3b273863b999e9546f6d | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_provenance_log_record_written_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=104ab6edd8788be48caca759a565a46c | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_provenance_record_tenancy(p_type text, p_id uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=e8dba2280d94559639f661de2c87d73c | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_provision_oauth_agent(p_public_key bytea, p_display_name text, p_agent_type text) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=78a1570f74d43ef4e7ae650a0ef156d8 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_prunable_event_types() | owner=<migrator> | security=invoker | lang=sql | leakproof=false | md5=cd8f67878144f49da39a2816dcd704be | config=search_path=pg_catalog, pg_temp | public_execute=true
@@ -571,6 +572,7 @@ table | privatization_audit | owner=<migrator> | rls=true | force_rls=true
 table | privatization_plan_items | owner=<migrator> | rls=true | force_rls=true
 table | privatization_plans | owner=<migrator> | rls=true | force_rls=true
 table | provenance_log | owner=<migrator> | rls=true | force_rls=true
+table | provenance_log_written_tenancy | owner=<migrator> | rls=false | force_rls=false
 table | reasoning_traces | owner=<migrator> | rls=true | force_rls=true
 table | recall_events | owner=<migrator> | rls=true | force_rls=true
 table | refresh_tokens | owner=<migrator> | rls=false | force_rls=false
@@ -1384,6 +1386,7 @@ grant | function | epigraph_propose_admin_act(p_kind text, p_args jsonb, p_reaso
 grant | function | epigraph_propose_admin_act(p_kind text, p_args jsonb, p_reason text, p_jti text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_provenance_log_follow() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_provenance_log_inherit_tenancy() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_provenance_log_record_written_tenancy() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_provenance_record_tenancy(p_type text, p_id uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_provision_oauth_agent(p_public_key bytea, p_display_name text, p_agent_type text) | epigraph_app | EXECUTE
 grant | function | epigraph_provision_oauth_agent(p_public_key bytea, p_display_name text, p_agent_type text) | epigraph_maintenance | EXECUTE
@@ -1792,6 +1795,7 @@ grant | table | privatization_plans | epigraph_app | SELECT
 grant | table | privatization_plans | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | provenance_log | epigraph_app | INSERT,SELECT
 grant | table | provenance_log | epigraph_maintenance | INSERT,SELECT,UPDATE
+grant | table | provenance_log_written_tenancy | epigraph_maintenance | INSERT,SELECT
 grant | table | reasoning_traces | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | reasoning_traces | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | recall_events | epigraph_app | DELETE,INSERT,SELECT,UPDATE

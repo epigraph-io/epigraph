@@ -65,6 +65,16 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 426 undo applies at head");
+    // 457's INSERT trigger on `provenance_log` reads a column 421's undo
+    // drops, so 457's undo runs before it.
+    let undo_457 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/457-undo.sql"),
+    )
+    .expect("457-undo.sql");
+    sqlx::raw_sql(&undo_457)
+        .execute(&pool)
+        .await
+        .expect("the 457 undo applies at head");
     // 421's `agents` follow trigger names 405's `scope_group_id`, which 405's
     // undo drops, so 421's undo runs first (its runbook's ORDER note).
     let undo_421 = std::fs::read_to_string(
@@ -441,6 +451,15 @@ async fn a_dropped_421_follow_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_421_undone_still_boots(pool: PgPool) {
+    // 457's undo first: 421's refuses while 457's trigger is there.
+    let undo_457 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/457-undo.sql"),
+    )
+    .expect("457-undo.sql");
+    sqlx::raw_sql(&undo_457)
+        .execute(&pool)
+        .await
+        .expect("the 457 undo applies at head");
     let undo = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/421-undo.sql"),
     )

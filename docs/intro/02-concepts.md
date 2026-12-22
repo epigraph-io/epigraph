@@ -94,8 +94,8 @@ Three rules fall out of this pattern:
 
    Who may *read* a row follows its record, with one exception: when a
    claim or edge is published, patches recorded while it was private
-   stay readable only by the group that wrote them. The history a public
-   reader sees can therefore be partial.
+   stay readable only by those who could read it then. The history a
+   public reader sees can therefore be partial.
 
 A useful mental check when modelling new data: ask "does this thing
 have stable identity, or is it an event?" Stable identity → noun-claim,

@@ -3224,6 +3224,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_provenance_record_tenancy", 421),
     ("epigraph_provenance_log_inherit_tenancy", 421),
     ("epigraph_provenance_log_follow", 421),
+    // 457 (backlog 4e88eb1c), the pair a payload row was written under. It
+    // INSERTs into `provenance_log_written_tenancy`, whose only grants are
+    // `epigraph_maintenance`'s. Under an owner without them every INSERT of a
+    // provenance row with a payload is refused 42501 (loud). 421's follow,
+    // re-stated by 457, reads the table under the same owner.
+    ("epigraph_provenance_log_record_written_tenancy", 457),
     // 423 (backlog 16f30831), the external-identity crosswalk's sync trigger
     // on `claims`, `edges` and `papers`. It DELETEs and INSERTs rows of the
     // FORCEd `external_identifiers`, whose only write policy admits
@@ -7061,6 +7067,8 @@ mod definer_register_tests {
         // 421: the provenance row's tenancy stamp and its per-kind follow.
         "epigraph_provenance_log_inherit_tenancy",
         "epigraph_provenance_log_follow",
+        // 457: the pair a payload row was written under.
+        "epigraph_provenance_log_record_written_tenancy",
         // 423: the external-identity crosswalk's sync trigger.
         "epigraph_sync_external_identifiers",
         // 426: the experiment and result tenancy stamps and their follows.
