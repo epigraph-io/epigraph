@@ -54,7 +54,13 @@ pub struct ClassifyConflictRequest {
 #[derive(Debug, Deserialize)]
 pub struct ResolveConflictRequest {
     pub winner_id: Uuid,
+    /// The decision and its reasons, in words: the text and the reasoning of
+    /// the resolution claim.
     pub resolution: String,
+    /// What the resolver relied on, kept as the claim's evidence. Absent: the
+    /// words of `resolution`.
+    #[serde(default)]
+    pub evidence: Option<String>,
     pub lesson: Option<String>,
 }
 
@@ -303,21 +309,27 @@ const RESOLVE_NOT_CLAIM_WRITER: &str = "resolving a conflict accepts a challenge
 
 /// POST /api/v1/conflicts/:a/:b/resolve - Resolve a conflict.
 ///
-/// Files a `contradicting_evidence` challenge on the losing claim and accepts
-/// it, records the lesson when one is given, and emits `conflict.resolved`, on
+/// Writes a resolution CLAIM, authored by the caller, that says the decision
+/// (`docs/architecture/resolutions-are-claims.md`). The first resolution of a
+/// pair, in either order, also files a `contradicting_evidence` challenge on
+/// the losing claim and accepts it. A later one leaves the first alone and
+/// files a pending challenge on its claim instead; the answer's `state` is then
+/// `pending`, and `challenges_resolution_id` names the claim challenged. The
+/// lesson, when one is given, and `conflict.resolved` go with it, on
 /// ONE transaction stamped with the caller's viewer. The caller is the
 /// challenger and the resolver (migration 170 fixes both to the session
 /// principal), and the acceptance goes through `epigraph_resolve_challenge`,
 /// which admits only a writer of the losing claim's owning group (ruling R-3).
 /// `claims:admin` is required as well and does not replace that authority.
 ///
-/// The challenge, its acceptance and the lesson commit together or not at all;
+/// The claim, the challenge and the lesson commit together or not at all;
 /// the event is best-effort under a savepoint.
 ///
 /// # Errors
 /// - 400: a claim paired with itself, or a `winner_id` that is neither claim
 /// - 403: no `claims:admin`, an elevated (read-only) request, or a caller that
-///   does not write the losing claim's owning group
+///   does not write the losing claim's owning group, or the group the
+///   resolution claim would belong to; two claims private in different groups
 /// - 404: a claim that does not exist or that the caller cannot read
 #[cfg(feature = "db")]
 pub async fn resolve_conflict(
@@ -375,7 +387,7 @@ pub async fn resolve_conflict(
     // writer keeps its own 403 (`DbError::is_write_authority_refusal`).
     let write_failed = |what: &'static str| {
         move |e: epigraph_db::DbError| {
-            if e.is_write_authority_refusal() {
+            if e.is_write_authority_refusal() || matches!(e, epigraph_db::DbError::Refused { .. }) {
                 ApiError::from(e)
             } else if crate::errors::db_is_insufficient_privilege(&e) {
                 tracing::warn!(
@@ -396,27 +408,30 @@ pub async fn resolve_conflict(
         }
     };
 
-    let challenge_id = epigraph_db::ChallengeRepository::create(
-        &mut *tx,
-        loser_id,
-        Some(caller),
-        "contradicting_evidence",
-        &request.resolution,
+    // One claim that says the decision, and, when this pair was resolved
+    // before, one challenge on that earlier resolution's claim (backlog
+    // 915dc064). The first resolution of a pair also files, and accepts, the
+    // challenge on the losing claim.
+    let resolved = epigraph_service::resolutions::resolve(
+        &mut tx,
+        &viewer,
+        state.edge_signing_key(),
+        caller,
+        epigraph_db::ResolutionSubject::Conflict {
+            a: claim_a_id,
+            b: claim_b_id,
+            winner: request.winner_id,
+        },
+        epigraph_service::resolutions::Decision {
+            verdict: "accepted",
+            reasoning: Some(&request.resolution),
+            evidence: request.evidence.as_deref(),
+            details: None,
+        },
     )
     .await
-    .map_err(write_failed("create challenge"))?;
-
-    epigraph_db::ChallengeRepository::resolve_as_claim_owner(
-        &mut *tx,
-        challenge_id,
-        "accepted",
-        Some(&serde_json::json!({
-            "winner_id": request.winner_id,
-            "resolution": request.resolution,
-        })),
-    )
-    .await
-    .map_err(write_failed("accept challenge"))?;
+    .map_err(write_failed("resolve the conflict"))?;
+    let challenge_id = resolved.decided_challenge_id;
 
     if let Some(ref lesson) = request.lesson {
         epigraph_db::LearningEventRepository::insert(
@@ -441,6 +456,8 @@ pub async fn resolve_conflict(
             "claim_b_id": claim_b_id,
             "winner_id": request.winner_id,
             "challenge_id": challenge_id,
+            "resolution_claim_id": resolved.resolution_claim_id,
+            "challenges_resolution_id": resolved.challenges_resolution_id,
         }),
     )
     .await;
@@ -454,7 +471,12 @@ pub async fn resolve_conflict(
         "claim_a_id": claim_a_id,
         "claim_b_id": claim_b_id,
         "winner_id": request.winner_id,
-        "state": "accepted",
+        // A later resolution takes effect only if its challenge on the one in
+        // force is accepted.
+        "state": if resolved.challenges_resolution_id.is_none() { "accepted" } else { "pending" },
+        "resolution_claim_id": resolved.resolution_claim_id,
+        "challenges_resolution_id": resolved.challenges_resolution_id,
+        "filed_challenge_id": resolved.filed_challenge_id,
     })))
 }
 

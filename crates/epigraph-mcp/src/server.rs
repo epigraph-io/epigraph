@@ -2611,7 +2611,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "List all challenges filed against a specific claim. With include_parents=true, also lists the open challenges filed on its decomposes_to parents, each tagged via_parent."
+        description = "List all challenges filed against a specific claim. With include_parents=true, also lists the open challenges filed on its decomposes_to parents, each tagged via_parent. A challenge that was settled, or was filed by a later resolution, carries resolutions: each resolution claim's id, author, verdict, and whether it is in_force and disputed."
     )]
     async fn list_challenges(
         &self,
@@ -2624,7 +2624,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Set the resolution status of a challenge filed against a claim you own: under_review, accepted or rejected (a pending challenge may be accepted or rejected directly, and a settled one re-resolved; every change is audited). Only a writer of the challenged claim's owning group may do this; the challenger's own text and ownership are untouched. The resolver recorded is always the calling principal (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's agent on stdio). A challenge you cannot see answers exactly as one that does not exist. Returns {challenge_id, claim_id, state, resolved_by, resolved_at, resolution_details}."
+        description = "Set the resolution status of a challenge filed against a claim you own: under_review, accepted or rejected (a pending challenge may be accepted or rejected directly). Accepting or rejecting writes a resolution claim authored by you; on a challenge already resolved, that claim challenges the earlier resolution, which stands, disputed, until the challenge on it is settled. Only a writer of the challenged claim's owning group may do this; the challenger's own text and ownership are untouched. The resolver recorded is always the calling principal (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's agent on stdio). A challenge you cannot see answers exactly as one that does not exist. Returns {challenge_id, claim_id, state, resolved_by, resolved_at, resolution_details, resolution_claim_id?, challenges_resolution_id?, filed_challenge_id?}."
     )]
     async fn resolve_challenge(
         &self,

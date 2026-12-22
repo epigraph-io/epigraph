@@ -445,17 +445,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EventRepository::publish_or_log_conn",
         ],
     ),
-    // stamped: the resolution definer (`epigraph_resolve_challenge`, migration
-    // 168 section 7, the only resolution path since 170) runs on the caller's
-    // stamped write transaction; a missing challenge and one whose claim the
-    // session cannot read are one not-found (CR02), and a reader that does not
-    // write the claim's group is 42501 (CR03). The row returned is read
-    // through the viewer.
-    (
-        "challenge.rs",
-        "resolve_challenge",
-        &["ChallengeRepository::resolve_as_claim_owner"],
-    ),
     // no SQL: `ChallengeWithdrawal::decide` classifies the row the handler
     // read through its viewer (`ChallengeRepository::get`) against the
     // caller. The read and the `{WRITABLE}`-spliced withdrawal both take the
@@ -612,15 +601,13 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // stamped / write (backlog 30c84267): ONE `write_as` transaction. Both
     // claims are first read with the viewer (`require_readable_claims`,
-    // `admission_of`); migration 170 fixes the challenger to the session
-    // principal and 168's definer admits only a writer of the losing claim's
-    // owning group. `learning_events` and `events` are untenanted.
+    // `admission_of`); the resolution itself, claim and challenge both, is
+    // `epigraph_service::resolutions::resolve`, which receives the viewer.
+    // `learning_events` and `events` are untenanted.
     (
         "conflicts.rs",
         "resolve_conflict",
         &[
-            "ChallengeRepository::create",
-            "ChallengeRepository::resolve_as_claim_owner",
             "LearningEventRepository::insert",
             "EventRepository::publish_or_log_conn",
         ],

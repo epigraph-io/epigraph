@@ -1325,6 +1325,13 @@ pub async fn get_claim(
         .await
         .map_err(internal_error)?;
 
+    // The resolution claims that settle something about this claim, and its own
+    // record when it is one (migration 453; backlog 915dc064). Absent when
+    // there is none the caller can read.
+    let resolutions = epigraph_db::ResolutionRepository::for_claim(&mut read, viewer, id)
+        .await
+        .map_err(internal_error)?;
+
     // The URLs of the claim's evidence, always (possibly empty): one
     // single-id call to the batched, per-evidence-row-filtered read, so a
     // consumer needs no `get_provenance` to find them (backlog 43ab8c73).
@@ -1437,6 +1444,8 @@ pub async fn get_claim(
         authored_by: Option<epigraph_db::AuthoredBy>,
         #[serde(skip_serializing_if = "Option::is_none")]
         retirement: Option<epigraph_db::repos::claim_retraction::RetirementRecord>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        resolutions: Vec<epigraph_db::ResolutionView>,
     }
 
     success_json(&GetClaimResponse {
@@ -1459,6 +1468,7 @@ pub async fn get_claim(
         datasets_truncated,
         authored_by,
         retirement,
+        resolutions,
     })
 }
 

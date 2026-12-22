@@ -307,6 +307,8 @@ async fn a_settled_challenge_is_not_withdrawn(pool: PgPool) {
                 challenge_id: id.to_string(),
                 state: verdict.to_string(),
                 resolution_details: None,
+                reasoning: None,
+                evidence: None,
             },
             Some(&owner_token),
         )
