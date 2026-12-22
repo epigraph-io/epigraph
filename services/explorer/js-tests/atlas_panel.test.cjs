@@ -117,6 +117,8 @@ async function open(hash, opts) {
       addEventListener() {},
     },
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    setInterval: () => 0,
+    clearInterval() {},
     requestAnimationFrame: () => 0,
     cancelAnimationFrame() {},
     addEventListener() {},
@@ -165,6 +167,7 @@ function hold(prefix) {
 }
 
 const selected = (page) => page.dots().filter((d) => d.attrs['aria-pressed'] === 'true').map((d) => d.attrs['aria-label']);
+const DOWN = { status: 503, body: { error: 'unavailable', message: 'The API is unavailable.' } };
 const BACK = '← A theme';
 const LANES = 'One lane per source';
 const AGAIN = 'Look up the missing sources again';
@@ -204,6 +207,114 @@ test('leaving Sources stops the search for the claim’s source', async () => {
   await slow.release();
   assert.equal(page.asked('/b/sources').length, 0);
   assert.equal(page.status(), '');
+});
+
+/** A theme's claims in two pages, the answer to `held(url)` kept back. */
+function themePages(held) {
+  let release;
+  const gate = new Promise((done) => { release = done; });
+  const page = (from, next) => ({ claims: Array.from({ length: 50 }, (_, i) => ({ id: uid(from + i), label: 'Core ' + (from + i), truth_value: 0.5, rank: from + i })), next });
+  return {
+    answer: (u) => {
+      if (!u.pathname.startsWith('/b/theme/')) return undefined;
+      const body = u.searchParams.get('after') ? page(51, null) : page(1, 'p2');
+      return held(u) ? gate.then(() => body) : body;
+    },
+    release: async () => { release(); await settle(); },
+  };
+}
+
+test('claims that arrive late do not draw over an open Timeline or Sources', async () => {
+  for (const [view, title] of [['Timeline', 'Timeline · A theme'], ['Sources', 'Sources · A theme']]) {
+    // Frames never run here, so a retry is what starts the first load again.
+    let failing = true;
+    const slow = themePages(() => true);
+    const page = await open('#tc-' + simple(49), { answer: (u) => (failing && u.pathname.startsWith('/b/theme/') ? DOWN : slow.answer(u)) });
+    await page.press(BACK);
+    failing = false;
+    await page.press('Retry');
+    assert.equal(page.asked('/b/theme/').length, 2);
+    await page.press(view);
+    const shown = page.text();
+    await slow.release();
+    assert.equal(page.title(), title);
+    assert.equal(page.text(), shown);
+    await page.press(BACK);
+    assert.match(page.text(), /Core 1/, 'the claims are there on the way back');
+  }
+});
+
+test('more claims that arrive late keep the Timeline, its picked claim and its link', async () => {
+  const slow = themePages((u) => u.searchParams.get('after'));
+  const page = await open('#tc-' + simple(49), { answer: slow.answer });
+  await page.press(BACK);
+  await page.press('Show more claims');
+  await page.press('Timeline');
+  page.dots()[48].click();
+  await settle();
+  assert.deepEqual(selected(page), ['Claim 49']);
+  await slow.release();
+  assert.equal(page.title(), 'Timeline · A theme');
+  assert.deepEqual(selected(page), ['Claim 49']);
+  assert.equal(page.hash(), '#tc-' + simple(49));
+  await page.press(BACK);
+  assert.match(page.text(), /Core 100/);
+});
+
+test('claims that arrive after the viewer left the view are shown', async () => {
+  const slow = themePages((u) => u.searchParams.get('after'));
+  const page = await open('#tc-' + simple(49), { answer: slow.answer });
+  await page.press(BACK);
+  await page.press('Show more claims');
+  await page.press('Timeline');
+  await page.press(BACK);
+  assert.doesNotMatch(page.text(), /Core 100/);
+  await slow.release();
+  assert.match(page.text(), /Core 100/);
+});
+
+test('themes that arrive late do not draw over an open Links view', async () => {
+  const other = { id: uid(900004), label: 'Other', x: 500, y: 0, r: 100, theme_count: 1, member_count: 5 };
+  const region = { id: REGION, label: 'Region', x: 0, y: 0, r: 300, theme_count: 1, member_count: 5 };
+  const run = { run_id: RUN, stale: false, extent: 1000 };
+  let failing = true;
+  let release;
+  const gate = new Promise((done) => { release = done; });
+  const page = await open('#tc-' + simple(49), {
+    answer: (u) => {
+      if (u.pathname === '/b/links') return { status: 'ok', total: 0, groups: [], next: null };
+      if (u.pathname !== '/b/layout') return undefined;
+      if (u.searchParams.get('region') && failing) return DOWN;
+      if (u.searchParams.get('region')) return gate.then(() => ({ mode: 'layout', run, region, themes: [{ id: THEME, label: 'A theme', region_id: REGION, x: 0, y: 0, member_count: 5 }], links: [], next: null }));
+      return { mode: 'layout', run, regions: [region, other], links: [{ a: REGION, b: other.id, total: 3 }], unplaced_theme_count: 0, next: null };
+    },
+  });
+  await page.press('Region');
+  failing = false;
+  await page.press('Retry');
+  await page.press('Other · 3');
+  assert.match(page.title(), /^Links between/);
+  release();
+  await settle();
+  assert.match(page.title(), /^Links between/);
+});
+
+test('more themes that arrive late, with no map run yet, do not draw over an open view', async () => {
+  let release;
+  const gate = new Promise((done) => { release = done; });
+  const packed = (id, label, next) => ({ mode: 'packed', themes: [{ id, label, member_count: 5 }], next });
+  const page = await open('', {
+    answer: (u) => {
+      if (u.pathname !== '/b/layout') return undefined;
+      return u.searchParams.get('after') ? gate.then(() => packed(uid(900005), 'B theme', null)) : packed(THEME, 'A theme', 'p2');
+    },
+  });
+  await page.press('Show more themes');
+  await page.press('A theme');
+  await page.press('Sources');
+  release();
+  await settle();
+  assert.equal(page.title(), 'Sources · A theme');
 });
 
 // ---- the lookup of sources -------------------------------------------------

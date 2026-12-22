@@ -617,7 +617,7 @@
     try {
       const body = await getJSON(withQuery(cfg.layout, { after: S.root.next, structure: S.structure ? '1' : null }), signalFor('top'));
       if (body.mode === 'packed') buildPacked(body);
-      showNodePanel(S.root);
+      if (!viewOpen) showNodePanel(S.root);
       redraw();
     } catch (e) {
       if (!isAbort(e)) setPanelStatus(e.message);
@@ -653,7 +653,7 @@
         loadTop(null);
         return;
       }
-      if (S.selected === node) showNodePanel(node);
+      redrawPanel(node);
       redraw();
       return;
     }
@@ -684,7 +684,7 @@
     node.next = body.next && body.next.themes ? body.next.themes : null;
     node.state = 'ok';
     node.error = null;
-    if (S.selected === node) showNodePanel(node);
+    redrawPanel(node);
     redraw();
   }
 
@@ -728,7 +728,7 @@
     } catch (e) {
       node.state = 'error';
       node.error = e.message;
-      if (S.selected === node) showNodePanel(node);
+      redrawPanel(node);
       redraw();
       return;
     }
@@ -754,7 +754,7 @@
     node.next = body.next || null;
     node.state = 'ok';
     node.error = null;
-    if (S.selected === node) showNodePanel(node);
+    redrawPanel(node);
     redraw();
     if (!more) loadRimMarks(node);
   }
@@ -834,7 +834,7 @@
       node.state = 'error';
       node.error = e.message;
     }
-    if (S.selected === node) showClaimPanel(node);
+    redrawPanel(node);
     redraw();
   }
 
@@ -1076,7 +1076,7 @@
       theme.children = [];
       theme.state = 'ok';
       theme.error = null;
-      if (S.selected === theme) showNodePanel(theme);
+      redrawPanel(theme);
       redraw();
       return;
     }
@@ -1090,7 +1090,7 @@
       theme.state = isAbort(e) ? 'idle' : 'error';
       theme.error = e.message;
     }
-    if (S.selected === theme) showNodePanel(theme);
+    redrawPanel(theme);
     redraw();
   }
 
@@ -1106,7 +1106,7 @@
       node.state = isAbort(e) ? 'idle' : 'error';
       node.error = e.message;
     }
-    if (S.selected === node) showNodePanel(node);
+    redrawPanel(node);
     redraw();
   }
 
@@ -2221,9 +2221,13 @@
     if (dom.panelStatus) dom.panelStatus.textContent = text || '';
   }
 
+  /** True while Links, Sources or Timeline holds the panel, not a node. */
+  let viewOpen = false;
+
   /** Empty the panel for a new view; the view it held stops loading. */
   function clearPanel(title) {
     if (aborts.panel) aborts.panel.abort();
+    viewOpen = false;
     if (dom.panelTitle) dom.panelTitle.textContent = title;
     while (dom.panelBody.firstChild) dom.panelBody.removeChild(dom.panelBody.firstChild);
     setPanelStatus('');
@@ -2240,6 +2244,13 @@
     const p = el('p', 'section-unavailable small', reason || 'Not available right now.');
     if (retry) p.appendChild(button('button-quiet atlas__retry', 'Retry', retry));
     container.appendChild(p);
+  }
+
+  /** Show what a load brought to `node`, unless the panel has moved on. */
+  function redrawPanel(node) {
+    if (S.selected !== node || viewOpen) return;
+    if (node.kind === 'claim') showClaimPanel(node);
+    else showNodePanel(node);
   }
 
   function showPanelError(message, retry) {
@@ -2562,6 +2573,7 @@
   async function showLinksPanel(a, b) {
     if (!a || !b || !uuid(a.id) || !uuid(b.id)) return;
     clearPanel('Links between ' + a.label + ' and ' + b.label);
+    viewOpen = true;
     setPanelStatus('Loading links…');
     const signal = signalFor('panel');
     const box = section(null);
@@ -2650,6 +2662,7 @@
    */
   function showSourcesPanel(theme, claimId) {
     clearPanel('Sources · ' + (theme.label || 'Untitled'));
+    viewOpen = true;
     backToTheme(theme);
     setPanelStatus('Loading sources…');
     const signal = signalFor('panel');
@@ -2866,6 +2879,7 @@
    */
   function showTimelinePanel(theme, claimId) {
     clearPanel('Timeline · ' + (theme.label || 'Untitled'));
+    viewOpen = true;
     backToTheme(theme);
     setPanelStatus('Loading the timeline…');
     const signal = signalFor('panel');
