@@ -23,7 +23,8 @@
 -- ===================================================================
 --
 --   (0) PRECONDITION (55000, nothing changed): no `retired_into` names a
---       missing claim, and no index that is INVALID or differs has (1)'s name.
+--       missing claim, and nothing else has the name of (1) or (2) (an index
+--       that is INVALID, UNIQUE or differs, a constraint that differs).
 --       A role that row security keeps from reading every claim is refused
 --       first (42501).
 --   (1) THE INDEX `claims_retired_into_idx`, partial on `retired_into IS NOT
@@ -72,10 +73,11 @@
 -- 3. LOCKS, DEPLOY ORDER AND UNDO
 -- ===================================================================
 --
--- The index build and the foreign key hold off WRITES to `claims` (reads
--- continue) from the index build to COMMIT: one scan of `claims`, then a
--- validation that reads the new index. To avoid the scan under the lock,
--- build the index first, by hand and outside a transaction:
+-- `claims`: SHARE (the index), then SHARE ROW EXCLUSIVE (the key and the
+-- triggers), to COMMIT. Writes wait; reads do not, and an open read does not
+-- hold 446 up. The work under the lock is one scan of `claims` for the index,
+-- then a validation that reads the index. To keep the scan out of it, build the
+-- index first, by hand and outside a transaction:
 --   CREATE INDEX CONCURRENTLY claims_retired_into_idx ON public.claims
 --       USING btree (retired_into) WHERE retired_into IS NOT NULL;
 -- and this file keeps it.
@@ -94,6 +96,7 @@ SET LOCAL lock_timeout = '3s';
 DO $$
 DECLARE
     v_dangling bigint;
+    v_def      text;
 BEGIN
     -- `claims` is under FORCE ROW LEVEL SECURITY: a role it filters would count
     -- only the rows it sees.
@@ -119,6 +122,7 @@ BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_index i
                 WHERE i.indexrelid = to_regclass('public.claims_retired_into_idx')
                   AND NOT (i.indisvalid
+                           AND NOT i.indisunique
                            AND i.indrelid = 'public.claims'::regclass
                            AND pg_catalog.pg_get_indexdef(i.indexrelid)
                                LIKE '% USING btree (retired_into) WHERE (retired_into IS NOT NULL)'))
@@ -127,6 +131,24 @@ BEGIN
                         'INDEX CONCURRENTLY) or is another index; nothing was changed'
             USING ERRCODE = '55000',
                   HINT = 'DROP INDEX CONCURRENTLY public.claims_retired_into_idx, then re-run.';
+    END IF;
+    SELECT pg_catalog.pg_get_constraintdef(c.oid) INTO v_def
+      FROM pg_catalog.pg_constraint c
+     WHERE c.conrelid = 'public.claims'::regclass
+       AND c.conname = 'claims_retired_into_fkey'
+       AND NOT (c.contype = 'f' AND c.convalidated AND c.condeferrable AND c.condeferred
+                AND c.confrelid = c.conrelid
+                AND c.confupdtype = 'a' AND c.confdeltype = 'a' AND c.confmatchtype = 's'
+                AND c.conkey = ARRAY[(SELECT a.attnum FROM pg_catalog.pg_attribute a
+                                       WHERE a.attrelid = c.conrelid
+                                         AND a.attname = 'retired_into')]
+                AND c.confkey = ARRAY[(SELECT a.attnum FROM pg_catalog.pg_attribute a
+                                        WHERE a.attrelid = c.conrelid AND a.attname = 'id')]);
+    IF FOUND THEN
+        RAISE EXCEPTION '446: claims_retired_into_fkey exists but is another constraint or is not '
+                        'validated (%); nothing was changed', v_def
+            USING ERRCODE = '55000',
+                  HINT = 'Drop it (or validate it, if that is all that differs), then re-run.';
     END IF;
 END $$;
 
@@ -140,17 +162,25 @@ CREATE INDEX IF NOT EXISTS claims_retired_into_idx
 -- -------------------------------------------------------------------
 -- (2) THE FOREIGN KEY
 -- -------------------------------------------------------------------
-ALTER TABLE public.claims DROP CONSTRAINT IF EXISTS claims_retired_into_fkey;
-ALTER TABLE public.claims
-    ADD CONSTRAINT claims_retired_into_fkey
-    FOREIGN KEY (retired_into) REFERENCES public.claims (id)
-    DEFERRABLE INITIALLY DEFERRED;
+-- Not DROP CONSTRAINT IF EXISTS: it takes ACCESS EXCLUSIVE, which blocks reads
+-- to COMMIT, even when there is nothing to drop. (0) checked an existing one.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint
+                    WHERE conrelid = 'public.claims'::regclass
+                      AND conname = 'claims_retired_into_fkey') THEN
+        ALTER TABLE public.claims
+            ADD CONSTRAINT claims_retired_into_fkey
+            FOREIGN KEY (retired_into) REFERENCES public.claims (id)
+            DEFERRABLE INITIALLY DEFERRED;
+    END IF;
+END $$;
 COMMENT ON CONSTRAINT claims_retired_into_fkey ON public.claims IS
     'Migration 446 (backlog de65d02f): the claim a retirement points at exists at COMMIT; a '
     'claim something was retired into is not deleted from under it.';
 
 -- -------------------------------------------------------------------
 -- (3) THE TRIGGERS
+-- CREATE OR REPLACE, not DROP: dropping an existing one takes ACCESS EXCLUSIVE.
 -- -------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.epigraph_claims_retirement_record_integrity()
 RETURNS trigger
@@ -219,16 +249,14 @@ COMMENT ON FUNCTION public.epigraph_claims_retirement_record_integrity() IS
     'reopen that leaves the record has it cleared and audited), and a non-privileged session '
     'does not change the record of an already retired claim (SR02). See the header.';
 
-DROP TRIGGER IF EXISTS claims_retirement_record_integrity_insert ON public.claims;
-CREATE TRIGGER claims_retirement_record_integrity_insert
+CREATE OR REPLACE TRIGGER claims_retirement_record_integrity_insert
     BEFORE INSERT ON public.claims
     FOR EACH ROW
     WHEN (NEW.retired_kind IS NOT NULL OR NEW.retired_into IS NOT NULL
           OR NEW.retired_at IS NOT NULL OR NEW.retired_by IS NOT NULL)
     EXECUTE FUNCTION public.epigraph_claims_retirement_record_integrity();
 
-DROP TRIGGER IF EXISTS claims_retirement_record_integrity_update ON public.claims;
-CREATE TRIGGER claims_retirement_record_integrity_update
+CREATE OR REPLACE TRIGGER claims_retirement_record_integrity_update
     BEFORE UPDATE ON public.claims
     FOR EACH ROW
     WHEN (OLD.retired_kind IS DISTINCT FROM NEW.retired_kind

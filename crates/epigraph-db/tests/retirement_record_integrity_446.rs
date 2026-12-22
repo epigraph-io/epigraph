@@ -8,6 +8,7 @@
 //! * `SR02`: a non-privileged session does not change the record of a claim
 //!   that was already retired, except to point a revision at its successor in
 //!   the transaction that retired it.
+//! * The migration does not block reads of `claims`.
 //!
 //! The acts that write and clear the record are covered by
 //! `retirement_record_writers.rs`, which must stay green on 446. The
@@ -629,21 +630,40 @@ async fn it_refuses_a_dangling_pointer_and_its_undo_restores_the_state_below(poo
         .await
         .expect("the operator decides the row");
 
-    // Another index under 446's name is refused; the operator's own early build
+    // Another index or key under 446's names is refused; the operator's own early build
     // of the right one is kept.
     let mut conn = pool.acquire().await.expect("acquire");
-    conn.execute("CREATE INDEX claims_retired_into_idx ON claims (retired_into)")
-        .await
-        .expect("an index without the predicate");
-    assert_refused(
-        apply_446(&pool).await,
-        "55000",
-        "claims_retired_into_idx",
-        "446 over another index of its name",
-    );
-    conn.execute("DROP INDEX claims_retired_into_idx")
-        .await
-        .expect("drop it");
+    for (make, drop, needle) in [
+        (
+            "CREATE INDEX claims_retired_into_idx ON claims (retired_into)",
+            "DROP INDEX claims_retired_into_idx",
+            "claims_retired_into_idx",
+        ),
+        (
+            "CREATE UNIQUE INDEX claims_retired_into_idx ON claims (retired_into) \
+             WHERE retired_into IS NOT NULL",
+            "DROP INDEX claims_retired_into_idx",
+            "claims_retired_into_idx",
+        ),
+        (
+            "ALTER TABLE claims ADD CONSTRAINT claims_retired_into_fkey \
+             FOREIGN KEY (retired_into) REFERENCES claims (id) ON DELETE SET NULL \
+             DEFERRABLE INITIALLY DEFERRED",
+            "ALTER TABLE claims DROP CONSTRAINT claims_retired_into_fkey",
+            "claims_retired_into_fkey",
+        ),
+        (
+            "ALTER TABLE claims ADD CONSTRAINT claims_retired_into_fkey \
+             FOREIGN KEY (retired_into) REFERENCES claims (id) \
+             DEFERRABLE INITIALLY DEFERRED NOT VALID",
+            "ALTER TABLE claims DROP CONSTRAINT claims_retired_into_fkey",
+            "claims_retired_into_fkey",
+        ),
+    ] {
+        conn.execute(make).await.expect(make);
+        assert_refused(apply_446(&pool).await, "55000", needle, make);
+        conn.execute(drop).await.expect(drop);
+    }
     conn.execute(
         "CREATE INDEX CONCURRENTLY claims_retired_into_idx ON public.claims \
              USING btree (retired_into) WHERE retired_into IS NOT NULL",
@@ -664,6 +684,9 @@ async fn it_refuses_a_dangling_pointer_and_its_undo_restores_the_state_below(poo
         before.is_subset(&through),
         "446 changes nothing that existed"
     );
+
+    apply_446(&pool).await.expect("446 over itself");
+    assert_eq!(state(&pool).await, through, "446 over itself is a no-op");
 
     let undo_398 = repo_file("docs/runbooks/398-undo.sql");
     let mut conn = pool.acquire().await.expect("acquire");
@@ -691,4 +714,55 @@ async fn it_refuses_a_dangling_pointer_and_its_undo_restores_the_state_below(poo
             .await
             .unwrap_or_else(|e| panic!("{what}: {e}"));
     }
+}
+
+/// 446 does not block reads of `claims`, first applied or re-applied: a read
+/// beside it succeeds, an open read does not hold it up, and its strongest
+/// lock on the table is SHARE ROW EXCLUSIVE.
+#[sqlx::test(migrations = false)]
+async fn it_does_not_block_reads(pool: PgPool) {
+    const READ: &str = "SELECT count(*) FROM claims";
+    let below = MIGRATOR
+        .migrations
+        .iter()
+        .map(|m| m.version)
+        .filter(|v| *v < 446)
+        .max()
+        .expect("a migration below 446");
+    migrate_to(&pool, below).await;
+    let mut open = pool.begin().await.expect("begin");
+    open.execute(READ).await.expect("an open read");
+    for pass in ["first applied", "re-applied"] {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::raw_sql(&repo_file("migrations/446_retirement_record_integrity.sql"))
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("{pass}, beside an open read: {e}"));
+        let modes: BTreeSet<String> = sqlx::query_scalar(
+            "SELECT DISTINCT mode FROM pg_locks \
+              WHERE relation = 'public.claims'::regclass AND granted AND pid = pg_backend_pid()",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .expect("locks")
+        .into_iter()
+        .collect();
+        assert!(modes.contains("ShareRowExclusiveLock"), "{pass}: {modes:?}");
+        assert!(
+            !modes.contains("ExclusiveLock") && !modes.contains("AccessExclusiveLock"),
+            "{pass}: {modes:?}"
+        );
+        let mut reader = pool.begin().await.expect("begin");
+        reader
+            .execute("SET LOCAL lock_timeout = '500ms'")
+            .await
+            .expect("lock_timeout");
+        reader
+            .execute(READ)
+            .await
+            .unwrap_or_else(|e| panic!("{pass}, a read beside 446: {e}"));
+        reader.rollback().await.expect("rollback");
+        tx.commit().await.expect("commit");
+    }
+    open.rollback().await.expect("rollback");
 }
