@@ -339,6 +339,11 @@ pub struct AnthropicClient {
 /// Production Anthropic API origin (no trailing slash).
 const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
 
+/// `max_tokens` of every request. Thinking counts toward it, and a model that
+/// thinks by default does so even though the request never asks for it, so the
+/// cap leaves room for both the thinking and the JSON answer.
+const MAX_OUTPUT_TOKENS: u32 = 16_000;
+
 impl AnthropicClient {
     /// Create a new Anthropic client with an API key
     ///
@@ -400,7 +405,7 @@ impl AnthropicClient {
     fn build_request_body(&self, prompt: &str) -> serde_json::Value {
         let mut body = serde_json::json!({
             "model": self.model,
-            "max_tokens": 4096,
+            "max_tokens": MAX_OUTPUT_TOKENS,
             "messages": [
                 {
                     "role": "user",
@@ -500,13 +505,18 @@ impl LlmProvider for AnthropicClient {
             });
         }
 
-        // Extract text content from the response
+        // Extract the answer by block type, never by position: a model that
+        // thinks by default (Claude Sonnet 5.5 does) may put `thinking` blocks
+        // before the `text` block.
         let text = resp_json["content"]
             .as_array()
-            .and_then(|arr| arr.first())
+            .and_then(|blocks| blocks.iter().find(|block| block["type"] == "text"))
             .and_then(|block| block["text"].as_str())
             .ok_or_else(|| LlmError::MalformedResponse {
-                message: "No text content in Anthropic response".to_string(),
+                message: format!(
+                    "No text content in Anthropic response (stop_reason {})",
+                    resp_json["stop_reason"]
+                ),
             })?;
 
         // Try to extract JSON from the text (may be wrapped in markdown code blocks)
@@ -724,7 +734,7 @@ mod tests {
         let body = client.build_request_body("Hello world");
 
         assert_eq!(body["model"], "claude-sonnet-4-5-20250929");
-        assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["max_tokens"], 16_000);
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "Hello world");
         // API-key path must NOT inject the Claude Code system prompt.
@@ -977,6 +987,42 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(got, serde_json::json!({"a": 1}));
+        }
+
+        /// A model that thinks by default answers with a `thinking` block
+        /// (empty text, a signature) before the `text` block. The answer is
+        /// the `text` block, wherever it sits.
+        #[tokio::test]
+        async fn json_text_after_a_thinking_block_is_ok() {
+            let got = complete_against(messages_response(
+                "end_turn",
+                serde_json::json!([
+                    {"type": "thinking", "thinking": "", "signature": "sig"},
+                    {"type": "text", "text": "{\"a\": 1}"}
+                ]),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(got, serde_json::json!({"a": 1}));
+        }
+
+        /// Thinking that used up `max_tokens` leaves no `text` block: a
+        /// `MalformedResponse` that names the stop reason, so the operator can
+        /// tell a truncated answer from an empty one.
+        #[tokio::test]
+        async fn thinking_only_answer_is_malformed_and_names_the_stop_reason() {
+            let err = complete_against(messages_response(
+                "max_tokens",
+                serde_json::json!([{"type": "thinking", "thinking": "", "signature": "sig"}]),
+            ))
+            .await
+            .unwrap_err();
+            match err {
+                LlmError::MalformedResponse { message } => {
+                    assert!(message.contains("max_tokens"), "{message:?}");
+                }
+                other => panic!("expected MalformedResponse, got {other:?}"),
+            }
         }
 
         /// Control: an `end_turn` answer whose text is not JSON is still a
