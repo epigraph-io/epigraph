@@ -18,7 +18,7 @@
 //!   `ProvenanceRepository::append`) and one by its signer (the API's own
 //!   signer agent, named by `epigraph_api::edge_signer::SIGNER_DISPLAY_NAME`),
 //!   both with a source that would wire today, and an MCP-shaped one (signed
-//!   by another agent, no provenance row) whose source is factorless;
+//!   by another agent, with the create row the link tools leave) whose source is factorless;
 //!   controls: an edge with a live edge-keyed BBA, one
 //!   whose edge-keyed BBA is retracted (the wire's "ever wired" test counts
 //!   it), an out-of-force edge, and the structural `decomposes_to` edges.
@@ -182,9 +182,9 @@ async fn edge_bba(pool: &PgPool, edge_id: Uuid, target: Uuid, frame: Uuid, agent
     bba(pool, target, frame, agent, Some(edge_id)).await
 }
 
-/// What `POST /edges` records after it creates an edge, through the same
-/// repository call (`middleware::provenance::record_provenance`).
-async fn http_create_provenance(pool: &PgPool, edge_id: Uuid) {
+/// The `provenance_log` row an edge create leaves, over HTTP or MCP, through
+/// the same repository append (`epigraph_db::WriteRecord::edge_created`).
+async fn create_provenance(pool: &PgPool, edge_id: Uuid) {
     let client = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
@@ -312,12 +312,14 @@ async fn seed_world(pool: &PgPool) -> World {
     let target = claim("audit: edge target").await;
 
     let http_edge = edge(pool, strong_source, target, "supports").await;
-    http_create_provenance(pool, http_edge).await;
+    create_provenance(pool, http_edge).await;
     let signed_edge = edge(pool, strong_source, target, "supports").await;
     let api_signer = api_signer_agent(pool).await;
     sign(pool, signed_edge, api_signer).await;
     let mcp_edge = edge(pool, factorless_source, target, "supports").await;
     sign(pool, mcp_edge, agent).await;
+    // The MCP link tools leave the same create row (backlog 49efaec1).
+    create_provenance(pool, mcp_edge).await;
 
     let wired = edge(pool, strong_source, target, "corroborates").await;
     edge_bba(pool, wired, target, binary_truth, agent).await;
@@ -345,7 +347,7 @@ async fn seed_world(pool: &PgPool) -> World {
         .expect("retire the old target");
 
     let out_of_force = edge(pool, strong_source, target, "supports").await;
-    http_create_provenance(pool, out_of_force).await;
+    create_provenance(pool, out_of_force).await;
     sqlx::query(
         "UPDATE edges SET valid_from = now() - interval '2 days', \
                           valid_to = now() - interval '1 day' WHERE id = $1",
@@ -523,8 +525,9 @@ async fn each_category_holds_exactly_its_seeded_rows(pool: PgPool) {
     assert_eq!(
         field(w.mcp_edge, "http_created"),
         false,
-        "a signature by another agent is no HTTP origin"
+        "a signature by another agent is no HTTP origin, whatever its create row"
     );
+    assert_eq!(field(w.mcp_edge, "http_provenance"), false);
     assert_eq!(field(w.mcp_edge, "source_state"), "factorless");
     assert_eq!(
         report.epistemic_relationships,
