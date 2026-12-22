@@ -293,7 +293,7 @@ nothing about behaviour).
 **How checked.**
 ```
 export TESTDB=postgres://epigraph:epigraph@localhost/epigraph_db_repo_test
-BASE=/tmp/claude-1001/-home-jeremy/pre-j-base
+BASE=<scratch>/pre-j-base
 # red, against base
 git -C $WT worktree add $BASE origin/main
 cp $WT/crates/epigraph-mcp/tests/recall_temporal.rs $BASE/crates/epigraph-mcp/tests/

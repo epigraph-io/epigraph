@@ -2,9 +2,8 @@
 
 Fails when a spec has no row, a row names a missing file, a status word is
 outside the vocabulary, or a spec's first `Status` line disagrees with its
-row or (unless it is `proposed`) cites no check. A row still marked
-`unverified` (transitional; it leaves VOCABULARY once every spec is checked)
-does not constrain its spec's line yet. Stdlib only, so the `plan` job runs it with no install:
+row or (unless it is `proposed`) cites no check. Stdlib only, so the `plan`
+job runs it with no install:
 
     python3 -m unittest discover -s .github/scripts/tests -v
 
@@ -27,7 +26,6 @@ VOCABULARY = {
     "implemented-with-deviations",
     "superseded",
     "abandoned",
-    "unverified",
 }
 
 # A spec's status line: the first line whose first word is "Status", in any
@@ -63,7 +61,7 @@ def status_line(spec_text):
     return None
 
 
-def problems(readme_text, specs, vocabulary=VOCABULARY):
+def problems(readme_text, specs):
     """Every disagreement between the index and <specs> ({file name: text})."""
     out = []
     rows = index_rows(readme_text)
@@ -73,10 +71,8 @@ def problems(readme_text, specs, vocabulary=VOCABULARY):
         out.append(f"{name}: row names a spec file that does not exist")
     for name in sorted(set(rows) & set(specs)):
         status = rows[name]
-        if status not in vocabulary:
+        if status not in VOCABULARY:
             out.append(f"{name}: row status {status!r} is not in the vocabulary")
-            continue
-        if status == "unverified":
             continue
         line = status_line(specs[name])
         if line is None:
@@ -107,11 +103,11 @@ CHECK = "(checked against origin/main ad30094c5, 2026-11-27)"
 README = (
     "| File | Status | PR | Deviations |\n|---|---|---|---|\n"
     "| `a.md` | implemented | #1 | |\n"
-    "| `b.md` | unverified | | |\n"
+    "| `b.md` | proposed | | |\n"
 )
 SPECS = {
     "a.md": f"# A\n\n**Status:** implemented {CHECK}. It shipped.\n**Original status:** draft\n",
-    "b.md": "# B\n\n**Status:** Design, awaiting review\n",
+    "b.md": "# B\n\n**Status:** proposed\n",
 }
 
 
@@ -145,7 +141,7 @@ class Checks(unittest.TestCase):
         specs = dict(SPECS, **{"c.md": "# C\n\n**Status:** proposed\n"})
         self.assertEqual(problems(readme, specs), [])
         # The word must still match its row, and an approved spec still cites.
-        self.assertEqual(problems(readme.replace("| proposed |", "| approved |"),
+        self.assertEqual(problems(readme.replace("| `c.md` | proposed |", "| `c.md` | approved |"),
                                   dict(specs, **{"c.md": "**Status:** approved\n"})),
                          ["c.md: Status line cites no '(checked against origin/main <sha>, <date>)'"])
 
@@ -159,9 +155,17 @@ class Checks(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(problems(README, dict(SPECS, **{"a.md": text})), [])
 
-    def test_unverified_leaves_the_vocabulary_when_dropped(self):
-        self.assertEqual(problems(README, SPECS, VOCABULARY - {"unverified"}),
-                         ["b.md: row status 'unverified' is not in the vocabulary"])
+    def test_unverified_is_refused(self):
+        # The transitional word that exempted a row from the check: every spec
+        # has been checked, so no row may opt out again.
+        readme = README.replace("| proposed |", "| unverified |")
+        self.assertEqual(problems(readme, SPECS), ["b.md: row status 'unverified' is not in the vocabulary"])
+
+    def test_the_readme_vocabulary_table_is_the_tests_vocabulary(self):
+        readme, _ = read_tree(ROOT)
+        table = readme.split("## Status vocabulary", 1)[1].split("\n## ", 1)[0]
+        words = re.findall(r"^\|\s*`([a-z-]+)`\s*\|", table, re.M)
+        self.assertEqual(sorted(words), sorted(VOCABULARY))
 
 
 class LiveTree(unittest.TestCase):

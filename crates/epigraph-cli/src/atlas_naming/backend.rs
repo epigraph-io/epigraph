@@ -521,19 +521,19 @@ mod tests {
     fn the_workdir_base_is_the_users_own() {
         let os = |s: &str| std::ffi::OsString::from(s);
         assert_eq!(
-            workdir_base(Some(&os("/run/user/1000")), Some(&os("/home/u"))).unwrap(),
+            workdir_base(Some(&os("/run/user/1000")), Some(&os("/home/user"))).unwrap(),
             PathBuf::from("/run/user/1000/atlas-naming")
         );
         for xdg in [None, Some(os("")), Some(os("relative/dir"))] {
             assert_eq!(
-                workdir_base(xdg.as_deref(), Some(&os("/home/u"))).unwrap(),
-                PathBuf::from("/home/u/.cache/epigraph/atlas-naming")
+                workdir_base(xdg.as_deref(), Some(&os("/home/user"))).unwrap(),
+                PathBuf::from("/home/user/.cache/epigraph/atlas-naming")
             );
         }
         assert!(workdir_base(None, None).is_err());
         assert!(workdir_base(Some(&os("")), Some(&os("rel"))).is_err());
         let tmp = std::env::temp_dir();
-        assert!(!workdir_base(None, Some(&os("/home/u")))
+        assert!(!workdir_base(None, Some(&os("/home/user")))
             .unwrap()
             .starts_with(&tmp));
     }

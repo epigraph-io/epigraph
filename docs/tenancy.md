@@ -2779,6 +2779,15 @@ IN ('applying', 'reverting')` on the maintenance login, then look for a live
 job naming each one): every one of them makes every run exit 5 until it is
 recovered.
 
+## Known property: a bug report's reporter sees its triage labels
+
+A bug report is owned by the instance's intake group, but `list_my_bug_reports`
+shows its reporter, who need not be a member, every label triage writes while
+the report is in that group, and that a report moved elsewhere still exists.
+Both are accepted (operator ruling 9ce55230, backlog e690866c); triage must
+never write an internal id or a note as a label on such a report. See
+[`conventions/bug-report-intake.md`](conventions/bug-report-intake.md).
+
 ## Known property: model-host egress
 
 Tenancy decides which **principals** read a row. It does not decide which **model hosts** see the

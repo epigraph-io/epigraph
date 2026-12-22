@@ -4534,7 +4534,8 @@ restart.
   STARTS while 272 holds the lock has loaded 211's body and files its report with no marker
   once 272 commits, and the list reads markers only, so that report is not listed at all
   until `docs/runbooks/272-marker-backfill.sql` (272's backfill, idempotent; a REQUIRED
-  deploy step) marks it. Not decided (e690866c part 2, open): the list still shows the labels
+  deploy step) marks it. Accepted (e690866c part 2, operator ruling 9ce55230;
+  `docs/conventions/bug-report-intake.md`): the list still shows the labels
   intake triage writes while a report is in the current intake group, and whether a report
   another group owns still exists (a deleted claim drops out of the list). Owners and grants re-asserted as 211 does. Pinned by
   `epigraph-db/tests/bug_report_intake.rs` (`moved_and_earlier_intake_reports_stay_in_the_list`,

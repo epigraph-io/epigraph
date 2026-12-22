@@ -21,7 +21,6 @@ below uses the same word.
 | `implemented-with-deviations` | In the tree, but it differs from the text in ways a reader would trip on; the row (and usually the spec) lists them. |
 | `superseded` | Replaced by a later spec or decision, named in the row. |
 | `abandoned` | Dropped without a replacement. |
-| `unverified` | Transitional: not yet checked against the tree. Removed from the vocabulary once every row is checked. |
 
 ## How to verify a spec
 
