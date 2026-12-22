@@ -1894,9 +1894,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "connection_origin_conn",
         "READ of no table at all: `host(inet_client_addr())` and the session's \
          `application_name`, the server's view of the CONNECTION it runs on. There is nothing to \
-         filter, so no viewer. Its only caller is `epigraph-operator grant-client-scope` / \
-         `revoke-client-scope` (batch OA1), which records the two values beside the login and the \
-         kernel uid in the `security_events` row it writes on the same transaction.",
+         filter, so no viewer. Its callers are `epigraph-operator` verbs (the client \
+         verbs, `restrict-claims`, `withdraw-claims`, the workflow verbs and others), on the \
+         maintenance connection, for their own audit records.",
     ),
     (
         "security_event.rs",
@@ -2594,23 +2594,23 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "workflow.rs",
         "admin_deprecate_row",
         "WRITE through migration 237's SECURITY DEFINER `epigraph_admin_deprecate_workflow_row` \
-         (re-bodied by 364), for the workflow authority gate's admin arm only (the \
+         (re-bodied by 364). No request path calls it since operator ruling 99bf36ee (a \
+         retirement has no admin arm); the binding serves the definer's own tests (the \
          `admin_patch_claim_conn` shape). The function takes the admin from the session's \
          `epigraph.principal_id`, re-checks the token's live `claims:admin` grant in \
          `oauth_clients` through `client_id`, and writes `workflows.retired_at` (now, where it \
          is NULL; nothing else) plus its `workflows.admin_write` \
          `security_events` audit row on the caller's transaction; it returns a changed-row \
-         count. There is no read to filter, and the target is the one row \
-         `require_workflow_authority`'s admin arm admitted.",
+         count. There is no read to filter.",
     ),
     (
         "workflow.rs",
         "retire_plan_members",
-        "WRITE through migration 364's SECURITY DEFINER `epigraph_retire_plan_members`, for \
-         `delete_step`: `valid_to = now()` on the `executes` edges named, each an in-force \
-         membership edge of the one workflow (WFO06 otherwise), admitted only for a session \
-         that writes the `workflows` row's owner group or each edge's owner or co-owner group \
-         (WFO05, 42501). The edge ids were read on the caller's own stamped transaction (row \
+        "WRITE through the SECURITY DEFINER `epigraph_retire_plan_members` (364, re-bodied by \
+         435), for `delete_step`: `valid_to = now()` on the `executes` edges named, each an \
+         in-force membership edge of the one workflow (WFO06 otherwise), admitted only for a \
+         privileged session or a live ADMIN of the `workflows` row's owner group on a stamp \
+         that writes it (WFO05, 42501). The edge ids were read on the caller's own stamped transaction (row \
          security bounds that read), so it names no edge the caller cannot see; it returns a \
          count, and there is no read for a viewer to filter.",
     ),
@@ -2787,19 +2787,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "oauth_client.rs",
         "lock_by_id_conn",
         "READ, `FOR UPDATE`, of one `oauth_clients` row: the table has no tenancy at all, the \
-         same absent-column argument as `get_by_id_conn` above. Its only caller is \
-         `epigraph-operator grant-client-scope` / `revoke-client-scope` (batch OA1), which runs \
-         on the maintenance DSN alone and refuses a login outside `epigraph_maintenance`; the \
-         row lock is what makes the scope change it computes a compare-and-swap.",
+         same absent-column argument as `get_by_id_conn` above. Its callers are \
+         `epigraph-operator`'s client verbs (`grant-client-scope`, `grant-authority-scope`, \
+         `approve-client` and their siblings), which run on the maintenance DSN alone and refuse \
+         a login outside `epigraph_maintenance`; the row lock is what makes the change each \
+         computes a compare-and-swap.",
     ),
     (
         "oauth_client.rs",
         "set_scopes_conn",
         "WRITE of `allowed_scopes` and `granted_scopes` on one `oauth_clients` row, a table with \
          no tenancy (see `get_by_id_conn`). The authority is the caller's, not a row predicate: \
-         `epigraph-operator`'s scope commands (batch OA1) reach it only on the maintenance DSN, \
-         only for a HUMAN client and only for an admin-only scope, and write their \
-         `security_events` row on the same transaction.",
+         `epigraph-operator`'s scope commands reach it only on the maintenance DSN, for one \
+         scope at a time (`grant-client-scope`: an admin-only scope on a HUMAN client; \
+         `grant-authority-scope`: `groups:authority` on a service or human client), and write \
+         their `security_events` row on the same transaction.",
     ),
     (
         "privatization.rs",
@@ -3344,6 +3346,36 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "group_membership.rs",
+        "agent_admins_group_conn",
+        "READ of NO table directly: whether ONE named agent holds a live admin membership of ONE \
+         group, through `get_member_role_conn`'s read of `group_memberships` (no `visibility`, \
+         no `owner_group_id`: nothing a Viewer predicate could filter). It answers a question \
+         about the CALLER of an act, returns one boolean and no row; as for \
+         agent_writes_group_conn, `conn` must be stamped with `agent_id` as its principal.",
+    ),
+    (
+        "group_membership.rs",
+        "owner_group_control_conn",
+        "READ of NO table directly: the control ONE named agent holds over ONE claim's owner \
+         group, from migration 077's `epigraph_live_memberships` definer (the read \
+         `Viewer::resolve` is built from), the stamped `epigraph_writable_groups()` GUC and \
+         migration 392's `epigraph_session_operator_teams` definer. It answers the claim-control \
+         gate's question about the CALLER (`require_owner_or_admin`), on the act's own stamped \
+         transaction; a spliced viewer would ask about the wrong row set, and the answer is one \
+         `Option<Control>`, no row of anyone else.",
+    ),
+    (
+        "group_membership.rs",
+        "team_authority_conn",
+        "READ of NO table directly: ONE (group, agent) pair's live role and live operator, \
+         through migration 431's `epigraph_team_authority` definer. Its gate is the CALLER, not \
+         the row: the definer answers only a registered team-authority reader or a live admin \
+         of the group (the session principal) and refuses everyone else, writing one audit row \
+         per call. It returns one row and lists nothing, so a viewer predicate has no row set \
+         to filter.",
+    ),
+    (
+        "group_membership.rs",
         "live_team_writer_groups_conn",
         "READ of the CALLER's own live writer/admin memberships (migration 077's \
          `epigraph_live_memberships` definer, the read `Viewer::resolve` is built from) joined \
@@ -3595,7 +3627,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "retract_by_id",
         "WRITE. `UPDATE edges SET valid_to = now()` on one edge by primary key, on the caller's \
          stamped connection (the MCP `delete_edge` tool, the HTTP DELETE route), after \
-         `refuse_public_plan_executes`. Authority is edges_tenancy on that connection: its USING \
+         `refuse_plan_executes`. Authority is edges_tenancy on that connection: its USING \
          decides whether the row is reachable at all (an unreachable edge is `false`, i.e. not \
          found), and its WITH CHECK decides whether it may be kept.",
     ),
@@ -3603,16 +3635,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "edge.rs",
         "update_valid_to_and_properties",
         "WRITE. One `UPDATE edges` by primary key, on the caller's stamped connection (`patch_edge`, \
-         the HTTP PATCH route), after `refuse_public_plan_executes`. edges_tenancy on that \
+         the HTTP PATCH route), after `refuse_plan_executes`. edges_tenancy on that \
          connection authorises the row; an unreachable edge is `DbError::NotFound`.",
     ),
     (
         "edge.rs",
-        "refuse_public_plan_executes",
-        "WRITE GUARD (backlog 526f35fd). Reads one `edges` row by primary key, joined to its source \
-         `workflows` row, on the caller's own stamped connection, before the generic patch or \
-         retraction: refuses (WEX01) a public `executes` edge of a public plan. The read is bounded \
-         by the caller's own row security and answers a refusal, not data.",
+        "refuse_plan_executes",
+        "WRITE GUARD (backlog 526f35fd, 8aa55f85). Reads one `edges` row by primary key, joined to \
+         its source `workflows` row where the session stamp reads that row, on the caller's own \
+         stamped connection, before the generic patch or retraction: refuses (WEX01) a public \
+         `executes` edge of a public plan, and (WEX02) any other `executes` edge of a workflow to a \
+         caller that is no live admin of the workflow's owner group. An unreadable plan row \
+         answers not found. The read answers a refusal, not data.",
     ),
     (
         "edge.rs",
@@ -4096,6 +4130,28 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          privileged session, the key's own agent (the stamped principal) or an admin (AK03, \
          42501). `agent_keys` has no tenancy columns and no row security; the gate is the stamped principal, not a viewer filter.",
     ),
+    // OWN-19: the two reads `Viewer::resolve` is built from take a generic
+    // executor, so `Viewer::resolve_conn` can run them on the transaction the
+    // resolved viewer is about to stamp.
+    (
+        "group_membership.rs",
+        "list_live_for_agent",
+        "READ of NO table directly: the live `(group_id, role)` rows of ONE named principal, \
+         through migration 077's `epigraph_live_memberships` definer. It is what a Viewer is \
+         built FROM, so it runs before one exists and cannot take one. The filter is the \
+         definer's: since migration 236 it answers only for the session principal, which the \
+         statement itself stamps as `agent_id`, so it can return no other agent's rows and no \
+         tenanted content.",
+    ),
+    (
+        "group_membership.rs",
+        "list_operator_readable_teams",
+        "READ of NO table directly: the team ids ONE named principal reads through its live \
+         human, from migration 234's `epigraph_readable_teams` definer (`via = 'operator'`). As \
+         `list_live_for_agent`, it is half of the read a Viewer is built FROM, so none exists \
+         yet; since migration 346 the definer answers only for the session principal, which the \
+         statement itself stamps as `agent_id`. It returns group ids, never tenanted content.",
+    ),
     // Atlas P3a (migration 197): untenanted layout reads. Each is ONE statement
     // over `atlas_layout_*` (no claim_id, no FK to claims, no visibility or
     // owner_group_id) and `claim_themes` (no visibility or owner_group_id
@@ -4279,13 +4335,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     // `trace.rs::create` below: the control on a write is the table's
     // `WITH CHECK` against the connection's stamp, not an in-query predicate.
     // SQL unchanged in every one.
-    (
-        "claim_version.rs",
-        "create",
-        "INSERT INTO `claim_versions` (RLS, FORCEd). Widened so HTTP supersede records the \
-         version inside its viewer-stamped transaction under a SAVEPOINT; on the raw pool the \
-         unstamped INSERT was refused on every configuration and the 201 went out with no row.",
-    ),
     (
         "behavioral_execution.rs",
         "create",
@@ -4853,13 +4902,9 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          control depends on the connection. The update_truth_value_conn wrapper's non-test \
          callers pass their stamped transaction, so there it is claims_tenancy's WITH CHECK \
          against that connection's GUCs, as for update_labels_conn. \
-         routes/conventions.rs::forget_convention calls it twice. On a PRIVATE convention it \
-         passes its stamped transaction (claims_tenancy's WITH CHECK, after the handler's \
-         writer-only check). On a PUBLIC convention it is the one non-test raw-pool caller, \
-         NOT under a stamped WITH CHECK, after the stamped transaction commits: its gate is \
-         the handler's earlier ClaimRepository::get_by_id(&mut *tx, &viewer, ..) on that \
-         transaction, which refuses a claim the caller cannot see before any write runs \
-         (viewer_spend_lint's forget_convention row). A new \
+         routes/conventions.rs::forget_convention calls it once, on its stamped transaction, \
+         only for a writer of the convention's owner group (backlog d7368e01), so no non-test \
+         caller passes the raw pool. A new \
          raw-pool caller needs its own gate. A `&Viewer` would be spendable only through \
          splice_write, which is not this change's. SCOPE: executor only; the SQL is \
          unchanged.",
@@ -5438,6 +5483,36 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          control is 183's `workflows_update` and 237's owner-scoped `workflows_update_owner` \
          against the connection's GUCs; `rows_affected` tells the caller a refused set, which \
          refuses the ingest. No read for a viewer to filter; no content leaves.",
+    ),
+    (
+        "workflow.rs",
+        "set_portability",
+        "UPDATE `workflows` SET `metadata` (its portability marker and plan-digest keys only) by \
+         primary key (backlog 893cb6d6), for `set_workflow_portability` (MCP) on the act's own caller-stamped \
+         transaction, after the tool's workflow-authority gate. A write, so the control is 183's \
+         `workflows_update` and 237's owner-scoped `workflows_update_owner` against the \
+         connection's GUCs; `rows_affected` tells the caller a refused set, which it refuses. No \
+         read for a viewer to filter; no content leaves.",
+    ),
+    (
+        "workflow.rs",
+        "stored_portability",
+        "READ of `workflows` only: the `metadata` portability marker and its plan digest by \
+         primary key (backlog 893cb6d6), asked by `set_workflow_portability` and \
+         `start_workflow_run` (MCP) on the act's own caller-stamped transaction, so 183's \
+         `workflows_read` row security bounds it: a hidden row reads `None`, the same answer as a \
+         missing one (both answer not-found). A viewer predicate would restate the policy; no \
+         content leaves.",
+    ),
+    (
+        "workflow.rs",
+        "lock_stored_portability",
+        "LOCKING READ (`FOR UPDATE`) of `workflows` only: the portability marker and its plan \
+         digest by primary key (backlog 893cb6d6), asked by `set_workflow_portability` (MCP) \
+         after its workflow-authority gate on the act's own caller-stamped transaction. A \
+         locking read must pass 183's `workflows_read` and 237's owner-scoped \
+         `workflows_update_owner`, so only a writer of the owner group reads (and locks) the \
+         row; anyone else reads `None` and is refused. No content leaves.",
     ),
     (
         "workflow.rs",
@@ -6042,7 +6117,7 @@ const REPOS: Surface = Surface {
     state_types: &[],
     pool_fields: &[],
     state_db_methods: &[],
-    viewer_ctors: &["Viewer::resolve("],
+    viewer_ctors: &["Viewer::resolve(", "Viewer::resolve_conn("],
     conn_ctors: &[],
     conn_closure_macros: &[],
     marker_spend: call_spends_viewer,

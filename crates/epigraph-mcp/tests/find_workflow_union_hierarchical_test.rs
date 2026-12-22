@@ -87,6 +87,7 @@ async fn find_workflow_returns_a_workflow_that_store_workflow_created(pool: PgPo
         &server,
         &viewer,
         FindWorkflowParams {
+            portability: None,
             goal: goal.clone(),
             limit: Some(5),
             min_truth: Some(0.0),
@@ -169,6 +170,7 @@ async fn hierarchical_workflow_with_no_steps_is_withheld(pool: PgPool) {
         &server,
         &viewer,
         FindWorkflowParams {
+            portability: None,
             goal: goal.clone(),
             limit: Some(5),
             min_truth: Some(0.0),
@@ -265,6 +267,7 @@ async fn closer_hierarchical_workflow_outranks_a_distant_flat_claim(pool: PgPool
         &server,
         &viewer,
         FindWorkflowParams {
+            portability: None,
             goal: "qqzzx_union_rank_probe".to_string(),
             limit: Some(5),
             min_truth: Some(0.0),
@@ -352,6 +355,7 @@ async fn hierarchical_outcome_reports_surface_as_behavioral_affinity(pool: PgPoo
         &server,
         &viewer,
         FindWorkflowParams {
+            portability: None,
             goal: "qqzzx_hier_affinity_probe".to_string(),
             limit: Some(5),
             min_truth: Some(0.0),
@@ -478,6 +482,7 @@ async fn find_workflow_surfaces_evolved_step_heads(pool: PgPool) {
             &server,
             &viewer,
             FindWorkflowParams {
+                portability: None,
                 goal: token.clone(),
                 limit: Some(5),
                 min_truth: Some(0.0),

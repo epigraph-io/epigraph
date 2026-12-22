@@ -53,13 +53,13 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 456 undo applies at head");
-    // 439 re-states 430's share, 413's publicize and 396's narrow, so its undo
+    // 455 re-states 430's share, 413's publicize and 396's narrow, so its undo
     // runs before theirs (its runbook's ORDER note).
-    let undo_439 = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/439-undo.sql"),
+    let undo_455 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/455-undo.sql"),
     )
-    .expect("439-undo.sql");
-    sqlx::raw_sql(&undo_439)
+    .expect("455-undo.sql");
+    sqlx::raw_sql(&undo_455)
         .execute(&pool)
         .await
         .expect("the 455 undo applies next");

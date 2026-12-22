@@ -2,7 +2,7 @@
 //! what it connects, whether it moves belief, its PROV-O term and whether it
 //! is a structural verb (backlog 0bd0d926).
 //!
-//! Migration 416 mirrors [`REGISTRY`] in `public.relation_registry` for
+//! Migrations 416 and 438 mirror [`REGISTRY`] in `public.relation_registry` for
 //! future SQL readers (none reads it yet: 175 and 386 keep their own lists);
 //! `epigraph-db/tests/relation_registry_416.rs` fails when the two differ,
 //! and checks 386's belief movers against [`RelationSpec::moves_belief`] in
@@ -22,7 +22,9 @@
 //!   shapes are live has not been measured;
 //! * the structural verbs that need no new entity kind: `generated`, `used`,
 //!   `based_on`, `associated_with`, `tests_hypothesis`. None moves belief or
-//!   mints a factor.
+//!   mints a factor;
+//! * `CORROBORATED`, the act-only record of an agent re-asserting a claim
+//!   (migration 438). Registration describes it; it admits no writer.
 //!
 //! An unregistered relationship is unconstrained: [`admits`] returns `true`
 //! and [`write_refusal`] returns `None` for it.
@@ -30,10 +32,13 @@
 //! # Enforcement
 //!
 //! * Writers: [`write_refusal`] refuses a wrong-typed edge for a relation
-//!   with [`RelationSpec::enforced_on_write`] set. It is set only on the
+//!   with [`RelationSpec::enforced_on_write`] set. It is set on the
 //!   relations this registry introduced (`used`, `based_on`), which had no
 //!   writer before it, and today only `POST /api/v1/edges` (the one writer
-//!   of either) calls it. A reused verb keeps its existing writers' shapes
+//!   of either) calls it; and on `CORROBORATED`, whose endpoint types the
+//!   database enforces on every stamped session (migration 438, `COR02`).
+//!   `None` from [`write_refusal`] is not permission to write: an act-only
+//!   name is refused by `is_act_only_corroborated` first. A reused verb keeps its existing writers' shapes
 //!   until they are measured; the MCP and ingest writers do not consult the
 //!   registry yet.
 //! * Readers: only the PROV-O export (`epigraph_engine::export::prov`) drops
@@ -115,6 +120,19 @@ const EPISTEMIC: RelationSpec = RelationSpec {
 
 /// Every registered relation, sorted by name.
 pub const REGISTRY: &[RelationSpec] = &[
+    // Agent -> a claim it re-asserted without writing it. Being registered
+    // makes it writable by nobody: only the re-assertion acts write it, every
+    // generic writer refuses the name (`COR01`) before it reads this entry,
+    // and migration 438 binds the source to the session's principal.
+    RelationSpec {
+        name: crate::edge::relationships::CORROBORATED,
+        domain: Endpoint::OneOf(&["agent"]),
+        range: Endpoint::OneOf(&["claim"]),
+        moves_belief: false,
+        prov_term: None,
+        verb_event: true,
+        enforced_on_write: true,
+    },
     // Activity -> the agent it was carried out by or for. Written by the
     // literature ingest and the claim ingest as activity -> agent.
     RelationSpec {
@@ -343,6 +361,24 @@ mod tests {
         assert!(admits("associated_with", "activity", "agent"));
         assert!(!admits("tests_hypothesis", "claim", "claim"));
         assert!(admits("generated", "span", "claim"));
+    }
+
+    /// The registry types `CORROBORATED`; it does not open it. Only the exact
+    /// spelling is the registered relation, and the reservation still covers
+    /// every spelling.
+    #[test]
+    fn corroborated_is_a_typed_neutral_verb_that_stays_act_only() {
+        use crate::edge::relationships::{is_act_only_corroborated, CORROBORATED};
+        let spec = lookup(CORROBORATED).expect("registered");
+        assert!(spec.verb_event && !spec.moves_belief && spec.enforced_on_write);
+        assert!(write_refusal(CORROBORATED, "agent", "claim").is_none());
+        assert!(write_refusal(CORROBORATED, "claim", "claim").is_some());
+        assert!(write_refusal(CORROBORATED, "agent", "agent").is_some());
+        assert!(lookup("corroborated").is_none());
+        assert_eq!(lookup("corroborates").map(|s| s.moves_belief), Some(true));
+        for r in ["CORROBORATED", "Corroborated", "corroborated"] {
+            assert!(is_act_only_corroborated(r), "{r}");
+        }
     }
 
     #[test]

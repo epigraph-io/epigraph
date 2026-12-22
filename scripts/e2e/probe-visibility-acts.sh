@@ -39,8 +39,9 @@
 #          earlier version in another team PAT reads refuses the share; one
 #          PAT cannot read is not mentioned.
 #   UNDO   PAT shares and publishes a claim SAM wrote, then takes each back,
-#          one per server; SAM, its author, cannot. A claim an outsider
-#          challenged stays public.
+#          one per server; SAM, its author, cannot, and neither can an agent
+#          client's token naming PAT. A claim an outsider challenged stays
+#          public.
 #   TWICE  two simultaneous shares of one claim: one moves it, the other is
 #          refused, and there is one audit record.
 #
@@ -381,6 +382,11 @@ rest "$T_PAT" POST $PUBLISH "$(publish_args "$SAMS")" >/dev/null
 e2e_check "shared, then published" "public team" "$(where "$SAMS")"
 e2e_check "sam cannot take pat's act back (HTTP)" 403 \
   "$(status "$(rest "$T_SAM" POST /api/v1/claims/narrow "$(undo "$SAMS" group)")")"
+e2e_check_like "an agent client's token naming pat cannot (MCP)" '^refused .*Sign in as yourself' \
+  "$(mcp "$T_PAT_AGENT" narrow_claims "$(undo "$SAMS" group)")"
+e2e_check_like "nor over HTTP" '^403 .*Sign in as yourself' \
+  "$(rest "$T_PAT_AGENT" POST /api/v1/claims/narrow "$(undo "$SAMS" group)")"
+e2e_check "it stays public" "public team" "$(where "$SAMS")"
 e2e_check_like "pat takes the publish back (MCP)" '^ok .*undo_window' \
   "$(mcp "$T_PAT" narrow_claims "$(undo "$SAMS" group)")"
 e2e_check "it is the team's again" "group team" "$(where "$SAMS")"

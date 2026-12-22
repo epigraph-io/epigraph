@@ -1,6 +1,6 @@
 //! Backlog 222289f3: the stdio workflow mutation tools (`add_step`,
 //! `delete_step`, `improve_workflow_hierarchy`, `deprecate_workflow`,
-//! `evolve_step`) check the stdio caller's authority over the TARGET lineage,
+//! `evolve_step`, and since backlog 893cb6d6 `set_workflow_portability`) check the stdio caller's authority over the TARGET lineage,
 //! as their HTTP twins check theirs.
 //!
 //! Before this change `tools::workflow_authority::require_workflow_authority`
@@ -9,14 +9,16 @@
 //! agent was made a writer of. So a stdio agent that could not even READ a
 //! group-private lineage (every read of it answered "not found") could add a
 //! step to it, soft-delete its steps, mint its next generation, or deprecate
-//! it; the REST twins refused the same outsider (it is not the submitter).
+//! it; the REST twins refused the same outsider.
 //!
 //! The rule on stdio, decided on the stdio identity (this server's agent):
 //!
-//! * the caller must READ the row on its OWN stamp, and for a group row WRITE
-//!   its owner group; a row it cannot read is refused without its id;
-//! * a row with a recorded submitter admits only the submitter or the
-//!   submitter's operator (there is no admin arm without a token);
+//! * the caller must READ the row on its OWN stamp; a row it cannot read is
+//!   refused without its id;
+//! * it must be a live writer of the row's OWNER GROUP to edit, and a live
+//!   admin of it to retire (`delete_step`, `deprecate_workflow`), on public and
+//!   group rows alike. The recorded submitter and its operator are no arm
+//!   (ownership P1), and there is no admin arm without a token;
 //! * every admitted write records one `workflows.caller_write` row naming the
 //!   acting agent, with `transport = "stdio"` and no token.
 //!
@@ -37,7 +39,7 @@ use epigraph_mcp::tools::evolve_step::EvolveStepParams;
 use epigraph_mcp::tools::step_ops::{AddStepParams, DeleteStepParams};
 use epigraph_mcp::types::{
     DeprecateWorkflowParams, ImproveWorkflowHierarchyParams, IngestWorkflowParams,
-    LinkHierarchicalParams,
+    LinkHierarchicalParams, SetWorkflowPortabilityParams,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -308,6 +310,23 @@ async fn every_tool(
         Err(e) => Some(e.message.to_string()),
     };
     vec![
+        // First, while the plan is as ingested; clearing needs no plan digest,
+        // so the outcome is the authority rule's alone.
+        (
+            "set_workflow_portability",
+            refused(
+                tools::workflow_hierarchical::set_workflow_portability(
+                    server,
+                    viewer,
+                    SetWorkflowPortabilityParams {
+                        workflow_id: wf.to_string(),
+                        portability: None,
+                    },
+                    auth,
+                )
+                .await,
+            ),
+        ),
         (
             "add_step",
             refused(
@@ -420,9 +439,11 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
         let Some(message) = outcome else {
             unreachable!()
         };
-        // `deprecate_workflow` takes the id as its parameter and echoes it.
+        // `deprecate_workflow` and `set_workflow_portability` take the id as
+        // their parameter and echo it (the unknown-id answer, word for word).
         assert!(
-            *tool == "deprecate_workflow" || !message.contains(&wf.to_string()),
+            matches!(*tool, "deprecate_workflow" | "set_workflow_portability")
+                || !message.contains(&wf.to_string()),
             "{tool}: the refusal must not name the hidden workflow: {message}"
         );
     }
@@ -454,21 +475,69 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
         "nothing written over HTTP"
     );
 
-    // CALIBRATION: the member is admitted by every tool but deprecate (run
-    // last, after the others), and each admitted write is recorded.
-    let outcomes = every_tool(&pool, &member_server, &member_viewer, name, "member", None).await;
+    // A WRITER of the group is refused the two retirements (ownership P1:
+    // delete_step and deprecate_workflow need an owner-group ADMIN), nothing
+    // written.
+    let outcomes = every_tool(&pool, &member_server, &member_viewer, name, "writer", None).await;
     for (tool, outcome) in &outcomes {
-        assert_eq!(outcome, &None, "stdio {tool} by the submitting member");
+        if matches!(*tool, "delete_step" | "deprecate_workflow") {
+            let message = outcome
+                .as_deref()
+                .unwrap_or_else(|| panic!("stdio {tool} admitted a plain writer"));
+            assert!(
+                message.contains("a live admin of the workflow's owner group"),
+                "stdio {tool}: refused by the admin gate: {message}"
+            );
+        }
+    }
+    // security_events is append-only: the calibration below reads only the
+    // rows written after this point.
+    let earlier: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM security_events WHERE event_type = 'workflows.caller_write'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the writer's caller writes");
+
+    // CALIBRATION: as an ADMIN of the group the member is admitted by every
+    // tool (deprecate runs last, after the others), and each admitted write is
+    // recorded.
+    let n = sqlx::query(
+        "UPDATE group_memberships SET role = 'admin' \
+          WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(g)
+    .bind(member)
+    .execute(&pool)
+    .await
+    .expect("promote the member")
+    .rows_affected();
+    assert_eq!(n, 1, "CALIBRATION: one live membership promoted");
+    let member_viewer = tools::viewer::request_viewer(&member_server, None)
+        .await
+        .expect("the admin's viewer");
+    // A fresh lineage in the same group: the writer's run above already
+    // revised the first one's step.
+    let fresh = "stdio-auth-private-admin";
+    ingest(&member_server, &member_viewer, fresh, Some(g)).await;
+    let outcomes = every_tool(&pool, &member_server, &member_viewer, fresh, "member", None).await;
+    for (tool, outcome) in &outcomes {
+        assert_eq!(
+            outcome, &None,
+            "stdio {tool} by the member, an admin of the group"
+        );
     }
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT details FROM security_events WHERE event_type = 'workflows.caller_write' \
-          ORDER BY created_at, id",
+            AND NOT (id = ANY($1)) ORDER BY created_at, id",
     )
+    .bind(&earlier)
     .fetch_all(&pool)
     .await
     .expect("caller writes");
     let actions: Vec<&str> = rows.iter().filter_map(|d| d["action"].as_str()).collect();
     for tool in [
+        "set_workflow_portability",
         "add_step",
         "delete_step",
         "evolve_step",
@@ -483,14 +552,15 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
     for d in &rows {
         assert_eq!(d["acting_agent"], member.to_string(), "{d}");
         assert_eq!(d["transport"], "stdio", "{d}");
-        assert_eq!(d["arm"], "submitter", "{d}");
+        assert_eq!(d["arm"], "owner_group_writer", "{d}");
+        assert_eq!(d["control"], "admin", "{d}");
         assert!(d["client_id"].is_null() && d["token_jti"].is_null(), "{d}");
     }
 }
 
 /// A PUBLIC lineage submitted by another stdio agent: the outsider reads it,
-/// but is neither its submitter nor the submitter's operator, so every stdio
-/// mutation tool refuses it, as the REST twins refuse a non-submitter.
+/// but is no member of its owner group, so every stdio mutation tool refuses
+/// it, as the REST twins do.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stdio_non_submitter_cannot_mutate_a_public_lineage(pool: PgPool) {
     let member_server = app_role_server(&pool, MEMBER_SEED).await;
@@ -537,8 +607,8 @@ async fn a_stdio_non_submitter_cannot_mutate_a_public_lineage(pool: PgPool) {
             unreachable!()
         };
         assert!(
-            message.contains("submitter"),
-            "{tool}: refused by the submitter rule, not for another reason: {message}"
+            message.contains("of the workflow's owner group"),
+            "{tool}: refused by the owner-group rule, not for another reason: {message}"
         );
     }
     assert_eq!(snapshot(&pool, name).await, before, "nothing written");
@@ -618,8 +688,8 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
     let outcomes = every_tool(&pool, &member_server, &viewer, name, "reader", None).await;
     for (tool, message) in all_refused(&outcomes) {
         assert!(
-            message.contains("does not write")
-                && message.contains("owner group")
+            message.contains("of the workflow's owner group")
+                && message.contains(&g.to_string())
                 && message.contains(&member.to_string()),
             "{tool}: refused by the group-write check: {message}"
         );
@@ -645,7 +715,8 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
     let outcomes = every_tool(&pool, &member_server, &viewer, name, "revoked", None).await;
     for (tool, message) in all_refused(&outcomes) {
         assert!(
-            tool == "deprecate_workflow" || !message.contains(&wf.to_string()),
+            matches!(tool, "deprecate_workflow" | "set_workflow_portability")
+                || !message.contains(&wf.to_string()),
             "{tool}: the refusal must not name the now-hidden workflow: {message}"
         );
         let expected = match tool {
@@ -658,6 +729,9 @@ async fn a_stdio_submitter_who_no_longer_writes_the_group_is_refused(pool: PgPoo
             // Resolves its target on the caller's view first, and the hidden
             // step reads as absent.
             "evolve_step" => "not found",
+            // Reads the row on the caller's stamp before the gate: the
+            // unknown-id answer.
+            "set_workflow_portability" => "no hierarchical workflow with id",
             _ => "can read",
         };
         assert!(
@@ -963,7 +1037,7 @@ async fn rung0_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
 /// * every stdio mutation tool (`add_step`, `delete_step`,
 ///   `improve_workflow_hierarchy`, `evolve_step`, `deprecate_workflow`) is
 ///   admitted on that lineage, each recorded as one `workflows.caller_write`
-///   row with `arm = "submitter"`, `transport = "stdio"` and the identity
+///   row with `arm = "owner_group_writer"`, `transport = "stdio"` and the identity
 ///   agent as `acting_agent`. FAILS if the gate refuses this server: every
 ///   tool answers with the declared-signer refusal.
 ///
@@ -1043,7 +1117,7 @@ async fn a_stdio_server_with_a_host_keyed_identity_passes_the_declared_signer_ga
         );
     }
     for record in &records {
-        assert_eq!(record["arm"], "submitter", "{record}");
+        assert_eq!(record["arm"], "owner_group_writer", "{record}");
         assert_eq!(record["transport"], "stdio", "{record}");
         assert!(
             record["client_id"].is_null() && record["token_jti"].is_null(),

@@ -15,6 +15,14 @@ fn each_verbs_help_opens_with_its_own_description() {
             "clear-belief-cache",
             "Clear listed claims' cached belief to NULL",
         ),
+        (
+            "grant-authority-scope",
+            "Grant `groups:authority`, and no other scope",
+        ),
+        (
+            "revoke-authority-scope",
+            "Revoke `groups:authority`, and no other scope",
+        ),
         ("factor-audit", "Classify the belief-propagation factors"),
         (
             "factor-audit-reverse",

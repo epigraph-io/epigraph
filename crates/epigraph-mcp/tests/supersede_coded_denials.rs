@@ -360,7 +360,10 @@ async fn an_opl02_supersede_is_a_coded_invalid_request(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .expect("successor");
-    assert_eq!(author, s.x, "CONTROL: the successor keeps X");
+    assert_eq!(
+        author, z,
+        "CONTROL: the successor is credited to its writer Z (ownership P3)"
+    );
 }
 
 /// K5 / addendum (c2), the realistic refusal: a `claims:admin` caller borrows
@@ -433,10 +436,12 @@ async fn a_borrow_onto_a_group_the_server_does_not_write_is_a_named_denial(pool:
 }
 
 /// K5 / addendum (c2) on stdio: the server agent AUTHORED a public claim that
-/// is owned by a group it does not write. stdio admits the act by authorship
-/// (`require_owner_or_admin`), and row security then refuses it on the server
-/// agent's stamp: `INVALID_REQUEST` with the group-write denial, nothing
-/// written, no deferral. Red before K5: the redacted `-32603`.
+/// is owned by a group it does not write. Since ownership P1 authorship is no
+/// control, so the claim-control gate refuses the act before any write, with
+/// its coded `not_claim_writer` refusal (`INVALID_REQUEST`), nothing written,
+/// no deferral. Before P1 stdio admitted the act by authorship and row
+/// security refused it with the group-write denial; red before K5: the
+/// redacted `-32603`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stdio_author_outside_the_owner_group_is_a_named_denial(pool: PgPool) {
     let (server, server_agent) = app_role_server(&pool).await;
@@ -456,11 +461,12 @@ async fn a_stdio_author_outside_the_owner_group_is_a_named_denial(pool: PgPool) 
 
     let err = supersede_claim(&server, &sv, params(c), None)
         .await
-        .expect_err("authorship admits the call; row security refuses the write");
+        .expect_err("authorship is no control of the owner group");
     assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
-    assert!(
-        err.message.contains(GROUP_WRITE_REFUSED),
-        "the named group-write denial: {err:?}"
+    assert_eq!(
+        err.data.as_ref().map(|d| d["rule"].clone()),
+        Some(serde_json::json!("not_claim_writer")),
+        "the gate's coded refusal: {err:?}"
     );
     assert!(!err.message.contains("CX03"), "{err:?}");
     assert_nothing_written(&pool, c, "stdio").await;

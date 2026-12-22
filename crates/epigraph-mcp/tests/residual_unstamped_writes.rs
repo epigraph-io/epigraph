@@ -228,11 +228,11 @@ const RESIDUAL_UNSTAMPED_WRITES: &[(&str, &str, usize, &str)] = &[
         "epigraph-service/ingest_walk.rs",
         "server.pool.begin",
         1,
-        "`begin_ingest_tx`'s PRIVILEGED arm: a plain transaction, taken ONLY when the server has \
-         no `ScopedPool` AND was built with `Ctx::on_a_privileged_pool(reason)`. Its \
+        "`begin_ingest_tx`'s PRIVILEGED arm: a transaction off the raw pool, taken ONLY when the \
+         server has no `ScopedPool` AND was built with `Ctx::on_a_privileged_pool(reason)`. Its \
          one caller is the operator `ingest-document` CLI, which runs on `MaintenancePool` \
-         (BYPASSRLS) where there is no tenancy context to stamp. A server on an ordinary pool \
-         with neither never reaches it — it gets `begin_author_stamped_tx`'s refusal.",
+         (BYPASSRLS); `stamp_privileged_ingest` then stamps its acting agent on it. A server on an \
+         ordinary pool with neither never reaches it — it gets `begin_author_stamped_tx`'s refusal.",
     ),
     // `tools/matching.rs` / `EdgeRepository::create_symmetric_if_absent` (1)
     // left in U012 WITHOUT being stamped: the matcher edge moved inside
@@ -259,22 +259,6 @@ const RESIDUAL_UNSTAMPED_WRITES: &[(&str, &str, usize, &str)] = &[
         1,
         "`create_perspective`. `perspectives` is another of the four instance-wide registries, so \
          the static `instance_wide()` arm admits it unstamped.",
-    ),
-    (
-        "tools/workflows.rs",
-        "ClaimRepository::merge_properties",
-        1,
-        "`refresh_workflow_promotion`'s `properties.promotion` overwrite. Surfaced when `merge` \
-         joined WRITE_TOKENS (batch H-a review). An `UPDATE claims`, so a clean migrate refuses \
-         it unstamped. MEASURED on the application role over a clean migrate, both session \
-         modes: a member's own group-private variant now gets past the variant-parent read \
-         (which runs as the caller) and the tool fails at this write with the opaque -32603, \
-         writing nothing. Pinned by write_tool_source_reads_app_role.rs::\
-         refresh_promotion_on_a_members_private_variant_fails_at_the_unstamped_write. The cause \
-         the code implies: the unstamped UPDATE matches 0 rows under row security and \
-         `merge_properties` returns NotFound. Same population and the same H3 question as \
-         `evolve_step`: the workflow claims it patches are authored by \
-         `workflow-ingest-system`. An R3 blocker, recorded in scripts/e2e/README.md.",
     ),
 ];
 

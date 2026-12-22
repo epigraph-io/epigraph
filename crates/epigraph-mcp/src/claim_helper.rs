@@ -1,5 +1,5 @@
-//! Idempotent claim creation + AUTHORED verb-edge emission for MCP-layer
-//! writers. See docs/architecture/noun-claims-and-verb-edges.md and
+//! Idempotent claim creation + its verb-edge emission (`AUTHORED` for a
+//! creation, `CORROBORATED` for a dedup hit) for MCP-layer writers. See docs/architecture/noun-claims-and-verb-edges.md and
 //! docs/superpowers/specs/2026-04-26-s3a-epigraph-mcp-writer-migration-design.md.
 
 use epigraph_core::Claim;
@@ -301,13 +301,15 @@ impl epigraph_service::claims::EmbeddingSource for EpiGraphMcpFull {
     }
 }
 
-/// Idempotently create a claim by `(content_hash, agent_id)` and emit an
-/// AUTHORED verb-edge marking the submission lifecycle event.
+/// Idempotently create a claim by `(content_hash, agent_id)` and emit one
+/// verb-edge marking the submission lifecycle event.
 ///
 /// Mirrors the API handler's pattern at routes/claims.rs: dedup via
-/// `ClaimRepository::create_or_get`, then the AUTHORED verb-edge. Each
-/// submission emits a distinct AUTHORED edge regardless of `was_created`,
-/// because each submission is an authorship verb-event.
+/// `ClaimRepository::create_or_get`, then the verb-edge. Each submission
+/// emits exactly one edge: `AUTHORED` when it created the claim
+/// (`was_created`), and `CORROBORATED` on a content-hash dedup hit, which
+/// re-asserts the agent's own claim without writing it (ownership spec P4:
+/// `AUTHORED` means only "wrote or restated").
 ///
 /// # This takes a connection, not a pool, and that is the fix
 ///
@@ -339,7 +341,7 @@ impl epigraph_service::claims::EmbeddingSource for EpiGraphMcpFull {
 ///
 /// # Errors
 /// Returns `McpError::internal_error` if `default_decl_for_author` or
-/// `ClaimRepository::create_or_get` fail. AUTHORED edge failure is not returned
+/// `ClaimRepository::create_or_get` fail. A verb-edge failure is not returned
 /// (logged + rolled back to a savepoint, see
 /// [`emit_verb_edge_best_effort`]).
 pub async fn create_claim_idempotent(
@@ -365,7 +367,7 @@ pub async fn create_claim_idempotent(
 }
 
 /// [`create_claim_idempotent`], recording the novelty gate's outcome for
-/// this submission on its AUTHORED edge (`gate`'s
+/// this submission on its verb-edge (`gate`'s
 /// [`GateTelemetry::properties`](crate::tools::novelty_gate::GateTelemetry::properties),
 /// backlog c9e81bb0), so `memory_health_stats` can aggregate the write path's
 /// classifications without a table of its own. `None` writes the edge as
@@ -406,13 +408,20 @@ pub async fn create_claim_idempotent_gated(
     if let (Some(gate), Some(props)) = (gate, properties.as_object_mut()) {
         props.extend(gate.properties());
     }
+    // A creation is authorship; a dedup hit re-asserts the agent's own claim
+    // and is recorded as a corroboration (ownership spec P4).
+    let relationship = if was_created {
+        epigraph_db::AUTHORED_RELATIONSHIP
+    } else {
+        epigraph_db::CORROBORATED_RELATIONSHIP
+    };
     emit_verb_edge_best_effort(
         &mut *conn,
         claim.agent_id.as_uuid(),
         "agent",
         claim.id.as_uuid(),
         "claim",
-        "AUTHORED",
+        relationship,
         Some(properties),
         tool_name,
         edge_key,

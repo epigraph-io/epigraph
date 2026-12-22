@@ -758,13 +758,13 @@ async fn restore_126_tables(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("the 456 undo applies at head");
-    // 439 re-states 430's share, 413's publicize and 396's narrow, so its undo
+    // 455 re-states 430's share, 413's publicize and 396's narrow, so its undo
     // runs before theirs (its runbook's ORDER note).
-    let undo_439 = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/439-undo.sql"),
+    let undo_455 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/455-undo.sql"),
     )
-    .expect("439-undo.sql");
-    sqlx::raw_sql(&undo_439)
+    .expect("455-undo.sql");
+    sqlx::raw_sql(&undo_455)
         .execute(pool)
         .await
         .expect("the 455 undo applies next");
@@ -885,7 +885,7 @@ async fn rerunning_126_changes_nothing(pool: PgPool) {
         .into_iter()
         .filter(|(t, _)| !t.starts_with("harvester_"))
         .collect();
-    // `restore_126_tables` runs 439's and 430's undos, which change no policy, then
+    // `restore_126_tables` runs 455's and 430's undos, which change no policy, then
     // 426's, which drops the `experiments` and `experiment_results` policies,
     // then 421's, which drops `provenance_log`'s, and 420's, which drops
     // `claim_embeddings` with its policies; the rest of head's census holds.

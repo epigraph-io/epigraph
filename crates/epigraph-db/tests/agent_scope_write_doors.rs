@@ -637,7 +637,7 @@ fn team_of(w: &World, principal: Uuid) -> Uuid {
 /// its declared rows are granted in.
 fn subject(w: &World, door: Door) -> (Uuid, Vec<Uuid>, Uuid) {
     match door {
-        // 439: only a registered person passes these two acts, whom the
+        // 455: only a registered person passes these two acts, whom the
         // scopes never refuse.
         Door::Publicize | Door::Share => (w.human, vec![w.g, w.human_team], w.g),
         _ => (w.operated, vec![w.g], w.g),
@@ -716,7 +716,7 @@ async fn armed_each_class_refuses_an_agent_without_its_row_and_admits_it_with(po
     }
 }
 
-/// 439 (spec R1): a declared `share_publicize` scope admits no agent to
+/// 455 (spec R1): a declared `share_publicize` scope admits no agent to
 /// either act. Disarmed, armed without the row and armed with it, the agent
 /// is answered `refused_not_human` and nothing moves.
 #[sqlx::test(migrations = "../../migrations")]

@@ -428,22 +428,25 @@ async fn rule_hold(
     caches: &mut Caches,
 ) -> anyhow::Result<Option<Hold>> {
     match rule {
+        // Keyed on the ORIGIN author (the supersede chain root's), never on
+        // the successor's credit (ownership P3; `tables::origin_author_of`).
         Rule::Linked { operator } => {
-            let op = match caches.operator_of.get(&c.author) {
+            let author = c.origin_author;
+            let op = match caches.operator_of.get(&author) {
                 Some(v) => *v,
                 None => {
-                    let v = operator_of_author(conn, c.author).await?;
-                    caches.operator_of.insert(c.author, v);
+                    let v = operator_of_author(conn, author).await?;
+                    caches.operator_of.insert(author, v);
                     v
                 }
             };
             if op != Some(operator) {
                 return Ok(Some(Hold::AuthorNotLinked {
-                    author: c.author,
+                    author,
                     operator: op,
                 }));
             }
-            let p = cached_personal_group(conn, caches, c.author).await?;
+            let p = cached_personal_group(conn, caches, author).await?;
             if !owner_is_takeable(c.owner, p) {
                 return Ok(Some(Hold::OwnerNotEligible { owner: c.owner }));
             }
@@ -452,10 +455,10 @@ async fn rule_hold(
             if c.owner != SEED {
                 return Ok(Some(Hold::NotSeedOwned { owner: c.owner }));
             }
-            let p = cached_personal_group(conn, caches, c.author).await?;
+            let p = cached_personal_group(conn, caches, c.origin_author).await?;
             if p != Some(target) {
                 return Ok(Some(Hold::NotAuthorsGroup {
-                    author: c.author,
+                    author: c.origin_author,
                     personal: p,
                 }));
             }

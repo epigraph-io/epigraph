@@ -1520,3 +1520,124 @@ async fn workflows_move_a_seed_plans_report_and_leave_a_reporters_rows(pool: PgP
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ownership P3 (backlog 3d02368f): a successor is re-homed by its chain root's
+// author, never by its credit
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Since P3 a supersede successor is credited to its writer. Writer Y's
+/// restatement of author X's seed-owned claim is still X's claim restated: the
+/// seed re-own groups it under X, targets X's personal group with it and moves
+/// it there, as it did when the successor carried X's credit.
+///
+/// Red with `reown_seed::run_claims` grouping by `claims.agent_id` (the
+/// successor is planned under Y's group, then held NotAuthorsGroup), and red
+/// with `reown::rule_hold`'s `Rule::Seed` arm reading `claims.agent_id` (the
+/// successor is held: Y's personal group is not X's target). Either way it
+/// stays seed-owned instead of landing in X's group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seed_successor_goes_to_its_chain_roots_authors_group(pool: PgPool) {
+    let (operator, _) = fixture::seed_human_operator(&pool, "p3-seed-operator").await;
+    let (x, gx) = fixture::seed_agent_with_group(&pool, "p3-seed-author-x").await;
+    let (y, gy) = fixture::seed_agent_with_group(&pool, "p3-seed-writer-y").await;
+    let legacy = claim(&pool, x, SEED, "X's seed-owned claim").await;
+    let successor = fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        let (new, _) = epigraph_db::ClaimRepository::supersede_act_conn(
+            &mut tx,
+            None,
+            epigraph_core::ClaimId::from_uuid(legacy),
+            "Y's restatement of X's seed-owned claim",
+            epigraph_core::TruthValue::new(0.6).expect("truth"),
+            "seed eligibility pin",
+            epigraph_db::SupersedeActor::new(y, epigraph_db::SupersedeTool::SupersedeClaim),
+        )
+        .await
+        .expect("the act");
+        tx.commit().await.expect("commit");
+        (conn, new)
+    })
+    .await;
+    let (author, owner): (Uuid, Uuid) =
+        sqlx::query_as("SELECT agent_id, owner_group_id FROM claims WHERE id = $1")
+            .bind(successor)
+            .fetch_one(&pool)
+            .await
+            .expect("successor");
+    assert_eq!(
+        (author, owner),
+        (y, SEED),
+        "CALIBRATION: credited to the writer, owned by the seed group"
+    );
+
+    let dir = scratch_dir();
+    let op = operator.to_string();
+    let dry_manifest = dir.join("p3-seed-dry.jsonl");
+    let dry = run_op(
+        &pool,
+        &[
+            "reown-seed",
+            "claims",
+            "--operator",
+            &op,
+            "--manifest-out",
+            dry_manifest.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        dry.stdout.contains("ELIGIBLE-CLAIMS\t2\n"),
+        "both rows of X's lineage are eligible: {}",
+        dry.show()
+    );
+    assert!(
+        line_with(
+            &dry.stdout,
+            "TARGET\t",
+            &[
+                &format!("author={x}"),
+                &format!("group={gx}"),
+                "\t2 claim(s)"
+            ]
+        ),
+        "planned under X's own group: {}",
+        dry.show()
+    );
+    assert!(
+        !dry.stdout.contains(&format!("author={y}")),
+        "never planned under the writer: {}",
+        dry.show()
+    );
+
+    let manifest = dir.join("p3-seed.jsonl");
+    let r = run_op(
+        &pool,
+        &[
+            "reown-seed",
+            "claims",
+            "--operator",
+            &op,
+            "--manifest-out",
+            manifest.to_str().unwrap(),
+            "--apply",
+            "--confirm-count",
+            "2",
+            "--ruling",
+            RULING,
+            "--reason",
+            "re-home the seed group's claims",
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(tenancy(&pool, "claims", legacy).await, public(gx));
+    assert_eq!(
+        tenancy(&pool, "claims", successor).await,
+        public(gx),
+        "the successor lands in X's group, never Y's ({gy}): {}",
+        r.show()
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

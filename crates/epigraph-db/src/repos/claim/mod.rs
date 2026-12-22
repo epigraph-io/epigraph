@@ -484,9 +484,14 @@ pub struct MarkedDuplicateRow {
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// The duplicate's author.
     pub agent_id: Uuid,
-    /// The canonical's author, so a caller can tell a duplicate of another
-    /// owner from one of the canonical's own.
+    /// The canonical's author.
     pub canonical_agent_id: Uuid,
+    /// The duplicate's owning group (`claims.owner_group_id`).
+    pub owner_group_id: Uuid,
+    /// The canonical's owning group, so a caller can tell a duplicate of
+    /// another owner from one of the canonical's own (claims are owned by
+    /// their owner group, not their author).
+    pub canonical_owner_group_id: Uuid,
 }
 
 /// The deepest chain [`ClaimRepository::marked_duplicates_of`] follows.
@@ -515,6 +520,8 @@ struct MarkedDuplicateWalkRow {
     created_at: Option<chrono::DateTime<chrono::Utc>>,
     agent_id: Option<Uuid>,
     canonical_agent_id: Option<Uuid>,
+    owner_group_id: Option<Uuid>,
+    canonical_owner_group_id: Option<Uuid>,
 }
 
 /// Result row for [`ClaimRepository::search_by_embedding`].
@@ -1464,7 +1471,8 @@ impl DuplicateProvenance {
 
 /// Labels a supersession does NOT carry from the retired claim onto its
 /// replacement ([`ClaimRepository::supersede_act_conn`] carries every other
-/// one). `near-duplicate` is the novelty gate's flag on one submission (its
+/// one; the replacement takes the retired claim's labels and owner, never its
+/// author, which since ownership P3 is the writer). `near-duplicate` is the novelty gate's flag on one submission (its
 /// content was near another claim's); on the replacement, whose content is
 /// new, it would read as pointing at its own predecessor.
 pub const NON_CARRIED_LABELS: &[&str] = &["near-duplicate"];
@@ -1792,15 +1800,19 @@ async fn non_public_frozen_relationships(
 /// supersession, step lineage or not ([`migrate_superseded_edges`]), a dedup
 /// ([`repair_marked_duplicate`]) and a merge ([`migrate_consolidated_edges`]).
 ///
-/// An agent's `asserts` / `AUTHORED` edge records that THAT agent stated THAT
-/// content. Carried onto a successor (which `evolve_step` writes under the
-/// caller's `agent_id`), a canonical or a merged claim, it would record the
-/// agent asserting content it never saw, and strip the retired claim of the
-/// record of who stated it. Ruling R-133 generalised this from step lineages
+/// An agent's `asserts` / `AUTHORED` / `CORROBORATED` edge records that THAT
+/// agent stated (or re-asserted, `CORROBORATED`) THAT content. Carried onto a
+/// successor (which `evolve_step` writes under the caller's `agent_id`), a
+/// canonical or a merged claim, it would record the agent asserting content
+/// it never saw, and strip the retired claim of the record of who stated it. Ruling R-133 generalised this from step lineages
 /// (U047 sub-decision A) to every replacement (supersede SPEC §5.1, K1).
 /// Edges from other sources (a paper's `asserts`, a workflow's `AUTHORED`)
 /// keep the relationship's ordinary rule.
-pub(crate) const STEP_LINEAGE_AGENT_AUTHORSHIP_RELATIONSHIPS: &[&str] = &["asserts", "AUTHORED"];
+pub(crate) const STEP_LINEAGE_AGENT_AUTHORSHIP_RELATIONSHIPS: &[&str] = &[
+    "asserts",
+    crate::AUTHORED_RELATIONSHIP,
+    crate::CORROBORATED_RELATIONSHIP,
+];
 
 /// Every replacement ([`migrate_superseded_edges`],
 /// [`repair_marked_duplicate`], [`migrate_consolidated_edges`]) leaves an
@@ -4296,32 +4308,35 @@ impl ClaimRepository {
     /// incrementally attaching/refreshing a sub-object — e.g. the workflow
     /// promotion verdict — without clobbering hierarchy metadata like `level`.
     ///
+    /// Runs as `viewer`, on a CONNECTION and never the pool: hand it a
+    /// transaction stamped with that viewer, so the rules the database keys on
+    /// the writer apply (migration 166's role-holder rule reads the stamped
+    /// principal; backlog d7368e01). The statement also splices
+    /// `{WRITABLE:c}`, so `false` means no row matched: no such claim, or one
+    /// whose owner group the viewer does not write.
+    ///
     /// # Errors
-    /// Returns `DbError::NotFound` if no claim has `claim_id`;
-    /// `DbError::QueryFailed` on other database errors.
-    #[instrument(skip(pool, patch))]
+    /// Returns `DbError::QueryFailed` on database errors, and
+    /// `DbError::RoleHolderRequired` when the role-holder rule refuses.
+    #[instrument(skip(conn, viewer, patch))]
     pub async fn merge_properties(
-        pool: &PgPool,
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
         claim_id: ClaimId,
         patch: &serde_json::Value,
-    ) -> Result<(), DbError> {
-        let id: Uuid = claim_id.into();
-        let result = sqlx::query(
-            "UPDATE claims SET properties = COALESCE(properties, '{}'::jsonb) || $2, \
-             updated_at = NOW() WHERE id = $1",
-        )
-        .bind(id)
-        .bind(patch)
-        .execute(pool)
-        .await?;
-
-        if result.rows_affected() == 0 {
-            return Err(DbError::NotFound {
-                entity: "Claim".to_string(),
-                id,
-            });
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice_write(
+            "UPDATE claims AS c \
+                SET properties = COALESCE(c.properties, '{}'::jsonb) || $2, updated_at = NOW() \
+              WHERE c.id = $1 /* {WRITABLE:c} */",
+            3,
+        );
+        let mut q = sqlx::query(&sql).bind(Uuid::from(claim_id)).bind(patch);
+        // Conditional: a `Bypass` viewer renders `" "` and has no `$3`.
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
         }
-        Ok(())
+        Ok(q.execute(&mut *conn).await?.rows_affected() > 0)
     }
 
     /// Create a new claim within an existing transaction (LEGACY — implicit content-hash dedup)

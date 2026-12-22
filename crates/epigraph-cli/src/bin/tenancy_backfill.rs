@@ -292,6 +292,22 @@ fn author_filter(mode: LegacyOwner, agent_expr: &str) -> String {
     }
 }
 
+/// The author the claims arm classifies the claim aliased `alias` by: the
+/// ORIGIN author of its supersede chain
+/// (`epigraph_cli::operator::tables::origin_author_sql`), never a successor's
+/// credit. A supersede successor is credited to the agent that wrote it (a
+/// custodial one to the custodian, a registered human operator), but it
+/// restates its predecessor's claim, so it is selected, counted and stamped
+/// as that claim is: platform corpus stays corpus, and an `operator` run
+/// stamps it to the group its predecessor goes to. A claim that supersedes
+/// nothing is its own origin; the CASE spares those rows the chain walk.
+fn claim_author_sql(alias: &str) -> String {
+    format!(
+        "(CASE WHEN {alias}.supersedes IS NULL THEN {alias}.agent_id ELSE {} END)",
+        epigraph_cli::operator::tables::origin_author_sql(&format!("{alias}.id"))
+    )
+}
+
 /// The owner a batch stamps for `mode` on an `{agent}` expression (NULL: leave
 /// the row as it is). Under `platform`: a live-linked author's operator group,
 /// or, for a registered human operator, its own personal group.
@@ -923,7 +939,7 @@ async fn backfill_claims(
               ORDER BY c.id
               LIMIT $3
               FOR UPDATE SKIP LOCKED",
-                author_filter(mode, "c.agent_id")
+                author_filter(mode, &claim_author_sql("c"))
             ))
             .bind(WORLD)
             .bind(cursor)
@@ -1012,11 +1028,12 @@ async fn backfill_claims(
 }
 
 /// The claims arm's per-batch UPDATE: `$1` the batch's claim ids, `$2` the
-/// world group. The owner is resolved once per distinct author of the batch.
+/// world group. The owner is resolved once per distinct ORIGIN author of the
+/// batch ([`claim_author_sql`]).
 fn claims_batch_update_sql(mode: LegacyOwner) -> String {
     format!(
         "WITH batch AS MATERIALIZED (
-            SELECT c.id, c.agent_id FROM claims c
+            SELECT c.id, {author} AS agent_id FROM claims c
              WHERE c.id = ANY($1) AND c.owner_group_id = $2),
          map AS MATERIALIZED (
             SELECT a.agent_id, {gid} AS gid
@@ -1026,6 +1043,7 @@ fn claims_batch_update_sql(mode: LegacyOwner) -> String {
            FROM batch b JOIN map m ON m.agent_id = b.agent_id
           WHERE c.id = b.id
             AND m.gid IS NOT NULL",
+        author = claim_author_sql("c"),
         gid = owner_sql(mode, "a.agent_id")
     )
 }
@@ -2206,24 +2224,26 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_workflow_lock_readable", 237),
     ("epigraph_workflow_record_outcome", 237),
     // 237, the audited admin deprecation of a `workflows` row the admin does
-    // not write (the workflow authority gate's admin arm). Fails CLOSED under
+    // not write (no request path calls it, ruling 99bf36ee). Fails CLOSED under
     // a non-member owner: its UPDATE is row-security filtered, so the
     // deprecation is refused as unchanged-but-live, and its audit INSERT is
     // refused by `security_events_append`. The owner is load-bearing.
     ("epigraph_admin_deprecate_workflow_row", 237),
-    // 364, `delete_step`'s retirement of a plan's `executes` membership edge
+    // 364 (re-bodied by 435: an ADMIN of the plan's owner group),
+    // `delete_step`'s retirement of a plan's `executes` membership edge
     // (backlog 99f6dd92). Fails CLOSED under a non-member owner: its UPDATE is
-    // row-security filtered to the edges the caller's own group owns, so a
-    // writer of the plan's owner group is refused (WFO05, loud) on every
-    // edge another writer's group owns (a plan the shared system agent
-    // ingested). The owner is load-bearing.
+    // row-security filtered to the edges the caller's own group owns, so an
+    // admin of the plan's owner group is refused (WFO05, loud) on every edge
+    // another writer's group owns (a plan the shared system agent ingested).
+    // The owner is load-bearing.
     ("epigraph_retire_plan_members", 364),
-    // 414, `add_step`'s write of a public plan's `executes` edge when the
-    // caller does not write the plan's group (operator ruling 2026-12-06,
-    // option 1). Fails CLOSED under a non-member owner: its INSERT of an edge
-    // owned by the plan's group is refused by `edges_tenancy`'s WITH CHECK
-    // for exactly the callers it exists for, and its audit row is attributed
-    // to the principal (admitted either way). The owner is load-bearing.
+    // 414 (re-bodied by 435: a writer of the plan's owner group, or the
+    // audited `claims:admin` arm), `add_step`'s write of a public plan's
+    // `executes` edge owned by the plan's group. Fails CLOSED under a
+    // non-member owner: its INSERT of an edge owned by the plan's group is
+    // refused by `edges_tenancy`'s WITH CHECK for exactly the callers it
+    // exists for, and its audit row is attributed to the principal (admitted
+    // either way). The owner is load-bearing.
     ("epigraph_add_plan_member", 414),
     // 268 (backlog bedd59b7 / 24a9f4fa), the content-free, paged prompt-history
     // read behind 161's gate, for the GET /api/v1/agents/:id/prompt-history
@@ -2652,9 +2672,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // SHARED successor it attaches: under a non-member owner it sees no
     // snapshot and writes no flag (quiet, audit only: the successor is
     // attached either way). `epigraph_role_agent_write_check` (the
-    // statement trigger on every app-writable table, and the claims author
-    // arm) calls the maintenance-only check: under a non-member owner it is
-    // denied EXECUTE and every armed application write fails 42501 (loud).
+    // statement trigger on every app-writable table; 434 dropped its claims
+    // row trigger) calls the maintenance-only check: under a non-member owner
+    // it is denied EXECUTE and every armed application write fails 42501
+    // (loud).
     // `epigraph_agent_is_retired` calls `epigraph_human_of`, whose EXECUTE is
     // the maintenance role's: under a non-member owner every armed claim
     // update, delete or restatement that reaches it fails 42501 (loud).
@@ -3250,6 +3271,27 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // CLIs' `tables::RunsFollow` check would notice.
     ("epigraph_claim_experiments_follow", 426),
     ("epigraph_experiment_results_follow", 426),
+    // 431 (backlog 2e2c3ec3), the team-scoped authority read and its reader
+    // registry. The read is the control: under a non-member owner its reads of
+    // the FORCEd `operator_links` and membership tables are filtered, so a
+    // linked reader would be admitted (fail OPEN on the reader arm) and every
+    // member would answer `none` (fail CLOSED on the answer); its
+    // `team_authority.` audit INSERT is refused by 431's restrictive policy, so
+    // in practice every call fails loudly.
+    ("epigraph_team_authority", 431),
+    // The insert guard reads `operator_links` the same way: under a non-member
+    // owner a linked agent would be registered (fail OPEN at write; the read
+    // re-checks it).
+    ("epigraph_team_authority_readers_guard_insert", 431),
+    ("epigraph_team_authority_readers_guard_update", 431),
+    // Reads nothing; registered so the re-own ratchet sees every 431 definer.
+    ("epigraph_team_authority_readers_refuse_delete", 431),
+    // Its `platform.` INSERT is refused under a non-member owner (123's
+    // policy): every registration and revoke fails CLOSED (loud).
+    ("epigraph_team_authority_readers_audit", 431),
+    // The two maintenance definers meet the table's grants and the audit.
+    ("epigraph_register_team_authority_reader", 431),
+    ("epigraph_revoke_team_authority_reader", 431),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4576,9 +4618,9 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_workflow_record_outcome(uuid, boolean, double precision)",
         true,
     ),
-    // 237: the MCP `deprecate_workflow` admin arm calls it on the request
-    // DSN; without the grant every admin deprecation of a row the admin
-    // does not write is 42501.
+    // 237: no request path calls it since ruling 99bf36ee took the admin arm
+    // from workflow retirements; the grant stays listed while the definer
+    // exists.
     (
         "epigraph_admin_deprecate_workflow_row",
         "public.epigraph_admin_deprecate_workflow_row(uuid, uuid, uuid, jsonb)",
@@ -5065,6 +5107,24 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_provenance_record_tenancy(text, uuid)",
         false,
     ),
+    // 431: the team-scoped authority read is the request DSN's (the route
+    // calls it on the caller's stamped connection); registering and revoking
+    // a reader are maintenance acts.
+    (
+        "epigraph_team_authority",
+        "public.epigraph_team_authority(uuid, uuid)",
+        true,
+    ),
+    (
+        "epigraph_register_team_authority_reader",
+        "public.epigraph_register_team_authority_reader(uuid, text)",
+        false,
+    ),
+    (
+        "epigraph_revoke_team_authority_reader",
+        "public.epigraph_revoke_team_authority_reader(uuid, text)",
+        false,
+    ),
 ];
 
 /// The EXECUTE grants to `epigraph_app` of the definers in
@@ -5189,8 +5249,9 @@ async fn residual(pool: &PgPool, table: &str) -> anyhow::Result<i64> {
 ///
 /// * `None` / `operator`: every world-owned row ([`residual`], the strict
 ///   check).
-/// * `platform`: a world-owned claim counts only if its author holds a LIVE
-///   link to a registered human; a world-owned derived row only
+/// * `platform`: a world-owned claim counts only if its origin author
+///   ([`claim_author_sql`]) holds a LIVE link to a registered human or is
+///   one; a world-owned derived row only
 ///   if its claim is no longer world-owned (it should have followed); an
 ///   agent-keyed row only if its agent is live-linked. The rest is the platform
 ///   corpus, by decision.
@@ -5203,7 +5264,7 @@ async fn residual_for(
         return residual(pool, table).await;
     }
     let extra = match table {
-        "claims" => author_filter(LegacyOwner::Platform, "t.agent_id"),
+        "claims" => author_filter(LegacyOwner::Platform, &claim_author_sql("t")),
         "recall_events" => author_filter(LegacyOwner::Platform, "t.agent_id"),
         t if t == "evidence" || CLAIM_DERIVED.contains(&t) => {
             "EXISTS (SELECT 1 FROM claims c WHERE c.id = t.claim_id AND c.owner_group_id <> $1)"
@@ -5847,7 +5908,7 @@ mod definer_register_tests {
         // shape); EXECUTE is revoked from PUBLIC and the application role.
         "epigraph_operator_team_claim_guard",
         "epigraph_operator_team_bba_guard",
-        // 439: what may not go along with a share or publicize, and who would
+        // 455: what may not go along with a share or publicize, and who would
         // lose the claim to a share. Both run as the maintenance owner of the
         // act that calls them (share and publicize, both registered above);
         // no other role holds EXECUTE.
@@ -7020,6 +7081,11 @@ mod definer_register_tests {
         "epigraph_experiment_result_inherit_tenancy",
         "epigraph_claim_experiments_follow",
         "epigraph_experiment_results_follow",
+        // 431: the reader registry's guards and audit.
+        "epigraph_team_authority_readers_guard_insert",
+        "epigraph_team_authority_readers_guard_update",
+        "epigraph_team_authority_readers_refuse_delete",
+        "epigraph_team_authority_readers_audit",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

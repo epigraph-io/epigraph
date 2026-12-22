@@ -1152,6 +1152,7 @@ async fn rare_scope_viewer_fills_its_scored_hierarchical_workflow_page(pool: PgP
         &vec_angle(0.0),
         0.0,
         LIMIT,
+        None,
     )
     .await
     .expect("search_hierarchical_by_embedding_scored");
@@ -1234,6 +1235,7 @@ async fn hierarchical_embedding_search_stays_exact_and_fills_a_rare_scope_page(p
             0.0,
             LIMIT,
             resolve_to_latest,
+            None,
         )
         .await
         .expect("find_hierarchical_by_embedding");

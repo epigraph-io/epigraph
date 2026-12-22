@@ -71,6 +71,7 @@ pub async fn frozen_plan(
         truth_value: row.truth_value,
         retired: row.retired_at.is_some(),
         submitter,
+        owner_group_id: row.owner_group_id,
         edges: read.edges.into_iter().map(executes_edge).collect(),
         chain_order: read.chain_order,
     })))

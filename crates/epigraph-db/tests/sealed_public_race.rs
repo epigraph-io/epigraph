@@ -126,7 +126,7 @@ async fn migrate(pool: &PgPool, migrator: &Migrator) {
 }
 
 /// A team group with an active key epoch 0 and an author writing in it, a
-/// registered person (only one publicizes, 439): `(author, group)`.
+/// registered person (only one publicizes, 455): `(author, group)`.
 async fn seal_group(pool: &PgPool) -> (Uuid, Uuid) {
     let (author, _) = viewer_fixture::seed_human_operator(pool, "seal-race").await;
     let group: Uuid = sqlx::query_scalar(

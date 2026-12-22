@@ -68,6 +68,7 @@ impl ClaimRepository {
                 SELECT w.canonical, c.id, c.content,
                        COALESCE(c.labels, ARRAY[]::text[]) AS labels, c.created_at,
                        c.agent_id, k.agent_id AS canonical_agent_id,
+                       c.owner_group_id, k.owner_group_id AS canonical_owner_group_id,
                        w.depth > $4 AS beyond
                   FROM walk w
                   JOIN claims c ON c.id = w.dup
@@ -78,7 +79,7 @@ impl ClaimRepository {
             ),
             kept AS (
                 SELECT DISTINCT canonical, id, content, labels, created_at,
-                       agent_id, canonical_agent_id
+                       agent_id, canonical_agent_id, owner_group_id, canonical_owner_group_id
                   FROM hits
                  WHERE NOT beyond
                  ORDER BY canonical, id
@@ -86,7 +87,8 @@ impl ClaimRepository {
             )
             SELECT EXISTS (SELECT 1 FROM hits WHERE beyond) AS chain_truncated,
                    kept.canonical, kept.id, kept.content, kept.labels, kept.created_at,
-                   kept.agent_id, kept.canonical_agent_id
+                   kept.agent_id, kept.canonical_agent_id,
+                   kept.owner_group_id, kept.canonical_owner_group_id
               FROM (SELECT 1) AS one
               LEFT JOIN kept ON true
              ORDER BY kept.canonical, kept.id
@@ -115,6 +117,8 @@ impl ClaimRepository {
                     created_at: r.created_at?,
                     agent_id: r.agent_id?,
                     canonical_agent_id: r.canonical_agent_id?,
+                    owner_group_id: r.owner_group_id?,
+                    canonical_owner_group_id: r.canonical_owner_group_id?,
                 })
             })
             .collect();

@@ -74,7 +74,7 @@ async fn stamp(conn: &mut PgConnection, pool: &PgPool, agent: Uuid) {
 // 1. Share: the owner group's writers control it
 // ===========================================================================
 
-/// A registered person (439: nobody else shares), its personal (home) group,
+/// A registered person (455: nobody else shares), its personal (home) group,
 /// and its OWN membership of that group
 /// at `role` (production gives the creator `admin`; a `writer` or `reader`
 /// row is the shape whose authority the share arm decides).
@@ -356,8 +356,9 @@ async fn edge_owner(pool: &PgPool, edge: Uuid) -> (Uuid, Option<Uuid>) {
 }
 
 /// The red case. S holds an attested signing row and signs a legacy edge,
-/// and it is CREDITED with one claim (raw INSERT: the stdio supersede shape
-/// that credits the server's write identity is not on main yet). No other
+/// and it is CREDITED with one claim (a raw INSERT standing in for the stdio
+/// supersede, which since ownership P3 credits the server's write identity;
+/// MCP `require_owner_or_admin_transport.rs` drives the real act). No other
 /// arm names S: its display name is not the API signer's, its claim is
 /// unsigned (so it signed no claim another agent wrote), and its edges carry
 /// no recorded writer. Before 430 arm (d) skipped S because it had authored a

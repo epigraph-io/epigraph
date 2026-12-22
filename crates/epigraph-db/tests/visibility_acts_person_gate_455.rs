@@ -1,4 +1,4 @@
-//! Migration 439 (share-with-team P1, `docs/tenancy/share-with-team.md`
+//! Migration 455 (share-with-team P1, `docs/tenancy/share-with-team.md`
 //! rulings R1 and R2): who may share or publicize an existing claim, and
 //! which claims neither act moves.
 //!
@@ -9,13 +9,13 @@
 //! * a sealed version, sealed evidence that would move and a sealed edge each
 //!   refuse both acts, and pinned sealed evidence, which stays behind, does
 //!   not; a rejected proposal is refused by both, an unreviewed one by
-//!   publicize only;
+//!   publicize only; `narrow_claims` refuses the same sealed rows;
 //! * share refuses while a live reader of the home group does not read the
 //!   team, the caller's own operated agents aside;
 //! * a registered person who still carries an operator link shares from the
 //!   operator's group only what they wrote, and cannot narrow a claim out of
 //!   their own personal group;
-//! * 439 refuses (55000) over a foreign body, and `docs/runbooks/439-undo.sql`
+//! * 455 refuses (55000) over a foreign body, and `docs/runbooks/455-undo.sql`
 //!   returns the catalog below it, twice.
 
 #[path = "viewer_fixture.rs"]
@@ -242,38 +242,7 @@ async fn sealed_versions_evidence_and_edges_hold_their_claim(pool: PgPool) {
         for owner in [p.home, p.team] {
             let c =
                 fixture::seed_group_claim(&pool, p.agent, owner, &format!("{what} {owner}")).await;
-            match what {
-                "version" => {
-                    exec(
-                        &pool,
-                        "WITH v AS (INSERT INTO claim_versions (claim_id, version_number, content, \
-                             truth_value, owner_group_id, visibility) \
-                             VALUES ($1, 1, '', 0.5, $2, 'group') RETURNING id) \
-                         INSERT INTO claim_version_encryption (claim_version_id, claim_id, \
-                             group_id, epoch, encrypted_content) \
-                         SELECT v.id, $1, $2, 0, 'ct' FROM v",
-                        &[c, owner],
-                    )
-                    .await;
-                }
-                "evidence" => seal_evidence(&pool, c, owner).await,
-                _ => {
-                    let other =
-                        fixture::seed_group_claim(&pool, p.agent, owner, &format!("far {owner}"))
-                            .await;
-                    exec(
-                        &pool,
-                        "WITH e AS (INSERT INTO edges (source_id, source_type, target_id, \
-                             target_type, relationship) \
-                             VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id) \
-                         INSERT INTO edge_encryption (edge_id, group_id, epoch, \
-                             privacy_tier, encrypted_properties) \
-                         SELECT e.id, $3, 0, 'fully_private', 'ct' FROM e",
-                        &[c, other, owner],
-                    )
-                    .await;
-                }
-            }
+            seal(&pool, p.agent, c, owner, what).await;
             let got = if owner == p.home {
                 share(&pool, p.agent, c, p.team).await
             } else {
@@ -283,6 +252,65 @@ async fn sealed_versions_evidence_and_edges_hold_their_claim(pool: PgPool) {
             assert_eq!(tenancy(&pool, c).await, ("group".into(), owner), "{what}");
         }
     }
+}
+
+/// Seal one row of `claim` for `owner`: a saved version, its evidence or an
+/// edge on it.
+async fn seal(pool: &PgPool, author: Uuid, claim: Uuid, owner: Uuid, what: &str) {
+    match what {
+        "version" => {
+            exec(
+                pool,
+                "WITH v AS (INSERT INTO claim_versions (claim_id, version_number, content, \
+                     truth_value, owner_group_id, visibility) \
+                     VALUES ($1, 1, '', 0.5, $2, 'group') RETURNING id) \
+                 INSERT INTO claim_version_encryption (claim_version_id, claim_id, \
+                     group_id, epoch, encrypted_content) \
+                 SELECT v.id, $1, $2, 0, 'ct' FROM v",
+                &[claim, owner],
+            )
+            .await;
+        }
+        "evidence" => seal_evidence(pool, claim, owner).await,
+        _ => {
+            let far = format!("far from {claim}");
+            let other = fixture::seed_group_claim(pool, author, owner, &far).await;
+            exec(
+                pool,
+                "WITH e AS (INSERT INTO edges (source_id, source_type, target_id, \
+                     target_type, relationship) \
+                     VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id) \
+                 INSERT INTO edge_encryption (edge_id, group_id, epoch, \
+                     privacy_tier, encrypted_properties) \
+                 SELECT e.id, $3, 0, 'fully_private', 'ct' FROM e",
+                &[claim, other, owner],
+            )
+            .await;
+        }
+    }
+}
+
+/// `narrow_claims` refuses what share refuses: a row sealed for the team
+/// after the share keeps its claim there, under its own name.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_sealed_for_the_team_holds_the_undo_of_the_share(pool: PgPool) {
+    let p = person(&pool, "sealed-undo").await;
+    for (what, want) in [
+        ("version", "refused_sealed_version"),
+        ("evidence", "refused_sealed_evidence"),
+        ("edge", "refused_sealed_edge"),
+    ] {
+        let c = p
+            .draft(&pool, &format!("{what} sealed after the share"))
+            .await;
+        assert_eq!(share(&pool, p.agent, c, p.team).await, "shared", "{what}");
+        seal(&pool, p.agent, c, p.team, what).await;
+        assert_eq!(narrow_private(&pool, p.agent, c).await, want);
+        assert_eq!(tenancy(&pool, c).await, ("group".into(), p.team), "{what}");
+    }
+    let c = p.draft(&pool, "nothing sealed").await;
+    assert_eq!(share(&pool, p.agent, c, p.team).await, "shared");
+    assert_eq!(narrow_private(&pool, p.agent, c).await, "narrowed");
 }
 
 async fn seal_evidence(pool: &PgPool, claim: Uuid, owner: Uuid) {
@@ -525,17 +553,17 @@ async fn forge(pool: &PgPool, signature: &str) {
 
 fn undo() -> String {
     std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/439-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/455-undo.sql"),
     )
-    .expect("439-undo.sql")
+    .expect("455-undo.sql")
 }
 
 #[sqlx::test(migrations = false)]
-async fn the_439_undo_returns_the_functions_below_439(pool: PgPool) {
-    migrate(&pool, 438).await.expect("migrate below 439");
+async fn the_455_undo_returns_the_functions_below_455(pool: PgPool) {
+    migrate(&pool, 454).await.expect("migrate below 455");
     let before = functions(&pool).await;
-    migrate(&pool, 439).await.expect("migrate through 439");
-    assert_ne!(functions(&pool).await, before, "CALIBRATION: 439 re-bodied");
+    migrate(&pool, 455).await.expect("migrate through 455");
+    assert_ne!(functions(&pool).await, before, "CALIBRATION: 455 re-bodied");
     for run in ["first", "second"] {
         sqlx::raw_sql(&undo())
             .execute(&pool)
@@ -547,7 +575,7 @@ async fn the_439_undo_returns_the_functions_below_439(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn migration_and_undo_refuse_over_a_foreign_body(pool: PgPool) {
-    migrate(&pool, 438).await.expect("migrate below 439");
+    migrate(&pool, 454).await.expect("migrate below 455");
     for signature in [SHARE, PUBLICIZE, NARROW] {
         let original: String = sqlx::query_scalar("SELECT pg_get_functiondef($1::regprocedure)")
             .bind(signature)
@@ -556,7 +584,7 @@ async fn migration_and_undo_refuse_over_a_foreign_body(pool: PgPool) {
             .expect("definition");
         forge(&pool, signature).await;
         let before = functions(&pool).await;
-        let err = migrate(&pool, 439).await.expect_err("439 refuses");
+        let err = migrate(&pool, 455).await.expect_err("455 refuses");
         assert!(
             format!("{err:?}").contains("nothing was changed"),
             "{err:?}"
@@ -589,7 +617,7 @@ async fn migration_and_undo_refuse_over_a_foreign_body(pool: PgPool) {
             .await
             .expect("restore the original");
     }
-    migrate(&pool, 439)
+    migrate(&pool, 455)
         .await
-        .expect("439 applies over the originals");
+        .expect("455 applies over the originals");
 }

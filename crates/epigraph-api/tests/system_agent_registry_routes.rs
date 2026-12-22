@@ -346,6 +346,26 @@ async fn agents_with_key(pool: &PgPool, key: &[u8; 32]) -> i64 {
         .expect("agents by key")
 }
 
+/// A PUBLIC claim authored by `agent` and OWNED by `group`.
+async fn public_claim_owned_by(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let hash: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, $2, $3, 0.8, $4, true, 'public', $5)",
+    )
+    .bind(id)
+    .bind(content)
+    .bind(&hash)
+    .bind(agent)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
 fn name_key(name: &str) -> [u8; 32] {
     epigraph_crypto::did_key::did_key_for_author(None, name).1
 }
@@ -368,7 +388,7 @@ async fn provenance_refuses_an_author_naming_the_system_identity(pool: PgPool) {
             .await
             .expect("the unarmed fallback creates S")
     };
-    let (owner, _) = seed_agent_with_group(&pool, "claim-owner").await;
+    let (owner, owner_group) = seed_agent_with_group(&pool, "claim-owner").await;
     let ada = serde_json::json!({ "name": "Ada Lovelace", "position": 0 });
 
     for phase in ["(0) unregistered", "(a) registered", "(b) rotated"] {
@@ -385,9 +405,13 @@ async fn provenance_refuses_an_author_naming_the_system_identity(pool: PgPool) {
             "(a)" => assert!(register_system_agent(&pool, s).await),
             _ => rotate(&pool, s).await,
         }
-        let claim = viewer_fixture::seed_public_claim(
+        // Owned by the owner's own group: the route admits a writer of the
+        // claim's owning group (ownership P1), so the (iii) control reaches
+        // the third-party check instead of stopping at the control gate.
+        let claim = public_claim_owned_by(
             &pool,
             owner,
+            owner_group,
             &format!("provenance target {phase} {}", Uuid::new_v4()),
         )
         .await;
@@ -426,8 +450,8 @@ async fn provenance_refuses_an_author_naming_the_system_identity(pool: PgPool) {
         );
 
         // CONTROL: a real ORCID derives from the ORCID, so the system-identity
-        // guard passes; the author is then a third party the filer does not
-        // speak for, which the authorship check refuses (403, not this 400).
+        // guard passes; the author is then a third party the caller does not
+        // speak for, which the credit check refuses (403, not this 400).
         let (status, body) = provenance(
             &pool,
             owner,

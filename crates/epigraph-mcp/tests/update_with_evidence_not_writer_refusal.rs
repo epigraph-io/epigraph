@@ -19,8 +19,11 @@
 //!   `data.error = "not_writer"`, `data.rule` names the rule, the owning group
 //!   is not disclosed, nothing written (no evidence, no BBA, truth unmoved);
 //! * over HTTP, the claim's own AUTHOR, only a reader of the owning group, with
-//!   labels (so the ownership gate admits it and the database decides): the
-//!   same refusal, labels unchanged;
+//!   labels: the label merge's claim control gate refuses first (control is
+//!   the owner group's, and authorship alone grants nothing), with the gate's
+//!   coded refusal (`not_owner` / `not_claim_writer`), the group undisclosed
+//!   and nothing written (labels unchanged); the same author with NO labels
+//!   skips that gate and reaches the database's `not_writer` mapping;
 //! * on stdio, the server's agent as a group reader: the same refusal;
 //! * calibration: the same call by a WRITER of the group lands, so the refusal
 //!   is the caller's role in the owning group and not the claim's shape;
@@ -216,10 +219,30 @@ async fn http_group_reader_without_labels_is_a_named_refusal(pool: PgPool) {
     assert_eq!(state_of(&pool, claim).await, before, "nothing written");
 }
 
-/// The claim's own author, only a READER of the owning group, with labels: the
-/// ownership gate admits the author, so only the database refuses.
+/// The claim control gate's coded refusal (`not_owner` / `not_claim_writer`):
+/// `INVALID_REQUEST`, the claim named, nothing written, the group undisclosed.
+fn assert_gate_refusal(e: &rmcp::ErrorData, claim: Uuid, group: Uuid, arm: &str) {
+    assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{arm}: {e:?}");
+    assert!(
+        e.message.contains(&claim.to_string()) && e.message.contains("nothing was written"),
+        "{arm}: the message names the claim and says nothing was written: {e:?}"
+    );
+    let data = e.data.clone().expect("the refusal carries data");
+    assert_eq!(data["error"], "not_owner", "{arm}: {data}");
+    assert_eq!(data["rule"], "not_claim_writer", "{arm}: {data}");
+    assert_eq!(data["claim_id"], claim.to_string(), "{arm}: {data}");
+    assert_eq!(data["retryable"], false, "{arm}: {data}");
+    assert!(
+        !e.message.contains(&group.to_string()) && !data.to_string().contains(&group.to_string()),
+        "{arm}: the owning group's id appears nowhere in the refusal: {e:?}"
+    );
+}
+
+/// The claim's own author, only a READER of the owning group, with labels:
+/// control is the owner group's, so the label merge's gate refuses the author
+/// before the database is asked, with its coded refusal and nothing written.
 #[sqlx::test(migrations = "../../migrations")]
-async fn http_author_demoted_to_reader_with_labels_is_a_named_refusal(pool: PgPool) {
+async fn http_author_demoted_to_reader_with_labels_is_refused_by_the_gate(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
     let (_owner, group) = shared_group(&pool, "uwe-nw-group-admin").await;
     let (caller, token, _) = seed_caller(&pool, &["claims:write"]).await;
@@ -235,8 +258,27 @@ async fn http_author_demoted_to_reader_with_labels_is_a_named_refusal(pool: PgPo
         Some(&token),
     )
     .await
-    .expect_err("the author's stamp cannot write the group");
-    assert_named_refusal(&e, claim, group, "http author, reader");
+    .expect_err("authorship alone grants no label control");
+    assert_gate_refusal(&e, claim, group, "http author, reader");
+    assert_eq!(state_of(&pool, claim).await, before, "nothing written");
+}
+
+/// The same demoted author with NO labels skips the label gate, so the
+/// database decides and its refusal keeps the named `not_writer` shape.
+#[sqlx::test(migrations = "../../migrations")]
+async fn http_author_demoted_to_reader_without_labels_is_a_named_refusal(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let (_owner, group) = shared_group(&pool, "uwe-nw-group-admin-nolabel").await;
+    let (caller, token, _) = seed_caller(&pool, &["claims:write"]).await;
+    add_member(&pool, group, caller, "reader").await;
+    let claim = group_claim(&pool, caller, group).await;
+    let caller_viewer = viewer(&pool, caller).await;
+    let before = state_of(&pool, claim).await;
+
+    let e = update_with_evidence(&server, &caller_viewer, params(claim, &[]), Some(&token))
+        .await
+        .expect_err("the author's stamp cannot write the group");
+    assert_named_refusal(&e, claim, group, "http author, reader, no labels");
     assert_eq!(state_of(&pool, claim).await, before, "nothing written");
 }
 

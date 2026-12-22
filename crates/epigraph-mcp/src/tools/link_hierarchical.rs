@@ -41,9 +41,10 @@
 //!   group (migration 413; operator ruling 2026-12-06, option 1), so the
 //!   caller must write that group too (refused by name otherwise, nothing
 //!   written); `owned_by_caller` is then true and a writer of that group may
-//!   patch or retract it, except a PUBLIC plan's `executes` edge, which the
-//!   generic edge tools refuse to everyone (`WEX01`; `delete_step` changes a
-//!   public plan's membership); the field is read from the row, so a re-run
+//!   patch or retract it, except an `executes` edge: the generic edge tools
+//!   refuse a PUBLIC plan's to everyone (`WEX01`; `delete_step` changes a
+//!   public plan's membership) and any other to all but a live admin of the
+//!   workflow's owner group (`WEX02`); the field is read from the row, so a re-run
 //!   that returns an edge written before 413 (still world-owned) reports
 //!   false,
 //! - `asserts` credits its source agent with the claim, so only that agent or
@@ -444,6 +445,7 @@ pub async fn do_link_hierarchical(
             viewer,
             workflow_id,
             "link_hierarchical",
+            epigraph_db::Control::Writer,
             &not_found,
         )
         .await?;
@@ -509,11 +511,14 @@ pub async fn do_link_hierarchical(
 
         // The target must already be THIS plan's step: a claim whose step
         // lineage a generation of this lineage executes (the repair of a
-        // dropped edge; retracted edges count), or one written by the caller
-        // or by the workflow's submitter. Otherwise any workflow owner could
-        // adopt another agent's public claim as a step, and every gate that
-        // takes authority over "the workflows executing this step"
-        // (`evolve_step`, a step-claim `invokes`) would then answer to them.
+        // dropped edge; retracted edges count), or a claim of a group the
+        // caller WRITES (ownership P1: control is the owner group, never
+        // authorship, so a teammate's step in the team's group is adopted and
+        // the caller's own claim in a group it no longer writes is not).
+        // Otherwise any workflow owner could adopt another team's public
+        // claim as a step, and every gate that takes authority over "the
+        // workflows executing this step" (`evolve_step`, a step-claim
+        // `invokes`) would then answer to them.
         let lineage_name = names.first().cloned().unwrap_or_default();
         let executing =
             epigraph_db::WorkflowRepository::workflows_executing_step_lineage(&mut tx, target_id)
@@ -525,24 +530,33 @@ pub async fn do_link_hierarchical(
                 .map_err(internal_error)?;
         let in_lineage = executing_names.contains(&lineage_name);
         if !in_lineage {
-            let author =
-                ClaimRepository::get_by_id(&mut *tx, viewer, ClaimId::from_uuid(target_id))
-                    .await
-                    .map_err(internal_error)?
-                    .map(|c| c.agent_id.as_uuid());
-            let submitter = epigraph_db::WorkflowRepository::submitter_of(&mut *tx, source_id)
+            let step_group = ClaimRepository::tenancy_of_conn(&mut tx, viewer, &[target_id])
                 .await
-                .map_err(internal_error)?;
-            let own = author.is_some_and(|a| a == actor.agent_id() || Some(a) == submitter);
-            if !own {
+                .map_err(internal_error)?
+                .into_iter()
+                .next()
+                .map(|(_, _, owner)| owner);
+            let held = match step_group {
+                Some(group) => epigraph_db::GroupMembershipRepository::owner_group_control_conn(
+                    &mut tx,
+                    actor.agent_id(),
+                    group,
+                    epigraph_db::ControlVerb::Content,
+                )
+                .await
+                .map_err(internal_error)?,
+                None => None,
+            };
+            if !epigraph_db::Control::Writer.admits(held) {
                 return Err(invalid_params(format!(
-                    "refused: claim {target_id} is not a step of this workflow's lineage, and \
-                     neither the caller nor the workflow's submitter wrote it. executes repairs \
-                     or extends this plan with its own steps; it does not adopt another agent's \
-                     claim. Nothing was written."
+                    "refused: claim {target_id} is not a step of this workflow's lineage, and the \
+                     caller is no live writer of the group that owns it. executes repairs or \
+                     extends this plan with its own team's steps; it does not adopt another \
+                     group's claim. Nothing was written."
                 )));
             }
-            // An own claim is adopted only when it is a STEP (backlog
+            // A claim of a group the caller writes is adopted only when it is
+            // a STEP (backlog
             // 298317a7): plan readers and the outcome reports take every
             // level-2 `executes` target as one, so an ordinary claim (or a
             // level-2 paragraph, which has no step lineage) is refused. The

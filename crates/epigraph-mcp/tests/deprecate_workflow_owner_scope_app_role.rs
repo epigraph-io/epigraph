@@ -3,16 +3,14 @@
 //!
 //! Since 237 a `workflows` UPDATE reaches only a row whose owner group the
 //! session WRITES, and a filtered row raises nothing. The workflow authority
-//! gate admits callers that write no such group: the recorded submitter (and
-//! its operator, and a delegate) by identity, and the audited admin arm. So:
+//! gate admits a retirement only from a live ADMIN of the row's owner group, so
+//! what it admits the row security admits too:
 //!
-//! * the admin arm deprecates the row through 237's audited admin definer,
-//!   which re-checks the live grant and writes the one `workflows.admin_write`
-//!   row, so an admin deprecation of another group's plan (here one with no
-//!   claim left to retire) lands and is audited; on the stamp it would have
-//!   committed "success" with the row still live;
-//! * a caller admitted by identity that does not write the row's owner group
-//!   is REFUSED, nothing written, instead of retiring the plan's claims (in a
+//! * a live `claims:admin` grant is no arm of a retirement (ruling 99bf36ee):
+//!   an admin token that administers no owner group is refused at the gate,
+//!   the row stays live and no `workflows.admin_write` row is written;
+//! * the recorded submitter that does not administer the row's owner group is
+//!   REFUSED, nothing written, instead of retiring the plan's claims (in a
 //!   group it does write) and leaving the row live;
 //! * the flat path refuses the same split when a flat workflow claim and a
 //!   hierarchical row share an id.
@@ -179,20 +177,14 @@ fn params(wf: Uuid) -> DeprecateWorkflowParams {
     }
 }
 
-/// The admin arm, end to end on the app role. The plan is another caller's,
-/// PUBLIC in that caller's group, and every claim it executes is already
-/// retired, so the row is the only thing left to write.
-///
-/// * A `claims:admin` token whose client was revoked is refused, nothing
-///   written and nothing audited.
-/// * With the grant live, the row is deprecated (`retired_at`) and exactly one
-///   `workflows.admin_write` row records it, written by 237's definer (its
-///   `workflow_row` facts) around the tool's own record (`write.reason`).
-///
-/// On the stamp (the code before this change) the admin's UPDATE matched no
-/// row, the tool committed and answered success, and the row stayed live.
+/// `claims:admin` retires nobody's plan, end to end on the app role. The plan
+/// is another caller's, PUBLIC in that caller's group, and every claim it
+/// executes is already retired, so the row is the only thing left to write.
+/// The refusal is the gate's, with the grant live and with it revoked: the row
+/// stays live and nothing is audited. Until ruling 99bf36ee the gate admitted
+/// the live grant and 237's audited definer retired the row.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_admin_deprecates_another_groups_plan_through_the_audited_definer(pool: PgPool) {
+async fn an_admin_token_deprecates_no_other_groups_plan(pool: PgPool) {
     let su = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let app = app_role_server(&pool).await;
     let (_owner, owner_token, owner_viewer) = seed_caller(&pool, &["claims:write"]).await;
@@ -219,60 +211,53 @@ async fn an_admin_deprecates_another_groups_plan_through_the_audited_definer(poo
     );
     seed_admin_grant(&pool, &admin_token).await;
 
-    sqlx::query("UPDATE oauth_clients SET status = 'revoked' WHERE id = $1")
-        .bind(admin_token.client_id)
-        .execute(&pool)
-        .await
-        .expect("revoke");
-    tools::workflows::deprecate_workflow(&app, &admin_viewer, params(wf), Some(&admin_token))
-        .await
-        .expect_err("a revoked grant deprecates nothing");
-    assert!(!retired(&pool, wf).await, "row untouched");
-    assert!(
-        admin_audits(&pool, admin).await.is_empty(),
-        "nothing audited"
-    );
-    sqlx::query("UPDATE oauth_clients SET status = 'active' WHERE id = $1")
-        .bind(admin_token.client_id)
-        .execute(&pool)
-        .await
-        .expect("restore");
-
-    let out =
-        tools::workflows::deprecate_workflow(&app, &admin_viewer, params(wf), Some(&admin_token))
+    for status in ["active", "revoked"] {
+        sqlx::query("UPDATE oauth_clients SET status = $2 WHERE id = $1")
+            .bind(admin_token.client_id)
+            .bind(status)
+            .execute(&pool)
             .await
-            .expect("the audited admin arm deprecates the plan");
-    let body = first_text(&out);
+            .expect("set the client's status");
+        let err = tools::workflows::deprecate_workflow(
+            &app,
+            &admin_viewer,
+            params(wf),
+            Some(&admin_token),
+        )
+        .await
+        .expect_err("claims:admin deprecates nobody's plan");
+        assert!(
+            err.message
+                .contains("is not a live admin of the workflow's owner group")
+                && !err.message.contains("claims:admin"),
+            "{status}: refused by the owner-group gate: {}",
+            err.message
+        );
+        assert!(!retired(&pool, wf).await, "{status}: row untouched");
+        assert!(
+            admin_audits(&pool, admin).await.is_empty(),
+            "{status}: nothing audited"
+        );
+    }
+
+    // CALIBRATION: the owner group's admin retires the same row.
+    let out =
+        tools::workflows::deprecate_workflow(&app, &owner_viewer, params(wf), Some(&owner_token))
+            .await
+            .expect("the owner group's admin deprecates the plan");
     assert_eq!(
-        body["deprecated_ids"],
-        serde_json::json!([wf.to_string()]),
-        "{body}"
+        first_text(&out)["deprecated_ids"],
+        serde_json::json!([wf.to_string()])
     );
     assert!(retired(&pool, wf).await, "the row is deprecated");
-    let audits = admin_audits(&pool, admin).await;
-    assert_eq!(audits.len(), 1, "one audit row per target: {audits:?}");
-    let a = &audits[0];
-    assert_eq!(a["action"], "deprecate_workflow");
-    assert_eq!(a["write"]["reason"], "obsolete");
-    assert_eq!(a["workflow_id"], serde_json::json!(wf.to_string()));
-    assert_eq!(
-        a["client_id"],
-        serde_json::json!(admin_token.client_id.to_string())
-    );
-    assert_eq!(a["workflow_row"]["changed"], serde_json::json!(true));
-    assert_eq!(
-        a["workflow_row"]["owner_group_id"],
-        serde_json::json!(owner_group.to_string())
-    );
 }
 
-/// A caller admitted by IDENTITY (here the recorded submitter) whose row now
-/// sits in a group it does not write, while the plan's claims stay in its own
-/// group, is refused whole: the row stays live AND every claim stays current.
-/// On the stamp before this change the row's UPDATE matched nothing, the
-/// claims were retired, and the tool committed and answered success.
+/// The recorded submitter whose row now sits in a group it does not
+/// administer, while the plan's claims stay in its own group, is refused
+/// whole: the row stays live AND every claim stays current. Since ownership P1
+/// the submitter holds no arm, so the gate refuses it before the row check.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_identity_arm_caller_that_does_not_write_the_rows_group_is_refused_whole(pool: PgPool) {
+async fn a_submitter_that_does_not_administer_the_rows_group_is_refused_whole(pool: PgPool) {
     let su = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let app = app_role_server(&pool).await;
     let (owner, owner_token, owner_viewer) = seed_caller(&pool, &["claims:write"]).await;
@@ -296,8 +281,12 @@ async fn an_identity_arm_caller_that_does_not_write_the_rows_group_is_refused_wh
             .await
             .expect_err("the row cannot be written, so nothing may be");
     assert!(
-        err.message.contains("was not deprecated") && err.message.contains("owner group"),
-        "refused by the row check: {}",
+        err.message.contains(&format!("(owner group {other})"))
+            && err
+                .message
+                .contains("is not a live admin of the workflow's owner group")
+            && err.message.contains("Nothing was written"),
+        "refused by the owner-group admin gate: {}",
         err.message
     );
     assert!(!retired(&pool, wf).await, "row untouched");
@@ -319,7 +308,7 @@ async fn an_identity_arm_caller_that_does_not_write_the_rows_group_is_refused_wh
         .expect("move the row back");
     tools::workflows::deprecate_workflow(&app, &owner_viewer, params(wf), Some(&owner_token))
         .await
-        .expect("a writer of the row's group deprecates it");
+        .expect("an admin of the row's group deprecates it");
     assert!(retired(&pool, wf).await);
     for c in &claims {
         assert!(!is_current(&pool, *c).await, "claim {c} retired");
@@ -365,9 +354,13 @@ async fn a_flat_deprecation_never_leaves_its_hierarchical_row_live(pool: PgPool)
         tools::workflows::deprecate_workflow(&app, &owner_viewer, params(id), Some(&owner_token))
             .await
             .expect_err("the row cannot be written, so nothing may be");
+    // Since ownership P1 the flat path's admin gate refuses first: the row is
+    // another group's, and the caller is no admin of it (before P1 the
+    // row-security check below the write answered "was not deprecated").
     assert!(
-        err.message.contains("was not deprecated"),
-        "refused by the row check: {}",
+        err.message
+            .contains("is no live admin of its hierarchical row's owner group"),
+        "refused by the row-group admin check: {}",
         err.message
     );
     assert!(is_current(&pool, id).await, "the claim stays current");

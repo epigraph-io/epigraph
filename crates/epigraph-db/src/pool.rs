@@ -729,6 +729,51 @@ pub async fn stamp_borrow_actor(tx: &mut PgConnection, actor: uuid::Uuid) -> Res
     Ok(())
 }
 
+/// Stamp the transaction `tx` is in with `v`'s tenancy context, for a pool that
+/// is NOT a [`ScopedPool`]: the operator CLIs' privileged pool, which has no
+/// scoped twin. It is [`ScopedPool::begin_as`]'s stamp, transaction-local, so it
+/// ends at COMMIT or ROLLBACK and the pooled connection never carries it on.
+///
+/// On a login that bypasses row security the stamp grants nothing and hides
+/// nothing. It names WHO is writing, for what reads the principal: the
+/// owner-group control rule, and the edges trigger's recorded writer.
+///
+/// # Errors
+/// * [`DbError::InvalidData`] for a bypass viewer and
+///   [`DbError::ElevatedReadOnly`] for an elevated one, as `begin_as`.
+/// * [`DbError::QueryFailed`] if either statement fails.
+/// * [`DbError::Refused`] (`State`) if the principal did not survive to a second
+///   statement: `tx` is not in a transaction, where the transaction-local
+///   setting is silently gone.
+pub async fn stamp_transaction_as(tx: &mut PgConnection, v: &Viewer) -> Result<(), DbError> {
+    if v.is_bypass() {
+        return Err(DbError::InvalidData {
+            reason: "stamp_transaction_as refuses a Bypass viewer: it names no principal to stamp"
+                .to_string(),
+        });
+    }
+    if v.is_elevated() {
+        return Err(DbError::ElevatedReadOnly);
+    }
+    apply_session_gucs(&mut *tx, v, true).await?;
+    let observed: Option<String> =
+        sqlx::query_scalar("SELECT current_setting('epigraph.principal_id', true)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|source| DbError::QueryFailed { source })?;
+    if observed.unwrap_or_default() != v.principal().map(|p| p.to_string()).unwrap_or_default() {
+        // State: the connection is not in a transaction, so the setting is gone.
+        return Err(DbError::Refused {
+            kind: crate::RefusalKind::State,
+            message: "the viewer's stamp did not survive to a second statement: this connection \
+                      is not in a transaction, so its writes would name no principal; nothing \
+                      was written"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// A role spliced into `SET SESSION AUTHORIZATION` (which takes no bind) must
 /// be a plain lower-case identifier.
 #[cfg(feature = "test-support")]
@@ -799,12 +844,15 @@ fn join_uuids(ids: Option<&[uuid::Uuid]>) -> String {
 /// Stamp the five session GUCs from **this** viewer.
 ///
 /// Plan §4.5 requirement 1 is enforced structurally rather than by review: this
-/// function is private, takes the `&Viewer` itself, and has exactly two callers
-/// ([`ScopedPool::acquire_as`] and [`ScopedPool::begin_as`]), so a `Viewer`
-/// cannot be constructed and a connection then stamped from a different one.
+/// function is private, takes the `&Viewer` itself, and is reached only through
+/// [`ScopedPool`] ([`ScopedPool::acquire_as`], [`ScopedPool::begin_as`] and its
+/// read twin) and [`stamp_transaction_as`], each of which stamps the viewer it
+/// was handed, so a `Viewer` cannot be constructed and a connection then stamped
+/// from a different one.
 ///
 /// `is_local = true` is a **silent no-op outside a transaction block**, which is
-/// why `begin_as` verifies its effect in debug builds.
+/// why `begin_as` verifies its effect in debug builds and
+/// [`stamp_transaction_as`] in every build.
 async fn apply_session_gucs(
     conn: &mut PgConnection,
     v: &Viewer,
@@ -1553,9 +1601,10 @@ impl ScopedPool {
     /// [`Self::unscoped_for_maintenance`] instead.
     pub async fn read_as(&self, v: &Viewer) -> Result<ScopedRead<'_>, DbError> {
         // Dispatch to the two existing primitives rather than stamping here.
-        // `apply_session_gucs` is private with exactly two callers, and that is
-        // the structural control behind plan §4.5 requirement 1 — becoming a
-        // third caller would dissolve it while leaving every test green.
+        // `apply_session_gucs` is private and called only where the viewer
+        // being stamped is the function's own argument; that is the structural
+        // control behind plan §4.5 requirement 1. Stamping here too would add
+        // a call site for nothing.
         //
         // An ELEVATED viewer's transaction arm is `begin_read_as`: `begin_as`
         // refuses it, and a read is all it may do.

@@ -69,6 +69,7 @@ pub async fn ingest_document(
     // same set.
     ingest_claim_labels(&extraction, &doi)?;
     refuse_lineage_relationships(&extraction)?;
+    refuse_corroborated_relationships(&extraction)?;
     refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
     refuse_out_of_range_confidences(&extraction)?;
@@ -216,6 +217,7 @@ pub async fn ingest_document_inline(
     // Before any write, for the reason given in `ingest_document` above.
     ingest_claim_labels(&extraction, &doi)?;
     refuse_lineage_relationships(&extraction)?;
+    refuse_corroborated_relationships(&extraction)?;
     refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
     refuse_out_of_range_confidences(&extraction)?;
@@ -820,6 +822,10 @@ fn ingest_claim_labels(
 
 fn refuse_lineage_relationships(extraction: &DocumentExtraction) -> Result<(), McpError> {
     epigraph_service::ingest::refuse_lineage_relationships(extraction).map_err(from_service)
+}
+
+fn refuse_corroborated_relationships(extraction: &DocumentExtraction) -> Result<(), McpError> {
+    epigraph_service::ingest::refuse_corroborated_relationships(extraction).map_err(from_service)
 }
 
 fn refuse_unresolved_relationship_paths(

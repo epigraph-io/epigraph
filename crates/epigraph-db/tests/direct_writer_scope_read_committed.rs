@@ -943,7 +943,7 @@ async fn the_361_undo_restores_256s_writer_scope(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("456's undo applies first (456 re-states 455's share, newest first)");
-    sqlx::raw_sql(&repo_text("docs/runbooks/439-undo.sql"))
+    sqlx::raw_sql(&repo_text("docs/runbooks/455-undo.sql"))
         .execute(&pool)
         .await
         .expect("455's undo applies next (455 re-states 430's share)");

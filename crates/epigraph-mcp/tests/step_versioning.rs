@@ -11,6 +11,8 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+mod common;
+
 use epigraph_crypto::AgentSigner;
 use epigraph_db::ClaimRepository;
 use epigraph_mcp::embed::McpEmbedder;
@@ -38,23 +40,21 @@ fn build_server(pool: PgPool) -> EpiGraphMcpFull {
     }
 }
 
-/// Record `server`'s own agent as the submitter of the workflow rows named
-/// `canonical_name`, so its stdio `evolve_step` passes the lineage gate
-/// through the submitter arm. A row with NO recorded submitter admits on
-/// stdio only a writer of its owner group, as over HTTP; these tests pin step
-/// addressing and head selection, not that gate.
+/// Give the workflow rows named `canonical_name` to `server`'s own agent's
+/// personal group (which it administers), so its stdio `evolve_step` passes
+/// the lineage gate through the owner-group arm (ownership P1: a recorded
+/// submitter grants nothing). These tests pin step addressing and head
+/// selection, not that gate.
 async fn submitted_by_server(pool: &PgPool, server: &EpiGraphMcpFull, canonical_name: &str) {
     let agent = server.server_agent_id().await.expect("the server's agent");
-    let rows = sqlx::query(
-        "UPDATE workflows SET metadata = metadata || jsonb_build_object('epigraph_submitted_by', \
-                $2::text) WHERE canonical_name = $1",
-    )
-    .bind(canonical_name)
-    .bind(agent)
-    .execute(pool)
-    .await
-    .expect("record the submitter")
-    .rows_affected();
+    let group = common::personal_group_of(pool, agent).await;
+    let rows = sqlx::query("UPDATE workflows SET owner_group_id = $2 WHERE canonical_name = $1")
+        .bind(canonical_name)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("give the rows to the server agent's group")
+        .rows_affected();
     assert!(rows > 0, "fixture: a workflow named {canonical_name}");
 }
 
@@ -430,6 +430,7 @@ async fn find_workflow_hierarchical_frozen_by_default(pool: PgPool) {
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "versioning probe".to_string(),
             limit: Some(5),
             resolve_to_latest: None,
@@ -557,6 +558,7 @@ async fn find_workflow_hierarchical_resolve_walks_lineage(pool: PgPool) {
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "resolve_to_latest target".to_string(),
             limit: Some(5),
             resolve_to_latest: Some(true),
@@ -650,6 +652,7 @@ async fn find_workflow_hierarchical_matches_canonical_name_across_diverged_goals
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "scan norcal architecture rfps".to_string(),
             limit: Some(10),
             resolve_to_latest: None,
@@ -713,6 +716,7 @@ async fn find_workflow_hierarchical_filters_deprecated_via_min_truth(pool: PgPoo
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "rfp monitor test".to_string(),
             limit: Some(10),
             resolve_to_latest: None,
@@ -742,6 +746,7 @@ async fn find_workflow_hierarchical_filters_deprecated_via_min_truth(pool: PgPoo
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "rfp monitor test".to_string(),
             limit: Some(10),
             resolve_to_latest: None,
@@ -809,6 +814,7 @@ async fn search(
         server,
         viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: query.to_string(),
             limit: Some(10),
             resolve_to_latest,
@@ -1193,6 +1199,7 @@ async fn find_workflow_evolved_steps_name_the_current_head_and_flag_retirement(p
         &server,
         &viewer,
         FindWorkflowParams {
+            portability: None,
             goal: "retired step probe".to_string(),
             min_truth: Some(0.0),
             limit: Some(5),

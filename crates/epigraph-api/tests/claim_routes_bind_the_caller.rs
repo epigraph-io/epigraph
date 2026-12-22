@@ -770,24 +770,27 @@ async fn a_dedup_hit_on_another_humans_claim_writes_no_edges_or_provenance(pool:
 }
 
 /// Backlog 4952d77a on the APPLICATION ROLE, with no orphan policy (row
-/// security alone decides): an `if_not_exists` resubmit by the matched
-/// claim's author adds one `AUTHORED` edge, and does so even when the matched
-/// claim is PRIVATE while the resubmit asks for PUBLIC. Such a row is
+/// security alone decides), as ownership spec P4 restates it: an
+/// `if_not_exists` resubmit by the matched claim's author re-asserts the
+/// claim, so it adds one `CORROBORATED` edge (`was_created: false`) and no
+/// second `AUTHORED` edge. It does so even when the matched claim is PRIVATE
+/// while the resubmit asks for PUBLIC (the group arm: such a row is
 /// invisible to the unstamped pool, so the edge lands only because the dedup
-/// arm writes on the caller's stamp.
+/// arm writes on the caller's stamp), and on a PUBLIC claim resubmitted
+/// public (the public arm).
 ///
-/// Verified to fail: with the pre-4952d77a handler (edges only on create) and
-/// with the dedup arm left on the unstamped pool (`group_visible` not forced
-/// for it), the count after the resubmit stays 1.
+/// Verified to fail: with the pre-P4 handler (the resubmit wrote `AUTHORED`)
+/// the AUTHORED count after each resubmit is 2 and no CORROBORATED edge
+/// exists; with the pre-4952d77a handler (edges only on create) and with the
+/// dedup arm left on the unstamped pool (`group_visible` not forced for it),
+/// no CORROBORATED edge is written on the private claim.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_authors_resubmit_of_its_private_claim_adds_authored_on_the_app_role(pool: PgPool) {
+async fn an_authors_resubmit_adds_corroborated_not_authored_on_the_app_role(pool: PgPool) {
     let (a, _) = seed_human_operator(&pool, "human-a").await;
     let state = app_role_state(&pool).await;
-    let content = format!("4952d77a: A resubmits its private claim {}", Uuid::new_v4());
-    let post = |visibility: &'static str| {
+    let post = |content: String, visibility: &'static str| {
         let pool = pool.clone();
         let state = state.clone();
-        let content = content.clone();
         async move {
             let req: epigraph_api::routes::claims::CreateClaimRequest =
                 serde_json::from_value(serde_json::json!({
@@ -810,36 +813,59 @@ async fn an_authors_resubmit_of_its_private_claim_adds_authored_on_the_app_role(
             (id, v.get("was_created").is_some())
         }
     };
-    let authored = |claim: Uuid| {
+    // `(relationship, properties.was_created, properties.tool)` of every
+    // verb-edge A -> claim.
+    let verb_edges = |claim: Uuid| {
         let pool = pool.clone();
         async move {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
-                    AND relationship = 'AUTHORED'",
+            sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                "SELECT relationship, properties->>'was_created', properties->>'tool' \
+                   FROM edges WHERE source_id = $1 AND target_id = $2 \
+                    AND relationship IN ('AUTHORED', 'CORROBORATED') \
+                  ORDER BY relationship",
             )
             .bind(a)
             .bind(claim)
-            .fetch_one(&pool)
+            .fetch_all(&pool)
             .await
-            .expect("count")
+            .expect("verb edges")
         }
     };
 
-    let (claim, created) = post("private").await;
-    assert!(created, "CALIBRATION: the first write creates");
-    assert_eq!(
-        authored(claim).await,
-        1,
-        "CALIBRATION: the create's AUTHORED edge"
-    );
-    let (again, created) = post("public").await;
-    assert_eq!(again, claim, "the resubmit matched A's private claim");
-    assert!(!created, "a dedup hit");
-    assert_eq!(
-        authored(claim).await,
-        2,
-        "A's resubmit adds exactly one AUTHORED edge, on A's stamp"
-    );
+    for (arm, first, second) in [
+        ("group", "private", "public"),
+        ("public", "public", "public"),
+    ] {
+        let content = format!("P4 {arm} arm: A resubmits its own claim {}", Uuid::new_v4());
+        let (claim, created) = post(content.clone(), first).await;
+        assert!(created, "{arm}: CALIBRATION: the first write creates");
+        let edges = verb_edges(claim).await;
+        assert_eq!(
+            edges.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(),
+            vec!["AUTHORED"],
+            "{arm}: CALIBRATION: the create's AUTHORED edge: {edges:?}"
+        );
+        let (again, created) = post(content, second).await;
+        assert_eq!(again, claim, "{arm}: the resubmit matched A's claim");
+        assert!(!created, "{arm}: a dedup hit");
+        let edges = verb_edges(claim).await;
+        assert_eq!(
+            edges.iter().filter(|e| e.0 == "AUTHORED").count(),
+            1,
+            "{arm}: a resubmit is not authorship and adds no AUTHORED edge: {edges:?}"
+        );
+        let corroborated: Vec<_> = edges.iter().filter(|e| e.0 == "CORROBORATED").collect();
+        assert_eq!(
+            corroborated.len(),
+            1,
+            "{arm}: A's resubmit adds exactly one CORROBORATED edge, on A's stamp: {edges:?}"
+        );
+        assert_eq!(
+            (corroborated[0].1.as_deref(), corroborated[0].2.as_deref()),
+            (Some("false"), Some("POST /api/v1/claims")),
+            "{arm}: the edge records the dedup hit and its route: {edges:?}"
+        );
+    }
 }
 
 /// Backlog 5fb527c4: migration 391's `AUTHORED` source guard admits the

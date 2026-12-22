@@ -50,7 +50,10 @@ const ADMIN_ONLY: &[&str] = &[
 /// the service crate's one literal, in `ctx.rs`, is now counted (+1).
 /// 65 -> 64: `promote_staged_edges`'s `check_scopes(&auth, &["claims:admin"])`
 /// went with its deleted route (backlog b8f4cb10).
-const HIGH_WATER: usize = 64;
+/// 64 -> 61: the REST claim gates (`middleware/scopes.rs::require_owner_or_admin`
+/// and `routes/claims.rs`'s two admin-path decisions) now decide through the
+/// owner-group control grant's `takes_admin_path` (backlog 2e2c3ec3).
+const HIGH_WATER: usize = 61;
 
 /// The gate module: the chokepoint itself spells the scopes.
 const GATE: &str = "epigraph-auth/src/lib.rs";

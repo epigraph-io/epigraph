@@ -28,6 +28,9 @@ async fn mcp_deprecate_workflow_sets_is_current_false(pool: PgPool) {
     // the unstamped pool, where the tier-A `WITH CHECK` refuses the `claims`
     // UPDATE with 42501.
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Ownership P1: a flat deprecation needs a live ADMIN of each claim's owner
+    // group; the stdio agent administers its personal group, which now owns them.
+    common::own_by_stdio_agent(&pool, &server, id).await;
 
     epigraph_mcp::tools::workflows::deprecate_workflow(
         &server,
@@ -68,6 +71,9 @@ async fn deprecate_workflow_nulls_embedding(pool: PgPool) {
     // the unstamped pool, where the tier-A `WITH CHECK` refuses the `claims`
     // UPDATE with 42501.
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Ownership P1: a flat deprecation needs a live ADMIN of each claim's owner
+    // group; the stdio agent administers its personal group, which now owns them.
+    common::own_by_stdio_agent(&pool, &server, id).await;
     epigraph_mcp::tools::workflows::deprecate_workflow(
         &server,
         &viewer,
@@ -112,6 +118,10 @@ async fn deprecate_workflow_cascade_nulls_embeddings(pool: PgPool) {
     // the unstamped pool, where the tier-A `WITH CHECK` refuses the `claims`
     // UPDATE with 42501.
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Ownership P1: a flat deprecation needs a live ADMIN of each claim's owner
+    // group; the stdio agent administers its personal group, which now owns them.
+    common::own_by_stdio_agent(&pool, &server, root).await;
+    common::own_by_stdio_agent(&pool, &server, child).await;
     epigraph_mcp::tools::workflows::deprecate_workflow(
         &server,
         &viewer,
@@ -158,6 +168,11 @@ async fn deprecate_workflow_cascade_walks_supersedes_and_variant_of(pool: PgPool
     // the unstamped pool, where the tier-A `WITH CHECK` refuses the `claims`
     // UPDATE with 42501.
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Ownership P1: a flat deprecation needs a live ADMIN of each claim's owner
+    // group; the stdio agent administers its personal group, which now owns them.
+    common::own_by_stdio_agent(&pool, &server, root).await;
+    common::own_by_stdio_agent(&pool, &server, child_old).await;
+    common::own_by_stdio_agent(&pool, &server, child_new).await;
     epigraph_mcp::tools::workflows::deprecate_workflow(
         &server,
         &viewer,
@@ -235,6 +250,11 @@ async fn deprecate_workflow_cascade_walks_supersedes_and_variant_of(pool: PgPool
 async fn deprecate_workflow_cascade_read_failure_reports_its_real_cause(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let root = seed_workflow_claim(&pool, "cascade-read-failure", &["s1"]).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Ownership P1: a flat deprecation needs a live ADMIN of each claim's owner
+    // group; the stdio agent administers its personal group, which now owns it.
+    // Re-owned BEFORE the drop: the re-own cascades through `edges`.
+    common::own_by_stdio_agent(&pool, &server, root).await;
 
     // Make the cascade's `get_by_target` fail in a way no privilege level can
     // bypass. Each `#[sqlx::test]` owns its own database, so this is local.
@@ -243,7 +263,6 @@ async fn deprecate_workflow_cascade_read_failure_reports_its_real_cause(pool: Pg
         .await
         .unwrap();
 
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let err = epigraph_mcp::tools::workflows::deprecate_workflow(
         &server,
         &viewer,

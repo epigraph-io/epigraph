@@ -839,7 +839,7 @@ async fn refused_once_the_link_is_retired(pool: PgPool) {
     assert_eq!(state_of(&pool, w.claim).await, before, "nothing written");
 }
 
-/// Share and publicize stay the human's own acts (migration 439): the
+/// Share and publicize stay the human's own acts (migration 455): the
 /// operated agent is refused both on a claim it can now write, by the database
 /// itself, on a token that claims to be a person's.
 #[sqlx::test(migrations = "../../migrations")]

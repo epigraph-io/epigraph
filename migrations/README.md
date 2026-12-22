@@ -2171,6 +2171,14 @@ restart.
   means 185 refuses (`55000`, nothing changed) and the migration run stops
   there, so later migrations in the same run do not apply either.
   **Applied to throwaway databases only, NOT to any deployed database.**
+  **Since ownership P3 (backlog 3d02368f, no migration):**
+  `supersede_act_conn` no longer writes the inherited-author shape. It
+  credits the successor to its writer (the stamped actor, or the calling
+  admin on a borrow), so the act meets this trigger's writer branch with
+  author == writer; the inherited-author relief stays in the body for any
+  other INSERT of that shape until a later re-body removes it (which must
+  deploy after the P3 binary). Successors written before P3 keep their
+  inherited author (no backfill).
 
 
 - **184**: public `mass_function_retract` (operator ruling R-79, backlog
@@ -3501,7 +3509,8 @@ restart.
   `epigraph_admin_deprecate_workflow_row(uuid, uuid, uuid, jsonb)` (111's shape) re-checks
   the session principal's live `claims:admin` grant through the token's client, refuses an
   elevated session, sets `truth_value = 0.05` and nothing else, and writes the
-  `workflows.admin_write` audit row itself; the MCP `deprecate_workflow` admin arm calls it.
+  `workflows.admin_write` audit row itself. No request path calls it since operator ruling
+  99bf36ee: a workflow retirement has no admin arm.
   NOT backed by the database: the entry points' submitter, operator and delegate arms for a
   caller that does not write the row's owner group; such a caller's `truth_value` UPDATE
   matches no row, so both `deprecate_workflow` entry points (MCP hierarchical and flat, REST
@@ -6235,7 +6244,9 @@ the commit that closes it. No block is open.
   role). Undo: `docs/runbooks/389-undo.sql` (restores 185's body; run it before `185-undo.sql`; no
   binary rollback needed). **Deploy order:** either order. A 389 binary on an older database sets a
   setting nothing reads (the borrow is bound on the server agent, as before); an older binary on
-  389 never sets it (the same). **Predeploy check:** `SELECT md5(prosrc) FROM pg_proc WHERE oid =
+  389 never sets it (the same). Since ownership P3 (backlog 3d02368f, no migration) the borrowed act
+  credits the successor to that caller, so the trigger's writer branch decides it with author ==
+  writer; the body is unchanged. **Predeploy check:** `SELECT md5(prosrc) FROM pg_proc WHERE oid =
   to_regprocedure('public.epigraph_claims_require_operator_binding()')` must print
   `d020b941751e59019c46a284e6ff6d98` (185's body); any other value means 389 refuses (`55000`,
   nothing changed) and the migration run stops there. **Applied to throwaway databases only, NOT to
@@ -6268,7 +6279,14 @@ the commit that closes it. No block is open.
   cannot see, so this arm does not check the source and is as tight as the application's
   reservation of the `supersede_act` key. Known gap: a principal superseding a claim it writes
   can, by raw SQL in that transaction, write the act edge from any agent; a recorded,
-  definer-written borrow actor is the follow-up that replaces (e) (5fb527c4 stays open). Otherwise
+  definer-written borrow actor is the follow-up that replaces (e) (5fb527c4 stays open; 432
+  binds (e)'s source to the predecessor's recorded retirer and sends every act edge to (e), and
+  the borrow setting it trusts is still open). Arm (d)'s header gives the successor exclusion's
+  reason as "since 185 its author is INHERITED"; since ownership P3 (backlog 3d02368f, no
+  migration) the supersede act credits a successor to its writer, so that reason holds only for
+  pre-P3 successors, and the exclusion is kept because the act edge (arm (e); before 432 also arm
+  (b)) is the one path that writes a successor's `AUTHORED` edge. The body is unchanged by P3
+  (the 391 file is applied and is not edited). Otherwise
   `AUT02` (42501; `refusal_codes.rs`, `Answer::Guard(Authority)`: REST 403, MCP the coded text),
   naming only the principal and the source. The claim is read as the caller, so a claim it cannot
   see is never compared. Existing rows are untouched; to measure edges a generic
@@ -7208,7 +7226,180 @@ the commit that closes it. No block is open.
   exclusion, both preconditions, the undo). Undo: `docs/runbooks/430-undo.sql` (re-states 406's
   and 253's bodies; guarded; run it before 406-undo or the unguarded 253-undo). **Deploy order:**
   either; the binary built with it words both outcome names.
-- **439**: `visibility_acts_person_gate` (share-with-team P1, `docs/tenancy/share-with-team.md`
+- **431**: `team_authority_read` (backlog 2e2c3ec3, ownership P1b). A host scheduler that follows
+  a workflow lineage checks that each new item's writer is a live member of the owning team, and
+  nothing answered that to a caller other than the member itself (236 and 346 bind the membership
+  reads to the session principal). Adds `team_authority_readers`, a maintenance-only registry in
+  149's `author_binding_clients` shape (one live row per active `service` OAuth client's pinned
+  agent, a reason, revoke only and final, no DELETE, guard and audit triggers, `platform.` events),
+  its two maintenance-only definers `epigraph_register_team_authority_reader(uuid, text)` and
+  `epigraph_revoke_team_authority_reader(uuid, text)`, and the read
+  `epigraph_team_authority(p_group uuid, p_agent uuid) RETURNS TABLE (role text, live_operator
+  uuid)`: maintenance-owned SECURITY DEFINER, `search_path = pg_catalog, pg_temp`, EXECUTE to the
+  application role only. It answers one pair per call (no listing), only to a live registry
+  reader (re-checked at every call: client active, still `service`, the agent's only non-revoked
+  client, no operator link, not a human operator, not a system agent) or a live admin of
+  `p_group`. `role` is the highest live role from 236's `epigraph_live_memberships_unbound`
+  (role-derived members included) or `none`; `live_operator` is `epigraph_human_of(agent, true)`
+  for a member only (NULL for a human and for every non-member). A refused call RETURNS
+  `('refused', NULL)` instead of raising, so its audit row commits: every call writes ONE
+  `security_events` row `team_authority.read` naming the caller as `agent_id`. The new RESTRICTIVE
+  INSERT policy `security_events_team_authority_privileged` reserves the `team_authority.` prefix
+  (trimmed, case-folded) to a privileged session or maintenance-owned frame at `created_at =
+  now()` (255's shape). No row is seeded and no existing body changes. Pinned by
+  `epigraph-db/tests/team_authority_read_431.rs` and `epigraph-api/tests/group_authority_route.rs`.
+  Undo: `docs/runbooks/431-undo.sql` (roll the binary back first). **Deploy order:** migrate, then
+  deploy the binary (its route calls the read), then register the resolver's client.
+- **432**: `supersede_act_source_is_the_retirer` (backlog 29e5a7dc, the REMAINING of 5fb527c4).
+  Re-bodies 391's `epigraph_edges_authored_source_guard()` (one `CREATE OR REPLACE`, signature
+  unchanged, so both 391 triggers keep firing it; md5-gated on 391's `prosrc`
+  `761d5fdc1b78f6018c709ff587b60940`, refused 55000 over any other body, a re-run included). Two
+  deltas. First, arms (b) (the principal itself) and (c) (an agent it operates) no longer admit an
+  act-marked edge (`properties ? 'supersede_act'`), as arm (d) already did not, so on an
+  application session every act edge is judged by arm (e) alone. Second, in arm (e), a
+  supersession's act edge: besides 391's conditions, the predecessor's
+  typed retirement record must have been written in THIS transaction (`p.retired_at = now()`)
+  and name the edge's source as its retirer (`p.retired_by = NEW.source_id`). 398's guard stamps
+  both on an application session from the borrow's caller (`epigraph.borrow_actor_id`, set by
+  `epigraph_db::stamp_borrow_actor`) or else the principal, and the supersede act writes the
+  record (`retired_kind = 'revision'`) in its retiring statement, so every application act path
+  (the caller's own stamp, and the MCP `claims:admin` borrow, which names its caller) writes its
+  act edge from the recorded retirer. What it guarantees: on an application session a supersede
+  act edge is written only from the agent the database recorded as the predecessor's retirer in
+  that transaction. A second act edge from a third agent, from the stamped principal on the
+  borrow, or from an agent the principal operates is refused; so is an act edge onto another
+  agent's successor in a later transaction, and one onto a second successor of a claim retired
+  earlier. A predecessor retired with no typed record (`retired_by` NULL) admits no act edge.
+  Every other arm, AUT02 (42501) and the function's shape are 391's; arm (a) still admits the
+  custodial supersede on the maintenance session. **Known limit (open, 29e5a7dc stays open):** the
+  recorded retirer is only as trustworthy as the borrow setting 398 reads, a custom setting any
+  holder of the application DSN can set. A session that sets it to some agent around its retiring
+  UPDATE of a claim it writes and clears it before inserting the successor has that agent recorded
+  as the retirer, is never bound to it by 389 (the successor is inserted as itself, and the agent
+  needs no membership), and then writes the act edge from it, which arm (e) admits. So an
+  application-DSN holder can still credit an arbitrary agent with a supersession; closing that
+  needs 398's `retired_by` and arm (e) to read a definer-recorded borrow actor, which is later
+  work. A later re-body of this function gates on 432's `prosrc` md5
+  `411aa3196f72ea6ba991de0db94ea8c2`.
+  Existing rows are untouched; to measure act edges written before 432 that it would have
+  refused: `SELECT count(*) FROM edges e JOIN claims s ON s.id = e.target_id JOIN claims p ON
+  p.id = s.supersedes WHERE e.relationship = 'AUTHORED' AND e.source_type = 'agent' AND
+  e.properties->>'supersede_act' = 'supersede_claim' AND p.retired_by IS NOT NULL AND
+  e.source_id <> p.retired_by` (a NULL `retired_by` is a predecessor retired before the act
+  wrote its record). Pinned by
+  `epigraph-db/tests/authored_source_guard.rs` (an unborrowed act naming another actor, the
+  third agent's edge in a legitimate act, an earlier retirer's edge onto a second successor, the
+  borrow's caller admitted, the stamped principal's and an operated agent's act edges refused, a
+  principal's act edge onto another agent's successor refused, the precondition over a foreign
+  body and a re-run, the undo twice and its refusal over a later body);
+  `supersede_borrow_binds_the_caller.rs` pins the unborrowed refusal as AUT02, not a binding
+  refusal. Undo: `docs/runbooks/432-undo.sql` (restores 391's body; md5-gated on 432's or 391's
+  body, refused 55000 over a later re-body, so undo that first; run it before `391-undo.sql`). **Deploy order:** binary first. Apply 432 only while every running API and MCP
+  binary includes #1323 "feat(db): write the typed retirement record on every retire path" (before
+  it the supersede act wrote no record, so `retired_by` is NULL and 432 refuses every supersede).
+  Pre-check, must be 0: `SELECT count(*) FROM edges e JOIN claims s ON s.id = e.target_id JOIN
+  claims p ON p.id = s.supersedes WHERE e.relationship = 'AUTHORED' AND e.source_type = 'agent'
+  AND e.properties->>'supersede_act' = 'supersede_claim' AND p.retired_by IS NULL AND
+  e.created_at > <the last binary deploy>`. **Applied to throwaway databases only, NOT to any
+  deployed database.**
+- **433**: `claim_versions` is frozen history. Its only writer was the HTTP supersede route,
+  which added a successor snapshot (`created_by` = the acting agent) under a SAVEPOINT; the MCP
+  supersede and every other act wrote none, and the act's `AUTHORED` edge onto the successor
+  (written from the act's `SupersedeActor`; 391's arm (e) admits it on the application's
+  reservation of the `supersede_act` key, not on a source check, the gap 5fb527c4 keeps open)
+  plus the predecessor's `retired_by` (398, the session principal) already record the actor on
+  every transport. The version row's `created_by` was an application-supplied value too, so the
+  freeze loses no database-vouched record.
+  Adds `epigraph_claim_versions_frozen()` (SECURITY INVOKER, search_path pinned, EXECUTE revoked
+  from PUBLIC) and the `BEFORE INSERT` trigger `claim_versions_frozen`: a privileged session
+  (`epigraph_bypass()`) or a maintenance-owned definer frame (`epigraph_definer_bypass()`, 391's
+  precedent) is admitted, anything else refused `CVF01` (42501; registered in
+  `refusal_codes.rs::REGISTRY` as an authority guard). Revokes INSERT on the table from
+  `epigraph_app` (guarded on the role); SELECT and UPDATE stay. The privilege check runs before
+  the trigger, so while the REVOKE holds an application INSERT is refused `permission denied`;
+  the trigger is the durable guard should a later blanket grant restore INSERT. UPDATEs (seal and
+  unseal, tenancy propagation, the operator re-own, regroup and restrict) and existing rows are
+  untouched. The supersede route no longer writes the row, and `ClaimVersionRepository` keeps
+  only `list_by_claim`. Pinned by `epigraph-db/tests/claim_versions_frozen.rs` (both layers, the
+  privileged arms, readability under row security, the UPDATEs, the undo) and
+  `epigraph-api/tests/own_claim_authority_http.rs`. Undo: `docs/runbooks/433-undo.sql` (drops the
+  trigger and function, re-grants INSERT; md5 precondition on 433's body). **Deploy order:**
+  either. A binary from before 433 has its version INSERT refused inside its savepoint (a logged
+  warning) and the supersession still commits.
+- **434**: `drop_claims_role_agent_author_arm` (ownership program, backlog 2e2c3ec3, unit R3).
+  166's row trigger `claims_role_agent_author` (BEFORE UPDATE OR DELETE on `claims`) ran
+  `epigraph_role_agent_write_check()` on the claim's AUTHOR whoever was stamped, so while a role
+  had no live holder every claim credited to one of its attached agents was frozen for EVERY
+  application principal: the owner group's writers could not correct, relabel, retire or delete
+  it. Per an operator ruling (control follows the owner group; the writer is the author), drops
+  that trigger and nothing else. KEPT: the function itself (not re-bodied; shared by the FOR EACH
+  STATEMENT `role_agent_write_check` on every app-writable table, `claims` included, which still
+  refuses the ACTING attached agent ROL01 in its gap), and the operator-binding path's author
+  check on an INSERT, a re-open and a re-attribution. Precondition: a trigger of that name that
+  does not execute 166's function is refused (55000); postcondition: the statement arm on
+  `claims` must still be installed (55000). `docs/tenancy/authority-snapshot.txt` loses the
+  `trigger | claims | claims_role_agent_author` line. Pinned by
+  `epigraph-db/tests/role_attached_agents.rs` (another owner-group writer edits, relabels,
+  retires and deletes a gap role agent's claim; the agent itself is still refused ROL01; the
+  undo). `DROP TRIGGER` holds an ACCESS EXCLUSIVE lock on `claims` until COMMIT; the file sets
+  `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). Undo:
+  `docs/runbooks/434-undo.sql` (re-creates 166's trigger verbatim; run it before
+  `166-undo.sql`). **Deploy order:** migrate only; no binary depends on it.
+- **435**: `workflow_owner_group_definers` (backlog ee290133 under the ownership umbrella
+  2e2c3ec3: teams own, writers get credit). Re-bodies the two plan-membership definers so the
+  database agrees with the workflow authority gate, which now admits by the plan's OWNER GROUP
+  alone (an edit needs a live writer of it, a retirement a live admin) or the audited
+  `claims:admin` arm; the recorded submitter is provenance and grants nothing.
+  414's `epigraph_add_plan_member` drops the submitter, operator and delegate arms and keeps the
+  owner-group writer arm and the audited `claims:admin` arm (`p_admin_client`); the submitter is
+  still read for the audit row. 364's `epigraph_retire_plan_members(uuid, uuid[])` (delete_step)
+  admits a privileged session or a live ADMIN of the row's owner group on a stamp that writes it,
+  and drops the writer-of-the-row's-group and per-edge owner/co-owner writer arms. Refusals stay
+  WFO07 / WFO05 (42501). Signatures, owners and grants unchanged. GUARD: each re-statement runs
+  only over the 414 / 364 body (md5 of `prosrc`) and fails 55000 otherwise. Pinned by
+  `epigraph-db/tests/workflow_plan_member_owner_group_435.rs` (a non-writer submitter refused;
+  a writer refused the retirement and an admin admitted; one md5-precondition test per re-body;
+  the undo), with `workflow_add_plan_member_414.rs` and `workflow_retired_at_364.rs` re-pinned.
+  Undo: `docs/runbooks/435-undo.sql` (roll the binary back FIRST; re-states 414's and 364's
+  bodies). **Precondition:** the re-home of public workflows owned by personal groups to their
+  teams, by lineage (backlog ae0e49cb), runs before this migration or its binary deploys.
+  **Deploy order:** migrate, then deploy the binary. Only add_step and delete_step reach these
+  definers, so a pre-435 binary on a 435 database refuses a submitter-only caller there (nothing
+  written) but still admits it to evolve_step, new generations and link_alternative until the
+  binary is deployed.
+- **438**: `corroborated_source_guard` (backlog 99569e93). `agent -CORROBORATED-> claim` records
+  that an agent re-asserted a claim without writing it, and only the re-assertion acts write it (an
+  MCP dedup hit, a novelty-gate attach, an author's `POST /api/v1/claims` re-submit); the generic
+  edge writers and the ingests refuse the name in any spelling (COR01). This is the database half.
+  A SECURITY INVOKER trigger function of its own, `epigraph_edges_corroborated_source_guard()`
+  (`pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC, not re-owned: 391's shape, and 391's guard is
+  not re-stated), on `edges_corroborated_source_guard` (`BEFORE INSERT`) and
+  `edges_corroborated_source_guard_update` (an UPDATE that changes an endpoint or the relationship),
+  both keyed by WHEN on `upper(relationship) = 'CORROBORATED'`. A STAMPED session writes the edge
+  only from its own principal (an agent) onto a claim, spelled `CORROBORATED`, and the stamp is
+  judged before the login, so a stamped privileged login is held to the same rule; an UNSTAMPED
+  session writes it only when privileged (`epigraph_bypass()`). Anything else is `COR02` (42501;
+  `refusal_codes.rs`, `Answer::Guard(Authority)`), naming the principal and the edge's source,
+  relationship and endpoint types, never the target's id. 391's
+  operated-agent and claim-author arms are absent: every act stamps the agent it credits. Retracting
+  an edge or putting it back in force, its `properties`, signature and tenancy are never judged, and the supersede, dedup
+  and merge cascades leave an agent's CORROBORATED edge where it is. **Residual:** the database
+  cannot see that a re-assertion happened, and accepts no session setting as proof of one, so a
+  principal can still write its OWN edge by raw SQL with no submission beside it (it names its true
+  writer, carries no belief and gives no control). Also adds the `CORROBORATED` row to
+  `relation_registry` (agent -> claim, belief-neutral verb, endpoint types enforced), equal to the
+  Rust `REGISTRY`; no writer reads the registry as an allow-list. **No backfill**: re-assertions
+  recorded as `AUTHORED` before the verb existed stay as they are. Pinned by
+  `epigraph-db/tests/corroborated_source_guard.rs` (each refusal on the application role, the
+  maintenance role and a superuser login; the update half and its controls; the residual; the undo
+  twice), `relation_registry_416.rs`, and the acts on the application role by
+  `epigraph-mcp/tests/novelty_gate_corroboration_app_role.rs` and
+  `epigraph-api/tests/claim_routes_bind_the_caller.rs`. **Predeploy check** (the guard judges writes
+  only; this measures what is there): `SELECT relationship, source_type, target_type, count(*) FROM
+  edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
+  `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
+  that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **455**: `visibility_acts_person_gate` (share-with-team P1, `docs/tenancy/share-with-team.md`
   rulings R1, R2, R11 and R12). Re-states three definers, each md5-gated on its current body (55000 over any
   other): 430's `epigraph_share_claims_with_team`, 413's `epigraph_publicize_claims`, 396's
   `epigraph_narrow_claims`. Share and publicize answer `refused_not_human` to every principal that
@@ -7224,8 +7415,9 @@ the commit that closes it. No block is open.
   `refused_not_narrowable` for a claim already in the caller's own personal group; and it takes
   back the caller's own share or publicize of a claim someone else wrote (ruling R12), inside the
   undo window, until a later act of that kind replaces it and unless the claim was built on since.
+  It refuses the sealed rows share refuses (`refused_sealed*`).
   No row is rewritten; the audit rows keep `migration` 354. Pinned by
-  `epigraph-db/tests/visibility_acts_person_gate_439.rs`. Undo: `docs/runbooks/439-undo.sql`
+  `epigraph-db/tests/visibility_acts_person_gate_455.rs`. Undo: `docs/runbooks/455-undo.sql`
   (re-states the three predecessors; guarded; run it before 430-undo, 413-undo and 396-undo).
   **Deploy order:** either; register every person who shares BEFORE it
   (`epigraph-operator register-human-operator`), they are refused otherwise. **Applied to

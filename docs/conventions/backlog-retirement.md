@@ -66,31 +66,37 @@ the workflow sentinel), and the filter each reader must apply, is in
 
 ## Who may retire an item
 
-`resolved` is the one label with retirement semantics, so it is gated on every
-transport (issue #374). `resolve_backlog_item` requires ownership of the
-original claim, and `update_labels`, `patch_claim` and `update_with_evidence`'s
-`labels` merge apply the same check whenever a call adds or removes `resolved`.
+Teams own claims; writers get credit. A claim's AUTHOR is who wrote it, and
+CONTROL of it belongs to the group that owns it (`owner_group_id`). So
+`resolve_backlog_item`, and `update_labels`, `patch_claim` and
+`update_with_evidence`'s `labels` merge, admit a caller that holds, in the
+group that owns the original:
 
-An owner is:
+- a writer or admin membership (direct, or derived from a role bound to the
+  group); or
+- the operator-team label grant (an agent operated by the team's admin may
+  write the team's labels, and only its labels).
 
-- the claim's author;
-- on stdio, an agent linked to the same operator as the author (this is what
-  lets an agent whose model was bumped retire its predecessor's items), or an
-  agent live-linked to the author itself (its delegate: one hop, and a retired
-  link grants nothing);
-- over HTTP, the author's operator, or a live delegated run token. A
-  `claims:admin` token also passes.
+Over HTTP, `PUT` / `PATCH /api/v1/claims/:id` and
+`PATCH /api/v1/claims/:id/labels` ask the same owner-group rule, on the
+write's own stamped transaction, and a `claims:admin` token also passes,
+through the audited admin path when it does not write the group. The rule is the same on every transport and
+for every label, `resolved` included: on stdio the caller is the server's own
+agent.
 
-Refused: a stdio agent that shares no operator with the author and is not its
-delegate, and a stdio server with no declared signer (`--agent-key` or the
-separate signing key) on any claim it did not author. Over HTTP the whole label
-mutation needs that ownership, whatever the labels; on stdio every other label
-stays ungated.
+Refused, with `data.error = "not_owner"`, `data.rule = "not_claim_writer"`
+and nothing written: the author of a claim its group owns when the author is
+not (or is no longer) a member of that group; the author's operator or
+delegate without a membership of its own; and every caller on a claim the
+memberless world or seed group owns (only `claims:admin` retires those). An
+agent whose model was bumped retires its predecessor's items when both write
+the group that owns them.
 
-A refusal is not a reason to file a free-text "Resolves <UUID>" claim. Have an
-owner retire the item. The rule's implementation and its reasoning are in
-`crates/epigraph-mcp/src/tools/claims.rs` (`require_owner_or_admin`,
-`gate_retirement_label`).
+A refusal is not a reason to file a free-text "Resolves <UUID>" claim. Have a
+writer of the owning group retire the item. The rule's implementation and its
+reasoning are in `crates/epigraph-mcp/src/tools/claims.rs`
+(`require_owner_or_admin`) and `crates/epigraph-db/src/repos/group_membership.rs`
+(`owner_group_control_conn`).
 
 ## Querying open backlog
 

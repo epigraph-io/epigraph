@@ -3,7 +3,9 @@
 //! claim they retire.
 //!
 //! K1 (ruling R-133, which generalises R-113(2)): an agent's `AUTHORED` /
-//! `asserts` edge, and a supersession act edge, stay on the retired claim.
+//! `asserts` / `CORROBORATED` edge (the last since ownership spec P4: a
+//! re-assertion is the re-asserting agent's record, as authorship is), and a
+//! supersession act edge, stay on the retired claim.
 //! K2: a retracted edge stays on the retired claim.
 //!
 //! The server's pools are the application role (`epigraph_app`); with the
@@ -265,21 +267,38 @@ async fn retract(pool: &PgPool, id: Uuid) {
 
 // ── K1: agent authorship and act edges ──────────────────────────────────────
 
-/// Another agent's `AUTHORED` and a third agent's `asserts` into `x`, and a
-/// third claim's `supports` (the control every act moves).
+/// Another agent's `AUTHORED`, a third agent's `asserts` and a fourth agent's
+/// `CORROBORATED` (a dedup hit or novelty-gate attach, in the shape its
+/// writer gives it) into `x`, and a third claim's `supports` (the control
+/// every act moves).
 struct Authorship {
     authored: Uuid,
     asserts: Uuid,
+    corroborated: Uuid,
     control: Uuid,
 }
 
 async fn seed_authorship(pool: &PgPool, author: Uuid, group: Uuid, x: Uuid) -> Authorship {
     let (w1, _) = fixture::seed_agent_with_group(pool, "k1-mcp-authored-by").await;
     let (w2, _) = fixture::seed_agent_with_group(pool, "k1-mcp-asserted-by").await;
+    let (w3, _) = fixture::seed_agent_with_group(pool, "k1-mcp-corroborated-by").await;
     let y = claim_of(pool, author, group, "k1 mcp third claim").await;
     Authorship {
         authored: edge(pool, (w1, "agent"), (x, "claim"), "AUTHORED", None).await,
         asserts: edge(pool, (w2, "agent"), (x, "claim"), "asserts", None).await,
+        corroborated: edge(
+            pool,
+            (w3, "agent"),
+            (x, "claim"),
+            epigraph_db::CORROBORATED_RELATIONSHIP,
+            Some(serde_json::json!({
+                "tool": "submit_claim",
+                "was_created": false,
+                "corroboration": true,
+                "novelty_band": "corroborated",
+            })),
+        )
+        .await,
         control: edge(pool, (y, "claim"), (x, "claim"), "supports", None).await,
     }
 }
@@ -307,7 +326,7 @@ async fn supersede_claim_k1(pool: &PgPool, inline: bool) {
     settle(&pool, inline).await;
     let act_edge = act_edge_of(&pool, author, x).await;
     let a = seed_authorship(&pool, author, group, x).await;
-    let kept = [a.authored, a.asserts, act_edge];
+    let kept = [a.authored, a.asserts, a.corroborated, act_edge];
     let before = ends(&pool, &kept).await;
 
     let n = supersede_via_mcp(&server, &pool, author, x, status(inline)).await;
@@ -321,7 +340,8 @@ async fn supersede_claim_k1(pool: &PgPool, inline: bool) {
     assert_eq!(
         ends(&pool, &kept).await,
         before,
-        "agent AUTHORED, agent asserts and the act edge stay on the retired claim"
+        "agent AUTHORED, agent asserts, agent CORROBORATED and the act edge stay on the \
+         retired claim"
     );
 }
 
@@ -367,7 +387,7 @@ async fn mark_duplicate_k1(pool: &PgPool, inline: bool) {
     )
     .await;
     edge(&pool, (z, "claim"), (canonical, "claim"), "supports", None).await;
-    let kept = [a.authored, a.asserts, act_edge, colliding];
+    let kept = [a.authored, a.asserts, a.corroborated, act_edge, colliding];
     let before = ends(&pool, &kept).await;
 
     let r = mark_duplicate(
@@ -395,8 +415,8 @@ async fn mark_duplicate_k1(pool: &PgPool, inline: bool) {
     assert_eq!(
         ends(&pool, &kept).await,
         before,
-        "agent AUTHORED, agent asserts, the act edge and the colliding marked edge stay \
-         in force on the duplicate"
+        "agent AUTHORED, agent asserts, agent CORROBORATED, the act edge and the colliding \
+         marked edge stay in force on the duplicate"
     );
 }
 
@@ -429,7 +449,15 @@ async fn consolidate_claims_k1(pool: &PgPool, inline: bool) {
         Some(act_marker()),
     )
     .await;
-    let kept = [a1.authored, a1.asserts, act1, a2.authored, a2.asserts];
+    let kept = [
+        a1.authored,
+        a1.asserts,
+        a1.corroborated,
+        act1,
+        a2.authored,
+        a2.asserts,
+        a2.corroborated,
+    ];
     let before = ends(&pool, &kept).await;
 
     let r = consolidate_claims(
@@ -464,7 +492,8 @@ async fn consolidate_claims_k1(pool: &PgPool, inline: bool) {
     assert_eq!(
         ends(&pool, &kept).await,
         before,
-        "agent AUTHORED, agent asserts and the act edge stay on their sources"
+        "agent AUTHORED, agent asserts, agent CORROBORATED and the act edge stay on their \
+         sources"
     );
 }
 
