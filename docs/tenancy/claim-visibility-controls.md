@@ -387,7 +387,7 @@ nothing is changed and the classification is returned as it stands. The repo wra
 (`ClaimRepository::publicize_conn`) answers `not_found` as a missing claim and any refusal as a
 designed refusal, so a caller never sees a partial act.
 
-### 4.3 `epigraph_share_claims_with_team(p_claim_ids uuid[], p_group_id uuid, p_reason text)`
+### 4.3 `epigraph_share_claims_with_team(p_claim_ids uuid[], p_group_id uuid, p_reason text, p_hull boolean)`
 
 This handles `private → team`. Each claim must be `('group', H)`, where `H` is the caller's home
 group (its own personal group, or its operator's for an operated caller). The caller must be a
@@ -425,13 +425,45 @@ it never answers `shared` or writes the audit row for a claim it did not move. V
 `group`, so this is not a widening and the GUC is not armed. Propagation re-owns the derived
 rows. Pinned evidence keeps its pin owner. Edges take the meet as usual, since narrowing and
 group-to-group moves are not blocked. One `security_events` row, `claim.shared_with_team`, is
-written. There is no `team → private` and no `team → other team`. Those are privatization's
-job (another session), not this one.
+written. `narrow_claims` (396) is the way back; there is no `team → other team`.
+
+**Saved revisions (migration 440, share-with-team ruling R9).** With `p_hull` the act also moves
+the claims' saved revisions: the `supersedes` chain both ways and the step-lineage siblings, to a
+fixed point, among the rows of `H` only. Each round is locked before the next is read, so a
+revision committed while the act waited is taken along; one that changed after it was read fails
+the call (`VIS04`), and a retry reads the new state.
+
+* Every row is classified as if it had been named, so a sealed revision refuses the call under its
+  own id. The answer's `reached_from` says whose revision it is (NULL for a named claim).
+* `refused_lineage_elsewhere`: a revision next to the claim is in a THIRD group and the caller
+  reads it. Opt out, or move that revision first. A revision the caller cannot read is never
+  mentioned, and one that is public, or already in the target, does not stop the act.
+* A rejected proposal is left behind, with whatever lies past it.
+* More than 500 rows in all is refused (`VIS03`); so is a NULL `p_hull`.
+* The audit row's `claim_ids` names every moved id (396's undo window matches on it), and
+  `named_claim_ids` and `hull` say what was asked.
+
+The three-argument form is the same act without revisions, for a binary built before 440.
+Publicize takes no revisions: publishing a draft's history is a separate decision, so the answer
+lists the revisions that stay behind instead.
 
 ### 4.4 Surfaces
 
+Share and publicize **preview by default** (MCP and REST alike): the act runs only with
+`dry_run: false`. Besides `{results}` the answer carries
+
+* `changed`: whether anything was changed;
+* `next_step`, on a dry run: how to go ahead, or that the call would be refused;
+* `results[].revision_of`: the claim a moved revision belongs to;
+* `undo`: `{to, claim_ids, not_yours}`, the `narrow_claims` call that takes the act back.
+  `not_yours` are moved claims someone else wrote, which that call would refuse for the caller;
+* `revisions_left_behind`: revisions the caller reads and the new audience does not. After
+  `narrow_claims`, those the wider audience still reads.
+
+`hull` (share, default true) turns the saved revisions of §4.3 off.
+
 * MCP `publicize_claims {claim_ids: [..≤500], reason}`, `share_claims_with_team {claim_ids,
-  group_id, reason}` and `set_default_group {group_id?, private?, agent_id?}` (the last two since
+  group_id, reason, hull?}` and `set_default_group {group_id?, private?, agent_id?}` (the last two since
   209, section 7.3). All need `claims:write`
   (`scope_map.rs`). Each runs on the caller's own stamped transaction (`begin_author_stamped_tx`)
   and calls the definer.
@@ -451,8 +483,10 @@ Both acts also take a `selection` instead of `claim_ids` (MCP and REST alike):
 `outgoing`, depth 3 (at most 10). `edge_types` is limited to claim-to-claim structural and
 epistemic links (`decomposes_to`, `supports`, `corroborates`, `elaborates`, `specializes`,
 `generalizes`, `refines`, `section_follows`, `continues_argument`); every stored spelling of each
-is followed. With `dry_run: true` either form returns the plan and changes nothing (the
-transaction is dropped).
+is followed. Unless `dry_run` is false either form returns the plan and changes nothing (the
+transaction is dropped). A planned claim's saved revisions join the plan with it (`revision_of`);
+one that may not move makes the claim a boundary, and the boundary names it
+(`because_of_revision`).
 
 The walk (`epigraph_engine::visibility_act::plan`) adds no authority:
 

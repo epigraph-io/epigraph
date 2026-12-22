@@ -30,6 +30,14 @@
 #          not published; a second reader of the private space who is not in
 #          the team stops the share.
 #   PUBLISH PAT publishes a team claim over HTTP; NEW and SAM read it.
+#   PREVIEW a call that does not say dry_run changes nothing on either server
+#          and says how to go ahead.
+#   HISTORY a claim superseded over MCP is shared with its earlier version:
+#          SAM opens both, the audit names both, and the `undo` the answer
+#          carries, sent back as it stands, returns both; SAM then opens
+#          neither. hull: false leaves the earlier version and says so. An
+#          earlier version in another team PAT reads refuses the share; one
+#          PAT cannot read is not mentioned.
 #   TWICE  two simultaneous shares of one claim: one moves it, the other is
 #          refused, and there is one audit record.
 #
@@ -301,6 +309,59 @@ e2e_check "published over HTTP" publicized "$(field "$OUT" 'd["results"][0]["out
 e2e_check "it is public, still the team's" "public team" "$(where "$GATED")"
 e2e_check "an outsider reads it" 200 \
   "$(status "$(rest "$(e2e_mint "$(q 'SELECT gen_random_uuid()')" "$E2E_WRITER" $S)" GET "/api/v1/claims/$GATED")")"
+
+# ---------------------------------------------------------------------------
+echo; echo "=== PREVIEW: a call that does not say dry_run changes nothing ==="
+PRE="$(note "$T_PAT" "previewed")"
+BEFORE="$(audits)"
+ARGS="{\"claim_ids\":[\"$PRE\"],\"group_id\":\"$TEAM\",\"reason\":\"e2e\"}"
+SHAPE='[d["dry_run"], d["changed"], d["results"], [c["claim_id"] for c in d["plan"]["claims"]], "dry_run" in d["next_step"]]'
+WANT="[true, false, [], [\"$PRE\"], true]"
+e2e_check "over MCP: a preview" "$WANT" "$(field "$(mcp "$T_PAT" share_claims_with_team "$ARGS")" "$SHAPE")"
+e2e_check "over HTTP: a preview" "$WANT" "$(field "$(rest "$T_PAT" POST $SHARE "$ARGS")" "$SHAPE")"
+e2e_check "publicize over HTTP: a preview" "$WANT" \
+  "$(field "$(rest "$T_PAT" POST $PUBLISH "{\"claim_ids\":[\"$PRE\"],\"reason\":\"e2e\"}")" "$SHAPE")"
+e2e_check "nothing moved, nothing audited" "group pat $BEFORE" "$(where "$PRE") $(audits)"
+
+# ---------------------------------------------------------------------------
+echo; echo "=== HISTORY: earlier versions go along, and the undo brings them back ==="
+revise() {  # <claim>: supersede it over MCP; prints the new version's id
+  field "$(mcp "$T_PAT" supersede_claim "{\"claim_id\":\"$1\",\"content\":\"revised $(q 'SELECT gen_random_uuid()')\",\"truth_value\":0.8,\"reason\":\"e2e\"}")" \
+    'd.get("new_claim_id") or d.get("claim_id")'
+}
+V1="$(note "$T_PAT" "first version")"
+V2="$(revise "$V1")"
+e2e_check "CALIBRATION: the new version is private and points at the old" "group pat $V1" \
+  "$(where "$V2") $(q "SELECT supersedes FROM claims WHERE id = '$V2'")"
+OUT="$(mcp "$T_PAT" share_claims_with_team "$(share_args "$V2")")"
+e2e_check "both moved; the old one named as its revision" "[[\"$V2\", null], [\"$V1\", \"$V2\"]]" \
+  "$(field "$OUT" 'sorted([[r["claim_id"], r.get("revision_of")] for r in d["results"]], key=lambda r: r[1] or "")')"
+opens() { for c in "$@"; do status "$(rest "$T_SAM" GET "/api/v1/claims/$c")"; printf ' '; done; }
+e2e_check "sam opens both" "200 200 " "$(opens "$V1" "$V2")"
+e2e_check "the audit names both" 2 \
+  "$(q "SELECT count(*) FROM security_events, jsonb_array_elements_text(details->'claim_ids') x
+         WHERE event_type = 'claim.shared_with_team' AND x IN ('$V1', '$V2')")"
+UNDO="$(field "$OUT" 'json.dumps({"claim_ids": d["undo"]["claim_ids"], "to": d["undo"]["to"], "reason": "e2e undo"})')"
+e2e_check "the undo returns both" "[\"narrowed\", \"narrowed\"]" \
+  "$(field "$(rest "$T_PAT" POST /api/v1/claims/narrow "$UNDO")" '[r["outcome"] for r in d["results"]]')"
+e2e_check "both are pat's again" "group pat/group pat" "$(where "$V1")/$(where "$V2")"
+e2e_check "sam opens neither" "404 404 " "$(opens "$V1" "$V2")"
+ONLY="{\"claim_ids\":[\"$V2\"],\"group_id\":\"$TEAM\",\"dry_run\":false,\"hull\":false,\"reason\":\"e2e\"}"
+e2e_check "hull: false leaves the old one and says so" "[\"$V1\"]" \
+  "$(field "$(rest "$T_PAT" POST $SHARE "$ONLY")" 'd["revisions_left_behind"]')"
+e2e_check "only the new one moved" "group pat/group team" "$(where "$V1")/$(where "$V2")"
+W1="$(note "$T_PAT" "a version that went to another team")"
+W2="$(revise "$W1")"
+q "UPDATE claims SET owner_group_id = '$OTHER' WHERE id = '$W1'" >/dev/null
+e2e_check_like "a version in another team stops the share (MCP)" '^refused .*(revision|version)' \
+  "$(mcp "$T_PAT" share_claims_with_team "$(share_args "$W2")")"
+e2e_check_like "a version in another team stops the share (HTTP)" '^409 .*(revision|version)' \
+  "$(rest "$T_PAT" POST $SHARE "$(share_args "$W2")")"
+e2e_check "it stays private" "group pat" "$(where "$W2")"
+q "UPDATE claims SET owner_group_id = '$E2E_WRITER_GROUP' WHERE id = '$W1'" >/dev/null
+OUT="$(rest "$T_PAT" POST $SHARE "$(share_args "$W2")")"
+e2e_check "a version pat cannot read: the share goes ahead" 200 "$(status "$OUT")"
+e2e_check "and does not mention it" 0 "$(printf '%s' "$OUT" | grep -c "$W1")"
 
 # ---------------------------------------------------------------------------
 echo; echo "=== TWICE: two shares of one claim at once ==="

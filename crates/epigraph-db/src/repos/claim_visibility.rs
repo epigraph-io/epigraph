@@ -165,6 +165,10 @@ pub struct VisibilityActOutcome {
     pub claim_id: Uuid,
     /// `publicized` / `already_public`, or `shared`.
     pub outcome: String,
+    /// `None` for a claim the call named. For a saved revision that a share
+    /// takes along (migration 440), the claim it is a revision of: a named
+    /// one, or another revision.
+    pub revision_of: Option<Uuid>,
 }
 
 impl VisibilityActOutcome {
@@ -238,7 +242,7 @@ pub fn preview_refusal(act: &str, outcomes: &[VisibilityActOutcome]) -> Option<D
         act,
         outcomes
             .iter()
-            .map(|o| (o.claim_id, o.outcome.clone()))
+            .map(|o| (o.claim_id, o.outcome.clone(), o.revision_of))
             .collect(),
         &["publicize", "already_public", "share"],
     )
@@ -309,6 +313,7 @@ fn is_state_refusal(outcome: &str) -> bool {
             | "refused_sealed_edge"
             | "refused_rejected"
             | "refused_not_committed"
+            | "refused_lineage_elsewhere"
     )
 }
 
@@ -317,24 +322,27 @@ fn is_state_refusal(outcome: &str) -> bool {
 /// missing claim (an unreadable claim must not read as "exists, forbidden").
 fn outcomes_or_refusal(
     act: &str,
-    rows: Vec<(Uuid, String)>,
+    rows: Vec<(Uuid, String, Option<Uuid>)>,
     ok: &[&str],
 ) -> Result<Vec<VisibilityActOutcome>, DbError> {
-    if let Some((id, _)) = rows.iter().find(|(_, o)| o == "not_found") {
+    if let Some((id, ..)) = rows.iter().find(|(_, o, _)| o == "not_found") {
         return Err(DbError::NotFound {
             entity: "claim".to_string(),
             id: *id,
         });
     }
-    let refused: Vec<&(Uuid, String)> = rows
+    let refused: Vec<&(Uuid, String, Option<Uuid>)> = rows
         .iter()
-        .filter(|(_, o)| !ok.contains(&o.as_str()))
+        .filter(|(_, o, _)| !ok.contains(&o.as_str()))
         .collect();
     if !refused.is_empty() {
-        let state_only = refused.iter().all(|(_, o)| is_state_refusal(o));
+        let state_only = refused.iter().all(|(_, o, _)| is_state_refusal(o));
         let detail = refused
             .iter()
-            .map(|(id, o)| format!("{id}: {}", refusal_text(o)))
+            .map(|(id, o, of)| match of {
+                None => format!("{id}: {}", refusal_text(o)),
+                Some(of) => format!("{id} (a saved revision of {of}): {}", refusal_text(o)),
+            })
             .collect::<Vec<_>>()
             .join("; ");
         return Err(DbError::Refused {
@@ -348,7 +356,11 @@ fn outcomes_or_refusal(
     }
     Ok(rows
         .into_iter()
-        .map(|(claim_id, outcome)| VisibilityActOutcome { claim_id, outcome })
+        .map(|(claim_id, outcome, revision_of)| VisibilityActOutcome {
+            claim_id,
+            outcome,
+            revision_of,
+        })
         .collect())
 }
 
@@ -411,7 +423,7 @@ fn narrow_outcomes_or_refusal(
 async fn preview_conn(
     conn: &mut PgConnection,
     claim_ids: &[Uuid],
-    share_into: Option<Uuid>,
+    share_into: Option<(Uuid, bool)>,
 ) -> Result<Vec<VisibilityActOutcome>, DbError> {
     let mut ids: Vec<Uuid> = claim_ids.to_vec();
     ids.sort_unstable();
@@ -431,21 +443,22 @@ async fn preview_conn(
             .await?;
         let rows = match share_into {
             None => {
-                sqlx::query_as::<_, (Uuid, String)>(
-                    "SELECT claim_id, outcome \
+                sqlx::query_as::<_, (Uuid, String, Option<Uuid>)>(
+                    "SELECT claim_id, outcome, NULL::uuid \
                        FROM public.epigraph_publicize_claims($1, 'preview')",
                 )
                 .bind(&call)
                 .fetch_all(&mut *conn)
                 .await
             }
-            Some(group) => {
-                sqlx::query_as::<_, (Uuid, String)>(
-                    "SELECT claim_id, outcome \
-                       FROM public.epigraph_share_claims_with_team($1, $2, 'preview')",
+            Some((group, hull)) => {
+                sqlx::query_as::<_, (Uuid, String, Option<Uuid>)>(
+                    "SELECT claim_id, outcome, reached_from \
+                       FROM public.epigraph_share_claims_with_team($1, $2, 'preview', $3)",
                 )
                 .bind(&call)
                 .bind(group)
+                .bind(hull)
                 .fetch_all(&mut *conn)
                 .await
             }
@@ -458,13 +471,18 @@ async fn preview_conn(
             .execute(&mut *conn)
             .await?;
         let rows = rows.map_err(map_vis_error)?;
-        out.extend(
-            rows.into_iter()
-                .filter(|(id, _)| *id != sentinel)
-                .map(|(claim_id, outcome)| VisibilityActOutcome { claim_id, outcome }),
-        );
+        out.extend(rows.into_iter().filter(|(id, ..)| *id != sentinel).map(
+            |(claim_id, outcome, revision_of)| VisibilityActOutcome {
+                claim_id,
+                outcome,
+                revision_of,
+            },
+        ));
     }
-    out.sort_by_key(|o| o.claim_id);
+    // One row per claim: a revision found from two chunks, or named in one
+    // and found from another, is the named row if there is one.
+    out.sort_by_key(|o| (o.claim_id, o.revision_of));
+    out.dedup_by_key(|o| o.claim_id);
     Ok(out)
 }
 
@@ -500,6 +518,11 @@ fn refusal_text(outcome: &str) -> &'static str {
         "refused_sealed_edge" => {
             "an edge on the claim or its evidence is sealed (encrypted) for the group that owns \
              it now; unseal it first"
+        }
+        // Migration 440.
+        "refused_lineage_elsewhere" => {
+            "a saved revision of the claim is in another group, and the target team could not \
+             open it; move that revision too, or share without revisions (hull: false)"
         }
         "refused_rejected" => {
             "the claim is a rejected proposal; a rejected proposal is neither shared nor published"
@@ -1003,8 +1026,8 @@ impl ClaimRepository {
         claim_ids: &[Uuid],
         reason: &str,
     ) -> Result<Vec<VisibilityActOutcome>, DbError> {
-        let rows = sqlx::query_as::<_, (Uuid, String)>(
-            "SELECT claim_id, outcome FROM public.epigraph_publicize_claims($1, $2)",
+        let rows = sqlx::query_as::<_, (Uuid, String, Option<Uuid>)>(
+            "SELECT claim_id, outcome, NULL::uuid FROM public.epigraph_publicize_claims($1, $2)",
         )
         .bind(claim_ids)
         .bind(reason)
@@ -1016,7 +1039,9 @@ impl ClaimRepository {
 
     /// Move private claims (`('group', home)`) into a team the session principal
     /// writes. All or nothing. One `claim.shared_with_team` audit row is written
-    /// (migration 206 section 5).
+    /// (migration 206 section 5). With `hull` (migration 440) their saved
+    /// revisions private to the same home group move too, and the outcomes
+    /// list them ([`VisibilityActOutcome::revision_of`]).
     ///
     /// # Errors
     /// As [`Self::publicize_conn`].
@@ -1028,13 +1053,16 @@ impl ClaimRepository {
         claim_ids: &[Uuid],
         group_id: Uuid,
         reason: &str,
+        hull: bool,
     ) -> Result<Vec<VisibilityActOutcome>, DbError> {
-        let rows = sqlx::query_as::<_, (Uuid, String)>(
-            "SELECT claim_id, outcome FROM public.epigraph_share_claims_with_team($1, $2, $3)",
+        let rows = sqlx::query_as::<_, (Uuid, String, Option<Uuid>)>(
+            "SELECT claim_id, outcome, reached_from \
+               FROM public.epigraph_share_claims_with_team($1, $2, $3, $4)",
         )
         .bind(claim_ids)
         .bind(group_id)
         .bind(reason)
+        .bind(hull)
         .fetch_all(&mut *conn)
         .await
         .map_err(map_vis_error)?;
@@ -1118,8 +1146,83 @@ impl ClaimRepository {
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
         group_id: Uuid,
+        hull: bool,
     ) -> Result<Vec<VisibilityActOutcome>, DbError> {
-        preview_conn(conn, claim_ids, Some(group_id)).await
+        preview_conn(conn, claim_ids, Some((group_id, hull))).await
+    }
+
+    /// Of `claim_ids`, those `narrow_claims` would refuse the session
+    /// principal as not its own (396's rule: written by neither it nor an
+    /// agent whose human it is). A widening act moves such a claim on group
+    /// authority, and its mover cannot undo it.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn not_narrowable_by_session_conn(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        claim_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT c.id FROM claims c \
+              WHERE c.id = ANY($1) \
+                AND c.agent_id IS DISTINCT FROM public.epigraph_principal_id() \
+                AND public.epigraph_human_of(c.agent_id, false) \
+                    IS DISTINCT FROM public.epigraph_principal_id() \
+                /* {VISIBILITY:c} */ \
+              ORDER BY c.id",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(claim_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
+    /// Saved revisions of `claim_ids` (the `supersedes` neighbours and the
+    /// step-lineage siblings, one hop, a rejected proposal aside) that the
+    /// viewer reads and that are not where their claim is: for a claim just
+    /// widened (`widened`), those still in a group that is not the claim's;
+    /// for one just narrowed, those still public or another group's.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn revisions_apart_conn(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        claim_ids: &[Uuid],
+        widened: bool,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT DISTINCT o.id \
+               FROM claims c \
+               CROSS JOIN LATERAL ( \
+                    SELECT c.supersedes AS id WHERE c.supersedes IS NOT NULL \
+                    UNION ALL \
+                    SELECT s.id FROM claims s WHERE s.supersedes = c.id \
+                    UNION ALL \
+                    SELECT b.id FROM claims b WHERE b.step_lineage_id = c.step_lineage_id \
+               ) n \
+               JOIN claims o ON o.id = n.id \
+              WHERE c.id = ANY($1) AND NOT o.id = ANY($1) \
+                AND o.candidate_state IS DISTINCT FROM 'rejected' \
+                AND (o.visibility = 'group' OR NOT $2) \
+                AND (o.visibility::text, CASE WHEN o.visibility = 'group' \
+                                              THEN o.owner_group_id END) \
+                    IS DISTINCT FROM (c.visibility::text, CASE WHEN c.visibility = 'group' \
+                                                               THEN c.owner_group_id END) \
+                /* {VISIBILITY:o} */ \
+              ORDER BY o.id",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(claim_ids)
+            .bind(widened);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
     }
 
     /// Of `claim_ids`, those this SESSION cannot write: the claim is not
@@ -1250,7 +1353,7 @@ mod tests {
         let text = refusal_text("refused_not_writer");
         assert!(text.contains("live writer or admin"), "{text}");
         assert_ne!(refusal_text("refused_not_author"), "refused");
-        let rows = vec![(g(1), "refused_not_writer".to_string())];
+        let rows = vec![(g(1), "refused_not_writer".to_string(), None)];
         match outcomes_or_refusal("share_claims_with_team", rows, &["shared"]) {
             Err(DbError::Refused {
                 kind: RefusalKind::Authority,
@@ -1270,14 +1373,14 @@ mod tests {
     #[test]
     fn not_found_wins_and_refusals_change_nothing() {
         let rows = vec![
-            (g(1), "refused_not_admin".to_string()),
-            (g(2), "not_found".to_string()),
+            (g(1), "refused_not_admin".to_string(), None),
+            (g(2), "not_found".to_string(), None),
         ];
         assert!(matches!(
             outcomes_or_refusal("x", rows, &["publicized"]),
             Err(DbError::NotFound { id, .. }) if id == g(2)
         ));
-        let rows = vec![(g(1), "refused_sealed".to_string())];
+        let rows = vec![(g(1), "refused_sealed".to_string(), None)];
         assert!(matches!(
             outcomes_or_refusal("x", rows, &["publicized"]),
             Err(DbError::Refused {
@@ -1286,8 +1389,8 @@ mod tests {
             })
         ));
         let rows = vec![
-            (g(1), "refused_sealed".to_string()),
-            (g(3), "refused_not_admin".to_string()),
+            (g(1), "refused_sealed".to_string(), None),
+            (g(3), "refused_not_admin".to_string(), None),
         ];
         assert!(matches!(
             outcomes_or_refusal("x", rows, &["publicized"]),
@@ -1297,8 +1400,8 @@ mod tests {
             })
         ));
         let rows = vec![
-            (g(1), "publicized".to_string()),
-            (g(2), "already_public".to_string()),
+            (g(1), "publicized".to_string(), None),
+            (g(2), "already_public".to_string(), None),
         ];
         assert_eq!(
             outcomes_or_refusal("x", rows, &["publicized", "already_public"])
@@ -1308,12 +1411,31 @@ mod tests {
         );
     }
 
+    /// A refused revision the caller did not name is reported with the claim
+    /// that brought it in; a refusal of a named claim is not.
+    #[test]
+    fn a_refused_revision_names_the_claim_it_belongs_to() {
+        let refusal = |of| {
+            let rows = vec![(g(2), "refused_sealed".to_string(), of)];
+            match outcomes_or_refusal("share_claims_with_team", rows, &["shared"]) {
+                Err(DbError::Refused { message, .. }) => message,
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        };
+        let text = refusal(Some(g(1)));
+        assert!(
+            text.contains(&format!("{} (a saved revision of {})", g(2), g(1))),
+            "{text}"
+        );
+        assert!(!refusal(None).contains("saved revision"));
+    }
+
     /// Migration 242's outcome is an AUTHORITY refusal (403 / INVALID_REQUEST),
     /// never a state one, and its text names the reason rather than the
     /// catch-all "refused".
     #[test]
     fn an_operated_agent_refusal_is_an_authority_refusal_that_says_why() {
-        let rows = vec![(g(1), "refused_not_human".to_string())];
+        let rows = vec![(g(1), "refused_not_human".to_string(), None)];
         match outcomes_or_refusal("share_claims_with_team", rows, &["shared"]) {
             Err(DbError::Refused {
                 kind: RefusalKind::Authority,

@@ -158,7 +158,7 @@ async fn visibility_of(pool: &PgPool, claim: Uuid) -> String {
 }
 
 fn publicize_body(claim: Uuid) -> Value {
-    json!({"claim_ids": [claim], "reason": "publish the reading"})
+    json!({"claim_ids": [claim], "dry_run": false, "reason": "publish the reading"})
 }
 
 #[sqlx::test(migrations = "../../migrations")]

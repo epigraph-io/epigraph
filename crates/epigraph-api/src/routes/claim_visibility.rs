@@ -6,7 +6,7 @@
 //!   team admins only (owner decision D-V2), never an operated agent
 //!   (migration 242);
 //! * `POST /api/v1/claims/share-with-team`
-//!   `{claim_ids | selection, dry_run?, group_id, reason}`:
+//!   `{claim_ids | selection, dry_run?, hull?, group_id, reason}`:
 //!   private → a team the caller writes by its own membership, never by an
 //!   operated agent (migration 242);
 //! * `POST /api/v1/claims/narrow` `{claim_ids, to: group | private, reason}`:
@@ -19,6 +19,8 @@
 //! * `PUT /api/v1/agents/:id/default-group`, the same body: the default of an
 //!   agent the caller operates through a live, non-retired operator link (or
 //!   of the caller itself), migration 209.
+//!
+//! Publicize and share PREVIEW by default: they act only on `dry_run: false`.
 //!
 //! Each runs ONE transaction stamped as the caller (`AppState::write_as`) and
 //! calls the migration-206 (or 209) definer on it. The definer makes the authority
@@ -41,6 +43,10 @@ use epigraph_engine::visibility_act::{
     self, ActReport, ActTarget, NarrowTo, Selection, WideningAct,
 };
 
+const fn yes() -> bool {
+    true
+}
+
 /// `POST /api/v1/claims/publicize`.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct PublicizeClaimsRequest {
@@ -51,8 +57,8 @@ pub struct PublicizeClaimsRequest {
     /// 02d9e9a1).
     #[serde(default)]
     pub selection: Option<SelectionRequest>,
-    /// `true`: change nothing, return the plan.
-    #[serde(default)]
+    /// `true` (the default): change nothing, return the plan. `false`: act.
+    #[serde(default = "yes")]
     pub dry_run: bool,
     /// Required; recorded in the `claim.publicized` audit event.
     pub reason: String,
@@ -69,9 +75,13 @@ pub struct ShareClaimsWithTeamRequest {
     /// 02d9e9a1).
     #[serde(default)]
     pub selection: Option<SelectionRequest>,
-    /// `true`: change nothing, return the plan.
-    #[serde(default)]
+    /// `true` (the default): change nothing, return the plan. `false`: act.
+    #[serde(default = "yes")]
     pub dry_run: bool,
+    /// `true` (the default): the claims' saved revisions private to the same
+    /// home group move with them. `false`: only the claims named.
+    #[serde(default = "yes")]
+    pub hull: bool,
     /// The team to move them into.
     pub group_id: Uuid,
     /// Required; recorded in the `claim.shared_with_team` audit event.
@@ -106,6 +116,9 @@ pub struct NarrowClaimsItem {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NarrowClaimsResponse {
     pub results: Vec<NarrowClaimsItem>,
+    /// Saved revisions of these claims still with the wider audience.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revisions_left_behind: Vec<Uuid>,
 }
 
 /// A root claim and the closure to walk from it
@@ -164,6 +177,9 @@ pub struct VisibilityActItem {
     pub claim_id: Uuid,
     /// `publicized` / `already_public`, or `shared`.
     pub outcome: String,
+    /// Set for a saved revision that moved along: the claim it belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_of: Option<Uuid>,
 }
 
 /// The response of both claim acts.
@@ -180,6 +196,20 @@ pub struct VisibilityActResponse {
     pub plan: Option<serde_json::Value>,
     /// Empty on a dry run.
     pub results: Vec<VisibilityActItem>,
+    /// Whether anything was changed.
+    pub changed: bool,
+    /// On a dry run, how to go ahead or why the call would be refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<&'static str>,
+    /// The `POST /api/v1/claims/narrow` body (less its reason) that takes the
+    /// act back, and `not_yours`, the moved claims the caller cannot narrow
+    /// (`epigraph_engine::visibility_act::Undo`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub undo: Option<visibility_act::Undo>,
+    /// Saved revisions the caller reads that the new audience cannot open.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revisions_left_behind: Vec<Uuid>,
 }
 
 /// The response of both default-group routes.
@@ -265,6 +295,8 @@ fn target_of(
 }
 
 fn respond(report: ActReport, dry_run: bool) -> Result<Json<VisibilityActResponse>, ApiError> {
+    let changed = report.changed();
+    let next_step = report.next_step(dry_run);
     let plan = report
         .plan
         .map(serde_json::to_value)
@@ -281,8 +313,13 @@ fn respond(report: ActReport, dry_run: bool) -> Result<Json<VisibilityActRespons
             .map(|o| VisibilityActItem {
                 claim_id: o.claim_id,
                 outcome: o.outcome,
+                revision_of: o.revision_of,
             })
             .collect(),
+        changed,
+        next_step,
+        undo: report.undo,
+        revisions_left_behind: report.revisions_left_behind,
     }))
 }
 
@@ -299,8 +336,8 @@ fn act_error(e: epigraph_engine::visibility_act::VisibilityActError) -> ApiError
 }
 
 /// `POST /api/v1/claims/publicize`: by `claim_ids`, or by a `selection`
-/// walked from a root (backlog 02d9e9a1); `dry_run` returns the plan and
-/// changes nothing.
+/// walked from a root (backlog 02d9e9a1); `dry_run`, the default, returns the
+/// plan and changes nothing.
 ///
 /// # Errors
 /// 400 bad request (or a selection over 500 claims), 404 a claim (or root)
@@ -362,14 +399,16 @@ pub async fn narrow_claims(
         reason: "\"group\" (leave public) or \"private\" (leave a team)".to_string(),
     })?;
     let mut tx = state.write_as(&viewer, "narrow_claims").await?;
-    let outcomes = visibility_act::narrow_claims(&mut tx, &body.claim_ids, to, &body.reason)
+    let report = visibility_act::narrow_claims(&mut tx, &viewer, &body.claim_ids, to, &body.reason)
         .await
         .map_err(act_error)?;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit: {e}"),
     })?;
     Ok(Json(NarrowClaimsResponse {
-        results: outcomes
+        revisions_left_behind: report.revisions_left_behind,
+        results: report
+            .results
             .into_iter()
             .map(|o| NarrowClaimsItem {
                 claim_id: o.claim_id,
@@ -400,6 +439,7 @@ pub async fn share_claims_with_team(
         &viewer,
         WideningAct::ShareWithTeam {
             group_id: body.group_id,
+            hull: body.hull,
         },
         &target,
         &body.reason,

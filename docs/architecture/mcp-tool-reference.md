@@ -778,7 +778,9 @@ claims; edges are narrowed, never widened. Audited as one `claim.narrowed`
 security event carrying the caller's reason.
 
 **Response.** `{results: [{claim_id, outcome: narrowed, readers_losing,
-admitted_by: no_reader_loses | undo_window}]}`.
+admitted_by: no_reader_loses | undo_window}], revisions_left_behind}`: the last
+names saved revisions of these claims the wider audience still reads. To take a
+share back whole, pass every id in its `undo.claim_ids`.
 
 ## find_agent
 

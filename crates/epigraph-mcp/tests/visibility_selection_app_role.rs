@@ -1011,6 +1011,7 @@ async fn a_malformed_selection_is_refused(pool: PgPool) {
             selection: Some(selection(r)),
             group_id: t.to_string(),
             reason: "both".to_string(),
+            dry_run: Some(false),
             ..ShareClaimsWithTeamParams::default()
         },
         Some(&token(alice)),
@@ -1046,7 +1047,10 @@ async fn an_engine_dry_run_committed_by_its_caller_changes_nothing(pool: PgPool)
     let report = act(
         &mut tx,
         &v,
-        WideningAct::ShareWithTeam { group_id: t },
+        WideningAct::ShareWithTeam {
+            group_id: t,
+            hull: true,
+        },
         &ActTarget::Selection(Selection::new(r, None, None, None).expect("selection")),
         "a dry run its caller commits",
         true,

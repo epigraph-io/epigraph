@@ -1625,13 +1625,15 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// 405's. 426 re-states 405's oracle (the experiment arms), so its runbook
 /// goes before 421's; 430 re-states 406's share (whose body 406's undo
 /// checks), so its runbook goes before 426's; 439 re-states 430's share and
-/// 413's publicize, so its runbook goes first of all.
+/// 413's publicize, so its runbook goes before those; 440 re-states
+/// 439's share, so its runbook goes first of all.
 ///
 /// Each runbook is named by its full literal path: the CI shard planner maps
 /// a literal path to the file it names, and a bare directory literal would
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
+        "../../docs/runbooks/440-undo.sql",
         "../../docs/runbooks/439-undo.sql",
         "../../docs/runbooks/430-undo.sql",
         "../../docs/runbooks/426-undo.sql",

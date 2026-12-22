@@ -341,16 +341,20 @@ everything in terms of that set.
   * each id, after the visibility check (an unreadable id is `not_found`, never "exists but
     forbidden");
   * plus the **lineage hull**, unless the caller opts out (included by default, R9).
-* **The lineage hull.** `epigraph_content_lineage_hull` (080) walks the `supersedes` chain in both
-  directions, plus `step_lineage_id` siblings at one hop.
+* **The lineage hull.** The `supersedes` chain in both directions, plus `step_lineage_id`
+  siblings, to a fixed point (migration 440, `epigraph_share_claims_with_team(.., p_hull)`).
   * The problem it solves: share a successor and leave its predecessor private, and every team
     member reads a `supersedes` UUID that resolves to nothing. That is an existence oracle on
     the private corpus.
   * Hull members that are not in the source group, or are sealed, are **held** (refused with a
-    reason). They are not silently dropped.
-  * The hull's depth cap of 64 is a truncation. For a widening that is fail-safe: a truncated
-    hull shares less. For an undo it is not, so the undo replays the manifest (section 4.8) and
-    never re-walks the hull.
+    reason). They are not silently dropped. Two exceptions: a revision the caller cannot READ is
+    not mentioned at all, because naming it would be the oracle; and a rejected proposal stays
+    behind, with whatever lies past it.
+  * Not 080's `epigraph_content_lineage_hull`: that reads every group's rows, so its answer and
+    its size would tell the caller about revisions they may not read, and it takes no lock. 440's
+    walk reads the source group's rows only and locks each round before it reads the next.
+  * No truncation: the call is refused (`VIS03`) past 500 rows in all. The undo works from the
+    audit row's `claim_ids`, which names every moved revision, and never re-walks the hull.
 
 ### 3.2 Workflow
 
@@ -821,7 +825,7 @@ The same rules apply on all three surfaces:
 | `share_apply` | `plan_id`, `plan_digest`, `reason` | `claims:write` | human only (R1); applies batch by batch; resumable by calling it again; refuses `readers_losing > 0` with `SHR11` (R2) |
 | `share_status` | `plan_id` | `claims:read` | the plan's state, cursor and per-batch outcomes; readable by the actor and by admins of either group |
 | `share_undo` | `plan_id`, `reason` | `claims:write` | Undoes a share, move or publicize inside the window (R3, R7). Callable by a human live admin of the source group (share, move) or of the owning group (publicize). Outside the window it answers `SHR12 window closed: maintenance only`. If anyone outside the original audience has built on the plan, it answers `SHR13 built on: maintenance only` and lists the blocking rows (R8). All or nothing. |
-| `share_claims_with_team`, `publicize_claims` (206) | unchanged, plus `dry_run: bool`, **default true** after P1 | `claims:write` | human only after P1 (R1); kept for one-shot use of up to 500 ids; internally a one-batch plan, so each gets the windowed undo too |
+| `share_claims_with_team`, `publicize_claims` (206) | as built, plus `dry_run: bool`, **default true** since P1, and for share `hull: bool`, default true | `claims:write` | human only since P1 (R1); the answer names the `undo` call and any revisions left behind; kept for one-shot use of up to 500 ids; internally a one-batch plan, so each gets the windowed undo too |
 | `narrow_claims` (396, built) | `claim_ids`, `to: group\|private`, `reason` | `claims:write` | a person's own claims; admitted when `readers_losing = 0` or inside the undo window of the caller's own act, else `SHR11` / `SHR13` (section 4.5) |
 
 Past the window, or after an R8 refusal, an undo is maintenance-only (section 5.3).

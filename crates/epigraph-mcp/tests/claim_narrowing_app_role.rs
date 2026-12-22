@@ -214,6 +214,7 @@ async fn share(pool: &PgPool, s: &AppRole, agent: Uuid, ids: &[Uuid], team: Uuid
             claim_ids: ids.iter().map(Uuid::to_string).collect(),
             group_id: team.to_string(),
             reason: "share the draft".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&token(agent)),
@@ -229,6 +230,7 @@ async fn publicize(pool: &PgPool, s: &AppRole, agent: Uuid, ids: &[Uuid]) {
         PublicizeClaimsParams {
             claim_ids: ids.iter().map(Uuid::to_string).collect(),
             reason: "ready for the open-science core".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&token(agent)),

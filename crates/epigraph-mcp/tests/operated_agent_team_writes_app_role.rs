@@ -866,6 +866,7 @@ async fn share_and_publicize_stay_refused_to_the_operated_agent(pool: PgPool) {
         PublicizeClaimsParams {
             claim_ids: vec![w.claim.to_string()],
             reason: "bc68d4f8 publicize probe".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&as_a_person),
@@ -887,6 +888,7 @@ async fn share_and_publicize_stay_refused_to_the_operated_agent(pool: PgPool) {
             claim_ids: vec![mine.to_string()],
             group_id: w.team.to_string(),
             reason: "bc68d4f8 share probe".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&as_a_person),
