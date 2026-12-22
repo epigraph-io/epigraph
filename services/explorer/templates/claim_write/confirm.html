@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+
+{% block title %}Confirm · {{ s.title }} · {{ ctx.product_name() }}{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ ctx.static_url("entities.css") }}">
+<link rel="stylesheet" href="{{ ctx.static_url("claim_write.css") }}">
+<meta name="robots" content="noindex">
+{%- endblock %}
+
+{% block content %}
+<header class="entity-head">
+  <p class="entity-kind"><a href="{{ s.claim_url }}">Claim <span class="mono">{{ s.short }}</span></a> · {{ s.title }}</p>
+  <h1>Confirm</h1>
+  <blockquote class="claim-text write-quote">{{ quote }}</blockquote>
+</header>
+
+<section class="section" aria-labelledby="write-sent-title">
+  <h2 id="write-sent-title" class="section__title">What will be sent</h2>
+  <p>{{ s.effect }}</p>
+  {% include "claim_write/sent.html" %}
+  <form class="write-form" method="post" action="{{ s.action_url }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="pending" value="{{ pending }}">
+    <p class="write-form__actions"><button class="button" type="submit" name="step" value="confirm">{{ confirm_label }}</button> <button class="button button-quiet" type="submit" name="step" value="edit">Edit</button> <a href="{{ s.claim_url }}">Cancel</a></p>
+  </form>
+</section>
+{%- endblock %}

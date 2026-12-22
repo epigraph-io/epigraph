@@ -2,6 +2,7 @@
 //! `routes() -> Router<AppState>`, already merged by `app::build_app`.
 
 pub mod atlas;
+pub mod claim_write;
 pub mod core;
 pub mod entities;
 pub mod graph;

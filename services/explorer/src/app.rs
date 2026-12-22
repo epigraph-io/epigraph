@@ -27,7 +27,7 @@ pub const MAX_REQUEST_BODY: usize = 64 * 1024;
 /// needs to stop restart-looping on a config typo.
 ///
 /// KEEP IN SYNC with the `.route(..)` / `.merge(..)` calls below and in
-/// `auth::routes`, `pages::{core,entities,graph,recalls,rulings,atlas}::routes` and
+/// `auth::routes`, `pages::{claim_write,core,entities,graph,recalls,rulings,atlas}::routes` and
 /// `bff::{core,graph,atlas,atlas_nested,atlas_sources,atlas_timeline}::routes`. Adding a top-level route whose first
 /// segment is new means adding it here too.
 pub const RESERVED_BASE_PATH_SEGMENTS: &[&str] = &[
@@ -75,6 +75,7 @@ pub fn build_app_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(pages::graph::routes())
         .merge(pages::recalls::routes())
         .merge(pages::rulings::routes())
+        .merge(pages::claim_write::routes())
         .merge(bff::core::routes())
         .merge(bff::graph::routes())
         .merge(pages::atlas::routes())
@@ -163,6 +164,9 @@ fn top_level_segments() -> Vec<String> {
         "/claim/{id}/history",
         "/claim/{id}/provenance",
         "/claim/{id}/graph",
+        "/claim/{id}/challenge",
+        "/claim/{id}/labels",
+        "/claim/{id}/supersede",
         "/agent/{id}",
         "/frame/{id}",
         "/evidence/{id}",
@@ -211,12 +215,14 @@ pub fn spawn_housekeeping(state: AppState) -> tokio::task::JoinHandle<()> {
             tick.tick().await;
             let sessions = state.sessions.purge_older_than(SESSION_MAX_AGE);
             let flow = state.auth_flow.purge_expired();
+            let unconfirmed = state.claim_writes.purge_expired();
             let cached = state.cache.purge_expired();
             let evicted = state.cache.evict_oldest_beyond(RESPONSE_CACHE_MAX_ENTRIES);
-            if sessions + flow + cached + evicted > 0 {
+            if sessions + flow + unconfirmed + cached + evicted > 0 {
                 tracing::debug!(
                     sessions,
                     flow,
+                    unconfirmed,
                     cached,
                     evicted,
                     "housekeeping purged entries"

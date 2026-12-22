@@ -1,0 +1,838 @@
+//! The three claim actions (backlog d1b2a385, operator answer 2026-12-22):
+//! a signed-in person challenges, labels or supersedes a claim with their own
+//! step-up token, after a confirmation page; every other write stays refused.
+//!
+//! Against a wiremock upstream. Whether the kernel really refuses a
+//! non-member is proven on its side by `epigraph-api`
+//! `tests/explorer_claim_writes_http.rs`, which sends the same request bodies
+//! (`contract/claim_writes/v1/requests.json`) asserted here. All text is
+//! synthetic.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{header as h, Method, Request, StatusCode};
+use axum::Router;
+use chrono::{Duration, Utc};
+use common::{spawn_with, TestApp, TestResponse, PUBLIC_BASE};
+use epigraph_explorer::auth::{SessionId, WriteGrant};
+use epigraph_explorer::config::{ENV_CLIENT_ID, ENV_DEV_BEARER, ENV_OAUTH_BASE_URL};
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
+
+const ORIGIN: &str = "https://explorer.example.com";
+const CLAIM: &str = "1c1c1c1c-0000-4c4b-9a52-3f0d1e2c7a10";
+const OTHER_CLAIM: &str = "2c2c2c2c-0000-4c4b-9a52-3f0d1e2c7a10";
+const NEW_CLAIM: &str = "3c3c3c3c-0000-4c4b-9a52-3f0d1e2c7a10";
+const READ: &str = "read-token";
+const WRITE: &str = "write-token";
+const HOSTILE: &str = "</textarea><script>alert(1)</script>\"'";
+const ACTIONS: [&str; 3] = ["challenge", "labels", "supersede"];
+
+fn page(action: &str) -> String {
+    format!("/explorer/claim/{CLAIM}/{action}")
+}
+fn api(action: &str) -> String {
+    format!("/api/v1/claims/{CLAIM}/{action}")
+}
+
+/// The request body the kernel's own test sends for `action`.
+fn contract(action: &str) -> Value {
+    let all: Value =
+        serde_json::from_str(include_str!("../contract/claim_writes/v1/requests.json")).unwrap();
+    let key = if action == "labels" { "label" } else { action };
+    all[key].clone()
+}
+
+/// The form fields a browser sends for the contract's request.
+fn fields(action: &str) -> Vec<(&'static str, String)> {
+    let c = contract(action);
+    let s = |k: &str| c[k].as_str().unwrap().replace('\n', "\r\n");
+    match action {
+        "challenge" => vec![
+            ("challenge_type", s("challenge_type")),
+            ("explanation", s("explanation")),
+        ],
+        "labels" => vec![
+            ("remove", c["remove"][0].as_str().unwrap().into()),
+            ("add", format!("{}\r\n", c["add"][0].as_str().unwrap())),
+        ],
+        _ => vec![
+            ("content", s("content")),
+            ("truth_value", c["truth_value"].to_string()),
+            ("reason", s("reason")),
+        ],
+    }
+}
+
+fn claim_json(content: &str, labels: &[&str]) -> Value {
+    json!({"id": CLAIM, "content": content, "truth_value": 0.5, "labels": labels})
+}
+
+async fn mount_claim(app: &TestApp, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/claims/{CLAIM}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&app.upstream)
+        .await;
+}
+
+async fn app_with(claim: Value) -> TestApp {
+    let env = [
+        (ENV_CLIENT_ID, "epigraph_explorer_test"),
+        (ENV_OAUTH_BASE_URL, "https://api.example.com"),
+    ];
+    let app = spawn_with(&env, Router::new()).await;
+    mount_claim(&app, claim).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/revoke"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&app.upstream)
+        .await;
+    app
+}
+
+async fn app() -> TestApp {
+    app_with(claim_json("The current statement.", &["before", "kept"])).await
+}
+
+/// Answer the write route of `action`.
+async fn answer(app: &TestApp, action: &str, template: ResponseTemplate) {
+    let verb = if action == "labels" { "PATCH" } else { "POST" };
+    Mock::given(method(verb))
+        .and(path(api(action)))
+        .respond_with(template)
+        .mount(&app.upstream)
+        .await;
+}
+
+fn grant(app: &TestApp, sid: &SessionId, token: &str, ttl: Duration) {
+    app.state
+        .sessions
+        .set_write_grant(sid, WriteGrant::new(token.into(), Utc::now() + ttl))
+        .unwrap();
+}
+
+/// A session that has done the step-up.
+fn writer(app: &TestApp) -> SessionId {
+    let sid = app.sign_in(READ);
+    grant(app, &sid, WRITE, Duration::hours(1));
+    sid
+}
+
+fn csrf(app: &TestApp, sid: &SessionId) -> String {
+    let s = app.state.sessions.get(sid).unwrap();
+    s.write.unwrap().csrf_token().to_string()
+}
+
+fn encode<S: AsRef<str>>(pairs: &[(&str, S)]) -> String {
+    let mut s = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        s.append_pair(k, v.as_ref());
+    }
+    s.finish()
+}
+
+async fn post(
+    app: &TestApp,
+    uri: &str,
+    sid: Option<&SessionId>,
+    origin: Option<&str>,
+    body: String,
+) -> TestResponse {
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(h::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(sid) = sid {
+        req = req.header(h::COOKIE, TestApp::cookie(sid));
+    }
+    if let Some(o) = origin {
+        req = req.header(h::ORIGIN, o);
+    }
+    app.send(req.body(Body::from(body)).unwrap()).await
+}
+
+/// POST `pairs` from our own page with this session's CSRF token.
+async fn submit<S: AsRef<str>>(
+    app: &TestApp,
+    sid: &SessionId,
+    action: &str,
+    pairs: &[(&str, S)],
+) -> TestResponse {
+    let token = csrf(app, sid);
+    let mut all = vec![("csrf_token", token.as_str())];
+    all.extend(pairs.iter().map(|(k, v)| (*k, v.as_ref())));
+    post(app, &page(action), Some(sid), Some(ORIGIN), encode(&all)).await
+}
+
+/// The hidden `pending` token of a confirmation page.
+fn pending(res: &TestResponse) -> String {
+    let needle = "name=\"pending\" value=\"";
+    let start = res.body.find(needle).expect("pending field") + needle.len();
+    res.body[start..start + res.body[start..].find('"').unwrap()].to_string()
+}
+
+/// Preview the contract's request and return the confirmation token.
+async fn preview(app: &TestApp, sid: &SessionId, action: &str) -> String {
+    let res = submit(app, sid, action, &fields(action)).await;
+    assert_eq!(res.status, StatusCode::OK, "{action}: {}", res.body);
+    pending(&res)
+}
+
+async fn confirm(app: &TestApp, sid: &SessionId, action: &str, token: &str) -> TestResponse {
+    submit(app, sid, action, &[("step", "confirm"), ("pending", token)]).await
+}
+
+async fn preview_and_confirm(app: &TestApp, sid: &SessionId, action: &str) -> TestResponse {
+    let token = preview(app, sid, action).await;
+    confirm(app, sid, action, &token).await
+}
+
+/// Every upstream request that is not a GET or OAuth plumbing.
+async fn writes(app: &TestApp) -> Vec<wiremock::Request> {
+    app.upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() != "GET" && !r.url.path().starts_with("/oauth/"))
+        .collect()
+}
+
+fn bearer(r: &wiremock::Request) -> &str {
+    r.headers["authorization"].to_str().unwrap()
+}
+
+fn assert_guarded(res: &TestResponse) {
+    let csp = res.header("content-security-policy").unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert_eq!(res.header("cache-control"), Some("no-store"));
+}
+
+// ---- a member ----------------------------------------------------------------------------
+
+/// Form, confirmation, one write: the exact route and body, with the person's
+/// write token there and their read token everywhere else.
+#[tokio::test]
+async fn a_member_challenges_labels_and_supersedes_after_confirming() {
+    for (action, verb, answered, heading) in [
+        (
+            "challenge",
+            "POST",
+            json!({"id": NEW_CLAIM}),
+            "Challenge filed",
+        ),
+        (
+            "labels",
+            "PATCH",
+            json!({"id": CLAIM, "labels": ["kept", "reviewed"]}),
+            "Labels changed",
+        ),
+        (
+            "supersede",
+            "POST",
+            json!({"new_claim_id": NEW_CLAIM, "superseded_claim_id": CLAIM}),
+            "Claim superseded",
+        ),
+    ] {
+        let app = app().await;
+        let status = if action == "labels" { 200 } else { 201 };
+        answer(
+            &app,
+            action,
+            ResponseTemplate::new(status).set_body_json(answered),
+        )
+        .await;
+        let sid = writer(&app);
+
+        let form = app.get_as(&page(action), &sid).await;
+        assert_eq!(form.status, StatusCode::OK, "{action}: {}", form.body);
+        assert!(form.body.contains(&format!("action=\"{}\"", page(action))));
+        assert!(form.body.contains(&csrf(&app, &sid)));
+        assert_guarded(&form);
+
+        let review = submit(&app, &sid, action, &fields(action)).await;
+        assert_eq!(review.status, StatusCode::OK, "{action}: {}", review.body);
+        assert!(review.body.contains("What will be sent"));
+        assert_guarded(&review);
+        assert!(
+            writes(&app).await.is_empty(),
+            "{action}: nothing is written before the confirmation"
+        );
+
+        let done = confirm(&app, &sid, action, &pending(&review)).await;
+        assert_eq!(done.status, StatusCode::OK, "{action}: {}", done.body);
+        assert!(done.body.contains(heading), "{action}: {}", done.body);
+        assert_guarded(&done);
+        assert_eq!(
+            done.body
+                .contains(&format!("/explorer/claim/{NEW_CLAIM}\"")),
+            action == "supersede",
+            "only a supersession links a new claim"
+        );
+
+        let sent = writes(&app).await;
+        assert_eq!(sent.len(), 1, "{action}");
+        assert_eq!(sent[0].method.as_str(), verb);
+        assert_eq!(sent[0].url.path(), api(action));
+        assert_eq!(bearer(&sent[0]), format!("Bearer {WRITE}"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent[0].body).unwrap(),
+            contract(action),
+            "{action}"
+        );
+        for r in app.data_requests().await {
+            if r.method.as_str() == "GET" {
+                assert_eq!(bearer(&r), format!("Bearer {READ}"), "{}", r.url);
+            }
+        }
+    }
+}
+
+/// The confirmation is single-use, and belongs to the session, claim and
+/// action it was shown for.
+#[tokio::test]
+async fn a_confirmation_is_used_once_and_only_where_it_was_shown() {
+    let app = app().await;
+    answer(&app, "supersede", ResponseTemplate::new(201)).await;
+    let sid = writer(&app);
+    let token = preview(&app, &sid, "supersede").await;
+
+    let other = writer(&app);
+    let res = confirm(&app, &other, "supersede", &token).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "another session");
+    let res = confirm(&app, &sid, "challenge", &token).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "another action");
+    let elsewhere = format!("/explorer/claim/{OTHER_CLAIM}/supersede");
+    let body = encode(&[
+        ("csrf_token", csrf(&app, &sid).as_str()),
+        ("step", "confirm"),
+        ("pending", &token),
+    ]);
+    let res = post(&app, &elsewhere, Some(&sid), Some(ORIGIN), body).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "another claim");
+    for bad in ["", "never-issued"] {
+        let res = confirm(&app, &sid, "supersede", bad).await;
+        assert_eq!(res.status, StatusCode::CONFLICT, "{bad:?}");
+    }
+    assert!(writes(&app).await.is_empty());
+
+    let res = confirm(&app, &sid, "supersede", &token).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let res = confirm(&app, &sid, "supersede", &token).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "a double click");
+    assert!(res.body.contains("already used"), "{}", res.body);
+    assert_eq!(writes(&app).await.len(), 1);
+}
+
+/// What is sent is what was shown: fields added to the confirming request
+/// change nothing.
+#[tokio::test]
+async fn a_confirming_request_cannot_change_what_was_shown() {
+    let app = app().await;
+    answer(&app, "challenge", ResponseTemplate::new(201)).await;
+    let sid = writer(&app);
+    let token = preview(&app, &sid, "challenge").await;
+    let res = submit(
+        &app,
+        &sid,
+        "challenge",
+        &[
+            ("step", "confirm"),
+            ("pending", &token),
+            ("explanation", "something else"),
+            ("challenger_id", OTHER_CLAIM),
+        ],
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let sent = writes(&app).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&sent[0].body).unwrap(),
+        contract("challenge")
+    );
+}
+
+/// Edit returns to the form with the text, and withdraws the confirmation.
+#[tokio::test]
+async fn edit_goes_back_to_the_form_with_the_text() {
+    let app = app().await;
+    let sid = writer(&app);
+    let token = preview(&app, &sid, "supersede").await;
+    let res = submit(
+        &app,
+        &sid,
+        "supersede",
+        &[("step", "edit"), ("pending", &token)],
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains("The corrected statement.</textarea>"));
+    assert!(res.body.contains("value=\"0.25\""));
+    let res = confirm(&app, &sid, "supersede", &token).await;
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    assert!(writes(&app).await.is_empty());
+}
+
+/// A form that cannot be sent comes back with the reason and the text.
+#[tokio::test]
+async fn a_form_with_a_mistake_comes_back_with_its_text() {
+    let app = app().await;
+    let sid = writer(&app);
+    let long = "x".repeat(32_769);
+    type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+    let cases: Vec<Case> = vec![
+        (
+            "challenge",
+            vec![("explanation", "typed text")],
+            "Choose what is wrong",
+        ),
+        (
+            "challenge",
+            vec![("challenge_type", "made_up"), ("explanation", "typed text")],
+            "Choose what is wrong",
+        ),
+        (
+            "challenge",
+            vec![("challenge_type", "factual_error"), ("explanation", &long)],
+            "the limit is 32768",
+        ),
+        ("labels", vec![("add", "kept")], "Nothing to change"),
+        (
+            "labels",
+            vec![("remove", "never-there")],
+            "no longer on this claim",
+        ),
+        (
+            "supersede",
+            vec![
+                ("content", "typed text"),
+                ("truth_value", "2"),
+                ("reason", "r"),
+            ],
+            "from 0 to 1",
+        ),
+    ];
+    for (action, pairs, why) in cases {
+        let res = submit(&app, &sid, action, &pairs).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{action} {why}");
+        assert!(res.body.contains(why), "{action} {why}: {}", res.body);
+        assert!(!res.body.contains("name=\"pending\""));
+        if pairs.iter().any(|(_, v)| *v == "typed text") {
+            assert!(res.body.contains("typed text</textarea>"), "{}", res.body);
+        }
+    }
+    let twice = [("explanation", "a"), ("explanation", "b")];
+    let res = submit(&app, &sid, "challenge", &twice).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "a repeated field");
+    let res = submit(&app, &sid, "challenge", &[("step", "force")]).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "an unknown step");
+    assert!(writes(&app).await.is_empty());
+}
+
+/// The longest texts the API takes fit through the form, percent-encoded.
+#[tokio::test]
+async fn the_longest_accepted_texts_reach_the_confirmation() {
+    let app = app().await;
+    let sid = writer(&app);
+    let content = "\u{e9}".repeat(32_768);
+    let reason = "\u{e9}".repeat(16_384);
+    let pairs = [
+        ("content", content.as_str()),
+        ("truth_value", "1"),
+        ("reason", &reason),
+    ];
+    let res = submit(&app, &sid, "supersede", &pairs).await;
+    assert_eq!(res.status, StatusCode::OK);
+    let pairs = [
+        ("challenge_type", "factual_error"),
+        ("explanation", reason.as_str()),
+    ];
+    let res = submit(&app, &sid, "challenge", &pairs).await;
+    assert_eq!(res.status, StatusCode::OK);
+}
+
+/// The successor would publish in clear what the original keeps encrypted.
+#[tokio::test]
+async fn an_encrypted_claim_is_not_superseded() {
+    let mut claim = claim_json("[encrypted]", &[]);
+    claim["encrypted_content"] = json!("b3BhcXVl");
+    let app = app_with(claim).await;
+    let sid = writer(&app);
+    let res = app.get_as(&page("supersede"), &sid).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    let res = submit(&app, &sid, "supersede", &fields("supersede")).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert!(res.body.contains("encrypted"));
+    assert!(writes(&app).await.is_empty());
+}
+
+// ---- a non-member --------------------------------------------------------------------------
+
+/// The Explorer does not decide ownership: the request goes out as the
+/// person, and the kernel's refusal is what they see.
+#[tokio::test]
+async fn a_non_member_sees_the_kernels_refusal() {
+    for action in ["labels", "supersede"] {
+        let app = app().await;
+        answer(
+            &app,
+            action,
+            ResponseTemplate::new(403).set_body_json(json!({
+                "error": "not_owner", "message": format!("not a writer {HOSTILE}"),
+                "claim_id": CLAIM, "rule": "not_claim_writer", "retryable": false
+            })),
+        )
+        .await;
+        let sid = writer(&app);
+        let res = preview_and_confirm(&app, &sid, action).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{action}");
+        assert!(res.body.contains("Not changed"));
+        assert!(res.body.contains("not_owner"));
+        assert!(res.body.contains("Only people who can write for the group"));
+        assert!(res
+            .body
+            .contains(&format!("href=\"{}\"", page("challenge"))));
+        assert!(!res.body.contains("<script>alert"), "{}", res.body);
+        assert_guarded(&res);
+        assert_eq!(writes(&app).await.len(), 1);
+        assert!(
+            app.state
+                .sessions
+                .get(&sid)
+                .unwrap()
+                .live_write_grant()
+                .is_some(),
+            "a refusal does not end the grant"
+        );
+    }
+}
+
+/// A claim this person cannot read has no form and no preview.
+#[tokio::test]
+async fn a_claim_the_person_cannot_read_is_a_404() {
+    let app = spawn_with(&[], Router::new()).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/claims/{CLAIM}")))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": "NotFound"})))
+        .mount(&app.upstream)
+        .await;
+    let sid = writer(&app);
+    for action in ACTIONS {
+        let res = app.get_as(&page(action), &sid).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{action}");
+        let res = submit(&app, &sid, action, &fields(action)).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{action}");
+    }
+    assert!(writes(&app).await.is_empty());
+}
+
+// ---- a guest -------------------------------------------------------------------------------
+
+/// Signed out: the login page, and no upstream call at all.
+#[tokio::test]
+async fn a_guest_is_sent_to_sign_in() {
+    let app = app().await;
+    for action in ACTIONS {
+        let res = app.get(&page(action)).await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER, "{action}");
+        assert!(res.location().unwrap().starts_with("/explorer/auth/login?"));
+        let mut pairs = fields(action);
+        pairs.push(("csrf_token", "x".repeat(43)));
+        let res = post(&app, &page(action), None, Some(ORIGIN), encode(&pairs)).await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER, "{action}");
+        assert!(res.location().unwrap().starts_with("/explorer/auth/login?"));
+    }
+    assert!(app.data_requests().await.is_empty());
+}
+
+/// The developer bearer is not a person's session: it can never write.
+#[tokio::test]
+async fn the_dev_bearer_cannot_write() {
+    let app = spawn_with(
+        &[
+            (ENV_DEV_BEARER, "dev-token"),
+            (
+                epigraph_explorer::config::ENV_PUBLIC_BASE_URL,
+                "http://127.0.0.1:8096/explorer",
+            ),
+        ],
+        Router::new(),
+    )
+    .await;
+    for action in ACTIONS {
+        let res = app.get(&page(action)).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{action}");
+        assert!(res.body.contains("session of your own"), "{}", res.body);
+        let origin = Some("http://127.0.0.1:8096");
+        let res = post(&app, &page(action), None, origin, encode(&fields(action))).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{action}");
+    }
+    assert!(app.data_requests().await.is_empty());
+
+    mount_claim(&app, claim_json("The current statement.", &[])).await;
+    let res = app.get(&format!("/explorer/claim/{CLAIM}")).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(
+        !res.body.contains(&page("challenge")),
+        "no link to a page that would refuse"
+    );
+}
+
+// ---- the step-up ----------------------------------------------------------------------------
+
+/// Without a live grant the form asks for one and comes back here; a POST
+/// says so and sends nothing.
+#[tokio::test]
+async fn without_a_live_grant_the_person_is_asked_for_one() {
+    let app = app().await;
+    let sid = app.sign_in(READ);
+    for action in ACTIONS {
+        let res = app.get_as(&page(action), &sid).await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER, "{action}");
+        let to = url::Url::parse(&format!("{ORIGIN}{}", res.location().unwrap())).unwrap();
+        assert_eq!(to.path(), "/explorer/auth/step-up");
+        let back: Vec<_> = to.query_pairs().into_owned().collect();
+        assert_eq!(back, vec![("return_to".to_string(), page(action))]);
+    }
+
+    let had = writer(&app);
+    let token = preview(&app, &had, "labels").await;
+    let old_csrf = csrf(&app, &had);
+    grant(&app, &had, WRITE, Duration::seconds(-1));
+    let body = encode(&[
+        ("csrf_token", old_csrf.as_str()),
+        ("step", "confirm"),
+        ("pending", &token),
+    ]);
+    let res = post(&app, &page("labels"), Some(&had), Some(ORIGIN), body).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert!(res.body.contains("Permission needed"), "{}", res.body);
+    assert!(writes(&app).await.is_empty());
+}
+
+/// Upstream rejects the write token: the grant goes, the read session stays,
+/// and the write is not retried with anything else.
+#[tokio::test]
+async fn a_rejected_write_token_ends_the_grant_and_not_the_session() {
+    let app = app().await;
+    answer(&app, "supersede", ResponseTemplate::new(401)).await;
+    let sid = writer(&app);
+    let res = preview_and_confirm(&app, &sid, "supersede").await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert!(res.body.contains("Permission needed"));
+    assert!(res.body.contains("The corrected statement."), "text kept");
+    assert_eq!(writes(&app).await.len(), 1, "no retry");
+    let session = app.state.sessions.get(&sid).unwrap();
+    assert_eq!(session.access_token, READ);
+    assert!(session.write.is_none());
+}
+
+/// No answer is not a refusal: the page says the change may have been made.
+#[tokio::test]
+async fn an_unanswered_write_is_reported_as_unknown_and_not_retried() {
+    for template in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(201).set_delay(std::time::Duration::from_secs(4)),
+    ] {
+        let app = app().await;
+        answer(&app, "supersede", template).await;
+        let sid = writer(&app);
+        let res = preview_and_confirm(&app, &sid, "supersede").await;
+        assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+        assert!(res.body.contains("Outcome unknown"), "{}", res.body);
+        assert!(res.body.contains("Check the claim"));
+        assert!(writes(&app).await.len() <= 1);
+    }
+}
+
+// ---- CSRF ------------------------------------------------------------------------------------
+
+/// With the right Origin and a live grant, only the grant's own token opens
+/// the form's POST, at every step.
+#[tokio::test]
+async fn a_missing_or_foreign_csrf_token_is_refused() {
+    let app = app().await;
+    let sid = writer(&app);
+    let theirs = csrf(&app, &writer(&app));
+    let mine = csrf(&app, &sid);
+    for action in ACTIONS {
+        let token = preview(&app, &sid, action).await;
+        for bad in [None, Some(""), Some(&mine[..42]), Some(theirs.as_str())] {
+            for confirming in [false, true] {
+                let mut pairs = fields(action);
+                if confirming {
+                    pairs = vec![("step", "confirm".into()), ("pending", token.clone())];
+                }
+                pairs.extend(bad.map(|b| ("csrf_token", b.to_string())));
+                let res = post(
+                    &app,
+                    &page(action),
+                    Some(&sid),
+                    Some(ORIGIN),
+                    encode(&pairs),
+                )
+                .await;
+                assert_eq!(res.status, StatusCode::FORBIDDEN, "{action} {bad:?}");
+                assert!(res.body.contains("did not come from this page"));
+            }
+        }
+    }
+    assert!(writes(&app).await.is_empty());
+}
+
+/// Another site's POST is refused even with a valid token.
+#[tokio::test]
+async fn another_origin_is_refused() {
+    let app = app().await;
+    let sid = writer(&app);
+    for action in ACTIONS {
+        let token = preview(&app, &sid, action).await;
+        for origin in [None, Some("null"), Some("https://evil.example")] {
+            let body = encode(&[
+                ("csrf_token", csrf(&app, &sid).as_str()),
+                ("step", "confirm"),
+                ("pending", &token),
+            ]);
+            let res = post(&app, &page(action), Some(&sid), origin, body).await;
+            assert_eq!(res.status, StatusCode::FORBIDDEN, "{action} {origin:?}");
+        }
+    }
+    assert!(writes(&app).await.is_empty());
+}
+
+// ---- XSS -------------------------------------------------------------------------------------
+
+/// Claim text, labels and everything the person typed are text on every page.
+#[tokio::test]
+async fn hostile_text_stays_text() {
+    let app = app_with(claim_json(HOSTILE, &[HOSTILE])).await;
+    let reply = json!({"error": HOSTILE, "message": HOSTILE});
+    for action in ACTIONS {
+        answer(
+            &app,
+            action,
+            ResponseTemplate::new(400).set_body_json(reply.clone()),
+        )
+        .await;
+    }
+    let sid = writer(&app);
+    let forms: [(&str, Vec<(&str, &str)>); 3] = [
+        (
+            "challenge",
+            vec![
+                ("challenge_type", "factual_error"),
+                ("explanation", HOSTILE),
+            ],
+        ),
+        ("labels", vec![("remove", HOSTILE), ("add", "<img src=x>")]),
+        (
+            "supersede",
+            vec![
+                ("content", HOSTILE),
+                ("truth_value", "0.1"),
+                ("reason", HOSTILE),
+            ],
+        ),
+    ];
+    for (action, pairs) in forms {
+        let form = app.get_as(&page(action), &sid).await;
+        let review = submit(&app, &sid, action, &pairs).await;
+        let token = pending(&review);
+        let refused = confirm(&app, &sid, action, &token).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        let again = submit(&app, &sid, action, &pairs).await;
+        let edit = [("step", "edit"), ("pending", &pending(&again))];
+        let edit = submit(&app, &sid, action, &edit).await;
+        let mistaken: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(k, v)| match *k {
+                "challenge_type" | "truth_value" => (*k, HOSTILE),
+                "add" => (*k, HOSTILE),
+                _ => (*k, *v),
+            })
+            .collect();
+        let mistaken = submit(&app, &sid, action, &mistaken).await;
+        assert_eq!(mistaken.status, StatusCode::BAD_REQUEST, "{action}");
+        for (name, res) in [
+            ("form", form),
+            ("review", review),
+            ("refused", refused),
+            ("edit", edit),
+            ("mistaken", mistaken),
+        ] {
+            assert!(!res.body.contains("<script>alert"), "{action} {name}");
+            assert!(!res.body.contains("<img src=x>"), "{action} {name}");
+            assert!(
+                res.body.contains("alert(1)"),
+                "{action} {name}: the text is shown"
+            );
+            assert_guarded(&res);
+        }
+    }
+}
+
+// ---- everything else stays refused ---------------------------------------------------------
+
+/// A route outside the list does not exist here, whoever asks, and a listed
+/// one answers only GET and POST.
+#[tokio::test]
+async fn a_write_outside_the_list_is_refused() {
+    let app = app().await;
+    let sid = writer(&app);
+    let body = || {
+        encode(&[
+            ("csrf_token", csrf(&app, &sid).as_str()),
+            ("step", "confirm"),
+        ])
+    };
+    for other in [
+        "retract",
+        "mark-duplicate",
+        "evidence",
+        "publicize",
+        "share",
+        "edges",
+        "",
+    ] {
+        let uri = page(other);
+        let uri = uri.trim_end_matches('/');
+        let res = post(&app, uri, Some(&sid), Some(ORIGIN), body()).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "POST {uri}");
+    }
+    for action in ACTIONS {
+        for verb in [Method::PUT, Method::PATCH, Method::DELETE] {
+            let req = Request::builder()
+                .method(verb.clone())
+                .uri(page(action))
+                .header(h::COOKIE, TestApp::cookie(&sid))
+                .header(h::ORIGIN, ORIGIN)
+                .body(Body::from(body()))
+                .unwrap();
+            let res = app.send(req).await;
+            assert!(!res.status.is_success(), "{verb} {action}: {}", res.status);
+        }
+    }
+    assert!(app.data_requests().await.is_empty());
+}
+
+/// The claim page offers the three actions to a signed-in session only, as
+/// plain links.
+#[tokio::test]
+async fn the_claim_page_links_the_actions_for_a_signed_in_session() {
+    let app = app().await;
+    let claim = format!("/explorer/claim/{CLAIM}");
+    let sid = app.sign_in(READ);
+    let signed_in = app.get_as(&claim, &sid).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    let guest = app.get(&claim).await;
+    assert_eq!(guest.status, StatusCode::OK);
+    for action in ACTIONS {
+        let link = format!("href=\"{}\"", page(action));
+        assert!(signed_in.body.contains(&link), "{action}");
+        assert!(!guest.body.contains(&link), "{action}");
+    }
+    assert!(PUBLIC_BASE.starts_with(ORIGIN));
+}

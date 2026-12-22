@@ -28,6 +28,7 @@ use self::vocab::{fmt_count, fmt_datetime, fmt_prob};
 use crate::auth::{Caller, PageCtx, SignedIn};
 use crate::error::AppError;
 use crate::state::AppState;
+use crate::upstream::claim_write::ClaimAction;
 use crate::upstream::core::{CommunitiesOverview, ThemesOverview};
 use crate::upstream::{degrade, Degraded, StatsResponse, UpstreamError};
 use crate::view::render;
@@ -259,6 +260,9 @@ struct ClaimPage {
     ctx: PageCtx,
     view: ClaimView,
     og: Og,
+    /// `(link, text)` of each claim action; empty unless the viewer has a
+    /// session of their own, the only thing that can hold a write grant.
+    actions: Vec<(String, &'static str)>,
 }
 
 impl ClaimPage {
@@ -336,9 +340,24 @@ async fn claim(
     let api = caller.api(&state);
     let view = compose(&api, &state.links, id, lens).await?;
     let og = og_for_claim(&view.claim, view.belief.get(), canonical);
+    let actions = if caller.auth.session_id().is_some() {
+        ClaimAction::ALL
+            .map(|a| {
+                let text = match a {
+                    ClaimAction::Challenge => "Challenge",
+                    ClaimAction::Label => "Edit labels",
+                    ClaimAction::Supersede => "Supersede",
+                };
+                (state.links.claim_action(id, a), text)
+            })
+            .into()
+    } else {
+        Vec::new()
+    };
     render(&ClaimPage {
         ctx: caller.ctx,
         view,
         og,
+        actions,
     })
 }

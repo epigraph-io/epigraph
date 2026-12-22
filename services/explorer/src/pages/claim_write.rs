@@ -1,0 +1,854 @@
+//! `/claim/{id}/{challenge,labels,supersede}`: the three claim actions a
+//! signed-in person can take (backlog d1b2a385, operator answer 2026-12-22).
+//! Everything else about a claim stays read-only here.
+//!
+//! - `GET` shows the action's form. Browsing sessions are read-only, so a
+//!   session without a live write grant is first sent to `GET /auth/step-up`,
+//!   which asks for `claims:write` for this session and comes back.
+//! - `POST` without a `step` checks the form and answers with a confirmation
+//!   page that shows exactly what will be sent. Nothing is written. The
+//!   checked write is kept here ([`PendingWrites`]) under a random token.
+//! - `POST step=confirm` takes that entry (once, and only for the session,
+//!   claim and action it was made for) and sends it as stored: the browser
+//!   cannot change what was confirmed. `step=edit` goes back to the form.
+//!
+//! Every POST checks, in order: same Origin, a real session (not the dev
+//! bearer), a live write grant, the grant's CSRF token. Ownership is the
+//! kernel's decision: the call carries the person's own token
+//! ([`crate::upstream::claim_write`]) and a refusal is shown as it came.
+//! Every page sends `frame-ancestors 'none'` and `no-store`. Logs carry the
+//! action and the status, never the text.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use askama::Template;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, MethodRouter};
+use axum::Router;
+use uuid::Uuid;
+
+use crate::auth::session::random_token;
+use crate::auth::{require_same_origin, PageCtx, SessionId, SignedIn, WriteGrant};
+use crate::error::{not_found_as, AppError};
+use crate::pages::core::parse_claim_id;
+use crate::pages::entities::present::{fmt_time, short_id};
+use crate::pages::step_up::{ask_for_grant, drop_grant, live_grant, unframeable};
+use crate::state::AppState;
+use crate::ttl::TtlMap;
+use crate::upstream::claim_write::{send, ClaimAction, ClaimWrite, ClaimWriteOutcome};
+use crate::upstream::{truncate_chars, ClaimResponse};
+use crate::view::render;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/claim/{id}/challenge", page(ClaimAction::Challenge))
+        .route("/claim/{id}/labels", page(ClaimAction::Label))
+        .route("/claim/{id}/supersede", page(ClaimAction::Supersede))
+}
+
+fn page(action: ClaimAction) -> MethodRouter<AppState> {
+    get(
+        move |State(state): State<AppState>, user: SignedIn, Path(raw): Path<String>| async move {
+            show(&state, user, &raw, action).await
+        },
+    )
+    .post(
+        move |State(state): State<AppState>,
+              headers: HeaderMap,
+              user: SignedIn,
+              Path(raw): Path<String>,
+              body: Bytes| async move {
+            submit(&state, &headers, user, &raw, action, &body).await
+        },
+    )
+    .layer(DefaultBodyLimit::max(max_form_bytes(action)))
+}
+
+/// Room for the longest accepted text with every byte percent-encoded.
+const fn max_form_bytes(action: ClaimAction) -> usize {
+    match action {
+        ClaimAction::Challenge => 128 * 1024,
+        ClaimAction::Label => 64 * 1024,
+        ClaimAction::Supersede => 320 * 1024,
+    }
+}
+
+// ---- limits and texts ------------------------------------------------------------
+
+/// The API's own limits, checked here so the person keeps their text.
+const MAX_CONTENT_BYTES: usize = 65_536;
+const MAX_REASON_BYTES: usize = 32_768;
+/// Stricter than the API: one form is not a bulk editor.
+const MAX_LABELS: usize = 50;
+const MAX_LABEL_CHARS: usize = 200;
+/// Longest claim text quoted above a form.
+const QUOTE_CHARS: usize = 4_000;
+
+/// `(value, label)`: the API's challenge types.
+const CHALLENGE_TYPES: [(&str, &str); 5] = [
+    ("insufficient_evidence", "Insufficient evidence"),
+    ("outdated_evidence", "Outdated evidence"),
+    ("flawed_methodology", "Flawed methodology"),
+    ("contradicting_evidence", "Contradicting evidence"),
+    ("factual_error", "Factual error"),
+];
+
+const NEEDS_SESSION: &str =
+    "Changing a claim needs a signed-in session of your own; this one cannot write.";
+const GRANT_GONE: &str = "Your permission to write has expired or was withdrawn. \
+     Nothing was sent. Start again: EpiGraph will ask you to grant it.";
+const BAD_CSRF: &str = "This form has expired or did not come from this page. Nothing was \
+     sent. Open the form again.";
+const NOT_PENDING: &str = "This confirmation has expired or was already used. If you pressed \
+     Confirm before, check the claim first: the change may already be made.";
+const UNKNOWN: &str = "EpiGraph did not answer, so we cannot tell whether the change was made. \
+     Check the claim before you try again.";
+const NOT_OWNER: &str = "Only people who can write for the group that owns this claim can \
+     do this.";
+
+const fn title(action: ClaimAction) -> &'static str {
+    match action {
+        ClaimAction::Challenge => "Challenge this claim",
+        ClaimAction::Label => "Edit labels",
+        ClaimAction::Supersede => "Supersede this claim",
+    }
+}
+
+/// What confirming does, on the form and the confirmation page.
+const fn effect(action: ClaimAction) -> &'static str {
+    match action {
+        ClaimAction::Challenge => "Files a challenge against this claim, as you. The claim's text does not change.",
+        ClaimAction::Label => "Changes this claim's labels, as you. Its text does not change.",
+        ClaimAction::Supersede => "Creates a new claim, written by you and owned by the same group, and retires this one in its favour. The Explorer cannot undo this.",
+    }
+}
+
+const fn confirm_label(action: ClaimAction) -> &'static str {
+    match action {
+        ClaimAction::Challenge => "Confirm challenge",
+        ClaimAction::Label => "Confirm label changes",
+        ClaimAction::Supersede => "Confirm supersession",
+    }
+}
+
+// ---- writes waiting for confirmation ----------------------------------------------
+
+const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
+/// Only a session with a write grant can add one, so this is a memory bound.
+const MAX_PENDING: usize = 200;
+
+#[derive(Clone)]
+struct Pending {
+    session: SessionId,
+    claim: Uuid,
+    write: ClaimWrite,
+}
+
+/// Checked writes that have been previewed but not confirmed, by token.
+/// In memory only: a restart drops them, and nothing was sent.
+#[derive(Clone, Default)]
+pub struct PendingWrites(TtlMap<String, Pending>);
+
+impl PendingWrites {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn purge_expired(&self) -> usize {
+        self.0.purge_expired()
+    }
+
+    fn hold(&self, pending: Pending) -> String {
+        let token = random_token(32);
+        self.0.insert(token.clone(), pending, PENDING_TTL);
+        self.0.evict_oldest_beyond(MAX_PENDING);
+        token
+    }
+
+    /// The write behind `token`, once, if it was previewed by this session
+    /// for this claim and action. A mismatch leaves the entry alone.
+    fn take(
+        &self,
+        token: &str,
+        session: &SessionId,
+        claim: Uuid,
+        action: ClaimAction,
+    ) -> Option<ClaimWrite> {
+        let key = token.to_string();
+        let held = self.0.get(&key)?;
+        if held.session != *session || held.claim != claim || held.write.action() != action {
+            return None;
+        }
+        // `take`, not the clone above: two confirms race for one entry.
+        self.0.take(&key).map(|p| p.write)
+    }
+}
+
+// ---- the form ------------------------------------------------------------------------
+
+/// What the person typed, before it is checked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Input {
+    challenge_type: String,
+    explanation: String,
+    add: String,
+    remove: Vec<String>,
+    content: String,
+    truth_value: String,
+    reason: String,
+}
+
+impl Input {
+    /// A blank form; supersede starts from the claim as it stands.
+    fn starting_from(claim: &ClaimResponse) -> Self {
+        Self {
+            content: claim.content.clone(),
+            truth_value: claim.truth_value.map(|t| t.to_string()).unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    fn from_write(write: ClaimWrite) -> Self {
+        let mut i = Self::default();
+        match write {
+            ClaimWrite::Challenge {
+                challenge_type,
+                explanation,
+            } => {
+                i.challenge_type = challenge_type;
+                i.explanation = explanation;
+            }
+            ClaimWrite::Label { add, remove } => {
+                i.add = add.join("\n");
+                i.remove = remove;
+            }
+            ClaimWrite::Supersede {
+                content,
+                truth_value,
+                reason,
+            } => {
+                i.content = content;
+                i.truth_value = truth_value.to_string();
+                i.reason = reason;
+            }
+        }
+        i
+    }
+
+    /// The write this form asks for, or what to correct.
+    fn check(&self, action: ClaimAction, claim: &ClaimResponse) -> Result<ClaimWrite, String> {
+        match action {
+            ClaimAction::Challenge => {
+                if !CHALLENGE_TYPES
+                    .iter()
+                    .any(|(v, _)| *v == self.challenge_type)
+                {
+                    return Err("Choose what is wrong with the claim.".into());
+                }
+                text("explanation", &self.explanation, MAX_REASON_BYTES)?;
+                Ok(ClaimWrite::Challenge {
+                    challenge_type: self.challenge_type.clone(),
+                    explanation: self.explanation.clone(),
+                })
+            }
+            ClaimAction::Label => self.check_labels(claim),
+            ClaimAction::Supersede => {
+                text("new text", &self.content, MAX_CONTENT_BYTES)?;
+                text("reason", &self.reason, MAX_REASON_BYTES)?;
+                let truth_value = self
+                    .truth_value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|t| (0.0..=1.0).contains(t))
+                    .ok_or("The truth value must be a number from 0 to 1.")?;
+                if self.content == lf(&claim.content) && Some(truth_value) == claim.truth_value {
+                    return Err("Nothing has changed: edit the text or the truth value.".into());
+                }
+                Ok(ClaimWrite::Supersede {
+                    content: self.content.clone(),
+                    truth_value,
+                    reason: self.reason.clone(),
+                })
+            }
+        }
+    }
+
+    fn check_labels(&self, claim: &ClaimResponse) -> Result<ClaimWrite, String> {
+        let wanted: BTreeSet<&str> = self
+            .add
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let remove: BTreeSet<&str> = self.remove.iter().map(String::as_str).collect();
+        if let Some(l) = wanted.iter().find(|l| remove.contains(**l)) {
+            return Err(format!("\"{l}\" is both added and removed."));
+        }
+        if wanted.iter().any(|l| l.chars().count() > MAX_LABEL_CHARS) {
+            return Err(format!(
+                "A label can be at most {MAX_LABEL_CHARS} characters long."
+            ));
+        }
+        if wanted.len() > MAX_LABELS {
+            return Err(format!("Add at most {MAX_LABELS} labels at a time."));
+        }
+        let has = |l: &str| claim.labels.iter().any(|c| c == l);
+        if remove.iter().any(|l| !has(l)) {
+            return Err("A label you chose to remove is no longer on this claim.".into());
+        }
+        let add: Vec<String> = wanted
+            .into_iter()
+            .filter(|l| !has(l))
+            .map(str::to_string)
+            .collect();
+        if add.is_empty() && remove.is_empty() {
+            return Err("Nothing to change: add a new label or choose one to remove.".into());
+        }
+        Ok(ClaimWrite::Label {
+            add,
+            remove: remove.into_iter().map(str::to_string).collect(),
+        })
+    }
+}
+
+fn text(what: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("The {what} is empty."));
+    }
+    if value.len() > max {
+        return Err(format!(
+            "The {what} is {} bytes long; the limit is {max}. Letters outside plain ASCII \
+             count two to four bytes each.",
+            value.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Browsers send a textarea's line breaks as CRLF; claims are stored with LF.
+fn lf(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Preview,
+    Confirm,
+    Edit,
+}
+
+struct Submission {
+    csrf_token: Option<String>,
+    step: Step,
+    pending: String,
+    input: Input,
+}
+
+/// Fields are single except `remove` (one checkbox per label): a repeated
+/// one means the page did not build this request.
+fn parse_form(body: &[u8]) -> Result<Submission, AppError> {
+    let bad = || AppError::BadRequest("The form was not sent the way this page sends it.".into());
+    let mut fields: std::collections::HashMap<String, String> = Default::default();
+    let mut remove = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(body) {
+        if k == "remove" {
+            remove.push(v.into_owned());
+        } else if fields.insert(k.into_owned(), v.into_owned()).is_some() {
+            return Err(bad());
+        }
+    }
+    let step = match fields.get("step").map(String::as_str) {
+        None => Step::Preview,
+        Some("confirm") => Step::Confirm,
+        Some("edit") => Step::Edit,
+        Some(_) => return Err(bad()),
+    };
+    let mut field = |k: &str| lf(&fields.remove(k).unwrap_or_default());
+    Ok(Submission {
+        step,
+        pending: field("pending"),
+        input: Input {
+            challenge_type: field("challenge_type"),
+            explanation: field("explanation"),
+            add: field("add"),
+            remove,
+            content: field("content"),
+            truth_value: field("truth_value"),
+            reason: field("reason"),
+        },
+        csrf_token: fields.remove("csrf_token"),
+    })
+}
+
+// ---- pages -----------------------------------------------------------------------------
+
+struct TypeOption {
+    value: &'static str,
+    label: &'static str,
+    checked: bool,
+}
+
+struct LabelOption {
+    label: String,
+    removed: bool,
+}
+
+/// What every page of an action shows about it.
+struct Subject {
+    title: &'static str,
+    effect: &'static str,
+    short: String,
+    claim_url: String,
+    /// This action's own page.
+    action_url: String,
+    action: ClaimAction,
+}
+
+impl Subject {
+    fn new(state: &AppState, claim: Uuid, action: ClaimAction) -> Self {
+        Self {
+            title: title(action),
+            effect: effect(action),
+            short: short_id(claim),
+            claim_url: state.links.claim(claim),
+            action_url: state.links.claim_action(claim, action),
+            action,
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "claim_write/form.html")]
+struct FormPage {
+    ctx: PageCtx,
+    s: Subject,
+    quote: String,
+    error: Option<String>,
+    csrf_token: String,
+    grant_until: String,
+    input: Input,
+    types: Vec<TypeOption>,
+    labels: Vec<LabelOption>,
+    max_content: usize,
+    max_reason: usize,
+}
+
+/// One value of a write, as sent.
+struct Sent {
+    label: &'static str,
+    value: String,
+}
+
+#[derive(Template)]
+#[template(path = "claim_write/confirm.html")]
+struct ConfirmPage {
+    ctx: PageCtx,
+    s: Subject,
+    quote: String,
+    sent: Vec<Sent>,
+    csrf_token: String,
+    pending: String,
+    confirm_label: &'static str,
+}
+
+struct Refused {
+    status: u16,
+    code: Option<String>,
+    reason: String,
+    /// Shown when the kernel says the claim is not theirs to change.
+    note: Option<&'static str>,
+    challenge_url: Option<String>,
+}
+
+enum Outcome {
+    Done { new_claim_url: Option<String> },
+    Refused(Refused),
+    Notice(&'static str),
+}
+
+#[derive(Template)]
+#[template(path = "claim_write/result.html")]
+struct ResultPage {
+    ctx: PageCtx,
+    s: Subject,
+    heading: &'static str,
+    outcome: Outcome,
+    /// What was sent, so refused text is not lost.
+    sent: Vec<Sent>,
+}
+
+fn sent_view(write: &ClaimWrite) -> Vec<Sent> {
+    let row = |label, value: &str| Sent {
+        label,
+        value: value.to_string(),
+    };
+    match write {
+        ClaimWrite::Challenge {
+            challenge_type,
+            explanation,
+        } => {
+            let label = CHALLENGE_TYPES
+                .iter()
+                .find(|(v, _)| v == challenge_type)
+                .map_or(challenge_type.as_str(), |(_, l)| l);
+            vec![row("Challenge", label), row("Explanation", explanation)]
+        }
+        ClaimWrite::Label { add, remove } => add
+            .iter()
+            .map(|l| row("Add label", l))
+            .chain(remove.iter().map(|l| row("Remove label", l)))
+            .collect(),
+        ClaimWrite::Supersede {
+            content,
+            truth_value,
+            reason,
+        } => vec![
+            row("New text", content),
+            row("Truth value", &truth_value.to_string()),
+            row("Reason", reason),
+        ],
+    }
+}
+
+fn form_page(
+    ctx: PageCtx,
+    s: Subject,
+    grant: &WriteGrant,
+    claim: &ClaimResponse,
+    input: Input,
+    error: Option<String>,
+) -> Result<Response, AppError> {
+    let status = if error.is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    let page = FormPage {
+        ctx,
+        s,
+        quote: truncate_chars(claim.content.trim(), QUOTE_CHARS),
+        error,
+        csrf_token: grant.csrf_token().to_string(),
+        grant_until: fmt_time(Some(&grant.expires_at().to_rfc3339())),
+        types: CHALLENGE_TYPES
+            .iter()
+            .map(|(value, label)| TypeOption {
+                value,
+                label,
+                checked: input.challenge_type == *value,
+            })
+            .collect(),
+        labels: claim
+            .labels
+            .iter()
+            .map(|l| LabelOption {
+                label: l.clone(),
+                removed: input.remove.contains(l),
+            })
+            .collect(),
+        input,
+        max_content: MAX_CONTENT_BYTES,
+        max_reason: MAX_REASON_BYTES,
+    };
+    Ok(unframeable(render(&page)?, status))
+}
+
+/// The claim, read with the READ token: what this person can see.
+async fn read_claim(
+    state: &AppState,
+    user: &SignedIn,
+    id: Uuid,
+    action: ClaimAction,
+) -> Result<ClaimResponse, AppError> {
+    let claim = user
+        .api(state)
+        .claim(id)
+        .await
+        .map_err(not_found_as("claim"))?;
+    // The successor would hold in clear what the original keeps encrypted.
+    if action == ClaimAction::Supersede && claim.encrypted_content.is_some() {
+        return Err(AppError::BadRequest(
+            "This claim is encrypted; it cannot be superseded from the Explorer.".into(),
+        ));
+    }
+    Ok(claim)
+}
+
+// ---- handlers ----------------------------------------------------------------------------
+
+async fn show(
+    state: &AppState,
+    user: SignedIn,
+    raw: &str,
+    action: ClaimAction,
+) -> Result<Response, AppError> {
+    let id = parse_claim_id(raw)?;
+    let Some(grant) = live_grant(state, &user, NEEDS_SESSION)? else {
+        return ask_for_grant(state, &state.links.claim_action(id, action));
+    };
+    let claim = read_claim(state, &user, id, action).await?;
+    let input = Input::starting_from(&claim);
+    let subject = Subject::new(state, id, action);
+    form_page(user.ctx, subject, &grant, &claim, input, None)
+}
+
+async fn submit(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: SignedIn,
+    raw: &str,
+    action: ClaimAction,
+    body: &[u8],
+) -> Result<Response, AppError> {
+    // 1. Our own page posted this.
+    require_same_origin(state, headers)?;
+    let id = parse_claim_id(raw)?;
+    let result = |heading, status, outcome, sent| -> Result<Response, AppError> {
+        let html = render(&ResultPage {
+            ctx: user.ctx.clone(),
+            s: Subject::new(state, id, action),
+            heading,
+            outcome,
+            sent,
+        })?;
+        Ok(unframeable(html, status))
+    };
+    // 2. A real session holding a live write grant (step-up done).
+    let (Some(grant), Some(session)) = (
+        live_grant(state, &user, NEEDS_SESSION)?,
+        user.auth.session_id(),
+    ) else {
+        return result(
+            "Permission needed",
+            StatusCode::FORBIDDEN,
+            Outcome::Notice(GRANT_GONE),
+            Vec::new(),
+        );
+    };
+    // 3. The CSRF token minted with that grant.
+    let form = parse_form(body)?;
+    if !grant.csrf_matches(form.csrf_token.as_deref()) {
+        tracing::warn!(
+            action = action.slug(),
+            "claim action refused: CSRF token missing or wrong"
+        );
+        return Err(AppError::Forbidden(BAD_CSRF.into()));
+    }
+    // 4. Check and preview: nothing is written.
+    if form.step == Step::Preview {
+        let claim = read_claim(state, &user, id, action).await?;
+        let subject = Subject::new(state, id, action);
+        let write = match form.input.check(action, &claim) {
+            Ok(write) => write,
+            Err(why) => return form_page(user.ctx, subject, &grant, &claim, form.input, Some(why)),
+        };
+        let page = ConfirmPage {
+            s: subject,
+            quote: truncate_chars(claim.content.trim(), QUOTE_CHARS),
+            sent: sent_view(&write),
+            csrf_token: grant.csrf_token().to_string(),
+            pending: state.claim_writes.hold(Pending {
+                session: session.clone(),
+                claim: id,
+                write,
+            }),
+            confirm_label: confirm_label(action),
+            ctx: user.ctx.clone(),
+        };
+        return Ok(unframeable(render(&page)?, StatusCode::OK));
+    }
+    // 5. The write this session previewed for this claim and action, once.
+    let Some(write) = state.claim_writes.take(&form.pending, session, id, action) else {
+        return result(
+            "Nothing was sent",
+            StatusCode::CONFLICT,
+            Outcome::Notice(NOT_PENDING),
+            Vec::new(),
+        );
+    };
+    if form.step == Step::Edit {
+        let claim = read_claim(state, &user, id, action).await?;
+        let subject = Subject::new(state, id, action);
+        let input = Input::from_write(write);
+        return form_page(user.ctx, subject, &grant, &claim, input, None);
+    }
+    // 6. The one write, with the person's own write grant.
+    let sent = sent_view(&write);
+    match send(state, &grant, id, &write).await {
+        Ok(ClaimWriteOutcome::Done(w)) => {
+            tracing::info!(action = action.slug(), "claim action done");
+            let (heading, new_claim_url) = match action {
+                ClaimAction::Challenge => ("Challenge filed", None),
+                ClaimAction::Label => ("Labels changed", None),
+                ClaimAction::Supersede => (
+                    "Claim superseded",
+                    w.new_claim_id.map(|n| state.links.claim(n)),
+                ),
+            };
+            result(
+                heading,
+                StatusCode::OK,
+                Outcome::Done { new_claim_url },
+                sent,
+            )
+        }
+        Ok(ClaimWriteOutcome::Refused(f)) => {
+            tracing::info!(action = action.slug(), status = f.status, code = ?f.code, "claim action refused upstream");
+            let not_owner = f.code.as_deref() == Some("not_owner");
+            let refused = Refused {
+                status: f.status,
+                code: f.code.map(|c| truncate_chars(&c, 100)),
+                reason: f.reason,
+                note: not_owner.then_some(NOT_OWNER),
+                challenge_url: (not_owner && action != ClaimAction::Challenge)
+                    .then(|| state.links.claim_action(id, ClaimAction::Challenge)),
+            };
+            result(
+                "Not changed",
+                StatusCode::from_u16(f.status).unwrap_or(StatusCode::BAD_REQUEST),
+                Outcome::Refused(refused),
+                sent,
+            )
+        }
+        Ok(ClaimWriteOutcome::GrantRejected) => {
+            drop_grant(state, &user).await;
+            result(
+                "Permission needed",
+                StatusCode::FORBIDDEN,
+                Outcome::Notice(GRANT_GONE),
+                sent,
+            )
+        }
+        Err(e) => {
+            tracing::warn!(action = action.slug(), error = %e, "claim action outcome unknown");
+            result(
+                "Outcome unknown",
+                StatusCode::BAD_GATEWAY,
+                Outcome::Notice(UNKNOWN),
+                sent,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(content: &str, truth: f64, labels: &[&str]) -> ClaimResponse {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "content": content, "truth_value": truth, "labels": labels
+        }))
+        .unwrap()
+    }
+
+    fn labels(add: &str, remove: &[&str], on: &[&str]) -> Result<ClaimWrite, String> {
+        Input {
+            add: add.into(),
+            remove: remove.iter().map(|s| s.to_string()).collect(),
+            ..Input::default()
+        }
+        .check(ClaimAction::Label, &claim("c", 0.5, on))
+    }
+
+    #[test]
+    fn label_edits_are_trimmed_deduplicated_and_limited_to_changes() {
+        assert_eq!(
+            labels(" new \n\nnew\nold\n", &["gone"], &["old", "gone"]).unwrap(),
+            ClaimWrite::Label {
+                add: vec!["new".into()],
+                remove: vec!["gone".into()]
+            }
+        );
+        for (add, remove) in [
+            ("", &[][..]),
+            ("old", &[][..]),
+            ("old", &["old"][..]),
+            ("", &["never"][..]),
+        ] {
+            assert!(labels(add, remove, &["old"]).is_err(), "{add:?} {remove:?}");
+        }
+        let long = "x".repeat(MAX_LABEL_CHARS + 1);
+        assert!(labels(&long, &[], &[]).is_err());
+        assert!(labels(&long[1..], &[], &[]).is_ok());
+        let many: Vec<String> = (0..=MAX_LABELS).map(|i| format!("l{i}")).collect();
+        assert!(labels(&many.join("\n"), &[], &[]).is_err());
+        assert!(labels(&many[1..].join("\n"), &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn a_supersession_needs_a_change_a_reason_and_a_truth_value_in_range() {
+        let at = claim("same\r\ntext", 0.7, &[]);
+        let input = |content: &str, truth: &str, reason: &str| Input {
+            content: content.into(),
+            truth_value: truth.into(),
+            reason: reason.into(),
+            ..Input::default()
+        };
+        let check = |i: Input| i.check(ClaimAction::Supersede, &at);
+        assert!(check(input("same\ntext", "0.7", "r")).is_err(), "unchanged");
+        assert!(check(input("same\ntext", "0.6", "r")).is_ok());
+        assert!(check(input("new", "0.7", "r")).is_ok());
+        assert!(check(input("new", "0.7", " \n")).is_err());
+        assert!(check(input(" ", "0.7", "r")).is_err());
+        for t in ["", "1.01", "-0.1", "NaN", "inf", "high"] {
+            assert!(check(input("new", t, "r")).is_err(), "{t}");
+        }
+        assert!(check(input(&"x".repeat(MAX_CONTENT_BYTES + 1), "0.7", "r")).is_err());
+        assert!(check(input(&"x".repeat(MAX_CONTENT_BYTES), "0.7", "r")).is_ok());
+    }
+
+    #[test]
+    fn an_edit_gets_back_what_was_previewed() {
+        for write in [
+            ClaimWrite::Challenge {
+                challenge_type: "factual_error".into(),
+                explanation: "e\nf".into(),
+            },
+            ClaimWrite::Label {
+                add: vec!["a".into(), "b".into()],
+                remove: vec!["old".into()],
+            },
+            ClaimWrite::Supersede {
+                content: "new".into(),
+                truth_value: 0.1,
+                reason: "r".into(),
+            },
+        ] {
+            let again =
+                Input::from_write(write.clone()).check(write.action(), &claim("c", 0.5, &["old"]));
+            assert_eq!(again.unwrap(), write);
+        }
+    }
+
+    #[test]
+    fn pending_writes_are_bounded_and_single_use() {
+        let p = PendingWrites::new();
+        let session = SessionId::generate();
+        let hold = || {
+            p.hold(Pending {
+                session: session.clone(),
+                claim: Uuid::nil(),
+                write: ClaimWrite::Label {
+                    add: vec!["a".into()],
+                    remove: vec![],
+                },
+            })
+        };
+        let first = hold();
+        let take = |t: &str| p.take(t, &session, Uuid::nil(), ClaimAction::Label);
+        for _ in 0..MAX_PENDING {
+            hold();
+        }
+        assert_eq!(p.0.len(), MAX_PENDING);
+        assert!(take(&first).is_none(), "the oldest was evicted");
+        let last = hold();
+        assert!(take(&last).is_some());
+        assert!(take(&last).is_none());
+    }
+}
