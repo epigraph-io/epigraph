@@ -1258,13 +1258,25 @@ viewer the maintenance session owns.
 ### The Python scripts
 
 `scripts/maintenance_dsn.py` mirrors the precedence and the database-name
-refusal, and deliberately does **not** assert privilege. These are operator
-one-shots, and a second implementation of the verdict rule would drift from
-the Rust one. So a script run on an unprivileged role once policies apply
-reads a subset and exits 0 with no warning. The refusal that protects you is
-at the API and CLI boundary only. It is standard library only, so the
-scripts that need the rule but not numpy do not acquire a numpy dependency.
+refusal. It is standard library only, so the scripts that need the rule but
+not numpy do not acquire a numpy dependency.
 `scripts/theme_lib.py::maintenance_dsn` re-exports it for the theme scripts.
+
+**A script that writes refuses a login that sees a subset** (backlog
+62bdae04). On its connection, before any other statement, it calls
+`maintenance_dsn.require_maintenance_session`, which asks the database's own
+`epigraph_bypass()`. A login that is not a member of `epigraph_maintenance`
+(nor a superuser or BYPASSRLS role) is refused with `does not bypass row-level
+security on claims`, a `NotMaintenanceSession` error and a non-zero exit;
+earlier releases updated the visible subset and exited 0. So every scheduled
+job that runs one of these scripts to write needs the maintenance login.
+Not checked, so they can still see a subset without saying so: a dry run (a
+read-only login still works for it), a read-only script, a script that writes
+only through the API (`classify_paper_document_type.py`,
+`fuzzy_dedup_claims.py`, `update_theme_workflow_steps.py`),
+`audit_claims_content_hash_agent.py --apply-constraint` (DDL, which needs the
+owner of `claims`), and `run_assessment_worker.py`, whose only write is to
+`assessment_queue`.
 
 The precedence carries a refusal that is not optional politeness. Giving
 `MAINTENANCE_DATABASE_URL` precedence means that an operator who points

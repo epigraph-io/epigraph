@@ -43,7 +43,7 @@ from pathlib import Path
 import psycopg2
 
 from calibration_source import resolve_calibration
-from maintenance_dsn import maintenance_dsn
+from maintenance_dsn import maintenance_dsn, require_maintenance_session
 
 DEFAULT_CALIBRATION = Path(__file__).resolve().parent.parent / "calibration.toml"
 AGENT_ONLY_TIER_KEY = "conversational"  # claims with no evidence rows
@@ -208,6 +208,8 @@ def main() -> int:
 
     conn = psycopg2.connect(args.database_url)
     conn.autocommit = False
+    if args.execute:
+        require_maintenance_session(conn)
 
     with conn.cursor() as cur:
         cur.execute(

@@ -215,27 +215,16 @@ def refuse_application_role(dsn):
 
 
 def require_maintenance_session(conn):
-    """Exit unless this session reads `claims` whole.
+    """Exit unless this session reads `claims` whole: the rule every writing
+    script shares (`maintenance_dsn.require_maintenance_session`), as a
+    message instead of a traceback. Applied to `plan` too: a plan computed
+    from a subset is wrong before anything is written."""
+    import maintenance_dsn
 
-    It does when `claims` has no row-level security, when the session role is
-    a superuser or BYPASSRLS, or when the database's own `epigraph_bypass()`
-    (membership of `epigraph_maintenance`) holds. The rule is the database's,
-    asked of the database, rather than a Python restatement of it."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT c.relrowsecurity, r.rolsuper OR r.rolbypassrls, "
-                    "       to_regprocedure('public.epigraph_bypass()') IS NOT NULL "
-                    "FROM pg_class c, pg_roles r "
-                    "WHERE c.oid = 'public.claims'::regclass AND r.rolname = session_user")
-        rls, privileged, has_fn = cur.fetchone()
-        bypass = False
-        if rls and not privileged and has_fn:
-            cur.execute("SELECT public.epigraph_bypass()")
-            bypass = cur.fetchone()[0]
-    conn.rollback()
-    if rls and not privileged and not bypass:
-        sys.exit("refusing: this session does not bypass row-level security on claims "
-                 "(epigraph_bypass() is false), so it would read and move only a subset. "
-                 "Run as the maintenance role: set MAINTENANCE_DATABASE_URL.")
+    try:
+        maintenance_dsn.require_maintenance_session(conn)
+    except maintenance_dsn.NotMaintenanceSession as e:
+        sys.exit(f"refusing: {e}")
 
 
 def connect(database_url=None):

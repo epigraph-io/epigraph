@@ -346,6 +346,8 @@ def test_pipeline_cli_takes_the_flag_and_exits_nonzero_on_a_refusal(monkeypatch,
 
     monkeypatch.setattr(T.theme_lib, "connect", lambda url: Conn())
     monkeypatch.setattr(T.theme_lib, "set_statement_timeout", lambda conn, ms: None)
+    # Its own tests: scripts/tests/test_maintenance_session.py.
+    monkeypatch.setattr(T, "require_maintenance_session", lambda conn: None)
     monkeypatch.setattr(T.project_to_themes, "project_run", refuse)
     monkeypatch.setattr(T.sys, "argv", ["theme_pipeline.py", "project", "--run-id", "r1",
                                         "--database-url", "postgres://u:p@localhost/x"])

@@ -109,7 +109,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from maintenance_dsn import maintenance_dsn  # noqa: E402
+from maintenance_dsn import maintenance_dsn, require_maintenance_session  # noqa: E402
 
 # The migration's name, recorded in every manifest line.
 MIGRATION = "provenance_migration_v1"
@@ -583,6 +583,8 @@ def main() -> None:
 
     conn = psycopg2.connect(args.database_url)
     conn.autocommit = False
+    if args.execute:
+        require_maintenance_session(conn)
     cur = conn.cursor(cursor_factory=RealDictCursor)
 
     cur.execute("SELECT current_database() AS db")

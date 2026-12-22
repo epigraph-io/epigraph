@@ -115,10 +115,8 @@ def maintenance_dsn():
     DNS name denote the same server. The residual — a same-named database on a
     different cluster — is documented rather than caught here.
 
-    It deliberately does NOT assert privilege. The Rust constructor can refuse
-    on `epigraph_bypass()` and row-security state because it is a long-running
-    process with a logger; a Python-side reimplementation of that rule would
-    drift from it. The refusal that matters is at the API and CLI boundary.
+    It says nothing about PRIVILEGE, which a DSN does not show. A script that
+    writes calls `require_maintenance_session` on the connection it opens.
 
     Raises:
         NoDatabaseConfigured: when neither variable is set.
@@ -135,3 +133,49 @@ def maintenance_dsn():
         maintenance, "MAINTENANCE_DATABASE_URL", application, "DATABASE_URL"
     )
     return maintenance
+
+
+class NotMaintenanceSession(RuntimeError):
+    """The session does not bypass row-level security, so it sees a subset.
+
+    A RuntimeError, like the module's other refusals.
+    """
+
+
+def require_maintenance_session(conn):
+    """Refuse unless this session reads and writes `claims` whole.
+
+    Every script here that writes calls this on its connection before it
+    reads or writes anything (backlog 62bdae04). On a login that row-level
+    security applies to, a corpus-wide UPDATE matches only the visible subset
+    and the script would exit 0. A dry run does not call it, so a read-only
+    login still works there; its counts are then that login's view.
+
+    The rule is the DATABASE'S own, asked of the database: the session passes
+    when `epigraph_bypass()` holds (membership of `epigraph_maintenance`, the
+    function the row policies themselves call), when the login is a superuser
+    or BYPASSRLS, or when `claims` has no row-level security at all. It is
+    not a Python restatement that could drift from the policies.
+
+    The probe's transaction is rolled back, so call it right after connecting.
+
+    Raises:
+        NotMaintenanceSession: when row-level security narrows this session.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT c.relrowsecurity, r.rolsuper OR r.rolbypassrls, "
+                    "       to_regprocedure('public.epigraph_bypass()') IS NOT NULL "
+                    "FROM pg_class c, pg_roles r "
+                    "WHERE c.oid = 'public.claims'::regclass AND r.rolname = session_user")
+        rls, privileged, has_fn = cur.fetchone()
+        bypass = False
+        if rls and not privileged and has_fn:
+            cur.execute("SELECT public.epigraph_bypass()")
+            bypass = cur.fetchone()[0]
+    conn.rollback()
+    if rls and not privileged and not bypass:
+        raise NotMaintenanceSession(
+            "this session does not bypass row-level security on claims "
+            "(epigraph_bypass() is false), so it would read and write only a subset. "
+            "Run as the maintenance login: set MAINTENANCE_DATABASE_URL."
+        )

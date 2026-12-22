@@ -376,6 +376,8 @@ def test_main_accepts_the_flag_and_reports_the_rebuild(monkeypatch, capsys):
 
     monkeypatch.setattr(P.theme_lib, "connect", lambda url: Conn())
     monkeypatch.setattr(P.theme_lib, "set_statement_timeout", lambda conn, ms: None)
+    # Its own tests: scripts/tests/test_maintenance_session.py.
+    monkeypatch.setattr(P, "require_maintenance_session", lambda conn: None)
 
     def fake_project_run(conn, run_id, *, confirm_full_rebuild=False):
         seen["confirm"] = confirm_full_rebuild
@@ -403,6 +405,8 @@ def test_main_exits_nonzero_on_a_refusal_without_a_traceback(monkeypatch, capsys
 
     monkeypatch.setattr(P.theme_lib, "connect", lambda url: Conn())
     monkeypatch.setattr(P.theme_lib, "set_statement_timeout", lambda conn, ms: None)
+    # Its own tests: scripts/tests/test_maintenance_session.py.
+    monkeypatch.setattr(P, "require_maintenance_session", lambda conn: None)
 
     def refuse(conn, run_id, *, confirm_full_rebuild=False):
         raise P.FullRebuildRefused("refusing: claim_themes: 4 themes")

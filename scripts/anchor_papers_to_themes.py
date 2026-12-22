@@ -48,7 +48,7 @@ import psycopg2.extras
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _api_client import EpiGraphClient
 
-from maintenance_dsn import maintenance_dsn
+from maintenance_dsn import maintenance_dsn, require_maintenance_session
 import theme_lib
 
 
@@ -375,6 +375,8 @@ def main() -> int:
     # Fetch the work-list with a one-shot connection, then close it.
     fetch_conn = psycopg2.connect(args.database_url)
     fetch_conn.autocommit = False
+    if not args.dry_run:
+        require_maintenance_session(fetch_conn)  # the workers use the same login
     claims = fetch_paper_claims(fetch_conn, args.layer, args.level, args.limit)
     fetch_conn.close()
 

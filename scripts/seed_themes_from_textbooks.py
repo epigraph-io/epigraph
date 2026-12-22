@@ -64,7 +64,7 @@ import psycopg2
 import psycopg2.extras
 
 import theme_lib
-from maintenance_dsn import maintenance_dsn
+from maintenance_dsn import maintenance_dsn, require_maintenance_session
 
 
 LABEL_PROMPT = """\
@@ -301,6 +301,8 @@ def main() -> int:
     # final --drop-auto-after audit. Each worker opens its own connection.
     main_conn = psycopg2.connect(args.database_url)
     main_conn.autocommit = False
+    if not args.dry_run:
+        require_maintenance_session(main_conn)  # the workers use the same login
 
     sections = fetch_textbook_l1_claims(main_conn, args.limit)
     if not sections:

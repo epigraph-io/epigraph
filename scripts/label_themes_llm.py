@@ -71,13 +71,15 @@ placeholders. Samples are public members only (theme_lib.public_label_source),
 as for themes.
 
 Environment:
-    DATABASE_URL  - Postgres connection string. epigraph_admin is required
-                    for the UPDATE; epigraph_ro is sufficient for --dry-run.
+    MAINTENANCE_DATABASE_URL, else DATABASE_URL - Postgres connection string.
+                    A run that writes needs the maintenance login (exit 2
+                    otherwise); a read-only login is sufficient for --dry-run.
 
 Exit status: 0 when every theme (or neighbourhood) considered was labelled,
 given the placeholder or skipped; EXIT_SOME_FAILED when at least one got no
 valid answer and kept its old label. theme_pipeline reports a label step as
 failed from this status alone, so a partial failure must not exit 0.
+EXIT_NOT_MAINTENANCE when a run that writes is not on the maintenance login.
 """
 
 import argparse
@@ -92,7 +94,11 @@ import psycopg2
 import psycopg2.extras
 
 import theme_lib  # noqa: E402  (scripts/ is on sys.path when run as a script)
-from maintenance_dsn import maintenance_dsn
+from maintenance_dsn import (
+    NotMaintenanceSession,
+    maintenance_dsn,
+    require_maintenance_session,
+)
 
 psycopg2.extras.register_uuid()
 
@@ -133,10 +139,6 @@ def exit_status(failed):
 # Exit status when --relabel-sealed-since runs on a session that cannot read
 # every seal record.
 EXIT_NOT_MAINTENANCE = 2
-
-
-class NotMaintenanceSession(RuntimeError):
-    """The session cannot read every SEAL_THEMES_TOUCHED_EVENT record."""
 
 
 def sealed_theme_ids_since(conn, since):
@@ -668,6 +670,13 @@ def main():
     args.database_url = args.database_url or maintenance_dsn()
 
     conn = psycopg2.connect(args.database_url)
+    if not args.dry_run:
+        try:
+            require_maintenance_session(conn)
+        except NotMaintenanceSession as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            conn.close()
+            return EXIT_NOT_MAINTENANCE
     os.makedirs(RESULT_DIR, exist_ok=True)
 
     if args.neighborhoods:

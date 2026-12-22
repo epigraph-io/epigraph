@@ -34,6 +34,7 @@ import sys
 from psycopg2 import sql
 
 import theme_lib
+from maintenance_dsn import require_maintenance_session
 
 FULL_REBUILD_FLAG = "--i-understand-full-rebuild"
 
@@ -314,6 +315,7 @@ def main():
     args = parser.parse_args()
 
     conn = theme_lib.connect(args.database_url)
+    require_maintenance_session(conn)
     theme_lib.set_statement_timeout(conn, ms=900000)
     run_id = args.run_id or latest_run_id(conn)
     try:

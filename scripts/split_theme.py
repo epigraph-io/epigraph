@@ -41,6 +41,7 @@ from sklearn.cluster import KMeans
 from sklearn.preprocessing import normalize
 
 import theme_lib  # noqa: E402  (scripts/ is on sys.path when run as a script)
+from maintenance_dsn import require_maintenance_session  # noqa: E402
 
 
 def placeholder_label(theme_id, part):
@@ -146,6 +147,8 @@ def main():
     args = parser.parse_args()
 
     conn = theme_lib.connect(args.database_url)
+    if not args.dry_run:
+        require_maintenance_session(conn)
     theme_lib.set_statement_timeout(conn, ms=900000)
     theme_id, label, properties = resolve_theme(conn, args.theme_id, args.label)
     print(f"  theme {theme_id} ({label})", file=sys.stderr)

@@ -25,8 +25,10 @@ naming this file.
 
 A script that opens a database connection has no built-in DSN: it connects on
 `--database-url`, else `MAINTENANCE_DATABASE_URL`, else `DATABASE_URL`, and
-refuses to start with none of them (`scripts/maintenance_dsn.py`). Four
-scripts differ:
+refuses to start with none of them (`scripts/maintenance_dsn.py`). A run that
+writes also refuses a login that row-level security narrows
+(`maintenance_dsn.require_maintenance_session`): a new script that writes calls
+it right after connecting. Four scripts differ:
 
 - `subcluster_outliers.py` is read-only and deliberately stays off the
   maintenance login: `--database-url` or `DATABASE_URL` only. Give it a

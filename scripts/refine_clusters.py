@@ -40,7 +40,7 @@ from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import normalize
 import umap
 
-from maintenance_dsn import maintenance_dsn
+from maintenance_dsn import maintenance_dsn, require_maintenance_session
 import theme_lib
 
 psycopg2.extras.register_uuid()
@@ -436,6 +436,7 @@ def main():
     args.database_url = args.database_url or maintenance_dsn()
 
     conn = get_connection(args.database_url)
+    require_maintenance_session(conn)  # every mode writes
 
     if not args.run_id:
         with conn.cursor() as cur:
