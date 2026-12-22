@@ -105,6 +105,10 @@ Accepting a challenge changes no claim's truth value, belief interval or mass
 function, and neither does a resolution claim or an automatic challenge. The
 resolution claim starts at 0.5 with no mass function of its own.
 
+The resolution claim's own evidence row queues the resolution claim itself for
+recomputation, as any new claim with evidence does. No claim it names is
+queued.
+
 The `telemetry` label keeps resolution claims out of embeddings, semantic
 recall, the novelty gate and cross-source matching, as for other operational
 claims. Lexical search has no label filter, so exact words can still find one.
@@ -118,6 +122,12 @@ two claims.
   `prior_decision`.
 * A resolution's words are the resolver's. Sealing a named claim does not
   encrypt them; moving the claim hides them.
+* A statement that moves a private resolution claim to another group before the
+  claims it settled is refused (`RSV06`). Move the settled claims first; their
+  resolutions follow. One statement that moves all of them works.
+* The person who resolves again may also settle the challenge that act filed,
+  if they may write the resolution claim's group. That is today's rule for any
+  challenge, and is not narrowed here.
 * A binary older than 453 still settles by overwriting the challenge row. It
   writes no resolution claim, and the record keeps the earlier answer.
 * Superseding a resolution claim makes a plain claim that nothing here
