@@ -2344,3 +2344,64 @@ async fn a_claims_provenance_rows_follow_restrict_and_reverse(pool: PgPool) {
         assert_eq!(prov, edge, "edge {e}'s row follows the reversal");
     }
 }
+
+/// Migration 441 (backlog 4e88eb1c): the reversal of a restrict WIDENS the
+/// claim, and a claim's payload row is not widened with it. The batch's follow
+/// check must accept the row where it stood (it would otherwise roll every
+/// such reversal back), while the claim's row without a payload is restored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_leaves_a_claims_patch_row_with_the_group(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let before = row(&pool, "claims", fx.a).await;
+    assert_eq!(before.1, "public", "PREMISE: the claim starts public");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+
+    // Both written while the claim is the group's.
+    let create = provenance_row(&pool, "claim", fx.a).await;
+    let patch: Uuid = sqlx::query_scalar(
+        "INSERT INTO provenance_log \
+           (record_type, record_id, action, submitted_by, principal_id, authorization_chain, \
+            authorization_type, content_hash, provenance_sig, token_jti, scopes_used, \
+            patch_payload) \
+         SELECT record_type, record_id, 'patch', submitted_by, principal_id, \
+                authorization_chain, authorization_type, content_hash, provenance_sig, \
+                gen_random_uuid(), scopes_used, '[{\"before\": \"private\"}]'::jsonb \
+           FROM provenance_log WHERE id = $1 RETURNING id",
+    )
+    .bind(create)
+    .fetch_one(&pool)
+    .await
+    .expect("a patch row");
+    for p in [create, patch] {
+        assert_eq!(row(&pool, "provenance_log", p).await, grp(fx.target));
+    }
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(row(&pool, "claims", fx.a).await, before);
+    assert_eq!(
+        row(&pool, "provenance_log", create).await,
+        before,
+        "the row without a payload is widened with its claim"
+    );
+    assert_eq!(
+        row(&pool, "provenance_log", patch).await,
+        grp(fx.target),
+        "the patch row stays with the group that wrote it"
+    );
+}

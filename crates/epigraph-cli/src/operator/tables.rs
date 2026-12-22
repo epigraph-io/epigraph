@@ -904,7 +904,10 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// parents or their evidence (a superset of what a batch re-tenants), and
 /// each must afterwards carry its record's pair (with an edge's co-owner).
 /// An orphan row (`tenancy_basis = 'orphan'`) has no record and no follow
-/// moves it. The provenance half is a no-op before 421.
+/// moves it. The provenance half is a no-op before 421. Since migration 441
+/// (backlog 4e88eb1c) a claim's group-visible row that carries a
+/// `patch_payload` is not widened with its claim: over a claim that ends
+/// public, such a row may also stand exactly where it stood before the batch.
 ///
 /// Since migration 426 (backlog 75d6dd3c) an `experiments` row carries its
 /// hypothesis claim's pair and an `experiment_results` row its experiment's;
@@ -952,13 +955,15 @@ const PROVENANCE_OF_PARENTS_SQL: &str = "\
          OR (p.record_type = 'edge' AND p.record_id IN (SELECT id FROM ed)))";
 
 /// `provenance_log` rows by id with their record's CURRENT pair, or NULLs
-/// when the record no longer exists (or is of a kind a batch never moves).
+/// when the record no longer exists (or is of a kind a batch never moves), and
+/// whether the row is a claim's payload row (migration 441).
 const PROVENANCE_AND_RECORD_SQL: &str = "\
     SELECT p.id, p.owner_group_id, p.visibility::text, p.co_owner_group_id, \
            COALESCE(c.owner_group_id, e.owner_group_id, t.owner_group_id, g.owner_group_id), \
            COALESCE(c.visibility::text, e.visibility::text, t.visibility::text, \
                     g.visibility::text), \
-           g.co_owner_group_id \
+           g.co_owner_group_id, \
+           (p.record_type = 'claim' AND p.patch_payload IS NOT NULL) \
       FROM provenance_log p \
       LEFT JOIN claims c ON p.record_type = 'claim' AND c.id = p.record_id \
       LEFT JOIN evidence e ON p.record_type = 'evidence' AND e.id = p.record_id \
@@ -975,6 +980,7 @@ type ProvenanceAndRecord = (
     Option<Uuid>,
     Option<String>,
     Option<Uuid>,
+    bool,
 );
 
 impl RunsFollow {
@@ -1135,10 +1141,16 @@ impl RunsFollow {
                 .await
                 .context("re-reading the provenance rows of the batch's parents")?;
             let mut changed = 0_i64;
-            for (id, g, vis, co, rg, rv, rco) in rows {
+            for (id, g, vis, co, rg, rv, rco, claim_payload) in rows {
                 let now = (g, vis, co);
-                if self.provenance_before.get(&id) != Some(&now) {
+                let moved = self.provenance_before.get(&id) != Some(&now);
+                if moved {
                     changed += 1;
+                }
+                // 441: a claim's payload row stays with its group when the
+                // claim ends public. Only an UNMOVED group row qualifies.
+                if claim_payload && !moved && now.1 == "group" && rv.as_deref() == Some("public") {
+                    continue;
                 }
                 if let (Some(rg), Some(rv)) = (rg, rv) {
                     let (g, vis, co) = now;
