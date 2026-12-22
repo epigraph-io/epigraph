@@ -107,6 +107,11 @@ async fn login(pool: &PgPool, member: bool) -> (String, String) {
     (role.clone(), format!("{scheme}://{role}:probe-only@{host}"))
 }
 
+fn with_application_name(dsn: &str, name: &str) -> String {
+    let sep = if dsn.contains('?') { '&' } else { '?' };
+    format!("{dsn}{sep}application_name={name}")
+}
+
 async fn drop_role(pool: &PgPool, role: &str) {
     sqlx::query(&format!("DROP ROLE {role}"))
         .execute(pool)
@@ -193,6 +198,7 @@ async fn audits(pool: &PgPool) -> Vec<(String, Option<Uuid>, Value)> {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_grant_reaches_both_arrays_once_and_is_audited_once(pool: PgPool) {
     let (role, dsn) = login(&pool, true).await;
+    let dsn = with_application_name(&dsn, "authority-scope-audit-test");
     for kind in ["service", "human"] {
         let (agent, _) = fixture::seed_agent_with_group(&pool, "grant").await;
         let client = Seed {
@@ -238,6 +244,13 @@ async fn a_grant_reaches_both_arrays_once_and_is_audited_once(pool: PgPool) {
         assert_eq!(d["scope"], SCOPE, "{kind}");
         assert_eq!(d["reason"], "a reason", "{kind}");
         assert_eq!(d["operator"]["session_user"], role.as_str(), "{kind}");
+        assert_eq!(
+            d["operator"]["application_name"], "authority-scope-audit-test",
+            "{kind}: where the connection came from: {d}"
+        );
+        for fact in ["client_addr", "process_uid"] {
+            assert!(!d["operator"][fact].is_null(), "{kind}: no {fact}: {d}");
+        }
         assert_eq!(d["client"]["id"], client.to_string(), "{kind}");
         assert_eq!(d["client"]["client_type"], kind);
         assert_eq!(d["before"]["allowed_scopes"], json!(before.0), "{kind}");
