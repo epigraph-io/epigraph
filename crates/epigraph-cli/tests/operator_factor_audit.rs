@@ -1164,7 +1164,7 @@ async fn factor_audit_never_rekeys_to_an_uncommitted_edge_or_endpoint(pool: PgPo
 #[sqlx::test(migrations = "../../migrations")]
 async fn factor_audit_shows_who_reads_a_rekeyed_factor_and_refuses_a_change(pool: PgPool) {
     let (role, dsn) = maintenance_login(&pool).await;
-    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (operator, other) = fixture::seed_human_operator(&pool, "operator").await;
     let (author, group) = fixture::seed_agent_with_group(&pool, "author").await;
     let mut rows = Vec::new();
     for (change, from, to) in [
@@ -1180,14 +1180,14 @@ async fn factor_audit_shows_who_reads_a_rekeyed_factor_and_refuses_a_change(pool
         set_readers(&pool, old, from, group).await;
         set_readers(&pool, live, to, group).await;
         retract(&pool, old).await;
-        rows.push((change, factor, live, to));
+        rows.push((change, factor, live, to, old));
     }
     let before = factors(&pool).await;
     let dir = scratch_dir();
     let dry = dir.join("dry.jsonl");
     let r = audit(&dsn, operator, "D2", &dry, None);
     assert_eq!(r.code, 0, "{}", r.show());
-    for (change, factor, live, to) in &rows {
+    for (change, factor, live, to, _) in &rows {
         assert!(
             r.stdout.contains(&format!("REKEY-READERS\t{change}\t1\t")),
             "{change}: {}",
@@ -1212,10 +1212,17 @@ async fn factor_audit_shows_who_reads_a_rekeyed_factor_and_refuses_a_change(pool
         r.show()
     );
 
-    // The target of the first narrows, of the third widens, since the review.
-    for (live, since) in [(rows[0].2, "group"), (rows[2].2, "public")] {
-        let was = if since == "group" { "public" } else { "group" };
-        set_readers(&pool, live, since, group).await;
+    // Since the review, the target of the first narrows, of the third widens;
+    // then the same of the edge the first and the second are keyed on, and
+    // that second one goes to another group: still "wider", for others.
+    for (changed, was, since, to_group) in [
+        (rows[0].2, "public", "group", group),
+        (rows[2].2, "group", "public", group),
+        (rows[0].4, "public", "group", group),
+        (rows[1].4, "group", "public", group),
+        (rows[1].4, "group", "group", other),
+    ] {
+        set_readers(&pool, changed, since, to_group).await;
         let refused = dir.join("refused.jsonl");
         let r = audit(&dsn, operator, "D2", &refused, Some(&dry));
         assert!(
@@ -1227,7 +1234,7 @@ async fn factor_audit_shows_who_reads_a_rekeyed_factor_and_refuses_a_change(pool
             r.show()
         );
         assert_eq!(factors(&pool).await, before, "nothing is written");
-        set_readers(&pool, live, was, group).await;
+        set_readers(&pool, changed, was, group).await;
     }
 
     let r = audit(&dsn, operator, "D2", &dir.join("apply.jsonl"), Some(&dry));
@@ -1637,4 +1644,100 @@ async fn factor_audit_reverse_is_bounded_and_names_the_edges_it_uncouples(pool: 
     assert_eq!(factors(&pool).await, original, "restored byte-for-byte");
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &fx.role).await;
+}
+
+/// Re-check of #1422, mutation N1: ONE deleting class is enough for the
+/// `edges` lock. A mixed A,D2 apply waits for an open edge writer; D2 alone,
+/// which frees no slot, goes ahead beside it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_locks_edges_for_a_mixed_apply_and_not_for_d2_alone(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let mut k = Vec::new();
+    for i in 0..4 {
+        k.push(fixture::seed_public_claim(&pool, author, &format!("mixed claim {i}")).await);
+    }
+    let old = edge(&pool, k[0], k[1], "corroborates", "{}").await;
+    edge(&pool, k[1], k[0], "corroborates", "{}").await;
+    retract(&pool, old).await;
+    forge_factor(&pool, [k[0], k[2]], "{}", "a hand-written factor").await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let (mixed, alone) = (dir.join("mixed.jsonl"), dir.join("alone.jsonl"));
+    for (classes, dry, n) in [("A,D2", &mixed, 2), ("D2", &alone, 1)] {
+        let r = audit(&dsn, operator, classes, dry, None);
+        assert!(
+            r.stdout.contains(&format!("SELECTED-FACTORS\t{n}\n")),
+            "{}",
+            r.show()
+        );
+    }
+
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'corroborates')",
+    )
+    .bind(k[2])
+    .bind(k[3])
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let bound = ["--lock-timeout", "300ms"];
+    let out = dir.join("mixed-apply.jsonl");
+    let r = audit_with(&dsn, operator, "A,D2", &out, Some(&mixed), &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking edges") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    let out = dir.join("alone-apply.jsonl");
+    let r = audit_with(&dsn, operator, "D2", &out, Some(&alone), &bound);
+    assert!(
+        r.code == 0 && r.stdout.contains("re-keyed: 1"),
+        "{}",
+        r.show()
+    );
+    writer.rollback().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+/// Re-check of #1422, mutation N2: the review names the edges a delete leaves
+/// with no factor, it does not count them. One such edge retracted and another
+/// written since is the same number and another review.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_refuses_one_stranded_edge_in_place_of_another(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let a = fixture::seed_public_claim(&pool, author, "a swapped claim").await;
+    let b = fixture::seed_public_claim(&pool, author, "another swapped claim").await;
+    forge_factor(&pool, [a, b], "{}", "a hand-written factor").await;
+    let first = edge(&pool, a, b, "corroborates", "{}").await;
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&dsn, operator, "A", &dry, None);
+    assert!(r.stdout.contains("FREED-SLOT-EDGES\t1\t"), "{}", r.show());
+    retract(&pool, first).await;
+    edge(&pool, b, a, "corroborates", "{}").await;
+    let again = audit(&dsn, operator, "A", &dir.join("again.jsonl"), None);
+    assert!(
+        again.stdout.contains("FREED-SLOT-EDGES\t1\t"),
+        "PREMISE: the same number: {}",
+        again.show()
+    );
+    let out = dir.join("apply.jsonl");
+    let r = audit(&dsn, operator, "A", &out, Some(&dry));
+    assert!(
+        r.code == 1 && r.stderr.contains("(freed_slot_edge_ids)") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
 }
