@@ -21,6 +21,9 @@ use super::{Api, UpstreamError};
 /// Semantic search is silently capped at 100 upstream; the BFF caps every
 /// search surface at 50 (plan §3.5).
 pub const MAX_SEARCH_LIMIT: u32 = 50;
+/// Supernodes [`Api::landing_communities`] asks for; the page shows the largest
+/// `OVERVIEW_ITEMS` of them and upstream's total.
+pub const LANDING_COMMUNITIES_LIMIT: u32 = 500;
 
 // ---- GET /api/v1/claims/:id/evidence (claims.rs:1057-1066) ------------------
 
@@ -338,7 +341,7 @@ pub struct ThemeSummary {
 }
 
 /// `GET /api/v1/graph/communities/overview` (graph.rs:92-231): Louvain graph
-/// clusters of the latest run. `cluster_edges` is not read.
+/// clusters of the latest run. `cluster_edges` is neither asked for nor read.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct CommunitiesOverview {
     #[serde(default)]
@@ -352,6 +355,10 @@ pub struct CommunitiesOverview {
     pub status: Option<String>,
     #[serde(default)]
     pub supernodes: Vec<Supernode>,
+    /// Supernodes the viewer can read a member of, before the limit. `None`
+    /// when no run exists.
+    #[serde(default)]
+    pub total_supernodes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -489,9 +496,21 @@ impl Api<'_> {
         self.get("/api/v1/graph/themes/overview").await
     }
 
-    /// `GET /api/v1/graph/communities/overview` (needs a bearer).
+    /// `GET /api/v1/graph/communities/overview?limit=&include_edges=false`
+    /// (needs a bearer): the largest [`LANDING_COMMUNITIES_LIMIT`]
+    /// supernodes, without the edge read the landing page does not use.
     pub async fn landing_communities(&self) -> Result<CommunitiesOverview, UpstreamError> {
-        self.get("/api/v1/graph/communities/overview").await
+        #[derive(Serialize)]
+        struct Q {
+            limit: u32,
+            include_edges: bool,
+        }
+        let q = Q {
+            limit: LANDING_COMMUNITIES_LIMIT,
+            include_edges: false,
+        };
+        self.get_query("/api/v1/graph/communities/overview", &q)
+            .await
     }
 }
 

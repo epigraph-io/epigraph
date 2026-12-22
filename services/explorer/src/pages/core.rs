@@ -32,10 +32,22 @@ use crate::upstream::core::{CommunitiesOverview, ThemesOverview};
 use crate::upstream::{degrade, Degraded, StatsResponse, UpstreamError};
 use crate::view::render;
 
-/// Items shown per landing overview list (upstream sends every one).
+/// Items shown per landing overview list.
 pub const OVERVIEW_ITEMS: usize = 12;
 /// How long landing data is cached per viewer (plan §3.4: 60 s overviews).
 pub const LANDING_CACHE_TTL: Duration = Duration::from_secs(60);
+/// The longest the landing page waits for the communities overview, whatever
+/// the upstream timeout.
+pub const LANDING_COMMUNITIES_BUDGET_CAP: Duration = Duration::from_secs(2);
+
+/// How long the landing page waits for the communities overview before it
+/// renders without it: a third of the per-call upstream timeout, at most
+/// [`LANDING_COMMUNITIES_BUDGET_CAP`]. Upstream aggregates every claim the
+/// viewer can read, so for a viewer who reads most of the graph it takes
+/// seconds however few supernodes are asked for.
+pub fn landing_communities_budget(upstream_timeout: Duration) -> Duration {
+    (upstream_timeout / 3).min(LANDING_COMMUNITIES_BUDGET_CAP)
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -76,7 +88,7 @@ pub struct OverviewItem {
 #[derive(Debug, Clone)]
 pub struct OverviewList {
     pub items: Vec<OverviewItem>,
-    /// Entries upstream returned (only the first [`OVERVIEW_ITEMS`] show).
+    /// Entries the viewer can read (only the first [`OVERVIEW_ITEMS`] show).
     pub total: usize,
     /// Run status worth telling the reader ("no clustering yet", …).
     pub note: Option<String>,
@@ -103,10 +115,19 @@ async fn landing(State(state): State<AppState>, user: SignedIn) -> Result<Html<S
             .clone()
             .map(|s| s.map(|who| format!("core:landing:{what}:{who}")))
     };
+    // Dropping this call at the deadline cannot cut a token refresh short: the
+    // `cache_scope` read above already renewed a stale token or failed, and on
+    // a failure no call below is made.
+    let communities = async {
+        let budget = landing_communities_budget(state.upstream.timeout());
+        tokio::time::timeout(budget, api.landing_communities())
+            .await
+            .unwrap_or(Err(UpstreamError::Timeout))
+    };
     let (stats, themes, communities) = tokio::join!(
         cached(&state, key("stats"), api.stats()),
         cached(&state, key("themes"), api.landing_themes()),
-        cached(&state, key("communities"), api.landing_communities()),
+        cached(&state, key("communities"), communities),
     );
     let links = &state.links;
     render(&LandingPage {
@@ -210,7 +231,10 @@ fn communities_list(c: &CommunitiesOverview, links: &crate::links::Links) -> Ove
                 }
             })
             .collect(),
-        total: c.supernodes.len(),
+        total: c
+            .total_supernodes
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(c.supernodes.len()),
         note,
     }
 }
@@ -341,4 +365,21 @@ async fn claim(
         view,
         og,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_communities_budget_is_a_third_of_the_upstream_timeout_capped() {
+        assert_eq!(
+            landing_communities_budget(Duration::from_millis(3_000)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            landing_communities_budget(Duration::from_secs(8)),
+            LANDING_COMMUNITIES_BUDGET_CAP
+        );
+    }
 }

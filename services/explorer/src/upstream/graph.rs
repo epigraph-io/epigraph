@@ -85,7 +85,7 @@ pub struct ThemeSummary {
 // ---- GET /api/v1/graph/communities/overview (graph.rs:92-231) ---------------
 
 /// The latest cluster run's Louvain graph clusters (not the perspective
-/// `communities` of `/api/v1/communities`). Both arrays are unbounded.
+/// `communities` of `/api/v1/communities`), cut to the caller's bounds.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct CommunitiesOverview {
     #[serde(default)]
@@ -101,6 +101,13 @@ pub struct CommunitiesOverview {
     pub supernodes: Vec<Supernode>,
     #[serde(default)]
     pub cluster_edges: Vec<WeightedEdge>,
+    /// Supernodes the viewer can read a member of, before the bounds. `None`
+    /// when no run exists.
+    #[serde(default)]
+    pub total_supernodes: Option<i64>,
+    /// The bounds cut supernodes or edges.
+    #[serde(default)]
+    pub truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -408,6 +415,12 @@ struct Budget {
 }
 
 #[derive(Serialize)]
+struct OverviewBounds {
+    limit: usize,
+    edge_limit: usize,
+}
+
+#[derive(Serialize)]
 struct Mode {
     mode: NeighborhoodMode,
 }
@@ -470,9 +483,18 @@ impl Api<'_> {
         })
     }
 
-    /// `GET /api/v1/graph/communities/overview` (bearer required).
-    pub async fn communities_overview(&self) -> Result<CommunitiesOverview, UpstreamError> {
-        self.get("/api/v1/graph/communities/overview").await
+    /// `GET /api/v1/graph/communities/overview?limit=&edge_limit=` (bearer
+    /// required): the `limit` largest supernodes and the `edge_limit` heaviest
+    /// edges among them. Without bounds upstream sends every supernode, which
+    /// for a viewer who reads most of the graph is over `MAX_UPSTREAM_BODY`.
+    pub async fn communities_overview(
+        &self,
+        limit: usize,
+        edge_limit: usize,
+    ) -> Result<CommunitiesOverview, UpstreamError> {
+        let q = OverviewBounds { limit, edge_limit };
+        self.get_query("/api/v1/graph/communities/overview", &q)
+            .await
     }
 
     /// `GET /api/v1/graph/themes/:id/expand?budget=`; `budget` is clamped
