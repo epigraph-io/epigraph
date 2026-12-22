@@ -1711,14 +1711,31 @@ separate feed, and an event in one is not implied to be in the other. A
 subscriber that must not miss claims should reconcile against the API
 rather than rely on webhooks alone.
 
-To reconcile, page with the `(since, after_id)` cursor: both surfaces take it
-and return `next_cursor` to pass back, and both take `group_id` (one of the
-caller's own groups) to narrow to events naming that group's readable claims.
-The cursor is not commit-ordered: an event that commits after a later-started
-one can land behind a cursor that has already moved past it. A consumer that
-must not miss events re-reads 300 seconds (`EVENTS_SINCE_OVERLAP_SECS`) behind
-its cursor and dedupes by event id. A write transaction longer than that
-window can still be missed.
+To reconcile, page with the `after` cursor: start with `after=start` (the
+whole log) or `after=now` (only what comes next), then pass each response's
+`next_cursor`, an opaque string, back as `after`. Each event the caller may
+read is served exactly once, even while others write, and the cursor can be
+stored across a restart. A page shorter than `limit` has caught up. Both
+surfaces also take `group_id` (one of the caller's own groups) to narrow to
+events naming that group's readable claims.
+
+* **A long write transaction delays the feed.** An event is served only once
+  every older write transaction in the database CLUSTER (any database) has
+  ended. If the feed stands still while events are written, look for the
+  oldest one: `SELECT pid, datname, state, xact_start, backend_xid FROM
+  pg_stat_activity WHERE backend_xid IS NOT NULL ORDER BY age(backend_xid)
+  DESC LIMIT 5`, and `SELECT * FROM pg_prepared_xacts`.
+* **A cursor belongs to one database cluster.** After a `pg_dump` is restored
+  into a different cluster, follow the header of
+  `migrations/448_events_written_xact.sql`, and restart consumers from
+  `after=start`, skipping event ids they have already processed. A cursor
+  that is ahead of the log is refused rather than answered with empty pages.
+
+The older `(since, after_id)` cursor is not commit-ordered: an event that
+commits after a later-started one can land behind a cursor that has already
+moved past it. A consumer that stays on it re-reads 300 seconds
+(`EVENTS_SINCE_OVERLAP_SECS`) behind its cursor and dedupes by event id. A
+write transaction longer than that window can still be missed.
 
 ### Webhook egress guard
 
