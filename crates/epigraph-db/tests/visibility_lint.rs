@@ -1894,10 +1894,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "connection_origin_conn",
         "READ of no table at all: `host(inet_client_addr())` and the session's \
          `application_name`, the server's view of the CONNECTION it runs on. There is nothing to \
-         filter, so no viewer. Its callers are `epigraph-operator`'s client verbs \
-         (`grant-client-scope`, `grant-authority-scope`, `approve-client` and their siblings), \
-         which record the two values beside the login and the kernel uid in the \
-         `security_events` row each writes on the same transaction.",
+         filter, so no viewer. Its callers are `epigraph-operator` verbs (the client \
+         verbs, `restrict-claims`, `withdraw-claims`, the workflow verbs and others), on the \
+         maintenance connection, for their own audit records.",
     ),
     (
         "security_event.rs",
