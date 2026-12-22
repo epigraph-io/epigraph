@@ -966,7 +966,7 @@ async fn an_empty_table_is_accepted_only_where_nothing_was_ever_registered(pool:
 }
 
 /// `(md5(prosrc), owner, acl)` of each re-stated function; the table's
-/// columns, constraints, triggers and grants.
+/// columns with their comments, constraints, triggers and grants.
 async fn catalog(pool: &PgPool) -> Vec<String> {
     let mut out = Vec::new();
     for sig in RESTATED {
@@ -985,7 +985,8 @@ async fn catalog(pool: &PgPool) -> Vec<String> {
     }
     let table: Vec<String> = sqlx::query_scalar(
         "SELECT 'column ' || concat_ws(' ', a.attname, format_type(a.atttypid, a.atttypmod), \
-                                       a.attnotnull, pg_get_expr(d.adbin, d.adrelid)) AS line \
+                                       a.attnotnull, pg_get_expr(d.adbin, d.adrelid), \
+                                       col_description(a.attrelid, a.attnum)) AS line \
            FROM pg_attribute a \
            LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
           WHERE a.attrelid = 'public.agent_prompt_snapshots'::regclass \
@@ -1016,8 +1017,8 @@ async fn catalog(pool: &PgPool) -> Vec<String> {
 }
 
 /// On a fresh database (no row: 459 applies), 459 keeps the owner and ACL of
-/// every body it re-states; the undo restores every body, column, constraint,
-/// trigger and grant, twice over. Over a snapshot the four columns cannot
+/// every body it re-states; the undo restores every body, column, comment,
+/// constraint, trigger and grant, twice over. Over a snapshot the four columns cannot
 /// hold it refuses and changes nothing, and so does it over a body re-stated
 /// since.
 #[sqlx::test(migrations = false)]

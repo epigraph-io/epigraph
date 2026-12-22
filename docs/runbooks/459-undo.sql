@@ -106,6 +106,8 @@ BEGIN
     ALTER TABLE public.agent_prompt_snapshots RENAME COLUMN context_key TO group_folder;
     ALTER TABLE public.agent_prompt_snapshots
         RENAME CONSTRAINT agent_prompt_snapshots_context_key TO agent_prompt_snapshots_group_folder;
+    -- 459's comment on it; it had none.
+    COMMENT ON COLUMN public.agent_prompt_snapshots.group_folder IS NULL;
     ALTER TABLE public.agent_prompt_snapshots
         ADD COLUMN identity_md bytea
             REFERENCES public.agent_prompt_blobs(blob_hash) ON DELETE RESTRICT,
