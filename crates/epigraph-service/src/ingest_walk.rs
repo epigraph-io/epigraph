@@ -372,27 +372,31 @@ async fn label_resolved_claim(
 }
 
 /// The labels this ingest may merge onto a claim it RESOLVED TO: the full set
-/// ([`ingest_claim_labels`]) when the ingesting agent authored that claim, and
-/// only `doi:<doi>` (its first entry) otherwise.
+/// ([`ingest_claim_labels`]) when the ingesting agent is a live writer of that
+/// claim's OWNING GROUP, and only `doi:<doi>` (its first entry) otherwise.
 ///
-/// # Why the caller's labels stop at another author's row
+/// # Why the caller's labels stop at a group it does not write
 ///
 /// The resolved branch is reached by content, not by ownership: an atom
 /// converges onto ANY row with its `content_hash` (`ClaimRepository::create_conn`
 /// has no author filter), and a document-scoped node onto any row with its
-/// (title, path, text) id. The only check on the label write is RLS, and under
-/// D1 a writer of a TEAM group passes it on a colleague's claim owned by that
-/// team. `doi:<doi>` is safe there — its fixed prefix can never spell a
-/// workflow label. Caller vocabulary is not: `labels: ["resolved"]` on an atom
-/// restating a colleague's backlog item retired it with no `Resolves <id>:`
-/// trail, past the claim tools' retirement gate and the HTTP
-/// whole-mutation `require_owner_or_admin` bar on `update_labels`. MEASURED on
-/// `epigraph_app` (`tests/ingest_caller_labels_foreign_claim.rs`).
+/// (title, path, text) id. `doi:<doi>` is safe on any of them: its fixed
+/// prefix can never spell a workflow label. Caller vocabulary is not:
+/// `labels: ["resolved"]` on an atom restating another group's backlog item
+/// retired it with no `Resolves <id>:` trail, past the claim tools'
+/// retirement gate and the HTTP whole-mutation `require_owner_or_admin` bar on
+/// `update_labels`. MEASURED on `epigraph_app`
+/// (`tests/ingest_caller_labels_foreign_claim.rs`).
 ///
-/// Author equality is deliberately narrower than `require_owner_or_admin`: an
-/// agent linked to the author's operator, or an admin, gets `doi:` only here
-/// and relabels through `update_labels`, which asks those questions. Fail
-/// closed: an author this walk cannot read (`None`) is treated as foreign.
+/// The question is the one every claim-control gate asks (ownership P1: teams
+/// own, writers get credit): `owner_group_control_conn` with the `Label` verb,
+/// on the walk's own transaction, for the ingesting agent. A writer of a TEAM
+/// group therefore labels a colleague's claim that team owns, as
+/// `update_labels` lets it; an author that no longer writes the owning group
+/// gets `doi:` only. The answer does not depend on the database login. On the
+/// operator CLI's unstamped `Privileged` transaction the predicate answers no
+/// one (it reads the session's stamp), so caller labels are withheld there:
+/// fail closed. A claim this walk cannot read is treated as foreign.
 ///
 /// With no caller labels the set is just `[doi:<doi>]` and no read is made, so
 /// the default ingest's behaviour and cost are unchanged.
@@ -400,30 +404,38 @@ async fn labels_for_resolved_claim<'l>(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     claim_id: Uuid,
-    known_author: Option<Uuid>,
     agent_id: Uuid,
     claim_labels: &'l [String],
 ) -> Result<&'l [String], ServiceError> {
     if claim_labels.len() <= 1 {
         return Ok(claim_labels);
     }
-    let author = match known_author {
-        Some(author) => Some(author),
-        None => ClaimRepository::get_agent_id(&mut *conn, viewer, claim_id)
-            .await
-            .map_err(internal_error)?,
+    let owner_group = ClaimRepository::write_target_of(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(internal_error)?
+        .map(|(_, owner_group)| owner_group);
+    let held = match owner_group {
+        Some(owner_group) => epigraph_db::GroupMembershipRepository::owner_group_control_conn(
+            conn,
+            agent_id,
+            owner_group,
+            epigraph_db::ControlVerb::Label,
+        )
+        .await
+        .map_err(internal_error)?,
+        None => None,
     };
-    if author == Some(agent_id) {
+    if epigraph_db::Control::Writer.admits(held) {
         return Ok(claim_labels);
     }
     tracing::warn!(
         target: "tenancy.scoped_write",
         claim_id = %claim_id,
-        author = ?author,
+        owner_group = ?owner_group,
         ingesting_agent = %agent_id,
         withheld = ?&claim_labels[1..],
-        "ingest resolved to a claim another agent authored; the caller's labels were NOT \
-         added to it (only the document's doi: label is)"
+        "ingest resolved to a claim owned by a group this agent does not write; the caller's \
+         labels were NOT added to it (only the document's doi: label is)"
     );
     Ok(&claim_labels[..1])
 }
@@ -1678,15 +1690,9 @@ async fn walk_document(
         // shared across papers (convergence) picks up every paper's label —
         // when this author may write it; see `label_resolved_claim`.
         if resolved_to_existing {
-            let labels = labels_for_resolved_claim(
-                &mut tx,
-                viewer,
-                persisted_id,
-                known_author,
-                agent_id,
-                &claim_labels,
-            )
-            .await?;
+            let labels =
+                labels_for_resolved_claim(&mut tx, viewer, persisted_id, agent_id, &claim_labels)
+                    .await?;
             if !label_resolved_claim(&mut tx, persisted_id, labels).await? {
                 converged_unlabelled += 1;
             } else if labels.len() < claim_labels.len() {
@@ -2279,7 +2285,7 @@ pub fn is_synthetic_key(key: &str) -> bool {
 /// (deduplicated, order-preserving). With no caller labels this is exactly
 /// `[doi:<doi>]`, the set the writer applied before caller labels existed.
 /// `doi:<doi>` is always entry 0: [`labels_for_resolved_claim`] keeps only that
-/// entry for a resolved row another agent authored.
+/// entry for a resolved row owned by a group the ingesting agent does not write.
 ///
 /// Validated HERE so every entry point fails closed before any write: the two
 /// detached handlers call it before the walk is spawned (a refusal inside the
@@ -2505,7 +2511,7 @@ async fn ingest_plan_for_scope(
 /// already knows it without another read: the ingesting agent for a row it
 /// created, the existing row's author for an atom. It is `None` for a
 /// document-scoped node the walk resolved to (`ON CONFLICT (id) DO NOTHING`
-/// returns nothing about the existing row); see [`labels_for_resolved_claim`].
+/// returns nothing about the existing row).
 ///
 /// Two classes, per `epigraph_ingest::common::ids`:
 ///

@@ -1502,6 +1502,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "write_decomposition_edge",
         ],
     ),
+    // control check on the walk's own stamped transaction:
+    // `GroupMembershipRepository::owner_group_control_conn` (does the ingesting
+    // agent, the session principal, live-write the resolved claim's owning
+    // group, for a label write; ownership P1). The claim and its owner group
+    // are read through the viewer (`write_target_of`); the answer is a
+    // control level, never a row.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "labels_for_resolved_claim",
+        &["GroupMembershipRepository::owner_group_control_conn"],
+    ),
     // no SQL: `spawn_ingest_embeds` queues the walk's embeddings on the host's
     // background tasks after `walk_document` returned (backlog 15f37caf split the
     // walk on `&Ctx` from this host-generic shell); it returns a count.

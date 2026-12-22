@@ -5,7 +5,8 @@
 //!
 //! Before OA1 the dedup route demanded `claims:admin`, and the supersede route
 //! admitted only a token whose owner WAS the claim's author. Now either act is
-//! open to the claim's author and to a writer of its owning group, and
+//! open to a writer of the claim's owning group, whoever wrote it (ownership
+//! P1: authorship alone admits nothing), and
 //! `claims:admin` remains the arm for any claim the caller can read. A claim the
 //! caller cannot read is 404, exactly like a missing one; a readable claim it
 //! may not retire is `403 not_owner` with `rule = "not_claim_writer"`.

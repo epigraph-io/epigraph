@@ -905,7 +905,8 @@ authority at all), or `claims:admin` for a claim the caller can read in a
 group this server agent writes. A readable claim whose owner group the caller
 writes but does not administer is refused with `data.error = "not_owner"`,
 `data.rule = "not_claim_admin"`; one whose owner group it holds nothing in,
-with `data.rule = "not_claim_writer"`. Nothing is written either way. A
+with `data.rule = "not_claim_writer"`. Nothing is written either way. The
+HTTP twin asks the same owner-group rule and answers the same codes. A
 `claims:admin` caller on a claim it does not write acts on this server agent's
 stamp, as `supersede_claim` does. The HTTP twin has no borrow: it acts on the
 caller's own stamp, so there `claims:admin` does not reach a claim in a group

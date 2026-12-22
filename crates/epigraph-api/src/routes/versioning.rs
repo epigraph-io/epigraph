@@ -1026,9 +1026,12 @@ pub async fn mark_duplicate(
 /// - 400 Bad Request: `retracted_by` is the claim itself, or the reason is
 ///   empty or too long
 /// - 401 Unauthorized: no bearer token
-/// - 403 Forbidden: the token lacks `claims:write`; or `not_owner` (rule
-///   `not_claim_writer`): the caller can read the claim but does not write its
-///   owning group and lacks `claims:admin`; or the act's FA04 refusal (the
+/// - 403 Forbidden: the token lacks `claims:write`; or `not_owner` with rule
+///   `not_claim_admin`: the caller writes the claim's owning group but is not
+///   an admin of it (retiring a claim needs an owner-group admin, ownership
+///   P1) and lacks `claims:admin`; or `not_owner` with rule
+///   `not_claim_writer`: the caller can read the claim but holds nothing over
+///   its owning group and lacks `claims:admin`; or the act's FA04 refusal (the
 ///   retracting claim is not public and the caller cannot write it)
 /// - 404 Not Found: either claim does not exist, or the caller cannot read it
 /// - 409 Conflict: the claim is already retired, or the retracting claim is
@@ -1115,17 +1118,32 @@ pub async fn retract_claim(
             .ok_or_else(|| not_found(req.retracted_by))?;
         target
     };
-    let arm = crate::middleware::scopes::require_claim_act_authority(
+    // THE ACT, on ONE transaction stamped with the CALLER's viewer. The edge
+    // is attested at INSERT with the API's own key, `None` when none is
+    // configured.
+    let mut tx = state.write_as(&viewer, "retract_claim").await?;
+
+    // Retiring a claim needs an ADMIN of its owning group (ownership P1): a
+    // live writer is refused `not_claim_admin`, a caller holding nothing
+    // `not_claim_writer`, both before anything is written and on every
+    // database login. Asked on THIS transaction, so the membership the gate
+    // reads is the one the act's stamp carries. `claims:admin` is admitted as
+    // before; the database's WITH CHECK on this stamp still decides whether
+    // its write lands.
+    let arm = crate::middleware::scopes::require_owner_or_admin(
+        &mut tx,
         &auth,
-        viewer.principal(),
-        viewer.writable_groups(),
-        epigraph_auth::claim_act::ClaimActTarget {
-            author: target.0,
+        &viewer,
+        crate::middleware::scopes::ClaimControlAsk {
+            claim: claim_id,
             owner_group: target.1,
+            verb: epigraph_db::ControlVerb::Content,
+            need: epigraph_db::Control::Admin,
+            action: "retract",
         },
-        claim_id,
-        "retract",
-    )?;
+    )
+    .await?
+    .arm;
     tracing::info!(
         handler = "retract_claim",
         claim = %claim_id,
@@ -1133,12 +1151,6 @@ pub async fn retract_claim(
         arm = arm.as_str(),
         "claim act admitted"
     );
-
-    // THE ACT, on ONE transaction stamped with the CALLER's viewer: the
-    // database decides write authority over the retracted claim. The edge is
-    // attested at INSERT with the API's own key, `None` when none is
-    // configured.
-    let mut tx = state.write_as(&viewer, "retract_claim").await?;
     let act = ClaimRepository::retract_act_conn(
         &mut tx,
         state.edge_signing_key(),
