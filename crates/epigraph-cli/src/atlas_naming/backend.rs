@@ -37,7 +37,7 @@ pub trait NameBackend {
 }
 
 /// The model `scripts/label_themes_llm.py` labels themes with.
-pub const DEFAULT_MODEL: &str = "claude-haiku-4-5-20251001";
+pub const DEFAULT_MODEL: &str = "claude-haiku-5-5";
 /// How long one call may take, its output included, before the CLI's
 /// process group is killed.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -493,7 +493,7 @@ mod tests {
             "--max-turns",
             "1",
             "--model",
-            "claude-haiku-4-5-20251001",
+            "claude-haiku-5-5",
             "--safe-mode",
             "--restricted",
             "--tools",

@@ -404,7 +404,7 @@ def call_claude_cli(prompt, result_path, cwd, timeout=120):
             [
                 "claude", "-p", prompt,
                 "--output-format", "json",
-                "--model", "claude-haiku-4-5-20251001",
+                "--model", "claude-haiku-5-5",
                 "--max-turns", "1",
                 "--tools", "Write",
                 "--dangerously-skip-permissions",
