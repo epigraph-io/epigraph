@@ -778,8 +778,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // read of tenant content: is the caller the agent an asserts/AUTHORED
     // edge comes from, or its human through a live binding (migration 149's
     // binding records, identity data every session reads). write: the
-    // `edge.added` event, one `events` insert on that transaction (backlog
-    // 8fcc36a0).
+    // `edge.added` event and the edge's `provenance_log` row, appended on that
+    // transaction (`WriteRecord`, backlogs 8fcc36a0, 49efaec1).
     (
         "edges.rs",
         "create_edge",
@@ -789,7 +789,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_symmetric_if_absent_row_signed_conn",
             "EdgeRepository::owned_by_session",
-            "EventRepository::publish_or_log_conn",
+            "WriteRecord::edge_created",
             // backlog b4c2fc2f: the compound-target decomposition test for a
             // `contradicts` / `refutes` edge, read on the caller-stamped
             // transaction before any write, over a target the handler has
@@ -813,14 +813,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // gated (`EdgeRepository::refusal_for`) then write; the `edge.deleted`
-    // event is one `events` insert on the same transaction (backlog 8fcc36a0).
+    // event and the `provenance_log` row are appended on the same transaction
+    // (backlogs 8fcc36a0, 49efaec1).
     (
         "edges.rs",
         "delete_edge",
         &[
             "EdgeRepository::retract_by_id",
             "EdgeRepository::withdraw_edge_bbas_conn",
-            "EventRepository::publish_or_log_conn",
+            "WriteRecord::edge_deleted",
         ],
     ),
     // stamped: the claim edge naming an evidence row already read through
@@ -831,16 +832,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "get_evidence",
         &["sqlx::query_as(SELECT).fetch_optional"],
     ),
-    // write: the `edge.updated` / `edge.retired` events are `events` inserts
-    // on the patch's transaction (backlog 8fcc36a0).
+    // write: the `edge.updated` / `edge.retired` events and the
+    // `provenance_log` row are appended on the patch's transaction (backlogs
+    // 8fcc36a0, 49efaec1).
     (
         "edges.rs",
         "patch_edge",
         &[
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",
-            "EventRepository::publish_or_log_conn",
-            "EventRepository::publish_or_log_conn",
+            "WriteRecord::edge_patched",
         ],
     ),
     // gated (both claims through the viewer) then write.
@@ -850,6 +851,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_signed_conn",
+            "WriteRecord::edge_created",
         ],
     ),
     // gated (`require_writable_targets`) then write.
