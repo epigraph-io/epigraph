@@ -264,6 +264,11 @@ const EXCLUDED: &[(&str, &str)] = &[
          session reads exactly the rows whose records its elevated arms on claims, edges and \
          papers admit; no arm of its own is needed or added",
     ),
+    (
+        "experiment_entities",
+        "the experiment entity registry (442): bypass-only, no application reader or writer; \
+         the application role holds SELECT and its one policy admits no application row",
+    ),
 ];
 
 /// THE READ-PATH WRITE CENSUS (plan §1.5), checked in. An elevated READ breaks

@@ -7479,6 +7479,20 @@ the commit that closes it. No block is open.
   a borrowed supersede is refused AUT02 but a borrowed retraction or dedup silently records the
   server agent; (4) deploy the binary built with 440, whose every retirement fails 42883 before
   step 2. **Applied to throwaway databases only, NOT to any deployed database.**
+- **442**: `experiment_entities_maintenance_only` (backlog 15fc940e, part of 75d6dd3c). The entity
+  registry of 001's experiment family has no claim, parent or agent, so no owner can be derived for
+  a row, and 426 left it unclassified with no row security: any application session could read every
+  name in it. Nothing reads or writes it, so it is MAINTENANCE-ONLY: ENABLE and FORCE row security
+  with one bypass-only policy, `experiment_entities_bypass_only` (078's `rls_canary` shape; the
+  maintenance role is not BYPASSRLS, so it needs the policy). The application role keeps SELECT and
+  reads zero rows; no grant, column, row or `tenancy_exempt` entry changes. Mentions and triples
+  (claim tenancy, 062) can still name an entity: foreign-key checks do not consult row security.
+  `entities` is NOT changed and stays unclassified. Registered in `state.rs`
+  (`FORCE_PROTECTED_SET`), `docs/runbooks/079-undo.sql` and the row-security ratchets. Pinned by
+  `epigraph-db/tests/experiment_entities_maintenance_only_442.rs`. Undo:
+  `docs/runbooks/442-undo.sql` (roll the binary back FIRST). **Deploy order:** migrate before, or
+  with, the binary, which refuses to serve where the table is not FORCEd; an older binary is
+  unaffected. **Applied to throwaway databases only, NOT to any deployed database.**
 - **445**: `seal_theme_record_maintenance_only` (backlog ab53f23d). A privatization seal records the
   themes it took a member out of in one unattributed `security_events` row of type
   `privatization.seal_themes_touched`, for the maintenance relabel. An instance admin's session read

@@ -524,7 +524,7 @@ table | events | owner=<migrator> | rls=false | force_rls=false
 table | evidence | owner=<migrator> | rls=true | force_rls=true
 table | evidence_encryption | owner=<migrator> | rls=true | force_rls=true
 table | evidence_visibility_pins | owner=<migrator> | rls=true | force_rls=true
-table | experiment_entities | owner=<migrator> | rls=false | force_rls=false
+table | experiment_entities | owner=<migrator> | rls=true | force_rls=true
 table | experiment_entity_mentions | owner=<migrator> | rls=true | force_rls=true
 table | experiment_results | owner=<migrator> | rls=true | force_rls=true
 table | experiment_triples | owner=<migrator> | rls=true | force_rls=true
@@ -784,6 +784,7 @@ policy | evidence_encryption | evidence_encryption_tenancy | PERMISSIVE | ALL | 
 policy | evidence_visibility_pins | evidence_visibility_pins_definer_read | PERMISSIVE | SELECT | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass)) | with_check=-
 policy | evidence_visibility_pins | evidence_visibility_pins_maintenance_delete | PERMISSIVE | DELETE | roles=public | using=( SELECT epigraph_bypass() AS epigraph_bypass) | with_check=-
 policy | evidence_visibility_pins | evidence_visibility_pins_maintenance_insert | PERMISSIVE | INSERT | roles=public | using=- | with_check=( SELECT epigraph_bypass() AS epigraph_bypass)
+policy | experiment_entities | experiment_entities_bypass_only | PERMISSIVE | ALL | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass)) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass))
 policy | experiment_entity_mentions | experiment_entity_mentions_delete_owner | RESTRICTIVE | DELETE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[]))) | with_check=-
 policy | experiment_entity_mentions | experiment_entity_mentions_elevated_no_delete | RESTRICTIVE | DELETE | roles=epigraph_app | using=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated)) | with_check=-
 policy | experiment_entity_mentions | experiment_entity_mentions_elevated_no_insert | RESTRICTIVE | INSERT | roles=epigraph_app | using=- | with_check=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated))

@@ -920,6 +920,10 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // only, written by its definer and read by the claims trigger. Inert on a
     // database below 439.
     "admin_borrow_acts",
+    // The experiment entity registry (442, backlog 15fc940e): maintenance-only,
+    // one bypass-only policy, FORCEd by that migration, on the same precedent.
+    // Apply 442 before or with a binary carrying this name.
+    "experiment_entities",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.

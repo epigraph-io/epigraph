@@ -2493,6 +2493,10 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // migration that creates them; no tenancy columns, so reached through
     // ADMIN_BORROW_TABLES below.
     "admin_borrow_acts",
+    // The experiment entity registry (442, backlog 15fc940e): FORCEd by that
+    // migration; no tenancy columns (maintenance-only, no row has an owner), so
+    // reached through MAINTENANCE_ONLY_TABLES below.
+    "experiment_entities",
 ];
 
 /// The ten non-`tier_a` members 079 FORCEs, named so the arithmetic below is
@@ -2634,6 +2638,12 @@ const ADMIN_BORROW_TABLES: &[&str] = &["admin_borrow_acts"];
 /// `record_group_id` is the unique key's scope), so it does not join `tier_a`.
 const EXTERNAL_IDENTIFIER_TABLES: &[&str] = &["external_identifiers"];
 
+/// The experiment entity registry (001), which migration 442 makes
+/// maintenance-only and FORCEs: no application reader or writer, one
+/// bypass-only policy, and no `visibility` / `owner_group_id` columns (no
+/// owner can be derived for a row), so it does not join `tier_a`.
+const MAINTENANCE_ONLY_TABLES: &[&str] = &["experiment_entities"];
+
 /// **D4, locked.** The FORCEd set is exactly 062's `tier_a` ∪ the control
 /// tables ∪ the privatization tables, and it is exactly what the catalog
 /// reports.
@@ -2727,6 +2737,7 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
         .chain(EXTERNAL_IDENTIFIER_TABLES.iter().map(|s| (*s).to_string()))
         .chain(WORKFLOW_RUN_TABLES.iter().map(|s| (*s).to_string()))
         .chain(ADMIN_BORROW_TABLES.iter().map(|s| (*s).to_string()))
+        .chain(MAINTENANCE_ONLY_TABLES.iter().map(|s| (*s).to_string()))
         .collect();
     let declared: BTreeSet<String> = FORCE_PROTECTED_SET
         .iter()

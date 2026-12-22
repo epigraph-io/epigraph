@@ -565,6 +565,9 @@ const PROTECTED: &[&str] = &[
     "experiment_results",
     // Migration 439 (backlog 96c04e99): 356's posture, privileged policies only.
     "admin_borrow_acts",
+    // Migration 442 (backlog 15fc940e): maintenance-only, one bypass-only policy
+    // for every command.
+    "experiment_entities",
 ];
 
 // ===========================================================================
