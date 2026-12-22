@@ -7409,12 +7409,12 @@ the commit that closes it. No block is open.
   it) and `security_events_seal_themes_privileged` (INSERT needs the maintenance session or a
   maintenance-owned definer frame). The type is matched whole, ignoring case and surrounding blanks;
   the rest of the `privatization.` prefix is not reserved. There is no `created_at = now()` conjunct:
-  the seal stamps the record with the time it was written. **Residual:** a record written before 445
-  may be forged (it only has a theme relabelled from its public members). Pinned by
+  the seal stamps the record with the time it was written. Pinned by
   `epigraph-db/tests/seal_side_channels.rs` (the sealing admin, the forged inserts, the seal and the
   read as the maintenance role, the undo) and `elevated_arms.rs` (an elevated custodian). Undo:
   `docs/runbooks/445-undo.sql`. **Deploy order:** either order with the binary. Policy DDL under
-  `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it).
+  `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Applied to throwaway
+  databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

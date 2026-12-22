@@ -965,10 +965,7 @@ const SEAL_EVIDENCE_DIGEST_SENTINEL: &str =
 ///
 /// The maintenance session, which the seal runs on, or a maintenance-owned
 /// definer (445's `security_events_seal_themes_privileged`); an application
-/// session's INSERT is refused `42501`. A row written before 445 may have been
-/// forged. That discloses nothing: it can only make the relabel script
-/// re-derive a theme's label from its public members, which `--relabel-all`
-/// does for every theme.
+/// session's INSERT is refused `42501`.
 ///
 /// # When it says it was written
 ///
@@ -979,7 +976,8 @@ const SEAL_EVIDENCE_DIGEST_SENTINEL: &str =
 /// the same lock, reads the clock, then reads the records: every seal that
 /// held the lock before it has committed and is read, and every later one
 /// stamps its record after that clock reading. So the reading is a cutoff the
-/// next run can start from without missing a seal. With the transaction's
+/// next run can start from without missing a seal, as long as the server clock
+/// does not step back in between. With the transaction's
 /// start, a seal that began before the reading and committed after it was
 /// missed by both runs.
 pub const SEAL_THEMES_TOUCHED_EVENT: &str = "privatization.seal_themes_touched";
