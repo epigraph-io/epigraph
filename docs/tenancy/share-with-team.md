@@ -857,7 +857,7 @@ The same rules apply on all three surfaces:
 | `share_status` | `plan_id` | `claims:read` | the plan's state, cursor and per-batch outcomes; readable by the actor and by admins of either group |
 | `share_undo` | `plan_id`, `reason` | `claims:write` | Undoes a share, move or publicize inside the window (R3, R7). Callable by a human live admin of the source group (share, move) or of the owning group (publicize). Outside the window it answers `SHR12 window closed: maintenance only`. If anyone outside the original audience has built on the plan, it answers `SHR13 built on: maintenance only` and lists the blocking rows (R8). All or nothing. |
 | `share_claims_with_team`, `publicize_claims` (206) | as built, plus `dry_run: bool`, **default true** since P1, and for share `hull: bool`, default true | `claims:write` | human only since P1 (R1); the answer names the `undo` call and any revisions left behind; kept for one-shot use of up to 500 ids; internally a one-batch plan, so each gets the windowed undo too |
-| `narrow_claims` (396, built) | `claim_ids`, `to: group\|private`, `reason` | `claims:write` | a person's own claims when `readers_losing = 0`, or any claim inside the undo window of the caller's own act on it, else `SHR11` / `SHR13` (section 4.5) |
+| `narrow_claims` (396, built) | `claim_ids`, `to: group\|private`, `reason` | `claims:write` | a person's own claims when `readers_losing = 0`, or any claim inside the undo window of the caller's own act on it, else `SHR11` / `SHR13`; taking back a share or publicize needs the person's own sign-in, as the act does (section 4.5) |
 
 Past the window, or after an R8 refusal, an undo is maintenance-only (section 5.3).
 

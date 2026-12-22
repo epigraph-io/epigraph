@@ -36,6 +36,9 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+#[path = "../../epigraph-db/tests/support/deadlock_fixture.rs"]
+mod deadlock;
+
 mod common;
 use common::*;
 
@@ -1969,4 +1972,46 @@ async fn the_undo_a_share_returns_takes_every_moved_claim_back(pool: PgPool) {
             ("group".to_string(), home)
         );
     }
+}
+
+/// An act PostgreSQL aborts to break a deadlock with another change answers
+/// as a refusal that says to retry, not as a server fault; nothing moved, and
+/// the retry then goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_that_lost_a_deadlock_asks_for_a_retry(pool: PgPool) {
+    deadlock::slow_check(&pool).await;
+    let s = app_role(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
+    let t = team(&pool, "a team").await;
+    add_member(&pool, t, alice, "admin").await;
+    let a = fixture::seed_group_claim(&pool, alice, home, "one").await;
+    let b = fixture::seed_group_claim(&pool, alice, home, "the other").await;
+    let v = viewer(&pool, alice).await;
+    let own = token(alice);
+    let share = || {
+        share_claims_with_team(
+            &s.server,
+            &v,
+            ShareClaimsWithTeamParams {
+                claim_ids: vec![a.to_string(), b.to_string()],
+                dry_run: Some(false),
+                group_id: t.to_string(),
+                reason: "test".to_string(),
+                ..Default::default()
+            },
+            Some(&own),
+        )
+    };
+    let err = deadlock::as_victim(&pool, [a, b], share())
+        .await
+        .expect_err("the act was the victim");
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert!(err.message.contains("retry"), "{err:?}");
+    for id in [a, b] {
+        assert_eq!(
+            tenancy(&pool, "claims", id).await,
+            ("group".to_string(), home)
+        );
+    }
+    share().await.expect("the retry shares both");
 }
