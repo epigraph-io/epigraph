@@ -90,12 +90,6 @@ struct Store {
 
 const STORES: &[Store] = &[
     Store {
-        file: "routes/conventions.rs",
-        call: "ClaimRepository::store_embedding(",
-        gate: Some("storing_embedding_service()"),
-        why: "embed_created_claim (share_skill's shared copy)",
-    },
-    Store {
         file: "routes/claims.rs",
         call: "store_embedding_if_unsealed(",
         gate: None,

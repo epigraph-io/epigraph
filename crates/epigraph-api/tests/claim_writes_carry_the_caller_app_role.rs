@@ -8,9 +8,12 @@
 //! the public branch of `DELETE /api/v1/conventions/:id` ran their
 //! `UPDATE claims` on `state.db_pool`, whose sessions carry no principal.
 //! Every rule the database keys on the writer was blind there. The one these
-//! tests measure is migration 166's role-holder rule: an agent attached to a
+//! theme and convention tests measure is migration 166's role-holder rule: an agent attached to a
 //! role nobody holds may write nothing (`ROL01`), and the rule reads the
 //! STAMPED principal, so it cannot refuse a session that names none.
+//!
+//! `POST /api/v1/skills/share` inserted its copy there too, as a system agent;
+//! its section says what the copy is now.
 //!
 //! # Instruments
 //!
@@ -34,14 +37,15 @@ use epigraph_api::middleware::bearer::{
     AuthContext, RequireScopeAdmin, RequireScopeWrite, ViewerExtractor,
 };
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::conventions::{forget_convention, share_skill, ShareSkillRequest};
+use epigraph_api::routes::conventions::{
+    forget_convention, share_skill, ShareSkillRequest, ShareSkillResponse,
+};
 use epigraph_api::routes::crud::{
     assign_unthemed, reassign_claim, AssignUnthemedRequest, ReassignClaimRequest,
 };
 use epigraph_api::state::{ApiConfig, AppState};
-use epigraph_core::{AgentId, Claim, TenancyDecl, TruthValue};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{ClaimRepository, ScopedPool, SessionGucMode};
+use epigraph_db::{ScopedPool, SessionGucMode};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -490,73 +494,314 @@ async fn a_non_writers_forget_leaves_a_public_conventions_truth(pool: PgPool) {
     }
 }
 
-// ─────────────────────── POST /api/v1/skills/share: NOT stamped ──────────────
+// ───────────────────────── POST /api/v1/skills/share ────────────────────────
+//
+// Teams own, writers get credit: the sharer authors the copy, the target team
+// owns it. On the old handler (the copy inserted on the raw pool, as a zero-key
+// system agent, into that agent's group) no share lands on the application role
+// (500), and on a privileged pool no team is asked for and none owns the copy.
 
-/// KNOWN REMAINING, pinned so a change is visible: `share_skill` still inserts
-/// its copy on the unstamped pool, as the system agent, into that agent's
-/// group. On the application role the database refuses the claim INSERT
-/// (`42501`) and no claim is written, so this path is broken there but cannot
-/// rewrite anyone's claim. The refused call is not free of writes: the system
-/// agent and its personal group, minted by earlier autocommitted statements,
-/// stay behind.
-/// (`writer_owned_edges_http.rs` is the control: the same call succeeds where
-/// the raw pool is privileged.)
-/// Which principal authors a shared copy, and which group owns it, is not
-/// ruled. Convert this test when it is.
-#[sqlx::test(migrations = "../../migrations")]
-async fn share_skill_is_refused_on_the_application_role(pool: PgPool) {
-    let (w, g) = fixture::seed_agent_with_group(&pool, "own16-writer").await;
-    let workflow = public_claim(&pool, w, g, "own16 shared workflow").await;
-    let claims = || async {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM claims")
-            .fetch_one(&pool)
-            .await
-            .expect("count")
-    };
-    let before = claims().await;
-    let state = app_state(&pool).await;
-    let e = share_skill(
-        RequireScopeWrite(auth(w)),
-        viewer(&pool, w).await,
+const SKILL: &str = "own16 shared workflow";
+
+/// A public workflow with the content hash production stores, which is the one
+/// the copy will have: a deduplicating insert would answer with this claim.
+async fn workflow(pool: &PgPool, author: Uuid, group: Uuid) -> Uuid {
+    let id = public_claim(pool, author, group, SKILL).await;
+    sqlx::query("UPDATE claims SET content_hash = $2 WHERE id = $1")
+        .bind(id)
+        .bind(epigraph_crypto::ContentHasher::hash(SKILL.as_bytes()).as_slice())
+        .execute(pool)
+        .await
+        .expect("real content hash");
+    id
+}
+
+/// A team with `members`. Its `did_key` is outside the group verbs' namespace,
+/// where a plain agent's membership would lapse (the writer here is an agent
+/// with a membership of its own).
+async fn team(pool: &PgPool, name: &str, members: &[(Uuid, &str)]) -> Uuid {
+    let team = Uuid::new_v4();
+    let key: Vec<u8> = team.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, $2, 'did:epigraph:test-team:' || $1::text, $3, 'team')",
+    )
+    .bind(team)
+    .bind(name)
+    .bind(&key)
+    .execute(pool)
+    .await
+    .expect("team");
+    for (agent, role) in members {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, ''::bytea, 0, $3)",
+        )
+        .bind(team)
+        .bind(agent)
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("team member");
+    }
+    team
+}
+
+async fn share(
+    pool: &PgPool,
+    state: &AppState,
+    who: Uuid,
+    workflow_id: Uuid,
+    group_id: Option<Uuid>,
+) -> Result<ShareSkillResponse, ApiError> {
+    share_skill(
+        RequireScopeWrite(auth(who)),
+        viewer(pool, who).await,
         State(state.clone()),
         Json(ShareSkillRequest {
-            workflow_id: workflow,
+            workflow_id,
+            group_id,
         }),
     )
     .await
-    .expect_err(
-        "share_skill now succeeds on the application role: if its writes are stamped, assert \
-         the copy's author and owner here",
-    );
-    let (status, body) = rendered(e).await;
-    assert_eq!(status, 500, "the database's refusal, not a gate's: {body}");
-    assert_eq!(claims().await, before, "no claim is written");
+    .map(|(status, Json(r))| {
+        assert_eq!(status.as_u16(), 201);
+        r
+    })
+}
 
-    // The cause. The handler got past the agent lookup and the group mint...
-    let key = [0u8; 32];
-    let (system, group): (Uuid, Uuid) = sqlx::query_as(
-        "SELECT a.id, g.id FROM agents a \
-           JOIN groups g ON g.did_key = 'did:epigraph:personal:' || a.id::text \
-          WHERE a.public_key = $1",
+/// `(claims, edges, agents)`: a refused share leaves all three as they were.
+async fn rows(pool: &PgPool) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM claims), (SELECT count(*) FROM edges), \
+                (SELECT count(*) FROM agents)",
     )
-    .bind(key.as_slice())
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await
-    .expect("the refused call left the system agent and its personal group");
-    // ...and its next statement, the same claim INSERT, is what row security
-    // refuses.
-    let copy = Claim::new(
-        "own16 shared workflow".to_string(),
-        AgentId::from_uuid(system),
-        key,
-        TruthValue::clamped(0.8),
-    );
-    let refused = ClaimRepository::create(&state.db_pool, &copy, TenancyDecl::public(group))
+    .expect("counts")
+}
+
+/// The status and body of a refused share that must write nothing.
+async fn refused_share(
+    pool: &PgPool,
+    state: &AppState,
+    who: Uuid,
+    workflow_id: Uuid,
+    group_id: Option<Uuid>,
+) -> (u16, String) {
+    let before = rows(pool).await;
+    let e = share(pool, state, who, workflow_id, group_id)
         .await
-        .expect_err("an unstamped claim INSERT is refused on the application role");
-    assert!(
-        epigraph_api::errors::db_is_insufficient_privilege(&refused)
-            && format!("{refused:?}").contains("table \\\"claims\\\""),
-        "row security on claims, not something earlier: {refused:?}"
+        .expect_err("the share must be refused");
+    assert_eq!(rows(pool).await, before, "a refused share writes nothing");
+    rendered(e).await
+}
+
+/// `(author, owner, visibility, current, truth, labels)` of a claim.
+type Copy = (Uuid, Uuid, String, bool, f64, Vec<String>);
+
+async fn copy_row(pool: &PgPool, id: Uuid) -> Copy {
+    sqlx::query_as(
+        "SELECT agent_id, owner_group_id, visibility::text, is_current, truth_value, labels \
+           FROM claims WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("the copy exists")
+}
+
+/// The shared copy is the SHARER's claim, owned by the TEAM, and the original
+/// is untouched. The second round shares the sharer's OWN workflow, whose
+/// `(content, author)` the copy repeats exactly.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_shared_copy_is_authored_by_the_sharer_and_owned_by_the_team(pool: PgPool) {
+    let state = app_state(&pool).await;
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let original = workflow(&pool, author, author_group).await;
+    let original_before = copy_row(&pool, original).await;
+    let (sharer, _) = fixture::seed_agent_with_group(&pool, "own16-sharer").await;
+
+    for (who, name) in [(sharer, "own16 team one"), (author, "own16 team two")] {
+        let t = team(&pool, name, &[(who, "writer")]).await;
+        let agents_before = rows(&pool).await.2;
+        let shared = share(&pool, &state, who, original, Some(t))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: a team writer shares: {e:?}"));
+        assert_eq!(
+            shared.owner_group_id, t,
+            "{name}: the answer names the owner"
+        );
+        assert_ne!(shared.shared_claim_id, original, "{name}: a new claim");
+        let mut copy = copy_row(&pool, shared.shared_claim_id).await;
+        copy.5.sort();
+        let labels = ["global", "shared", "workflow"].map(String::from).to_vec();
+        assert_eq!(
+            copy,
+            (who, t, "public".to_string(), true, 0.8, labels),
+            "{name}: author = sharer, owner = team"
+        );
+        let edges: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT source_id, target_id, relationship FROM edges \
+              WHERE source_id = $1 OR target_id = $1 ORDER BY relationship",
+        )
+        .bind(shared.shared_claim_id)
+        .fetch_all(&pool)
+        .await
+        .expect("edges");
+        assert_eq!(
+            edges,
+            vec![
+                (who, shared.shared_claim_id, "AUTHORED".to_string()),
+                (shared.shared_claim_id, original, "SHARED_BY".to_string()),
+            ],
+            "{name}"
+        );
+        assert_eq!(
+            rows(&pool).await.2,
+            agents_before,
+            "{name}: no agent minted"
+        );
+    }
+    assert_eq!(copy_row(&pool, original).await, original_before);
+}
+
+/// A team the sharer may not write is refused, on the application role and on
+/// a pool no policy filters (so the refusal is the handler's own too): a team
+/// it only reads, one it is no member of, and its personal group, which is not
+/// a team. The control: the same sharer, made a writer, shares.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_into_a_team_the_sharer_may_not_write_is_refused(pool: PgPool) {
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let original = workflow(&pool, author, author_group).await;
+    let (sharer, personal) = fixture::seed_agent_with_group(&pool, "own16-sharer").await;
+    let read_only = team(&pool, "own16 read", &[(sharer, "reader")]).await;
+    let foreign = team(&pool, "own16 foreign", &[]).await;
+    let app = app_state(&pool).await;
+    for (kind, state) in [("app", &app), ("superuser", &superuser_state(&pool).await)] {
+        for (what, group) in [
+            ("reader", read_only),
+            ("outsider", foreign),
+            ("personal", personal),
+        ] {
+            let (status, body) = refused_share(&pool, state, sharer, original, Some(group)).await;
+            assert_eq!(status, 403, "{kind} {what}: {body}");
+            assert!(
+                body.contains("not a team you may write"),
+                "{kind} {what}: {body}"
+            );
+        }
+    }
+
+    sqlx::query(
+        "UPDATE group_memberships SET role = 'writer' WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(read_only)
+    .bind(sharer)
+    .execute(&pool)
+    .await
+    .expect("promote");
+    share(&pool, &app, sharer, original, Some(read_only))
+        .await
+        .expect("CONTROL: a writer of the team shares");
+}
+
+/// With no `group_id` the owner is the sharer's only team; with none, or with
+/// two and no default, the share is refused (400), never sent home.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_naming_no_team_never_lands_in_the_personal_group(pool: PgPool) {
+    let state = app_state(&pool).await;
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let original = workflow(&pool, author, author_group).await;
+    let (sharer, _) = fixture::seed_agent_with_group(&pool, "own16-sharer").await;
+
+    let (status, body) = refused_share(&pool, &state, sharer, original, None).await;
+    assert_eq!(status, 400, "no team: {body}");
+
+    let only = team(&pool, "own16 only", &[(sharer, "writer")]).await;
+    let shared = share(&pool, &state, sharer, original, None)
+        .await
+        .expect("the only team is implied");
+    assert_eq!(copy_row(&pool, shared.shared_claim_id).await.1, only);
+
+    team(&pool, "own16 second", &[(sharer, "writer")]).await;
+    let (status, body) = refused_share(&pool, &state, sharer, original, None).await;
+    assert_eq!(status, 400, "two teams, no default: {body}");
+}
+
+/// A private workflow is not published by sharing it, not even by a writer of
+/// the group that owns it; one the caller cannot read is a 404.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_workflow_is_not_shared(pool: PgPool) {
+    let (w, _) = fixture::seed_agent_with_group(&pool, "own16-writer").await;
+    let t = team(&pool, "own16 private", &[(w, "writer")]).await;
+    let private = fixture::seed_group_claim(&pool, w, t, "own16 private workflow").await;
+    let (z, _) = fixture::seed_agent_with_group(&pool, "own16-outsider").await;
+    let z_team = team(&pool, "own16 outsider", &[(z, "writer")]).await;
+    for (kind, state) in [
+        ("app", app_state(&pool).await),
+        ("superuser", superuser_state(&pool).await),
+    ] {
+        let (status, body) = refused_share(&pool, &state, w, private, Some(t)).await;
+        assert_eq!(status, 403, "{kind}: {body}");
+        assert!(body.contains("not public"), "{kind}: {body}");
+        let (status, body) = refused_share(&pool, &state, z, private, Some(z_team)).await;
+        assert_eq!(status, 404, "{kind}: {body}");
+    }
+}
+
+/// One team holds one current copy: a repeat, by any of its writers, is a 409,
+/// and of two concurrent shares one lands. Another team still gets its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_team_gets_one_copy_of_a_workflow(pool: PgPool) {
+    let state = app_state(&pool).await;
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let original = workflow(&pool, author, author_group).await;
+    let (a, _) = fixture::seed_agent_with_group(&pool, "own16-a").await;
+    let (b, _) = fixture::seed_agent_with_group(&pool, "own16-b").await;
+    let members = [(a, "writer"), (b, "writer")];
+    let t = team(&pool, "own16 once", &members).await;
+
+    let (ra, rb) = tokio::join!(
+        share(&pool, &state, a, original, Some(t)),
+        share(&pool, &state, b, original, Some(t)),
     );
+    let (won, lost) = match (ra, rb) {
+        (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+        other => panic!("exactly one concurrent share lands: {other:?}"),
+    };
+    assert_eq!(rendered(lost).await.0, 409);
+
+    for who in [a, b] {
+        let (status, body) = refused_share(&pool, &state, who, original, Some(t)).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains(&won.shared_claim_id.to_string()), "{body}");
+    }
+    let other = team(&pool, "own16 other", &members).await;
+    share(&pool, &state, b, original, Some(other))
+        .await
+        .expect("CONTROL: another team gets its own copy");
+}
+
+/// A team the sharer writes only through its live human: the copy is still the
+/// AGENT's, and the team's. With the operator binding armed and the agent's
+/// role unheld, the same share is refused and writes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agent_shares_into_its_humans_team_only_while_its_role_is_held(pool: PgPool) {
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let original = workflow(&pool, author, author_group).await;
+    let gap = fixture::role_gap(&pool, "own16-share").await;
+    let t = fixture::verb_team_group(&pool, "own16 human team", gap.human).await;
+    let state = app_state(&pool).await;
+
+    let (status, body) = refused_share(&pool, &state, gap.agent, original, Some(t)).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("ROL01"), "the code is named: {body}");
+
+    gap.close(&pool).await;
+    let shared = share(&pool, &state, gap.agent, original, Some(t))
+        .await
+        .expect("the role is held now");
+    let copy = copy_row(&pool, shared.shared_claim_id).await;
+    assert_eq!((copy.0, copy.1), (gap.agent, t));
 }

@@ -18,10 +18,9 @@
 //! four edges and the organization agents now go through one transaction
 //! stamped with the caller's viewer), and so were the in-scope edge statements of
 //! `conventions.rs::share_skill` (claim -> claim SHARED_BY) and
-//! `conventions.rs::forget_convention` (evidence -> claim REFUTES): both
-//! handlers hold a `Viewer`, and every other statement they make autocommits on
-//! the raw pool, so moving the one edge statement onto `AppState::write_as`
-//! splits no transaction. Nor is `conventions.rs::learn_convention` (backlog
+//! `conventions.rs::forget_convention` (evidence -> claim REFUTES), whose
+//! every other statement has since joined the edge on that one
+//! `AppState::write_as` transaction (backlog d7368e01). Nor is `conventions.rs::learn_convention` (backlog
 //! 1c822492): its claim, evidence, trace and AUTHORED / TRACES / HAS_TRACE
 //! edges are one write on the caller's stamped transaction. None of the sites below holds a stamped transaction
 //! where it writes. Each in-scope site's disposition is in the table: a

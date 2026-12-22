@@ -644,23 +644,23 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ReasoningTraceRepository::create",
         ],
     ),
-    // `embed_created_claim` (backlog 56d2430b): the best-effort embed of the
-    // shared copy this request just created. It cannot take the caller's
-    // viewer: the copy is authored by the system agent and owned by that
-    // agent's group, which the sharer does not write, so it is stored where
-    // `ClaimRepository::create` above wrote the row (the raw pool), through
-    // `ClaimRepository::store_embedding` and its "not sealed" predicate.
+    // The source is read through the viewer. The copy, its labels and edges
+    // are ONE transaction stamped with the sharer's viewer (backlog d7368e01),
+    // so the claims trigger and WITH CHECK decide the write; the writable team
+    // comes from a definer bound to that principal. The tenancy read is on the
+    // same stamped transaction, of the claim just read through the viewer.
     (
         "conventions.rs",
         "share_skill",
         &[
-            "AgentRepository::create",
-            "AgentRepository::get_by_public_key",
-            "ClaimRepository::create",
-            "ClaimRepository::default_decl_for_author_pool",
+            "AgentRepository::get_by_id",
+            "ClaimRepository::create_strict",
+            "ClaimRepository::lock_content_hash_agent",
+            "ClaimRepository::resolve_visibility_choice",
+            "ClaimRepository::tenancy_on_session_conn",
+            "ClaimRepository::update_labels_conn",
             "EdgeRepository::create_signed_conn",
-            "embed_created_claim",
-            "sqlx::query(UPDATE).execute",
+            "EdgeRepository::create_signed_conn",
         ],
     ),
     // stamped + write (backlog 04c02296): the transaction is stamped from the

@@ -412,10 +412,12 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // 1 -> 2 (backlog d7368e01): the sharer's AUTHORED edge onto its copy
+    // joins the SHARED_BY edge, both signed.
     site(
         "crates/epigraph-api/src/routes/conventions.rs",
         "share_skill",
-        1,
+        2,
         Signed,
     ),
     site(

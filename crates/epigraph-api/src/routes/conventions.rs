@@ -17,7 +17,7 @@
 //! removed anywhere in `src/routes/` and no routed handler signature changed.
 //! The header was describing a contract the code had already left behind.)
 //!
-//! # Tenancy: 3 of this file's 4 raw-pool sites are converted
+//! # Tenancy: no raw-pool site is left
 //!
 //! Conversion shard 7. `list_skills` reads through a viewer-stamped connection
 //! from [`AppState::read_as`]. It shares `WorkflowRepository::list` with
@@ -33,15 +33,9 @@
 //! `forget_convention` (backlog d7368e01) also reads and writes on ONE
 //! `AppState::write_as` transaction.
 //!
-//! The remaining site, `share_skill`, WRITES on the raw pool apart from its
-//! edge statement: it authors its copy as the system agent, into that agent's
-//! group, which no caller's stamp may write, and who authors and owns a shared
-//! copy is not ruled. [`AppState::read_as`] is documented read-only and a
-//! write routed through a `ScopedRead` is rolled back on drop under
-//! `SessionGucMode::Transaction` while still type-checking. Its owner is
-//! `AppState::write_as`, and
-//! `viewer_route_table_lint.rs::ROUTE_LAYER_WRITES` carries this file's
-//! remaining inline scoped-table writes.
+//! `share_skill` (backlog d7368e01) reads the workflow and writes its copy on
+//! ONE `AppState::write_as` transaction: the copy is authored by the sharer
+//! and owned by the target team.
 //!
 //! [`AppState::read_as`]: crate::AppState::read_as
 
@@ -97,8 +91,13 @@ pub struct ConventionResponse {
 /// Request to share a workflow skill to global scope
 #[derive(Debug, Deserialize)]
 pub struct ShareSkillRequest {
-    /// UUID of the workflow to share
+    /// UUID of the workflow to share. It must be public already.
     pub workflow_id: Uuid,
+    /// The team that will own the shared copy; the caller must be able to
+    /// write it. Omitted: the caller's default team, else the only team it
+    /// writes, else a 400.
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
 }
 
 /// Response for a shared skill
@@ -107,6 +106,8 @@ pub struct ShareSkillResponse {
     pub shared_claim_id: Uuid,
     pub original_workflow_id: Uuid,
     pub edge_id: Uuid,
+    /// The team that owns the shared copy.
+    pub owner_group_id: Uuid,
 }
 
 /// Query parameters for listing skills
@@ -134,54 +135,6 @@ pub struct SkillResponse {
     pub content: String,
     pub truth_value: f64,
     pub properties: Option<serde_json::Value>,
-}
-
-// =============================================================================
-// EMBEDDING
-// =============================================================================
-
-/// Embed the shared copy `share_skill` just created, best-effort (CLAUDE.md
-/// "Embedding policy"): every failure is logged and swallowed, because the
-/// claim is already stored and a failed embed must not fail the request.
-///
-/// Stored on `pool`, the handler's own `state.db_pool`: `share_skill` writes
-/// the claim itself there, so the vector lands on the authority that wrote
-/// the row. `ClaimRepository::store_embedding` carries the "not sealed"
-/// predicate every claim-vector writer needs. (`learn_convention` writes on
-/// the caller's stamped transaction and embeds through
-/// `AppState::embed_claim_as` instead.)
-///
-/// The embedder is `storing_embedding_service`, never the query accessor: a
-/// process whose provider does not own `claims.embedding` (a mock or Jina
-/// fallback) stores nothing and makes no provider call (backlog 211bd623).
-async fn embed_created_claim(
-    state: &AppState,
-    pool: &epigraph_db::PgPool,
-    claim_id: Uuid,
-    content: &str,
-    route: &'static str,
-) {
-    let Some(embedder) = state.storing_embedding_service() else {
-        tracing::debug!(claim_id = %claim_id, route, "no embedding service that may store claim vectors; not embedded");
-        return;
-    };
-    let embedding = match embedder.generate(content).await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(claim_id = %claim_id, route, error = %e, "Failed to generate embedding");
-            return;
-        }
-    };
-    let pgvector = epigraph_db::pgvector_literal(&embedding);
-    match epigraph_db::ClaimRepository::store_embedding(pool, claim_id, &pgvector).await {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::warn!(claim_id = %claim_id, route, "embedding matched no row; no vector stored");
-        }
-        Err(e) => {
-            tracing::warn!(claim_id = %claim_id, route, error = %e, "Failed to store embedding");
-        }
-    }
 }
 
 // =============================================================================
@@ -603,9 +556,43 @@ pub async fn list_skills(
     Ok(Json(results))
 }
 
-/// Share a workflow skill to global scope.
+/// Share a workflow skill to global scope: a public copy owned by a team.
 ///
 /// `POST /api/v1/skills/share`
+///
+/// # Who authors the copy, and who owns it (backlog d7368e01)
+///
+/// Teams own, writers get credit. The SHARER is the copy's author
+/// (`agent_id`, and its AUTHORED edge); the target team is its owner. The team
+/// is resolved by the rule `POST /api/v1/claims` applies to a team write
+/// (`ClaimRepository::resolve_visibility_choice`): a team the sharer may not
+/// write is refused, and a personal group is never one.
+///
+/// # Only a public workflow
+///
+/// The copy is public, so copying a private workflow would publish it on the
+/// word of anyone who can read it. That is `publicize_claims`' act, under its
+/// own authority check; here a workflow that is not public is refused.
+///
+/// # One write, as the caller
+///
+/// The copy, its labels and its AUTHORED and SHARED_BY edges are ONE
+/// transaction stamped with the caller, so a refusal or fault leaves nothing
+/// behind. They used to be written on the raw pool as a zero-key system agent,
+/// which row security refuses on the application role (a 500).
+///
+/// The copy has the original's exact content, so it is inserted with
+/// `create_strict`: the deduplicating create answers with the original itself.
+/// In its place, a team that already owns a current claim with this content is
+/// answered 409, serialized per (content, team).
+///
+/// # Errors
+///
+/// - 400: no `group_id`, and no single team is implied
+/// - 403: no `claims:write` scope, a team the caller may not write, or a
+///   workflow that is not public
+/// - 404: the caller cannot read the workflow, or it does not exist
+/// - 409: the team already owns a current claim with this content
 pub async fn share_skill(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
     _scope: crate::middleware::bearer::RequireScopeWrite,
@@ -613,71 +600,138 @@ pub async fn share_skill(
     State(state): State<AppState>,
     Json(request): Json<ShareSkillRequest>,
 ) -> Result<(StatusCode, Json<ShareSkillResponse>), ApiError> {
-    let pool = &state.db_pool;
-    let claim_id_typed = epigraph_core::ClaimId::from_uuid(request.workflow_id);
-
-    let claim = epigraph_db::ClaimRepository::get_by_id(pool, &viewer, claim_id_typed)
-        .await?
-        .ok_or(ApiError::NotFound {
-            entity: "workflow".to_string(),
-            id: request.workflow_id.to_string(),
-        })?;
-
-    // Create a copy with global labels using system agent
-    let pub_key = [0u8; 32];
-    let system_agent = if let Some(a) =
-        epigraph_db::AgentRepository::get_by_public_key(pool, &pub_key)
-            .await
-            .map_err(|e| ApiError::InternalError {
-                message: e.to_string(),
-            })? {
-        a
-    } else {
-        let agent = epigraph_core::Agent::new(pub_key, Some("api-system".to_string()));
-        epigraph_db::AgentRepository::create(pool, &agent)
-            .await
-            .map_err(|e| ApiError::InternalError {
-                message: e.to_string(),
-            })?
+    // The author is the principal the transaction is stamped with.
+    let Some(sharer) = viewer.principal() else {
+        return Err(ApiError::Unauthorized {
+            reason: "share_skill requires an authenticated principal".to_string(),
+        });
     };
-    let agent_id = epigraph_core::AgentId::from_uuid(system_agent.id.as_uuid());
 
-    let mut shared_claim =
-        epigraph_core::Claim::new(claim.content.clone(), agent_id, pub_key, claim.truth_value);
-    shared_claim.content_hash = epigraph_crypto::ContentHasher::hash(claim.content.as_bytes());
+    // Before the write transaction, because a team the caller writes only
+    // through its live human has to be in that transaction's stamp.
+    let resolution = {
+        let mut read = state.read_as(&viewer).await?;
+        epigraph_db::ClaimRepository::resolve_visibility_choice(
+            &mut read,
+            sharer,
+            epigraph_core::VisibilityChoice::Team(request.group_id),
+        )
+        .await?
+    };
+    let Some(team) = resolution.team() else {
+        return Err(ApiError::InternalError {
+            message: "a team write resolved to no team".to_string(),
+        });
+    };
+    let granted = resolution
+        .grant()
+        .and_then(|g| viewer.with_team_write_grant(g));
+    let viewer = granted.unwrap_or(viewer);
 
-    // Same as `record_convention` above: the system agent's personal group.
-    // A "shared" workflow claim is explicitly instance-wide; making it
-    // group-private would defeat the sharing this endpoint exists to do.
-    let decl =
-        epigraph_db::ClaimRepository::default_decl_for_author_pool(pool, agent_id.into()).await?;
-    epigraph_db::ClaimRepository::create(pool, &shared_claim, decl).await?;
-
-    // Set labels
-    let labels = vec![
-        "workflow".to_string(),
-        "global".to_string(),
-        "shared".to_string(),
-    ];
-    sqlx::query("UPDATE claims SET labels = $1 WHERE id = $2")
-        .bind(&labels)
-        .bind(shared_claim.id.as_uuid())
-        .execute(pool)
-        .await
-        .map_err(|e| ApiError::InternalError {
-            message: e.to_string(),
-        })?;
-
-    // Create SHARED_BY edge from shared → original, on a transaction stamped
-    // with the CALLER's viewer (migration 120, D8): the caller who shares
-    // writes the edge and, between two public claims, owns it. Every other
-    // statement of this handler autocommits on the raw pool, so this splits no
-    // transaction.
     let mut tx = state.write_as(&viewer, "share_skill").await?;
+
+    let workflow_not_found = || ApiError::NotFound {
+        entity: "workflow".to_string(),
+        id: request.workflow_id.to_string(),
+    };
+    let original = epigraph_db::ClaimRepository::get_by_id(
+        &mut *tx,
+        &viewer,
+        epigraph_core::ClaimId::from_uuid(request.workflow_id),
+    )
+    .await?
+    .ok_or_else(workflow_not_found)?;
+    let (_, visibility, _) =
+        epigraph_db::ClaimRepository::tenancy_on_session_conn(&mut tx, &[request.workflow_id])
+            .await?
+            .pop()
+            .ok_or_else(workflow_not_found)?;
+    if visibility != epigraph_core::Visibility::Public.as_str() {
+        return Err(ApiError::Forbidden {
+            reason: "this workflow is not public, and a shared copy is; publish the workflow \
+                     first (publicize_claims), then share it. Nothing was written"
+                .to_string(),
+        });
+    }
+
+    let author = epigraph_core::AgentId::from_uuid(sharer);
+    let pub_key = epigraph_db::AgentRepository::get_by_id(&mut *tx, author)
+        .await?
+        .ok_or_else(|| ApiError::Unauthorized {
+            reason: format!("token names agent {sharer}, which does not exist"),
+        })?
+        .public_key;
+
+    // Lock, then find, then insert: two shares into one team yield one copy.
+    let content_hash = epigraph_crypto::ContentHasher::hash(original.content.as_bytes());
+    epigraph_db::ClaimRepository::lock_content_hash_agent(&mut tx, content_hash.as_slice(), team)
+        .await?;
+    if let Some(existing) = epigraph_db::ClaimRepository::find_current_by_content_hash_and_owner(
+        &mut tx,
+        &viewer,
+        content_hash.as_slice(),
+        team,
+    )
+    .await?
+    {
+        return Err(ApiError::Conflict {
+            reason: format!(
+                "group {team} already owns this content as claim {existing}; nothing was written"
+            ),
+        });
+    }
+
+    let mut shared_claim = epigraph_core::Claim::new(
+        original.content.clone(),
+        author,
+        pub_key,
+        original.truth_value,
+    );
+    shared_claim.content_hash = content_hash;
+    let shared_id = shared_claim.id.as_uuid();
+    epigraph_db::ClaimRepository::create_strict(
+        &mut tx,
+        &shared_claim,
+        epigraph_core::TenancyDecl::public(team),
+    )
+    .await
+    .map_err(|e| {
+        // The membership can end between the resolution and this INSERT. A
+        // coded refusal (e.g. ROL01) keeps its own answer.
+        let refused = crate::errors::db_is_insufficient_privilege(&e);
+        match ApiError::from(e) {
+            ApiError::DatabaseError { .. } if refused => crate::errors::write_refused("copy"),
+            other => other,
+        }
+    })?;
+
+    epigraph_db::ClaimRepository::update_labels_conn(
+        &mut tx,
+        shared_id,
+        &["workflow", "global", "shared"].map(String::from),
+        &[],
+    )
+    .await?;
+
+    epigraph_db::EdgeRepository::create_signed_conn(
+        &mut tx,
+        state.edge_signing_key(),
+        sharer,
+        "agent",
+        shared_id,
+        "claim",
+        epigraph_db::AUTHORED_RELATIONSHIP,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    // From the copy to the original. Between two public claims the edge is its
+    // writer's (migration 120, D8), so the sharer can retract it.
     let edge_id = epigraph_db::EdgeRepository::create_signed_conn(
         &mut tx,
         state.edge_signing_key(),
-        shared_claim.id.as_uuid(),
+        shared_id,
         "claim",
         request.workflow_id,
         "claim",
@@ -687,26 +741,20 @@ pub async fn share_skill(
         None,
     )
     .await?;
-    tx.commit().await.map_err(|e| ApiError::InternalError {
-        message: format!("Failed to commit the SHARED_BY edge: {e}"),
-    })?;
+    tx.commit().await?;
 
-    // The shared copy is a new current claim, so it is embedded like one.
-    embed_created_claim(
-        &state,
-        pool,
-        shared_claim.id.as_uuid(),
-        &claim.content,
-        "share_skill",
-    )
-    .await;
+    // After the commit, so a failed embed changes nothing.
+    state
+        .embed_claim_as(&viewer, shared_id, &original.content, "share_skill.embed")
+        .await;
 
     Ok((
         StatusCode::CREATED,
         Json(ShareSkillResponse {
-            shared_claim_id: shared_claim.id.as_uuid(),
+            shared_claim_id: shared_id,
             original_workflow_id: request.workflow_id,
             edge_id,
+            owner_group_id: team,
         }),
     ))
 }

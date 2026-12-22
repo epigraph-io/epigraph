@@ -638,8 +638,8 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
     ("computation.rs", 2),
     // 2 -> 1 (backlog 1c822492): `learn_convention`'s inline
     // `UPDATE claims SET labels` became `ClaimRepository::update_labels_conn`
-    // on the caller's stamped transaction. `share_skill`'s remains.
-    ("conventions.rs", 1),
+    // on the caller's stamped transaction. 1 -> 0, key removed (backlog
+    // d7368e01): so did `share_skill`'s.
     ("hypothesis.rs", 2),
     // 4 -> 0, key removed (backlog ec968070): the admin `record_outcome`,
     // `resolve_challenge` (two) and `decay_sweep` `UPDATE claims` were deleted
@@ -707,9 +707,6 @@ const ROUTE_LAYER_CLAIM_WRITE_CLASSES: &[(&str, &str, usize, &str)] = &[
         2,
         DOCUMENTED_EXCEPTION,
     ),
-    // The labels of the workflow claim `share_skill` just created as the
-    // system agent.
-    ("conventions.rs", "share_skill", 1, CREATED_IN_REQUEST),
     // The VOI score on the hypothesis this request just created.
     ("hypothesis.rs", "create_hypothesis", 1, CREATED_IN_REQUEST),
     // The status flip, after `promotion_standing_of` on the same stamped

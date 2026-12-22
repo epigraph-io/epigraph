@@ -533,7 +533,8 @@ decision or conversion before the operator drops `claims_privacy`,
      (the last since removed, backlog 9bef22f3);
    - `POST /api/v1/edges` from an own-private source: 404;
    - `POST /workflows/steps/:id/evolve`;
-   - `POST /skills/share` on an own flat workflow.
+   - `POST /skills/share` on an own flat workflow (since stamped, backlog
+     d7368e01).
    `crates/epigraph-db/tests/no_unscoped_pool.rs` is the register (274 sites) and
    `crates/epigraph-api/tests/discarded_route_writes.rs` pins the 46 `let _ =`
    writes. The remedy is the one this branch used: `AppState::write_as` plus

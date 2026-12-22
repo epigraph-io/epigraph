@@ -952,7 +952,11 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 87 -> 86 (same backlog): `forget_convention` holds no pool alias; the truth
 /// update of a public convention joins its `AppState::write_as` transaction
 /// (`routes/conventions.rs` 2 -> 1).
-const HIGH_WATER: usize = 86;
+/// 86 -> 85 (same backlog): `share_skill` reads the workflow and writes its
+/// copy on the caller's `AppState::write_as` transaction
+/// (`routes/conventions.rs` 1 -> 0, key DELETED: `HIGH_WATER_FILES` falls by
+/// one with it).
+const HIGH_WATER: usize = 85;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1033,7 +1037,8 @@ const HIGH_WATER: usize = 86;
 /// 29 -> 28 when `routes/political.rs` was deleted (backlog bd13e0e0).
 /// 28 -> 26 when `routes/edges.rs` and `routes/versioning.rs` reached zero
 /// (backlog 95c3f4fc).
-const HIGH_WATER_FILES: usize = 26;
+/// 26 -> 25 when `routes/conventions.rs` reached zero (backlog d7368e01).
+const HIGH_WATER_FILES: usize = 25;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1150,10 +1155,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // that serves `routes/workflows.rs::list_workflows` — one signature change
     // for two converted sites in two files. 3 -> 2 (backlog 1c822492):
     // `learn_convention` writes every row on the caller's `AppState::write_as`
-    // transaction and holds no `pool` alias. 2 -> 1 (backlog
-    // d7368e01): nor does `forget_convention`. The one that remains,
-    // `share_skill`, WRITES.
-    ("routes/conventions.rs", 1),
+    // transaction and holds no `pool` alias. 2 -> 0 (backlog d7368e01): nor
+    // do `forget_convention` and `share_skill`, so the key is GONE, not zeroed.
     // 7 until U012 (concurrent match-candidate decides), which removed the
     // promote arm's own `EdgeRepository::create_symmetric_if_absent(&state.db_pool, …)`:
     // the edge is now written inside `MatchCandidateRepo::promote_if_pending`,
@@ -1571,9 +1574,11 @@ fn the_scan_root_resolves_and_is_not_empty() {
         files.len()
     );
     let measured = measure();
+    // The floor follows the burn-down (40 files left when it went 40 -> 30);
+    // it only tells a broken scanner from a shrinking register.
     assert!(
-        measured.len() > 40,
-        "expected >40 files to carry at least one {NEEDLE} site; found {}. \
+        measured.len() > 30,
+        "expected >30 files to carry at least one {NEEDLE} site; found {}. \
          A scanner that suddenly finds almost nothing has broken, not been fixed.",
         measured.len()
     );
