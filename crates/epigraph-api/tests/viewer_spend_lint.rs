@@ -144,6 +144,23 @@ use std::path::Path;
 /// Do not add an entry to make the build pass. Read the call; if it reads
 /// something the caller may not read, give it the viewer.
 const REVIEWED: &[(&str, &str, &[&str])] = &[
+    // untenanted: `activities`, each on the caller's stamped connection (backlog
+    // 30c84267).
+    (
+        "activities.rs",
+        "complete_activity",
+        &["ActivityRepository::complete"],
+    ),
+    (
+        "activities.rs",
+        "create_activity",
+        &["ActivityRepository::create"],
+    ),
+    (
+        "activities.rs",
+        "get_activity",
+        &["ActivityRepository::get_by_id"],
+    ),
     // stamped: the caller's own pending acts.
     (
         "admin_acts.rs",
@@ -593,6 +610,21 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "bp_seed_rows",
         &["derivation_scope::retain_for_cache"],
     ),
+    // stamped / write (backlog 30c84267): ONE `write_as` transaction. Both
+    // claims are first read with the viewer (`require_readable_claims`,
+    // `admission_of`); migration 170 fixes the challenger to the session
+    // principal and 168's definer admits only a writer of the losing claim's
+    // owning group. `learning_events` and `events` are untenanted.
+    (
+        "conflicts.rs",
+        "resolve_conflict",
+        &[
+            "ChallengeRepository::create",
+            "ChallengeRepository::resolve_as_claim_owner",
+            "LearningEventRepository::insert",
+            "EventRepository::publish_or_log_conn",
+        ],
+    ),
     // stamped: the frame-density aggregate behind `silence_alarms` takes no
     // viewer (counts only, no row content) and runs on the caller's `read_as`
     // connection, so row security scopes its counts; the content read beside
@@ -601,6 +633,20 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "conflicts.rs",
         "scan_conflicts",
         &["ConflictDensityRepository::scan"],
+    ),
+    // stamped: the same aggregate as `scan_conflicts`, on the caller's
+    // `read_as` connection (backlog 30c84267).
+    (
+        "conflicts.rs",
+        "silence_check",
+        &["ConflictDensityRepository::scan"],
+    ),
+    // gated then write: `counterfactual_scenarios` is untenanted; both claims
+    // are read with the viewer on the same transaction (backlog 30c84267).
+    (
+        "conflicts.rs",
+        "store_counterfactuals",
+        &["CounterfactualRepository::store"],
     ),
     // gated (`ClaimRepository::get_by_id`) then write; agents are untenanted.
     // The read, its tenancy (through the viewer, for the writer-only rule on

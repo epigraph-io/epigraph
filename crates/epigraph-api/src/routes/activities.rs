@@ -6,6 +6,8 @@
 //!
 //! All three are on the `protected` router and require a Bearer token; the
 //! `GET` was anonymous until PR-03's router inversion.
+//!
+//! Each runs on a connection stamped with the caller's viewer.
 
 use crate::errors::ApiError;
 use crate::state::AppState;
@@ -60,6 +62,7 @@ const VALID_ACTIVITY_TYPES: &[&str] = &["extraction", "ingestion", "reasoning", 
 pub async fn create_activity(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
     _scope: crate::middleware::bearer::RequireScopeWrite,
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Json(request): Json<CreateActivityRequest>,
 ) -> Result<(StatusCode, Json<ActivityResponse>), ApiError> {
@@ -74,12 +77,12 @@ pub async fn create_activity(
         });
     }
 
-    let pool = &state.db_pool;
     let started_at = chrono::Utc::now();
     let properties = request.properties;
 
+    let mut tx = state.write_as(&viewer, "create_activity").await?;
     let id = epigraph_db::ActivityRepository::create(
-        pool,
+        &mut *tx,
         &request.activity_type,
         started_at,
         request.agent_id,
@@ -87,6 +90,9 @@ pub async fn create_activity(
         properties.clone(),
     )
     .await?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the activity: {e}"),
+    })?;
 
     Ok((
         StatusCode::CREATED,
@@ -107,12 +113,13 @@ pub async fn create_activity(
 /// `GET /api/v1/activities/:id`
 #[cfg(feature = "db")]
 pub async fn get_activity(
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActivityResponse>, ApiError> {
-    let pool = &state.db_pool;
+    let mut read = super::agents::scoped_read(&state, &viewer, "get_activity").await?;
 
-    let row = epigraph_db::ActivityRepository::get_by_id(pool, id)
+    let row = epigraph_db::ActivityRepository::get_by_id(&mut *read, id)
         .await?
         .ok_or(ApiError::NotFound {
             entity: "activity".to_string(),
@@ -137,14 +144,18 @@ pub async fn get_activity(
 pub async fn complete_activity(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
     _scope: crate::middleware::bearer::RequireScopeWrite,
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(request): Json<CompleteActivityRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let pool = &state.db_pool;
     let ended_at = chrono::Utc::now();
 
-    epigraph_db::ActivityRepository::complete(pool, id, ended_at, request.properties).await?;
+    let mut tx = state.write_as(&viewer, "complete_activity").await?;
+    epigraph_db::ActivityRepository::complete(&mut *tx, id, ended_at, request.properties).await?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the activity: {e}"),
+    })?;
 
     Ok(Json(serde_json::json!({
         "id": id,

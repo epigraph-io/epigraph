@@ -960,7 +960,16 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 1 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
 /// 67 -> 66 (same backlog): `GET /api/v1/policies/network` was deleted
 /// (`routes/policies.rs` 4 -> 3). No file reached zero.
-const HIGH_WATER: usize = 66;
+/// 66 -> 58 (backlog 30c84267): `resolve_conflict`, `store_counterfactuals`,
+/// `get_counterfactuals`, `list_learning_events` and `silence_check` hold a
+/// `Viewer` and run on the caller's stamped connection
+/// (`routes/conflicts.rs` 8 -> 0, key DELETED: `HIGH_WATER_FILES` falls by one
+/// with it).
+/// 58 -> 55 (backlog 30c84267): the three activity handlers hold a `Viewer`;
+/// the writes run on `AppState::write_as` and the read on the caller's stamped
+/// connection (`routes/activities.rs` 3 -> 0, key DELETED: `HIGH_WATER_FILES`
+/// falls by one with it).
+const HIGH_WATER: usize = 55;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1043,14 +1052,15 @@ const HIGH_WATER: usize = 66;
 /// (backlog 95c3f4fc).
 /// 26 -> 23 when `routes/tasks.rs`, `routes/spans.rs` and `routes/gaps.rs`
 /// were deleted (backlog a9ef44ac).
-const HIGH_WATER_FILES: usize = 23;
+/// 23 -> 22 when `routes/conflicts.rs` reached zero (backlog 30c84267).
+/// 22 -> 21 when `routes/activities.rs` reached zero (backlog 30c84267).
+const HIGH_WATER_FILES: usize = 21;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
 /// 293 sites across 44 files as of this commit. Lower an entry when a shard
 /// converts sites; delete the key when it reaches zero.
 const UNCONVERTED: &[(&str, usize)] = &[
-    ("routes/activities.rs", 3),
     ("routes/admin.rs", 4),
     ("routes/agent_keys.rs", 1),
     // 9 -> 5 (backlog 34864fb5, migration 405): `list_agents`' label and
@@ -1143,9 +1153,11 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 52b96600, finding F-SHARD4-A1): `compose_subgraphs` takes a `Viewer`
     // and runs its two neighborhood walks and its belief read on ONE
     // `AppState::read_as` connection, through repo fns that splice it.
-    // 12 before this PR. `classify_conflict` is the pilot conversion onto
-    // `AppState::read_as`; see `epigraph-api/tests/scoped_read_is_fail_closed.rs`.
-    ("routes/conflicts.rs", 8),
+    // `routes/conflicts.rs` was 12 and is GONE, not zeroed. `classify_conflict`
+    // was the pilot conversion onto `AppState::read_as` (see
+    // `epigraph-api/tests/scoped_read_is_fail_closed.rs`); the last 8 sites
+    // followed (backlog 30c84267). Pinned by
+    // `epigraph-api/tests/activity_conflict_routes_app_role.rs`.
     // 5 before conversion shard 5, which moved `list_contexts`, `get_context`,
     // `list_active_contexts` and `frame_contexts` onto `AppState::read_as`. The
     // one that remains is `create_context`, which WRITES through its alias:
@@ -1568,7 +1580,8 @@ fn the_scan_root_resolves_and_is_not_empty() {
     );
     // A floor for a broken needle, not a count: >40 until deleting three
     // legacy agent-framework route files took the tree from 41 files to 38
-    // (backlog a9ef44ac). The exact-match test below still checks every key.
+    // (backlog a9ef44ac); conversions lowered it further (backlog 30c84267).
+    // The exact-match test below still checks every key.
     let measured = measure();
     assert!(
         measured.len() > 20,
