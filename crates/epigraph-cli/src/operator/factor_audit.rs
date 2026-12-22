@@ -147,7 +147,15 @@
 //!
 //! `--lock-timeout` and `--statement-timeout` bound each wait for a lock and
 //! each statement of a dry run and of an apply; past either the run fails and
-//! writes nothing.
+//! writes nothing. They do not bound how long an apply holds its locks.
+//!
+//! STOP EVERY GRAPH WRITER FIRST, for D2 as well. An apply and a reversal lock
+//! `edges`, then claims, then factors; an ordinary writer may take them in
+//! another order (retiring a match deletes factors, then writes edges), and of
+//! the two in that deadlock PostgreSQL may fail the WRITER and let this run
+//! commit. A D2 apply does not hold writers off, and one later change to a
+//! re-keyed factor ends the undo of the run. The run order is
+//! `docs/runbooks/factor-audit.md`.
 //!
 //! # Reversal (`factor-audit-reverse --manifest <apply manifest>`)
 //!

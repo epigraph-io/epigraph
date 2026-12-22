@@ -1,0 +1,78 @@
+# Runbook: repair belief-propagation factors (`factor-audit`)
+
+`epigraph-operator factor-audit` classifies the factors that do not match the
+edge they name and, by class, deletes, regenerates or re-keys them.
+`factor-audit-reverse` undoes one applied run. The classes and the checks an
+apply makes are in the module doc
+(`crates/epigraph-cli/src/operator/factor_audit.rs`); this is the order to run
+them in.
+
+Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
+
+## Before the first run
+
+1. Use a binary built from the merged code, and take new dry runs with it. An
+   apply refuses a review that lacks the fields it checks.
+2. **Stop every graph writer, for D2 as well**, and run no match retirement,
+   claim retirement or restore, or other operator verb until the last apply
+   has been checked.
+   - An apply and a reversal lock `edges`, then claims, then factors. An
+     ordinary writer may take them in another order: retiring a match deletes
+     factors, then writes edges. PostgreSQL breaks such a deadlock by failing
+     one of the two, and it may be the writer.
+   - A D2 apply does not lock `edges`, so it does not hold writers off. One
+     later change to a factor it re-keyed ends the undo of the whole run.
+3. Run `EXPLAIN` on the dry run's statements if the graph is large: their cost
+   grows with `edges` and `factors`.
+
+## The runs
+
+4. Dry run of every class. Keep its manifest as the baseline: its header names
+   the in-force edges that can hold a factor and have none
+   (`uncoupled_edge_ids`), and the output counts them (`UNCOUPLED-EDGES`).
+
+       epigraph-operator factor-audit --class A,A2,B,C1,C2,C3,D,D2,E --operator <person> --manifest-out baseline.jsonl
+
+5. D2 first, and alone. Dry run, review, then apply that review:
+
+       epigraph-operator factor-audit --class D2 --operator <person> --manifest-out d2-review.jsonl
+       epigraph-operator factor-audit --class D2 --operator <person> --manifest-out d2-apply.jsonl --apply --reviewed d2-review.jsonl --ruling <id> --reason <text>
+
+   Before the apply, check each of these against the decision it carries out:
+   - the count, and the `REKEY <old> -> <new>` lines (which relationships);
+   - each `rekey_to` in the manifest;
+   - `REKEY-READERS`: every `wider`, `narrower` or `different` re-key changes
+     who can read the factor, and someone has to accept that.
+6. After EACH apply, repeat step 4 into a new file. The applied class must be
+   0, and no edge may be in its `uncoupled_edge_ids` that is in neither the
+   baseline's nor the review's `freed_slot_edge_ids`. The apply names each new
+   one (`UNCOUPLED-NEW`). `SELECTED-FACTORS 0` and `FREED-SLOT-EDGES 0` alone do
+   not show an edge without a factor.
+7. Then the other classes, each with its own dry run, review and decision, one
+   at a time. `--class A --unframed-only` keeps the framed factors
+   (`FRAMED-KEPT` counts them). Stop if `FREED-SLOT-EDGES` is not 0: the
+   review names the in-force edges that would lose their only factor.
+
+Resume the writers only after the last check, and after deciding whether to
+undo. Keep the review and the apply manifest of every run.
+
+## Undo
+
+    epigraph-operator factor-audit-reverse --manifest <apply manifest> --operator <person> --reason <text> [--apply]
+
+It is all or nothing: if any factor the run minted or re-keyed has changed or
+gone since, the whole manifest is refused. It takes the same locks and the same
+`--lock-timeout` and `--statement-timeout` as an apply. It names each edge it
+leaves with no factor (`UNCOUPLED-NEW`), one written since the run included.
+Undo runs in the reverse of the order they were applied.
+
+## If a run stops
+
+- **`locking ...; nothing was written`:** something still holds a lock. Find
+  the writer; do not only raise `--lock-timeout`.
+- **A refusal that names the review:** the graph changed. Take a new dry run
+  and review it.
+- **A failure after the manifest was written:** the transaction rolled back.
+  That manifest reverses nothing and cannot be overwritten; use a new path.
+- **`COMMIT failed`:** whether the repair landed is unknown. Keep the manifest
+  and look for the `operator.factors_audited` row in `security_events`.
