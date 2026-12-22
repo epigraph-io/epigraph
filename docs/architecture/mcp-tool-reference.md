@@ -1920,10 +1920,11 @@ that the plan runs in any harness: it is not checked against the plan. Use
 `start_workflow_run` with `portability: "portable"` for that.
 
 **Who may set it.** The owning team. The caller must pass the workflow
-authority gate every workflow edit passes (`require_workflow_authority`). The
-UPDATE itself is owner-scoped by migration 237's `workflows_update_owner`, so
-only a writer of the row's owner group matches the row; so is the locking
-read of the value it replaces, taken after the gate. A caller the gate admits
+authority gate every workflow edit passes (`require_workflow_authority`) and
+hold a live writer or admin membership of the row's owner group, which the
+tool checks itself after the gate. The UPDATE, and the locking read of the
+value it replaces, are owner-scoped as well by migration 237's
+`workflows_update_owner`. A caller the gate admits
 on another arm (the submitter, its operator or delegate) who does not write
 that group is refused with nothing written. The admin arm is reached only
 after the owner-group-writer arm has failed, so an admin it admits never
