@@ -1229,14 +1229,14 @@ async fn rekey_factors(
         .map(|k| (k.before.clone(), k.after.clone()))
         .unzip();
     let done = factor_rekey::swap(&mut *conn, &from, &to).await?;
-    if done.len() != targets.len() {
+    if done.len() != plan.len() {
         bail!(
             "{} of {} locked factor(s) did not re-key",
-            targets.len() - done.len(),
-            targets.len()
+            plan.len() - done.len(),
+            plan.len()
         );
     }
-    let left = (stranded.len() - targets.len()) as u64;
+    let left = (stranded.len() - done.len()) as u64;
     let rekeys = stranded
         .into_iter()
         .filter_map(|(f, from_edge, _)| plan.remove(&f).map(|k| (from_edge, k)))

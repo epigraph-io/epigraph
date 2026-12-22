@@ -579,13 +579,18 @@ async fn fetch_selected(
                 .cloned()
                 .ok_or_else(|| anyhow!("factor {} vanished while it was read", c.id))?;
             let (freed_slot_edges, ineligible_slot_edges) = slots.remove(&c.id).unwrap_or_default();
+            let rekey = rekeys.remove(&c.id);
+            // A row without its re-key would be deleted as any other class.
+            if rekey.is_some() != c.rekey_to.is_some() {
+                bail!("factor {} has no re-key plan; nothing was written", c.id);
+            }
             Ok(Selected {
                 c: c.clone(),
                 bp_messages,
                 freed_slot_edges,
                 ineligible_slot_edges,
                 row,
-                rekey: rekeys.remove(&c.id),
+                rekey,
             })
         })
         .collect()

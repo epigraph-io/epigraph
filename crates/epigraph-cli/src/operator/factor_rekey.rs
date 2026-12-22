@@ -179,27 +179,19 @@ type PlanRow = (
     Uuid,
     String,
     String,
-    String,
-    Uuid,
+    Option<String>,
+    Option<Uuid>,
     Option<Uuid>,
     String,
     Uuid,
     Option<Uuid>,
 );
 
-/// The before and after rows of each `(factor, target edge)`, by factor id.
-///
-/// # Errors
-/// A statement fails, or a factor or target edge is gone.
-pub(super) async fn plan(
-    conn: &mut PgConnection,
-    targets: &[(Uuid, Uuid)],
-) -> anyhow::Result<BTreeMap<Uuid, Rekey>> {
-    if targets.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let (factors, edges): (Vec<Uuid>, Vec<Uuid>) = targets.iter().copied().unzip();
-    let rows: Vec<PlanRow> = sqlx::query_as(&format!(
+/// [`plan`]'s statement. The stored key is cast, not the edge's id: a text
+/// comparison cannot use `edges`' primary key, and `retract-reciprocal-edges`
+/// runs this once per pair, holding row locks.
+fn plan_sql() -> String {
+    format!(
         "-- VISIBILITY-EXEMPT: maintenance read; factor re-keys run on the privileged connection.
          SELECT f.id, e.id, to_jsonb(f)::text,
                 (to_jsonb(f) || jsonb_build_object(
@@ -213,15 +205,35 @@ pub(super) async fn plan(
            FROM unnest($1::uuid[], $2::uuid[]) AS p(factor_id, edge_id)
            JOIN factors f ON f.id = p.factor_id
            JOIN edges e ON e.id = p.edge_id
-           JOIN edges o ON o.id::text = lower(f.properties->>'source_edge_id')
           CROSS JOIN LATERAL {EDGE_MAPPING_SQL} m
+           LEFT JOIN edges o
+             ON o.id = CASE WHEN f.properties->>'source_edge_id'
+                                 ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
+                            THEN (f.properties->>'source_edge_id')::uuid END
           WHERE m.ft = f.factor_type"
-    ))
-    .bind(&factors)
-    .bind(&edges)
-    .fetch_all(&mut *conn)
-    .await
-    .context("planning the factor re-keys")?;
+    )
+}
+
+/// The before and after rows of each `(factor, target edge)`, by factor id. A
+/// factor whose stored key is no uuid, or names no edge, has no readers to
+/// compare: it is left out, and the others are planned.
+///
+/// # Errors
+/// A statement fails, or a factor or target edge is gone.
+pub(super) async fn plan(
+    conn: &mut PgConnection,
+    targets: &[(Uuid, Uuid)],
+) -> anyhow::Result<BTreeMap<Uuid, Rekey>> {
+    if targets.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let (factors, edges): (Vec<Uuid>, Vec<Uuid>) = targets.iter().copied().unzip();
+    let rows: Vec<PlanRow> = sqlx::query_as(&plan_sql())
+        .bind(&factors)
+        .bind(&edges)
+        .fetch_all(&mut *conn)
+        .await
+        .context("planning the factor re-keys")?;
     if rows.len() != targets.len() {
         return Err(anyhow!(
             "{} of {} factor(s) to re-key, or their target edges, vanished while they were read",
@@ -231,23 +243,23 @@ pub(super) async fn plan(
     }
     Ok(rows
         .into_iter()
-        .map(|(factor, to_edge, before, after, fv, fo, fc, tv, to, tc)| {
+        .filter_map(|(factor, to_edge, before, after, fv, fo, fc, tv, to, tc)| {
             let tenancy = |visibility, owner_group_id, co_owner_group_id| EdgeTenancy {
                 visibility,
                 owner_group_id,
                 co_owner_group_id,
             };
-            (
+            Some((
                 factor,
                 Rekey {
                     factor,
                     to_edge,
                     before,
                     after,
-                    from_tenancy: tenancy(fv, fo, fc),
+                    from_tenancy: tenancy(fv?, fo?, fc),
                     to_tenancy: tenancy(tv, to, tc),
                 },
-            )
+            ))
         })
         .collect())
 }
@@ -415,5 +427,56 @@ mod tests {
             assert_eq!(k.reader_change().label(), want, "{k:?}");
             assert_eq!(k.readers_json()["change"], want);
         }
+    }
+
+    /// Review of #1422: the edge a factor is keyed on is found by primary key,
+    /// and one factor with an unusable key does not stop the plan of another.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_plan_uses_the_key_index_and_leaves_out_an_unusable_key(pool: sqlx::PgPool) {
+        let mut conn = pool.acquire().await.unwrap();
+        // The rows only have to satisfy the statement, not the triggers and keys.
+        for sql in [
+            "SET session_replication_role = replica",
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship, owner_group_id, visibility) \
+             SELECT md5(n)::uuid, md5('a')::uuid, 'claim', md5('b')::uuid, 'claim', \
+                    'corroborates', md5('group')::uuid, 'public' \
+               FROM unnest(ARRAY['old', 'new']) AS n",
+            "INSERT INTO factors (id, factor_type, variable_ids, potential, properties) \
+             SELECT md5(n)::uuid, 'evidential_support', ARRAY[md5(n || 1)::uuid, md5(n || 2)::uuid], \
+                    '{}', jsonb_build_object('source_edge_id', k) \
+               FROM (VALUES ('good', upper(md5('old')::uuid::text)), ('malformed', 'no uuid'), \
+                            ('dangling', md5('gone')::uuid::text)) AS v(n, k)",
+            "SET session_replication_role = DEFAULT",
+            "SET enable_seqscan = off",
+        ] {
+            sqlx::query(sql)
+                .execute(&mut *conn)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT md5(n)::uuid FROM unnest(ARRAY['good', 'malformed', 'dangling', 'new']) \
+               WITH ORDINALITY AS t(n, i) ORDER BY i",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        let targets: Vec<(Uuid, Uuid)> = ids[..3].iter().map(|f| (*f, ids[3])).collect();
+        let planned = plan(&mut conn, &targets).await.expect("the plan");
+        assert_eq!(planned.keys().copied().collect::<Vec<_>>(), [ids[0]]);
+
+        let text: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {}", plan_sql()))
+            .bind(&ids[..1])
+            .bind(&ids[3..])
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            text.iter()
+                .any(|l| l.contains("using edges_pkey on edges o")),
+            "{}",
+            text.join("\n")
+        );
     }
 }
