@@ -581,8 +581,9 @@ pub async fn recall(
     // back to lexical-only (existing behavior) and the workflows leg is
     // skipped entirely (there is no lexical fallback for goal_embedding).
     // The space is resolved, and its embedder found, before anything is
-    // embedded: a space this server cannot embed into is refused, never
-    // degraded to the default's vectors or to the lexical leg.
+    // embedded: a space this server has no provider for is refused, never
+    // answered from the default's vectors, and a provider that fails on this
+    // query is an error, not a lexical-only page labelled with the space.
     let space = resolve_space(server, viewer, params.space.as_deref()).await?;
     let embedded = match &space {
         None => server
@@ -590,11 +591,7 @@ pub async fn recall(
             .generate(&params.query)
             .await
             .map_err(|e| e.to_string()),
-        Some(space) => server
-            .space_embedder(space)?
-            .generate_query(&params.query)
-            .await
-            .map_err(|e| e.to_string()),
+        Some(space) => Ok(server.embed_in_space(space, &params.query).await?),
     };
     let pgvec_opt = match embedded {
         Ok(v) => Some(pgvector_literal(&v)),

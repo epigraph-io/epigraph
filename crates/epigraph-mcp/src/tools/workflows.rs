@@ -770,7 +770,8 @@ pub async fn find_workflow(
     // integration tests skip the OpenAI embedder via `__test_only`.
     //
     // A space other than the default is embedded by its own provider, and is
-    // refused, not degraded to the text fallback, when this server has none.
+    // refused, not degraded to the text fallback, when this server has none or
+    // the provider fails.
     let space =
         crate::tools::memory::resolve_space(server, viewer, params.space.as_deref()).await?;
     let embedded = match &space {
@@ -779,11 +780,7 @@ pub async fn find_workflow(
             .generate(&params.goal)
             .await
             .map_err(|e| e.to_string()),
-        Some(space) => server
-            .space_embedder(space)?
-            .generate_query(&params.goal)
-            .await
-            .map_err(|e| e.to_string()),
+        Some(space) => Ok(server.embed_in_space(space, &params.goal).await?),
     };
     let pgvec_opt = match embedded {
         Ok(v) => Some(pgvector_literal(&v)),
@@ -794,6 +791,28 @@ pub async fn find_workflow(
     };
 
     find_workflow_post_embed(server, viewer, &params, space.as_ref(), pgvec_opt).await
+}
+
+/// A hierarchical read's rows, or, when it failed: nothing and a warning in the
+/// default space, the error in a named one.
+///
+/// Dropping the hierarchical workflows without a word reads as "no such
+/// workflow", and the text fallback does not cover it: it runs only on a page
+/// less than half full, and finds only goals that share the query's words. A
+/// caller that names a space has asked for that space's answer, so it is told
+/// the search failed. The default space keeps the behaviour it always had.
+fn best_effort_in_default<T: Default>(
+    read: Result<T, epigraph_db::DbError>,
+    space: Option<&epigraph_db::StoredSpace>,
+    what: &str,
+) -> Result<T, McpError> {
+    match read {
+        Err(e) if space.is_none() => {
+            tracing::warn!("{what} failed: {e}");
+            Ok(T::default())
+        }
+        read => read.map_err(internal_error),
+    }
 }
 
 /// Post-embedding pipeline: shared by `find_workflow` and the
@@ -903,8 +922,9 @@ async fn find_workflow_post_embed(
     // that tool's output permanently invisible to the tool named to find it,
     // which is the long-standing convention in epiclaw scheduled-task prompts.
     //
-    // Best-effort: a failure here degrades to the flat-only behaviour rather
-    // than blanking the whole tool.
+    // Best-effort in the default space: a failure here degrades to the flat-only
+    // behaviour rather than blanking the whole tool. In a named space it is an
+    // error (`best_effort_in_default`).
     let hierarchical_hits = if let Some(pgvec) = pgvec_opt.as_deref() {
         let hits = match space {
             None => {
@@ -932,10 +952,7 @@ async fn find_workflow_post_embed(
                 .await
             }
         };
-        hits.unwrap_or_else(|e| {
-            tracing::warn!("hierarchical workflow embedding search failed: {e}");
-            Vec::new()
-        })
+        best_effort_in_default(hits, space, "hierarchical workflow embedding search")?
     } else {
         Vec::new()
     };
@@ -946,13 +963,11 @@ async fn find_workflow_post_embed(
     // rows whose steps cannot be resolved are dropped below rather than
     // surfaced hollow.
     let hierarchical_ids: Vec<uuid::Uuid> = hierarchical_hits.iter().map(|r| r.id).collect();
-    let mut hierarchical_steps =
-        WorkflowRepository::step_texts_for_hierarchical(&mut read, viewer, &hierarchical_ids)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("hierarchical step resolution failed: {e}");
-                std::collections::HashMap::new()
-            });
+    let mut hierarchical_steps = best_effort_in_default(
+        WorkflowRepository::step_texts_for_hierarchical(&mut read, viewer, &hierarchical_ids).await,
+        space,
+        "hierarchical step resolution",
+    )?;
 
     // Merge both stores onto ONE ranked list before truncating to `limit`.
     // Appending the hierarchical leg after the flat leg had already consumed

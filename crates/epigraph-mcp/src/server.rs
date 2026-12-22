@@ -1045,7 +1045,7 @@ impl EpiGraphMcpFull {
     /// `invalid_params` when this server has none for it, an internal error
     /// when the configured one does not run the space's model, weights and
     /// dimension.
-    pub(crate) fn space_embedder(
+    fn space_embedder(
         &self,
         space: &epigraph_db::StoredSpace,
     ) -> Result<&dyn epigraph_embeddings::service::EmbeddingService, McpError> {
@@ -1066,6 +1066,30 @@ impl EpiGraphMcpFull {
              space, so nothing was searched",
             space.name()
         )))
+    }
+
+    /// `text` embedded by `space`'s own provider, for every reader that embeds.
+    ///
+    /// A failure is an error in all of them. The default space's readers may
+    /// fall back to text matches when their embedder fails; a page of those
+    /// labelled with a named space would pass for that space's answer.
+    pub(crate) async fn embed_in_space(
+        &self,
+        space: &epigraph_db::StoredSpace,
+        text: &str,
+    ) -> Result<Vec<f32>, McpError> {
+        self.space_embedder(space)?
+            .generate_query(text)
+            .await
+            .map_err(|e| {
+                crate::errors::internal_error_logged(
+                    format!(
+                        "could not embed the query for space {}; the detail is in the server log",
+                        space.name()
+                    ),
+                    e,
+                )
+            })
     }
 
     /// Return an error if the server is in read-only mode.

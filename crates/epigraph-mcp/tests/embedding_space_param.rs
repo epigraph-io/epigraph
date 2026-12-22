@@ -67,6 +67,29 @@ impl EmbeddingService for AxisZero {
     }
 }
 
+/// A provider that is up but fails on every query.
+struct Failing;
+
+#[async_trait]
+impl EmbeddingService for Failing {
+    async fn generate(&self, _: &str) -> Result<Vec<f32>, EmbeddingError> {
+        Err(EmbeddingError::ConfigError("down".into()))
+    }
+    async fn batch_generate(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        Err(EmbeddingError::ConfigError("down".into()))
+    }
+    fn dimension(&self) -> usize {
+        8
+    }
+    fn token_usage(&self) -> TokenUsage {
+        TokenUsage::default()
+    }
+    fn reset_token_usage(&self) {}
+    async fn health_check(&self) -> Result<(), EmbeddingError> {
+        Ok(())
+    }
+}
+
 /// A unit vector of `dim` whose cosine to axis 0 is `cos`; the rest of its
 /// weight is on `axis`.
 fn vector(dim: usize, cos: f64, axis: usize) -> String {
@@ -663,6 +686,42 @@ async fn a_space_that_cannot_be_searched_is_refused(pool: PgPool) {
     }
 }
 
+/// A space's provider that fails on the query is an error in every reader that
+/// embeds, although the query's words match a claim and a workflow: a page of
+/// text matches labelled with the space would pass for the space's answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failing_provider_is_an_error_in_a_named_space(pool: PgPool) {
+    let c = seed(&pool).await;
+    let writer = common::build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let public = fixture::public_viewer(&pool).await;
+    stored_workflow(&writer, &public, "granite outcrop").await;
+    let server = bare_server(&pool).await.with_space_embedder(SpaceEmbedder {
+        service: Arc::new(Failing),
+        ..embedder_for(SPACE, 8)
+    });
+    let viewer = viewer_of(&pool, c.stranger).await;
+    let q = json!({"query": "granite outcrop", "min_truth": 0.0, "space": SPACE});
+    for (reader, answer) in [
+        ("recall", recall(&server, &viewer, params(q.clone())).await),
+        (
+            "recall_with_context",
+            recall_with_context(&server, &viewer, params(q)).await,
+        ),
+        (
+            "find_workflow",
+            find_workflow(
+                &server,
+                &viewer,
+                params(json!({"goal": "granite outcrop", "min_truth": 0.0, "space": SPACE})),
+            )
+            .await,
+        ),
+    ] {
+        let e = answer.expect_err(reader);
+        assert_eq!(e.code.0, -32603, "{reader}: {e:?}");
+    }
+}
+
 /// The thesis claim of `workflow`.
 async fn thesis_of(pool: &PgPool, workflow: Uuid) -> Uuid {
     sqlx::query_scalar(
@@ -674,6 +733,57 @@ async fn thesis_of(pool: &PgPool, workflow: Uuid) -> Uuid {
     .fetch_one(pool)
     .await
     .expect("the workflow's thesis claim")
+}
+
+/// A hierarchical search that fails in a named space is an error, even when
+/// flat workflows fill the page: without it the best match is missing and
+/// nothing says so. The default space keeps degrading.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_workflow_search_in_a_named_space_is_an_error(pool: PgPool) {
+    let c = seed(&pool).await;
+    let writer = common::build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let public = fixture::public_viewer(&pool).await;
+    let id = stored_workflow(&writer, &public, "temper steel blades").await;
+    let thesis = thesis_of(&pool, id).await;
+    store_in(&pool, c.space, thesis, &vector(8, 0.99, 5)).await;
+    // Flat workflows, less alike, that fill half the page and more.
+    for i in 0..3 {
+        let flat = fixture::seed_public_claim(&pool, c.member, &format!("flat plan {i}")).await;
+        sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = $1")
+            .bind(flat)
+            .execute(&pool)
+            .await
+            .expect("label");
+        store_in(&pool, c.space, flat, &vector(8, 0.1, 3)).await;
+    }
+    let server = space_server(&pool).await;
+    let viewer = viewer_of(&pool, c.stranger).await;
+    let q = json!({"goal": QUERY, "min_truth": 0.0, "limit": 4, "space": SPACE});
+    let healthy = json_of(
+        &find_workflow(&server, &viewer, params(q.clone()))
+            .await
+            .expect("healthy"),
+    );
+    assert_eq!(healthy[0]["workflow_id"], json!(id), "{healthy}");
+    assert_eq!(healthy.as_array().map(Vec::len), Some(4), "{healthy}");
+
+    // A vector of another dimension, which the row guard refuses, makes the
+    // thesis read fail and leaves the flat one working.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("triggers off");
+    sqlx::query("UPDATE claim_embeddings SET vector = '[1,0]'::vector WHERE claim_id = $1")
+        .bind(thesis)
+        .execute(&mut *tx)
+        .await
+        .expect("break the vector");
+    tx.commit().await.expect("commit");
+    let e = find_workflow(&server, &viewer, params(q))
+        .await
+        .expect_err("a failed search is not an empty one");
+    assert_eq!(e.code.0, -32603, "{e:?}");
 }
 
 /// Options that read theme centroids, goal vectors or the columns have no

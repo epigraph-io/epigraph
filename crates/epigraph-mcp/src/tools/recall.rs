@@ -105,11 +105,7 @@ pub async fn recall_with_context(
             .generate(&params.query)
             .await
             .map_err(|e| recall_fault("could not embed the query", e))?,
-        Some(space) => server
-            .space_embedder(space)?
-            .generate_query(&params.query)
-            .await
-            .map_err(|e| recall_fault("could not embed the query", e))?,
+        Some(space) => server.embed_in_space(space, &params.query).await?,
     };
     let pgvec = epigraph_db::pgvector_literal(&query_embedding);
 

@@ -3149,8 +3149,7 @@ impl WorkflowRepository {
     /// space a workflow is ranked by the vector of its thesis claim: the
     /// level-0 claim its `executes` edge names, whose text is the goal unless
     /// the plan was ingested with a thesis of its own. A workflow whose thesis
-    /// has no vector in `space` is not returned; the caller's text leg still
-    /// finds it.
+    /// has no vector in `space` is not returned.
     ///
     /// The thesis is reached from the workflow, so no vector index can serve
     /// this: it computes one distance per readable workflow, under the exact
