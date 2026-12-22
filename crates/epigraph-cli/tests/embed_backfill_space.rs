@@ -1,0 +1,256 @@
+//! `embed_backfill --space`: claims embedded into a LOCAL space with no call
+//! off this host, and no fallback to another provider (backlog a05fa2ba).
+//!
+//! These drive the real binary. Every run has a usable-looking
+//! `OPENAI_API_KEY`, and every proxy variable names a decoy listener that
+//! counts connections: a client that honours a proxy, or one that reaches for
+//! an external API, connects to it. The local model is a `wiremock` server
+//! speaking Text-Embeddings-Inference's `/info` and `/embed` on 127.0.0.1.
+
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use sqlx::PgPool;
+use uuid::Uuid;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+const SPACE: &str = "local-test-4";
+const MODEL: &str = "example/model";
+/// SHA-256 of `abc`, the weights file's content.
+const WEIGHTS_HASH: &str =
+    "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+/// Counts the connections made to it, and answers none.
+fn decoy_proxy() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind decoy");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for _connection in listener.incoming() {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    (url, hits)
+}
+
+struct World {
+    pool: PgPool,
+    server: MockServer,
+    weights: PathBuf,
+    proxy: String,
+    proxied: Arc<AtomicUsize>,
+    space: Uuid,
+}
+
+impl World {
+    /// A registered local space and a server for it that serves `served_model`.
+    async fn new(pool: &PgPool, served_model: &str) -> Self {
+        let space = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash) \
+             VALUES ($1, $2, 'local', $3, 4, $4)",
+        )
+        .bind(space)
+        .bind(SPACE)
+        .bind(MODEL)
+        .bind(WEIGHTS_HASH)
+        .execute(pool)
+        .await
+        .expect("register the local space");
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model_id": served_model, "max_client_batch_size": 8,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/embed"))
+            .respond_with(|r: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&r.body).expect("json");
+                let n = body["inputs"].as_array().expect("inputs").len();
+                ResponseTemplate::new(200).set_body_json(vec![[3.0, 4.0, 0.0, 0.0]; n])
+            })
+            .mount(&server)
+            .await;
+
+        let weights = std::env::temp_dir().join(format!("{space}.weights"));
+        std::fs::write(&weights, b"abc").expect("write weights");
+        let (proxy, proxied) = decoy_proxy();
+        Self {
+            pool: pool.clone(),
+            server,
+            weights,
+            proxy,
+            proxied,
+            space,
+        }
+    }
+
+    async fn run(&self, args: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_embed_backfill"));
+        cmd.env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env(
+                "DATABASE_URL",
+                viewer_fixture::database_url_for(&self.pool).await,
+            )
+            .env("RUST_LOG", "info")
+            .env("OPENAI_API_KEY", "test-key-never-used")
+            .env("EPIGRAPH_LOCAL_EMBEDDING_URL", self.server.uri())
+            .env("EPIGRAPH_LOCAL_EMBEDDING_WEIGHTS", &self.weights)
+            // From a worktree, `dotenvy` would load the repository's `.env`.
+            .current_dir(std::env::temp_dir())
+            .args(args);
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            cmd.env(name, &self.proxy)
+                .env(name.to_lowercase(), &self.proxy);
+        }
+        tokio::task::spawn_blocking(move || cmd.output())
+            .await
+            .expect("join")
+            .expect("run embed_backfill")
+    }
+
+    /// (claim, vector) of every row of the store.
+    async fn stored(&self) -> Vec<(Uuid, Uuid, String)> {
+        sqlx::query_as(
+            "SELECT claim_id, space_id, vector::text FROM claim_embeddings ORDER BY claim_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .expect("read claim_embeddings")
+    }
+
+    /// The run failed, wrote no vector anywhere, and tried no other provider.
+    async fn assert_refused(&self, out: &Output, why: &str) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(why), "expected {why:?} in: {stderr}");
+        assert_eq!(self.stored().await, []);
+        assert_eq!(self.openai_vectors().await, 0);
+        assert_eq!(self.proxied.load(Ordering::SeqCst), 0, "no other provider");
+    }
+
+    async fn openai_vectors(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM claims \
+              WHERE embedding IS NOT NULL OR embedding_3072 IS NOT NULL",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .expect("count column vectors")
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.weights);
+    }
+}
+
+async fn seed_claim(pool: &PgPool) -> Uuid {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(pool, "local-space").await;
+    viewer_fixture::seed_group_claim(pool, agent, group, "text that stays on this host").await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_is_embedded_into_the_local_space_with_no_external_call(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let claim = seed_claim(&pool).await;
+
+    let out = world.run(&["--space", SPACE]).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert_eq!(
+        world.stored().await,
+        [(claim, world.space, "[0.6,0.8,0,0]".to_string())],
+        "the served vector, unit length, in the local space only"
+    );
+    assert_eq!(world.openai_vectors().await, 0, "no column vector");
+    assert_eq!(
+        world.proxied.load(Ordering::SeqCst),
+        0,
+        "nothing tried to leave this host"
+    );
+
+    // The boot line names the provider and the space (tracing colours fields).
+    let log = format!("{stdout}{stderr}");
+    let boot: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("Embedding service: local model over loopback"))
+        .collect();
+    assert_eq!(boot.len(), 1, "{log}");
+    assert!(
+        boot[0].contains("local") && boot[0].contains(SPACE) && boot[0].contains(MODEL),
+        "{}",
+        boot[0]
+    );
+
+    // A second run has nothing left to do: only its connect probe is embedded.
+    let embeds = || async {
+        let requests = world.server.received_requests().await.expect("on");
+        requests.iter().filter(|r| r.url.path() == "/embed").count()
+    };
+    let before = embeds().await;
+    let again = world.run(&["--space", SPACE]).await;
+    assert!(again.status.success());
+    assert_eq!(embeds().await, before + 1);
+    assert_eq!(world.stored().await.len(), 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_local_model_that_does_not_match_the_space_writes_nothing_and_does_not_fall_back(
+    pool: PgPool,
+) {
+    let world = World::new(&pool, "example/other").await;
+    seed_claim(&pool).await;
+    let out = world.run(&["--space", SPACE]).await;
+    world.assert_refused(&out, "example/other").await;
+
+    std::fs::write(&world.weights, b"abd").expect("other weights");
+    let out = world.run(&["--space", SPACE]).await;
+    world.assert_refused(&out, "hashes to").await;
+
+    // Nothing listens on the discard port.
+    let out = world
+        .run(&[
+            "--space",
+            SPACE,
+            "--local-embedding-url",
+            "http://127.0.0.1:9",
+        ])
+        .await;
+    world
+        .assert_refused(&out, "local embedding provider for space")
+        .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unknown_an_external_and_a_retired_space_are_refused(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    seed_claim(&pool).await;
+    let out = world.run(&["--space", "no-such-space"]).await;
+    world.assert_refused(&out, "no embedding space named").await;
+    let out = world.run(&["--space", "openai-3-small-1536"]).await;
+    world.assert_refused(&out, "not to a local model").await;
+
+    sqlx::query("UPDATE embedding_spaces SET retired_at = now() WHERE id = $1")
+        .bind(world.space)
+        .execute(&pool)
+        .await
+        .expect("retire the space");
+    let out = world.run(&["--space", SPACE]).await;
+    world.assert_refused(&out, "is retired").await;
+}

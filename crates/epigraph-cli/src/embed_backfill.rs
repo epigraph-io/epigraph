@@ -1,4 +1,5 @@
-//! The `workflows.goal_embedding` leg of the `embed_backfill` CLI.
+//! The `workflows.goal_embedding` leg of the `embed_backfill` CLI, and its
+//! local-space mode ([`connect_local_space`], [`backfill_space`]).
 //!
 //! Every hierarchical-workflow write path (`ingest_workflow`,
 //! `improve_workflow_hierarchy`, `store_workflow`, and the HTTP ingest routes)
@@ -14,8 +15,9 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use epigraph_db::WorkflowRepository;
-use epigraph_embeddings::EmbeddingService;
+use anyhow::{bail, Context};
+use epigraph_db::{ClaimVectorRepository, EmbeddingSpace, WorkflowRepository};
+use epigraph_embeddings::{EmbeddingService, LocalSpace, LoopbackProvider, LoopbackSettings};
 
 /// Outcome of one run of the workflows leg.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,4 +69,81 @@ pub async fn backfill_workflow_goal_embeddings(
         }
     }
     summary
+}
+
+/// The provider of the local embedding space `space`, checked against it.
+///
+/// Refuses a space that is not `local` or is retired, and whatever
+/// [`LoopbackProvider::connect`] refuses. It never selects another provider.
+///
+/// # Errors
+/// As above.
+pub async fn connect_local_space(
+    space: &EmbeddingSpace,
+    settings: &LoopbackSettings,
+) -> anyhow::Result<LoopbackProvider> {
+    if space.retired_at.is_some() {
+        bail!("embedding space {} is retired", space.name);
+    }
+    let Some(weights_hash) = space
+        .weights_hash
+        .clone()
+        .filter(|_| space.provider == "local")
+    else {
+        bail!(
+            "embedding space {} belongs to provider {}, not to a local model",
+            space.name,
+            space.provider
+        );
+    };
+    let provider = LoopbackProvider::connect(
+        LocalSpace {
+            name: space.name.clone(),
+            model: space.model.clone(),
+            dimension: usize::try_from(space.dimension).context("space dimension")?,
+            weights_hash,
+        },
+        settings,
+    )
+    .await
+    .with_context(|| format!("local embedding provider for space {}", space.name))?;
+    tracing::info!(
+        provider = "local",
+        model = %space.model,
+        space = %space.name,
+        dim = space.dimension,
+        "Embedding service: local model over loopback"
+    );
+    Ok(provider)
+}
+
+/// Embed each `(id, content)` row with `provider` and store it in `space`.
+/// Returns `(written, failed)`; a claim that gained a vector meanwhile is
+/// neither. A failure is logged to stderr and never aborts the run.
+pub async fn backfill_space(
+    pool: &PgPool,
+    provider: &dyn EmbeddingService,
+    space: Uuid,
+    rows: Vec<(Uuid, String)>,
+) -> (usize, usize) {
+    let (mut written, mut failed) = (0, 0);
+    for (claim_id, content) in rows {
+        let vector = match provider.generate(&content).await {
+            Ok(v) => epigraph_db::pgvector_literal(&v),
+            Err(e) => {
+                failed += 1;
+                eprintln!("{claim_id}: embedding failed: {e}");
+                continue;
+            }
+        };
+        match ClaimVectorRepository::store_if_missing(pool, claim_id, space, &vector).await {
+            Ok(true) => written += 1,
+            Ok(false) => {}
+            Err(e) => {
+                failed += 1;
+                eprintln!("{claim_id}: store failed: {e}");
+            }
+        }
+    }
+    (written, failed)
 }

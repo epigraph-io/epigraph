@@ -1,8 +1,15 @@
 # Embedding spaces: a per-space vector store
 
-**Status:** Proposed design (backlog a5589fe9, 2026-12-05). Not implemented, and it binds no code
-until the operator signs it off. Nothing in this note matches the current schema; the "Today"
-section is the only part that does.
+**Status:** Option (a) is adopted (backlog a5589fe9) and partly built.
+
+- Built: the registry, the store and its guards (migration 420); the retirement and seal deletes;
+  the local provider and its per-space backfill, `embed_backfill --space` (backlog a05fa2ba, see
+  "Running a local space").
+- Not built: readers that name a space, online writes into a local space, the outbox `space_id`,
+  the per-space audits, and the copy of today's columns. Until readers name their space, vectors
+  in a local space are stored but searched by nothing.
+
+The "Today" section describes the columns every reader still uses.
 
 ## Why
 
@@ -60,11 +67,10 @@ The rules a new store has to keep:
 - **Audits** (CLAUDE.md, "Auditing the gap"): `live_missing`, `stale_present` and
   `sealed_with_embedding` read `claims.embedding` and `claims.embedding_3072` by name.
 
-Providers in `crates/epigraph-embeddings/src/providers/`: `openai.rs`, `jina.rs` and `mock.rs`. No
-local model exists yet. The MCP server still has its own OpenAI client (`McpEmbedder`,
-`crates/epigraph-mcp/src/embed.rs`), which backlog ef32cdeb replaces with a delegate to
-`EmbeddingService`. This design depends on that: a write path that bypasses `EmbeddingService`
-cannot be routed to a configured space.
+Providers in `crates/epigraph-embeddings/src/providers/`: `openai.rs`, `jina.rs`, `mock.rs` and
+`loopback.rs` (the local model). The MCP server's `McpEmbedder` (`crates/epigraph-mcp/src/embed.rs`)
+generates through `OpenAiProvider` and implements `EmbeddingService` (backlog ef32cdeb), so no
+write path bypasses that trait.
 
 ## The design
 
@@ -178,6 +184,35 @@ have no semantic neighbourhoods, and recall over them is noise.
   for it;
 - `stale_present(space)`: rows of `space` whose claim is not current;
 - `sealed_with_embedding(space)`: rows of `space` whose claim is sealed. Must be zero, as today.
+
+## Running a local space
+
+`LoopbackProvider` talks to a Text-Embeddings-Inference (TEI) server on this host. An in-process
+runtime (ONNX Runtime, candle) would have added native or large dependencies; the server adds none.
+
+1. Start the server on a loopback address, with the model stored on disk.
+2. Register the space on the maintenance login. `model` must equal the `model_id` the server
+   reports at `GET /info`, and `weights_hash` is the SHA-256 of the weights file it loaded:
+
+   ```sql
+   INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash)
+   VALUES (gen_random_uuid(), '<name>', 'local', '<model_id>', <dimension>, 'sha256:<hex>');
+   ```
+
+3. Fill it: `embed_backfill --space <name> --local-embedding-url http://127.0.0.1:<port>
+   --local-embedding-weights <path>`. `--dry-run` counts the claims without contacting the server.
+
+What the provider checks before it embeds anything: the endpoint is `http` on a loopback IP address
+(a hostname, `localhost` included, is refused); the weights file has the space's hash; the server
+reports the space's model; a probe vector has the space's dimension. It ignores proxy settings and
+follows no redirect. Any failure ends the run with nothing written; no other provider is tried.
+
+What it does not prove: that the server loaded the file that was hashed (it checks the name the
+server reports), that the tokenizer and pooling settings are the pinned ones, or that the server was
+not restarted with another model during a run. It pins one weights file, not a sharded set. It adds
+no query or passage prefix, so a model that needs one is not supported yet.
+
+A space has no vector index until a migration adds its partial HNSW index (see "The store").
 
 ## Migration path from today's columns
 
