@@ -124,8 +124,15 @@ fn context_to_response(row: epigraph_db::ContextRow) -> ContextResponse {
 /// `POST /api/v1/contexts`
 #[cfg(feature = "db")]
 pub async fn create_context(
-    // `claims:write`, checked before the body is parsed (backlog f00d75ab).
-    _scope: crate::middleware::bearer::RequireScopeWrite,
+    // `claims:admin`, checked before the body is parsed. A context modifier is
+    // stored instance-wide and is applied to every matching caller's evidence
+    // before its mass is stored (`routes/belief.rs`), so a `filter` with an
+    // empty `keep_indices` makes every submission's mass vacuous. Creating one
+    // is therefore an administrative act, not a `claims:write` one; a
+    // per-owner scoping that would let a plain writer create a context only
+    // over their own group's claims is the follow-up (it needs an owner column
+    // and row security on `contexts`).
+    _scope: crate::middleware::bearer::RequireScopeAdmin,
     State(state): State<AppState>,
     Json(request): Json<CreateContextRequest>,
 ) -> Result<(StatusCode, Json<ContextResponse>), ApiError> {
@@ -149,6 +156,39 @@ pub async fn create_context(
             field: "context_type".to_string(),
             reason: format!("Must be one of: {}", valid_types.join(", ")),
         });
+    }
+
+    // The modifier type names the transform applied to a mass function in
+    // `epigraph_ds::combination::apply_context_modifier`. Reject an unknown
+    // one here rather than let every evidence submission silently skip it.
+    let valid_modifiers = ["filter", "discount", "temporal_decay"];
+    if !valid_modifiers.contains(&request.modifier_type.as_str()) {
+        return Err(ApiError::ValidationError {
+            field: "modifier_type".to_string(),
+            reason: format!("Must be one of: {}", valid_modifiers.join(", ")),
+        });
+    }
+
+    // A `filter` whose `keep_indices` is absent or empty is reduced to a
+    // vacuous mass by `apply_context_modifier` (empty -> keep nothing), which
+    // would blank every submission the context matches. Require at least one
+    // retained hypothesis index so the modifier cannot erase belief wholesale.
+    if request.modifier_type == "filter" {
+        let keep_non_empty = request
+            .parameters
+            .as_ref()
+            .and_then(|p| p.get("keep_indices"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty());
+        if !keep_non_empty {
+            return Err(ApiError::ValidationError {
+                field: "parameters.keep_indices".to_string(),
+                reason: "A 'filter' context must keep at least one hypothesis \
+                         index; an empty or missing keep_indices would blank \
+                         every matching submission's mass"
+                    .to_string(),
+            });
+        }
     }
 
     let valid_from = request
