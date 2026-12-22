@@ -1566,8 +1566,8 @@ fn the_scan_root_resolves_and_is_not_empty() {
         "expected >80 .rs files under {SCAN_ROOT}; found {}",
         files.len()
     );
-    // A floor for a broken needle, not a count: >40 until deleting the legacy
-    // agent-framework routes took the tree from 42 files to 38
+    // A floor for a broken needle, not a count: >40 until deleting three
+    // legacy agent-framework route files took the tree from 41 files to 38
     // (backlog a9ef44ac). The exact-match test below still checks every key.
     let measured = measure();
     assert!(

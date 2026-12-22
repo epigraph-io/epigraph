@@ -155,7 +155,6 @@ pub mod sources;
 #[cfg(feature = "db")]
 pub mod stats;
 pub mod submit;
-#[cfg(feature = "db")]
 /// Person-facing keyless team groups and consented invitations (migration 263).
 #[cfg(feature = "db")]
 pub mod team_groups;
