@@ -15,6 +15,10 @@ each agent asserted, with what evidence, attested by which signer, and how
 those assertions combine into a defensible belief*. The rest of the
 epigraph-io stack is built on it.
 
+The kernel also keeps decision records: a question, its dossier of options, and
+the operator's ruling, stored as claims and edges. See
+[the Rulings Docket](docs/architecture/rulings-docket.md).
+
 
 Who signs: the MCP server signs the claims its submission tools write with
 its own key, and the HTTP API signs the claims `POST /api/v1/claims` writes
@@ -183,6 +187,7 @@ commit reached `main` through a merge, the PR is given as "via #N".
 
 - 2026-12-22 (backlog 6c4a5a5b): developers are pointed at the HTTP API and the
   MCP server, not at the Rust crates.
+- 2026-12-22 (backlog e5791910): named decision records as part of the kernel.
 
 - 2026-11-27 (backlog 953d5707): the opening no longer says each agent signs
   what it asserts. The server attests: MCP with its key, the HTTP claim

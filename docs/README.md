@@ -31,7 +31,8 @@ added here with a line saying what it is for.
   is built (noun-claims and verb-edges, edge provenance, memory features,
   the proposed per-space embedding store, crate layering, MIRA
   independence: the core never depends on MIRA, and plugin integration:
-  plugins reach kernel data over REST and MCP only).
+  plugins reach kernel data over REST and MCP only, and the Rulings Docket as
+  a kernel governance surface).
   A doc with a `**Status:**` line at its top says there whether it is
   canonical or informational; one without that line (the memory-features
   design) makes no claim to match the current code.

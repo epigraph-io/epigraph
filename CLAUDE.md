@@ -87,6 +87,14 @@ nothing but a versioned tenancy contract it checks at boot. No kernel change
 may be made conditional on a plugin's state. The rule, and what EpiScience
 still has to move, are in `docs/architecture/plugin-integration.md`.
 
+## Rulings Docket: a kernel governance surface
+
+Decision records (docket items, dossiers and rulings) are kernel scope: the
+`/api/v1/rulings` routes, the `docket_*` MCP tools and the
+`epigraph-service` module behind them stay in this repository, not in a
+plugin. What the surface is, and what keeps it small, is in
+`docs/architecture/rulings-docket.md`.
+
 ## Crate layering
 
 `epigraph-api`, `epigraph-mcp` and `epigraph-cli` are front ends; an operation
