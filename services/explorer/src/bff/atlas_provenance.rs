@@ -143,7 +143,7 @@ pub enum ProvenanceOut {
     },
 }
 
-fn name_of(raw: Option<&str>) -> Option<String> {
+pub(crate) fn name_of(raw: Option<&str>) -> Option<String> {
     raw.map(|n| one_line(n, LABEL_CHARS))
         .filter(|n| !n.is_empty())
 }
@@ -219,7 +219,9 @@ fn authors_out(list: &[PaperAuthor], left: &mut usize, links: &Links) -> (Vec<Au
 
 /// A document's clipped key, its DOI link (only when the key parses as a
 /// DOI) and its one-line title.
-fn key_and_title(d: &PaperAuthorship) -> (Option<String>, Option<String>, Option<String>) {
+pub(crate) fn key_and_title(
+    d: &PaperAuthorship,
+) -> (Option<String>, Option<String>, Option<String>) {
     let doi = d
         .paper
         .doi

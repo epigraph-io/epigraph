@@ -28,7 +28,7 @@ pub const MAX_REQUEST_BODY: usize = 64 * 1024;
 ///
 /// KEEP IN SYNC with the `.route(..)` / `.merge(..)` calls below and in
 /// `auth::routes`, `pages::{core,entities,graph,recalls,rulings,atlas}::routes` and
-/// `bff::{core,graph,atlas,atlas_nested,atlas_sources,atlas_timeline}::routes`. Adding a top-level route whose first
+/// `bff::{core,graph,atlas,atlas_nested,atlas_sources,atlas_timeline,atlas_lanes}::routes`. Adding a top-level route whose first
 /// segment is new means adding it here too.
 pub const RESERVED_BASE_PATH_SEGMENTS: &[&str] = &[
     "agent",
@@ -82,6 +82,7 @@ pub fn build_app_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(bff::atlas_nested::routes())
         .merge(bff::atlas_sources::routes())
         .merge(bff::atlas_timeline::routes())
+        .merge(bff::atlas_lanes::routes())
         .merge(extra);
 
     let base = state.config.base_path.clone();

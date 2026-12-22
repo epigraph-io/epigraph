@@ -308,6 +308,11 @@ impl Links {
         self.path("/bff/atlas/timeline")
     }
 
+    /// `/bff/atlas/timeline/sources` (the client adds `?ids=`).
+    pub fn bff_atlas_timeline_sources(&self) -> String {
+        self.path("/bff/atlas/timeline/sources")
+    }
+
     // ---- auth, health, static -------------------------------------------
 
     /// `/auth/login`, with `?return_to=` (a browser-visible local path).
