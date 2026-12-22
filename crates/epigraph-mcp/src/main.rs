@@ -1059,6 +1059,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // path gets below, so the embedder and the claim write stamp through one pool.
     let embedder =
         McpEmbedder::new(pool.clone(), cli.openai_api_key).with_scoped_pool(scoped.clone());
+    if embedder.embeddings_disabled() {
+        tracing::warn!("Embedding service: none (no OpenAI key); claims are stored unembedded");
+    } else {
+        tracing::info!(
+            provider = "openai",
+            space = epigraph_embeddings::config::OPENAI_SMALL_SPACE,
+            "Embedding service: OpenAI"
+        );
+    }
 
     // ── Federation gateway ──────────────────────────────────────────────
     // Parse EPIGRAPH_MCP_EXTENSIONS and mount each downstream extension MCP.
