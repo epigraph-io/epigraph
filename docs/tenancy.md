@@ -2606,6 +2606,7 @@ a future change to any of these tables can be checked against it.
 | `claims.content_tsv` | follows `content` — `GENERATED ALWAYS`, no code | yes, the same way |
 | `claims.embedding` | → `NULL` | via an enqueued `embedding_generation` job, which a registered handler drains — but only on an instance whose embedding provider owns this column; see the gaps below |
 | `claims.embedding_3072` | → `NULL` | **not restored** — see the gap below |
+| `claim_embeddings` (per-space vectors, migration 420) | rows **DELETED** | **no**; the next `embed_backfill --space` run fills a local space again |
 | `claims.labels` | → `ARRAY[]::text[]`; ciphertext to `claim_encryption.encrypted_labels` | yes |
 | `claims.properties` | → `'{}'::jsonb`; ciphertext to `claim_encryption.encrypted_properties` | yes |
 | `claim_versions.content` | → sentinel; ciphertext to `claim_version_encryption` | yes |

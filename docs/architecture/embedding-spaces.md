@@ -201,6 +201,10 @@ runtime (ONNX Runtime, candle) would have added native or large dependencies; th
 
 3. Fill it: `embed_backfill --space <name> --local-embedding-url http://127.0.0.1:<port>
    --local-embedding-weights <path>`. `--dry-run` counts the claims without contacting the server.
+   A claim retired or sealed during the run counts as skipped, not failed.
+
+Retiring or sealing a claim deletes its vectors. A claim made current again (`unmark_duplicate`, an
+unseal, a revived workflow step) has none until the next `--space` run.
 
 What the provider checks before it embeds anything: the endpoint is `http` on a loopback IP address
 (a hostname, `localhost` included, is refused); the weights file has the space's hash; the server
