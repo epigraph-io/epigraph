@@ -124,8 +124,16 @@ BEGIN
     END IF;
 END $$;
 
--- Blobs first, the order a registration takes them in.
-LOCK TABLE public.agent_prompt_blobs, public.agent_prompt_snapshots IN ACCESS EXCLUSIVE MODE;
+-- A registration takes this advisory lock, reads the snapshots, then inserts
+-- blobs. Taking the same lock first waits for one in flight while holding and
+-- queueing for no table; snapshots before blobs is its table order, and the
+-- readers'. A session that read the blobs in its own open transaction and
+-- THEN registers can still conflict: one side is aborted whole, and 459 can
+-- be run again.
+DO $$ BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('epigraph.operator_links'));
+END $$;
+LOCK TABLE public.agent_prompt_snapshots, public.agent_prompt_blobs IN ACCESS EXCLUSIVE MODE;
 
 -- ===================================================================
 -- THE COUNT GUARD (section 3)

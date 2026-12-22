@@ -13,6 +13,7 @@
 //! * the migration keeps every row and id, refuses any count but 14, and
 //!   tells a database that never registered an identity from one whose
 //!   snapshots are gone;
+//! * it and its undo wait for a registration in flight instead of deadlocking;
 //! * it refuses a body it was not written from, and its undo restores the
 //!   rows, the columns, the constraints and every body.
 
@@ -23,7 +24,7 @@ use std::collections::BTreeMap;
 
 use epigraph_db::{AgentIdentityRepository, IdentityRegistration, PromptBlobRead, PromptFile};
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -955,4 +956,80 @@ async fn migration_459_refuses_to_restate_a_body_it_was_not_written_from(pool: P
     assert_459_absent(&pool, "another body").await;
     sqlx::raw_sql(&def).execute(&pool).await.expect("restore");
     migrate_below(&pool, 460).await.expect("CONTROL: the body");
+}
+
+/// A registration in flight holds the operator-links advisory lock and has
+/// read the snapshots; it inserts its blobs next. The migration, and then the
+/// undo, started at that moment wait for it instead of deadlocking (40P01):
+/// its insert succeeds, it commits, and then they apply. They wait AT the
+/// advisory lock, holding and queueing for no table, so readers go on.
+#[sqlx::test(migrations = false)]
+async fn a_registration_in_flight_delays_the_migration_and_the_undo_and_is_not_broken(
+    pool: PgPool,
+) {
+    migrate_below(&pool, 459).await.expect("migrate below 459");
+    seed(&pool, APPROVED).await;
+    let url = fixture::database_url_for(&pool).await;
+    for (what, fill) in [("the migration", "ab"), ("the undo", "cd")] {
+        let mut registering = sqlx::PgConnection::connect(&url).await.expect("connect");
+        sqlx::raw_sql(
+            "BEGIN; SELECT pg_advisory_xact_lock(hashtext('epigraph.operator_links')); \
+             SELECT count(*) FROM agent_prompt_snapshots;",
+        )
+        .execute(&mut registering)
+        .await
+        .expect("the first half of a registration");
+        let schema_change = async {
+            if what == "the migration" {
+                migrate_below(&pool, 460).await
+            } else {
+                sqlx::raw_sql(UNDO)
+                    .execute(&pool)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        };
+        let registration = async {
+            let mut waiting = false;
+            for _ in 0..200 {
+                waiting = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d \
+                                       ON d.oid = l.database \
+                                     WHERE NOT l.granted AND l.locktype = 'advisory' \
+                                       AND d.datname = current_database())",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("pg_locks");
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(waiting, "{what} waits at the lock, before any table");
+            sqlx::query(
+                "INSERT INTO agent_prompt_blobs (blob_hash, codec, raw_size, content) \
+                 VALUES (decode(repeat($1, 32), 'hex'), 'zstd', 1, '\\x28b52ffd00'::bytea)",
+            )
+            .bind(fill)
+            .execute(&mut registering)
+            .await
+            .unwrap_or_else(|e| panic!("{what} broke the registration: {e}"));
+            sqlx::query("COMMIT")
+                .execute(&mut registering)
+                .await
+                .expect("the registration commits");
+        };
+        let (changed, ()) = tokio::join!(schema_change, registration);
+        changed.unwrap_or_else(|e| panic!("{what}: {e}"));
+        let blobs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agent_prompt_blobs WHERE blob_hash = decode(repeat($1, 32), 'hex')",
+        )
+        .bind(fill)
+        .fetch_one(&pool)
+        .await
+        .expect("blobs");
+        assert_eq!(blobs, 1, "{what} kept the registration's blob");
+    }
 }

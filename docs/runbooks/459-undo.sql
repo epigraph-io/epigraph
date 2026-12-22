@@ -60,7 +60,11 @@ BEGIN
     END IF;
 END $$;
 
-LOCK TABLE public.agent_prompt_blobs, public.agent_prompt_snapshots IN ACCESS EXCLUSIVE MODE;
+-- The registrations' advisory lock first, then the tables, as 459.
+DO $$ BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('epigraph.operator_links'));
+END $$;
+LOCK TABLE public.agent_prompt_snapshots, public.agent_prompt_blobs IN ACCESS EXCLUSIVE MODE;
 
 DO $$
 DECLARE
