@@ -16,7 +16,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use epigraph_cli::embed_backfill::{backfill_space, connect_local_space, SpaceBackfillSummary};
+use epigraph_cli::embed_backfill::{connect_local_space, embed_and_store, SpaceBackfillSummary};
 use epigraph_core::ClaimId;
 use epigraph_db::{ClaimRepository, ClaimVectorRepository, EmbeddingSpaceRepository};
 use epigraph_embeddings::LoopbackSettings;
@@ -144,6 +144,35 @@ impl World {
         assert_eq!(self.stored().await, []);
         assert_eq!(self.openai_vectors().await, 0);
         assert_eq!(self.proxied.load(Ordering::SeqCst), 0, "no other provider");
+    }
+
+    /// Every text the server was sent, in order.
+    async fn sent(&self) -> Vec<String> {
+        let requests = self.server.received_requests().await.expect("on");
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/embed")
+            .flat_map(|r| {
+                let body: serde_json::Value = serde_json::from_slice(&r.body).expect("json");
+                serde_json::from_value::<Vec<String>>(body["inputs"].clone()).expect("inputs")
+            })
+            .collect()
+    }
+
+    /// Refuse, with 413, each `/embed` request whose text starts with `prefix`.
+    async fn refuse_texts(&self, prefix: &'static str) {
+        Mock::given(method("POST"))
+            .and(path("/embed"))
+            .and(move |r: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&r.body).expect("json");
+                body["inputs"][0]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with(prefix))
+            })
+            .respond_with(ResponseTemplate::new(413))
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
     }
 
     async fn openai_vectors(&self) -> i64 {
@@ -355,15 +384,7 @@ async fn text_outside_the_embeddable_population_is_never_sent(pool: PgPool) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
 
-    let requests = world.server.received_requests().await.expect("on");
-    let sent: Vec<String> = requests
-        .iter()
-        .filter(|r| r.url.path() == "/embed")
-        .flat_map(|r| {
-            let body: serde_json::Value = serde_json::from_slice(&r.body).expect("json");
-            serde_json::from_value::<Vec<String>>(body["inputs"].clone()).expect("inputs")
-        })
-        .collect();
+    let sent = world.sent().await;
     // The connect probe, then the one claim that is owed a vector.
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert_eq!(sent[1], "owed", "{sent:?}");
@@ -383,7 +404,7 @@ async fn a_claim_retired_or_sealed_after_the_selection_is_skipped(pool: PgPool) 
     let sealed = seed("sealed").await;
 
     let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
-    let rows = ClaimVectorRepository::find_claims_missing(&pool, &viewer, world.space, 10)
+    let rows = ClaimVectorRepository::find_claims_missing(&pool, &viewer, world.space, None, 10)
         .await
         .expect("select");
     assert_eq!(rows.len(), 3);
@@ -401,7 +422,10 @@ async fn a_claim_retired_or_sealed_after_the_selection_is_skipped(pool: PgPool) 
     let provider = connect_local_space(&space, &settings)
         .await
         .expect("connect");
-    let done = backfill_space(&pool, &provider, world.space, rows.clone()).await;
+    let mut done = SpaceBackfillSummary::default();
+    for claim in &rows {
+        embed_and_store(&pool, &provider, world.space, claim, &mut done).await;
+    }
     assert_eq!(
         done,
         SpaceBackfillSummary {
@@ -418,7 +442,80 @@ async fn a_claim_retired_or_sealed_after_the_selection_is_skipped(pool: PgPool) 
         .await
         .expect("read space")
         .expect("seeded by migration 420");
-    let kept_only = rows.into_iter().filter(|(id, _)| *id == kept).collect();
-    let done = backfill_space(&pool, &provider, other.id, kept_only).await;
+    let claim = rows.iter().find(|c| c.id == kept).expect("selected");
+    let mut done = SpaceBackfillSummary::default();
+    embed_and_store(&pool, &provider, other.id, claim, &mut done).await;
     assert_eq!((done.written, done.skipped, done.failed), (0, 0, 1));
+}
+
+/// Claims that fail every time do not hold up the claims behind them, however
+/// small the limit, and each is named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_that_always_fail_do_not_block_the_ones_behind_them(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    world.refuse_texts("bad").await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-queue").await;
+    let seed = |text: &'static str| viewer_fixture::seed_group_claim(&pool, agent, group, text);
+    // One creation time for the three, so paging must break the tie by id.
+    let mut bad = Vec::new();
+    for text in ["bad 1", "bad 2", "bad 3"] {
+        let claim = seed(text).await;
+        set(&pool, claim, "created_at = '2020-01-01T00:00:00Z'").await;
+        bad.push(claim);
+    }
+    let first = seed("good 1").await;
+    set(&pool, first, "created_at = '2020-01-02T00:00:00Z'").await;
+    let second = seed("good 2").await;
+
+    for stored in [vec![first], vec![first, second]] {
+        let out = world.run(&["--space", SPACE, "--limit", "1"]).await;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("1 claims embedded in space local-test-4, 0 skipped, 3 failed"),
+            "{stdout}"
+        );
+        for claim in &bad {
+            assert!(stderr.contains(&claim.to_string()), "{claim}: {stderr}");
+        }
+        let mut now: Vec<Uuid> = world.stored().await.into_iter().map(|r| r.0).collect();
+        let mut want = stored;
+        now.sort();
+        want.sort();
+        assert_eq!(now, want);
+    }
+}
+
+/// A server that stops answering ends the run after one page, instead of
+/// failing every claim there is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_ends_when_the_server_stops_answering(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-down").await;
+    for text in ["one", "two", "three"] {
+        viewer_fixture::seed_group_claim(&pool, agent, group, text).await;
+    }
+    // Answers the connect probe, then nothing else.
+    Mock::given(method("POST"))
+        .and(path("/embed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json([[3.0, 4.0, 0.0, 0.0]]))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&world.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/embed"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(2)
+        .mount(&world.server)
+        .await;
+
+    let out = world.run(&["--space", SPACE, "--limit", "1"]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("no longer answers"), "{stderr}");
+    let sent = world.sent().await;
+    assert_eq!(sent.len(), 3, "probe, one claim, probe: {sent:?}");
+    assert_eq!(world.stored().await, []);
 }

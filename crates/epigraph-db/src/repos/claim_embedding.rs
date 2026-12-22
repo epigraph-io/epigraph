@@ -76,12 +76,20 @@ pub(crate) const LOCK_CLAIM_TO_RETIRE: &str = "\
      the row is not returned to a caller.\n\
      SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE";
 
+/// A claim that is owed a vector in some space.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct MissingClaim {
+    pub id: Uuid,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Writes and maintenance reads of `claim_embeddings`.
 pub struct ClaimVectorRepository;
 
 impl ClaimVectorRepository {
-    /// Current, embeddable claims with no vector in `space`, oldest first, as
-    /// (id, content): the per-space form of
+    /// Current, embeddable claims with no vector in `space`, oldest first and
+    /// only those after the claim `after` in that order: the per-space form of
     /// [`ClaimRepository::find_claims_needing_embeddings`](super::claim::ClaimRepository::find_claims_needing_embeddings),
     /// over the same population.
     ///
@@ -92,8 +100,9 @@ impl ClaimVectorRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         space: Uuid,
+        after: Option<&MissingClaim>,
         limit: i64,
-    ) -> Result<Vec<(Uuid, String)>, DbError> {
+    ) -> Result<Vec<MissingClaim>, DbError> {
         debug_assert!(
             viewer.is_bypass(),
             "find_claims_missing is a maintenance enumerator; a Scoped viewer here would \
@@ -103,16 +112,19 @@ impl ClaimVectorRepository {
             "-- VISIBILITY-EXEMPT: the per-space embedding backfill must see every\n\
              -- unembedded row, as `find_claims_needing_embeddings` does. It runs under\n\
              -- SystemReason::EmbeddingBackfill on a maintenance connection.\n\
-             SELECT id, content FROM claims \
+             SELECT id, content, created_at FROM claims \
               WHERE NOT EXISTS (SELECT 1 FROM claim_embeddings v \
                                  WHERE v.claim_id = claims.id AND v.space_id = $1) \
                 AND {EMBEDDABLE_POPULATION} \
                 AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
-              ORDER BY created_at \
+                AND ($3::timestamptz IS NULL OR (created_at, id) > ($3, $4::uuid)) \
+              ORDER BY created_at, id \
               LIMIT $2"
         ))
         .bind(space)
         .bind(limit)
+        .bind(after.map(|c| c.created_at))
+        .bind(after.map(|c| c.id))
         .fetch_all(executor)
         .await?)
     }

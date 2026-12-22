@@ -16,7 +16,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use anyhow::{bail, Context};
-use epigraph_db::{ClaimVectorRepository, RegisteredSpace, WorkflowRepository};
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ClaimVectorRepository, MissingClaim, RegisteredSpace, WorkflowRepository};
 use epigraph_embeddings::{EmbeddingService, LocalSpace, LoopbackProvider, LoopbackSettings};
 
 /// Outcome of one run of the workflows leg.
@@ -117,41 +118,85 @@ pub async fn connect_local_space(
     Ok(provider)
 }
 
-/// Outcome of [`backfill_space`]. The three add up to the rows given.
+/// Outcome of [`backfill_space`] over the claims it tried.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpaceBackfillSummary {
     pub written: usize,
     /// Claims retired, sealed or given a vector since they were selected.
     pub skipped: usize,
+    /// Each one is named on stderr.
     pub failed: usize,
 }
 
-/// Embed each `(id, content)` row with `provider` and store it in `space`.
-/// A failure is logged to stderr and never aborts the run.
+/// Embed the claims owed a vector in `space` with `provider`, oldest first,
+/// until `limit` are stored or none is left.
+///
+/// A claim that fails or is skipped does not count towards `limit`: the run goes
+/// on to the claims after it, so a claim that fails every time cannot hold up
+/// the ones behind it. When a whole page fails, the run asks whether the
+/// provider still answers and stops if it does not.
+///
+/// # Errors
+/// When a page of claims cannot be read.
 pub async fn backfill_space(
+    pool: &PgPool,
+    viewer: &Viewer,
+    provider: &dyn EmbeddingService,
+    space: Uuid,
+    limit: i64,
+) -> anyhow::Result<SpaceBackfillSummary> {
+    let mut summary = SpaceBackfillSummary::default();
+    let wanted = usize::try_from(limit).context("--limit must not be negative")?;
+    let mut last: Option<MissingClaim> = None;
+    while summary.written < wanted {
+        let page =
+            ClaimVectorRepository::find_claims_missing(pool, viewer, space, last.as_ref(), limit)
+                .await
+                .context("find claims missing from the space")?;
+        if page.is_empty() {
+            break;
+        }
+        let before = summary;
+        for claim in &page {
+            if summary.written == wanted {
+                break;
+            }
+            embed_and_store(pool, provider, space, claim, &mut summary).await;
+        }
+        if summary.written == before.written && summary.failed > before.failed {
+            if let Err(e) = provider.health_check().await {
+                eprintln!("stopped: the embedding provider no longer answers: {e}");
+                break;
+            }
+        }
+        last = page.into_iter().last();
+    }
+    Ok(summary)
+}
+
+/// Embed one claim, store its vector in `space` and count the outcome in
+/// `summary`. A failure is logged to stderr with the claim's id.
+pub async fn embed_and_store(
     pool: &PgPool,
     provider: &dyn EmbeddingService,
     space: Uuid,
-    rows: Vec<(Uuid, String)>,
-) -> SpaceBackfillSummary {
-    let mut summary = SpaceBackfillSummary::default();
-    for (claim_id, content) in rows {
-        let vector = match provider.generate(&content).await {
-            Ok(v) => epigraph_db::pgvector_literal(&v),
-            Err(e) => {
-                summary.failed += 1;
-                eprintln!("{claim_id}: embedding failed: {e}");
-                continue;
-            }
-        };
-        match ClaimVectorRepository::store_if_missing(pool, claim_id, space, &vector).await {
-            Ok(true) => summary.written += 1,
-            Ok(false) => summary.skipped += 1,
-            Err(e) => {
-                summary.failed += 1;
-                eprintln!("{claim_id}: store failed: {e}");
-            }
+    claim: &MissingClaim,
+    summary: &mut SpaceBackfillSummary,
+) {
+    let vector = match provider.generate(&claim.content).await {
+        Ok(v) => epigraph_db::pgvector_literal(&v),
+        Err(e) => {
+            summary.failed += 1;
+            eprintln!("{}: embedding failed: {e}", claim.id);
+            return;
+        }
+    };
+    match ClaimVectorRepository::store_if_missing(pool, claim.id, space, &vector).await {
+        Ok(true) => summary.written += 1,
+        Ok(false) => summary.skipped += 1,
+        Err(e) => {
+            summary.failed += 1;
+            eprintln!("{}: store failed: {e}", claim.id);
         }
     }
-    summary
 }

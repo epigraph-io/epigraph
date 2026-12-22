@@ -41,7 +41,9 @@ struct Cli {
     database_url: String,
 
     /// Maximum rows to process this run, applied to each leg (claims,
-    /// workflows) independently. Keep this modest on small VMs.
+    /// workflows) independently. Keep this modest on small VMs. With --space
+    /// it is the number of vectors stored: a claim that fails or is skipped
+    /// does not count, and the run goes on to the claims after it.
     #[arg(long, default_value_t = 500)]
     limit: i64,
 
@@ -195,10 +197,11 @@ async fn run_space(
         .await
         .context("read the embedding space")?
         .ok_or_else(|| anyhow!("no embedding space named {name:?} is registered"))?;
-    let claims = ClaimVectorRepository::find_claims_missing(pool, viewer, space.id, cli.limit)
-        .await
-        .context("find claims missing from the space")?;
     if cli.dry_run {
+        let claims =
+            ClaimVectorRepository::find_claims_missing(pool, viewer, space.id, None, cli.limit)
+                .await
+                .context("find claims missing from the space")?;
         println!(
             "embed_backfill: {} claims need embeddings in space {name}",
             claims.len()
@@ -218,7 +221,7 @@ async fn run_space(
             .context("--space needs --local-embedding-weights")?,
     };
     let provider = connect_local_space(&space, &settings).await?;
-    let done = backfill_space(pool, &provider, space.id, claims).await;
+    let done = backfill_space(pool, viewer, &provider, space.id, cli.limit).await?;
     println!(
         "embed_backfill: {} claims embedded in space {name}, {} skipped, {} failed",
         done.written, done.skipped, done.failed
