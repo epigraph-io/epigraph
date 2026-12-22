@@ -371,7 +371,12 @@ fn narrow_outcomes_or_refusal(
         let state_only = refused.iter().all(|(_, o, ..)| {
             matches!(
                 o.as_str(),
-                "refused_not_narrowable" | "refused_sealed" | "refused_no_home"
+                "refused_not_narrowable"
+                    | "refused_sealed"
+                    | "refused_sealed_version"
+                    | "refused_sealed_evidence"
+                    | "refused_sealed_edge"
+                    | "refused_no_home"
             )
         });
         let detail = refused
@@ -1260,6 +1265,26 @@ mod tests {
                 message,
             }) => assert!(message.contains("live writer or admin"), "{message}"),
             other => panic!("expected an authority refusal, got {other:?}"),
+        }
+    }
+
+    /// Every sealed row a narrowing is refused for is the claim's state (a
+    /// conflict), as it is for the widening acts.
+    #[test]
+    fn a_narrowing_held_by_a_sealed_row_is_a_state_refusal() {
+        for o in [
+            "refused_sealed",
+            "refused_sealed_version",
+            "refused_sealed_evidence",
+            "refused_sealed_edge",
+        ] {
+            match narrow_outcomes_or_refusal(vec![(g(1), o.to_string(), None, None)]) {
+                Err(DbError::Refused {
+                    kind: RefusalKind::State,
+                    message,
+                }) => assert!(message.contains("sealed"), "{o}: {message}"),
+                other => panic!("{o}: expected a state refusal, got {other:?}"),
+            }
         }
     }
 

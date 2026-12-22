@@ -7415,6 +7415,7 @@ the commit that closes it. No block is open.
   `refused_not_narrowable` for a claim already in the caller's own personal group; and it takes
   back the caller's own share or publicize of a claim someone else wrote (ruling R12), inside the
   undo window, until a later act of that kind replaces it and unless the claim was built on since.
+  It refuses the sealed rows share refuses (`refused_sealed*`).
   No row is rewritten; the audit rows keep `migration` 354. Pinned by
   `epigraph-db/tests/visibility_acts_person_gate_455.rs`. Undo: `docs/runbooks/455-undo.sql`
   (re-states the three predecessors; guarded; run it before 430-undo, 413-undo and 396-undo).

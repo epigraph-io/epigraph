@@ -46,6 +46,8 @@
 --      (`refused_rejected`), an unreviewed one by publicize only
 --      (`refused_not_committed`): a team may be its reviewer. The evidence is
 --      locked with the claims, so a seal in flight is waited for and seen.
+--      `narrow_claims` refuses the same sealed rows, by the same names: a
+--      seal's key epoch belongs to the group the row was sealed for.
 --   3. WHOSE HOME: while the caller's home group is another person's (an
 --      operator link they still carry), they share from it only what they
 --      wrote (`refused_not_author`); and `narrow_claims` to `private`
@@ -660,8 +662,9 @@ END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_publicize_claims(uuid[], text) FROM PUBLIC;
 
 -- ===================================================================
--- 4. NARROW: 396's body; deltas = the own-personal-group arm (section 3) and
---    the undo of the caller's own act (section 5)
+-- 4. NARROW: 396's body; deltas = the sealed rows (section 2), the
+--    own-personal-group arm (section 3) and the undo of the caller's own act
+--    (section 5)
 -- ===================================================================
 
 CREATE OR REPLACE FUNCTION public.epigraph_narrow_claims(
@@ -815,8 +818,10 @@ BEGIN
                         SELECT 1 FROM public.epigraph_live_memberships(v_principal) m
                          WHERE m.group_id = c0.own)
                    THEN 'refused_not_member'
-                 WHEN EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = c0.id)
-                   THEN 'refused_sealed'
+                 -- 455 section 2: what is sealed for the group stays with it.
+                 -- (A proposal's state holds no narrowing.)
+                 WHEN public.epigraph_visibility_act_block(c0.id, false) LIKE 'refused_sealed%'
+                   THEN public.epigraph_visibility_act_block(c0.id, false)
                  ELSE 'candidate'
                END AS o
           FROM act c0

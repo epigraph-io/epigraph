@@ -614,6 +614,8 @@ The roles:
   * **Dependent rows** narrow with the claim through 070 arm (d); the edges on the claims'
     evidence are re-met by the act (declared edges by 284's rule; an edge off its meet keeps
     the intersection of its tuple and the new meet). Nothing is refolded.
+  * **Sealed rows hold it** (455) as they hold a share: a sealed claim, saved version, unpinned
+    evidence or edge refuses the narrowing by the same name (`refused_sealed*`, section 4.4).
   * **What "narrowing" guarantees per direction.** `to: group` (public → the owning group) is a
     pure narrowing: the group's readers are a subset of the public audience, so no row is
     widened and a value folded for the wider audience leaks nothing to the narrower one.
