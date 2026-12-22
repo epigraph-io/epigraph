@@ -549,10 +549,9 @@ decision or conversion before the operator drops `claims_privacy`,
    - `evolve_step`: 42501 on A. Its population was step claims authored by
      `workflow-ingest-system`; since workflow writes moved to the caller, new
      steps are authored by their caller, and `evolve_step` writes as its caller
-     under the lineage authority gate (submitter, its operator, an agent acting
-     for the submitter or for the submitter's operator through a live operator
-     link, a writer of the
-     workflow's owner group, or the audited admin path).
+     under the lineage authority gate (a live writer of the workflow's owner
+     group, or the audited admin path; since ownership P1 the recorded
+     submitter admits nobody).
    - `refresh_workflow_promotion`'s `merge_properties`: same population, same H3
      question. Its A behaviour is measured: on a member's own group-private
      variant the tool fails at this write with the opaque -32603 and writes
@@ -618,6 +617,10 @@ decision or conversion before the operator drops `claims_privacy`,
    policies admit it; on A the stamped write now refuses it (403). The authority
    decision is #374 / H3.
 8. **H3, hierarchical workflows: PARTLY closed by batch H-b, forward-only.**
+   SUPERSEDED by ownership P1: the workflow's OWNER GROUP controls it on every
+   transport (a live writer edits it and publishes the next generation, a live
+   admin retires it, plus the audited admin path over HTTP), and the recorded
+   submitter admits nobody. What batch H-b did, as measured then:
    `add_step` / `delete_step` (MCP and HTTP) and every NEW GENERATION check the
    caller against the workflow's recorded submitter (the submitter, its
    operator, or the audited admin arm; over HTTP only, stdio unchanged). A new
