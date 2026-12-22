@@ -6281,7 +6281,7 @@ the commit that closes it. No block is open.
   can, by raw SQL in that transaction, write the act edge from any agent; a recorded,
   definer-written borrow actor is the follow-up that replaces (e) (5fb527c4 stays open; 432
   binds (e)'s source to the predecessor's recorded retirer and sends every act edge to (e), and
-  the borrow setting it trusts is still open). Arm (d)'s header gives the successor exclusion's
+  440 replaces the borrow setting it trusted with 439's record). Arm (d)'s header gives the successor exclusion's
   reason as "since 185 its author is INHERITED"; since ownership P3 (backlog 3d02368f, no
   migration) the supersede act credits a successor to its writer, so that reason holds only for
   pre-P3 successors, and the exclusion is kept because the act edge (arm (e); before 432 also arm
@@ -7260,8 +7260,9 @@ the commit that closes it. No block is open.
   supersession's act edge: besides 391's conditions, the predecessor's
   typed retirement record must have been written in THIS transaction (`p.retired_at = now()`)
   and name the edge's source as its retirer (`p.retired_by = NEW.source_id`). 398's guard stamps
-  both on an application session from the borrow's caller (`epigraph.borrow_actor_id`, set by
-  `epigraph_db::stamp_borrow_actor`) or else the principal, and the supersede act writes the
+  both on an application session from the borrow's caller (since 440 the one 439's record names;
+  before it, the transaction-local setting 389 introduced) or else the principal, and the
+  supersede act writes the
   record (`retired_kind = 'revision'`) in its retiring statement, so every application act path
   (the caller's own stamp, and the MCP `claims:admin` borrow, which names its caller) writes its
   act edge from the recorded retirer. What it guarantees: on an application session a supersede
@@ -7278,8 +7279,8 @@ the commit that closes it. No block is open.
   as the retirer, is never bound to it by 389 (the successor is inserted as itself, and the agent
   needs no membership), and then writes the act edge from it, which arm (e) admits. So an
   application-DSN holder can still credit an arbitrary agent with a supersession; closing that
-  needs 398's `retired_by` and arm (e) to read a definer-recorded borrow actor, which is later
-  work. A later re-body of this function gates on 432's `prosrc` md5
+  needs 398's `retired_by` and arm (e) to read a definer-recorded borrow actor, which is what
+  440 does. A later re-body of this function gates on 432's `prosrc` md5
   `411aa3196f72ea6ba991de0db94ea8c2`.
   Existing rows are untouched; to measure act edges written before 432 that it would have
   refused: `SELECT count(*) FROM edges e JOIN claims s ON s.id = e.target_id JOIN claims p ON

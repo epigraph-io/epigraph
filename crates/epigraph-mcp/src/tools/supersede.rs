@@ -33,7 +33,8 @@ pub async fn supersede_claim(
     // principal that transaction is stamped as; `caller` is the agent that
     // called, which the cascade's audit row names (the same agent unless a
     // `claims:admin` caller borrowed this server's stamp, in which case the
-    // operator binding is still checked on the caller: migration 389).
+    // operator binding is still checked on the caller, whom the borrow's
+    // record names: migrations 439 and 440).
     // The act's edges are attested at INSERT with the server's key (backlog
     // `dae795f8`), resolved before the act's transaction opens.
     let edge_key = server.edge_signing_key().await?;
