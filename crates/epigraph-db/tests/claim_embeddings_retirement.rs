@@ -213,6 +213,128 @@ async fn the_application_role_retires_an_embedded_claim_of_its_own_group_only(po
     assert_eq!(state(&pool, claim).await, (false, 0));
 }
 
+/// Every other act as the application role, stamped as a group member: row
+/// security hides none of the vectors from the delete.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_other_path_retires_an_embedded_claim_as_the_application_role(pool: PgPool) {
+    viewer_fixture::grant_app_privileges(&pool, "epigraph_app").await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "emb-app-all").await;
+    let kept = embedded_claim(&pool, agent, group, "the kept claim").await;
+    let mut failures = Vec::new();
+    for case in [
+        "supersede",
+        "evolve_step",
+        "deprecate_claim_if_current",
+        "retire_for_workflow_deprecation",
+        "mark_duplicate",
+        "consolidate merge",
+        "retract",
+    ] {
+        let claim = embedded_claim(&pool, agent, group, &format!("retired by {case}")).await;
+        let other = embedded_claim(&pool, agent, group, &format!("other of {case}")).await;
+        let result: Result<(), String> =
+            viewer_fixture::as_role(&pool, "epigraph_app", move |mut conn| async move {
+                use sqlx::Executor;
+                conn.execute("BEGIN").await.expect("begin");
+                sqlx::query(
+                    "SELECT set_config('epigraph.principal_id', $1, true), \
+                            set_config('epigraph.group_ids', $2, true), \
+                            set_config('epigraph.writable_group_ids', $2, true)",
+                )
+                .bind(agent.to_string())
+                .bind(group.to_string())
+                .execute(&mut *conn)
+                .await
+                .expect("stamp");
+                let id = ClaimId::from_uuid(claim);
+                let into = ClaimId::from_uuid(kept);
+                let text = format!("successor of {case}");
+                let act = match case {
+                    "supersede" => ClaimRepository::supersede_act_conn(
+                        &mut conn,
+                        None,
+                        id,
+                        &text,
+                        TruthValue::new(0.6).expect("truth"),
+                        "test",
+                        SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
+                    )
+                    .await
+                    .map(drop),
+                    "evolve_step" => ClaimRepository::evolve_step_conn(
+                        &mut conn,
+                        None,
+                        id,
+                        &text,
+                        "supersedes",
+                        None,
+                        2,
+                        agent,
+                    )
+                    .await
+                    .map(drop),
+                    "deprecate_claim_if_current" => {
+                        ClaimRepository::deprecate_claim_if_current(&mut *conn, id)
+                            .await
+                            .map(drop)
+                    }
+                    "retire_for_workflow_deprecation" => {
+                        ClaimRepository::retire_for_workflow_deprecation(&mut *conn, id)
+                            .await
+                            .map(drop)
+                    }
+                    "mark_duplicate" => {
+                        ClaimRepository::mark_duplicate_act_conn(&mut conn, id, into).await
+                    }
+                    "consolidate merge" => ClaimRepository::consolidate_act_conn(
+                        &mut conn,
+                        None,
+                        &[claim, other],
+                        &text,
+                        0.6,
+                        ConsolidateMode::Merge,
+                        "test",
+                        agent,
+                    )
+                    .await
+                    .map(drop),
+                    "retract" => ClaimRepository::retract_act_conn(
+                        &mut conn,
+                        None,
+                        id,
+                        into,
+                        "retract_claim",
+                        "test",
+                    )
+                    .await
+                    .map(drop),
+                    other => unreachable!("{other}"),
+                };
+                let result = match act {
+                    Ok(()) => conn
+                        .execute("COMMIT")
+                        .await
+                        .map(drop)
+                        .map_err(|e| format!("commit: {e}")),
+                    Err(e) => {
+                        conn.execute("ROLLBACK").await.expect("rollback");
+                        Err(format!("act: {e}"))
+                    }
+                };
+                (conn, result)
+            })
+            .await;
+        let after = state(&pool, claim).await;
+        if result.is_err() || after != (false, 0) {
+            failures.push(format!(
+                "{case}: {result:?}, (is_current, vectors) = {after:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!(state(&pool, kept).await, (true, 2), "the kept claim");
+}
+
 /// Returns once a session of this database waits for a lock.
 async fn until_a_session_waits(pool: &PgPool) {
     for _ in 0..500 {
