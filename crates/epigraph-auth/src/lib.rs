@@ -264,8 +264,10 @@ pub fn without_elevated_only_scope(mut scopes: Vec<String>) -> Vec<String> {
 /// Deliberately in no canonical role, no registration set, not in
 /// [`ADMIN_ONLY_SCOPES`] (the armed admin-scope switch would hide it from the
 /// resolver, which never elevates) and not in [`DELEGATED_SCOPE_CEILING`] (a
-/// delegated run token never reads another agent's standing). It is granted to
-/// a service client at approval, on the maintenance DSN. Not exposed over MCP.
+/// delegated run token never reads another agent's standing). Only an operator
+/// hands it out, on the maintenance DSN: at approval (`epigraph-operator
+/// approve-client`), or on an active service or human client
+/// (`grant-authority-scope`). Not exposed over MCP.
 pub const GROUPS_AUTHORITY_SCOPE: &str = "groups:authority";
 
 /// The admin-only scopes (`epigraph_core::canonical_scopes::ADMIN_ONLY_SCOPES`,

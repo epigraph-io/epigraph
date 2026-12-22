@@ -17,7 +17,8 @@
 //!   `revoke-client`, `allow-author-binding-client`,
 //!   `revoke-author-binding-client`, `register-team-authority-reader`,
 //!   `revoke-team-authority-reader`, `grant-client-scope`,
-//!   `revoke-client-scope`, `list-dcr-clients`, `sweep-dcr-clients`,
+//!   `revoke-client-scope`, `grant-authority-scope`,
+//!   `revoke-authority-scope`, `list-dcr-clients`, `sweep-dcr-clients`,
 //!   `reprovision-write-scopes`;
 //! * custody, ownership and restriction: `custodial-supersede`,
 //!   `reown-claims`, `reown-linked`, `restrict-claims`, `regroup-claims`,
@@ -183,6 +184,10 @@
 //!         --truth <0..1> --assignment <uuid> --actor <uuid> --reason TEXT [--allow-owned] \
 //!         [--act <uuid>] [--apply]
 //!     epigraph-operator revoke-client-scope <client-id> <scope> (--dry-run | --apply) [--reason TEXT]
+//!     epigraph-operator grant-authority-scope --client <uuid> --scope groups:authority \
+//!         --reason TEXT [--apply]
+//!     epigraph-operator revoke-authority-scope --client <uuid> --scope groups:authority \
+//!         --reason TEXT [--apply]
 //!     epigraph-operator passkey-enroll --person <uuid> --reason TEXT [--label TEXT] \
 //!         [--act <uuid>] [--apply]
 //!     epigraph-operator list-passkeys [--person <uuid>] [--include-revoked]
@@ -276,11 +281,11 @@
 use clap::{Parser, Subcommand};
 use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
-    self, admin_scopes, approve_client, arm, backfill_markers, bind, binding_client,
-    clear_belief_cache, client_scope, client_status, confirmations, custodian, dcr_sweep,
-    default_group, delete_frames, elevation, evidence_edges, factor_audit, frame_belief_profile,
-    group_role, hallucination_screen, hash_agent_duplicates, hide, human, legacy,
-    legacy_dedup_residue, link, merge_papers, paper_correct, passkey, privatization,
+    self, admin_scopes, approve_client, arm, authority_scope, backfill_markers, bind,
+    binding_client, clear_belief_cache, client_scope, client_status, confirmations, custodian,
+    dcr_sweep, default_group, delete_frames, elevation, evidence_edges, factor_audit,
+    frame_belief_profile, group_role, hallucination_screen, hash_agent_duplicates, hide, human,
+    legacy, legacy_dedup_residue, link, merge_papers, paper_correct, passkey, privatization,
     reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
     retire_link, reverse, role_agent, role_restore, split_paper, system_agent,
     team_authority_reader, team_group, type_retirements, withdraw_claims, workflow_edges,
@@ -1918,6 +1923,18 @@ enum Command {
     /// arrays, with a `security_events` row. A live access token keeps the
     /// scope until it expires; the next refresh drops it.
     RevokeClientScope(ScopeArgs),
+    /// Grant `groups:authority`, and no other scope, to ONE active `service` or
+    /// `human` OAuth client, in both `allowed_scopes` and `granted_scopes`,
+    /// with a `security_events` row. The scope only opens the team-authority
+    /// read's route (migration 431): a service client must also be registered
+    /// (`register-team-authority-reader`), a human must be a live admin of the
+    /// group asked about. A repeat changes and records nothing.
+    GrantAuthorityScope(AuthorityScopeArgs),
+    /// Revoke `groups:authority`, and no other scope, from ONE `service` or
+    /// `human` OAuth client of any status, from both arrays, with a
+    /// `security_events` row. A live access token keeps the scope until it
+    /// expires. A repeat changes and records nothing.
+    RevokeAuthorityScope(AuthorityScopeArgs),
     /// Set or correct the recorded SUBMITTER (`metadata.epigraph_submitted_by`)
     /// of selected `workflows` rows, audited; or reverse such a run
     /// (`--reverse <manifest>`). Select with exactly one of --ids-file,
@@ -2399,6 +2416,24 @@ struct ScopeArgs {
     /// Recorded in the audit row.
     #[arg(long)]
     reason: Option<String>,
+}
+
+/// The arguments of `grant-authority-scope` and `revoke-authority-scope`.
+#[derive(clap::Args)]
+struct AuthorityScopeArgs {
+    /// The client's `oauth_clients.id` (a UUID; not the `client_id` string).
+    #[arg(long)]
+    client: Uuid,
+    /// The scope. Only `groups:authority` is accepted; it is spelled out so
+    /// the command line says what it hands out.
+    #[arg(long)]
+    scope: String,
+    /// Recorded in the audit row. Required, not blank.
+    #[arg(long)]
+    reason: String,
+    /// Commit. Without it, the change and its audit row roll back.
+    #[arg(long)]
+    apply: bool,
 }
 
 /// The `group-member` verbs.
@@ -2993,6 +3028,11 @@ async fn main_inner() -> anyhow::Result<i32> {
     // Refuse a non-admin-only scope before any connection is made.
     if let Command::GrantClientScope(a) | Command::RevokeClientScope(a) = &cli.command {
         client_scope::validate_scope(&a.scope)?;
+    }
+    // The authority scope verbs: any other scope, or a blank reason, before
+    // any connection is made.
+    if let Command::GrantAuthorityScope(a) | Command::RevokeAuthorityScope(a) = &cli.command {
+        authority_scope::validate(&a.scope, &a.reason)?;
     }
     // approve-client: platform:admin, a blank or repeated scope, or a blank
     // reason, before any connection is made.
@@ -5170,6 +5210,21 @@ async fn main_inner() -> anyhow::Result<i32> {
             )
             .await?;
             println!("{}", client_scope::describe(&outcome));
+            Ok(0)
+        }
+        cmd @ (Command::GrantAuthorityScope(_) | Command::RevokeAuthorityScope(_)) => {
+            let (op, a) = match cmd {
+                Command::GrantAuthorityScope(a) => (client_scope::ScopeOp::Grant, a),
+                Command::RevokeAuthorityScope(a) => (client_scope::ScopeOp::Revoke, a),
+                _ => unreachable!("matched above"),
+            };
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let outcome =
+                authority_scope::run(&mut conn, op, a.client, &a.scope, &a.reason, a.apply, &who)
+                    .await?;
+            for line in authority_scope::describe(&outcome) {
+                println!("{line}");
+            }
             Ok(0)
         }
         Command::SetWorkflowSubmitter {

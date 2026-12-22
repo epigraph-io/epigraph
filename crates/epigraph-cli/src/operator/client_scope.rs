@@ -38,7 +38,9 @@
 //! * **Admin-only scopes only.** The scope must be in `ADMIN_ONLY_SCOPES` (the
 //!   constant itself, not a copy). Ordinary scopes are the business of
 //!   registration and of approval (`epigraph-operator approve-client`); this
-//!   command exists for the scopes those paths never grant. Checked before any connection is used.
+//!   command exists for the scopes those paths never grant. Checked before any
+//!   connection is used. The one ordinary scope an ACTIVE client can be given
+//!   is `groups:authority`, by its own verb (see [`super::authority_scope`]).
 //! * **Human clients only.** A `service` client's scopes are managed by
 //!   `bootstrap_clients` (the canonical names ARE their scope definition) and
 //!   an `agent` client's when it is approved (`epigraph-operator
@@ -281,7 +283,8 @@ pub fn validate_scope(scope: &str) -> anyhow::Result<()> {
     bail!(
         "refusing scope {scope:?}: this command grants and revokes only admin-only scopes \
          ({}). Ordinary scopes are managed by client registration and approval \
-         (epigraph-operator approve-client).",
+         (epigraph-operator approve-client); groups:authority has its own verb \
+         (epigraph-operator grant-authority-scope).",
         ADMIN_ONLY_SCOPES.join(", ")
     )
 }
