@@ -2345,7 +2345,7 @@ async fn a_claims_provenance_rows_follow_restrict_and_reverse(pool: PgPool) {
     }
 }
 
-/// Migration 441 (backlog 4e88eb1c): the reversal of a restrict WIDENS the
+/// Migration 457 (backlog 4e88eb1c): the reversal of a restrict WIDENS the
 /// claim and its edges, and a payload row is not widened with its record. The
 /// batch's follow check must accept the rows where they stood (it would
 /// otherwise roll every such reversal back), while the claim's row without a
@@ -2422,7 +2422,7 @@ async fn a_reversal_leaves_the_patch_rows_with_the_group(pool: PgPool) {
     }
 }
 
-/// Migration 441, a later move: a claim and its edge restricted into one group,
+/// Migration 457, a later move: a claim and its edge restricted into one group,
 /// published by the reversal and restricted into ANOTHER group. The patch rows
 /// already stand apart from their records; the follow check must accept them
 /// there, and the second group gets none of them.

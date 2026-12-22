@@ -1,4 +1,4 @@
--- 441: widening a record leaves its earlier patch rows with the group that
+-- 457: widening a record leaves its earlier patch rows with the group that
 -- wrote them (backlog 4e88eb1c; the open question of 95c3f4fc).
 --
 -- ===================================================================
@@ -71,7 +71,7 @@
 -- this change refuses (and rolls back) a reversal that widens a record with a
 -- payload row, so install the CLI built with this change alongside it.
 --
--- Undo: `docs/runbooks/441-undo.sql`.
+-- Undo: `docs/runbooks/457-undo.sql`.
 
 SET LOCAL lock_timeout = '3s';
 
@@ -82,8 +82,8 @@ BEGIN
     SELECT md5(p.prosrc) INTO v_got FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_provenance_log_follow()');
     IF v_got IS DISTINCT FROM '3c5dd9c7235bb6cfc14e20adacf6d961' THEN
-        RAISE EXCEPTION '441: epigraph_provenance_log_follow (prosrc md5 %) is not '
-                        '421''s body: a re-statement was applied in between. Re-base 441 '
+        RAISE EXCEPTION '457: epigraph_provenance_log_follow (prosrc md5 %) is not '
+                        '421''s body: a re-statement was applied in between. Re-base 457 '
                         'on it; nothing was changed', v_got
               USING ERRCODE = '55000';
     END IF;
@@ -116,7 +116,7 @@ BEGIN
        AND p.record_id = NEW.id
        AND p.tenancy_basis = 'record'
        AND (p.owner_group_id, p.visibility, p.co_owner_group_id) IS DISTINCT FROM (g, v, co)
-       -- 441: a group-visible row that carries a payload stays where it is when
+       -- 457: a group-visible row that carries a payload stays where it is when
        AND NOT (p.patch_payload IS NOT NULL AND p.visibility = 'group' AND (
                 -- its record is public (keyed on NEW alone, so an owner change
                 -- of an already public record does not widen it either),
@@ -132,9 +132,9 @@ BEGIN
 END $$;
 
 COMMENT ON FUNCTION public.epigraph_provenance_log_follow() IS
-    'Migrations 421 and 441: re-stamps a record''s provenance_log rows when its tenancy pair '
+    'Migrations 421 and 457: re-stamps a record''s provenance_log rows when its tenancy pair '
     'changes. A group-visible row that carries a patch_payload is never widened, and one that '
-    'stayed behind its record does not follow its later moves (441).';
+    'stayed behind its record does not follow its later moves (457).';
 COMMENT ON COLUMN public.provenance_log.visibility IS
     'The visibility of the row''s record; see owner_group_id (migration 421). A row with a '
-    'patch_payload stays with its group when its record is widened (migration 441).';
+    'patch_payload stays with its group when its record is widened (migration 457).';

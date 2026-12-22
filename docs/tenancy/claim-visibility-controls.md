@@ -387,7 +387,7 @@ nothing is changed and the classification is returned as it stands. The repo wra
 (`ClaimRepository::publicize_conn`) answers `not_found` as a missing claim and any refusal as a
 designed refusal, so a caller never sees a partial act.
 
-**The provenance history turns public only in part** (migration 441). The `provenance_log` rows
+**The provenance history turns public only in part** (migration 457). The `provenance_log` rows
 about the claim, and about each edge that turns public with it, that carry no payload (create,
 update) become public. A row that carries a `patch_payload` written while the record was a group's
 (a patch's before and after values, a `mark_duplicate` reason) keeps its tenancy: that group still

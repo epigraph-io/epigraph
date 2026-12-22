@@ -1,9 +1,9 @@
--- Undo migration 441 (provenance_patch_rows_keep_tenancy, backlog 4e88eb1c):
+-- Undo migration 457 (provenance_patch_rows_keep_tenancy, backlog 4e88eb1c):
 -- restore 421's `epigraph_provenance_log_follow()` body, under which a record's
 -- patch rows follow it to public.
 --
 -- WHAT IT LEAVES, on purpose:
---   * every ledger row as it is. A payload row 441 left behind stays with its
+--   * every ledger row as it is. A payload row 457 left behind stays with its
 --     group: the undo publishes nothing. BUT under 421's body the next tenancy
 --     change of its record re-stamps it to the record's pair. List those rows
 --     first:
@@ -17,10 +17,10 @@
 --              IS DISTINCT FROM (COALESCE(c.owner_group_id, e.owner_group_id),
 --                                COALESCE(c.visibility, e.visibility),
 --                                e.co_owner_group_id);
---   * 441's `_sqlx_migrations` row; re-introducing the rule is a NEW migration,
---     never a re-run of 441.
+--   * 457's `_sqlx_migrations` row; re-introducing the rule is a NEW migration,
+--     never a re-run of 457.
 --
--- No binary has to be rolled back first: the operator CLI built with 441
+-- No binary has to be rolled back first: the operator CLI built with 457
 -- accepts both behaviours. An OLDER CLI refuses a batch that touches a
 -- record with a kept row.
 --
@@ -28,7 +28,7 @@
 -- REPLACE keeps the function's owner and ACL. To take 421 out as well, run
 -- docs/runbooks/421-undo.sql after this.
 --
--- PRECONDITION: the live body is 441's (or already 421's), else this refuses
+-- PRECONDITION: the live body is 457's (or already 421's), else this refuses
 -- 55000 and changes nothing: a later migration re-stated the function, and it
 -- is undone first.
 BEGIN;
@@ -40,10 +40,10 @@ DECLARE
 BEGIN
     SELECT md5(p.prosrc) INTO v_got FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_provenance_log_follow()');
-    IF v_got IS DISTINCT FROM '8e0f650704f0576ce615cc5d42fb07e2'
+    IF v_got IS DISTINCT FROM 'b897bf6f924cf356696f8a322974e7d0'
        AND v_got IS DISTINCT FROM '3c5dd9c7235bb6cfc14e20adacf6d961' THEN
-        RAISE EXCEPTION '441-undo: epigraph_provenance_log_follow (prosrc md5 %) is neither '
-                        '441''s body nor 421''s: a later migration re-stated it. Undo that '
+        RAISE EXCEPTION '457-undo: epigraph_provenance_log_follow (prosrc md5 %) is neither '
+                        '457''s body nor 421''s: a later migration re-stated it. Undo that '
                         'migration first; nothing was changed', v_got
               USING ERRCODE = '55000';
     END IF;

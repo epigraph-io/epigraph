@@ -904,7 +904,7 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// parents or their evidence (a superset of what a batch re-tenants), and
 /// each must afterwards carry its record's pair (with an edge's co-owner).
 /// An orphan row (`tenancy_basis = 'orphan'`) has no record and no follow
-/// moves it. The provenance half is a no-op before 421. Since migration 441
+/// moves it. The provenance half is a no-op before 421. Since migration 457
 /// (backlog 4e88eb1c) a group-visible row that carries a `patch_payload` is
 /// not widened with its record, and once left behind does not follow it: such
 /// a row may stand where it stood before the batch ([`stayed_behind`]).
@@ -926,7 +926,7 @@ pub struct RunsFollow {
     /// before the batch's first write; empty before migration 421.
     provenance_before: BTreeMap<Uuid, ProvenancePair>,
     /// The payload rows of `provenance_before` that already stood apart from
-    /// their record before the batch's first write (migration 441).
+    /// their record before the batch's first write (migration 457).
     provenance_apart: BTreeSet<Uuid>,
     /// Experiment id -> `(owner_group_id, visibility)` before the batch's
     /// first write; empty before migration 426.
@@ -959,7 +959,7 @@ const PROVENANCE_OF_PARENTS_SQL: &str = "\
 
 /// `provenance_log` rows by id with their record's CURRENT pair, or NULLs
 /// when the record no longer exists (or is of a kind a batch never moves), and
-/// whether the row carries a payload (migration 441).
+/// whether the row carries a payload (migration 457).
 const PROVENANCE_AND_RECORD_SQL: &str = "\
     SELECT p.id, p.owner_group_id, p.visibility::text, p.co_owner_group_id, \
            COALESCE(c.owner_group_id, e.owner_group_id, t.owner_group_id, g.owner_group_id), \
@@ -986,7 +986,7 @@ type ProvenanceAndRecord = (
     bool,
 );
 
-/// Whether migration 441 leaves a group-visible payload row at `row` when its
+/// Whether migration 457 leaves a group-visible payload row at `row` when its
 /// record ends at `record`: the record is public, or was co-owned by two groups
 /// and is now one of them's alone, or the row stood `apart` from it already.
 fn stayed_behind(row: &ProvenancePair, record: &ProvenancePair, apart: bool) -> bool {
@@ -1046,7 +1046,7 @@ impl RunsFollow {
             } else {
                 Vec::new()
             };
-        // 441: a payload row already apart from its record stays there.
+        // 457: a payload row already apart from its record stays there.
         let provenance_ids: Vec<Uuid> = provenance.iter().map(|(id, ..)| *id).collect();
         let provenance_apart: BTreeSet<Uuid> = if provenance_ids.is_empty() {
             BTreeSet::new()

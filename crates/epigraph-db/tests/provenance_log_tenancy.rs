@@ -19,7 +19,7 @@
 //!   about its evidence, edges and reasoning traces (which the claim's
 //!   propagation re-stamps); narrowing a frame or scoping an agent hides
 //!   theirs.
-//! * Except that a patch row is never WIDENED (migration 441, backlog 4e88eb1c):
+//! * Except that a patch row is never WIDENED (migration 457, backlog 4e88eb1c):
 //!   publishing a record leaves its earlier patch rows with the group that wrote
 //!   them, and a group the record moves to afterwards does not get them.
 //! * A row whose record does not exist is an ORPHAN: no application session
@@ -36,10 +36,10 @@
 //! `migrations/421_provenance_log_tenancy.sql` moved out of the directory both
 //! fail on the stranger's first read (it reads the private patch).
 //!
-//! With 421's follow body in force (what `docs/runbooks/441-undo.sql`
+//! With 421's follow body in force (what `docs/runbooks/457-undo.sql`
 //! restores) every `publish...` test and
 //! `an_owner_change_of_a_public_claim_does_not_widen_a_kept_patch_row` fail on
-//! a read of the pre-publish patch. Each arm of 441's condition has a test that
+//! a read of the pre-publish patch. Each arm of 457's condition has a test that
 //! fails without it: (a) those; (b)
 //! `publishing_one_end_of_a_co_owned_edge_keeps_its_patch_with_both_groups`;
 //! (c) `a_group_the_claim_moves_to_later_does_not_get_the_kept_patches`.
@@ -1013,7 +1013,7 @@ async fn publishable(pool: &PgPool) -> (World, Viewer, Uuid, Uuid) {
     (w, viewer, home, claim)
 }
 
-/// Migration 441 (backlog 4e88eb1c). Publishing publishes what the claim says
+/// Migration 457 (backlog 4e88eb1c). Publishing publishes what the claim says
 /// now: a stranger reads the claim's payload-free rows and any LATER patch, and
 /// no row whose payload was written while the claim was the group's, whatever
 /// its action. A member reads all of them, and narrowing hides all of them.
@@ -1159,7 +1159,7 @@ async fn a_move_between_groups_still_takes_the_patches_along(pool: PgPool) {
     assert!(history_as(&w, &member, claim).await.is_empty());
 }
 
-/// 441's condition reads where the claim now is, not where it was: an owner
+/// 457's condition reads where the claim now is, not where it was: an owner
 /// change of a claim that is ALREADY public fires the follow arm too, and must
 /// not widen the row the publish kept.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1282,14 +1282,14 @@ async fn publishing_one_end_of_a_co_owned_edge_keeps_its_patch_with_both_groups(
     );
 }
 
-/// `docs/runbooks/441-undo.sql` returns the catalog to the one below 441, twice,
+/// `docs/runbooks/457-undo.sql` returns the catalog to the one below 457, twice,
 /// widens no row by itself, and both files refuse a body they do not know.
 #[sqlx::test(migrations = false)]
-async fn the_441_undo_restores_421s_body_and_publishes_nothing(pool: PgPool) {
+async fn the_457_undo_restores_421s_body_and_publishes_nothing(pool: PgPool) {
     let undo = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/441-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/457-undo.sql"),
     )
-    .expect("441-undo.sql");
+    .expect("457-undo.sql");
     let migrate_to = |version: i64| {
         let pool = pool.clone();
         async move {
@@ -1302,13 +1302,13 @@ async fn the_441_undo_restores_421s_body_and_publishes_nothing(pool: PgPool) {
             done
         }
     };
-    migrate_to(440).await.expect("migrate below 441");
+    migrate_to(456).await.expect("migrate below 457");
     let before = catalog(&pool).await;
-    migrate_to(441).await.expect("migrate to 441");
+    migrate_to(457).await.expect("migrate to 457");
     assert_eq!(
         catalog(&pool).await.symmetric_difference(&before).count(),
         2,
-        "441 changes one function's body and nothing else"
+        "457 changes one function's body and nothing else"
     );
 
     let (w, member, home, claim) = publishable(&pool).await;
@@ -1328,7 +1328,7 @@ async fn the_441_undo_restores_421s_body_and_publishes_nothing(pool: PgPool) {
                 .symmetric_difference(&before)
                 .collect::<Vec<_>>(),
             Vec::<&String>::new(),
-            "after the {run} run the catalog is exactly the one below 441"
+            "after the {run} run the catalog is exactly the one below 457"
         );
         assert_eq!(pair_of(&pool, "kept").await, kept, "the undo widened a row");
     }
@@ -1344,11 +1344,11 @@ async fn the_441_undo_restores_421s_body_and_publishes_nothing(pool: PgPool) {
     .expect("a later re-statement");
     let migration = MIGRATOR
         .iter()
-        .find(|m| m.version == 441)
-        .expect("441 is embedded")
+        .find(|m| m.version == 457)
+        .expect("457 is embedded")
         .sql
         .to_string();
-    for (what, sql) in [("441", &migration), ("441-undo", &undo)] {
+    for (what, sql) in [("457", &migration), ("457-undo", &undo)] {
         let mut conn = pool.acquire().await.expect("acquire");
         let err = sqlx::raw_sql(sql)
             .execute(&mut *conn)
