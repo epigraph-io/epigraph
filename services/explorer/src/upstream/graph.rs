@@ -18,11 +18,10 @@
 //! - Labels are raw claim content, never truncated upstream. `graph::expand`
 //!   (community) and `graph_neighborhood::expand` (both response modes) read
 //!   their node projection as the caller's `Viewer`, so a claim the viewer
-//!   may not read is ABSENT from `nodes` — its label is never blanked. The
-//!   surrounding run/cluster metadata (`total_size`, `filtered_edge_count`)
-//!   is NOT viewer-filtered: those tables carry no tenancy columns. Do not
-//!   compare it against the filtered node list — the difference is a count
-//!   of what this viewer cannot see. `graph/themes/:id/expand`'s
+//!   may not read is ABSENT from `nodes` — its label is never blanked. An
+//!   API from before backlog 82d84fc9 sends the cluster's stored `total_size`,
+//!   which counts members the viewer cannot read, so do not compare it with
+//!   `nodes`; a later one counts the readable members. `graph/themes/:id/expand`'s
 //!   `NeighborhoodOut.label` is a frame UUID or `"neighborhood-N"`, never
 //!   claim content.
 //! - `budget` has no upper cap upstream; the BFF clamps it
@@ -139,7 +138,7 @@ pub struct WeightedEdge {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct CommunityExpand {
     pub cluster_id: Uuid,
-    /// `total_size > nodes.len()`.
+    /// The budget cut the node list short.
     #[serde(default)]
     pub truncated: bool,
     #[serde(default)]

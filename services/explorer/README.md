@@ -711,9 +711,9 @@ Then sign in through the browser and open a claim.
   here rather than upstream: an edge whose endpoint is not among the nodes the
   response carried is **dropped**, not rendered as a linked "Claim
   <short-id>"; and `/community/{id}` no longer prints the cluster's
-  `total_size`, because that metadata is not viewer-filtered and the
-  difference against the filtered list is a count of what the viewer cannot
-  see.
+  `total_size`, because an API from before backlog 82d84fc9 does not
+  viewer-filter it and the difference against the filtered list is then a
+  count of what the viewer cannot see.
 - **Counts are per-viewer.** `/api/v1/stats` is filtered like every other
   read, so the landing page's numbers are "rows you can see", not the size of
   the corpus, and two signed-in readers get different ones. The page says so.

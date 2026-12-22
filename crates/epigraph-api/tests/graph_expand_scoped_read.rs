@@ -283,14 +283,10 @@ async fn seed_decomposes_to(pool: &PgPool, compound: Uuid, atom: Uuid) -> Uuid {
 /// `graph::expand` — its node projection is `GraphViewRepository::expand_cluster_nodes`,
 /// which marks BOTH `claim_cluster_membership` and `claims`.
 ///
-/// `total_size` is asserted at 3 on purpose, and it is NOT a bug. It comes from
-/// `graph_clusters.size`, raw cluster metadata on a table with no tenancy
-/// columns, and main deliberately stopped deriving `truncated` from it
-/// (`truncated` is now `nodes.len() >= budget`) precisely because
-/// `total_size - nodes.len()` was an exact count of the claims the caller
-/// cannot see. Pinning the number here records that the residual is KNOWN and
-/// bounded to one integer on untenanted metadata, rather than letting a future
-/// change quietly turn it back into a per-viewer count.
+/// `total_size` is 2, while the stored `graph_clusters.size` is 3: the route
+/// counts the members the caller can read (backlog 82d84fc9). It used to serve
+/// the stored number, and `total_size - nodes.len()` was then an exact count of
+/// the claims the caller cannot see.
 #[sqlx::test(migrations = "../../migrations")]
 async fn communities_expand_omits_a_stranger_claim_and_serves_the_viewers_own(pool: PgPool) {
     let (viewer_agent, viewer_group) = seed_agent_with_group(&pool, "gx-expand-mine").await;
@@ -372,9 +368,9 @@ async fn communities_expand_omits_a_stranger_claim_and_serves_the_viewers_own(po
         "two nodes against a budget of 200 is not budget-truncation"
     );
     assert_eq!(
-        out.total_size, 3,
-        "`total_size` is raw `graph_clusters` metadata and is deliberately NOT \
-         viewer-filtered; this pins the known residual rather than asserting it away"
+        out.total_size, 2,
+        "`total_size` counts the members the viewer can read, not the stored \
+         `graph_clusters.size` of 3, which counts the stranger's claim"
     );
 }
 

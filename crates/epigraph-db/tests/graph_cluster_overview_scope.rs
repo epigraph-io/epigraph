@@ -1,0 +1,532 @@
+//! Cluster aggregates are computed over the members the VIEWER can read, never
+//! over the whole cluster (backlog 82d84fc9).
+//!
+//! `graph_clusters` and `cluster_edges` have no tenancy columns, and the
+//! clustering job fills their `size`, `mean_betp`, `dominant_frame_id`, `label`
+//! and `weight` from every member, private ones included. Serving one tells an
+//! outsider how many private claims a cluster holds and what they are believed
+//! to be.
+//!
+//! # The instrument
+//!
+//! `#[sqlx::test]` hands out a SUPERUSER pool, which bypasses row security, so
+//! the predicate `Viewer::splice` renders is the only control here and deleting
+//! any one marker is observable. The handlers, on the application role's
+//! stamped connection, are covered by
+//! `epigraph-api/tests/graph_overview_scoped_read.rs`.
+//!
+//! # One hidden row at a time
+//!
+//! A membership or `claim_frames` row inherits its claim's tenancy, so on
+//! ordinary data the claim, membership and frame markers mask each other. The
+//! `*_marker_*` arms force ONE row's tenancy apart from the others', so exactly
+//! one marker can drop it, and seed the same shape private to the viewer's own
+//! group beside it, so a predicate that drops everything fails too.
+
+mod viewer_fixture;
+
+use epigraph_db::repos::graph_view::{ClusterOverviewPage, ClusterSummaryRow};
+use epigraph_db::visibility::Viewer;
+use epigraph_db::GraphViewRepository;
+use sqlx::PgPool;
+use uuid::Uuid;
+use viewer_fixture::{
+    public_viewer, seed_agent_with_group, seed_group_claim, seed_public_claim, world_group,
+};
+
+struct Cast {
+    outsider: Viewer,
+    owner: Viewer,
+    /// The outsider's own group.
+    mine: (Uuid, Uuid),
+    /// The owner's group: what the outsider cannot read.
+    theirs: (Uuid, Uuid),
+    world: Uuid,
+}
+
+async fn cast(pool: &PgPool) -> Cast {
+    let mine = seed_agent_with_group(pool, "gco-mine").await;
+    let theirs = seed_agent_with_group(pool, "gco-theirs").await;
+    Cast {
+        outsider: Viewer::resolve(pool, mine.0).await.expect("resolve"),
+        owner: Viewer::resolve(pool, theirs.0).await.expect("resolve"),
+        mine,
+        theirs,
+        world: world_group(pool).await,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Who {
+    Public,
+    Mine,
+    Theirs,
+}
+
+impl Cast {
+    fn tenancy(&self, who: Who) -> (&'static str, Uuid) {
+        match who {
+            Who::Public => ("public", self.world),
+            Who::Mine => ("group", self.mine.1),
+            Who::Theirs => ("group", self.theirs.1),
+        }
+    }
+
+    async fn claim(&self, pool: &PgPool, who: Who, betp: Option<f64>) -> Uuid {
+        let content = format!("gco {}", Uuid::new_v4());
+        let id = match who {
+            Who::Public => seed_public_claim(pool, self.mine.0, &content).await,
+            Who::Mine => seed_group_claim(pool, self.mine.0, self.mine.1, &content).await,
+            Who::Theirs => seed_group_claim(pool, self.theirs.0, self.theirs.1, &content).await,
+        };
+        sqlx::query("UPDATE claims SET pignistic_prob = $2 WHERE id = $1")
+            .bind(id)
+            .bind(betp)
+            .execute(pool)
+            .await
+            .expect("set betp");
+        id
+    }
+
+    /// Force the tenancy of `table`'s rows where `column = key`, and read it
+    /// back: a trigger that undid it would make the arm vacuous.
+    async fn force(&self, pool: &PgPool, table: &str, column: &str, key: Uuid, who: Who) {
+        let (visibility, group) = self.tenancy(who);
+        sqlx::query(&format!(
+            "UPDATE {table} SET visibility = $2, owner_group_id = $3 WHERE {column} = $1"
+        ))
+        .bind(key)
+        .bind(visibility)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("force tenancy");
+        let got: Vec<(String, Uuid)> = sqlx::query_as(&format!(
+            "SELECT visibility::text, owner_group_id FROM {table} WHERE {column} = $1"
+        ))
+        .bind(key)
+        .fetch_all(pool)
+        .await
+        .expect("read back tenancy");
+        assert!(
+            !got.is_empty() && got.iter().all(|(v, g)| v == visibility && *g == group),
+            "CALIBRATION: the forced tenancy of {table} must stick; got {got:?}"
+        );
+    }
+}
+
+async fn run(pool: &PgPool) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO graph_cluster_runs (run_id, cluster_count) VALUES ($1, 1)")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("seed run");
+    id
+}
+
+/// A cluster whose STORED aggregates match nothing a test expects.
+async fn cluster(pool: &PgPool, run: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO graph_clusters (id, run_id, label, size, mean_betp, dominant_type) \
+         VALUES ($1, $2, 'STORED', 999, 0.999, 'claim')",
+    )
+    .bind(id)
+    .bind(run)
+    .execute(pool)
+    .await
+    .expect("seed cluster");
+    id
+}
+
+async fn join(pool: &PgPool, run: Uuid, cluster: Uuid, claim: Uuid) {
+    sqlx::query(
+        "INSERT INTO claim_cluster_membership (claim_id, cluster_id, run_id) VALUES ($1, $2, $3)",
+    )
+    .bind(claim)
+    .bind(cluster)
+    .bind(run)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+/// Two frames, lower id first.
+async fn frames(pool: &PgPool) -> (Uuid, Uuid) {
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO frames (name, hypotheses) VALUES ($1, ARRAY['h0','h1']::text[]) \
+             RETURNING id",
+        )
+        .bind(format!("gco frame {i}"))
+        .fetch_one(pool)
+        .await
+        .expect("seed frame");
+        ids.push(id);
+    }
+    ids.sort();
+    (ids[0], ids[1])
+}
+
+async fn in_frame(pool: &PgPool, claim: Uuid, frame: Uuid) {
+    sqlx::query(
+        "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 0)",
+    )
+    .bind(claim)
+    .bind(frame)
+    .execute(pool)
+    .await
+    .expect("seed claim_frames");
+}
+
+async fn edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', $3) RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .expect("seed edge")
+}
+
+async fn overview(
+    pool: &PgPool,
+    viewer: &Viewer,
+    run: Uuid,
+    min_size: Option<i32>,
+    limit: Option<i64>,
+) -> ClusterOverviewPage {
+    GraphViewRepository::cluster_overview(pool, viewer, run, false, min_size, limit)
+        .await
+        .expect("cluster_overview")
+}
+
+fn row(
+    cluster_id: Uuid,
+    label: impl Into<String>,
+    size: i32,
+    mean_betp: Option<f64>,
+    dominant_frame_id: Option<Uuid>,
+) -> ClusterSummaryRow {
+    ClusterSummaryRow {
+        cluster_id,
+        label: label.into(),
+        size,
+        mean_betp,
+        dominant_frame_id,
+    }
+}
+
+/// Every aggregate, the order, and the total differ between an outsider and an
+/// owner exactly by the owner's private members.
+///
+/// `mixed` holds one public member (betp 0.25, frame F1) and three private ones
+/// (betp 0.75, frame F2); `open` two public members, one without a betp;
+/// `sealed` one private member. The private members flip `mixed`'s mean, its
+/// dominant frame, its label and its rank, and `sealed` exists only for the
+/// owner.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_aggregate_is_over_the_members_the_viewer_can_read(pool: PgPool) {
+    let c = cast(&pool).await;
+    let (f1, f2) = frames(&pool).await;
+    let r = run(&pool).await;
+    let (mixed, open, sealed) = (
+        cluster(&pool, r).await,
+        cluster(&pool, r).await,
+        cluster(&pool, r).await,
+    );
+    let public = c.claim(&pool, Who::Public, Some(0.25)).await;
+    in_frame(&pool, public, f1).await;
+    join(&pool, r, mixed, public).await;
+    for _ in 0..3 {
+        let private = c.claim(&pool, Who::Theirs, Some(0.75)).await;
+        in_frame(&pool, private, f2).await;
+        join(&pool, r, mixed, private).await;
+    }
+    for betp in [Some(0.5), None] {
+        let id = c.claim(&pool, Who::Public, betp).await;
+        join(&pool, r, open, id).await;
+    }
+    let id = c.claim(&pool, Who::Theirs, Some(0.125)).await;
+    join(&pool, r, sealed, id).await;
+
+    let seen_by_outsider = vec![
+        row(open, "cluster-1", 2, Some(0.5), None),
+        row(mixed, f1.to_string(), 1, Some(0.25), Some(f1)),
+    ];
+    for viewer in [&c.outsider, &public_viewer(&pool).await] {
+        let page = overview(&pool, viewer, r, None, None).await;
+        assert_eq!(page.clusters, seen_by_outsider);
+        assert_eq!(
+            page.total, 2,
+            "a cluster with no readable member is not counted"
+        );
+    }
+
+    let page = overview(&pool, &c.owner, r, None, None).await;
+    assert_eq!(
+        page.clusters,
+        vec![
+            row(mixed, f2.to_string(), 4, Some(0.625), Some(f2)),
+            row(open, "cluster-2", 2, Some(0.5), None),
+            row(sealed, "cluster-3", 1, Some(0.125), None),
+        ],
+        "CALIBRATION: the owner's private members count for the owner"
+    );
+    assert_eq!(page.total, 3);
+
+    // The bounds compare the viewer's sizes, not the stored 999 or the owner's
+    // 4, and `total` is taken before them, even when nothing is selected.
+    let page = overview(&pool, &c.outsider, r, Some(2), None).await;
+    assert_eq!(page.clusters, seen_by_outsider[..1]);
+    assert_eq!(page.total, 2);
+    let page = overview(&pool, &c.outsider, r, None, Some(1)).await;
+    assert_eq!(page.clusters, seen_by_outsider[..1]);
+    assert_eq!(page.total, 2);
+    let page = overview(&pool, &c.outsider, r, Some(3), None).await;
+    assert_eq!(page.clusters, []);
+    assert_eq!(page.total, 2);
+
+    // `cluster_visible_size` is the same count, and 0 for a cluster the viewer
+    // can read nothing of, for one that does not exist, and for another run.
+    let size = |viewer, cluster, run| {
+        let pool = pool.clone();
+        async move {
+            GraphViewRepository::cluster_visible_size(&pool, viewer, cluster, run)
+                .await
+                .expect("cluster_visible_size")
+        }
+    };
+    assert_eq!(size(&c.outsider, mixed, r).await, 1);
+    assert_eq!(size(&c.owner, mixed, r).await, 4);
+    assert_eq!(size(&c.outsider, sealed, r).await, 0);
+    assert_eq!(size(&c.owner, sealed, r).await, 1);
+    assert_eq!(size(&c.owner, Uuid::new_v4(), r).await, 0);
+    assert_eq!(size(&c.owner, mixed, Uuid::new_v4()).await, 0);
+}
+
+/// A member counts once, under its lowest frame, and a run is counted alone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_member_of_two_frames_and_two_runs_counts_once(pool: PgPool) {
+    let c = cast(&pool).await;
+    let (f1, f2) = frames(&pool).await;
+    let (r, earlier) = (run(&pool).await, run(&pool).await);
+    let (here, there) = (cluster(&pool, r).await, cluster(&pool, earlier).await);
+    let both = c.claim(&pool, Who::Public, Some(0.5)).await;
+    in_frame(&pool, both, f1).await;
+    in_frame(&pool, both, f2).await;
+    join(&pool, r, here, both).await;
+    join(&pool, earlier, there, both).await;
+
+    assert_eq!(
+        overview(&pool, &c.outsider, r, None, None).await.clusters,
+        vec![row(here, f1.to_string(), 1, Some(0.5), Some(f1))]
+    );
+}
+
+/// The frameless label of a degraded run is the job's `unframed`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_degraded_run_labels_a_frameless_cluster_unframed(pool: PgPool) {
+    let c = cast(&pool).await;
+    let r = run(&pool).await;
+    let only = cluster(&pool, r).await;
+    let id = c.claim(&pool, Who::Public, None).await;
+    join(&pool, r, only, id).await;
+
+    let page = GraphViewRepository::cluster_overview(&pool, &c.outsider, r, true, None, None)
+        .await
+        .expect("cluster_overview");
+    assert_eq!(page.clusters, vec![row(only, "unframed", 1, None, None)]);
+}
+
+/// The membership marker alone: a PUBLIC claim whose membership row is private.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_membership_marker_drops_a_private_membership_of_a_public_claim(pool: PgPool) {
+    let c = cast(&pool).await;
+    let r = run(&pool).await;
+    let only = cluster(&pool, r).await;
+    for (who, betp) in [(Who::Public, 0.25), (Who::Mine, 0.75), (Who::Theirs, 1.0)] {
+        let id = c.claim(&pool, Who::Public, Some(betp)).await;
+        join(&pool, r, only, id).await;
+        c.force(&pool, "claim_cluster_membership", "claim_id", id, who)
+            .await;
+    }
+    assert_eq!(
+        overview(&pool, &c.outsider, r, None, None).await.clusters,
+        vec![row(only, "cluster-1", 2, Some(0.5), None)]
+    );
+    let size = GraphViewRepository::cluster_visible_size(&pool, &c.outsider, only, r).await;
+    assert_eq!(size.expect("size"), 2);
+}
+
+/// The claims marker alone: a PRIVATE claim whose membership row is public.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_claim_marker_drops_a_private_claim_with_a_public_membership(pool: PgPool) {
+    let c = cast(&pool).await;
+    let r = run(&pool).await;
+    let only = cluster(&pool, r).await;
+    for (who, betp) in [(Who::Public, 0.25), (Who::Mine, 0.75), (Who::Theirs, 1.0)] {
+        let id = c.claim(&pool, who, Some(betp)).await;
+        join(&pool, r, only, id).await;
+        c.force(
+            &pool,
+            "claim_cluster_membership",
+            "claim_id",
+            id,
+            Who::Public,
+        )
+        .await;
+    }
+    assert_eq!(
+        overview(&pool, &c.outsider, r, None, None).await.clusters,
+        vec![row(only, "cluster-1", 2, Some(0.5), None)]
+    );
+    let size = GraphViewRepository::cluster_visible_size(&pool, &c.outsider, only, r).await;
+    assert_eq!(size.expect("size"), 2);
+}
+
+/// The `claim_frames` marker alone: a public member whose frame row is private.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_frame_marker_drops_a_private_frame_row_of_a_public_claim(pool: PgPool) {
+    let c = cast(&pool).await;
+    let (f1, _) = frames(&pool).await;
+    let r = run(&pool).await;
+    for (who, want) in [(Who::Mine, Some(f1)), (Who::Theirs, None)] {
+        let only = cluster(&pool, r).await;
+        let id = c.claim(&pool, Who::Public, None).await;
+        in_frame(&pool, id, f1).await;
+        c.force(&pool, "claim_frames", "claim_id", id, who).await;
+        join(&pool, r, only, id).await;
+        let page = overview(&pool, &c.outsider, r, None, None).await;
+        let got = page.clusters.iter().find(|x| x.cluster_id == only);
+        assert_eq!(got.expect("a public member").dominant_frame_id, want);
+    }
+}
+
+/// An inter-cluster weight counts an edge only when the edge, both endpoint
+/// claims and both membership rows are readable. Each of the five hidden edges
+/// has exactly ONE unreadable part, so each marker is pinned on its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_weight_counts_only_edges_readable_in_every_part(pool: PgPool) {
+    const PARTS: [&str; 5] = [
+        "edge",
+        "source claim",
+        "target claim",
+        "source membership",
+        "target membership",
+    ];
+    let c = cast(&pool).await;
+    let r = run(&pool).await;
+    let (x, y) = (cluster(&pool, r).await, cluster(&pool, r).await);
+    let (a, b) = (x.min(y), x.max(y));
+
+    let mut readable = 0;
+    for (part, who) in PARTS
+        .into_iter()
+        .flat_map(|p| [(p, Who::Mine), (p, Who::Theirs)])
+    {
+        let end = |name: &str| if part == name { who } else { Who::Public };
+        let source = c.claim(&pool, end("source claim"), None).await;
+        let target = c.claim(&pool, end("target claim"), None).await;
+        join(&pool, r, x, source).await;
+        join(&pool, r, y, target).await;
+        for (claim, name) in [(source, "source membership"), (target, "target membership")] {
+            c.force(
+                &pool,
+                "claim_cluster_membership",
+                "claim_id",
+                claim,
+                end(name),
+            )
+            .await;
+        }
+        let id = edge(&pool, source, target, "supports").await;
+        sqlx::query("UPDATE edges SET co_owner_group_id = NULL, visibility = 'public', owner_group_id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(c.world)
+            .execute(&pool)
+            .await
+            .expect("clear the co-owner");
+        c.force(&pool, "edges", "id", id, end("edge")).await;
+
+        readable += i32::from(who == Who::Mine);
+        let edges = GraphViewRepository::cluster_overview_edges(
+            &pool,
+            &c.outsider,
+            r,
+            &["supports"],
+            None,
+            None,
+        )
+        .await
+        .expect("cluster_overview_edges");
+        let got: Vec<_> = edges.iter().map(|e| (e.a, e.b, e.weight)).collect();
+        assert_eq!(
+            got,
+            vec![(a, b, readable)],
+            "after an edge whose {part} belongs to {}",
+            if who == Who::Mine {
+                "the viewer"
+            } else {
+                "a stranger"
+            }
+        );
+    }
+}
+
+/// The relationship list, the direction, the induced restriction and the limit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn edges_are_counted_per_pair_heaviest_first_and_restricted_to_among(pool: PgPool) {
+    let c = cast(&pool).await;
+    let r = run(&pool).await;
+    let mut clusters = [
+        cluster(&pool, r).await,
+        cluster(&pool, r).await,
+        cluster(&pool, r).await,
+    ];
+    clusters.sort();
+    let [x, y, z] = clusters;
+    let mut member = Vec::new();
+    for k in clusters {
+        let id = c.claim(&pool, Who::Public, None).await;
+        join(&pool, r, k, id).await;
+        member.push(id);
+    }
+    let inside = c.claim(&pool, Who::Public, None).await;
+    join(&pool, r, x, inside).await;
+    edge(&pool, member[0], member[1], "supports").await;
+    // Both directions of a pair, and two relationships, add up.
+    edge(&pool, member[1], member[2], "supports").await;
+    edge(&pool, member[2], member[1], "contradicts").await;
+    // Neither of these is an inter-cluster edge of the asked relationships.
+    edge(&pool, member[0], member[2], "elaborates").await;
+    edge(&pool, member[0], inside, "supports").await;
+
+    let get = |among: Option<Vec<Uuid>>, limit| {
+        let (pool, viewer) = (pool.clone(), &c.outsider);
+        async move {
+            GraphViewRepository::cluster_overview_edges(
+                &pool,
+                viewer,
+                r,
+                &["supports", "contradicts"],
+                among.as_deref(),
+                limit,
+            )
+            .await
+            .expect("cluster_overview_edges")
+            .into_iter()
+            .map(|e| (e.a, e.b, e.weight))
+            .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(get(None, None).await, vec![(y, z, 2), (x, y, 1)]);
+    assert_eq!(get(None, Some(1)).await, vec![(y, z, 2)]);
+    assert_eq!(get(Some(vec![x, y]), None).await, vec![(x, y, 1)]);
+    assert_eq!(get(Some(vec![]), None).await, vec![]);
+}

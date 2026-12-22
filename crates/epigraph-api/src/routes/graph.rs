@@ -1,13 +1,26 @@
 //! /api/v1/graph/{overview, clusters/:id/expand, neighborhood} — read-only
 //! endpoints over the latest successful clustering run.
 //!
-//! # Tenancy: 3 of this file's 4 raw-pool sites are converted
+//! # Tenancy: every handler here reads as its caller
 //!
-//! Conversion shard 7. `expand` is ONE register site whose alias was spent on
-//! FOUR statements, and all four now run on a viewer-stamped connection from
-//! [`AppState::read_as`]: two inline run/cluster-metadata probes, the
-//! viewer-spliced `GraphViewRepository::expand_cluster_nodes`, and the private
-//! helper `fetch_subgraph_edges`.
+//! Each runs on a viewer-stamped connection from [`AppState::read_as`], and no
+//! precomputed cluster aggregate is served. `graph_clusters` and
+//! `cluster_edges` carry no tenancy columns and are computed by the clustering
+//! job over EVERY member, private ones included, so their `size`,
+//! `mean_betp`, `dominant_frame_id`, `label` and `weight` are not read:
+//! `overview` and `expand` recompute them over what the caller can read
+//! (`GraphViewRepository::{cluster_overview, cluster_overview_edges,
+//! cluster_visible_size}`, backlog 82d84fc9). A cluster the caller can read no
+//! member of is absent from `overview` and its totals, and is the same 404 as
+//! an unknown cluster in `expand`.
+//!
+//! What still depends on every member, by design: WHICH claims share a cluster
+//! (one partition is computed for the whole corpus) and the run's id, time and
+//! `degraded` flag.
+//!
+//! `expand` came first (conversion shard 7): the run probe, the viewer-spliced
+//! `GraphViewRepository::expand_cluster_nodes`, and the private helper
+//! `fetch_subgraph_edges`.
 //!
 //! **`fetch_subgraph_edges` changed signature in place rather than gaining a
 //! `_conn` primitive beside a pool-shaped wrapper.** Shard 6 needed the wrapper
@@ -16,22 +29,11 @@
 //! have zero call sites, and a new route-layer primitive that no register
 //! watches is a worse thing to create than a signature to change.
 //!
-//! **Only ONE of the four statements narrows, and that is stated rather than
-//! implied.** `graph_cluster_runs`, `graph_clusters` and the `edges` read carry
-//! no viewer predicate OF THEIR OWN; the first two carry no tenancy columns and
-//! no RLS at migration head 92. The `edges` case is different in kind and the
-//! difference matters: `fetch_subgraph_edges` runs
+//! `fetch_subgraph_edges` carries no viewer predicate OF ITS OWN: it runs
 //! `WHERE source_id = ANY($1) AND target_id = ANY($1)` over `node_ids` produced
-//! by the viewer-spliced `GraphViewRepository::expand_cluster_nodes`, so BOTH
-//! endpoints are already restricted to the visible node set and the statement
-//! needs no predicate of its own. A reader should not take the sentence above as
-//! naming an unowned route-layer gap to re-file or to "fix". The suppression
-//! `expand` offers comes from the node projection alone. In particular this
-//! shard does NOT discharge
-//! `F-edges-unfiltered` (`epigraph-db/src/repos/graph_view.rs`, owner: the
-//! conversion tail). Converting an executor is not that entry's remedy, it
-//! stays open, and nothing further about it is recorded here — see
-//! `docs/tenancy/progress.json`.
+//! by the viewer-spliced `GraphViewRepository::expand_cluster_nodes`, so both
+//! endpoints are readable, but an edge between them may not be. That is
+//! `F-edges-unfiltered` in `docs/tenancy/progress.json`.
 //!
 //! `themes_overview` (backlog 57917c13) runs on a [`AppState::read_as`]
 //! connection too, and is viewer-scoped by the spliced `claims` predicate in
@@ -55,10 +57,6 @@
 //! members only (`scripts/theme_lib.py::public_label_source`); a label stored
 //! before that rule shares the theme-label residual above.
 //!
-//! The other site, `overview`, is a routed GET that holds no `Viewer` at all.
-//! Its owner is `D-PR16-theme-cluster-viewer-scope`, an open entry that
-//! explicitly has no control.
-//!
 //! [`AppState::read_as`]: crate::AppState::read_as
 
 use axum::{
@@ -66,7 +64,6 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::middleware::bearer::ViewerExtractor;
@@ -174,7 +171,7 @@ pub struct OverviewResponse {
     pub status: Option<&'static str>,
     pub supernodes: Vec<Supernode>,
     pub cluster_edges: Vec<ClusterEdgeOut>,
-    /// Count of every supernode in the run. Emitted only when the request
+    /// Count of every supernode the caller can read a member of. Emitted only when the request
     /// carried a bound (see [`OverviewParams::is_bounded`]), so the default
     /// body keeps its exact shape.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,17 +182,23 @@ pub struct OverviewResponse {
     pub truncated: Option<bool>,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+/// One cluster, every field aggregated over the members the CALLER can read
+/// (backlog 82d84fc9), never the stored `graph_clusters` values. See
+/// [`epigraph_db::repos::graph_view::ClusterSummaryRow`] for each field.
+#[derive(Debug, Serialize)]
 pub struct Supernode {
     pub cluster_id: Uuid,
     pub label: String,
     pub size: i32,
     pub mean_betp: Option<f64>,
+    /// Always `claim`: a cluster's members are claims.
     pub dominant_type: Option<String>,
     pub dominant_frame_id: Option<Uuid>,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+/// Edges the caller can read between readable members of clusters `a` and `b`,
+/// counted into `weight`; never the stored `cluster_edges` weight.
+#[derive(Debug, Serialize)]
 pub struct ClusterEdgeOut {
     pub a: Uuid,
     pub b: Uuid,
@@ -205,8 +208,7 @@ pub struct ClusterEdgeOut {
 /// Query params of `GET /api/v1/graph/communities/overview`.
 ///
 /// Every bound is opt-in: with none of `limit`, `min_size`, `include_edges`
-/// or `edge_limit` present the handler returns today's unbounded body,
-/// unchanged. `color_by` is not a bound.
+/// or `edge_limit` present the handler returns the unbounded body. `color_by` is not a bound.
 ///
 /// The presence of ANY of those four keys selects the bounded response shape,
 /// even when its value bounds nothing: `?include_edges=true` alone still adds
@@ -221,7 +223,7 @@ pub struct OverviewParams {
     /// `1..=OVERVIEW_BOUND_MAX`.
     #[serde(default)]
     pub limit: Option<i64>,
-    /// Drop supernodes whose `size` is below this. A FILTER, not a cap: with
+    /// Drop supernodes whose `size` (as the caller sees it) is below this. A FILTER, not a cap: with
     /// no `limit` every qualifying supernode and (without `edge_limit`) every
     /// edge among them still comes back, so a caller with a body budget must
     /// also pass `limit` and `edge_limit`.
@@ -256,6 +258,8 @@ impl OverviewParams {
 pub struct ExpandResponse {
     pub cluster_id: Uuid,
     pub truncated: bool,
+    /// Members the CALLER can read, never the stored `graph_clusters.size`
+    /// (backlog 82d84fc9). `total_size - nodes.len()` is what the budget cut.
     pub total_size: i64,
     pub nodes: Vec<NodeOut>,
     pub edges: Vec<EdgeOut>,
@@ -318,9 +322,14 @@ const fn default_hops() -> i64 {
 /// Cluster-level overview of the latest clustering run: supernodes and the
 /// edges between them.
 ///
-/// With no bound in the query string this returns EVERY supernode of the run
-/// (`size DESC`) and EVERY cluster edge, exactly as before the bounds existed;
-/// epigraph-gui reads that shape. A caller with a body budget (the Explorer
+/// Viewer-scoped (backlog 82d84fc9): only clusters the caller can read a
+/// member of, each aggregate recomputed over the readable members, and edge
+/// weights over the readable edges between them. Ordering, `min_size`,
+/// `limit`, `total_supernodes` and `truncated` all follow those recomputed
+/// numbers, so none of them moves with a member the caller cannot read.
+///
+/// With no bound in the query string this returns EVERY such supernode
+/// (`size DESC`) and EVERY such cluster edge; epigraph-gui reads that shape. A caller with a body budget (the Explorer
 /// BFF) opts in with [`OverviewParams`]:
 ///
 /// * `limit` / `min_size` select the top supernodes by `size DESC, id ASC`,
@@ -331,18 +340,29 @@ const fn default_hops() -> i64 {
 ///
 /// A bounded response also carries `total_supernodes` and `truncated`.
 pub async fn overview(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Query(params): Query<OverviewParams>,
 ) -> Result<Json<OverviewResponse>, (axum::http::StatusCode, String)> {
-    let pool: &PgPool = &state.db_pool;
-    // The latest-run lookup lives in `ClusterRunRepository::latest`, not here.
-    // The SQL is byte-identical to the copy that used to be inlined, so no
-    // request can tell them apart today — which is exactly why the copy was
-    // dangerous: the day the shared one changes (migration 028's `algo` filter,
-    // or a tie-break on `run_id`), the first symptom is
-    // `GET /claims/:id/placement` handing out an id this route no longer
-    // recognises, and no behavioural test would have caught the drift.
-    let latest = epigraph_db::ClusterRunRepository::latest(pool)
+    use epigraph_db::GraphViewRepository;
+
+    let mut read = state.read_as(&viewer).await.map_err(|e| {
+        tracing::error!(
+            target: "tenancy.scoped_read",
+            error = %e,
+            handler = "overview",
+            "could not acquire a viewer-stamped connection"
+        );
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to acquire a scoped connection".to_string(),
+        )
+    })?;
+    // The latest-run lookup lives in `ClusterRunRepository::latest`, not here:
+    // the day it changes, an inlined copy would make
+    // `GET /claims/:id/placement` hand out an id this route no longer
+    // recognises.
+    let latest = epigraph_db::ClusterRunRepository::latest(&mut *read)
         .await
         .map_err(internal_db)?;
     let Some(epigraph_db::ClusterRunRow {
@@ -362,95 +382,54 @@ pub async fn overview(
             truncated: None,
         }));
     };
-    if params.is_bounded() {
-        return overview_bounded(pool, run_id, generated_at, degraded, &params).await;
-    }
-    let supernodes: Vec<Supernode> = sqlx::query_as::<_, Supernode>(
-        "SELECT id AS cluster_id, label, size, mean_betp, dominant_type, dominant_frame_id
-         FROM graph_clusters
-         WHERE run_id = $1
-         ORDER BY size DESC",
-    )
-    .bind(run_id)
-    .fetch_all(pool)
-    .await
-    .map_err(internal)?;
-    let cluster_edges: Vec<ClusterEdgeOut> = sqlx::query_as::<_, ClusterEdgeOut>(
-        "SELECT cluster_a AS a, cluster_b AS b, weight
-         FROM cluster_edges
-         WHERE run_id = $1",
-    )
-    .bind(run_id)
-    .fetch_all(pool)
-    .await
-    .map_err(internal)?;
-    Ok(Json(OverviewResponse {
-        run_id: Some(run_id),
-        generated_at: Some(generated_at),
-        degraded,
-        status: None,
-        supernodes,
-        cluster_edges,
-        total_supernodes: None,
-        truncated: None,
-    }))
-}
 
-/// The opt-in bounded body of [`overview`]. Runs on the caller's `pool` so the
-/// handler keeps its single `.db_pool` site.
-async fn overview_bounded(
-    pool: &PgPool,
-    run_id: Uuid,
-    generated_at: chrono::DateTime<chrono::Utc>,
-    degraded: bool,
-    params: &OverviewParams,
-) -> Result<Json<OverviewResponse>, (axum::http::StatusCode, String)> {
     let clamp = |n: i64| n.clamp(1, OVERVIEW_BOUND_MAX);
-    let node_limit = params.limit.map(clamp);
-    // `LIMIT NULL` is `LIMIT ALL` in Postgres.
-    let supernodes: Vec<Supernode> = sqlx::query_as::<_, Supernode>(
-        "SELECT id AS cluster_id, label, size, mean_betp, dominant_type, dominant_frame_id
-         FROM graph_clusters
-         WHERE run_id = $1 AND ($2::int IS NULL OR size >= $2)
-         ORDER BY size DESC, id ASC
-         LIMIT $3",
+    let page = GraphViewRepository::cluster_overview(
+        &mut *read,
+        &viewer,
+        run_id,
+        degraded,
+        params.min_size,
+        params.limit.map(clamp),
     )
-    .bind(run_id)
-    .bind(params.min_size)
-    .bind(node_limit)
-    .fetch_all(pool)
     .await
-    .map_err(internal)?;
-    let (total,): (i64,) = sqlx::query_as("SELECT count(*) FROM graph_clusters WHERE run_id = $1")
-        .bind(run_id)
-        .fetch_one(pool)
-        .await
-        .map_err(internal)?;
+    .map_err(internal_db)?;
+    let total = page.total;
+    let supernodes: Vec<Supernode> = page
+        .clusters
+        .into_iter()
+        .map(|c| Supernode {
+            cluster_id: c.cluster_id,
+            label: c.label,
+            size: c.size,
+            mean_betp: c.mean_betp,
+            dominant_type: Some("claim".to_string()),
+            dominant_frame_id: c.dominant_frame_id,
+        })
+        .collect();
     let nodes_cut = i64::try_from(supernodes.len()).unwrap_or(i64::MAX) < total;
 
     let mut edges_cut = false;
-    let cluster_edges = if params.include_edges.unwrap_or(true) {
+    // The clustering job writes no inter-cluster edges for a degraded run (its
+    // clusters are frames, not communities), so none are recomputed for one.
+    let cluster_edges = if params.include_edges.unwrap_or(true) && !degraded {
         // Restrict to the induced subgraph only when the supernode set was
         // actually bounded; with `edge_limit` alone every cluster is returned
         // and shipping every id as an array would be pure overhead.
         let induced: Option<Vec<Uuid>> = (params.limit.is_some() || params.min_size.is_some())
             .then(|| supernodes.iter().map(|s| s.cluster_id).collect());
         let edge_limit = params.edge_limit.map(clamp);
-        // One row past the cap distinguishes "cut" from "exactly fit".
-        let mut edges: Vec<ClusterEdgeOut> = sqlx::query_as::<_, ClusterEdgeOut>(
-            "SELECT cluster_a AS a, cluster_b AS b, weight
-             FROM cluster_edges
-             WHERE run_id = $1
-               AND ($2::uuid[] IS NULL OR (cluster_a = ANY($2) AND cluster_b = ANY($2)))
-             ORDER BY weight DESC, cluster_a, cluster_b
-             LIMIT $3",
+        let mut edges = GraphViewRepository::cluster_overview_edges(
+            &mut *read,
+            &viewer,
+            run_id,
+            epigraph_jobs::cluster_graph::runner::EPISTEMIC_RELATIONSHIPS,
+            induced.as_deref(),
+            // One row past the cap distinguishes "cut" from "exactly fit".
+            edge_limit.map(|n| n + 1),
         )
-        .bind(run_id)
-        .bind(induced)
-        .bind(edge_limit.map(|n| n + 1))
-        .fetch_all(pool)
         .await
-        .map_err(internal)?;
+        .map_err(internal_db)?;
         if let Some(cap) = edge_limit.and_then(|n| usize::try_from(n).ok()) {
             if edges.len() > cap {
                 edges.truncate(cap);
@@ -458,9 +437,18 @@ async fn overview_bounded(
             }
         }
         edges
+            .into_iter()
+            .map(|e| ClusterEdgeOut {
+                a: e.a,
+                b: e.b,
+                weight: e.weight,
+            })
+            .collect()
     } else {
         vec![]
     };
+
+    let bounded = params.is_bounded();
     Ok(Json(OverviewResponse {
         run_id: Some(run_id),
         generated_at: Some(generated_at),
@@ -468,19 +456,19 @@ async fn overview_bounded(
         status: None,
         supernodes,
         cluster_edges,
-        total_supernodes: Some(total),
-        truncated: Some(nodes_cut || edges_cut),
+        total_supernodes: bounded.then_some(total),
+        truncated: bounded.then_some(nodes_cut || edges_cut),
     }))
 }
 
 /// Expand one cluster into its member claims.
 ///
-/// The node projection is read as the caller's `Viewer`. `label` here is
+/// Everything is read as the caller's `Viewer`. A node's `label` is
 /// `claims.content` verbatim, so before PR-07 this endpoint returned other
 /// tenants' claim text to any authenticated principal that knew (or guessed,
-/// from `/graph/overview`) a cluster id. The surrounding run/cluster metadata
-/// is not viewer-filtered — those tables carry no tenancy columns; see
-/// `GraphViewRepository`'s module docs.
+/// from `/graph/overview`) a cluster id. `total_size` counts the members the
+/// caller can read, and a cluster with none is the same 404 as a cluster that
+/// is not in the latest run (backlog 82d84fc9).
 pub async fn expand(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
@@ -488,14 +476,8 @@ pub async fn expand(
     Query(params): Query<ExpandParams>,
 ) -> Result<Json<ExpandResponse>, (axum::http::StatusCode, String)> {
     use axum::http::StatusCode;
-    // ONE viewer-stamped connection for all four statements this handler runs:
-    // the two run/cluster metadata probes below, `expand_cluster_nodes`, and
-    // `fetch_subgraph_edges`. Only the node projection is viewer-filtered —
-    // `graph_cluster_runs`, `graph_clusters` and the `edges` read carry no
-    // predicate here, and stamping the connection does not give them one. What
-    // the shared connection buys is that the filtered read runs under the same
-    // tenancy context as the unfiltered metadata it is joined to in the
-    // response, rather than under a different one.
+    // ONE viewer-stamped connection for every statement this handler runs, so
+    // they all run under the same tenancy context.
     let mut read = state.read_as(&viewer).await.map_err(|e| {
         tracing::error!(
             target: "tenancy.scoped_read",
@@ -517,16 +499,16 @@ pub async fn expand(
     let Some(run_id) = latest_run.map(|r| r.run_id) else {
         return Err((StatusCode::NOT_FOUND, "no completed run".into()));
     };
-    let cluster_exists: Option<(i64,)> =
-        sqlx::query_as("SELECT size::bigint FROM graph_clusters WHERE id = $1 AND run_id = $2")
-            .bind(cluster_id)
-            .bind(run_id)
-            .fetch_optional(&mut *read)
-            .await
-            .map_err(internal)?;
-    let Some((total_size,)) = cluster_exists else {
+    let total_size = epigraph_db::GraphViewRepository::cluster_visible_size(
+        &mut *read, &viewer, cluster_id, run_id,
+    )
+    .await
+    .map_err(internal_db)?;
+    if total_size == 0 {
+        // Unknown, or no member the caller can read: one answer, so a cluster
+        // of unreadable claims is not confirmed to exist.
         return Err((StatusCode::NOT_FOUND, "cluster not in latest run".into()));
-    };
+    }
 
     let budget = params.budget.max(1);
     let allowlist = resolve_relationship_filter(params.relationships.as_deref());
@@ -567,14 +549,8 @@ pub async fn expand(
         fetch_subgraph_edges(&mut read, &node_ids, allowlist.as_deref()).await?;
 
     // PR-07: `truncated` means "the budget cut this response short", so it is
-    // derived from the budget, not from `graph_clusters.size`.
-    //
-    // `total_size` is raw cluster metadata (`graph_clusters` carries no tenancy
-    // columns), while `nodes` is now viewer-filtered. `total_size > nodes.len()`
-    // therefore reports `true` for a response that is complete *for this
-    // viewer*, and a client paging on the flag would page forever without ever
-    // seeing another row. The difference `total_size - nodes.len()` was also an
-    // exact count of how many claims in the cluster the caller cannot see.
+    // derived from the budget. Both it and `total_size` are viewer-scoped, so
+    // neither tells the caller about a member it cannot read.
     Ok(Json(ExpandResponse {
         cluster_id,
         truncated: nodes.len() as i64 >= budget,
