@@ -52,7 +52,8 @@ from maintenance_dsn import maintenance_dsn
 import theme_lib
 
 
-JUDGE_MODEL = "claude-haiku-4-5"  # informational only; the CLI picks the model
+# The model the judge runs on, and the `judge_model` stored on each edge.
+JUDGE_MODEL = "claude-haiku-5-5"
 
 # The anchor_label stored on an INSTANTIATES edge when the paper claim or its
 # target's text is not public (stored_anchor_label). Not derived from any text.
@@ -177,7 +178,7 @@ def hnsw_review_l2_candidates(conn, claim_id: str, top_k: int = 8, min_sim: floa
 def judge_via_claude(paper_text: str, label: str, description: str) -> dict:
     prompt = JUDGE_PROMPT.format(paper=paper_text[:1500], label=label[:60], description=description[:250])
     proc = subprocess.run(
-        ["claude", "-p", prompt, "--output-format", "json"],
+        ["claude", "-p", prompt, "--output-format", "json", "--model", JUDGE_MODEL],
         capture_output=True, text=True, timeout=90, check=False,
     )
     if proc.returncode != 0:
