@@ -34,7 +34,7 @@ row carries a signature, not whether it verifies. See
   crates directly, call the HTTP API, or drive it through the MCP server.
 - **Researchers and analysts** who query the graph from an MCP client such as
   Claude Code. The MCP tools cover recall, neighbourhood traversal,
-  challenge and verify, and backlog management.
+  challenge and verify, document ingest, workflows and backlog management.
 - **Operators** who run an EpiGraph instance for other people. Start with
   [`docs/deploy.md`](docs/deploy.md).
 - **Contributors** who extend the kernel. See [`CLAUDE.md`](CLAUDE.md).
@@ -63,12 +63,83 @@ row carries a signature, not whether it verifies. See
 | `server` | `crates/epigraph-api` | The HTTP API. Listens on port 8080 by default. Almost every route needs an OAuth2 Bearer token. |
 | `epigraph-migrate` | `crates/epigraph-api` | Applies the SQL migrations in `migrations/` and exits. The API never migrates by itself unless you ask it to. |
 | `epigraph-mcp-full` | `crates/epigraph-mcp` | The MCP server. It speaks stdio by default and HTTP with `--listen`. |
-| `bootstrap_clients`, `epigraph-operator` and other CLIs | `crates/epigraph-cli` | Setup and maintenance tools. `bootstrap_clients` creates the first OAuth clients. |
+| `drain_jobs` | `crates/epigraph-api` | Runs the queued background jobs once and exits. The API server runs no jobs itself, so a deployment schedules this one. |
+| `epigraph-operator` | `crates/epigraph-cli` | Audited administrative acts, on a maintenance database login. |
+| `bootstrap_clients`, `ingest_git` and other CLIs | `crates/epigraph-cli` | Setup, ingest and maintenance tools. `bootstrap_clients` creates the first OAuth clients. |
 
 All of them use one PostgreSQL 16 database with the `pgvector` extension,
 version 0.8.0 or newer: the semantic search and recall queries set
 `hnsw.iterative_scan`, which pgvector 0.8.0 introduced. `epigraph-migrate`
 and the server refuse an older one.
+
+Two optional services are built and deployed separately, and the quickstart
+does not start them:
+
+- [`services/explorer`](services/explorer/README.md): the EpiGraph Explorer,
+  a web UI for browsing claims, evidence, belief, provenance and graph views.
+  It reads through the HTTP API with the signed-in viewer's own token.
+- [`services/nli`](services/nli/README.md): a CPU service that scores whether
+  one text entails or contradicts another, for the stance scripts.
+
+## What works today
+
+- **Claims and evidence.** Submit, supersede, retract, challenge and verify
+  claims. A retraction is its own recorded act, distinct from replacing a
+  claim with a newer one, and a challenger can withdraw a challenge.
+- **Belief.** Dempster-Shafer combination over frames, with perspectives that
+  re-weight sources when a belief is read. `compare_methods` shows one
+  claim's evidence under several combination rules side by side.
+- **Recall.** Hybrid semantic and lexical search over MCP (`recall`,
+  `recall_with_context`) and HTTP (`POST /api/v1/recall`,
+  `POST /api/v1/recall/context`). Options add a theme-based route, retired
+  claims and a recency preference.
+- **Ingest.** Documents, workflows, and a repository's commit and PR history,
+  broken down into claims linked to their source.
+- **Hypotheses and experiments.** Create a hypothesis, record experiments and
+  results, and feed the analysis back into belief, over HTTP and the CLIs.
+- **Workflows.** Versioned, step-based plans with recorded runs, outcome
+  reports and per-run metrics.
+- **Groups and privacy.** Every claim belongs to a group. PostgreSQL row
+  security limits what each caller reads and writes, claims can be shared
+  with a team or made public, and content can be sealed (encrypted).
+- **Rulings Docket.** Open decisions with their supporting dossiers, over
+  MCP, HTTP and the Explorer. Only a human operator can record a ruling.
+- **Access.** OAuth2 with scoped tokens, and optional passkey elevation for
+  administrators.
+- **Extension points.** Downstream products add MCP tools by federation and
+  HTTP routes through a router seam. Both are described in
+  [`CLAUDE.md`](CLAUDE.md).
+
+## What is not finished
+
+These parts exist in the code but are off, partial or not reachable yet:
+
+- **Atom-level belief.** Attributing evidence to single-fact claims, and
+  deriving a compound claim's belief from them, is still rolling out behind
+  the `EPIGRAPH_*` belief-mode flags. The defaults keep the legacy
+  behaviour. The `progressive` and `strict` compound modes and the inference
+  layer are not wired. `/health` reports both the configured and the served
+  modes.
+- **Belief propagation** can be computed, but the API refuses to apply its
+  updates unless `EPIGRAPH_BP_APPLY=on`.
+- **Local embeddings.** Stored vectors come from OpenAI's API. The tables for
+  several embedding spaces exist, but nothing reads or writes them yet, and
+  there is no on-host embedding provider.
+- **Sketch search** (`POST /api/v1/search/sketch`) answers 503 with the
+  embedding providers available today. It needs one that embeds images and
+  also owns the stored vectors.
+- **Candidate claims and edges**, stored without moving belief until someone
+  commits them, exist in the database and the engine. No MCP tool, HTTP route
+  or CLI exposes the commit and reject steps yet.
+- **Triples and entities.** The tables and HTTP routes exist, but nothing
+  fills them, so the MCP server no longer offers those tools.
+- **Hypotheses and experiments over MCP.** No kernel MCP tool creates either
+  one, so an MCP-only client cannot drive that loop.
+- **Explorer writes.** Recording a docket ruling is the only change the
+  Explorer can make to the graph. Everything else in it is read-only.
+
+One removal has a date: the MCP tool `get_provenance_chain` refuses calls
+from 2027-01-31. Use `get_provenance` with `shape: "chain"` instead.
 
 ## Quickstart (local trial)
 
@@ -179,6 +250,10 @@ Everything else under `docs/` is listed, one line per area, in
 Newest first. Each line gives the commit that changed this file. Where a
 commit reached `main` through a merge, the PR is given as "via #N".
 
+- 2026-12-21: added "What works today" and "What is not finished", checked
+  against `main` at 19596a204. The table of binaries now lists `drain_jobs`
+  and `epigraph-operator` separately, and the optional Explorer and NLI
+  services are named.
 - 2026-11-27 (backlog 953d5707): the opening no longer says each agent signs
   what it asserts. The server attests: MCP with its key, the HTTP claim
   routes with the API's key when one is configured. Added the "Who signs"
