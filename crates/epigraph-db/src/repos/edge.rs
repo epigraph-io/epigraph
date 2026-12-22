@@ -3593,9 +3593,12 @@ impl EdgeRepository {
     /// in force). The relationship is compared case-folded, as the plan
     /// readers' legacy rows require.
     async fn refuse_plan_executes(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<(), DbError> {
+        // Edge public, plan owner group, plan public, session principal. The
+        // two plan columns are NULL when the caller cannot read the plan row.
+        type PlanEdgeRow = (bool, Option<Uuid>, Option<bool>, Option<Uuid>);
         // Runtime-checked, not `query!`: no new statement enters the offline
         // cache.
-        let row: Option<(bool, Option<Uuid>, Option<bool>, Option<Uuid>)> = sqlx::query_as(
+        let row: Option<PlanEdgeRow> = sqlx::query_as(
             "SELECT e.visibility = 'public', \
                     w.owner_group_id, \
                     w.visibility = 'public', \
