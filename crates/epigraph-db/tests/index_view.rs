@@ -1,4 +1,4 @@
-//! `ClaimRepository::marked_duplicates_of`: the label-dedup `index_view` read.
+//! `ClaimRepository::marked_duplicates_of`: every duplicate of a canonical.
 //!
 //! A marked duplicate leaves the index (it is not current) and keeps what it
 //! knew. This read returns, for each canonical, every claim marked a duplicate
