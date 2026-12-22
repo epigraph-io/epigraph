@@ -2437,6 +2437,133 @@ fn the_relabel_script_reads_the_record_the_seal_writes() {
     }
 }
 
+// The themes a seal empties (backlog 288801f8)
+// -------------------------------------------------------------------------
+
+async fn theme_of(pool: &PgPool, claim: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT theme_id FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("read theme_id")
+}
+
+/// A member that waits for its embedding: themed, with none stored.
+async fn place_unembedded(pool: &PgPool, claim: Uuid, theme: Uuid) {
+    sqlx::query("UPDATE claims SET theme_id = $2, embedding = NULL WHERE id = $1")
+        .bind(claim)
+        .bind(theme)
+        .execute(pool)
+        .await
+        .expect("place an unembedded member");
+}
+
+/// After real seals, the maintenance role settles the themes they left with
+/// no centroid: one with no embedded member is retired (its row deleted, its
+/// unembedded member unthemed), one whose waiting member was embedded since is
+/// re-seeded from it. A theme that still has a centroid, and one with none
+/// that no seal's record names (just created), are left alone. The read-only
+/// listing names the same themes and writes nothing, a second settle finds
+/// nothing, and an application session is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPool) {
+    use epigraph_db::repos::claim_theme::SealEmptiedThemes;
+    use epigraph_db::ClaimThemeRepository;
+
+    let world = seed_world(&pool).await;
+    let retired = seed_theme(&pool, "seal-emptied-retired").await;
+    let reseeded = seed_theme(&pool, "seal-emptied-reseeded").await;
+    let alive = seed_theme(&pool, "seal-touched-alive").await;
+    let mut sealed = Vec::new();
+    for (i, theme) in [retired, reseeded, alive].into_iter().enumerate() {
+        let claim = seed_sealable_claim(&pool, &world, &format!("sealed member {i}")).await;
+        place_in_theme(&pool, claim, theme, 0).await;
+        sealed.push(claim);
+    }
+    let left_behind = seed_sealable_claim(&pool, &world, "never embedded").await;
+    place_unembedded(&pool, left_behind, retired).await;
+    let waiting = seed_sealable_claim(&pool, &world, "embedded after the seal").await;
+    place_unembedded(&pool, waiting, reseeded).await;
+    let kept = seed_sealable_claim(&pool, &world, "the live theme's other member").await;
+    place_in_theme(&pool, kept, alive, 1).await;
+    for theme in [retired, reseeded, alive] {
+        recompute(&pool, theme).await;
+    }
+
+    let mut payloads = Vec::new();
+    for claim in &sealed {
+        payloads.push(seal_payload(&pool, *claim).await);
+    }
+    assert_eq!(commit_seal(&pool, &world, &payloads).await.len(), 3);
+    let fresh = seed_theme(&pool, "just created, no centroid yet").await;
+    place_in_theme(&pool, waiting, reseeded, 1).await;
+    for theme in [retired, reseeded] {
+        assert!(
+            theme_state(&pool, theme, 1).await.1,
+            "CALIBRATION: the seal left {theme} with no centroid"
+        );
+    }
+
+    let want = SealEmptiedThemes {
+        reseed: vec![reseeded],
+        retire: vec![retired],
+        unrecorded: vec![fresh],
+    };
+    let (listed, untouched, settled, again) =
+        viewer_fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+            let listed = ClaimThemeRepository::seal_emptied_themes(&mut conn).await;
+            let untouched: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM claim_themes WHERE centroid IS NULL")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("count the themes with no centroid");
+            let settled = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn).await;
+            let again = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn).await;
+            (conn, (listed, untouched, settled, again))
+        })
+        .await;
+    assert_eq!(listed.expect("list"), want);
+    assert_eq!(untouched, 3, "the listing writes nothing");
+    assert_eq!(settled.expect("settle"), want);
+    assert_eq!(
+        again.expect("settle again"),
+        SealEmptiedThemes {
+            unrecorded: vec![fresh],
+            ..SealEmptiedThemes::default()
+        },
+        "a second settle finds nothing to do"
+    );
+
+    let mut left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM claim_themes")
+        .fetch_all(&pool)
+        .await
+        .expect("list themes");
+    left.sort_unstable();
+    let mut expected = vec![reseeded, alive, fresh];
+    expected.sort_unstable();
+    assert_eq!(left, expected, "only the emptied theme is deleted");
+    assert_eq!(theme_of(&pool, left_behind).await, None);
+    assert_eq!(theme_of(&pool, waiting).await, Some(reseeded));
+    let (count, null, distance) = theme_state(&pool, reseeded, 1).await;
+    assert_eq!((count, null), (1, false), "re-seeded from its one member");
+    assert!(
+        distance.expect("a centroid") < 1e-6,
+        "the centroid is the embedded member's vector, not the sealed one's"
+    );
+    assert_eq!(theme_of(&pool, kept).await, Some(alive));
+
+    viewer_fixture::grant_app_privileges(&pool, "epigraph_app").await;
+    let refused = viewer_fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        let r = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn).await;
+        (conn, r)
+    })
+    .await;
+    assert!(
+        matches!(refused, Err(epigraph_db::DbError::InvalidData { .. })),
+        "an application session must be refused, not see nothing to do: {refused:?}"
+    );
+}
+
 // =========================================================================
 // The theme channel at 3072 dimensions (backlog 288801f8)
 // =========================================================================

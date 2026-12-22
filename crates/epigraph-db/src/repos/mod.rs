@@ -233,9 +233,9 @@ pub use claim_retraction::{
 pub use claim_shift::ShiftedPair;
 pub use claim_theme::{
     centroid_columns_for_dim, BoundaryClaimRow, ClaimThemeRepository, ClaimThemeRow,
-    DistantClaimsRow, NeighbourhoodThemeCoverage, RecomputedThemeRow, SplitCandidateRow,
-    ThemeMemberRow, ThemeOverviewCursor, ThemeOverviewPage, ThemeOverviewRow, ThemeSummaryRow,
-    UnthemedAssignmentPreviewRow, THEME_OVERVIEW_PAGE_MAX,
+    DistantClaimsRow, NeighbourhoodThemeCoverage, RecomputedThemeRow, SealEmptiedThemes,
+    SplitCandidateRow, ThemeMemberRow, ThemeOverviewCursor, ThemeOverviewPage, ThemeOverviewRow,
+    ThemeSummaryRow, UnthemedAssignmentPreviewRow, THEME_OVERVIEW_PAGE_MAX,
 };
 pub use claim_version::{ClaimVersionRepository, ClaimVersionRow};
 pub use claim_visibility::{

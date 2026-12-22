@@ -2,11 +2,12 @@
 //! Themes are topic clusters; each claim belongs to at most one theme.
 
 use crate::errors::DbError;
+use crate::repos::privatization::{SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY};
 use crate::repos::vector_scan::{
     begin_exact_vector_scan, begin_iterative_hnsw, exact_retry_or_first_pass,
 };
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use sqlx::{Connection, PgPool, Row};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -228,6 +229,23 @@ pub struct RecomputedThemeRow {
     pub id: Uuid,
     pub label: String,
     pub claim_count: i32,
+}
+
+/// The themes with no centroid (`claim_themes.centroid` NULL, so no claim can
+/// be assigned to them), sorted by what
+/// [`ClaimThemeRepository::settle_seal_emptied_themes`] does with each. Ids
+/// only, each list in id order: a theme's label may still summarise the text
+/// of the claim whose seal emptied it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SealEmptiedThemes {
+    /// Emptied by a seal, and holding an embedded member again: re-seeded
+    /// from its members.
+    pub reseed: Vec<Uuid>,
+    /// Emptied by a seal, and still without an embedded member: retired.
+    pub retire: Vec<Uuid>,
+    /// Without a centroid, but named by no seal's record (a theme an operator
+    /// just created, for example): left alone, only reported.
+    pub unrecorded: Vec<Uuid>,
 }
 
 /// Validate `centroid_dim` and return the `(theme_centroid_col,
@@ -1506,6 +1524,131 @@ impl ClaimThemeRepository {
         }
 
         Ok(results)
+    }
+
+    /// The themes with no centroid, classified, read-only (backlog 288801f8):
+    /// what [`Self::settle_seal_emptied_themes`] would re-seed, retire and
+    /// leave alone.
+    ///
+    /// A theme counts as emptied by a seal only when a
+    /// [`SEAL_THEMES_TOUCHED_EVENT`] record names it. A NULL centroid alone
+    /// is not enough: [`Self::create`] writes a theme before its centroid.
+    ///
+    /// # Errors
+    /// `DbError::InvalidData` on a session that is not privileged (it could
+    /// read neither the records nor every member), or a failed statement.
+    pub async fn seal_emptied_themes(
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<SealEmptiedThemes, DbError> {
+        super::claim::require_privileged_session(&mut *conn, "listing the themes a seal emptied")
+            .await?;
+        let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+            r"
+            SELECT t.id,
+                   EXISTS (SELECT 1 FROM public.claims c
+                            WHERE c.theme_id = t.id AND c.embedding IS NOT NULL),
+                   EXISTS (SELECT 1 FROM public.security_events e
+                            WHERE e.event_type = $1
+                              AND e.details -> $2 ? t.id::text)
+              FROM public.claim_themes t
+             WHERE t.centroid IS NULL
+             ORDER BY t.id
+            ",
+        )
+        .bind(SEAL_THEMES_TOUCHED_EVENT)
+        .bind(SEAL_TOUCHED_THEME_IDS_KEY)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(DbError::from)?;
+        let mut out = SealEmptiedThemes::default();
+        for (id, has_embedded_member, recorded) in rows {
+            match (recorded, has_embedded_member) {
+                (false, _) => out.unrecorded.push(id),
+                (true, true) => out.reseed.push(id),
+                (true, false) => out.retire.push(id),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Settle the themes a privatization seal left with no centroid (backlog
+    /// 288801f8), in one transaction, and return what was done:
+    ///
+    /// * one that holds an embedded member again (a member that was waiting
+    ///   for its embedding got one) is RE-SEEDED: its centroid and count are
+    ///   recomputed with [`Self::recompute_centroid_for_theme`]'s
+    ///   definitions, so it takes claims again;
+    /// * one that still holds none is RETIRED: its remaining members, all
+    ///   without an embedding, become unthemed (the unthemed-assignment
+    ///   sweep places each one once it is embedded), and the row is deleted.
+    ///   Its layout, map-level and neighbourhood rows go with it (`ON DELETE
+    ///   CASCADE`), and so does its label, which may still summarise the
+    ///   sealed text and has no public embedded member left to be re-derived
+    ///   from.
+    ///
+    /// Idempotent. Nothing else is touched ([`SealEmptiedThemes::unrecorded`]
+    /// is returned, not acted on). An unseal does not bring a retired theme
+    /// back; the unsealed claim is themed by the same sweep.
+    ///
+    /// Members are updated before theme rows, the order a seal takes the same
+    /// locks in. A theme that gains a member between the two statements keeps
+    /// its row and is left out of the returned `retire`; the next call settles
+    /// it.
+    ///
+    /// # Errors
+    /// `DbError::InvalidData` on a session that is not privileged, or a failed
+    /// statement; nothing is written either way.
+    pub async fn settle_seal_emptied_themes(
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<SealEmptiedThemes, DbError> {
+        let mut tx = conn.begin().await.map_err(DbError::from)?;
+        let mut found = Self::seal_emptied_themes(&mut tx).await?;
+        if !found.reseed.is_empty() {
+            found.reseed = sqlx::query_scalar(
+                r"
+                UPDATE public.claim_themes t
+                   SET centroid = m.centroid, claim_count = m.n, updated_at = now()
+                  FROM (SELECT c.theme_id, avg(c.embedding)::vector(1536) AS centroid,
+                               count(*)::int4 AS n
+                          FROM public.claims c
+                         WHERE c.theme_id = ANY($1) AND c.embedding IS NOT NULL
+                         GROUP BY c.theme_id) m
+                 WHERE t.id = m.theme_id AND t.centroid IS NULL
+                RETURNING t.id
+                ",
+            )
+            .bind(&found.reseed)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(DbError::from)?;
+            found.reseed.sort_unstable();
+        }
+        if !found.retire.is_empty() {
+            sqlx::query(
+                "UPDATE public.claims SET theme_id = NULL, updated_at = now() \
+                  WHERE theme_id = ANY($1) AND embedding IS NULL",
+            )
+            .bind(&found.retire)
+            .execute(&mut *tx)
+            .await
+            .map_err(DbError::from)?;
+            found.retire = sqlx::query_scalar(
+                r"
+                DELETE FROM public.claim_themes t
+                 WHERE t.id = ANY($1)
+                   AND t.centroid IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM public.claims c WHERE c.theme_id = t.id)
+                RETURNING t.id
+                ",
+            )
+            .bind(&found.retire)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(DbError::from)?;
+            found.retire.sort_unstable();
+        }
+        tx.commit().await.map_err(DbError::from)?;
+        Ok(found)
     }
 
     /// One page of the themes overview for `viewer`: every theme with at least
