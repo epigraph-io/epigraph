@@ -268,7 +268,7 @@ pub use event::{EventCursor, EventQuery, EventRepository, EventRow};
 pub use evidence::{
     DatasetEvidence, DerivationEvidence, EvidenceAtTimeRow, EvidenceClaimLink, EvidenceDetailRow,
     EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceListFilter, EvidenceListRow,
-    EvidenceRepository, EvidenceSearchResult, EvidenceTenancy,
+    EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, FigureClaimSearchResult,
 };
 pub use experiment::{
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,

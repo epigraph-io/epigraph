@@ -273,6 +273,7 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("rulings_record::put_dossier", Scope("claims:write")),
     ("rulings_record::record_ruling", Scope("claims:write")),
     ("search::semantic_search", Exempt(READ_ONLY_POST)),
+    ("sketch_search::sketch_search", Exempt(READ_ONLY_POST)),
     ("spans::close_span", Scope("claims:write")),
     ("spans::create_span", Scope("claims:write")),
     ("staging::analyze_rejection", Exempt(PURE_COMPUTE)),

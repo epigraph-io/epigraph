@@ -1995,10 +1995,16 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
     // `<table>_provenance_log_inherit_tenancy` arms (claims, evidence,
     // reasoning_traces, frames, edges, agents) re-stamp a record's rows when
     // the record changes its pair.
+    // 37 SINCE MIGRATION 426 (backlog 75d6dd3c), arm (c)'s set unmoved:
+    // `experiments_inherit_tenancy` and `experiment_results_inherit_tenancy`
+    // stamp an experiment with its hypothesis's pair and a result with its
+    // experiment's at INSERT, and `claims_experiments_inherit_tenancy` and
+    // `experiments_experiment_results_inherit_tenancy` re-stamp them when the
+    // parent changes its pair.
     assert_eq!(
         rows.len(),
-        33,
-        "expected 33 tenancy triggers — 3 named (claims_require_tenancy, \
+        37,
+        "expected 37 tenancy triggers — 3 named (claims_require_tenancy, \
          edges_tenancy, claims_propagate_tenancy) plus one \
          *_inherit_tenancy per claim-derived tier-A table (16 since migration 354 \
          dropped the harvester tables, and 089's and 173's stamps with them; 17 \
@@ -2010,9 +2016,10 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
          workflows_workflow_outcome_reports_inherit_tenancy, plus migration 368's \
          workflows_edges_inherit_tenancy, plus migration 421's \
          provenance_log_inherit_tenancy and its six \
-         <table>_provenance_log_inherit_tenancy follow arms. Found {}: \
+         <table>_provenance_log_inherit_tenancy follow arms, plus migration 426's \
+         two experiment stamps and two follows. Found {}: \
          {rows:?}. A different count means migration 070 arm (c)'s table set \
-         moved or a 240, 363, 368 or 421 trigger is gone, which is a D1 change and needs a \
+         moved or a 240, 363, 368, 421 or 426 trigger is gone, which is a D1 change and needs a \
          decision, not a silent edit.",
         rows.len()
     );
@@ -2448,6 +2455,11 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // migration, which gives each row its record's tenancy and FORCEs the
     // table itself; reached through `tier_a` in the test below.
     "provenance_log",
+    // A hypothesis's experiments and their results (426, backlog 75d6dd3c):
+    // tier-A since that migration, which gives each row its parent's tenancy
+    // and FORCEs both tables itself; reached through `tier_a` below.
+    "experiments",
+    "experiment_results",
     // Team-group invitations (263, backlog triage T75): FORCEd by the
     // migration that creates them; no tenancy columns, so reached through
     // GROUP_INVITATION_TABLES below.
@@ -2671,13 +2683,17 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
     // with both tenancy columns and FORCEs it.
     // 31 -> 32 (backlog 95c3f4fc): migration 421 gives `provenance_log` both
     // columns (its record's pair) and FORCEs it.
+    // 32 -> 34 (backlog 75d6dd3c): migration 426 gives `experiments` (its
+    // hypothesis's pair) and `experiment_results` (its experiment's) both
+    // columns and FORCEs them.
     assert_eq!(
         tier_a.len(),
-        32,
+        34,
         "migration 062's tier_a is 25 relations less the two harvester tables 354 drops, \
          183 adds workflows, 210 the three atlas_map_* tables, 240 \
          behavioral_executions, 246 papers, 363 workflow_outcome_reports, 420 \
-         claim_embeddings and 421 provenance_log; got {}: \
+         claim_embeddings, 421 provenance_log and 426 experiments and \
+         experiment_results; got {}: \
          {tier_a:?}",
         tier_a.len()
     );
