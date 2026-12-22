@@ -11,10 +11,9 @@
 //!   the seed, so the next pass selects nothing;
 //! * the selection (under the served `[matcher.eligibility]`) keeps an
 //!   unlabelled claim and a topic-labelled one, and drops a `status` marker
-//!   claim, a `telemetry` claim, a `journal-status` claim (a
-//!   `STATUS_CLAIM_LABELS` entry), a `workflow_step` and a `daily-journal`
-//!   claim (matcher `exclude_labels`), a host-provenance `event` claim, a
-//!   claim with no embedding, an already-stamped claim, a non-current claim
+//!   claim (alone or beside another label), a `telemetry` claim, a
+//!   `workflow_step` and a `daily-journal` claim (matcher `exclude_labels`), a
+//!   host-provenance `event` claim, a claim with no embedding, an already-stamped claim, a non-current claim
 //!   and a claim older than the window; a wider window picks the older claim
 //!   up; the cap takes the oldest first;
 //! * with the matcher's gate turned off (`exclude_labels = []`, which also
@@ -285,11 +284,7 @@ async fn recent_selection_skips_status_scanned_superseded_and_old_claims(pool: P
     .await;
     // Dropped by the status-label filter, whatever the matcher config.
     let mut status_drops = Vec::new();
-    for labels in [
-        &["status"][..],
-        &["telemetry"],
-        &["notes", "journal-status"],
-    ] {
+    for labels in [&["status"][..], &["telemetry"], &["notes", "status"]] {
         status_drops.push(
             insert_claim(
                 &pool,
