@@ -1,13 +1,13 @@
 //! Migration 427's `epigraph_group_member_roster(group)` (backlog a73da110):
 //! the LIVE members of one group, direct and role-derived, with their roles,
 //! answered only to a session whose principal is a live member of the group,
-//! or an agent live-linked to a person who is a live direct member of it
-//! (`epigraph_reads_group_roster(group)` decides both).
+//! or an agent acting (107's acting link) for a person who is a live direct
+//! member of it (`epigraph_reads_group_roster(group)` decides both).
 //!
 //! Every gate arm is driven on the APPLICATION ROLE through the production
 //! stamp (`Viewer::resolve`, then `ScopedPool::read_as` on a downgraded
 //! `epigraph_app` pool). The refusals of an agent acting for a person also
-//! run on the harness superuser ([`ask`]): a STAMPED session is decided by its
+//! run on the harness superuser and the maintenance role ([`ask`]): a STAMPED session is decided by its
 //! principal whatever its login, and only an unstamped maintenance or
 //! superuser session reads the roster whole.
 //!
@@ -58,7 +58,10 @@ async fn operated(pool: &PgPool, operator: Uuid, label: &str) -> Uuid {
     let out = AgentRepository::link_operator(&mut conn, agent, operator)
         .await
         .expect("link the agent");
-    assert!(out.link_live, "PREMISE: a live link: {out:?}");
+    assert!(
+        out.link_live && out.membership_live,
+        "PREMISE: an acting link: {out:?}"
+    );
     agent
 }
 
@@ -146,8 +149,8 @@ fn want(t: &Team) -> Vec<(Uuid, String, String)> {
 
 /// Every live member, direct or derived, reads the same roster: the two
 /// direct rows with their stored roles and the two role-derived writers (the
-/// holder and its live-linked agent), never the lapsed row. Each row carries
-/// a `since`. Red before 427 (no such function) and red if the derived arm
+/// holder and its live-linked agent), never the lapsed row. The `since` values
+/// are pinned by [`since_is_when_each_membership_began`]. Red before 427 (no such function) and red if the derived arm
 /// is dropped (a derived member then sees only the direct rows) or if the
 /// direct arm reads raw `revoked_at IS NULL` rows (the lapsed row appears).
 #[sqlx::test(migrations = "../../migrations")]
@@ -162,10 +165,6 @@ async fn every_live_member_reads_the_direct_and_derived_roster(pool: PgPool) {
     ] {
         let rows = roster_as(&pool, &scoped, as_agent, t.group).await;
         assert_eq!(sorted(shape(&rows)), want(&t), "{who}: the live roster");
-        assert!(
-            rows.iter().all(|r| r.3.is_some()),
-            "{who}: every row has a since: {rows:?}"
-        );
         assert!(
             rows.iter().all(|r| r.0 != t.lapsed),
             "{who}: the lapsed row is not listed"
@@ -379,6 +378,151 @@ async fn a_member_both_direct_and_derived_has_a_row_per_source(pool: PgPool) {
     );
 }
 
+/// `since` is exact: a direct row's is its `joined_at`; a role-derived row's
+/// (the holder's and its agent's alike) is the LATER of the binding's creation
+/// and the start of the holder's assignment, whichever that is; and when two
+/// bindings derive the same role it is the EARLIER of the two instants. Red if
+/// the derived value is the binding's creation alone, the assignment's start
+/// alone or the latest instant, or the direct one is anything but the row's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn since_is_when_each_membership_began(pool: PgPool) {
+    let t = team(&pool, "since").await;
+    // A holder whose assignment started a second before the binding existed
+    // (123 allows a start up to a minute in the past).
+    let (early, _) = fixture::seed_human_operator(&pool, "since-early").await;
+    sqlx::query(
+        "SELECT public.epigraph_grant_role($1, $2, b.created_at - interval '1 second', NULL, \
+                                           NULL, 'fixture grant') \
+           FROM group_role_bindings b WHERE b.id = $3",
+    )
+    .bind(ROLE)
+    .bind(early)
+    .bind(t.binding)
+    .execute(&pool)
+    .await
+    .expect("grant the role from before the binding");
+    let joined = |agent: Uuid| {
+        let (pool, group) = (pool.clone(), t.group);
+        async move {
+            sqlx::query_scalar::<_, DateTime<Utc>>(
+                "SELECT joined_at FROM group_memberships \
+                  WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+            )
+            .bind(group)
+            .bind(agent)
+            .fetch_one(&pool)
+            .await
+            .expect("joined_at")
+        }
+    };
+    let bound: DateTime<Utc> =
+        sqlx::query_scalar("SELECT created_at FROM group_role_bindings WHERE id = $1")
+            .bind(t.binding)
+            .fetch_one(&pool)
+            .await
+            .expect("the binding");
+    let assigned: DateTime<Utc> =
+        sqlx::query_scalar("SELECT valid_from FROM role_assignments WHERE id = $1")
+            .bind(t.assignment)
+            .fetch_one(&pool)
+            .await
+            .expect("the assignment");
+    assert!(
+        assigned > bound,
+        "PREMISE: assigned after the binding: {assigned} > {bound}"
+    );
+    let mut expected = vec![
+        (t.owner, "direct".to_string(), Some(joined(t.owner).await)),
+        (t.writer, "direct".to_string(), Some(joined(t.writer).await)),
+        (t.derived, "role-derived".to_string(), Some(assigned)),
+        (t.derived_agent, "role-derived".to_string(), Some(assigned)),
+        (early, "role-derived".to_string(), Some(bound)),
+    ];
+    expected.sort();
+    let scoped = app_scoped(&pool).await;
+    let read = || async {
+        let mut got: Vec<_> = roster_as(&pool, &scoped, t.owner, t.group)
+            .await
+            .into_iter()
+            .map(|(a, _, source, since)| (a, source, since))
+            .collect();
+        got.sort();
+        got
+    };
+    assert_eq!(read().await, expected, "one binding");
+
+    // A second role, bound and granted later, derives the same member role for
+    // the same holder: the earlier instant stays.
+    let second = "role:group-member-roster-second";
+    fixture::bind_new_role_to_group(&pool, second, t.group, "writer", true).await;
+    fixture::grant_role_now(&pool, second, t.derived).await;
+    assert_eq!(read().await, expected, "a later binding does not re-date");
+}
+
+/// Every kind of agent a binding admits is listed. An agent bound to the
+/// holder by a client allowance (149), not a link, is listed under an
+/// `include_agents` binding; under an `attached_agents` binding (179) the
+/// ATTACHED agent of the holder is listed and its unattached sibling is not.
+/// Red if the enumeration skips allowances, or enumerates agents only for
+/// `include_agents` bindings: the omission is otherwise silent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_allowlisted_and_an_attached_agent_of_a_holder_are_listed(pool: PgPool) {
+    let t = team(&pool, "agents").await;
+    let scoped = app_scoped(&pool).await;
+    let (_, allowed) = delegation::delegator(&pool, t.derived, t.group, None, true).await;
+    let mut expected = want(&t);
+    expected.push((allowed, "writer".into(), "role-derived".into()));
+    assert_eq!(
+        sorted(shape(&roster_as(&pool, &scoped, t.owner, t.group).await)),
+        sorted(expected),
+        "the holder's allowlisted agent is a listed member"
+    );
+
+    let (owner, _) = fixture::seed_human_operator(&pool, "agents-att-owner").await;
+    let group = fixture::verb_team_group(&pool, "Synthetic Attached Team", owner).await;
+    let (holder, _) = fixture::seed_human_operator(&pool, "agents-att-holder").await;
+    let attached = operated(&pool, holder, "agents-attached").await;
+    let unattached = operated(&pool, holder, "agents-unattached").await;
+    let role = "role:group-member-roster-attached";
+    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query(
+            "SELECT public.epigraph_define_group_role($1, 'fixture team role', $2, 'writer', \
+                                                      'attached_agents'::text, 'fixture binding')",
+        )
+        .bind(role)
+        .bind(group)
+        .execute(&mut *conn)
+        .await
+        .expect("bind the role in the attached mode");
+        (conn, ())
+    })
+    .await;
+    fixture::grant_role_now(&pool, role, holder).await;
+    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query(
+            "SELECT public.epigraph_attach_agent_to_role($1, $2, now() - interval '5 seconds', \
+                                                         NULL, 'fixture attach')",
+        )
+        .bind(role)
+        .bind(attached)
+        .execute(&mut *conn)
+        .await
+        .expect("attach the agent");
+        (conn, ())
+    })
+    .await;
+    let rows = sorted(shape(&roster_as(&pool, &scoped, owner, group).await));
+    assert_eq!(
+        rows,
+        sorted(vec![
+            (owner, "admin".into(), "direct".into()),
+            (holder, "writer".into(), "role-derived".into()),
+            (attached, "writer".into(), "role-derived".into()),
+        ]),
+        "the attached agent is listed, its unattached sibling {unattached} is not"
+    );
+}
+
 /// A personal group answers only the caller's own rows: its owner does not
 /// read the acting rows of its linked agents, and a linked agent (a live
 /// member of its human's personal group) reads only its own row.
@@ -471,7 +615,9 @@ async fn the_roster_is_a_maintenance_definer_the_app_role_may_call(pool: PgPool)
     );
 }
 
-/// The undo runbook removes both functions and nothing else calls them.
+/// The undo runbook removes both functions, and no function left in the
+/// catalog names either (a string body records no dependency, so the DROPs
+/// alone would not show a caller left broken).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_undo_runbook_drops_both_functions(pool: PgPool) {
     const COUNT: &str = "SELECT count(*) FROM pg_proc \
@@ -490,6 +636,15 @@ async fn the_undo_runbook_drops_both_functions(pool: PgPool) {
         .await
         .expect("count");
     assert_eq!(after, 0, "both are gone");
+    let callers: Vec<String> = sqlx::query_scalar(
+        "SELECT oid::regprocedure::text FROM pg_proc \
+          WHERE prosrc LIKE '%epigraph_group_member_roster%' \
+             OR prosrc LIKE '%epigraph_reads_group_roster%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("callers");
+    assert!(callers.is_empty(), "no body still names them: {callers:?}");
 }
 
 /// The plan with many UNRELATED holders: 40 people once held the bound role
@@ -602,16 +757,23 @@ async fn the_roster_plan_skips_unrelated_and_historical_holders(pool: PgPool) {
 /// member list both surfaces serve (`None` = refused).
 type Answer = (i64, Option<Vec<(Uuid, String, String)>>);
 
+/// The application role, for [`ask`].
+const APP: Option<&str> = Some("epigraph_app");
+/// The harness superuser, for [`ask`].
+const SUPERUSER: Option<&str> = None;
+/// The maintenance role, for [`ask`].
+const MAINTENANCE: Option<&str> = Some("epigraph_maintenance");
+
 /// Ask for `group` as `agent`, in one transaction stamped `(agent, [group])`,
-/// on the application role or (`app_role == false`) on the harness superuser.
+/// on `role` ([`APP`], [`MAINTENANCE`] or [`SUPERUSER`]).
 /// The stamp is FORGED to hold the group whatever the agent's own viewer
 /// holds, as any holder of the application DSN can, so a refusal is the
 /// authority check's and never the stamp's.
-async fn ask(pool: &PgPool, app_role: bool, agent: Uuid, group: Uuid) -> Answer {
+async fn ask(pool: &PgPool, role: Option<&str>, agent: Uuid, group: Uuid) -> Answer {
     let viewer = Viewer::resolve(pool, agent).await.expect("resolve");
     let mut tx = pool.begin().await.expect("begin");
-    if app_role {
-        sqlx::query("SET LOCAL SESSION AUTHORIZATION epigraph_app")
+    if let Some(role) = role {
+        sqlx::query(&format!("SET LOCAL SESSION AUTHORIZATION {role}"))
             .execute(&mut *tx)
             .await
             .expect("downgrade");
@@ -645,16 +807,17 @@ async fn ask(pool: &PgPool, app_role: bool, agent: Uuid, group: Uuid) -> Answer 
     (raw, listed)
 }
 
-/// `agent` is refused the roster of `group` on both roles, exactly as an id
-/// that names no group is.
+/// `agent` is refused the roster of `group` on every role, exactly as an id
+/// that names no group is. The privileged logins are included on purpose: a
+/// STAMPED session is decided by its principal, never by its login.
 async fn assert_refused(pool: &PgPool, who: &str, agent: Uuid, group: Uuid) {
-    for app_role in [true, false] {
-        let unknown = ask(pool, app_role, agent, Uuid::new_v4()).await;
-        assert_eq!(unknown, (0, None), "{who}: an unknown id, app={app_role}");
+    for role in [APP, MAINTENANCE, SUPERUSER] {
+        let unknown = ask(pool, role, agent, Uuid::new_v4()).await;
+        assert_eq!(unknown, (0, None), "{who}: an unknown id, role={role:?}");
         assert_eq!(
-            ask(pool, app_role, agent, group).await,
+            ask(pool, role, agent, group).await,
             unknown,
-            "{who}: refused as an unknown id is, app={app_role}"
+            "{who}: refused as an unknown id is, role={role:?}"
         );
     }
 }
@@ -666,11 +829,11 @@ async fn assert_reads(
     group: Uuid,
     want: &[(Uuid, String, String)],
 ) {
-    for app_role in [true, false] {
+    for role in [APP, SUPERUSER] {
         assert_eq!(
-            ask(pool, app_role, agent, group).await,
+            ask(pool, role, agent, group).await,
             (want.len() as i64, Some(want.to_vec())),
-            "{who} reads the roster, app={app_role}"
+            "{who} reads the roster, role={role:?}"
         );
     }
 }
@@ -723,16 +886,21 @@ async fn an_agent_linked_to_a_live_member_reads_the_roster(pool: PgPool) {
     assert_eq!(n, 0, "a stamp without the group reads no roster");
 }
 
-/// Each way the agent's authority ends refuses its next read, on both roles,
-/// with the group still in the stamp: the link retires, the human's row is
-/// revoked, or the human's registration is revoked (its row then lapses,
-/// unrevoked). Every case is first admitted.
+/// Each way the agent's authority ends refuses its next read, on every role,
+/// with the group still in the stamp: the link retires; the link LAPSES
+/// because the agent's row in its human's personal group is revoked (107's
+/// ordinary revoke) or because the human's own row there is; the human's team
+/// row is revoked; or the human's registration is revoked (its row then
+/// lapses, unrevoked). Every case is first admitted. The two lapse cases are
+/// red if the arm asks only that the link is not retired.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_acting_agent_loses_the_roster_with_its_link_or_its_human(pool: PgPool) {
     let t = team(&pool, "ends").await;
     let mut humans = Vec::new();
-    for i in 0..3 {
-        let (h, _) = fixture::seed_human_operator(&pool, &format!("ends-human-{i}")).await;
+    let mut personal = Vec::new();
+    for i in 0..5 {
+        let (h, own) = fixture::seed_human_operator(&pool, &format!("ends-human-{i}")).await;
+        personal.push(own);
         fixture::verb_team_group_add(&pool, t.group, h, "writer").await;
         let a = operated(&pool, h, &format!("ends-agent-{i}")).await;
         humans.push((h, a));
@@ -770,13 +938,50 @@ async fn an_acting_agent_loses_the_roster_with_its_link_or_its_human(pool: PgPoo
     )
     .await;
 
+    let (_, lapsed_agent) = humans[3];
+    delegation::revoke_membership(&pool, lapsed_agent, personal[3]).await;
+    let (selfless, selfless_agent) = humans[4];
+    delegation::revoke_membership(&pool, selfless, personal[4]).await;
+    for (who, human, agent) in [
+        (
+            "an agent whose acting row is revoked",
+            humans[3].0,
+            lapsed_agent,
+        ),
+        (
+            "an agent whose human's own personal row is revoked",
+            selfless,
+            selfless_agent,
+        ),
+    ] {
+        let premise: (bool, bool) = sqlx::query_as(
+            "SELECT NOT l.retired, public.epigraph_is_human_operator(l.operator_id) \
+               FROM operator_links l WHERE l.agent_id = $1",
+        )
+        .bind(agent)
+        .fetch_one(&pool)
+        .await
+        .expect("the link");
+        assert_eq!(
+            premise,
+            (true, true),
+            "PREMISE: {who}: the link is not retired and the human stays registered"
+        );
+        assert!(
+            fixture::has_unrevoked_row(&pool, t.group, human).await,
+            "PREMISE: {who}: the human is still on the team"
+        );
+        assert_refused(&pool, who, agent, t.group).await;
+    }
+
     // CALIBRATION: the refusals above are each agent's own; another live link
     // still reads.
-    let still = ask(&pool, true, t.owner_agent, t.group).await;
+    let still = ask(&pool, APP, t.owner_agent, t.group).await;
     assert!(still.1.is_some(), "a live link still reads: {still:?}");
 }
 
-/// A stamp that holds the group admits no agent whose person is not a live
+/// A stamp that holds the group admits no stranger, whatever the login (a
+/// STAMPED maintenance session included), and no agent whose person is not a live
 /// direct member: an agent of a stranger, an agent with no person at all, an
 /// agent of a holder whose binding admits the holder only (234 follows direct
 /// rows; whether a role reaches the holder's agents is the binding's rule),
@@ -787,6 +992,7 @@ async fn a_stamp_without_a_live_link_to_a_direct_member_reads_no_roster(pool: Pg
     let t = team(&pool, "nolink").await;
     let (stranger, _) = fixture::seed_human_operator(&pool, "nolink-stranger").await;
     let stranger_agent = operated(&pool, stranger, "nolink-stranger-agent").await;
+    assert_refused(&pool, "a stranger", stranger, t.group).await;
     assert_refused(&pool, "an agent of a non-member", stranger_agent, t.group).await;
 
     let (alone, _) = fixture::seed_agent_with_group(&pool, "nolink-alone").await;
@@ -801,7 +1007,7 @@ async fn a_stamp_without_a_live_link_to_a_direct_member_reads_no_roster(pool: Pg
     fixture::grant_role_now(&pool, holder_role, holder).await;
     let holder_agent = operated(&pool, holder, "nolink-holder-agent").await;
     assert!(
-        ask(&pool, true, holder, holder_team).await.1.is_some(),
+        ask(&pool, APP, holder, holder_team).await.1.is_some(),
         "PREMISE: the holder itself is a live member"
     );
     assert_refused(
@@ -826,17 +1032,18 @@ async fn a_stamp_without_a_live_link_to_a_direct_member_reads_no_roster(pool: Pg
 
 /// Acting for a person never opens that person's PERSONAL group. A linked
 /// agent normally holds its own row there and reads only that row; once the
-/// row is revoked the live link alone reads nothing.
+/// row is revoked (which also ends the acting link) the unretired link reads
+/// nothing.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_live_link_alone_never_opens_the_humans_personal_group(pool: PgPool) {
+async fn an_unretired_link_never_opens_the_humans_personal_group(pool: PgPool) {
     let (human, personal) = fixture::seed_human_operator(&pool, "closed-human").await;
     let agent = operated(&pool, human, "closed-agent").await;
-    for app_role in [true, false] {
-        let (raw, listed) = ask(&pool, app_role, agent, personal).await;
+    for role in [APP, SUPERUSER] {
+        let (raw, listed) = ask(&pool, role, agent, personal).await;
         let listed = listed.expect("the agent holds its own row");
         assert!(
             raw >= 1 && !listed.is_empty() && listed.iter().all(|r| r.0 == agent),
-            "app={app_role}: the agent reads its own row only: {listed:?}"
+            "role={role:?}: the agent reads its own row only: {listed:?}"
         );
     }
     delegation::revoke_membership(&pool, agent, personal).await;
@@ -846,8 +1053,8 @@ async fn a_live_link_alone_never_opens_the_humans_personal_group(pool: PgPool) {
             .fetch_one(&pool)
             .await
             .expect("the link");
-    assert!(live, "PREMISE: the link is still live");
-    assert_refused(&pool, "a live link without a row", agent, personal).await;
+    assert!(live, "PREMISE: the link is not retired");
+    assert_refused(&pool, "an unretired link without a row", agent, personal).await;
 }
 
 /// `operator_links` rows one roster read by `agent` touches, `(by sequential

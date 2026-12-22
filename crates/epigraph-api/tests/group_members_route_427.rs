@@ -93,9 +93,15 @@ fn members(v: &Value) -> Vec<(Uuid, String, String)> {
         .unwrap_or_else(|| panic!("members in {v}"))
         .iter()
         .map(|m| {
-            for field in ["display_name", "kind", "since"] {
-                assert!(m.get(field).is_some(), "{field} in {m}");
-            }
+            // The name may be null; the kind and the instant may not.
+            assert!(m.get("display_name").is_some(), "display_name in {m}");
+            assert!(m["kind"].is_string(), "kind in {m}");
+            assert!(
+                m["since"]
+                    .as_str()
+                    .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()),
+                "since is a timestamp in {m}"
+            );
             (
                 m["agent_id"]
                     .as_str()
@@ -327,18 +333,22 @@ async fn handler_as(
 
 /// An agent live-linked to a live direct member reads its person's team, and
 /// with the SAME viewer (the team still in its stamp) gets the 403 body an
-/// unknown id gets once the link retires or the person leaves. Red while only
-/// a live member is admitted.
+/// unknown id gets once the link retires, the agent's acting row in the
+/// person's personal group is revoked, or the person leaves. Red while only a
+/// live member is admitted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_handler_admits_an_agent_acting_for_a_member_until_that_ends(pool: PgPool) {
     let t = team(&pool).await;
     let state = app_role_state(&pool).await;
     let retired = delegation::linked_principal(&pool, t.writer, "gmr-agent-a").await;
     let orphaned = delegation::linked_principal(&pool, t.writer, "gmr-agent-b").await;
+    let lapsed = delegation::linked_principal(&pool, t.writer, "gmr-agent-c").await;
     // Every viewer is resolved while both links are live, so each later call
     // still stamps the team (a `Viewer` is not `Clone`: one per call).
     let mut calls = Vec::new();
-    for agent in [retired, retired, retired, orphaned, orphaned] {
+    for agent in [
+        retired, retired, retired, lapsed, lapsed, orphaned, orphaned,
+    ] {
         let v = epigraph_db::Viewer::resolve(&pool, agent)
             .await
             .expect("resolve");
@@ -367,6 +377,21 @@ async fn the_handler_admits_an_agent_acting_for_a_member_until_that_ends(pool: P
         handler_as(&state, next(), retired, t.group).await,
         unknown,
         "a retired link"
+    );
+
+    let (status, body) = handler_as(&state, next(), lapsed, t.group).await;
+    assert_eq!(status, StatusCode::OK, "CALIBRATION: still acting: {body}");
+    let personal: Uuid =
+        sqlx::query_scalar("SELECT operator_group_id FROM operator_links WHERE agent_id = $1")
+            .bind(lapsed)
+            .fetch_one(&pool)
+            .await
+            .expect("the person's personal group");
+    delegation::revoke_membership(&pool, lapsed, personal).await;
+    assert_eq!(
+        handler_as(&state, next(), lapsed, t.group).await,
+        unknown,
+        "the agent's acting row is revoked"
     );
 
     let (status, body) = handler_as(&state, next(), orphaned, t.group).await;
@@ -432,6 +457,10 @@ async fn no_token_brings_an_operated_agent_to_the_route(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "PREMISE: a live delegation: {body}");
     let (status, body) = call(groups_read.clone(), Some(d.delegator), route.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "a delegated token: {body}");
+    assert!(
+        body.contains("delegated scope ceiling") && body.contains("also carries groups:read"),
+        "refused for its scope, before the route's own decision: {body}"
+    );
     let (status, body) = call(groups_read, None, route).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "its own token: {body}");
     assert!(body.contains("stdio-only"), "its own token: {body}");

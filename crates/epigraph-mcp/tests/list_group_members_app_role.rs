@@ -86,9 +86,15 @@ fn members(v: &serde_json::Value) -> Vec<(Uuid, String, String)> {
         .unwrap_or_else(|| panic!("members in {v}"))
         .iter()
         .map(|m| {
-            for field in ["display_name", "kind", "since"] {
-                assert!(m.get(field).is_some(), "{field} in {m}");
-            }
+            // The name may be null; the kind and the instant may not.
+            assert!(m.get("display_name").is_some(), "display_name in {m}");
+            assert!(m["kind"].is_string(), "kind in {m}");
+            assert!(
+                m["since"]
+                    .as_str()
+                    .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()),
+                "since is a timestamp in {m}"
+            );
             (
                 m["agent_id"]
                     .as_str()
@@ -225,7 +231,8 @@ async fn a_personal_group_lists_only_the_caller(pool: PgPool) {
 /// own signer is live-linked to a person, with the viewer the tool dispatch
 /// resolves for it. It lists its person's team and is not on the list. With
 /// that same viewer (the team still in its stamp) it is refused as an unknown
-/// id once the link retires, and likewise once the person leaves the team.
+/// id once the link retires, once its acting row in the person's personal group
+/// is revoked, and once the person leaves the team.
 /// Red while only a live member is admitted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stdio_agent_acting_for_a_member_lists_the_team_until_that_ends(pool: PgPool) {
@@ -237,7 +244,10 @@ async fn a_stdio_agent_acting_for_a_member_lists_the_team_until_that_ends(pool: 
         .await
         .expect("link the signer");
     drop(conn);
-    assert!(out.link_live, "PREMISE: a live link: {out:?}");
+    assert!(
+        out.link_live && out.membership_live,
+        "PREMISE: an acting link: {out:?}"
+    );
     let viewer = request_viewer(&server, None).await.expect("stdio viewer");
     assert_eq!(viewer.principal(), Some(agent), "PREMISE: the signer calls");
 
@@ -278,6 +288,22 @@ async fn a_stdio_agent_acting_for_a_member_lists_the_team_until_that_ends(pool: 
         .await
         .expect("restore the link");
     assert!(ask(t.group).await.is_ok(), "CALIBRATION: the link is back");
+    let personal = out.operator_group_id;
+    delegation::revoke_membership(&pool, agent, personal).await;
+    assert_eq!(
+        ask(t.group).await,
+        refused(t.group),
+        "the agent's acting row is revoked"
+    );
+    sqlx::query(
+        "UPDATE group_memberships SET revoked_at = NULL WHERE agent_id = $1 AND group_id = $2",
+    )
+    .bind(agent)
+    .bind(personal)
+    .execute(&pool)
+    .await
+    .expect("restore the acting row");
+    assert!(ask(t.group).await.is_ok(), "CALIBRATION: acting again");
     delegation::revoke_membership(&pool, t.writer, t.group).await;
     assert_eq!(
         ask(t.group).await,
