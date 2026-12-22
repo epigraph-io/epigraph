@@ -587,3 +587,18 @@ pub async fn operator_of_author(
             .await?,
     )
 }
+
+/// Create a file a run writes about its rows (a manifest): new, and readable
+/// by its owner only, whatever the umask. It names rows, and may carry titles,
+/// that other users of the host may not read in the graph.
+///
+/// # Errors
+/// The file exists or cannot be created.
+pub(crate) fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}

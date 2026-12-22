@@ -106,7 +106,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, PgPool};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -927,10 +927,7 @@ struct Manifest {
 
 impl Manifest {
     fn create_new(path: &Path, header: &Value) -> anyhow::Result<Self> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
+        let file = super::create_private(path)
             .with_context(|| format!("creating manifest {}", path.display()))?;
         let mut m = Self {
             file,

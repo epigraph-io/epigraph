@@ -629,6 +629,12 @@ async fn narrowest_gives_each_work_the_row_its_claims_need_and_reverses(pool: Pg
     let mixed_row = paper_by_key(&pool, &work_key(merged, "mixed", Some("Hidden Title")))
         .await
         .expect("the mixed work's row");
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&manifest).unwrap().permissions()
+        ) & 0o777,
+        0o600
+    );
     let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
         "SELECT id, visibility::text, owner_group_id FROM papers WHERE id = ANY($1) \
           ORDER BY visibility::text",

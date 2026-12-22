@@ -429,6 +429,12 @@ async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes
     assert_eq!(claims().await, claims_before, "no claim changes");
 
     // Hashes only, and the replaced signature.
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&manifest).unwrap().permissions()
+        ) & 0o777,
+        0o600
+    );
     let text = std::fs::read_to_string(&manifest).unwrap();
     for private in [
         PASSAGE,
