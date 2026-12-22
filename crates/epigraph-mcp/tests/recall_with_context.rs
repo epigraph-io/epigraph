@@ -1415,7 +1415,7 @@ async fn candidate_pool_20_restricts_mcp_diverse_pool(pool: PgPool) {
         "candidate_pool=20 + pure-relevance MUST yield exactly the top-5 by similarity"
     );
 
-    // Rows 20..30 are strictly excluded by SQL `LIMIT 20` in candidates_in_themes_at_dim.
+    // Rows 20..30 are strictly excluded by SQL `LIMIT 20` in claims_in_themes_at_dim_since.
     // Their exclusion is the proof that 20 reached the SQL — a leak to the default 100
     // would still pure-relevance pick the same top-5, so we also assert the result is
     // EXACTLY the top-5 above.

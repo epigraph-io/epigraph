@@ -207,85 +207,6 @@ pub async fn find_similar_themes_at_dim<'e, E: PgExecutor<'e>>(
     .map_err(db_error_to_sqlx)
 }
 
-/// Pull up to `limit` candidate claims from the given themes, ranked by
-/// embedding similarity at `centroid_dim`.
-///
-/// Thin async wrapper over [`ClaimThemeRepository::claims_in_themes_at_dim`].
-/// See the repo method for column-interpolation safety notes.
-///
-/// # Callers: NONE, as of PR-29
-///
-/// Stated because a `pub` function with no caller is invisible to `dead_code`
-/// and the next reader would otherwise have to grep for it. Its one real caller
-/// was the REST `/api/v1/search/semantic?diverse=true` route, which PR-29 moved
-/// onto a viewer-stamped connection calling
-/// `ClaimThemeRepository::claims_in_themes_at_dim_since` directly (see
-/// [`find_similar_themes_at_dim`] for why the route bypasses these wrappers
-/// rather than widening them). [`run_diverse_pipeline_conn`] calls the repo's
-/// `_since` function directly, not this one; the only remaining mentions of
-/// this name in the workspace are comments.
-///
-/// Retained rather than removed: deleting a `pub` engine API is a decision for
-/// a shard that owns this crate's surface, not for a route conversion.
-pub async fn candidates_in_themes_at_dim(
-    conn: &mut PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    theme_ids: &[Uuid],
-    query_pgvec: &str,
-    limit: i32,
-    centroid_dim: u32,
-    paragraph_only: bool,
-) -> Result<Vec<(Uuid, String, f64)>, sqlx::Error> {
-    candidates_in_themes_at_dim_since(
-        conn,
-        viewer,
-        theme_ids,
-        query_pgvec,
-        limit,
-        centroid_dim,
-        paragraph_only,
-        None,
-    )
-    .await
-}
-
-/// [`candidates_in_themes_at_dim`] plus an optional `created_at >= since`
-/// candidate window.
-///
-/// Added as a sibling rather than a seventh parameter on the existing function
-/// so that the callers of [`candidates_in_themes_at_dim`] kept the exact call
-/// they had at the time.
-///
-/// The REST `/api/v1/search/semantic?diverse=true` route was the caller that
-/// rationale was written for, and it is no longer one: PR-29 has it call
-/// `ClaimThemeRepository::claims_in_themes_at_dim_since` directly on a
-/// viewer-stamped connection. See [`find_similar_themes_at_dim`] for why the
-/// route bypasses these wrappers rather than widening them.
-#[allow(clippy::too_many_arguments)]
-pub async fn candidates_in_themes_at_dim_since(
-    conn: &mut PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    theme_ids: &[Uuid],
-    query_pgvec: &str,
-    limit: i32,
-    centroid_dim: u32,
-    paragraph_only: bool,
-    since: Option<DateTime<Utc>>,
-) -> Result<Vec<(Uuid, String, f64)>, sqlx::Error> {
-    ClaimThemeRepository::claims_in_themes_at_dim_since(
-        conn,
-        viewer,
-        theme_ids,
-        query_pgvec,
-        limit,
-        centroid_dim,
-        paragraph_only,
-        since,
-    )
-    .await
-    .map_err(db_error_to_sqlx)
-}
-
 /// Flatten [`epigraph_db::DbError`] back to [`sqlx::Error`] at the
 /// engine boundary so pre-refactor callers keep their error types.
 ///
@@ -388,6 +309,12 @@ pub struct DiverseRetrievalConfig {
 /// unstamped application connection admits public rows only, whatever the viewer
 /// says (backlog 4cbd4192).
 ///
+/// The two connection-shape lints in `epigraph-db/tests/visibility_lint.rs`
+/// cannot see this function: they scan `epigraph-db/src/repos` only. What it
+/// reads is filtered because the repo functions it calls, which they do scan,
+/// each take the viewer. A new connection-taking function in this crate gets no
+/// check from them either.
+///
 /// Returns the selected `(claim_id, content, similarity)` tuples in
 /// `diverse_select` selection order. Returns `Ok(vec![])` when no themes
 /// exist, when the theme shortlist does not cover the query's nearest
@@ -468,7 +395,7 @@ pub async fn run_diverse_pipeline_conn(
     } else {
         bracket.rollback().await?;
     }
-    if !theme_coverage_allows_diverse(probe, "run_diverse_pipeline", config.centroid_dim) {
+    if !theme_coverage_allows_diverse(probe, "run_diverse_pipeline_conn", config.centroid_dim) {
         return Ok(vec![]);
     }
 

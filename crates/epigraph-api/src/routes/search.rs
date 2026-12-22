@@ -129,11 +129,10 @@ use uuid::Uuid;
 // `epigraph_db::ClaimThemeRepository` rather than through the
 // `epigraph_engine::diverse_retrieval` wrappers this file used to call.
 //
-// The wrappers take `pool: &PgPool` and are not generic, so keeping them would
-// have meant widening them — and `visibility_lint.rs::repos_dir()` is a
-// NON-RECURSIVE `read_dir` over `epigraph-db/src/repos`, so a connection-taking
-// form authored in `epigraph-engine` is invisible to BOTH connection-shape
-// lints. Calling the repo directly keeps every widened form inside the scan
+// The wrappers took `pool: &PgPool` and were not generic, so keeping them would
+// have meant widening them — and `visibility_lint.rs` scans only
+// `epigraph-db/src/repos`, so a connection-taking form authored in
+// `epigraph-engine` is invisible to BOTH connection-shape lints. Calling the repo directly keeps every widened form inside the scan
 // root where a control can see it, and matches CLAUDE.md's "routes call the repo
 // layer" rule.
 //
@@ -145,18 +144,9 @@ use uuid::Uuid;
 // `centroid_dim` is validated at the request boundary below (only 1536 is
 // served, backlog c54590e7) before either call runs, so it is unreachable.
 //
-// NEITHER WRAPPER IS DELETED, but they are no longer symmetrical and saying
-// otherwise would be a false claim about what this diff leaves behind:
-//
-// - `find_similar_themes_at_dim` KEEPS callers — `run_diverse_pipeline_conn` (which
-//   is how MCP `recall_with_context` reaches it; MCP does not call the wrapper
-//   directly) and `epigraph-engine/tests/diverse_retrieval_integration.rs`.
-// - `candidates_in_themes_at_dim` is left with NO caller anywhere in the
-//   workspace, tests included, by this change. `run_diverse_pipeline_conn` calls the
-//   `_since` sibling, and the only remaining mentions of the name are comments.
-//   It is retained rather than removed because deleting a `pub` engine API is
-//   not a conversion shard's call; recorded here so the next shard finds it
-//   already measured instead of re-deriving it.
+// `find_similar_themes_at_dim` remains, called only by
+// `epigraph-engine/tests/diverse_retrieval_integration.rs`. The candidate
+// wrappers had no caller left and are deleted (backlog 4cbd4192).
 #[cfg(feature = "db")]
 use epigraph_engine::diverse_retrieval::{DEFAULT_CANDIDATE_POOL, MAX_CANDIDATE_POOL};
 
@@ -1499,9 +1489,7 @@ pub async fn semantic_search(
             // - UNPINNED: `claims_in_themes_at_dim_since(.., since = None)`
             //   over the shortlist, unchanged. Same SQL shape as before, plus
             //   the level-filter knob for MCP; REST passes
-            //   `paragraph_only=false` to preserve pre-helper behaviour. It is
-            //   exactly what the `candidates_in_themes_at_dim` wrapper this file
-            //   used to call delegates to.
+            //   `paragraph_only=false` to preserve pre-helper behaviour.
             //
             // `None` when diverse mode does not apply: no themes, themes that
             // do not cover the query, or a pin with no candidate at this

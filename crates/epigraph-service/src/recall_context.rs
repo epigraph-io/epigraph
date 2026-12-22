@@ -759,7 +759,7 @@ async fn apply_graph_expansion(
 /// Refuse `diverse=true` together with `paper_doi_filter`.
 ///
 /// The diverse pipeline draws its candidates from the selected themes
-/// (`candidates_in_themes_at_dim`), which has no DOI predicate, so the filter
+/// (`claims_in_themes_at_dim_since`), which has no DOI predicate, so the filter
 /// used to be dropped without a word and the caller got claims from any paper
 /// while believing the result was scoped to one. Refused, as `recall` refuses
 /// `theme_id` beside `include_workflows`, until the predicate is wired.
@@ -915,7 +915,7 @@ pub async fn recall_with_context_core(
     //    `claims.embedding` (1536-d; the 3072-d column is offline-only).
     //
     // The `paper_doi_filter` does NOT apply to the diverse path —
-    // candidates_in_themes_at_dim has no DOI predicate — so the combination
+    // claims_in_themes_at_dim_since has no DOI predicate — so the combination
     // was refused above (`reject_diverse_with_paper_doi_filter`) and
     // `paper_doi_filter` is always `None` inside the `diverse` arm below.
     let diverse = params.diverse.unwrap_or(false);
