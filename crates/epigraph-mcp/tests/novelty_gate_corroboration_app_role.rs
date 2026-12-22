@@ -438,6 +438,83 @@ async fn a_public_paraphrase_corroborates_the_public_claim_it_duplicates(pool: P
     assert!(applied.contains("evidence_data"), "{b_body}");
 }
 
+/// Migration 438's `COR02` guard admits every MCP dedup hit on the
+/// application role: `submit_claim`, `memorize` and `batch_submit_claims`,
+/// each resubmitting the caller's own content, as an HTTP caller and as the
+/// stdio server's own agent. The edge write is best-effort (a refusal is
+/// logged and dropped), so the edges themselves are counted.
+///
+/// Red when the guard does not admit the principal: no CORROBORATED edge lands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_mcp_dedup_hit_writes_its_corroborated_edge_on_the_app_role(pool: PgPool) {
+    binary_truth(&pool).await;
+    let (a, _) = fixture::seed_agent_with_group(&pool, "corro-resubmit").await;
+    let server = app_server(&pool).await;
+    let stdio = server.server_agent_id().await.expect("server agent");
+    let home: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM group_memberships WHERE agent_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(stdio)
+    .fetch_one(&pool)
+    .await
+    .expect("the server agent's groups");
+    assert!(home > 0, "PREMISE: the stdio agent can write");
+
+    for (transport, agent, auth) in [("http", a, Some(token(a))), ("stdio", stdio, None)] {
+        for tool in ["submit_claim", "memorize", "batch_submit_claims"] {
+            let content = format!("resubmitted verbatim through {tool} over {transport}");
+            for attempt in ["first body", "second body"] {
+                let v = viewer(&pool, agent).await;
+                let out = match tool {
+                    "submit_claim" => {
+                        let params = submit(&content, attempt, "public", None, &[]);
+                        tools::claims::submit_claim(&server, &v, params, auth.as_ref()).await
+                    }
+                    "memorize" => {
+                        let params = MemorizeParams {
+                            content: content.clone(),
+                            confidence: Some(0.7),
+                            tags: None,
+                            novelty_threshold: None,
+                            visibility: Some("public".to_string()),
+                            group_id: None,
+                        };
+                        tools::memory::memorize(&server, &v, params, auth.as_ref()).await
+                    }
+                    _ => {
+                        let params = serde_json::from_value(serde_json::json!({
+                            "claims": [{
+                                "content": content,
+                                "visibility": "public",
+                                "methodology": "direct_observation",
+                                "evidence_data": attempt,
+                                "evidence_type": "empirical",
+                                "confidence": 0.8,
+                            }]
+                        }))
+                        .expect("batch params");
+                        tools::batch::batch_submit_claims(&server, &v, params, auth.as_ref()).await
+                    }
+                };
+                out.unwrap_or_else(|e| panic!("{tool} over {transport}: {e:?}"));
+            }
+            let claims = claims_with_content(&pool, &content).await;
+            assert_eq!(claims.len(), 1, "{tool} over {transport}: {claims:?}");
+            let mut verbs: Vec<String> = verb_edges(&pool, agent, claims[0].0)
+                .await
+                .into_iter()
+                .map(|(r, _)| r)
+                .collect();
+            verbs.sort_unstable();
+            assert_eq!(
+                verbs,
+                ["AUTHORED", "CORROBORATED"],
+                "{tool} over {transport}: the creation and the resubmit"
+            );
+        }
+    }
+}
+
 /// The same through `memorize`: B memorizes a public paraphrase of A's public
 /// claim and its memory corroborates A's claim instead of vanishing.
 #[sqlx::test(migrations = "../../migrations")]
