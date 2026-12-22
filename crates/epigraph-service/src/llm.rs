@@ -339,6 +339,10 @@ pub struct AnthropicClient {
 /// Production Anthropic API origin (no trailing slash).
 const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
 
+/// The model a request names when neither the caller nor `ENRICHMENT_MODEL`
+/// does.
+const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+
 /// `max_tokens` of every request. Thinking counts toward it, and a model that
 /// thinks by default does so even though the request never asks for it, so the
 /// cap leaves room for both the thinking and the JSON answer.
@@ -359,8 +363,7 @@ impl AnthropicClient {
         Ok(Self {
             auth: AuthMethod::ApiKey(api_key),
             model: model.unwrap_or_else(|| {
-                std::env::var("ENRICHMENT_MODEL")
-                    .unwrap_or_else(|_| "claude-sonnet-4-5-20250929".to_string())
+                std::env::var("ENRICHMENT_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string())
             }),
             http_client: reqwest::Client::new(),
             base_url: ANTHROPIC_API_BASE.to_string(),
@@ -381,8 +384,7 @@ impl AnthropicClient {
         Ok(Self {
             auth: AuthMethod::OAuthToken(token),
             model: model.unwrap_or_else(|| {
-                std::env::var("ENRICHMENT_MODEL")
-                    .unwrap_or_else(|_| "claude-sonnet-4-5-20250929".to_string())
+                std::env::var("ENRICHMENT_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string())
             }),
             http_client: reqwest::Client::new(),
             base_url: ANTHROPIC_API_BASE.to_string(),
@@ -733,7 +735,7 @@ mod tests {
         let client = AnthropicClient::new("test-key".to_string(), None).unwrap();
         let body = client.build_request_body("Hello world");
 
-        assert_eq!(body["model"], "claude-sonnet-4-5-20250929");
+        assert_eq!(body["model"], "claude-sonnet-5-5");
         assert_eq!(body["max_tokens"], 16_000);
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "Hello world");
@@ -802,7 +804,7 @@ mod tests {
     fn test_anthropic_client_with_oauth() {
         let client = AnthropicClient::with_oauth("sk-ant-oat01-test".to_string(), None).unwrap();
         assert!(client.is_oauth());
-        assert_eq!(client.model_name(), "claude-sonnet-4-5-20250929");
+        assert_eq!(client.model_name(), "claude-sonnet-5-5");
     }
 
     #[test]
@@ -843,7 +845,7 @@ mod tests {
             .expect("credentials are set")
             .expect("an Anthropic client");
         assert!(client.is_oauth(), "the OAuth token wins over the API key");
-        assert_eq!(client.model_name(), "claude-sonnet-4-5-20250929");
+        assert_eq!(client.model_name(), "claude-sonnet-5-5");
 
         std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
         std::env::remove_var("ANTHROPIC_API_KEY");
@@ -859,7 +861,7 @@ mod tests {
             .expect("credentials are set")
             .expect("an Anthropic client");
         assert!(!client.is_oauth(), "no OAuth token: the API key is used");
-        assert_eq!(client.model_name(), "claude-sonnet-4-5-20250929");
+        assert_eq!(client.model_name(), "claude-sonnet-5-5");
 
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
