@@ -7,8 +7,7 @@
 //! pool (a truth-value nudge, a bulk decay sweep, and a challenge resolve that
 //! also strengthened every default-deny policy), with no audit row and no
 //! viewer. They were deleted rather than given an audited admin write path
-//! nobody calls. The policy list and the challenge create/get routes have since
-//! been deleted too (backlog a9ef44ac, `legacy_agent_routes_removed.rs`).
+//! nobody calls; the challenge create/get routes stay.
 //!
 //! The arm sends each request with a `claims:admin` token, the scope the old
 //! handlers required, and asserts both that it is not routed (404) and that
@@ -135,19 +134,19 @@ async fn the_admin_policy_writes_are_not_routed(pool: PgPool) {
     )
     .await;
 
-    // Control: a kept claim read answers this token.
+    // Control: the kept challenge read answers this token.
     let kept = send(
         &router,
         &token,
         Method::GET,
-        &format!("/api/v1/claims/{challenge}"),
+        &format!("/api/v1/policy-challenges/{challenge}"),
         None,
     )
     .await;
     assert_eq!(
         kept,
         StatusCode::OK,
-        "CONTROL: GET /api/v1/claims/:id is mounted and serves this token, \
+        "CONTROL: GET /api/v1/policy-challenges/:id stays mounted and serves this token, \
          so a 404 below is the router's answer, not an auth refusal"
     );
 

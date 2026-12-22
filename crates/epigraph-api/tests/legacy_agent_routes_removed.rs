@@ -1,7 +1,7 @@
 #![cfg(feature = "db")]
 //! The legacy agent-framework routes are gone from both routers (backlog
-//! a9ef44ac): tasks, agent spans, gaps, voids, structural features, network
-//! policies and policy challenges. Conventions, skills and
+//! a9ef44ac): tasks, agent spans, gaps, voids, structural features, and the
+//! network-policy list. Policy challenges, conventions, skills and
 //! `/api/v1/analyze/unconstrained` stay.
 //!
 //! Two arms:
@@ -40,8 +40,6 @@ const REMOVED: &[&str] = &[
     "/api/v1/voids/density",
     "/api/v1/structural-features/:owner_id",
     "/api/v1/policies/network",
-    "/api/v1/policy-challenges",
-    "/api/v1/policy-challenges/:id",
 ];
 
 /// A path both router variants keep.

@@ -375,6 +375,12 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
          does. Definer answer.",
     ),
     (
+        "epigraph-api/src/routes/policies.rs",
+        "default_decl_for_author_pool",
+        1,
+        "Policies route, system agent's declaration on `state.db_pool`. Definer answer.",
+    ),
+    (
         "epigraph-cli/src/bin/hypothesis.rs",
         "default_decl_for_author",
         1,

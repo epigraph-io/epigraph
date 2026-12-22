@@ -1,19 +1,25 @@
 #![cfg(feature = "db")]
-//! Migration 148 through the REST surface: after the system agent's key
-//! rotates, no route mints a new holder of the public-constant key, and on an
-//! armed database with no registration `POST /api/v1/workflows/steps` still
-//! needs no system agent.
+//! Migration 148 through the REST surface: every route that writes as the
+//! workflow-ingest system agent (`POST /api/v1/workflows`,
+//! `POST /api/v1/workflows/steps`, `POST /api/v1/policy-challenges`) resolves
+//! it from the `system_agents` registry, so after a key rotation it authors as
+//! the REGISTERED agent and mints nothing, and on an armed database with no
+//! registration it refuses before writing anything.
 //!
-//! No REST handler writes AS the system agent any more: the last one,
-//! `POST /api/v1/policy-challenges`, was deleted (backlog a9ef44ac). The one
-//! resolver's rotation and armed-refusal behaviour is pinned in
-//! `epigraph-mcp/tests/system_agent_registry_resolver.rs`.
+//! The mutation each test kills is "this route still does its own key lookup":
+//! a leftover copy of the pre-148 body in
+//! `routes/workflows.rs::get_or_create_system_agent` (the one
+//! `routes/policies.rs::create_challenge` calls) would, after the rotation,
+//! miss the public-constant key and try to re-create it, which migration 148's
+//! `agents` guard refuses, so the route fails.
 //!
 //! Handlers are invoked directly with the caller's `ViewerExtractor` on an
 //! application-role `AppState`, as `claim_routes_bind_the_caller.rs` does; the
 //! harness superuser seeds, rotates keys and arms.
 //!
-//! Verified to fail: the provenance refusal moved
+//! Verified to fail: `routes/workflows.rs::get_or_create_system_agent` put back
+//! to the pre-148 key lookup -> `policy_challenge_after_rotation_*` answers 500
+//! (the re-mint is refused by the `agents` guard); the provenance refusal moved
 //! from the pre-pass into the author loop ->
 //! `provenance_refuses_an_author_naming_the_system_identity` finds the first
 //! author's edges (a partial write); the pre-pass's legacy-key check run only
@@ -27,9 +33,10 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use epigraph_api::middleware::bearer::{AuthContext, ViewerExtractor};
 use epigraph_api::middleware::ClientType;
+use epigraph_api::routes::policies::{create_challenge, CreateChallengeRequest};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{ScopedPool, SessionGucMode, SystemAgentRole};
+use epigraph_db::{AgentRepository, ScopedPool, SessionGucMode, SystemAgentRole};
 use http_body_util::BodyExt;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -70,6 +77,13 @@ async fn arm(pool: &PgPool) {
 
 /// A local copy, as in `claim_routes_bind_the_caller.rs` and
 /// `operator_binding.rs` (the single-source lint governs fixture bodies only).
+async fn link_live(pool: &PgPool, agent: Uuid, operator: Uuid) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    AgentRepository::link_operator(&mut conn, agent, operator)
+        .await
+        .expect("live link");
+}
+
 fn token(agent: Uuid, client_type: ClientType) -> AuthContext {
     AuthContext {
         client_id: Uuid::new_v4(),
@@ -143,6 +157,33 @@ async fn authors_of(pool: &PgPool, content: &str) -> Vec<(Uuid, Uuid)> {
         .expect("read back")
 }
 
+async fn post_challenge(
+    pool: &PgPool,
+    state: &AppState,
+    caller: Uuid,
+    client_type: ClientType,
+    host: &str,
+) -> (StatusCode, String) {
+    let viewer = Viewer::resolve(pool, caller).await.expect("viewer");
+    let req: CreateChallengeRequest = serde_json::from_value(serde_json::json!({
+        "host": host, "port": 443, "protocol": "https"
+    }))
+    .expect("request");
+    let resp = create_challenge(
+        ViewerExtractor(viewer),
+        State(state.clone()),
+        Some(Extension(token(caller, client_type))),
+        Json(req),
+    )
+    .await
+    .into_response();
+    body_text(resp).await
+}
+
+fn challenge_content(host: &str) -> String {
+    format!("Network access challenge: {host}:443 (https)")
+}
+
 /// `POST /api/v1/workflows` after a rotation: the step claim is the CALLER's
 /// (workflow writes are made as the caller; it used to be S's) and no agent
 /// holds the public-constant key, so the route minted nothing.
@@ -173,6 +214,50 @@ async fn rest_workflow_ingest_after_rotation_authors_as_the_caller(pool: PgPool)
     assert_eq!(authors[0].0, caller, "the step claim is the caller's");
     assert_ne!(authors[0].0, s, "not the registered system agent's");
     assert_eq!(k_holders(&pool).await, 0);
+}
+
+/// `POST /api/v1/policy-challenges` after a rotation, set up as
+/// `claim_routes_bind_the_caller.rs::create_challenge_binds_the_authenticated_caller`
+/// (S live-linked to human A, called AS A), unarmed and then armed. Kills the
+/// policy route's resolver left as the pre-148 key lookup.
+#[sqlx::test(migrations = "../../migrations")]
+async fn policy_challenge_after_rotation_authors_as_the_registered_agent(pool: PgPool) {
+    let (a, a_group) = seed_human_operator(&pool, "human-a").await;
+    let s = legacy_system_agent_registered(&pool).await;
+    link_live(&pool, s, a).await;
+    rotate(&pool, s).await;
+    let state = app_role_state(&pool).await;
+
+    for armed in [false, true] {
+        if armed {
+            arm(&pool).await;
+        }
+        let host = format!("registry-{armed}-{}.example", Uuid::new_v4());
+        let (status, body) = post_challenge(&pool, &state, a, ClientType::Human, &host).await;
+        assert_eq!(status, StatusCode::OK, "armed={armed}: {body}");
+        assert_eq!(
+            authors_of(&pool, &challenge_content(&host)).await,
+            vec![(s, a_group)],
+            "armed={armed}: the challenge is the registered agent's, in A's group"
+        );
+        assert_eq!(k_holders(&pool).await, 0, "armed={armed}");
+    }
+}
+
+/// Armed, nothing registered: the policy route refuses (500 naming the
+/// registry) before writing a claim or an agent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn policy_challenge_on_an_armed_unregistered_database_refuses_without_writing(pool: PgPool) {
+    let (a, _) = seed_human_operator(&pool, "human-a").await;
+    arm(&pool).await;
+    let state = app_role_state(&pool).await;
+    let (claims, agents) = (count(&pool, "claims").await, count(&pool, "agents").await);
+    let host = format!("unregistered-{}.example", Uuid::new_v4());
+    let (status, body) = post_challenge(&pool, &state, a, ClientType::Human, &host).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("system_agents"), "names the registry: {body}");
+    assert_eq!(count(&pool, "claims").await, claims);
+    assert_eq!(count(&pool, "agents").await, agents);
 }
 
 /// Armed, nothing registered: `POST /api/v1/workflows/steps` no longer needs

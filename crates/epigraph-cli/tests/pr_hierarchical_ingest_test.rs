@@ -92,7 +92,7 @@ async fn json(resp: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&b).unwrap()
 }
 
-/// Insert a system agent (mirrors `workflows.rs::ensure_system_agent`) and return its
+/// Insert a system agent (mirrors `policies.rs::ensure_system_agent`) and return its
 /// id. Each call uses a fresh random pubkey so tests don't collide on the unique
 /// constraint. Copied from `epigraph-api` `routes::edges` `db_tests`.
 async fn ensure_system_agent(pool: &PgPool) -> Uuid {

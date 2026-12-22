@@ -123,6 +123,8 @@ pub mod papers;
 pub mod perspective;
 #[cfg(feature = "db")]
 pub mod placement;
+#[cfg(feature = "db")]
+pub mod policies;
 pub mod privatization;
 /// Deterministic 2-D PCA used by `/themes/:id/embeddings` so that endpoint can
 /// serve theme-splitting clients without disclosing raw embedding vectors.
@@ -981,6 +983,12 @@ pub fn create_router_with_extensions(
             "/api/v1/graph/neighborhoods/:id/expand",
             get(graph_neighborhood::expand),
         )
+        // Policy challenges — create requires auth + `claims:write`. The admin
+        // outcome, decay-sweep and resolve writes were deleted (backlog ec968070).
+        .route(
+            "/api/v1/policy-challenges",
+            post(policies::create_challenge),
+        )
         // Cross-source match candidates — write/list endpoints, require auth + scope
         .route(
             "/api/v1/match_candidates",
@@ -1299,6 +1307,10 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/workflows/:id/plan",
             get(workflows::get_workflow_plan),
+        )
+        .route(
+            "/api/v1/policy-challenges/:id",
+            get(policies::get_challenge),
         )
         .route("/api/v1/methods/search", get(experiments::find_methods))
         .route(

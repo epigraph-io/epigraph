@@ -22,7 +22,7 @@
 //!    needs none). A store whose function does not name its gate fails.
 //!
 //! The behavioural proofs are the `Mock`/`OpenAi` arms in
-//! `conventions_embed.rs` and `goal_and_method_embedding_provider_gate.rs`.
+//! `conventions_policies_embed.rs` and `goal_and_method_embedding_provider_gate.rs`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

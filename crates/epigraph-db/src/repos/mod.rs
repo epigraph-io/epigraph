@@ -94,6 +94,7 @@ pub mod passkey;
 pub mod passkey_ceremony;
 pub mod person_team_group;
 pub mod perspective;
+pub mod policy;
 pub mod privatization;
 pub mod provenance;
 pub mod provenance_chain;
@@ -304,6 +305,7 @@ pub use paper::{
     AUTHORED_REPLACES_KEY_RESERVED,
 };
 pub use perspective::PerspectiveRepository;
+pub use policy::PolicyRepository;
 pub use provenance_chain::{
     ProvenanceChain, ProvenanceChainRepository, ProvenanceEdge, ProvenanceNode, MAX_CHAIN_NODES,
     PROVENANCE_INCOMING, PROVENANCE_OUTGOING,

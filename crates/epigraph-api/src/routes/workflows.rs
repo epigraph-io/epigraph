@@ -3344,6 +3344,32 @@ pub(crate) async fn begin_caller_workflow_tx<'s>(
     state.write_as(viewer, route).await
 }
 
+/// The workflow-ingest system agent, for `routes/policies.rs::create_challenge`.
+///
+/// Delegates to [`epigraph_ingest_executor::get_or_create_system_agent`], the
+/// ONE resolver (migration 148: the registered agent, a refusal on an armed
+/// database with no registration, the public-constant key only on an unarmed
+/// unregistered one). A second copy of the key lookup here would keep policy
+/// challenges on the pre-148 rule while workflow ingest moved, and after a key
+/// rotation it would try to re-create the public-constant identity
+/// (`system_agent_single_resolver.rs` pins that this body holds no such copy).
+#[cfg(feature = "db")]
+pub(crate) async fn get_or_create_system_agent(pool: &sqlx::PgPool) -> Result<Uuid, ApiError> {
+    let mut conn = pool.acquire().await.map_err(|e| ApiError::InternalError {
+        message: e.to_string(),
+    })?;
+    epigraph_ingest_executor::get_or_create_system_agent(&mut conn)
+        .await
+        .map_err(|e| match e {
+            epigraph_ingest_executor::IngestExecutorError::SystemAgentUnregistered { role } => {
+                system_agent_unregistered(role)
+            }
+            other => ApiError::InternalError {
+                message: other.to_string(),
+            },
+        })
+}
+
 /// The armed-and-unregistered refusal (migration 148), as a 500 the CALLER
 /// can read: its text is the operator's remedy, not a driver error, so it is
 /// [`ApiError::InternalErrorStatic`] and survives the 500 body redaction that

@@ -342,7 +342,8 @@
 //!   `routes/independence.rs::analyze_independence`,
 //!   `routes/webhooks.rs::{retain_visible_subscriptions, agent_principal_exists,
 //!   agent_is_not_operated, agent_may_receive, deliver_event}`,
-//!   `routes/workflows.rs::auto_wire_inserted_edges`, `tenancy_gauge.rs::sample`. The webhook
+//!   `routes/workflows.rs::{get_or_create_system_agent,
+//!   auto_wire_inserted_edges}`, `tenancy_gauge.rs::sample`. The webhook
 //!   fan-out is the one that matters most and the one this register cannot
 //!   see at all: its pool is handed over once in the EXEMPT `bin/server.rs` and
 //!   then travels as a parameter, and `agent_may_receive` resolves a real
@@ -957,10 +958,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 4 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
 /// 68 -> 67 (same backlog): the gap routes were deleted; `routes/gaps.rs`
 /// 1 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
-/// 67 -> 63 (same backlog): the policy routes were deleted;
-/// `routes/policies.rs` 4 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one
-/// with it).
-const HIGH_WATER: usize = 63;
+/// 67 -> 66 (same backlog): `GET /api/v1/policies/network` was deleted
+/// (`routes/policies.rs` 4 -> 3). No file reached zero.
+const HIGH_WATER: usize = 66;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1041,9 +1041,9 @@ const HIGH_WATER: usize = 63;
 /// 29 -> 28 when `routes/political.rs` was deleted (backlog bd13e0e0).
 /// 28 -> 26 when `routes/edges.rs` and `routes/versioning.rs` reached zero
 /// (backlog 95c3f4fc).
-/// 26 -> 22 when `routes/tasks.rs`, `routes/spans.rs`, `routes/gaps.rs` and
-/// `routes/policies.rs` were deleted (backlog a9ef44ac).
-const HIGH_WATER_FILES: usize = 22;
+/// 26 -> 23 when `routes/tasks.rs`, `routes/spans.rs` and `routes/gaps.rs`
+/// were deleted (backlog a9ef44ac).
+const HIGH_WATER_FILES: usize = 23;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1328,8 +1328,12 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `PerspectiveRepository::create` takes no `Viewer`. Same owner as
     // `context.rs`'s residue.
     ("routes/perspective.rs", 1),
-    // `routes/policies.rs` was 4 and is GONE, not zeroed: backlog a9ef44ac
-    // deleted the network-policy list and the challenge create/get routes.
+    // 9 before the operator-binding delta review, which moved
+    // `create_challenge`'s transaction onto `AppState::begin_claim_write`, and
+    // 8 before backlog ec968070 deleted the admin `record_outcome` (1),
+    // `resolve_challenge` (2) and `decay_sweep` (1) writes, and 4 before
+    // backlog a9ef44ac deleted `list_network_policies` (1).
+    ("routes/policies.rs", 3),
     // `routes/political.rs` was 4 and is GONE, not zeroed: backlog bd13e0e0
     // deleted the political-monitoring module from the kernel (its last four
     // sites were `list_techniques`, `list_coalitions` and the two `create_*`
@@ -1562,13 +1566,13 @@ fn the_scan_root_resolves_and_is_not_empty() {
         "expected >80 .rs files under {SCAN_ROOT}; found {}",
         files.len()
     );
-    // Floor 40 -> 30 (backlog a9ef44ac): deleting the legacy agent-framework
-    // routes takes the measured count from 42 files to 37. Each deleted file's
-    // key left the register, which the exact-match test below still checks.
+    // A floor for a broken needle, not a count: >40 until deleting the legacy
+    // agent-framework routes took the tree from 42 files to 38
+    // (backlog a9ef44ac). The exact-match test below still checks every key.
     let measured = measure();
     assert!(
-        measured.len() > 30,
-        "expected >30 files to carry at least one {NEEDLE} site; found {}. \
+        measured.len() > 20,
+        "expected >20 files to carry at least one {NEEDLE} site; found {}. \
          A scanner that suddenly finds almost nothing has broken, not been fixed.",
         measured.len()
     );

@@ -1,10 +1,10 @@
 #![cfg(feature = "db")]
 //! Migration 122 through the claim-writing HTTP handlers, on the APPLICATION
 //! ROLE, in the shape a long-lived deployment may carry: `POST /api/v1/submit/packet`,
-//! `POST /api/v1/claims`, `POST /api/v1/hypothesis` and
-//! `POST /api/v1/workflows/steps/:id/evolve`
-//! write a claim whose author comes from the request (the body's `agent_id`)
-//! or is the caller. The
+//! `POST /api/v1/claims`, `POST /api/v1/hypothesis`,
+//! `POST /api/v1/workflows/steps/:id/evolve` and `POST /api/v1/policy-challenges`
+//! write a claim whose author comes from the request (the body's `agent_id`),
+//! is the caller, or is the shared system agent. The
 //! claims trigger binds the session PRINCIPAL whenever it differs from the
 //! author, so these handlers must write on a transaction stamped with the
 //! caller's viewer; on the raw pool the trigger saw no principal and checked
@@ -22,15 +22,14 @@
 //!
 //! # Verified to fail
 //!
-//! (Items 1 and 2 were also measured on `policies.rs::create_challenge`, since
-//! deleted with its arm, backlog a9ef44ac.)
-//!
-//! 1. `submit.rs::persist_packet` reverted to a transaction on `state.db_pool` (the pre-fix handlers), the
-//!    database's no-principal rule kept -> the LEGITIMATE control fails: the
-//!    human's own packet is refused OPL01 (an unstamped write),
+//! 1. `submit.rs::persist_packet` and `policies.rs::create_challenge` reverted
+//!    to a transaction on `state.db_pool` (the pre-fix handlers), the
+//!    database's no-principal rule kept -> the LEGITIMATE controls fail: the
+//!    human's own packet and challenge are refused OPL01 (an unstamped write),
 //!    so the stamping is load-bearing.
 //! 2. The same, with the no-principal rule also removed from migration 122 ->
-//!    the unbound caller's packet claim passes the trigger as
+//!    the unbound caller's challenge is written into A's group under the
+//!    system identity; the unbound caller's packet claim passes the trigger as
 //!    human A, and the request then fails only because this test schema has
 //!    no orphan policy on `reasoning_traces` (the unstamped trace insert is
 //!    refused by row security, rolling the claim back).
@@ -52,6 +51,7 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use epigraph_api::middleware::bearer::{AuthContext, ViewerExtractor};
 use epigraph_api::middleware::ClientType;
+use epigraph_api::routes::policies::{create_challenge, CreateChallengeRequest};
 use epigraph_api::routes::submit::{submit_packet, EpistemicPacket};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
@@ -236,6 +236,73 @@ async fn submit_packet_binds_the_authenticated_caller(pool: PgPool) {
             "{what}: one claim, attributed as named, owned by A's group"
         );
     }
+}
+
+/// Delta review DIS-D2: a policy challenge is authored by the shared system
+/// agent; once that agent is live-linked to human A, an unbound caller must not
+/// be able to put its text into A's group under the system identity. A itself
+/// can.
+#[sqlx::test(migrations = "../../migrations")]
+async fn create_challenge_binds_the_authenticated_caller(pool: PgPool) {
+    let (a, a_group) = seed_human_operator(&pool, "human-a").await;
+    let (u, _) = seed_agent_with_group(&pool, "unbound-u").await;
+    let system = {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_ingest_executor::get_or_create_system_agent(&mut conn)
+            .await
+            .expect("the system agent")
+    };
+    // Migration 148: registered before arming, as the deploy order does.
+    assert!(viewer_fixture::register_system_agent(&pool, system).await);
+    link_live(&pool, system, a).await;
+    install_orphan_policy_and_arm(&pool).await;
+    let state = app_role_state(&pool).await;
+
+    let challenge = |caller: Uuid, client_type: ClientType, host: String| {
+        let pool = pool.clone();
+        let state = state.clone();
+        async move {
+            let viewer = Viewer::resolve(&pool, caller).await.expect("viewer");
+            let req: CreateChallengeRequest = serde_json::from_value(serde_json::json!({
+                "host": host, "port": 443, "protocol": "https"
+            }))
+            .expect("request");
+            let resp = create_challenge(
+                ViewerExtractor(viewer),
+                State(state),
+                Some(Extension(token(caller, client_type))),
+                Json(req),
+            )
+            .await
+            .into_response();
+            body_text(resp).await
+        }
+    };
+    let rows = |host: String| {
+        let pool = pool.clone();
+        async move {
+            let content = format!("Network access challenge: {host}:443 (https)");
+            claims_with_content(&pool, &content).await
+        }
+    };
+
+    let host = format!("unbound-{}.example", Uuid::new_v4());
+    let (status, body) = challenge(u, ClientType::Service, host.clone()).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "an unbound caller must not write through the system identity: {body}"
+    );
+    assert!(rows(host).await.is_empty(), "nothing may be written");
+
+    let host = format!("human-{}.example", Uuid::new_v4());
+    let (status, body) = challenge(a, ClientType::Human, host.clone()).await;
+    assert_eq!(status, StatusCode::OK, "the linked human: {body}");
+    assert_eq!(
+        rows(host).await,
+        vec![(system, a_group)],
+        "the challenge is the system agent's, in A's group"
+    );
 }
 
 /// Delta review round 2 DIS-R2-4: `POST /api/v1/claims` names its author in
