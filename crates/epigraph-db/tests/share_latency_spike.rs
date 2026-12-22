@@ -96,11 +96,14 @@
 //! * Neither shape removes the size limit; it raises it. `HeldSet` recall meets
 //!   the 200 ms gate at 15,000 members (p95 142 ms) and misses it at 25,000
 //!   (257 ms with every page in a 3 GB `shared_buffers`, 309 ms with the
-//!   default 128 MB, which 25,000 vectors overflow), so a share that recall
-//!   serves needs a member cap; 15,000 is the largest size measured to pass.
-//!   As designed, recall at 5,000 members is already at the gate or over it
-//!   (p95 198-278 ms across runs). These sizes were measured with a release
-//!   build on 4 vCPUs, one reader at a time.
+//!   default 128 MB, which 25,000 vectors overflow). As
+//!   designed, recall is at the gate or over it at 5,000 members (p95 198-278
+//!   ms across runs), over it at 10,000 (254-444 ms) and at 15,000 (649 ms).
+//!   These sizes were measured on 4 vCPUs, one reader at a time.
+//! * Ruling (backlog 696a1906): the share core keeps the `AsDesigned` shape and
+//!   its single eligibility guard, and its recall is exempt from the 200 ms
+//!   gate. The page and belief gates still apply. A recall MISS printed for
+//!   `AsDesigned` is therefore expected.
 //! * The naive `ORDER BY embedding <=> q LIMIT k` is planned onto the global
 //!   HNSW index and returned 0 to 3 of the exact top 10 members across runs.
 //!   The data here is uniform random 1536-d vectors, on which approximate
