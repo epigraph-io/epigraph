@@ -202,6 +202,17 @@ pub struct ThemeNeighborhoodEdgeRow {
     pub weight: f64,
 }
 
+/// An edge between two nodes of a cluster expansion
+/// ([`GraphViewRepository::edges_among`]).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EdgeAmongRow {
+    pub source_id: Uuid,
+    pub target_id: Uuid,
+    pub relationship: String,
+    /// The relationship is in the caller's allowlist, or there is none.
+    pub is_allowed: bool,
+}
+
 /// An edge in a `load_subgraph` response.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SubgraphEdgeRow {
@@ -721,6 +732,42 @@ impl GraphViewRepository {
             2,
         );
         let mut q = sqlx::query_as::<_, CompoundGroupRow>(&sql).bind(neighborhood_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+
+    /// The edges whose two endpoints are both in `node_ids`, each flagged with
+    /// whether its relationship is in `allowlist` (`None` allows every one):
+    /// the edges of a cluster expansion, whose handler returns the allowed
+    /// ones and counts the rest.
+    ///
+    /// Precondition: pass the ids [`Self::expand_cluster_nodes`] returned, so
+    /// both endpoints are claims the viewer can read. The edge itself carries
+    /// `{EDGE_VISIBILITY:e}`, so a hidden edge between two served nodes is
+    /// neither returned nor counted.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, node_ids, allowlist))]
+    pub async fn edges_among<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        node_ids: &[Uuid],
+        allowlist: Option<&[String]>,
+    ) -> Result<Vec<EdgeAmongRow>, DbError> {
+        let sql = viewer.splice(
+            "SELECT e.source_id, e.target_id, e.relationship,
+                    ($2::text[] IS NULL OR e.relationship = ANY($2)) AS is_allowed
+             FROM edges e
+             WHERE e.source_id = ANY($1) AND e.target_id = ANY($1)
+               /* {EDGE_VISIBILITY:e} */",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, EdgeAmongRow>(&sql)
+            .bind(node_ids)
+            .bind(allowlist);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

@@ -40,8 +40,9 @@ pub struct PaperCopy {
 pub type AssertedClaim = (Uuid, Option<Vec<u8>>);
 
 /// A `papers` row as `POST /api/v1/papers` answers it
-/// ([`PaperRepository::registered_row`]).
-#[derive(Debug, Clone)]
+/// ([`PaperRepository::registered_row`]) and `GET /api/v1/papers` lists it
+/// ([`PaperRepository::list_visible`]).
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct RegisteredPaper {
     pub id: Uuid,
     pub doi: String,
@@ -437,6 +438,93 @@ impl PaperRepository {
                 journal: c.journal,
             })
             .collect())
+    }
+
+    /// One page of the registered papers `viewer` may read, newest first
+    /// (`created_at DESC, id DESC`, so `offset` paging is stable across papers
+    /// registered in the same instant), and how many there are in all.
+    ///
+    /// Run it on the viewer's stamped connection: the predicate here and the
+    /// row security of migration 246 admit the same rows.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if a query fails.
+    pub async fn list_visible(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<RegisteredPaper>, i64), DbError> {
+        let rows: Vec<RegisteredPaper> = sqlx::query_as(
+            "SELECT id, doi, title, journal, created_at FROM papers \
+             WHERE ($3::bool OR visibility = 'public' OR owner_group_id = ANY($4::uuid[])) \
+             ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2",
+        )
+        .bind(limit)
+        .bind(offset)
+        .bind(viewer.bypass_bind())
+        .bind(viewer.group_bind().unwrap_or(&[]))
+        .fetch_all(&mut *conn)
+        .await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM papers \
+             WHERE ($1::bool OR visibility = 'public' OR owner_group_id = ANY($2::uuid[]))",
+        )
+        .bind(viewer.bypass_bind())
+        .bind(viewer.group_bind().unwrap_or(&[]))
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok((rows, total))
+    }
+
+    /// [`Self::list_visible`], only the rows of the document `raw` names under
+    /// any spelling of its key ([`document_key_spellings`]): the canonical
+    /// spelling first, and a case-variant legacy key only when no exact
+    /// spelling is stored (backlog f3a3ca54). The viewer's predicate is in
+    /// both arms and in the exact-spelling gate of the shared lookup
+    /// ([`document_key_rows_in_sql`]).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if a query fails.
+    pub async fn list_visible_by_document_key(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        raw: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<RegisteredPaper>, i64), DbError> {
+        let spellings = document_key_spellings(raw);
+        let rows: Vec<RegisteredPaper> = sqlx::query_as(&format!(
+            "SELECT id, doi, title, journal, created_at FROM ({matched}) AS m \
+             ORDER BY array_position($1::text[], m.doi), m.doi \
+             LIMIT $2 OFFSET $3",
+            matched = document_key_rows_in_sql(
+                "id, doi, title, journal, created_at",
+                1,
+                "$4::bool OR visibility = 'public' OR owner_group_id = ANY($5::uuid[])",
+            ),
+        ))
+        .bind(&spellings)
+        .bind(limit)
+        .bind(offset)
+        .bind(viewer.bypass_bind())
+        .bind(viewer.group_bind().unwrap_or(&[]))
+        .fetch_all(&mut *conn)
+        .await?;
+        let total: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM ({counted}) AS m",
+            counted = document_key_rows_in_sql(
+                "id",
+                1,
+                "$2::bool OR visibility = 'public' OR owner_group_id = ANY($3::uuid[])",
+            ),
+        ))
+        .bind(&spellings)
+        .bind(viewer.bypass_bind())
+        .bind(viewer.group_bind().unwrap_or(&[]))
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok((rows, total))
     }
 
     /// [`Self::visible_by_document_key`], each row with its `visibility`

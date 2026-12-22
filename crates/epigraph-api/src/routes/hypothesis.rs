@@ -11,7 +11,7 @@
 //! Shard 6: `hypothesis_status` is the only wholly-convertible
 //! handler here and it is the shard's densest: all six of its sites — two
 //! viewer-spliced repo reads, one viewer-less repo read, one viewer-spliced
-//! count and two inline `sqlx` statements — now run on one viewer-stamped
+//! count, and the frame and scope reads that were inline SQL — now run on one viewer-stamped
 //! connection from [`AppState::read_as`]. A promotion verdict assembled from six
 //! separate checkouts is a verdict assembled under six independent tenancy
 //! stamps; this makes it one stamp. It does not make it one snapshot — see the
@@ -25,8 +25,9 @@
 //! NOT converted by that shard: `create_hypothesis` and `promote_hypothesis`
 //! both WRITE, so [`AppState::read_as`] — which is read-only, and whose
 //! `ScopedRead` is rolled back on drop under `SessionGucMode::Transaction` — is
-//! the wrong instrument. `viewer_route_table_lint.rs::ROUTE_LAYER_WRITES` still
-//! carries `("hypothesis.rs", 2)` for them. `create_hypothesis` writes on
+//! the wrong instrument. Their statements live in
+//! `epigraph_db::HypothesisRepository` (backlog 04ab6607); the transaction is
+//! chosen here. `create_hypothesis` writes on
 //! [`AppState::begin_claim_write`]; `promote_hypothesis` runs its frame reads,
 //! its source-BBA read and every write on ONE transaction from
 //! [`AppState::write_as`] (backlog b9c4e809), and answers 404 / 403 / 409 from
@@ -134,44 +135,32 @@ pub async fn create_hypothesis(
     // admit a row only for an owner group in the session's writable set, so on
     // the unstamped pool, after the claim had committed, they were refused by
     // row security (a 500 after commit, and a retry duplicated the claim).
-    let content_hash = epigraph_crypto::ContentHasher::hash(request.statement.as_bytes());
     let decl =
         epigraph_db::ClaimRepository::default_decl_for_author_pool(&state.db_pool, principal)
             .await?;
     let mut tx = state
         .begin_claim_write(&viewer, "create_hypothesis")
         .await?;
-    let claim_id: (Uuid,) = sqlx::query_as(
-        r#"
-        INSERT INTO claims (content, content_hash, agent_id, truth_value, labels, properties, embedding, visibility, owner_group_id)
-        VALUES ($1, $2, $3, 0.5, ARRAY['hypothesis'], $4, $5::vector, $6, $7)
-        RETURNING id
-        "#,
+    // The vector is stored only from the provider that owns `claims.embedding`
+    // (backlog 211bd623). It is still used below to rank the neighbourhood, a
+    // query any provider may serve; for a mock or Jina fallback the claim is
+    // written with no vector, as every other write path leaves it.
+    let stored_embedding = state
+        .may_store_embeddings()
+        .then(|| epigraph_db::pgvector_literal(&embedding));
+    let claim_id = epigraph_db::HypothesisRepository::insert_claim_conn(
+        &mut tx,
+        &epigraph_db::NewHypothesis {
+            statement: &request.statement,
+            agent_id: request.agent_id,
+            research_question: request.research_question.as_deref(),
+            search_radius,
+            embedding: stored_embedding.as_deref(),
+        },
+        decl,
     )
-    .bind(&request.statement)
-    .bind(content_hash.as_slice())
-    .bind(request.agent_id)
-    .bind(serde_json::json!({
-        "hypothesis_status": "active",
-        "research_question": request.research_question,
-        "search_radius": search_radius,
-    }))
-    // Stored only from the provider that owns `claims.embedding` (backlog
-    // 211bd623). The vector itself is still used below to rank the
-    // neighbourhood, a query any provider may serve; for a mock or Jina
-    // fallback the claim is written with no vector, as every other write path
-    // leaves it.
-    .bind(
-        state
-            .may_store_embeddings()
-            .then(|| epigraph_db::pgvector_literal(&embedding)),
-    )
-    .bind(decl.visibility_bind())
-    .bind(decl.owner_group_bind())
-    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
-        let e = epigraph_db::DbError::from(e);
         if e.is_write_authority_refusal() {
             ApiError::from(e)
         } else {
@@ -183,30 +172,19 @@ pub async fn create_hypothesis(
 
     // 3. Add to hypothesis_assessment frame, and submit a vacuous mass
     //    function as the prior (m(Theta) = 1.0), on the claim's transaction.
-    let frame_id: (Uuid,) =
-        sqlx::query_as("SELECT id FROM frames WHERE name = 'hypothesis_assessment'")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| ApiError::InternalError {
-                message: format!("hypothesis_assessment frame not found: {e}"),
-            })?;
+    let frame_id = frame_id_by_name(&mut tx, &viewer, "hypothesis_assessment").await?;
 
-    sqlx::query(
-        "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 0)",
-    )
-    .bind(claim_id.0)
-    .bind(frame_id.0)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("Failed to bind claim to frame: {e}"),
-    })?;
+    epigraph_db::HypothesisRepository::bind_frame_conn(&mut tx, claim_id, frame_id)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to bind claim to frame: {e}"),
+        })?;
 
     let vacuous_masses = serde_json::json!({"0,1": 1.0});
     epigraph_db::MassFunctionRepository::store_with_perspective(
         &mut *tx,
-        claim_id.0,
-        frame_id.0,
+        claim_id,
+        frame_id,
         Some(request.agent_id),
         None,
         &vacuous_masses,
@@ -249,7 +227,7 @@ pub async fn create_hypothesis(
         &state.db_pool,
         &viewer,
         &epigraph_db::pgvector_literal(&embedding),
-        claim_id.0,
+        claim_id,
         search_radius,
         50,
     )
@@ -276,10 +254,7 @@ pub async fn create_hypothesis(
     //    row security refused it and the route answered 200 with a score it
     //    never stored. The neighborhood read above excludes the new claim by
     //    id and does not need it committed.
-    sqlx::query("UPDATE claims SET properties = properties || $2 WHERE id = $1")
-        .bind(claim_id.0)
-        .bind(serde_json::json!({"voi_score": voi.score}))
-        .execute(&mut *tx)
+    epigraph_db::HypothesisRepository::set_voi_score_conn(&mut tx, &viewer, claim_id, voi.score)
         .await
         .map_err(|e| ApiError::InternalError {
             message: format!("Failed to cache the VOI score: {e}"),
@@ -290,8 +265,8 @@ pub async fn create_hypothesis(
     })?;
 
     Ok(Json(serde_json::json!({
-        "hypothesis_id": claim_id.0,
-        "frame_id": frame_id.0,
+        "hypothesis_id": claim_id,
+        "frame_id": frame_id,
         "voi": {
             "score": voi.score,
             "neighbor_count": voi.neighbor_count,
@@ -365,15 +340,13 @@ pub async fn hypothesis_status(
             .get("hypothesis_status")
             .and_then(serde_json::Value::as_str),
     );
-    let frame_id: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM frames WHERE name = $1")
-        .bind(belief_frame)
-        .fetch_optional(&mut *read)
+    let frame = epigraph_db::FrameRepository::get_by_name(&mut *read, &viewer, belief_frame)
         .await
         .map_err(|e| ApiError::InternalError {
             message: format!("{e}"),
         })?;
 
-    let (bel_supported, bel_unsupported) = if let Some((fid,)) = frame_id {
+    let (bel_supported, bel_unsupported) = if let Some(frame) = frame {
         // THE FOLD, not one row (backlog 4146768d): every BBA on the frame
         // (each analysis, each edge factor, each evidence row), discounted and
         // combined by the same pipeline that writes the claim's cache
@@ -386,7 +359,7 @@ pub async fn hypothesis_status(
         // `SessionGucMode::Transaction` a swallow here would abort the
         // transaction and make the later defaults fire silently.
         match epigraph_engine::edge_factor::preview_claim_belief_on_frame(
-            &mut read, &viewer, id, fid,
+            &mut read, &viewer, id, frame.id,
         )
         .await
         .map_err(|e| ApiError::InternalError {
@@ -419,69 +392,21 @@ pub async fn hypothesis_status(
                 message: format!("{e}"),
             })?;
 
-    // Check scope: find analyses that conclude on this hypothesis with
-    // scope_limitations. The experiment loop writes `concludes` since backlog
-    // 6e68279f; analyses it filed before that carry `provides_evidence`, so
-    // both are read.
-    //
-    // An analysis counts only when it also `analyzes` a result of one of this
-    // hypothesis's experiments. `/api/v1/edges` admits `concludes` from any
-    // analysis, and `POST /api/v1/analyses` lets any writer file one with
-    // `scope_limitations`, so without this an outsider could clear
-    // `NoExplicitScope` on a hypothesis it may not write. `analyzes` is not in
-    // the edge route's allow-list: only the gated experiment loop (and the
-    // operator CLI) writes it.
-    //
-    // NO `{VISIBILITY}` MARKER AND NONE TO ADD, stated here in the shape the two
-    // `EXECUTOR_WITHOUT_VIEWER` rows this shard wrote use, so a later reader does
-    // not have to re-derive it. Measured on the throwaway at migration head 92:
-    // `analyses` reports `relrowsecurity` and `relforcerowsecurity` both false,
-    // carries zero rows in `pg_policies`, and has neither a `visibility` nor an
-    // `owner_group_id` column — so there is no column to attach a predicate to
-    // and no policy for a session GUC to select. Stamping this statement
-    // therefore narrows nothing; it shares the connection so the verdict is
-    // assembled under one tenancy stamp. Its JOIN partner `edges` IS FORCEd and
-    // does carry the stamp. The residual — that this is an unspliced read over a
-    // relation with no tenancy of its own — is not new, not created here, and is
-    // registered in `docs/tenancy/progress.json` as `F-SHARD6-A1` with its
-    // location and owner; nothing about its reachability is recorded in this
-    // repository.
-    let has_scope: (bool,) = sqlx::query_as(
-        r#"
-        SELECT EXISTS (
-            SELECT 1 FROM analyses a
-            JOIN edges e ON e.source_id = a.id
-                        AND e.source_type = 'analysis'
-                        AND e.target_id = $1
-                        AND e.target_type = 'claim'
-                        AND e.relationship IN ('concludes', 'provides_evidence')
-            WHERE a.properties->>'scope_limitations' IS NOT NULL
-              AND a.properties->'scope_limitations' != '[]'::jsonb
-              AND EXISTS (
-                  SELECT 1 FROM edges az
-                  JOIN experiment_results er ON er.id = az.target_id
-                  JOIN experiments x ON x.id = er.experiment_id
-                  WHERE az.source_id = a.id
-                    AND az.source_type = 'analysis'
-                    AND az.target_type = 'experiment_result'
-                    AND az.relationship = 'analyzes'
-                    AND x.hypothesis_id = $1
-              )
-        )
-        "#,
-    )
-    .bind(id)
-    .fetch_one(&mut *read)
-    .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("{e}"),
-    })?;
+    // Whether an analysis of this hypothesis's own experiments states its
+    // scope limitations. The repo function says why only those count and why
+    // it takes no viewer; it shares the connection so the verdict is assembled
+    // under one tenancy stamp.
+    let scope_stated = epigraph_db::HypothesisRepository::has_explicit_scope(&mut *read, id)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("{e}"),
+        })?;
 
     let promotion_input = epigraph_engine::PromotionInput {
         bel_supported,
         bel_unsupported,
         completed_experiments_with_analysis: completed_with_analysis as usize,
-        has_explicit_scope: has_scope.0,
+        has_explicit_scope: scope_stated,
     };
     let promotion = epigraph_engine::evaluate_promotion(&promotion_input);
 
@@ -580,13 +505,7 @@ pub async fn promote_hypothesis(
 
     // The target frame's id, for the response (the BBA and factor moves name
     // both frames themselves).
-    let rv_frame: (Uuid,) =
-        sqlx::query_as("SELECT id FROM frames WHERE name = 'research_validity'")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| ApiError::InternalError {
-                message: format!("research_validity frame not found: {e}"),
-            })?;
+    let rv_frame = frame_id_by_name(&mut tx, &viewer, "research_validity").await?;
 
     // The standing, decided on THIS transaction (backlog b9c4e809): 404, 403
     // or 409 before anything is written.
@@ -600,23 +519,17 @@ pub async fn promote_hypothesis(
     //    UPDATE takes the claim row's lock; a promotion that waited on another
     //    one that has since committed re-checks the row, changes nothing and is
     //    refused before anything else is written.
-    let flipped = sqlx::query(
-        "UPDATE claims SET properties = properties || '{\"hypothesis_status\": \"promoted\"}' \
-          WHERE id = $1 AND properties->>'hypothesis_status' IS DISTINCT FROM 'promoted'",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| {
-        if crate::errors::is_insufficient_privilege(&e) {
-            status_write_refused(id)
-        } else {
-            ApiError::InternalError {
-                message: format!("Failed to update status: {e}"),
+    let flipped = epigraph_db::HypothesisRepository::mark_promoted_conn(&mut tx, &viewer, id)
+        .await
+        .map_err(|e| {
+            if crate::errors::db_is_insufficient_privilege(&e) {
+                status_write_refused(id)
+            } else {
+                ApiError::InternalError {
+                    message: format!("Failed to update status: {e}"),
+                }
             }
-        }
-    })?
-    .rows_affected();
+        })?;
     if flipped != 1 {
         // The standing above read it promotable, so a 0-row write has exactly
         // two causes, told apart by reading the row again (a new statement, so
@@ -656,14 +569,11 @@ pub async fn promote_hypothesis(
         })?;
 
     // 2. Add to research_validity frame
-    sqlx::query(
-        "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 0) ON CONFLICT DO NOTHING"
-    )
-    .bind(id)
-    .bind(rv_frame.0)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| ApiError::InternalError { message: format!("Failed to add to frame: {e}") })?;
+    epigraph_db::HypothesisRepository::bind_frame_conn(&mut tx, id, rv_frame)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to add to frame: {e}"),
+        })?;
 
     // 3. Move the hypothesis's factors from hypothesis_assessment to
     //    research_validity. Since migration 345 the application role holds no
@@ -700,8 +610,28 @@ pub async fn promote_hypothesis(
     Ok(Json(serde_json::json!({
         "hypothesis_id": id,
         "promoted": true,
-        "research_validity_frame_id": rv_frame.0,
+        "research_validity_frame_id": rv_frame,
     })))
+}
+
+/// The id of the frame called `name`, read through the caller's viewer on the
+/// write's own transaction. The two callers name a system frame the write
+/// cannot go on without, so an absent one is a 500, as before.
+#[cfg(feature = "db")]
+async fn frame_id_by_name(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::Viewer,
+    name: &str,
+) -> Result<Uuid, ApiError> {
+    epigraph_db::FrameRepository::get_by_name(&mut *conn, viewer, name)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("{name} frame not found: {e}"),
+        })?
+        .map(|frame| frame.id)
+        .ok_or_else(|| ApiError::InternalError {
+            message: format!("{name} frame not found"),
+        })
 }
 
 /// Answer a promotion's [`epigraph_db::PromotionStanding`]: `Ok` only for a

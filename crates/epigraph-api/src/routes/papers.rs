@@ -436,8 +436,6 @@ pub async fn list_papers(
     let limit = params.limit.clamp(1, 100);
     let offset = params.offset.max(0);
 
-    use sqlx::Row;
-
     let mut read = state.read_as(&viewer).await.map_err(|e| {
         tracing::error!(
             target: "tenancy.scoped_read",
@@ -450,95 +448,34 @@ pub async fn list_papers(
         }
     })?;
 
-    let (rows, total): (Vec<sqlx::postgres::PgRow>, i64) = if let Some(ref doi) = params.doi {
-        // DOI lookup under every spelling of the document key (the same
-        // normalizer and lookup the writer and the MCP tools use), canonical
-        // first; a case-variant legacy key only when no exact spelling is
-        // stored (backlog f3a3ca54).
-        let spellings = epigraph_db::repos::paper::document_key_spellings(doi);
-        // Scoped like the full list below (the viewer's predicate on top of
-        // the row security that admits the same rows), in both arms and the
-        // exact-spelling gate of the shared lookup.
-        let matched = epigraph_db::repos::paper::document_key_rows_in_sql(
-            "id, doi, title, journal, created_at",
-            1,
-            "$4::bool OR visibility = 'public' OR owner_group_id = ANY($5::uuid[])",
-        );
-        let rows = sqlx::query(&format!(
-            "SELECT id, doi, title, journal, created_at FROM ({matched}) AS m \
-             ORDER BY array_position($1::text[], m.doi), m.doi \
-             LIMIT $2 OFFSET $3"
-        ))
-        .bind(&spellings)
-        .bind(limit)
-        .bind(offset)
-        .bind(viewer.bypass_bind())
-        .bind(viewer.group_bind().unwrap_or(&[]))
-        .fetch_all(&mut *read)
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: format!("Failed to query papers: {e}"),
-        })?;
-
-        let counted = epigraph_db::repos::paper::document_key_rows_in_sql(
-            "id",
-            1,
-            "$2::bool OR visibility = 'public' OR owner_group_id = ANY($3::uuid[])",
-        );
-        let total: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM ({counted}) AS m"))
-            .bind(&spellings)
-            .bind(viewer.bypass_bind())
-            .bind(viewer.group_bind().unwrap_or(&[]))
-            .fetch_one(&mut *read)
+    let page = match params.doi.as_deref() {
+        // Under every spelling of the document key: the same normalizer and
+        // lookup the writer and the MCP tools use.
+        Some(doi) => {
+            epigraph_db::PaperRepository::list_visible_by_document_key(
+                &mut read, &viewer, doi, limit, offset,
+            )
             .await
-            .map_err(|e| ApiError::DatabaseError {
-                message: format!("Failed to count papers: {e}"),
-            })?;
-        (rows, total)
-    } else {
-        // Full list
-        let rows = sqlx::query(
-            "SELECT id, doi, title, journal, created_at FROM papers \
-             WHERE ($3::bool OR visibility = 'public' OR owner_group_id = ANY($4::uuid[])) \
-             ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2",
-        )
-        .bind(limit)
-        .bind(offset)
-        .bind(viewer.bypass_bind())
-        .bind(viewer.group_bind().unwrap_or(&[]))
-        .fetch_all(&mut *read)
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: format!("Failed to query papers: {e}"),
-        })?;
-
-        let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM papers \
-             WHERE ($1::bool OR visibility = 'public' OR owner_group_id = ANY($2::uuid[]))",
-        )
-        .bind(viewer.bypass_bind())
-        .bind(viewer.group_bind().unwrap_or(&[]))
-        .fetch_one(&mut *read)
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: format!("Failed to count papers: {e}"),
-        })?;
-        (rows, total)
+        }
+        None => epigraph_db::PaperRepository::list_visible(&mut read, &viewer, limit, offset).await,
     };
+    let (rows, total) = page.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to list papers: {e}"),
+    })?;
 
-    let keys: Vec<(Uuid, String)> = rows.iter().map(|r| (r.get("id"), r.get("doi"))).collect();
+    let keys: Vec<(Uuid, String)> = rows.iter().map(|r| (r.id, r.doi.clone())).collect();
     let listings = paper_listings(&mut read, &viewer, &keys).await?;
     crate::routes::finish_scoped_read(read, "list_papers").await?;
 
     let items = rows
-        .iter()
+        .into_iter()
         .zip(listings)
         .map(|(r, listing)| PaperResponse {
-            id: r.get("id"),
-            doi: r.get("doi"),
-            title: r.get("title"),
-            journal: r.get("journal"),
-            created_at: r.get("created_at"),
+            id: r.id,
+            doi: r.doi,
+            title: r.title,
+            journal: r.journal,
+            created_at: r.created_at,
             listing: Some(listing),
         })
         .collect();

@@ -774,6 +774,23 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "hypothesis.rs",
+        "insert_claim_conn",
+        "WRITE: one INSERT into `claims` with the tenancy the caller declares, on the \
+         viewer-stamped `begin_claim_write` transaction of `create_hypothesis`, where \
+         `claims_tenancy`'s WITH CHECK admits only a group that viewer writes and migration \
+         122's trigger binds the authenticated caller. It returns the new row's id and reads \
+         no other row.",
+    ),
+    (
+        "hypothesis.rs",
+        "bind_frame_conn",
+        "WRITE: one `claim_frames` INSERT, ON CONFLICT DO NOTHING, for a hypothesis the caller \
+         just created or passed `promotion_standing_of` for, on that request's viewer-stamped \
+         transaction: the row takes its claim's tenancy and the table's WITH CHECK admits only \
+         a writer of that group. It returns nothing.",
+    ),
+    (
         "candidate_state.rs",
         "arm_candidate_writes",
         "No table read or write: one `set_config` of the transaction-local \
@@ -4086,6 +4103,16 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// [`CONN_WITHOUT_VIEWER`] are, so each entry is a visible diff naming the
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
+    (
+        "hypothesis.rs",
+        "has_explicit_scope",
+        "READ of one boolean: whether an analysis of this hypothesis's own experiments states \
+         `scope_limitations`. `analyses` has no tenancy columns and no row security \
+         (`F-SHARD6-A1`), so there is no predicate to splice on it; `edges` is under forced row \
+         security, so the stamped connection its one caller passes (`hypothesis_status`, after \
+         reading the hypothesis through the viewer) decides which edges it sees. Moved verbatim \
+         from the route (backlog 04ab6607).",
+    ),
     // Backlog 57943a39: a verifier holding key BYTES asks whether they are a
     // signature verifier.
     (

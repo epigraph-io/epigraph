@@ -79,6 +79,7 @@ pub mod graph_view;
 pub mod group;
 pub mod group_key_epoch;
 pub mod group_membership;
+pub mod hypothesis;
 pub mod ingest_written;
 pub mod instance_admin;
 pub mod job;
@@ -282,11 +283,12 @@ pub use factor::FactorRepository;
 pub use frame::FrameRepository;
 pub use gap::{GapAnalysisResult, GapRecord, GapRepository};
 pub use graph_view::{
-    AtomicNodeRow, CompoundGroupRow, CompoundNeighborRow, CompoundNodeRow, GqlColumn, GqlCondition,
-    GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphNodeRow, GraphViewRepository,
-    InducedEdgeRow, NeighborhoodEdgeRow, StructuralEdgeRow, SubgraphClaimRow, SubgraphEdgeRow,
-    SubgraphEvidenceRow, SubgraphTraceRow,
+    AtomicNodeRow, CompoundGroupRow, CompoundNeighborRow, CompoundNodeRow, EdgeAmongRow, GqlColumn,
+    GqlCondition, GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphNodeRow,
+    GraphViewRepository, InducedEdgeRow, NeighborhoodEdgeRow, StructuralEdgeRow, SubgraphClaimRow,
+    SubgraphEdgeRow, SubgraphEvidenceRow, SubgraphTraceRow,
 };
+pub use hypothesis::{HypothesisRepository, NewHypothesis};
 pub use ingest_written::{
     create_ingest_written_edge_if_absent_conn, ingest_written_by_sql, ingest_written_edge_sql,
     same_ingest_sql, without_ingest_marker, INGEST_AUTHORSHIP_SETTING, INGEST_WRITTEN_BY_FIELD,
