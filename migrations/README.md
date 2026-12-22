@@ -12,6 +12,25 @@ refuse to start.
 
 Add a NEW migration (`NNN+1_fix_typo.sql`) instead of editing an existing one.
 
+## Deployment status is not recorded here
+
+This file says what each migration does and how to apply and undo it. It does
+not say which databases have it: a database's own `_sqlx_migrations` ledger is
+the record of that. To find a database's head:
+
+```sql
+SELECT max(version) FROM _sqlx_migrations WHERE success;
+```
+
+"Validated on a throwaway database when written" in an entry describes the
+change that added the file, not any deployment since. End a new entry with that
+sentence, not with a claim about a deployed database.
+
+Where an entry names something to measure first (090's duplicate census, 084's
+pre-flight blocks), measure it on the database you are about to upgrade if its
+head is below that migration. `docs/deploy.md`, "Upgrade notes by migration",
+has the order.
+
 ## Known schema drift: `uq_claims_content_hash_agent` (013)
 
 `_sqlx_migrations` recording a version as applied does **not** prove the
@@ -98,8 +117,8 @@ Current reservation:
   | **086** | PR-24 | `epigraph_claim_tenancy_by_ids` `SECURITY DEFINER` read helper — **claimed 2026-09-06**, was headroom |
   | **087** | PR-18 (delivered as 18b) | SELECT + INSERT policies on `privatization_plans` and `privatization_plan_items` — **claimed 2026-09-08**, was headroom |
   | **088** | PR-18 (delivered as 18c) | UPDATE policies on `privatization_plans` and `privatization_plan_items` — **claimed 2026-09-08**, was headroom |
-  | **089** | cleanup batch `tenancy/fix-harvester-fragment-stamp` (no plan section — all 22 are delivered) | `harvester_claim_provenance_fragment_inherit_tenancy` + `epigraph_inherit_fragment_tenancy_stmt`: an AFTER INSERT statement trigger that stamps a `harvester_fragments` row with its claim's tenancy when the provenance row linking them appears. Closes the one write moment migration 070 could not cover — `harvester_fragments` has no `claim_id`, so arm (c) cannot key on it, and arm (d) fires only when a claim's tenancy changes. Adds no table, so 070's `GRANT … ON ALL TABLES` note needs no re-issue. File: `089_harvester_fragment_provenance_stamp.sql`. **No undo runbook ships**, unlike 070/074/079/084: reversing this file is one `DROP TRIGGER IF EXISTS` plus one `DROP FUNCTION IF EXISTS` (both named in the file's own closing section), and the rows it stamped are deliberately NOT un-stamped — `docs/runbooks/070-undo.sql` takes the same stance, so an operator rolling back is left with a fail-closed residual rather than a hazard. Recorded here so the absence is a decision rather than an omission. **Claimed 2026-09-12**, was headroom. **Applied to a throwaway database only, NOT to any deployed database.** |
-  | **090** | FORCE-precondition batch `tenancy/fix-force-preconditions` (no plan section — all 22 are delivered) | `edges_symmetric_relationship_uniq`: a partial UNIQUE index over `(LEAST(source_id,target_id), GREATEST(source_id,target_id), relationship)` for the two symmetric claim-claim relationships `EdgeRepository::create_symmetric_if_absent` writes (`CORROBORATES`, `contradicts`), keyed on the same `(pair + properties->>'source' = 'cross_source_matcher')` identity `MatchCandidateRepo::retire` already uses and restricted to in-force claim-claim rows, so an operator-authored edge over the same pair is unaffected — a broader predicate was written first and rejected when two existing tests caught it changing what `POST /edges` may write. `alternative_of` is deliberately excluded — migration 042's `edges_alternative_of_symmetric_uniq`, narrowed by 091, already covers it. Backs a read guard that is not atomic and that cannot see an edge whose ownership no longer follows its endpoints' (072 arm (d)'s no-widening rule); `D-PR17-read-guards-widen-under-rls`. File: `090_edges_symmetric_relationship_uniq.sql`. **No undo runbook ships**: reversing this file is one `DROP INDEX IF EXISTS edges_symmetric_relationship_uniq`, named in the file itself, and it creates no rows to un-create. **The file carries a DEPLOY PRECONDITION** — `CREATE UNIQUE INDEX` fails on pre-existing in-force duplicates, and the census query is in its header; measured zero on the throwaway, unknown on production, which is at migration 59. **Claimed 2026-09-15**, was headroom — this exhausts the reserved 060–090 range. **Applied to a throwaway database only, NOT to any deployed database.** |
+  | **089** | cleanup batch `tenancy/fix-harvester-fragment-stamp` (no plan section — all 22 are delivered) | `harvester_claim_provenance_fragment_inherit_tenancy` + `epigraph_inherit_fragment_tenancy_stmt`: an AFTER INSERT statement trigger that stamps a `harvester_fragments` row with its claim's tenancy when the provenance row linking them appears. Closes the one write moment migration 070 could not cover — `harvester_fragments` has no `claim_id`, so arm (c) cannot key on it, and arm (d) fires only when a claim's tenancy changes. Adds no table, so 070's `GRANT … ON ALL TABLES` note needs no re-issue. File: `089_harvester_fragment_provenance_stamp.sql`. **No undo runbook ships**, unlike 070/074/079/084: reversing this file is one `DROP TRIGGER IF EXISTS` plus one `DROP FUNCTION IF EXISTS` (both named in the file's own closing section), and the rows it stamped are deliberately NOT un-stamped — `docs/runbooks/070-undo.sql` takes the same stance, so an operator rolling back is left with a fail-closed residual rather than a hazard. Recorded here so the absence is a decision rather than an omission. **Claimed 2026-09-12**, was headroom. **Validated on a throwaway database when written.** |
+  | **090** | FORCE-precondition batch `tenancy/fix-force-preconditions` (no plan section — all 22 are delivered) | `edges_symmetric_relationship_uniq`: a partial UNIQUE index over `(LEAST(source_id,target_id), GREATEST(source_id,target_id), relationship)` for the two symmetric claim-claim relationships `EdgeRepository::create_symmetric_if_absent` writes (`CORROBORATES`, `contradicts`), keyed on the same `(pair + properties->>'source' = 'cross_source_matcher')` identity `MatchCandidateRepo::retire` already uses and restricted to in-force claim-claim rows, so an operator-authored edge over the same pair is unaffected — a broader predicate was written first and rejected when two existing tests caught it changing what `POST /edges` may write. `alternative_of` is deliberately excluded — migration 042's `edges_alternative_of_symmetric_uniq`, narrowed by 091, already covers it. Backs a read guard that is not atomic and that cannot see an edge whose ownership no longer follows its endpoints' (072 arm (d)'s no-widening rule); `D-PR17-read-guards-widen-under-rls`. File: `090_edges_symmetric_relationship_uniq.sql`. **No undo runbook ships**: reversing this file is one `DROP INDEX IF EXISTS edges_symmetric_relationship_uniq`, named in the file itself, and it creates no rows to un-create. **The file carries a DEPLOY PRECONDITION** — `CREATE UNIQUE INDEX` fails on pre-existing in-force duplicates, and the census query is in its header; measured zero on the throwaway, unknown on production, which is at migration 59. **Claimed 2026-09-15**, was headroom — this exhausts the reserved 060–090 range. **Validated on a throwaway database when written.** |
 
   **060–090 is now fully allocated.** There is no headroom left inside this
   range. It is NOT the end of the tenancy series: the operator authorized a
@@ -118,24 +137,24 @@ Current reservation:
   |---|---|---|
   | **068** | PR-05 | communities → groups; `encryption_key_id` de-overload |
   | **069** | PR-05 | `entity_types.tenancy_tier` + `tenancy_exempt` registry |
-  | **070** | PR-12 | write-side stamping triggers (statement-level, transition form) — drafted PR-12; **validated on a throwaway DB only, NOT applied to any deployed database** (plan §9.2 puts that at week 11c) |
-  | **071** | PR-12 | `ownership` compat shim — drafted PR-12; **validated on a throwaway DB only, NOT applied to any deployed database** |
-  | **072** | PR-13 | `edges.co_owner_group_id` — column + FK + shape CHECK (both `NOT VALID`) and the `CREATE OR REPLACE` of 070's `epigraph_edges_tenancy` / `epigraph_propagate_tenancy`. **Drafted PR-13; validated on a throwaway DB only, NOT applied to any deployed database.** File: `072_edge_co_ownership.sql` |
-  | **073** | PR-13 | edge co-owner index (`-- no-transaction`, one `CREATE INDEX CONCURRENTLY`). File: `073_idx_edges_co_owner.sql`. NOT the `edges_tenancy` RLS policy — the plan's PR-13 *Files* line says "pre-staged for 073" and means **077**; the clause itself is written out in 072's header. **Drafted PR-13; validated on a throwaway DB only, NOT applied to any deployed database.** |
+  | **070** | PR-12 | write-side stamping triggers (statement-level, transition form) — drafted PR-12; **validated on a throwaway database when written** |
+  | **071** | PR-12 | `ownership` compat shim — drafted PR-12; **validated on a throwaway database when written** |
+  | **072** | PR-13 | `edges.co_owner_group_id` — column + FK + shape CHECK (both `NOT VALID`) and the `CREATE OR REPLACE` of 070's `epigraph_edges_tenancy` / `epigraph_propagate_tenancy`. **Drafted PR-13; validated on a throwaway database when written.** File: `072_edge_co_ownership.sql` |
+  | **073** | PR-13 | edge co-owner index (`-- no-transaction`, one `CREATE INDEX CONCURRENTLY`). File: `073_idx_edges_co_owner.sql`. NOT the `edges_tenancy` RLS policy — the plan's PR-13 *Files* line says "pre-staged for 073" and means **077**; the clause itself is written out in 072's header. **Drafted PR-13; validated on a throwaway database when written.** |
   | **074** | PR-16 | tenancy REQUIRED: `DROP DEFAULT`, require-tenancy trigger, no-widening trigger |
   | **075** | PR-16 | validate tenancy constraints — `claims` only |
   | **076** | PR-16 | validate tenancy constraints — remaining tier-A tables |
-  | **077** | PR-17 | RLS policies (`ENABLE` only) + `epigraph_app` GRANTs + `security_invoker=true` on the two view exemptions. File: `077_rls_policies.sql`. **Applied to a throwaway database only, NOT to any deployed database.** |
-  | **078** | PR-17 | RLS canary table (`rls_canary`, FORCEd at creation and deliberately absent from 079's array). File: `078_rls_canary.sql`. **Throwaway only.** |
-  | **079** | PR-17 | `FORCE ROW LEVEL SECURITY` over 062's `tier_a` ∪ the ten control tables. File: `079_rls_force.sql`; undo at `docs/runbooks/079-undo.sql`. **The plan's 079 array also names `privatization_plans`, `privatization_plan_items`, `privatization_audit` and `instance_admins`; they did not exist when 079 was written — they are PR-18a's 080–083 — and 079 RAISEs rather than silently skipping a missing table.** 079's header instructs PR-18 to add them to its own array; **that instruction cannot be followed and was not** — 079 is applied and frozen by the rule below, so 080/082/083 FORCE their own tables at creation instead, which is the instrument 078 established for `rls_canary`. **The undo script therefore loops a LONGER array than 079 does** (thirty-nine, not thirty-five), because the boot assertion counts the catalog and a partial un-FORCE is the state it refuses on. **Throwaway only.** |
-  | **080** | PR-18a | `privatization_plans`, `privatization_plan_items`, `epigraph_content_lineage_hull`, `epigraph_privatization_closure`. Both tables ENABLE + FORCE with **no policy** — full default deny, registered pair-by-pair in `rls_enforcement.rs::DELIBERATELY_UNCOVERED`, because 18a ships no reader and no writer of either. File: `080_privatization_plans.sql`. **Throwaway only.** |
-  | **081** | PR-18a | privatization guards: the plan guard (target-group maturity + admin plurality), the approver guard, and `claim_encryption_no_public_sealed`. No table, so nothing to FORCE. File: `081_privatization_guards.sql`. **Throwaway only.** |
-  | **082** | PR-18a | `privatization_audit` (append-only) + the `security_events` hardening PR-17 deferred here: the shared `epigraph_audit_immutable` trigger on both tables and `REVOKE UPDATE, DELETE … FROM epigraph_app`. File: `082_privatization_audit.sql`. **Throwaway only.** |
-  | **083** | PR-18a | `instance_admins` + `epigraph_is_instance_admin(uuid)`, plus the two policies 082 could not create before the function existed (`privatization_audit_read`, and `security_events_read`'s restored instance-admin disjunct). Seeds nothing. **Correction to the plan:** it prescribes no INSERT/UPDATE policy on `instance_admins`, which under `FORCE` denies the operator grant to every role; 083 ships a bypass-only INSERT and UPDATE pair instead, and stops short of `FOR ALL` so DELETE stays denied. File: `083_instance_admins.sql`. **Throwaway only.** |
-  | **084** | PR-22 | retire `ownership`. `DROP TABLE public.ownership` plus, EXPLICITLY and in their own statements, the `ownership_key_id_quarantine` VIEW (068) and `public.epigraph_ownership_transcribe()` (071) — `DROP TABLE` removes the two triggers but not the SECURITY DEFINER body behind one of them, and a CASCADE would take the view pre-flight (1) inspects. Gated on **two `DO $$` blocks that RAISE EXCEPTION**: an empty quarantine, and zero non-public rows without a `tenancy_transcription_log` entry. Both are sliced out by their `-- >>> PRE-FLIGHT n` sentinels and executed against a manufactured failing state by `crates/epigraph-db/tests/retire_ownership_preflight.rs` — a `#[sqlx::test]` body cannot seed the table, because the migrator has already dropped it. **ONE-WAY DOOR**; undo at `docs/runbooks/084-undo.sql`, which recreates the empty shape and states which columns are recoverable from the surviving ledger and which are not. **Applied to a throwaway database only, NOT to any deployed database.** |
+  | **077** | PR-17 | RLS policies (`ENABLE` only) + `epigraph_app` GRANTs + `security_invoker=true` on the two view exemptions. File: `077_rls_policies.sql`. **Validated on a throwaway database when written.** |
+  | **078** | PR-17 | RLS canary table (`rls_canary`, FORCEd at creation and deliberately absent from 079's array). File: `078_rls_canary.sql`. **Validated on a throwaway database when written.** |
+  | **079** | PR-17 | `FORCE ROW LEVEL SECURITY` over 062's `tier_a` ∪ the ten control tables. File: `079_rls_force.sql`; undo at `docs/runbooks/079-undo.sql`. **The plan's 079 array also names `privatization_plans`, `privatization_plan_items`, `privatization_audit` and `instance_admins`; they did not exist when 079 was written — they are PR-18a's 080–083 — and 079 RAISEs rather than silently skipping a missing table.** 079's header instructs PR-18 to add them to its own array; **that instruction cannot be followed and was not** — 079 is applied and frozen by the rule below, so 080/082/083 FORCE their own tables at creation instead, which is the instrument 078 established for `rls_canary`. **The undo script therefore loops a LONGER array than 079 does** (thirty-nine, not thirty-five), because the boot assertion counts the catalog and a partial un-FORCE is the state it refuses on. **Validated on a throwaway database when written.** |
+  | **080** | PR-18a | `privatization_plans`, `privatization_plan_items`, `epigraph_content_lineage_hull`, `epigraph_privatization_closure`. Both tables ENABLE + FORCE with **no policy** — full default deny, registered pair-by-pair in `rls_enforcement.rs::DELIBERATELY_UNCOVERED`, because 18a ships no reader and no writer of either. File: `080_privatization_plans.sql`. **Validated on a throwaway database when written.** |
+  | **081** | PR-18a | privatization guards: the plan guard (target-group maturity + admin plurality), the approver guard, and `claim_encryption_no_public_sealed`. No table, so nothing to FORCE. File: `081_privatization_guards.sql`. **Validated on a throwaway database when written.** |
+  | **082** | PR-18a | `privatization_audit` (append-only) + the `security_events` hardening PR-17 deferred here: the shared `epigraph_audit_immutable` trigger on both tables and `REVOKE UPDATE, DELETE … FROM epigraph_app`. File: `082_privatization_audit.sql`. **Validated on a throwaway database when written.** |
+  | **083** | PR-18a | `instance_admins` + `epigraph_is_instance_admin(uuid)`, plus the two policies 082 could not create before the function existed (`privatization_audit_read`, and `security_events_read`'s restored instance-admin disjunct). Seeds nothing. **Correction to the plan:** it prescribes no INSERT/UPDATE policy on `instance_admins`, which under `FORCE` denies the operator grant to every role; 083 ships a bypass-only INSERT and UPDATE pair instead, and stops short of `FOR ALL` so DELETE stays denied. File: `083_instance_admins.sql`. **Validated on a throwaway database when written.** |
+  | **084** | PR-22 | retire `ownership`. `DROP TABLE public.ownership` plus, EXPLICITLY and in their own statements, the `ownership_key_id_quarantine` VIEW (068) and `public.epigraph_ownership_transcribe()` (071) — `DROP TABLE` removes the two triggers but not the SECURITY DEFINER body behind one of them, and a CASCADE would take the view pre-flight (1) inspects. Gated on **two `DO $$` blocks that RAISE EXCEPTION**: an empty quarantine, and zero non-public rows without a `tenancy_transcription_log` entry. Both are sliced out by their `-- >>> PRE-FLIGHT n` sentinels and executed against a manufactured failing state by `crates/epigraph-db/tests/retire_ownership_preflight.rs` — a `#[sqlx::test]` body cannot seed the table, because the migrator has already dropped it. **ONE-WAY DOOR**; undo at `docs/runbooks/084-undo.sql`, which recreates the empty shape and states which columns are recoverable from the surviving ledger and which are not. **Validated on a throwaway database when written.** |
   | **085** | PR-10 | `webhook_subscriptions` (durable webhook registrations, `agent_id` FK) |
-  | **087** | PR-18 (18b) | SELECT + INSERT policies on `privatization_plans` and `privatization_plan_items`. **The plan specifies no policy for either table** — fourteen `CREATE POLICY` blocks in `docs/tenancy/FINAL-PLAN.md`, none naming them — so this file designs them from 082/083's two templates and says so in its own header. Read is instance-admin **AND** group-admin-of-target (§6.5.2 point 2); write is bypass-only, matching 083's `instance_admins` shape, because 080 already REVOKEs DML from `epigraph_app`. **Side effect on a table it does not touch:** 083's `privatization_audit_read` entity arm resolves its sub-select over `privatization_plans` and therefore activates. UPDATE and DELETE stay uncovered and stay registered in `rls_enforcement.rs::DELIBERATELY_UNCOVERED`. File: `087_privatization_plan_policies.sql`. **Throwaway only.** |
-  | **088** | PR-18 (18c) | UPDATE policies on `privatization_plans` and `privatization_plan_items`, bypass-only on both `USING` and `WITH CHECK`. **The plan assigns this slice migrations "076/077/078/079", which are PR-16's and PR-17's under the +4 shift and are applied and frozen** — so the number comes from this table's headroom instead. Every state transition in the apply/approve/abort/revert surface is an UPDATE of one of these two tables, and under `FORCE` an uncovered command is denied to every role including a bypass connection, so the whole surface is blocked without this file. DELETE stays uncovered on both tables and stays registered in `rls_enforcement.rs::DELIBERATELY_UNCOVERED`; the two UPDATE rows are deleted from that register in the same commit, because it is exact in both directions. File: `088_privatization_plan_state_policies.sql`. **Throwaway only.** |
+  | **087** | PR-18 (18b) | SELECT + INSERT policies on `privatization_plans` and `privatization_plan_items`. **The plan specifies no policy for either table** — fourteen `CREATE POLICY` blocks in `docs/tenancy/FINAL-PLAN.md`, none naming them — so this file designs them from 082/083's two templates and says so in its own header. Read is instance-admin **AND** group-admin-of-target (§6.5.2 point 2); write is bypass-only, matching 083's `instance_admins` shape, because 080 already REVOKEs DML from `epigraph_app`. **Side effect on a table it does not touch:** 083's `privatization_audit_read` entity arm resolves its sub-select over `privatization_plans` and therefore activates. UPDATE and DELETE stay uncovered and stay registered in `rls_enforcement.rs::DELIBERATELY_UNCOVERED`. File: `087_privatization_plan_policies.sql`. **Validated on a throwaway database when written.** |
+  | **088** | PR-18 (18c) | UPDATE policies on `privatization_plans` and `privatization_plan_items`, bypass-only on both `USING` and `WITH CHECK`. **The plan assigns this slice migrations "076/077/078/079", which are PR-16's and PR-17's under the +4 shift and are applied and frozen** — so the number comes from this table's headroom instead. Every state transition in the apply/approve/abort/revert surface is an UPDATE of one of these two tables, and under `FORCE` an uncovered command is denied to every role including a bypass connection, so the whole surface is blocked without this file. DELETE stays uncovered on both tables and stays registered in `rls_enforcement.rs::DELIBERATELY_UNCOVERED`; the two UPDATE rows are deleted from that register in the same commit, because it is exact in both directions. File: `088_privatization_plan_state_policies.sql`. **Validated on a throwaway database when written.** |
 
   **PR-10 takes 085, NOT the 081 `docs/tenancy/FINAL-PLAN.md` names.** The
   plan's PR-10 note says its migration "takes the next unused number in the
@@ -229,7 +248,7 @@ Current reservation:
 
   | Version(s) | PR | What |
   |---|---|---|
-  | **092** | obligation batch `tenancy/fix-force-tail-and-registers` (no plan section — all 22 are delivered) | `epigraph_group_roster_admits_principal` + a narrowed `epigraph_is_group_creator` + an `ALTER POLICY` on `groups_tenancy`: bounds migration 077's group-creation bootstrap arm to the group's roster, so it ends where the creator's own membership ends instead of never. Closes `D-PR17-creator-arm-outlives-membership` (COMPLETION-PLAN §2.2.5). The arm is carried by THREE policies in TWO spellings — an inline column comparison on `groups`, the shared `epigraph_is_group_creator()` helper on `group_memberships` and `group_key_epochs` — and both are narrowed, because a single-site fix is incomplete by construction. `ALTER POLICY`, not DROP + CREATE, so `pg_policy.polcmd` keeps `*` and no command coverage can be lost; pinned by `locked_decisions.rs::d4_the_group_creation_bootstrap_arm_is_bounded_by_the_roster`. The new definer body's OWNER is a correctness control rather than hygiene — see the file's section 5 — and is pinned in CI by `schema_contract.rs::migration_092_roster_definer_is_revoked_from_public` and at deploy by `tenancy_backfill.rs::DEFERRED_DEFINER_FUNCTIONS` (plan §9.2 step 11c). File: `092_group_creator_arm_roster_bound.sql`. **No undo runbook ships**, on the same ground as 089 and 090: reversing it is one `CREATE OR REPLACE FUNCTION public.epigraph_is_group_creator(uuid)` back to 077's body, one `ALTER POLICY groups_tenancy ON public.groups USING (…)` back to 077's text and one `DROP FUNCTION IF EXISTS public.epigraph_group_roster_admits_principal(uuid)` — the roster predicate is NEW in 092 and has no 077 body to be replaced back to, so it is dropped rather than replaced — all three named in the file's own closing section, and it creates no rows to un-create. **No deploy precondition**: it adds no constraint and no index, so there is no pre-existing state it can fail on. **Claimed 2026-09-16.** **Applied to a throwaway database only, NOT to any deployed database.** |
+  | **092** | obligation batch `tenancy/fix-force-tail-and-registers` (no plan section — all 22 are delivered) | `epigraph_group_roster_admits_principal` + a narrowed `epigraph_is_group_creator` + an `ALTER POLICY` on `groups_tenancy`: bounds migration 077's group-creation bootstrap arm to the group's roster, so it ends where the creator's own membership ends instead of never. Closes `D-PR17-creator-arm-outlives-membership` (COMPLETION-PLAN §2.2.5). The arm is carried by THREE policies in TWO spellings — an inline column comparison on `groups`, the shared `epigraph_is_group_creator()` helper on `group_memberships` and `group_key_epochs` — and both are narrowed, because a single-site fix is incomplete by construction. `ALTER POLICY`, not DROP + CREATE, so `pg_policy.polcmd` keeps `*` and no command coverage can be lost; pinned by `locked_decisions.rs::d4_the_group_creation_bootstrap_arm_is_bounded_by_the_roster`. The new definer body's OWNER is a correctness control rather than hygiene — see the file's section 5 — and is pinned in CI by `schema_contract.rs::migration_092_roster_definer_is_revoked_from_public` and at deploy by `tenancy_backfill.rs::DEFERRED_DEFINER_FUNCTIONS` (plan §9.2 step 11c). File: `092_group_creator_arm_roster_bound.sql`. **No undo runbook ships**, on the same ground as 089 and 090: reversing it is one `CREATE OR REPLACE FUNCTION public.epigraph_is_group_creator(uuid)` back to 077's body, one `ALTER POLICY groups_tenancy ON public.groups USING (…)` back to 077's text and one `DROP FUNCTION IF EXISTS public.epigraph_group_roster_admits_principal(uuid)` — the roster predicate is NEW in 092 and has no 077 body to be replaced back to, so it is dropped rather than replaced — all three named in the file's own closing section, and it creates no rows to un-create. **No deploy precondition**: it adds no constraint and no index, so there is no pre-existing state it can fail on. **Claimed 2026-09-16.** **Validated on a throwaway database when written.** |
   | **093–099** | — | headroom |
 
 - **100**: public `claims_belief_frame_id` (backlog 696d3a1c) — records WHICH frame
@@ -241,8 +260,8 @@ Current reservation:
   read "092+: public next" — the second reserved block `092–099` is recorded only
   on the tenancy line, so the public branch had no way to see it and CI could not
   catch it. The merge brought both files together cleanly and the contradiction
-  surfaced only on reading. Renumbered here rather than on main because it has
-  never been applied to a deployed database — production is at 59.
+  surfaced only on reading. Renumbered here rather than on main because it had
+  never been applied to a deployed database when it was renumbered.
 
 - **101**: public `seed_method_entity_type` (backlog 895a74e5) — seeds the
   `method` row in the `entity_types` registry, without which every edge whose
@@ -259,8 +278,7 @@ Current reservation:
   `_sqlx_migrations` table, so version 94 was a checksum collision waiting for
   the first database that saw both. At `101` there is nothing to check for
   before deploying. Renumbered here rather than on `main` for the same reason
-  `100` was: it has never been applied to a deployed database — production is at
-  59.
+  `100` was: it had never been applied to a deployed database at that point.
 
 - **102–104**: UNALLOCATED. Held on this line for the open branch
   `feat/operator-scoped-ownership` while it carried `102`–`104`; that branch
@@ -285,8 +303,8 @@ Current reservation:
   `epigraph-db/tests/personal_group_no_revival.rs` as `epigraph_app`. **No undo
   runbook ships**: reversing it is re-running 077's function body, which
   restores the defect; it creates and changes no rows. **No deploy
-  precondition.** **Claimed 2026-09-24.** **Applied to a throwaway database
-  only, NOT to any deployed database.**
+  precondition.** **Claimed 2026-09-24.** **Validated on a throwaway database
+  when written.**
 - **106**: public `community_membership_integrity` (batch F follow-on; F4a
   `afb1cfaf`, F4b `7cdea6f1`). Two `SECURITY DEFINER` functions,
   `epigraph_community_add_member(uuid, uuid, uuid)` and
@@ -317,8 +335,8 @@ Current reservation:
   rows. **No deploy precondition in this repository**; deploy note: a consumer
   OUTSIDE this repository that deletes `group_memberships` rows as
   `epigraph_app` will get 42501 after this file (none exists in-tree; not
-  verified for out-of-repo consumers). **Claimed 2026-09-24.** **Applied to a
-  throwaway database only, NOT to any deployed database.**
+  verified for out-of-repo consumers). **Claimed 2026-09-24.** **Validated on
+  a throwaway database when written.**
 - **Why 107–109 and not 102–104.** The operator-ownership branch was authored
   as `102`–`104` while `main` held those numbers for it. `main` then shipped
   `105` and `106` (batch F) and production applied them. sqlx applies every
@@ -389,8 +407,8 @@ Current reservation:
   reserved for. Like `100` and `101` it sits inside internal's `060–112`; see
   "Version range coordination" above. **No undo runbook ships**: undo is the
   `DROP FUNCTION` / `DROP TABLE` statements named in the file, together with a
-  binary that no longer calls them. **Applied to a throwaway database only, NOT
-  to any deployed database.**
+  binary that no longer calls them. **Validated on a throwaway database when
+  written.**
 
 - **108**: public `groups_identity_immutable` — one invoker trigger function
   (`epigraph_groups_identity_immutable`) and a `BEFORE UPDATE` trigger on
@@ -413,8 +431,8 @@ Current reservation:
   `epigraph-db/tests/operator_link.rs::an_operated_writer_cannot_rewrite_its_operator_groups_identity`.
   Like 100, 101 and 107 it sits inside internal's `060–112`. **No undo runbook ships**:
   undo is the `DROP TRIGGER` / `DROP FUNCTION` pair named in the file. Checked
-  before claiming: no remote branch carries a `108`. **Applied to a throwaway
-  database only, NOT to any deployed database.**
+  before claiming: no remote branch carries a `108`. **Validated on a
+  throwaway database when written.**
 
 - **109**: public `group_memberships_guards` — two roster guards the tenancy
   policy cannot express, as invoker `BEFORE` triggers on `group_memberships`.
@@ -435,8 +453,8 @@ Current reservation:
   Behaviour in `epigraph-db/tests/operator_link.rs`. Like 100, 101, 107 and 108
   it sits inside internal's `060–112`. **No undo runbook ships**: undo is the
   `DROP TRIGGER` / `DROP FUNCTION` pair named in the file. Checked before
-  claiming: no remote branch carries a `109`. **Applied to a throwaway database
-  only, NOT to any deployed database.**
+  claiming: no remote branch carries a `109`. **Validated on a throwaway
+  database when written.**
 
 - **110**: public `evidence_visibility_pins` — the kernel guard that keeps an
   operator-HIDDEN evidence row hidden (operator directive 2026-09-23,
@@ -472,8 +490,8 @@ Current reservation:
   `reown-reverse` on every hide manifest, then the two function bodies back to
   072's and 070's, then `DROP TABLE public.evidence_visibility_pins` (in that
   order: the bodies name the table). Checked before claiming: no `origin/*`
-  ref and no open PR carries a `110`. **Applied to a throwaway database only,
-  NOT to any deployed database.**
+  ref and no open PR carries a `110`. **Validated on a throwaway database when
+  written.**
 
 - **111**: public `admin_claim_write` — the audited admin path for a
   `claims:admin` write into a claim whose owning group the admin cannot write
@@ -502,8 +520,7 @@ Current reservation:
   text, text[], text[], jsonb, uuid)` together with a binary that no longer
   calls it (such a binary refuses the admin path's writes with 42883 rather than
   writing unaudited). Checked before claiming: no `origin/*` ref carries a
-  `111`. **Applied to a throwaway database only, NOT to any deployed
-  database.**
+  `111`. **Validated on a throwaway database when written.**
 
 - **112**: public `admin_audit_write` — the audit row for an admin write that
   needs no definer of its own (batch H-b review; H3's workflow admin arm). One
@@ -527,8 +544,8 @@ Current reservation:
   public.epigraph_admin_audit_write(uuid, uuid, uuid, text, jsonb)` with a
   binary that no longer calls it (such a binary refuses the workflow admin arm
   with 42883 rather than writing unaudited). Checked before claiming: no
-  `origin/*` ref carries a `112`. **Applied to a throwaway database only, NOT to
-  any deployed database.**
+  `origin/*` ref carries a `112`. **Validated on a throwaway database when
+  written.**
 
 - **113**: HELD for batch R2 (`origin/fix/batch-r2-superuser-dsn-escape`,
   PR #511). Its entry lands with it; a database at a later head without it
@@ -581,8 +598,7 @@ Current reservation:
   serves** -- the repo layer calls `epigraph_session_is_privileged_writer()` on
   every aggregate write, owners' included, and no server refuses to boot on a
   lower database head. **No undo runbook ships**: undo is in the file's header.
-  **Applied to throwaway databases only (5433, with 113), NOT to any deployed
-  database.**
+  **Validated on a throwaway database when written.**
 
 - **115**: public `owner_scoped_delete` (batch W9) — DELETE is owner-scoped on
   every tier-A table. 077's FOR ALL policies used the READ predicate as DELETE's
@@ -625,8 +641,7 @@ Current reservation:
   sentinel-owned fragment it could then delete. Registered with `tenancy_backfill.rs::DEFERRED_DEFINER_FUNCTIONS`. Behaviour
   in `epigraph-db/tests/owner_scoped_delete.rs` (arms as `epigraph_app`).
   **Deploy order: apply 115 BEFORE any binary built with it serves.** Undo is in
-  the file's header. **Applied to throwaway databases only (5433, with 113 and
-  114), NOT to any deployed database.**
+  the file's header. **Validated on a throwaway database when written.**
 
 - **116**: public `link_retired_shared_signer` — the ATTESTED retire of a
   FORMER shared HTTP signer (batch HTTP-id). One SECURITY DEFINER,
@@ -654,8 +669,8 @@ Current reservation:
   by open PRs (R2, W-own, W9) and were listed on every open branch and on
   `origin/main` before claiming `116`. **No undo runbook ships**: undo is
   `DROP FUNCTION public.epigraph_link_retired_shared_signer(uuid, uuid, uuid[])`;
-  a link it recorded is permanent like 107's. **Applied to a throwaway database
-  only, NOT to any deployed database.**
+  a link it recorded is permanent like 107's. **Validated on a throwaway
+  database when written.**
 
 - **117**: public `admin_cascade_owner_scoped_update` (batch W10) — UPDATE of
   an edge, or of an instance-wide registry row, is owner-scoped, and the
@@ -697,8 +712,7 @@ Current reservation:
   `epigraph-mcp/tests/writer_owned_attach_app_role.rs` (arms as `epigraph_app`).
   **Deploy order: apply 117 BEFORE any binary built with it serves, and set the
   maintenance DSN on each server process first.** Undo is in the file's header.
-  **Applied to throwaway databases only (5433, with 113, 114 and 115), NOT to
-  any deployed database.**
+  **Validated on a throwaway database when written.**
 
 - **118**: public `app_role_table_lockdown` (batch W11). The application role
   no longer holds UPDATE/DELETE on credential and ledger tables. REVOKEs
@@ -735,7 +749,7 @@ Current reservation:
   catalog (measured). After 118 is applied, a binary that does not embed it is
   refused by the head check unless `--allow-db-ahead`, so every open branch must
   merge `main` (with 118) before it deploys. **Undo:** the GRANTs are listed at
-  the end of the file. **Applied to a throwaway database only.**
+  the end of the file. **Validated on a throwaway database when written.**
 
 - **119**: public `maintenance_timer_only` (batch W12a, operator decision D9) —
   the maintenance DSN lives only in timers and operator CLIs, never in a
@@ -749,8 +763,8 @@ Current reservation:
   enqueue any non-privatization job, which after D9 a privileged timer runs.
   Carries `SET LOCAL lock_timeout = '3s'`. Behaviour in
   `epigraph-db/tests/maintenance_timer_only.rs` (arms as `epigraph_app` and
-  `epigraph_maintenance`). Undo is in the file's header. **Applied to
-  throwaway databases only (5433, with 113), NOT to any deployed database.**
+  `epigraph_maintenance`). Undo is in the file's header. **Validated on a
+  throwaway database when written.**
 
 - **120**: public `writer_owned_edges` (batch W12b, operator decision D8) — an
   edge between two public claims is owned by its WRITER's group and stays
@@ -783,8 +797,8 @@ Current reservation:
   maintenance window, re-run on a timeout). Behaviour in
   `epigraph-db/tests/writer_owned_edges.rs`. **Deploy order: apply 120 only
   once per-caller HTTP identity serves, and BEFORE any binary built with it
-  serves.** Undo is in the file's header. **Applied to throwaway databases only
-  (5433, with 113), NOT to any deployed database.**
+  serves.** Undo is in the file's header. **Validated on a throwaway database
+  when written.**
 
 - **121**: public `reasoning_type_observational` — widens the
   `reasoning_type_valid` CHECK on `reasoning_traces` to additionally allow
@@ -848,8 +862,7 @@ Current reservation:
   `epigraph-db/tests/operator_binding.rs`. Checked before claiming: no open PR
   branch carries a `122`. **Deploy order:** apply before the binaries that
   read it; ARM only after the enforcing binaries serve (docs/deploy.md). Undo
-  is in the file's header. **Applied to a throwaway database only, NOT to any
-  deployed database.**
+  is in the file's header. **Validated on a throwaway database when written.**
 
 - **123**: public `custodian_role` — instance administration becomes
   `role:platform-custodian`, held by a REGISTERED HUMAN through a timestamped,
@@ -889,8 +902,7 @@ Current reservation:
   `operator_binding.rs`. Undo: `docs/runbooks/123-undo.sql` (roll back every
   binary that calls a 123 function first; docs/deploy.md). Checked before
   claiming: 113 is held by an open PR that renumbers when it lands; no open PR
-  branch carries a `123`. **Applied to a throwaway database only, NOT to any
-  deployed database.**
+  branch carries a `123`. **Validated on a throwaway database when written.**
 
 - **124**: public `person_authenticators` — a registered human's WebAuthn
   passkeys (`person_authenticators`: credential id, the library's serialized
@@ -921,8 +933,8 @@ Current reservation:
   `epigraph-cli/tests/operator_passkey_cli.rs`. Undo:
   `docs/runbooks/124-undo.sql` (drops both tables and every 124 function;
   roll back every binary that calls one first). Checked before claiming: no
-  open PR branch carries a `124`. **Applied to a throwaway database only, NOT
-  to any deployed database.**
+  open PR branch carries a `124`. **Validated on a throwaway database when
+  written.**
 
 - **125**: public `elevation` — elevation tickets and elevation sessions,
   and `epigraph_is_elevated()`. INERT: nothing stamps `epigraph.elevation_id`
@@ -982,8 +994,7 @@ Current reservation:
   `docs/runbooks/125-undo.sql` (refuses while a policy reads
   `epigraph_is_elevated()`; drops the end triggers, both tables and every 125
   function; run it BEFORE 124-undo). Checked before claiming: no open PR
-  branch carries a `125`. **Applied to a throwaway database only, NOT to any
-  deployed database.**
+  branch carries a `125`. **Validated on a throwaway database when written.**
 
 - **126** `126_elevated_arms.sql` (elevation plan EL-7, `-- no-transaction`):
   the ELEVATED READ ARMS and the elevated WRITE REFUSAL. Per armed table, one
@@ -1009,8 +1020,8 @@ Current reservation:
   `docs/runbooks/126-undo.sql` (run it BEFORE 125-undo, which refuses while
   any policy reads `epigraph_is_elevated()`). Inert until a session is
   elevated: for every other session the arm is false and every refusal true.
-  Checked before claiming: no open PR branch carries a `126`. **Applied to a
-  throwaway database only, NOT to any deployed database.**
+  Checked before claiming: no open PR branch carries a `126`. **Validated on a
+  throwaway database when written.**
 
 - **127** `127_elevated_access.sql` (elevation plan EL-8): the ELEVATED-ACCESS
   LOG. `elevated_access` (FORCE RLS; append-only: a BEFORE INSERT guard
@@ -1038,8 +1049,7 @@ Current reservation:
   FORCE registers (state.rs, locked_decisions, rls_enforcement, 079-undo),
   rls_enforcement's session helpers. Behaviour in
   `epigraph-db/tests/elevated_access.rs`. Checked before claiming: no open PR
-  branch carries a `127`. **Applied to a throwaway database only, NOT to any
-  deployed database.**
+  branch carries a `127`. **Validated on a throwaway database when written.**
 
 - **128** `128_admin_scope_enforcement.sql` (elevation plan EL-9): the
   ADMIN-SCOPE ARMING SWITCH, shipped UNARMED. `admin_scope_enforcement` (one
@@ -1058,8 +1068,8 @@ Current reservation:
   118) records the ROL-11b measurement while unarmed: a fixed grant label,
   scopes the client holds, at most one event per client per hour (`ADS03`
   otherwise). Behaviour in `epigraph-db/tests/admin_scope_enforcement.rs`.
-  Checked before claiming: no remote branch carries a `128`. **Applied to a
-  throwaway database only, NOT to any deployed database.**
+  Checked before claiming: no remote branch carries a `128`. **Validated on a
+  throwaway database when written.**
 
 - **129** `129_standing_admin_arms_follow_the_switch.sql` (elevation plan
   EL-10): the four STANDING instance-admin read arms (`security_events_read`,
@@ -1077,7 +1087,7 @@ Current reservation:
   refuses while these policies call the switch) in
   `epigraph-db/tests/admin_scope_enforcement.rs`. The recorder gate stays
   CLOSED. Checked before claiming: no remote branch carries a `129`.
-  **Applied to a throwaway database only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 
 - **130** `130_pending_admin_acts.sql` (elevation plan EL-12a): PENDING
   ADMIN ACTS. `pending_admin_acts` (FORCE RLS; the app reads no row): an act
@@ -1109,8 +1119,8 @@ Current reservation:
   124's bodies verbatim and keeps the column; BEFORE 129-undo and 123-undo).
   The recorder gate stays CLOSED here, so no act can be proposed on a
   deployed database until the gate opens (132). Checked before claiming: no
-  remote branch carries a `130`. **Applied to a throwaway database only, NOT to any deployed
-  database.**
+  remote branch carries a `130`. **Validated on a throwaway database when
+  written.**
 
 - **131** `131_admin_acts_of_principal.sql` (elevation plan EL-12b): a person
   reads their OWN admin acts. 130's act table admits no application-role read,
@@ -1126,8 +1136,8 @@ Current reservation:
   `epigraph-db/tests/pending_admin_acts.rs`; undo
   (`docs/runbooks/131-undo.sql`, BEFORE 130-undo: a `LANGUAGE sql` body
   records no dependency on the table it reads). Checked before claiming: no
-  remote branch carries a `131`. **Applied to a throwaway database only, NOT
-  to any deployed database.**
+  remote branch carries a `131`. **Validated on a throwaway database when
+  written.**
 
 - **132** `132_open_elevation.sql` (elevation plan EL-14): OPENS ELEVATION.
   The one migration of the stack that replaces 125's recorder gate,
@@ -1149,7 +1159,7 @@ Current reservation:
   before every other elevation undo). The operational preconditions for the
   first real elevation are in `docs/deploy.md`, "Opening elevation (migration
   132)". Checked before claiming: no remote branch carries a `132`.
-  **Applied to a throwaway database only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 
 - **133+**: public (the elevation stack stays at or below 139; 140-159
   are reserved). The entries from here on are not in numeric order, and this
@@ -1215,8 +1225,8 @@ restart.
   `epigraph-db/tests/deprecated_no_embedding_3072.rs`. **Deploy order:** the
   `epigraph-cli reembed` binary that selects only current claims first (an
   older run raises 23514 after this file); apply as a role that bypasses row
-  security. Undo is in the file's header. **Applied to throwaway databases
-  only, NOT to any deployed database.**
+  security. Undo is in the file's header. **Validated on a throwaway database
+  when written.**
 
 - **148**: public `system_agent_registry` — which agent IS a system role (today
   only `workflow-ingest`, the agent every workflow-ingest row and every REST
@@ -1266,8 +1276,7 @@ restart.
   (and 149) reach shared databases first; the owners of 145-147 renumber them
   above the highest applied version before they land ("Why 107–109"). A
   logical restore loads `system_agents` with `--disable-triggers`. Undo is in
-  the file's header. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  the file's header. **Validated on a throwaway database when written.**
 - **149**: public `author_binding_allowlist` — a third way for a writing agent
   to be bound (122): the agent of an OAuth client NAMED on the
   maintenance-only registry `author_binding_clients`, bound to the registered
@@ -1303,8 +1312,8 @@ restart.
   exists the soft read finds no table, so the "not a registered system agent"
   conjunct is absent and a client whose agent is the public-constant
   workflow-ingest identity is kept off the allowlist only by the operator's
-  care (the allow command's agent-client warning). **Applied to throwaway databases only,
-  NOT to any deployed database.**
+  care (the allow command's agent-client warning). **Validated on a throwaway
+  database when written.**
   **Correction (2026-11-23, backlog 38d9dc79).** Two sentences above, and the
   same two in the applied file's header, are no longer true. The `.sql` file
   is not edited (it is applied; a changed checksum breaks deploy).
@@ -1359,8 +1368,8 @@ restart.
   `epigraph-api/tests/post_claims_dedup_409.rs`. **Deploy order:** none
   against other migrations. On a database that still HAS the constraint,
   apply it with (or after) the binaries that take the lock: before them the
-  constraint is that database's only race guard. Undo is in the file's header. **Applied to throwaway databases only,
-  NOT to any deployed database.**
+  constraint is that database's only race guard. Undo is in the file's header. **Validated
+  on a throwaway database when written.**
 - **153**: public `armed_lineage_stays_in_group` — once the operator binding
   is armed, a non-privileged session leaves no CURRENT claim naming
   `supersedes` in a different owner group than that predecessor (`OPL02`): at
@@ -1383,7 +1392,7 @@ restart.
   rebased onto this body. Before arming, census the pre-existing dangling
   current successors and confirm the world group has no live writer
   (`docs/deploy.md`, migration 153, steps 3 and 4).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **154**: public `seed_claim_validity_frame` — seeds the canonical
   `claim_validity` frame at prod's fixed id
   `8a594393-c343-4f1a-b942-5c5b7862f792` (public, nil world group,
@@ -1409,7 +1418,7 @@ restart.
   prod. Checked before claiming: no open PR branch and no remote branch
   carries a `154`. **Deploy order:** apply before (or with) the binary that
   resolves by id; that binary refuses assess with no `frame_id` until the row
-  exists. **Applied to throwaway databases only, NOT to any deployed database.**
+  exists. **Validated on a throwaway database when written.**
 - **158**: public `maintenance_delete_frames` (drain U048, backlog 34b3175c) —
   `GRANT DELETE ON public.frames TO epigraph_maintenance`, role-guarded like
   117 section 4, and nothing else. 070 gives the maintenance role no DELETE;
@@ -1431,8 +1440,7 @@ restart.
   Slot from the drain register (155-157 reserved); checked before claiming: no
   migration on main and no open PR branch carries a `158`. **Deploy order:**
   none against other migrations or the binaries (a grant; an older binary has
-  no `delete-frames`). **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  no `delete-frames`). **Validated on a throwaway database when written.**
 - **159**: public `community_bootstrap_maintenance_only` (drain X14, backlog
   `7cdea6f1`). Re-states 106's `epigraph_community_add_member(uuid, uuid,
   uuid)` (`CREATE OR REPLACE`, same signature; owner and grants kept, so no
@@ -1457,8 +1465,7 @@ restart.
   mapped to 403). After it applies, a legacy community with no member stays
   closed until an operator seeds a member from a maintenance session or gives
   it an admin (PR-18). Slot 159 per the drain's slot register; 154-158 are
-  claimed elsewhere. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  claimed elsewhere. **Validated on a throwaway database when written.**
 - **162**: public `agent_key_retire_closes_window`. Re-states 118's
   `epigraph_agent_key_set_status(uuid, text, text, uuid)` (`CREATE OR
   REPLACE`, same signature; owner and grant re-asserted idempotently, as 140
@@ -1478,8 +1485,8 @@ restart.
   first number free on `main` and on every open PR branch; an apply before
   160/161 is harmless (sqlx applies a lower pending version, and neither of
   them touches this function). **Deploy order:** none against the binaries (an
-  older binary ignores the returned `valid_until`). **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  older binary ignores the returned `valid_until`). **Validated on a throwaway
+  database when written.**
 
 - **161**: public `agent_identity_lineage` (agent identity lineage design
   D2-D4, slice S1). Creates the role `epigraph_identity_attestor` NOLOGIN and
@@ -1527,8 +1534,7 @@ restart.
   write to that key type, and to `signing` keys; the HTTP rotate and revoke
   routes therefore cannot touch either type after 161, and rotating or
   revoking one is a maintenance act. The attestor login is provisioned after
-  the migration. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  the migration. **Validated on a throwaway database when written.**
 
 - **163**: public `agent_key_set_status_closes_window` (agent identity
   lineage design D2, slice S2). Re-states `epigraph_agent_key_set_status`
@@ -1545,8 +1551,7 @@ restart.
   on both. Undo: re-run 161's `CREATE OR REPLACE FUNCTION` block. Slot: 162 is
   carried by that slice's branch; 163 is free on `main` and on every remote
   branch. **Deploy order:** with or after 161, and after that 162 if it has
-  been applied. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  been applied. **Validated on a throwaway database when written.**
 
 - **164**: public `keyless_team_group_verbs`. Relaxes `groups_public_key_shape`
   (060) so a `kind = 'team'` group may carry 0 OR 32 key bytes (keyed groups
@@ -1604,8 +1609,7 @@ restart.
   applied. **Deploy precondition:** confirm the deployed `groups` table
   carries 060's `groups_public_key_shape` (the re-added, looser CHECK then
   validates trivially); if it does not, count the rows the new CHECK would
-  refuse before applying. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  refuse before applying. **Validated on a throwaway database when written.**
 
 - **165**: public `group_role_membership`. Group membership DERIVED from 123's
   time-windowed role assignments. Adds `group_role_bindings (group_id, role,
@@ -1662,8 +1666,7 @@ restart.
   any edit to 164's `epigraph_live_memberships` body or 123's writer scope
   body must update 165's expected md5. No binary change is needed for the
   derivation itself; the CLI subcommands need
-  the migration applied. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  the migration applied. **Validated on a throwaway database when written.**
 - **168**: public `outsider_owned_challenges` (operator rulings R-CH1 and
   R-CH1b, backlog 2f2eeaea). An OUTSIDER's challenge (a challenger that
   cannot write the claim's owning group) on a PUBLIC claim is owned by the
@@ -1689,8 +1692,8 @@ restart.
   and `elevated_arms.rs`. Undo: drop the function, the policy and the two
   triggers, re-run 114 section 3b and 122 section 8, then drop the column.
   **Deploy order:** after 114, 115 and 122, independent of 154 and later; apply
-  before a binary with the matching repo/route changes serves. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  before a binary with the matching repo/route changes serves. **Validated on
+  a throwaway database when written.**
 
 - **180**: public `aid03_legacy_fleet_parent`. 161's AID03 refused every
   `agent_type 'human'` parent, and the pre-161 create path
@@ -1745,8 +1748,8 @@ restart.
   parentless registration plus an alert, and the record refuses it: record
   any skipped succession first. **Deploy order:** after 166; independent of
   179 (179 does not touch the registration, so 180's precondition holds
-  either way). Run `180-undo.sql` before `166-undo.sql`. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  either way). Run `180-undo.sql` before `166-undo.sql`. **Validated on a
+  throwaway database when written.**
 
 - **166**: public `role_attached_agents` (agent identity lineage design D6:
   role-attached agents run only while a human holds the role). Adds the
@@ -1808,8 +1811,8 @@ restart.
   registered it (otherwise its registration aborts `AID09`). Where the
   attestor login is created after this migration, add `GRANT EXECUTE ON
   FUNCTION public.epigraph_role_agent_may_run(uuid) TO
-  epigraph_identity_attestor;` to 161's out-of-band recipe. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  epigraph_identity_attestor;` to 161's out-of-band recipe. **Validated on a
+  throwaway database when written.**
 - **169**: public `cascade_audit_reads_admin_only` (backlog 9d6f21c5 part 2,
   operator ruling R-6). Recreates `security_events_read` from 129's body
   with the own-row arm narrowed: a principal no longer reads the
@@ -1826,8 +1829,7 @@ restart.
   deploy order. On a database already past 169 it applies out of order
   (below the head); no later migration (170 onward) re-creates
   `security_events_read`, so the order of application does not change the
-  resulting policy. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  resulting policy. **Validated on a throwaway database when written.**
 
 - **170**: public `challenge_resolution_definer_only` (operator ruling R-13,
   backlog c6e20f43). A challenge's resolution columns (`state`, `resolved_by`,
@@ -1852,8 +1854,7 @@ restart.
   (re-resolve, direct `pending` -> `accepted` / `rejected`, audited) is
   unchanged. Pinned by `epigraph-db/tests/challenge_ownership.rs`. Undo: drop
   the four triggers and the function. **Deploy order:** after 168; independent
-  of the binaries. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  of the binaries. **Validated on a throwaway database when written.**
 - **171**: public `evidence_dedup_in_application` (backlog 12b68201,
   operator ruling R-77). `ALTER TABLE evidence DROP CONSTRAINT IF EXISTS
   evidence_content_hash_claim_unique`, 001's `UNIQUE (content_hash,
@@ -1902,7 +1903,7 @@ restart.
   row today) is refused as a duplicate (HTTP 400; the MCP evidence-writing
   tools answer an error and roll the whole submission back, label merges
   included). Undo is in the file's header.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **172**: public `refresh_rotate_pins_builtins` (backlog 1228c284).
   Re-states 140's `epigraph_refresh_token_rotate` with `SET search_path =
   pg_catalog, pg_temp` (was `pg_catalog, public`) and its `unnest(` and
@@ -1918,8 +1919,7 @@ restart.
   are the same class and are not changed here. Undo: re-run 140's `CREATE OR
   REPLACE FUNCTION` block. Slot: 172 and 173 are assigned to this batch and
   are free on `main` and in every open PR. **Deploy order:** after 140; no
-  binary change. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  binary change. **Validated on a throwaway database when written.**
 - **173**: public `harvester_tables_tenancy_posture` (ruling R-66, backlog
   90d7baf0; closes 154efca2, ledger F-089-B). Brings `harvester_sources` and
   `harvester_audit_reports`, the two FK neighbours of the hand-registered
@@ -1974,8 +1974,7 @@ restart.
   binary refuses to serve on a database where the two tables exist but are
   not FORCEd (partial FORCE). An older binary on a migrated database is
   unaffected. Any external writer of either table must declare a source's
-  tenancy from 173 on. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  tenancy from 173 on. **Validated on a throwaway database when written.**
 - **174**: public `refresh_chain_issuing_app` (backlog 7a2111e6, U002
   follow-up). Adds `refresh_tokens.issued_to_client_id` (the connector app an
   authorization-code chain was issued to; no foreign key, read as "not
@@ -1993,8 +1992,7 @@ restart.
   suspended; the revoke run as the maintenance role). Existing chains stay
   unbound (NULL). Undo is in the file's header. **Deploy order:** before the
   API binary built against it (without the column, every refresh-token mint
-  and every refresh fails). **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  and every refresh fails). **Validated on a throwaway database when written.**
 
 - **175**: public `edge_relationship_canonical_spelling` (backlog 3ce5e00c,
   U014 PR-2). The schema half of one lower-case spelling for the case-folded
@@ -2018,8 +2016,8 @@ restart.
   edges that get no factor (AFTER INSERT trigger, no backfill) and fall outside
   090's index; see the file header. **Deploy precondition:** the census in the
   file header (expected zero rows). Undo:
-  re-run 011's function body and 090's index statement. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  re-run 011's function body and 090's index statement. **Validated on a
+  throwaway database when written.**
 - **176**: public `caller_refusal_codes` (backlog e2c22c7c, operator ruling
   R-25). Re-states twelve functions from their latest definitions so that the
   designed refusals in functions an application session runs on a caller's
@@ -2047,8 +2045,8 @@ restart.
   deliberately NOT coded and why. Undo: re-run each function's latest prior
   definition (named in the file). **Deploy order:** after 168 (every body it
   starts from is at or below 168). A LATER migration that re-states one of
-  these functions must start from 176's body or it drops the code. **Applied
-  to throwaway databases only, NOT to any deployed database.**
+  these functions must start from 176's body or it drops the code. **Validated
+  on a throwaway database when written.**
 - **179**: public `role_binding_attached_agents`. A third mode for 165's
   role bindings: the role HOLDER plus the agents ATTACHED to the role (166's
   `role_agents`) only. Adds `group_role_bindings.attached_agents boolean NOT
@@ -2135,7 +2133,7 @@ restart.
   grant that no-opped (role absent when 181 ran) shows on that route as a 403
   for every removal instead; `epigraph-tenancy-backfill verify` reports both
   the owner and the grant, so run it after 181.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **185**: public `supersede_binds_the_actor` (ruling R-85, backlog
   1a54283d). Once the operator binding is armed, the supersede act's INSERT
   (the inherited-author shape only `ClaimRepository::supersede_act_conn`
@@ -2170,7 +2168,7 @@ restart.
   print `292b24b3dfb6b342f6f60d7868666236` (153's body). Any other value
   means 185 refuses (`55000`, nothing changed) and the migration run stops
   there, so later migrations in the same run do not apply either.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
   **Since ownership P3 (backlog 3d02368f, no migration):**
   `supersede_act_conn` no longer writes the inherited-author shape. It
   credits the successor to its writer (the stamped actor, or the calling
@@ -2225,8 +2223,8 @@ restart.
   Pinned by `epigraph-db/tests/bba_retract.rs` and
   `bba_retract_elevated.rs`. Undo: in the file header. **Deploy order:**
   after 114 and 126; apply BEFORE a binary with the matching readers serves
-  (they name `retracted_at`). **Applied to throwaway databases only, NOT to
-  any deployed database.**
+  (they name `retracted_at`). **Validated on a throwaway database when
+  written.**
 - **186**: public `maintenance_delete_retention` —
   `GRANT DELETE ON public.recall_events, public.events TO epigraph_maintenance`,
   role-guarded like 158, and nothing else. The retention job
@@ -2248,8 +2246,7 @@ restart.
   header. Checked before claiming: no migration on main, open PR, origin
   branch or local worktree carries a `186`. **Deploy order:** none against
   other migrations or the binaries (a grant; the shipped job already issues
-  both statements). **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  both statements). **Validated on a throwaway database when written.**
 - **188**: public `revoke_app_client_approve` (backlog ca3968f6).
   `REVOKE EXECUTE ON FUNCTION public.epigraph_oauth_client_approve(uuid,
   text[], uuid) FROM epigraph_app`, role-guarded, and nothing else. 118 granted
@@ -2266,8 +2263,8 @@ restart.
   and `epigraph-api/tests/admin_scope_mint.rs::approval_refuses_admin_scopes_and_otherwise_answers_moved`.
   Sets `lock_timeout = '3s'`. Undo in the file header. **Deploy order:**
   with or after the binary that answers the route 501 (an older binary with
-  188 applied answers it 500). **Applied to throwaway databases only, NOT to
-  any deployed database.**
+  188 applied answers it 500). **Validated on a throwaway database when
+  written.**
 - **189**: public `events_app_append_only` (backlog 796c55aa).
   `REVOKE UPDATE, DELETE, TRUNCATE ON public.events FROM epigraph_app`,
   role-guarded, and nothing else: the application role keeps SELECT and
@@ -2294,8 +2291,8 @@ restart.
   still prunes on a maintenance login; an application login's own DELETE on
   `events` is refused). Sets `lock_timeout = '3s'`. Undo in the file header.
   **Deploy order:** after 186 (numeric order); none against the binaries (no
-  shipped request-path statement needs the revoked privileges). **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  shipped request-path statement needs the revoked privileges). **Validated on
+  a throwaway database when written.**
 - **190**: public `definer_search_path_pg_temp_last` (backlog 368ce622).
   (1) Re-states the OAuth refresh-token and access-token revocation definers
   (`epigraph_refresh_token_on_reuse`, `_check`, `_revoke`, `_revoke_by_hash`,
@@ -2338,8 +2335,7 @@ restart.
   header names (the six it re-states and the 23 in its UNDO); a row with
   `pg_temp` before another schema means 190 refuses. Undo: the file header
   (the six `CREATE OR REPLACE` statements only, no GRANT or REVOKE, and the
-  23 named path reverts). **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  23 named path reverts). **Validated on a throwaway database when written.**
 - **191**: public `retire_operator_link` (backlog 4dec90c2). Before it no
   definer changed an `operator_links` row, the table had no UPDATE policy or
   maintenance UPDATE grant, and 122's `operator_links_audit` fired on INSERT
@@ -2370,8 +2366,8 @@ restart.
   `epigraph-db/tests/operator_link_retire.rs`, `schema_contract.rs`
   (`migration_191_*`) and `epigraph-cli/tests/operator_retire_link.rs`. Undo in
   the file header. **Deploy order:** none against other migrations; the CLI
-  verb needs 191 (42883 without it). **Applied to throwaway databases only,
-  NOT to any deployed database.**
+  verb needs 191 (42883 without it). **Validated on a throwaway database when
+  written.**
 - **193**: public `claim_is_compound_definer` (backlog 0dc20fad) —
   `public.epigraph_claim_is_compound(uuid) RETURNS boolean`, SECURITY
   DEFINER, owned by `epigraph_maintenance`, STABLE, `SET search_path =
@@ -2393,8 +2389,7 @@ restart.
   claiming: no migration on main, open PR or origin branch carries a `193`.
   **Deploy order:** apply BEFORE a binary whose owner lookup calls the
   function serves (without it every owner lookup errors 42883); an older
-  binary ignores it. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  binary ignores it. **Validated on a throwaway database when written.**
 - **194**: public `retracted_bba_delete_guard` (H10; operator rulings
   R-79 / R-103; SPEC section 10.1 S-1). A RETRACTED mass function is deleted
   only by the audited purge definer, including the deletes the `ON DELETE
@@ -2438,7 +2433,7 @@ restart.
   **Predeploy check:** `SELECT md5(prosrc), proconfig FROM pg_proc WHERE oid
   = to_regprocedure('public.epigraph_cascade_delete_edge_bbas(uuid[],
   text)')` must print 117's md5 and one of the two paths.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **196**: public `idx_claims_theme_current_tenancy` (backlog 57917c13,
   Atlas P3a). A `-- no-transaction` covering partial index, one `CREATE
   INDEX CONCURRENTLY IF NOT EXISTS` statement: `claims (theme_id) INCLUDE
@@ -2457,8 +2452,8 @@ restart.
   (`195_role_detach_sticky_and_revert_restricts.sql`), `197` by a sibling
   Atlas P3a unit; no migration on main or on any fetched origin branch
   carries a `196` (`git log --all -- 'migrations/196*'` is empty). **Deploy order:** any; an older binary ignores the index. Build it
-  in a quiet window (see "Production window" below). **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  in a quiet window (see "Production window" below). **Validated on a
+  throwaway database when written.**
 - **197**: public `atlas_theme_layout` (Atlas P3a; backlog f9b4a488,
   2b5bd83e, 4321ae80; owner ruling A1). A shared theme and region layout,
   computed only from public current claims and public in-force edges by the
@@ -2492,7 +2487,7 @@ restart.
   origin branch and 196 by sibling Atlas unit U1. **Deploy order:** apply
   before a binary that serves `GET /api/v1/graph/themes/layout`; an older
   binary ignores the tables. Narrowing transactions serialise on the epoch
-  row. **Applied to throwaway databases only, NOT to any deployed database.**
+  row. **Validated on a throwaway database when written.**
 - **199**: public `agent_prompt_snapshot_at` (backlog 48421526, a claim's
   provenance) — `public.epigraph_agent_prompt_snapshot_at(uuid, timestamptz,
   boolean) RETURNS TABLE (snapshot_id, model, prompt_hash, started_at)`,
@@ -2515,8 +2510,8 @@ restart.
   claiming: no migration on main, open PR, origin branch or local worktree
   carries a `199`. **Deploy order:** apply BEFORE a binary whose claim read
   calls it serves (without it every `GET /api/v1/claims/:id` and MCP
-  `get_claim` errors 42883); an older binary ignores it. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  `get_claim` errors 42883); an older binary ignores it. **Validated on a
+  throwaway database when written.**
 
 - **195**: public `role_detach_sticky_and_revert_restricts`. Four measured
   gaps in 166/179/180's handling of role attachments.
@@ -2649,7 +2644,7 @@ restart.
   Checked before claiming: no migration on main, open PR, origin branch or
   local worktree carries a `195`. **Deploy order:** after 179 and 180; no
   binary depends on it; before attaching any further identity to a role.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **206**: public `claim_visibility_controls`
   (`docs/tenancy/claim-visibility-controls.md`). Five SECURITY DEFINER
   functions on 172's form (`pg_catalog, pg_temp`, every name qualified),
@@ -2681,8 +2676,7 @@ restart.
   on an open PR carries a `206`. **Deploy order:** migrate before rolling
   out a binary with the visibility controls (it calls the two reads on every
   claim write that names no visibility); undo only after rolling every such
-  binary back. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  binary back. **Validated on a throwaway database when written.**
 - **209**: public `agent_default_private` (operator ruling 2026-11-12;
   `docs/tenancy/claim-visibility-controls.md` section 7). Adds
   `agents.default_private boolean NOT NULL DEFAULT false` with the CHECK
@@ -2708,7 +2702,7 @@ restart.
   PR or origin branch carries a `209`. **Deploy order:** migrate and roll out
   the 209 binary together (a 206..208 binary ignores `default_private`), then
   set private defaults; undo only after rolling every 209 binary back.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **210**: public `atlas_team_layout` (Atlas W2; backlog 77f4bf09, design
   `docs/superpowers/specs/2026-11-12-atlas-nested-groups-and-subgraph-view-design.md`).
   Per-team Atlas map storage beside 197's public-only tables. A map is a team
@@ -2748,8 +2742,7 @@ restart.
   `FORCE_PROTECTED_SET` (173's order); creating the `claims`, `edges` and
   `evidence` triggers needs their locks within the 3 s `lock_timeout`, so on
   a busy table it may need a rerun. Undo only after rolling back every binary
-  that reads the tables. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  that reads the tables. **Validated on a throwaway database when written.**
 - **211**: public `bug_report_evidence_edge` (backlog 2d60f619; the Atlas
   leaf view draws stored `evidence -> claim` edges only, so every evidence
   write stores one). Redefines 207's SECURITY DEFINER
@@ -2770,7 +2763,7 @@ restart.
   before claiming: no migration on main, open PR or origin branch carries a
   `211`. **Deploy order:** migrate with the binary of this change; an older
   binary is unaffected (the function's signature is unchanged).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **212**: public `sealed_row_vector_guard` (backlog f78526ad; closes the
   tenancy register's `D-SEAL-vector-column-row-guard`). Two `BEFORE UPDATE OF
   embedding, embedding_3072` triggers, `claims_refuse_sealed_vector` and
@@ -2796,8 +2789,8 @@ restart.
   `epigraph-embeddings`' `EmbeddingRepository::delete` (it nulls `embedding`
   only). 212 sets `lock_timeout = '3s'` (as 197 does): if it times out behind a
   long write transaction on `claims` or `evidence`, nothing was applied, and it
-  can be re-run when those tables are quiet. **Applied to throwaway databases
-  only, NOT to any deployed database.**
+  can be re-run when those tables are quiet. **Validated on a throwaway
+  database when written.**
 - **213**: public `oauth_assertion_nonces` (backlog 950696a1, step 1). An
   agent's Ed25519 `client_credentials` assertion is now single use: the table
   `oauth_assertion_nonces(agent_public_key, nonce, expires_at, used_at)`
@@ -2840,8 +2833,8 @@ restart.
   was assigned by the 2026-11-14 backlog batch; 210 to 212 are held by other
   branches. **Deploy order:** migrate before rolling out a binary that calls
   the definer (such a binary on a database without it refuses every agent
-  mint, 500); undo only after rolling every such binary back. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  mint, 500); undo only after rolling every such binary back. **Validated on a
+  throwaway database when written.**
 - **214**: public `compromised_revoke_read_committed` (backlog c77931a7,
   2deb56fa). Re-states 200's `epigraph_revoke_passkey_compromised(uuid,
   text)` (same signature, result columns, walk, UPDATE and audit mode) with
@@ -2867,7 +2860,7 @@ restart.
   main or an origin branch carries a `214`. **Deploy order:** no binary
   depends on it; apply whenever. If the maintenance DSN's isolation is not
   READ COMMITTED, `revoke-passkey --compromised` is refused from then on.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **215**: public `share_publicize_cascade` (backlog 3b505b5c and the
   scoped half of 31285392; `docs/tenancy/share-with-team.md` section 4.6).
   Re-states 206's `epigraph_publicize_claims(uuid[], text)` and
@@ -2905,8 +2898,7 @@ restart.
   carries a `215`. **Deploy order:** migrate and roll out the 215 binary
   together (a 206..214 binary leaves the cached belief folded for the old
   audience; a 215 binary on a 206 body leaves the edges, sources and scoped
-  folds behind). **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  folds behind). **Validated on a throwaway database when written.**
 - **216**: `seed_escape_explicit_membership` (backlog 0512ca33). Migration
   074's seed escape hatch asked `pg_has_role(session_user, 'epigraph_seed',
   'MEMBER')`, which is true of EVERY superuser, so every superuser-DSN
@@ -2948,8 +2940,8 @@ restart.
   Never set `EPIGRAPH_MIGRATE_GRANT_SEED_TO_SELF` on a deployed migrator.
   Re-owning the rows already stamped onto the seed group is separate operator
   data work. Checked before claiming: slot 216 assigned to this batch; no
-  migration on main carries a `216`. **Applied to throwaway databases only,
-  NOT to any deployed database.**
+  migration on main carries a `216`. **Validated on a throwaway database when
+  written.**
 - **217**: public `factors_definer_writes` (backlog a2c5f714). Belief-
   propagation factors are written only by the database's own triggers and
   the maintenance cascades, never by an application statement. Re-states the
@@ -2983,8 +2975,7 @@ restart.
   If it stops with `FCT02`, drop each trigger it names (or make its function
   a maintenance-owned SECURITY DEFINER) and re-run. Run
   `epigraph-tenancy-backfill verify` after migrating (it checks both
-  definers' owner). **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  definers' owner). **Validated on a throwaway database when written.**
 - **218**: `fragment_tenancy_most_restrictive` (backlog 73ea4d4d, 77fbf3f9,
   0bf301fd; ledger F-089-A, F-089-E, F-089-F). A harvester fragment cited by
   several claims takes the MOST RESTRICTIVE of them (operator decision
@@ -3031,8 +3022,8 @@ restart.
   INSERT on that table, and arm (d) follows a linked claim whoever wrote the
   link (pre-existing; ledger F-218-A, an operator decision on revoking that
   INSERT). Checked before claiming: slot 218 assigned to this batch;
-  no migration on main carries a `218`. **Applied to throwaway databases only,
-  NOT to any deployed database.**
+  no migration on main carries a `218`. **Validated on a throwaway database
+  when written.**
 - **219**: public `workflow_endpoint_tenancy` (backlog 630af617, item 3).
   A `workflow` edge endpoint contributes its own row's tenancy (183's
   `workflows.owner_group_id`, `visibility`) to the edge's meet. Re-states
@@ -3069,8 +3060,8 @@ restart.
   propagation, and the guard makes whichever lands second re-state the merged
   body. The slot was assigned to this batch. **Deploy order:** migrate
   before rolling out the 219 binary (its `evolve_step` gates call the definer); undo only after
-  rolling every 219 binary back. **Applied to throwaway databases only, NOT
-  to any deployed database.**
+  rolling every 219 binary back. **Validated on a throwaway database when
+  written.**
 - **220**: public `jobs_redelivery_count` (backlog 1320b4e3). Adds
   `jobs.redelivery_count integer NOT NULL DEFAULT 0` with the CHECK
   `jobs_redelivery_count_non_negative`. The drain's stale-job reaper
@@ -3093,8 +3084,7 @@ restart.
   **Deploy order:** migrate before rolling out the 220 `drain_jobs` (it names
   the column; on an older schema every run fails with 42703); an older
   `drain_jobs` ignores it; undo only after rolling every 220 `drain_jobs`
-  back. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  back. **Validated on a throwaway database when written.**
 - **221**: public `workflow_outcome_reports` (backlog 9928b61f). One row per
   hierarchical outcome report (`report_hierarchical_outcome`, the hierarchical
   branch of `report_workflow_outcome`, `POST
@@ -3117,8 +3107,7 @@ restart.
   `docs/runbooks/221-undo.sql` (drops the table and every stored report).
   **Deploy order:** migrate before rolling out a 221 binary (it writes the
   table on every hierarchical report); undo only after rolling every 221
-  binary back. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  binary back. **Validated on a throwaway database when written.**
 - **222**: public `cluster_centroids_umap_centroid` (backlog 58452334; slot
   assigned to backlog batch B38). `scripts/cluster_claims.py` stored its 32-d
   UMAP k-means centroids zero-padded into `cluster_centroids.centroid
@@ -3136,7 +3125,7 @@ restart.
   so `centroid` can be NOT NULL again); it leaves the `_sqlx_migrations` row.
   **Deploy order:** migrate before running the 222 `cluster_claims.py` (it
   writes and reads only `umap_centroid`); undo only after rolling the script
-  back. **Applied to throwaway databases only, NOT to any deployed database.**
+  back. **Validated on a throwaway database when written.**
 - **224**: public `oauth_definers_pg_catalog_path` (backlog 368ce622, the
   family after 190's). Re-states 118's six OAuth definers
   (`epigraph_oauth_code_consume`, `_session_to_consent`, `_session_take`,
@@ -3183,8 +3172,8 @@ restart.
   `docs/runbooks/226-undo.sql` (loses every recorded licence; roll back every
   226 binary first). **Deploy order:** migrate before rolling out the 226
   binary (it reads the column on every document ingest). Stripping passages
-  already stored is a separate operator data repair. **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  already stored is a separate operator data repair. **Validated on a
+  throwaway database when written.**
 - **227**: public `sealed_public_race_lock` (backlog e8f9c07e). Re-states
   176's `epigraph_no_public_sealed()` (the PRV01 trigger body on
   `claim_encryption`) so its read of `claims.visibility` is `FOR NO KEY UPDATE OF c`
@@ -3214,8 +3203,8 @@ restart.
   than its `UPDATE claims`; the pre-existing multi-claim seal/publicize
   lock-order deadlock (40P01, nothing half-written) is unchanged. Checked before claiming:
   no migration on main or on an origin branch carries a `227`. **Deploy
-  order:** none; no binary depends on it. **Applied to throwaway databases
-  only, NOT to any deployed database.**
+  order:** none; no binary depends on it. **Validated on a throwaway database
+  when written.**
 - **228**: public `mass_functions_locality_tag_width` (backlog 01807a57).
   Widens 045's `mass_functions.locality_tag` from `varchar(20)` to
   `varchar(64)`: the engine-named `intra_methodological_overlap` (28
@@ -3242,8 +3231,7 @@ restart.
   carries a `228`. **Deploy order:** migrate first; a 228 binary running on an
   unmigrated database still gets 22001 (an internal error) for a 21-64
   character tag, as today, and nothing else changes. Undo only after rolling
-  the 228 binary back. **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  the 228 binary back. **Validated on a throwaway database when written.**
 - **229**: public `evidence_type_dataset` (backlog c8beb101). Re-creates
   `evidence_type_valid` on `evidence` with migration 001's seven values plus
   `dataset`, the stored name of `epigraph_core::EvidenceType::Dataset`
@@ -3263,8 +3251,7 @@ restart.
   dataset evidence (each such write is refused 23514 on an unmigrated
   database); a pre-229 binary reads a `dataset` row as an
   `application/octet-stream` Document. Undo only after rolling every 229
-  binary back. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  binary back. **Validated on a throwaway database when written.**
 - **230**: public `agents_key_kind_seed_derived` (backlog bfc2eff8). Re-creates
   061's `agents_key_kind_check` with `ed25519`, `derived` and a third value,
   `seed-derived`: an agent whose `public_key` is the Ed25519 key of
@@ -3301,8 +3288,8 @@ restart.
   out a 230 binary (its author, org, system-agent and `epigraph-operator link
   --agent-model` inserts are refused 23514 on an unmigrated database); a
   pre-230 binary reads a `seed-derived` row like any other. Undo only after
-  rolling every 230 binary back. **Applied to throwaway databases only, NOT
-  to any deployed database.**
+  rolling every 230 binary back. **Validated on a throwaway database when
+  written.**
 - **231**: public `epigraph_app_nologin` (backlog bb200b7b). Asserts the end
   state `epigraph_app` NOLOGIN. 060 creates the role NOLOGIN only `IF NOT
   EXISTS` and never alters an existing one, so on a cluster where the role
@@ -3333,7 +3320,7 @@ restart.
   `epigraph_app` to a login of its own first (docs/deploy.md, section 2, step
   4); the check sees open sessions only, so a stopped unit or an occasional
   timer still on that login passes it and is refused at its next connect.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **232**: public `claim_encryption_owner_scope` (backlog candidate
   B90-claim-encryption-write-scope, to be filed). 077's
   `claim_encryption_tenancy` WITH CHECK named only the sealing `group_id`
@@ -3367,8 +3354,8 @@ restart.
   on it. Before migrating, count existing rows in the refused state (they
   are not repaired, and an UPDATE of one is refused after 232):
   `SELECT count(*) FROM claim_encryption ce JOIN claims c ON c.id = ce.claim_id
-  WHERE ce.group_id IS DISTINCT FROM c.owner_group_id`. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  WHERE ce.group_id IS DISTINCT FROM c.owner_group_id`. **Validated on a
+  throwaway database when written.**
 - **233**: public `sealed_row_encryption_owner_scope` (backlog candidate
   B102-other-encryption-tables, to be filed). 077's `<table>_tenancy` WITH
   CHECK on `claim_version_encryption`, `evidence_encryption` and
@@ -3423,8 +3410,8 @@ restart.
   `SELECT count(*) FROM evidence_encryption ee JOIN evidence e ON e.id =
   ee.evidence_id WHERE ee.group_id IS DISTINCT FROM e.owner_group_id`;
   `SELECT count(*) FROM edge_encryption ge JOIN edges e ON e.id = ge.edge_id
-  WHERE ge.group_id IS DISTINCT FROM e.owner_group_id`. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  WHERE ge.group_id IS DISTINCT FROM e.owner_group_id`. **Validated on a
+  throwaway database when written.**
 - **234**: public `operated_agent_reads_human_teams` (owner decision 2026-11-21, the read
   counterpart of D-V3). Adds the SECURITY DEFINER `epigraph_readable_teams(agent)`, which
   answers the active `team`/`community` groups an agent may READ: `own` (its own live
@@ -3485,8 +3472,8 @@ restart.
   only once every viewer-resolving binary is upgraded (or ship the binary change in a
   release before the one that embeds 236). The team lists `epigraph_writable_teams(agent)` /
   `epigraph_readable_teams(agent)` still answer for any agent on the application role (a
-  residual 236 left open; 346 binds both to the principal). **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  residual 236 left open; 346 binds both to the principal). **Validated on a
+  throwaway database when written.**
 - **237**: public `workflows_update_owner_scope` (backlog 524f89c1). 183's
   `workflows_update` admitted an UPDATE of any row the session READS (public rows, and
   group rows to readers), so any application-role session could rewrite a public
@@ -3539,8 +3526,8 @@ restart.
   w.metadata ? 'epigraph_submitted_by' AND NOT EXISTS (SELECT 1 FROM
   epigraph_live_memberships((w.metadata->>'epigraph_submitted_by')::uuid) m WHERE
   m.group_id = w.owner_group_id AND m.role IN ('writer','admin')) GROUP BY 1`, and the
-  rows with no recorded submitter. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  rows with no recorded submitter. **Validated on a throwaway database when
+  written.**
 - **238**: public `claims_block_widening_definer` (backlog b5f6883b). Re-states 074's
   `epigraph_claims_block_widening()` (the body of the `claims_block_widening` trigger) as
   SECURITY DEFINER, owned by `epigraph_maintenance`, on 172's form (`SET search_path =
@@ -3569,7 +3556,7 @@ restart.
   `SELECT md5(prosrc) FROM pg_proc WHERE oid =
   'public.epigraph_claims_block_widening()'::regprocedure` must be
   `7d9079127fe7ad6c7195047421e87c0e`. **Deploy order:** none; no binary depends on it.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **239**: public `agent_keys_app_role_writes` (backlog 54018ca1). 118 kept the
   application role's INSERT on `agent_keys` and granted it
   `epigraph_agent_key_set_status` with no caller check; 161 closed only the attested types
@@ -3608,8 +3595,8 @@ restart.
   checked before claiming: no origin branch carries a `239`. **Deploy order:** migrate
   before rolling out the 239 binary (its rotation calls the new definer). A pre-239 binary
   on a migrated database still revokes through the status definer, unstamped, so it is
-  refused AK03 for every key: migrate and roll the binary out together. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  refused AK03 for every key: migrate and roll the binary out together. **Validated
+  on a throwaway database when written.**
 - **240**: `behavioral_executions_tenancy` (backlog 88cf603b). A workflow's recorded runs had
   no tenancy and no row security (069 ledgered the table in `tenancy_exempt`), so every
   application session read every run (goal text and embedding, step beliefs, tool pattern) of
@@ -3646,8 +3633,8 @@ restart.
   (241's header section 3 has the query); expected no row, or one with no live membership and
   no un-revoked client. **Deploy order (binding):** migrate before rolling out a 241
   `epigraph-mcp` binary: it no longer creates the reader, so on an unmigrated database the
-  read-only listener refuses every content call. **Applied to throwaway databases only, NOT
-  to any deployed database.**
+  read-only listener refuses every content call. **Validated on a throwaway
+  database when written.**
 - **242**: `share_publicize_operated_agent_and_fragment_hold` (backlog ecd842bf, fc33ef1a;
   share-with-team spec ruling R1 and section 4.6). Re-states 215's
   `epigraph_publicize_claims` and `epigraph_share_claims_with_team` (an md5 precondition
@@ -3692,8 +3679,8 @@ restart.
   'owner_group_ids') g(id) ON m.group_id = g.id::uuid WHERE m.role = 'admin')`; and every act
   242 would now refuse, `SELECT s.event_type, count(*) FROM security_events s WHERE
   s.event_type IN ('claim.shared_with_team', 'claim.publicized') AND EXISTS (SELECT 1 FROM
-  operator_links l WHERE l.agent_id = s.agent_id) GROUP BY 1`. **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  operator_links l WHERE l.agent_id = s.agent_id) GROUP BY 1`. **Validated on
+  a throwaway database when written.**
 - **243**: `foreign_cache_repoint_off_inadmissible_frame` (backlog 0296077b). Re-states 114's
   `epigraph_foreign_belief_cache` (an md5 precondition refuses to apply over any other body;
   path stays 190's `pg_catalog, public, pg_temp`, owner and grants unchanged) with ONE new
@@ -3973,8 +3960,8 @@ restart.
   Slot assigned by the 2026-11-22 backlog triage; checked before claiming: no migration on
   main or any origin branch carries a `251`. **Deploy order:** install the `delete-frames`
   built with 251 together with it (an older one refuses its purge over 251, rolled back);
-  the API and MCP binaries need no change. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  the API and MCP binaries need no change. **Validated on a throwaway database
+  when written.**
 - **252**: `admin_audit_agent_key_events` (backlog 6492de67). Re-states 112's
   `epigraph_admin_audit_write` (an md5 precondition refuses to apply over any other body)
   to accept two more event types, `agent_keys.admin_rotate` and `agent_keys.admin_revoke`,
@@ -4087,7 +4074,7 @@ restart.
   binary depends on it. Before applying, measure that no login writing as a human principal
   on the application role has a non-default `default_transaction_isolation`
   (`pg_db_role_setting`): such writes through a role binding are refused after 256.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **257**: `operator_link_retire_owner_role` (backlog 9cec11f7). After 191 a maintenance
   LOGIN inherited the maintenance role's UPDATE (retired) on `operator_links`, so it could
   retire a link with a direct UPDATE that took no `epigraph.operator_links` advisory lock
@@ -4120,8 +4107,7 @@ restart.
   whose admin login is CREATEROLE) is an unsupported configuration for this control: 257
   takes the NOTICE path, and a hand-provisioned role fails `verify`'s isolation check
   because that admin login is CREATEROLE (and, on PG 16, holds ADMIN on a role it
-  creates). **Applied to throwaway databases
-  only, NOT to any deployed database.**
+  creates). **Validated on a throwaway database when written.**
 - **258**: public `registry_endpoint_tenancy` (backlog a07c25c0). A `frame`,
   `context`, `perspective` or `community` edge endpoint contributes its own row's
   tenancy (062's `owner_group_id`, `visibility`) to the edge's meet. Re-states 246's
@@ -4204,8 +4190,8 @@ restart.
   `SELECT count(*) FROM edges WHERE visibility = 'group'`. **Order with #1022 (258):** merge
   after #1022; safe either way (260 first records a pre-existing `group` edge onto a
   group-private registry row as declared, as its trigger would until 258 applies; still
-  bounded by the meet; measure the non-public rows of the four registries). **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  bounded by the meet; measure the non-public rows of the four registries). **Validated
+  on a throwaway database when written.**
 - **261**: public `jobs_run_after` (backlog 6cf042a9). Adds `jobs.run_after
   timestamptz` (nullable, no default, no CHECK: a catalog change, no scan), the
   earliest time a pending row may be claimed; NULL means due now. The drain
@@ -4224,8 +4210,7 @@ restart.
   branch carries a `261`. **Deploy order:** migrate before rolling out the 261
   `drain_jobs` (its claim names the column; on an older schema every run fails
   with 42703); an older `drain_jobs` ignores it; undo only after rolling every
-  261 `drain_jobs` back. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  261 `drain_jobs` back. **Validated on a throwaway database when written.**
 - **262**: `stop_decomposes_to_factor_mint` (backlog 444b1f4a: a decomposition is a query
   over its atoms, not a BP coupling). Re-states 217's `auto_create_factor_from_edge` (an md5 precondition refuses to apply
   over any other body) with one addition: an early `RETURN NEW` for a `decomposes_to` edge, so
@@ -4287,8 +4272,8 @@ restart.
   claiming: slot 263 was assigned to this change. **Deploy order:** migrate, then roll out
   the binary that
   serves the routes and tools (a binary ahead of the migration answers 42883 on them); human
-  OAuth clients need `groups:write` / `groups:read` granted to reach them. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  OAuth clients need `groups:write` / `groups:read` granted to reach them. **Validated
+  on a throwaway database when written.**
 - **264**: public `role_successor_restore` (backlog 9073f0a5). Adds the maintenance-only
   SECURITY DEFINER `epigraph_restore_role_successor(role, root, successor, valid_to, reason)`:
   after a role's root identity was detached, re-attaching it by name did not give the group back
@@ -4430,7 +4415,7 @@ restart.
     workspace.
 
   Rolling back means the undo with the binaries rolled back first (see its header).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **268**: public `agent_prompt_history_meta` (backlog bedd59b7, 24a9f4fa). Adds the
   SECURITY DEFINER `epigraph_agent_prompt_history_meta(agent, after_depth, after_agent,
   after_first_seen, after_snapshot, limit)`: 161's prompt-history gate (its admin assignment
@@ -4562,7 +4547,7 @@ restart.
   on a deployed database is a measurement still to make. A
   login that runs the theme scripts (every scheduled theme job's login, not only a read-only
   one) needs SELECT on the table, or the job fails with 42501 (docs/deploy.md).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **273**: `group_live_roster` (backlogs 93ed2ec3, f712db53). Adds
   `epigraph_group_live_roster(group) -> (agent_id, role)`: the unrevoked `group_memberships` rows
   of ONE group that still count under 164's rule (a verb-made team group's row counts while its
@@ -4627,8 +4612,8 @@ restart.
   Slot assigned by the 2026-11-24 backlog triage; checked before claiming: no migration on
   main or any origin branch carries a `274`. **Deploy order:** none against the binaries
   (same definer signature and answer). A tool that marked rows directly on the maintenance
-  DSN is refused after it; none in this repository does. **Applied to throwaway databases
-  only, NOT to any deployed database.**
+  DSN is refused after it; none in this repository does. **Validated on a
+  throwaway database when written.**
 - **275**: public `membership_helper_row_estimates` (backlog 8377cf18). `ALTER FUNCTION
   public.epigraph_operator_actor(uuid) ROWS 1`, nothing else. The function reads
   `operator_links` by its primary key (`agent_id`), so one row is exact; with the default
@@ -4711,7 +4696,7 @@ restart.
   back) or `260-undo.sql` (drops the columns the four bodies read). **Deploy order:** none
   against the binaries. Measure first:
   `SELECT count(*) FROM edges WHERE declared_owner_group_id IS NOT NULL`.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **285**: `passkey_anchor_standing` (backlog 09ca9ab0). An anchored (`none`) passkey's row
   records the passkey that ADMITTED it, the ceremony readers serve it, and every refusal of an
   assertion on attestation standing is audited. Adds `person_authenticators.anchor_authenticator_id`
@@ -4767,7 +4752,7 @@ restart.
   dedup on a database seeded at the head below 308, the key, the undo) and
   `epigraph-api/tests/frames_evidence_app_role.rs` (two global writes on the application role
   leave one row). Undo: `docs/runbooks/308-undo.sql` (the deleted duplicates are not restored).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **309**: `human_identity_disclosure` (spec
   `docs/superpowers/specs/2026-11-24-human-identity-visibility-design.md` sections 3, 4 and
   6.1). Adds the ONE predicate deciding whether a human principal's name is shown to a viewer;
@@ -5094,8 +5079,8 @@ restart.
   operated agent stops reading its human's teams and a write that names no visibility lands
   private (silent, fail-closed). That includes every service linking an older `epigraph-db`
   (bump its pin first). Unset `EPIGRAPH_MIGRATE_ON_BOOT` for this rollout and apply 346 with
-  `epigraph-migrate` once every such binary is upgraded. **Applied to throwaway databases only,
-  NOT to any deployed database.**
+  `epigraph-migrate` once every such binary is upgraded. **Validated on a
+  throwaway database when written.**
 - **347**: public `harvester_enriched_concepts_tenancy` (backlog f214b84e). Brings
   `harvester_enriched_concepts`, the one harvester table 173 left out (no generator finds it:
   no `claim_id`, no FK to `claims`, no FK to or from `harvester_fragments`), under 173's
@@ -5123,7 +5108,7 @@ restart.
   Measure first: `SELECT count(*) FROM harvester_enriched_concepts` (every existing row becomes
   public, world-owned, as it is read today). Apply as the maintenance role or a superuser (the
   two triggers need EXECUTE on 074's and 115's bodies, revoked from PUBLIC).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **348**: `oauth_agent_owner_at_approval` (backlog be024524). `/oauth/register` stamped every
   self-registered agent client's `owner_id` with the OLDEST ACTIVE HUMAN client (001's
   `agents_must_have_owner` refused NULL), so the agent's token carried that human as its owner (and
@@ -5204,7 +5189,7 @@ restart.
   (350 refuses on any row): `SELECT r.rolname FROM pg_roles r WHERE NOT r.rolsuper AND
   r.rolname <> 'epigraph_identity_attestor' AND (r.rolcreaterole OR pg_has_role(r.oid,
   'epigraph_identity_attestor', 'MEMBER'));`. No binary depends on it.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **351**: `papers_document_key_fold_index` (backlog cc71759f). The `papers` document-key lookup
   (`repos::paper::document_key_rows_in_sql`, under every `get_or_create`) scanned `papers` on a
   bare-DOI miss (a new paper's first ingest): its case-variant arm folded with `lower`, which no
@@ -5322,7 +5307,7 @@ restart.
   the 089/173 tiers are gated on functions 354 drops), but its seal fails (42P01 on
   `harvester_fragments`). The operator CLI of this change refuses a database below 354 (its
   cascade model no longer attributes the provenance table).
-  Apply as a superuser. **Applied to throwaway databases only, NOT to any deployed database.**
+  Apply as a superuser. **Validated on a throwaway database when written.**
 - **355**: `papers_declare_abstract_text_properties` (backlog 158b7ce4). A deployed database's
   `papers` carries two columns no earlier migration creates: `abstract_text text` (nullable, no
   default; read by `scripts/run_assessment_worker.py`) and `properties jsonb NOT NULL DEFAULT
@@ -5470,7 +5455,7 @@ the commit that closes it. No block is open.
   start from 359's text or it drops the codes. No order against the binaries: an older binary
   answers a coded 23503 as before (`ForeignKeyViolation`, the generic foreign-key 400) and a
   coded 23502 as before (the redacted 500, since it does not list the code); the binary of this
-  change answers both 400 with the code. **Applied to throwaway databases only, NOT to any deployed database.**
+  change answers both 400 with the code. **Validated on a throwaway database when written.**
 - **360**: `role_owner_may_run` (backlog 6e633456). 166's `epigraph_role_agent_may_run(agent)`
   answers `unattached -> may run` for an identity that was never attached to any role, so a role's
   schedule run by such an identity ran in the role's gap. Adds `epigraph_role_owner_may_run(p_role_id
@@ -5536,8 +5521,8 @@ the commit that closes it. No block is open.
   application-role login has a non-default `default_transaction_isolation`
   (`pg_db_role_setting`): such a claim write by a bound principal is refused after 361, and a
   custodian's admin arm answers false on its read-write transactions; and measure whether the
-  admin-scope switch is armed (armed, AK03 reads `epigraph_is_elevated()` instead). **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  admin-scope switch is armed (armed, AK03 reads `epigraph_is_elevated()` instead). **Validated
+  on a throwaway database when written.**
 - **362**: `reprovision_write_scopes` (backlog c841b15f). Two maintenance verbs, no table change.
   `epigraph_reprovision_write_scopes(scopes text[], reason, operator jsonb)` adds the given scopes
   to every ACTIVE client whose `granted_scopes` holds `claims:write`. The scopes must be a
@@ -5577,8 +5562,8 @@ the commit that closes it. No block is open.
   remap, again expecting 0 clients: an authorization started before the apply, or a client
   approved or reinstated after it, can still produce a client or chain without the two scopes
   (`docs/deploy.md` lists the steps). **Measure** the dry run's client and
-  token counts against a census before `--apply`. **Applied to throwaway databases only, NOT to
-  any deployed database.**
+  token counts against a census before `--apply`. **Validated on a throwaway
+  database when written.**
 - **363**: `reporter_owned_outcome_rows` (backlog 1b2a760b, with 6b864266, 8a6d11e3 and
   cbfd49bf). A hierarchical outcome report from a reader WITHOUT authority over the workflow
   (not its submitter, the submitter's operator, an agent acting for either, a live writer of its
@@ -5613,8 +5598,8 @@ the commit that closes it. No block is open.
   `epigraph-cli/tests/operator_reown_workflows.rs`. **Deploy order:**
   migrate before or with the binary; an older binary keeps working (plan tenancy as before), its
   hierarchical runs simply stop counting toward promotion. Apply as a superuser or maintenance
-  login when reports exist (BEX01). **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  login when reports exist (BEX01). **Validated on a throwaway database when
+  written.**
 - **364**: `workflow_retired_at` (backlog 99f6dd92). Workflow lifecycle moves out of the belief
   column. (1) `workflows.retired_at timestamptz` (nullable, no default: catalog-only); NULL is live.
   `deprecate_workflow` (MCP and HTTP) sets it through `WorkflowRepository::retire_if_live` and no
@@ -5664,8 +5649,8 @@ the commit that closes it. No block is open.
   **Measure** before applying: the count of `workflows` rows at the sentinel, and of head
   `executes` edges into current level-2 claims at the sentinel without the marker (the second is
   the population whose old "soft delete" becomes a removal from the plan). Optional afterwards:
-  the belief reset the undo runbook names. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  the belief reset the undo runbook names. **Validated on a throwaway database
+  when written.**
 - **365**: `paragraph_claim_licence_guard` (backlog 8f7182ed). A level-2 paragraph claim keeps
   the paragraph verbatim (the Tier-1 model is unchanged) and stays team-scoped: the database
   refuses every write that would make it public while the paper whose ingest CREATED it (a
@@ -5730,8 +5715,8 @@ the commit that closes it. No block is open.
   `epigraph-api/tests/claim_authored_by_route.rs`. Undo: `docs/runbooks/366-undo.sql` (drops the
   table and both functions; every record is lost and entries fall back to derived; roll the
   binary back FIRST). **Deploy order:** 366, then the binary (the binary's ingest and listing
-  call both functions; without 366 they error 42883). **Applied to throwaway databases only, NOT
-  to any deployed database.**
+  call both functions; without 366 they error 42883). **Validated on a
+  throwaway database when written.**
 - **367**: `foreign_belief_cache_open_world_mass` (backlog 9ad84331). `claims.open_world_mass` gets a
   writer. The column (001) is read by the sheaf diagnostics and, through
   `edge_factor::restrict_edge_source`, by edge restriction, the factor backfill and the
@@ -5772,8 +5757,8 @@ the commit that closes it. No block is open.
   recompute bins), then run a belief recompute to fill the column. Served beliefs do not move
   through edges (the edge reader is closed-world); the sheaf diagnostics' open-world components do.
   **Measure** before the recompute how many claims' BBAs carry complement mass (`masses` keys
-  starting `~`) and, after it, how many claims' `open_world_mass` became non-zero. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  starting `~`) and, after it, how many claims' `open_world_mass` became non-zero. **Validated
+  on a throwaway database when written.**
 - **368**: `workflow_edges_follow_tenancy` (backlog 67befd57). Re-tenanting a `workflows` row
   re-meets that row's own edges (`executes`, `variant_of`, `AUTHORED`, any edge with the row as a
   `workflow` endpoint). Before it only the claim-side propagation and the write-time stamp met a
@@ -5819,8 +5804,8 @@ the commit that closes it. No block is open.
   workflow or claim is re-tenanted again or an operator re-meets it. **Measure** before deciding,
   on a maintenance session, with `docs/runbooks/368-measure.sql` (the edges incident to a group
   workflow that a session which cannot read the workflow can read, including one left in the OLD
-  group by a move between groups; 0 expected; a non-zero count is an operator decision). **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  group by a move between groups; 0 expected; a non-zero count is an operator decision). **Validated
+  on a throwaway database when written.**
 - **369**: `edges_dedup_identity_guard` (backlog 69c78f9a, the database half; the staged promote's
   refusal landed first). The dedup identity key, `edges.properties.dedup`, marks the `same_as` edge
   a dedup act writes (`mark_duplicate`), which the un-mark, the index view and the revert-record
@@ -5863,8 +5848,8 @@ the commit that closes it. No block is open.
   e.source_id WHERE e.properties ? 'dedup' AND (e.relationship <> 'same_as' OR e.source_type <>
   'claim' OR e.target_type <> 'claim' OR c.id IS NULL OR c.supersedes IS DISTINCT FROM
   e.target_id);` (an un-marked or re-marked pair's retracted record also shows; check `valid_to`);
-  retract (`valid_to = now()`) or drop the key from each forged row. **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  retract (`valid_to = now()`) or drop the key from each forged row. **Validated
+  on a throwaway database when written.**
 - **370**: `agent_scope_write_doors` (backlogs 30ef13a8, f363aea6; splits 2/5 and 3/5 of the
   f8cde19f scope model). Enforces 356's declared agent scopes at the write doors once
   `agent_scope_arming.armed` is true; installed state (disarmed) changes nothing. The check
@@ -5897,8 +5882,8 @@ the commit that closes it. No block is open.
   agent_scope_arming SET armed = true, ...` after every writing agent holds its rows; evidence
   writes also write an edge (edge_write); count first the writing agents that are not registered
   humans but are typed 'human' / 'role' or hold a human `oauth_clients` row (newly charged).
-  **Deploy order:** either; the binary's 403 mapping is needed only before arming. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  **Deploy order:** either; the binary's 403 mapping is needed only before arming. **Validated
+  on a throwaway database when written.**
 - **371**: `agent_identity_links` (backlog 44146638, split 1/3 of a53ac5ca; ruling: option
   (c), an audited, reversible, admin-only side link, no edge rewrite). Adds
   `agent_identity_links` (ingest author record, registered human, `approved_by`, non-blank
@@ -5931,7 +5916,7 @@ the commit that closes it. No block is open.
   edge, claim or signature: only the agent card and `find_agent` read it. Pinned by
   `epigraph-db/tests/agent_identity_links.rs`. Undo: `docs/runbooks/371-undo.sql` (roll the
   binary back first). **Deploy order:** migrate before the binary (its card reads the reader).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **372**: `mass_functions_dedup_moved_slot` (backlog f592b351). Re-creates 267's
   `mass_functions_slot_shape` under the same name with a fourth slot kind, `dedup_moved`
   (`slot_id` = a duplicate claim's id); 267's other two clauses (kind and id together; never a
@@ -5969,8 +5954,7 @@ the commit that closes it. No block is open.
   `mass_functions` is held through the check's full scan and the index build; every read and
   write of the table waits. **Measure** before applying: `SELECT count(*),
   pg_size_pretty(pg_total_relation_size('mass_functions')) FROM mass_functions`, and apply in a
-  quiet window. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  quiet window. **Validated on a throwaway database when written.**
 - **375**: `claims_embedding_outbox` (backlog ccb47d69, split 1/3 of 9a4af27e). A claim's vector
   is written after its insert commits, best-effort, so a lost embed left `is_current AND embedding
   IS NULL` with nothing durable recording the debt. Adds `epigraph_enqueue_claim_embedding()`
@@ -6007,7 +5991,7 @@ the commit that closes it. No block is open.
   or deleted later, with no vector) fails transiently, and each failing attempt makes that drain
   run exit 1, up to 3 runs. The queue takes jobs oldest-first across types, so after a bulk ingest
   privatization jobs wait behind its embedding jobs.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **376**: `paper_metadata_correction` (backlogs 8173292a and 3be6b9f1). Audited operator
   corrections of a `papers` row. Two definer-only tables, no privilege for PUBLIC or `epigraph_app`:
   `paper_correction_audit` (one row per correction: `act`, the paper, `old_doi`/`new_doi`, the
@@ -6040,7 +6024,7 @@ the commit that closes it. No block is open.
   `papers.doi` changes (claim `doi:` labels and evidence keep the old key). Undo:
   `docs/runbooks/376-undo.sql` (refuses
   while an audit row exists; export and delete them first). **Deploy order:** none; no binary
-  depends on it. **Applied to throwaway databases only, NOT to any deployed database.**
+  depends on it. **Validated on a throwaway database when written.**
 - **377**: `papers_source_digest` (backlog c9c19007, split 1/3 of 7c909c49). `papers.source_digest
   text NULL` with the CHECK `papers_source_digest_blake3_hex` (64 lowercase hex, as
   `blake3::Hash::to_hex` writes it): the unkeyed BLAKE3 of the exact UTF-8 `source_text` of the
@@ -6064,7 +6048,7 @@ the commit that closes it. No block is open.
   binary back FIRST; drops the trigger, its function and the column, losing every recorded
   digest). **Deploy order:** migrate FIRST, then the binary: a 377 binary's ingest walk writes the
   column and `query_paper` reads it, so on a database without it every Tier-1 ingest rolls back.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 
 - **379**: `decomposition_exists_definer` (backlog 7200fafd, split 1/2 of d3c48874). One
   SECURITY DEFINER, `public.epigraph_decomposition_exists(p_parent uuid, p_child uuid DEFAULT
@@ -6084,8 +6068,8 @@ the commit that closes it. No block is open.
   role, the undo) and `epigraph-cli/tests/decompose_claims_as_agent.rs` (the run on the
   application login). Undo: `docs/runbooks/379-undo.sql` (roll `decompose_claims` back FIRST).
   **Deploy order:** migrate, then deploy `decompose_claims`; a 379 binary's `--as-agent` run
-  errors (42883) on a database without it. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  errors (42883) on a database without it. **Validated on a throwaway database
+  when written.**
 - **380**: `submit_idempotency_records` (backlog 7849aac6). `POST /api/v1/submit/packet`'s
   `claim.idempotency_key` was answered from a per-process in-memory map (10 000 entries, oldest
   evicted), so a retry after a restart, on another process, or racing the first submit was answered
@@ -6128,7 +6112,7 @@ the commit that closes it. No block is open.
   382 re-applies) and `epigraph-api/tests/workflow_embed_opt_out.rs` (a counting embedder on both
   transports). Undo: `docs/runbooks/382-undo.sql` (roll the binary back FIRST; drops the column and
   every stored opt-out). **Deploy order:** migrate, then deploy the binary; an old binary never
-  names the column. **Applied to throwaway databases only, NOT to any deployed database.**
+  names the column. **Validated on a throwaway database when written.**
 - **386**: `belief_recompute_queue` (backlog d67397eb, its first PR). A claim whose cached belief a
   write may have moved is queued in the writer's own transaction, and the maintenance timer
   `recompute_claim_belief --from-queue` (`deploy/systemd/epigraph-recompute-belief.*`, every 5 min)
@@ -6157,7 +6141,7 @@ the commit that closes it. No block is open.
   `docs/runbooks/386-undo.sql` (disable the timer FIRST; drops the triggers, functions and queue
   with its rows). **Deploy order:** migrate, then install the timer; no binary needs the queue
   until then. The queue starts EMPTY: caches stale at migrate time are queued only by hand
-  (`reason = 'operator'`). **Applied to throwaway databases only, NOT to any deployed database.**
+  (`reason = 'operator'`). **Validated on a throwaway database when written.**
 - **387**: `anchored_enrollment_pending` (backlog 904b99cb, e4dda9cb). An anchored passkey
   enrollment holds its new credential PENDING and admits it only after the anchor (the passkey that
   confirmed the `passkey.register` act) confirms that exact credential. (1) `passkey_enrollments`
@@ -6185,7 +6169,7 @@ the commit that closes it. No block is open.
   (end to end). Undo: `docs/runbooks/387-undo.sql` (roll the API back FIRST; restores 124's two
   bodies and drops every pending credential). **Deploy order:** migrate, then deploy the binary; an
   old binary never sets a pending credential, so its anchored enrollments complete in one ceremony
-  as before. **Applied to throwaway databases only, NOT to any deployed database.**
+  as before. **Validated on a throwaway database when written.**
 - **388**: `prompt_snapshot_group_scope` (backlog 699e4d60). A non-admin operator reads only the
   prompt snapshots of groups it writes; admins read all. (1) `agent_prompt_snapshots.group_id uuid
   NULL`, FK to `groups(id)` ON DELETE RESTRICT, partial index `idx_agent_prompt_snapshots_group_id`;
@@ -6219,8 +6203,8 @@ the commit that closes it. No block is open.
   prompt-history listing shows no snapshots and every file read is a 404. Once the host sends each
   folder's group, re-registering fills only the snapshot of the identity's CURRENT state per folder;
   every older snapshot stays NULL (admins only) until an operator backfills `group_id` on the
-  maintenance DSN, so restoring history needs that backfill. **Applied to throwaway databases only,
-  NOT to any deployed database.**
+  maintenance DSN, so restoring history needs that backfill. **Validated on a
+  throwaway database when written.**
 - **389**: public `supersede_borrow_binds_the_caller` (backlog 199f9c76). The MCP server's
   `claims:admin` borrow (`supersede_claim` on a claim whose owning group the caller does not write)
   runs the act on a transaction stamped as the server's own agent, so 185's claims trigger bound
@@ -6249,8 +6233,8 @@ the commit that closes it. No block is open.
   writer; the body is unchanged. **Predeploy check:** `SELECT md5(prosrc) FROM pg_proc WHERE oid =
   to_regprocedure('public.epigraph_claims_require_operator_binding()')` must print
   `d020b941751e59019c46a284e6ff6d98` (185's body); any other value means 389 refuses (`55000`,
-  nothing changed) and the migration run stops there. **Applied to throwaway databases only, NOT to
-  any deployed database.**
+  nothing changed) and the migration run stops there. **Validated on a
+  throwaway database when written.**
 - **391**: `authored_source_is_the_writer` (backlog 5fb527c4, the database half; the application
   half refuses `AUTHORED` on the generic edge writers, AUT01). `agent -AUTHORED-> claim` records
   who wrote or restated a claim and credit is read from it, so only the act paths write it. One
@@ -6305,8 +6289,8 @@ the commit that closes it. No block is open.
   undo twice); the act paths on the app role by `epigraph-mcp/tests/workflow_authored_edges.rs`,
   `own_claim_authority_app_role.rs` and `epigraph-api/tests/claim_routes_bind_the_caller.rs`.
   Undo: `docs/runbooks/391-undo.sql`. **Deploy order:** either; the binary's AUT01 refusal does
-  not need the guard and the act paths write only shapes the guard admits. **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  not need the guard and the act paths write only shapes the guard admits. **Validated
+  on a throwaway database when written.**
 - **393**: `theme_centroid_served_per_viewer` (backlog 408e1f7a). A theme's centroid, and every
   similarity or routing ranked by it, is served to a caller only when it can read at least one of
   the theme's current members AND at least half of them. One SECURITY DEFINER,
@@ -6335,7 +6319,7 @@ the commit that closes it. No block is open.
   `corpus_scope.themes_total` on the app role). Undo: `docs/runbooks/393-undo.sql` (roll the API /
   MCP back FIRST; restores the row's `PENDING`). **Deploy order:** migrate, then deploy the API /
   MCP; a 393 build's theme leg and diverse shortlist error (42883) on a database without it.
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **394**: `drop_edges_staging` (backlog b8f4cb10). Drops `edges_staging` (001), the review
   queue an external matching script filled and whose one in-tree reader,
   `POST /api/v1/edges-staging/promote` (`routes/crud.rs::promote_staged_edges`), is removed by
@@ -6353,7 +6337,7 @@ the commit that closes it. No block is open.
   **Measure first:** `SELECT count(*) FROM edges_staging;` on the deployed database (any row
   refuses 394; export or rule on them first). **Deploy order:** migrate, then deploy the binary;
   an older binary boots on the migrated schema and its promote route answers 500 (42P01) until
-  replaced. **Applied to throwaway databases only, NOT to any deployed database.**
+  replaced. **Validated on a throwaway database when written.**
 - **395**: `claim_withdrawals` (backlog 83f392fd). The record an operator withdrawal leaves: one
   row per claim `epigraph-operator withdraw-claims --apply` retired with no successor and no
   `supersedes` link (`retired_kind = 'withdrawal'`, the run id its manifest and its
@@ -6410,7 +6394,7 @@ the commit that closes it. No block is open.
   FROM security_events WHERE event_type IN ('claim.publicized', 'claim.shared_with_team',
   'claim.narrowed') AND created_at > now()` must be 0 (the migration also reports it as a NOTICE):
   a row dated in the future was written by hand and would open a window when its date arrives. Acts
-  made before 396 applied open no window (they are before the trust line). **Applied to throwaway databases only, NOT to any deployed database.**
+  made before 396 applied open no window (they are before the trust line). **Validated on a throwaway database when written.**
 - **397**: `evidence_blob_hash` (backlog 6e68279f). An evidence row can name the blob-store artifact
   it rests on, so two rows cut from one artifact can be recognised as one source.
   `evidence.blob_hash bytea NULL`, `CHECK (blob_hash IS NULL OR octet_length(blob_hash) = 32)`
@@ -6427,8 +6411,8 @@ the commit that closes it. No block is open.
   column's shape, a pre-397 row reads NULL, a 32-byte digest is stored and any other width is
   refused, the undo twice against the catalog below 397, 397 re-applies). Undo:
   `docs/runbooks/397-undo.sql` (drops the column and every stored digest). **Deploy order:** either
-  order; no binary of this change names the column. **Applied to throwaway databases only, NOT to
-  any deployed database.**
+  order; no binary of this change names the column. **Validated on a throwaway
+  database when written.**
 - **398**: public `claim_retraction_record` (backlog 5f0c974a; the first act of the typed-retirement
   work, K18). A claim RETRACTED by a later claim had no supported retirement: supersede writes new
   content and a `supersedes` link (a revision), dedup writes `supersedes` plus a `same_as` identity
@@ -6462,8 +6446,8 @@ the commit that closes it. No block is open.
   the columns. **Predeploy check:** `SELECT md5(prosrc) FROM pg_proc WHERE oid =
   to_regprocedure('public.epigraph_record_cascade_deferral(text, uuid, uuid, uuid, uuid[], jsonb,
   text)')` must print `ec943302627b18b1bf680997cf435ae9` (267's body); any other value means 398
-  refuses (`55000`, nothing changed). **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  refuses (`55000`, nothing changed). **Validated on a throwaway database when
+  written.**
 - **399**: `edges_reserved_act_keys_guard` (backlog 9fbd69f7, follow-up of 69c78f9a/369). The
   remaining `epigraph_db::RESERVED_EDGE_PROPERTIES` keys get a database refusal, on 369's model
   (one SECURITY INVOKER BEFORE INSERT OR UPDATE row trigger on `edges`, fired by its WHEN clause
@@ -6517,8 +6501,8 @@ the commit that closes it. No block is open.
   'ingest_written' AND e.properties ->> 'ingested_by' IS DISTINCT FROM e.properties ->
   'ingest_written' ->> 'by';` and `replaces_author` off a marked authorship, `SELECT e.id FROM edges
   e WHERE e.properties ? 'replaces_author' AND NOT (e.relationship = 'authored' AND e.properties ?
-  'ingest_written');` retract (`valid_to = now()`) or drop the key from each forged row. **Applied
-  to throwaway databases only, NOT to any deployed database.**
+  'ingest_written');` retract (`valid_to = now()`) or drop the key from each forged row. **Validated
+  on a throwaway database when written.**
 - **402**: `validate_claim_retraction_record`. VALIDATEs the two CHECKs 398 adds `NOT VALID` on
   `claims` (`claims_retired_kind_known`, `claims_retraction_record_shape`), in their own
   transaction, as 076 validates what 062/068/072 left `NOT VALID`: no public constraint may stay
@@ -6529,8 +6513,8 @@ the commit that closes it. No block is open.
   every write since. Catalog-guarded and idempotent; sets `lock_timeout = '3s'`. 400 and 401 were
   claimed by #1298 and #1304, which the staging consolidation renumbered to 403 and 404 (400 and
   401 stay unused); 402 does not depend on either and applies in any order with them. No undo: a validated CHECK admits exactly what the `NOT VALID` one did; 398's undo drops
-  both. **Deploy order:** after 398, any time; no binary reads `convalidated`. **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  both. **Deploy order:** after 398, any time; no binary reads `convalidated`. **Validated
+  on a throwaway database when written.**
 - **403**: `drop_praxis_tables` (backlog 79c0fb86). Drops the ten parked Praxis tables
   (`praxis_access_log`, `praxis_agent_affiliations`, `praxis_claims`,
   `praxis_compliance_requirements`, `praxis_conflict_scans`, `praxis_corroboration_targets`,
@@ -6570,8 +6554,8 @@ the commit that closes it. No block is open.
   it, and any transaction kept open on them past 3s (a long read, a dump, another service) makes
   403 fail with 55P03, nothing changed, which stops the migration run and the API restart. Deploy
   with no long transaction on `claims`, `agents` or the ten and no Praxis process connected.
-  **Deploy order:** either order (no binary names the tables). **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  **Deploy order:** either order (no binary names the tables). **Validated on
+  a throwaway database when written.**
 - **404**: `belief_profile_override_check` (backlog 8773a687; ruling a2162099 on 4d14e902). (1) The
   database refuses a `belief_profile` override object the read path would ignore:
   `epigraph_belief_profile_shape()` (the profile's parameter tree as jsonb; KEEP IN STEP with
@@ -6597,7 +6581,7 @@ the commit that closes it. No block is open.
   role) and `epigraph-cli/tests/operator_frame_belief_profile.rs` (the verb). Undo:
   `docs/runbooks/404-undo.sql`. **Deploy order:** either order; migrate before running the verb (on
   an older database it refuses every write to a frame with claims, nothing queues them).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **405**: `author_agents_tenancy` (backlog 34864fb5, the author-agent half of
   `docs/tenancy/papers-tenancy-followup.md` section 7). A `team` or `private` document ingest's
   name-derived author nodes carry its tenancy. (1) `agents.scope_group_id` (nullable, no default,
@@ -6630,8 +6614,7 @@ the commit that closes it. No block is open.
   binary: a 405 binary reads `agents.scoped_name_key` on every `find_agent` / `get_agent` card
   and writes both new columns on every `team` / `private` document ingest, so on a database
   below 405 those fail with 42703. A pre-405 binary on a 405 database is safe (it never writes a
-  scoped row). **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  scoped row). **Validated on a throwaway database when written.**
 - **406**: `paper_widening_and_narrowing` (backlog 34864fb5, items 6 and 7 for papers; 405 is
   another wave's slot and 406 applies in any order with it). (1) **Narrowing guard:**
   `papers_narrowing_guard` (BEFORE UPDATE OF visibility, owner_group_id, invoker) refuses PTN01
@@ -6672,8 +6655,8 @@ the commit that closes it. No block is open.
   `ClaimIngestRepository::for_claim`; a licensed copy kept; the redirect for members only; the
   revert, its refusal on a second run and the app role's lack of EXECUTE; the restated bodies; the
   undo). Undo: `docs/runbooks/406-undo.sql` (refuses while a merge is not reverted). **Deploy
-  order:** either order (no binary reads anything 406 adds). **Applied to throwaway databases
-  only, NOT to any deployed database.**
+  order:** either order (no binary reads anything 406 adds). **Validated on a
+  throwaway database when written.**
 - **407**: `edges_decomposes_to_root_attach_guard` (backlog bf139ec8). One SECURITY INVOKER
   `BEFORE INSERT OR UPDATE OF source_id, source_type, target_id, target_type, relationship,
   valid_to` row trigger on `edges` (`epigraph_edges_decomposes_to_root_attach_guard()`,
@@ -6710,8 +6693,8 @@ the commit that closes it. No block is open.
   item: the measured cross-group `decomposes_to` workload is dominated by operated agents writing
   into their operator's teams through the operator's writer membership, which the guard credits as
   the edges row security does; a refused edge is skipped and reported by `decompose_claims` and by
-  the document walk (`refused_root_attach`). **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  the document walk (`refused_root_attach`). **Validated on a throwaway
+  database when written.**
 - **408**: `webhook_secret_ciphertext` (backlog ec302794). `webhook_subscriptions` stops storing the
   HMAC signing secret in plaintext. A guard first RAISEs (`55000`, `webhook_subscriptions has rows:
   re-encrypt them before dropping plaintext (ec302794)`) while the table has any row, since SQL
@@ -6731,8 +6714,8 @@ the commit that closes it. No block is open.
   wrong key, key id or no key, 503 without a key). Undo: `docs/runbooks/408-undo.sql`, valid only
   while the table is empty (it refuses otherwise; ciphertext cannot be turned back into plaintext
   in SQL). **Deploy order:** measure `SELECT count(*) FROM webhook_subscriptions` (must be 0, or
-  re-encrypt first), set both variables, migrate, then deploy the binary. **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  re-encrypt first), set both variables, migrate, then deploy the binary. **Validated
+  on a throwaway database when written.**
 - **410**: `custodial_frame_delete` (backlog e5afc944). Deleting a `frames` row is a custodial act.
   158's DELETE on `frames` moves from `epigraph_maintenance` to `epigraph_frame_purger` (NOLOGIN,
   NOSUPERUSER, NOBYPASSRLS, a member of `epigraph_maintenance` only; an existing role is checked
@@ -6755,7 +6738,7 @@ the commit that closes it. No block is open.
   `epigraph-cli/tests/operator_delete_frames.rs`. Undo: `docs/runbooks/410-undo.sql`. **Deploy
   order:** install the `delete-frames` built with 410 together with it (an older binary's DELETE is
   refused 42501 over 410; the new one finds no definer before 410; both fail closed, nothing
-  written). **Applied to throwaway databases only, NOT to any deployed database.**
+  written). **Validated on a throwaway database when written.**
 - **412**: `mass_functions_class_weight_baked` (backlog 71d09b8d, evidence-class weights at the
   fold, shadow-first). Adds `mass_functions.class_weight_baked boolean NOT NULL DEFAULT false`
   (catalog-only) and flags the rows whose stored masses already carry an evidence-class weight: an untyped
@@ -6797,8 +6780,8 @@ the commit that closes it. No block is open.
   older CLI before that; and never re-run 412's full predicate after the switch (it would flag the
   new route's untyped raw row, written when a caller sends a blank evidence type). New assessments then read `Bel = w x m` where the
   old route read `0.5 x m'` with `m'` already carrying w, so a new assessment's belief roughly
-  doubles against an old one's on the same inputs. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  doubles against an old one's on the same inputs. **Validated on a throwaway
+  database when written.**
 - **413**: `workflow_edges_source_owned` (backlog 0239f852; operator ruling 2026-12-06, option 1).
   A both-public edge with a WORKFLOW end is owned by the owning group of its SOURCE end: a plan's
   group owns its `executes`, the source workflow owns a reference between workflows (`invokes`,
@@ -6852,8 +6835,8 @@ the commit that closes it. No block is open.
   `operator_reown_workflows.rs::a_keep_move_carries_its_source_owned_workflow_references`.
   Undo: `docs/runbooks/413-undo.sql` (roll the binary back first; re-states 284's and 406's bodies
   and drops the predicate; source-owned edges written in between stay their groups'). **Deploy
-  order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  order:** migrate, then the binary. **Validated on a throwaway database when
+  written.**
 - **414**: `add_plan_member_definer` (backlog 0239f852; operator ruling 2026-12-06, option 1:
   "delegates write executes edges only through the workflow tools, via a SECURITY DEFINER function
   that checks live workflow authority and stamps the plan's group"). `epigraph_add_plan_member(
@@ -6890,8 +6873,8 @@ the commit that closes it. No block is open.
   (including `AGS01` with scopes armed) and `workflow_pin_read_contract.rs` (the operator's and
   its delegate's refill of a planless public row). Undo: `docs/runbooks/414-undo.sql` (roll the
   binary back first; drops the function; edges it wrote stay their plan groups'). **Deploy
-  order:** migrate, then the binary. **Applied to throwaway databases only, NOT to any deployed
-  database.**
+  order:** migrate, then the binary. **Validated on a throwaway database when
+  written.**
 - **415**: `belief_fold_provenance_marker` (backlog d96bf019; operator ruling 2026-12-08, option
   (b)). Ruling R-80 vacates a claim's cache only when the cache COULD HAVE FOLDED one of the
   inadmissible inputs it finds: before, any cached belief counted, so a group-private source wired
@@ -6924,7 +6907,7 @@ the commit that closes it. No block is open.
   (the defect, the guarantee for each derivation source, the cascade oracle) and `epigraph-api/tests/bp_apply_stamps_belief_folded_at.rs`.
   Undo: `docs/runbooks/415-undo.sql` (roll the binary back first: it reads both columns).
   **Deploy order:** migrate, then the binary (an older binary runs unchanged beside the triggers).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **416**: `relation_registry` (backlog 0bd0d926, partial). Adds `public.relation_registry`, the SQL
   mirror of `epigraph_core::relation_registry::REGISTRY`: per edge relationship, its endpoint entity
   types (`domain_types`, `range_types`; NULL = not yet constrained), `moves_belief`, `prov_term`,
@@ -6939,7 +6922,7 @@ the commit that closes it. No block is open.
   `epigraph_relationship_moves_belief` in both directions, no belief-neutral relation mints a factor in
   `edge_to_factor_type`, the app role's privileges) and `app_role_table_lockdown.rs` (`NO_WRITE`).
   Undo: `docs/runbooks/416-undo.sql` (no binary reads the table; drop it in any order).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 
 - **417**: `candidate_state` (backlog d24e7189, part 1: claims and edges). Every claim and edge
   write was live at once (edge-slot BBA, factor mint, recompute enqueue), so nothing could be
@@ -6967,7 +6950,7 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/417-undo.sql` (roll the binary back first: it reads `candidate_state` on
   every edge wire; the undo refuses while any candidate is staged).
   **Deploy order:** migrate, then the binary (an older binary writes committed rows only).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **418**: `workflow_outcome_report_metrics` (backlog 4a338576). A hierarchical outcome report
   recorded whether a run succeeded and what it said, but not what it cost, so two run cohorts of
   one workflow could not be compared on cost. Adds `workflow_outcome_reports.metrics jsonb NULL`
@@ -6984,7 +6967,7 @@ the commit that closes it. No block is open.
   Pinned by `epigraph-db/tests/workflow_outcome_report_metrics_418.rs`.
   Undo: `docs/runbooks/418-undo.sql` (roll the binary back first: it writes and reads the column).
   **Deploy order:** migrate, then the binary (an older binary runs unchanged beside the column).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **420**: `claim_embeddings_spaces` (backlog 19eebcc5, step 2 of the per-space vector store in
   `docs/architecture/embedding-spaces.md`, option (a) of a5589fe9). Adds the registry
   `embedding_spaces` (id, unique name, provider `openai|jina|local`, model, dimension,
@@ -7014,8 +6997,8 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/claim_embeddings_migration_420.rs` and
   `epigraph-api/tests/tenancy_trigger_boot_refusal.rs`. Undo: `docs/runbooks/420-undo.sql` (roll
   the binary back first; refuses unless propagation holds 420's or 405's body; loses the store's
-  rows). **Deploy order:** migrate, then the binary. **Applied to throwaway databases only, NOT
-  to any deployed database.**
+  rows). **Deploy order:** migrate, then the binary. **Validated on a
+  throwaway database when written.**
 - **421**: `provenance_log_tenancy` (backlog 95c3f4fc). `provenance_log` had no tenancy and no
   row security, so every application session read every row, including the patch payload of a
   patch to a group-private claim. Adds `owner_group_id`, `visibility` (062's tier-A shape and
@@ -7044,8 +7027,8 @@ the commit that closes it. No block is open.
   the six record tables and `groups`, then ACCESS EXCLUSIVE on `provenance_log`, up front and in
   the writers' order (a patch locks its claim, then the ledger), and holds them through the
   backfill: migrate in a write-quiet window; a lock not taken within its 3s `lock_timeout`
-  aborts the file with nothing changed. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  aborts the file with nothing changed. **Validated on a throwaway database
+  when written.**
 - **422**: `hypothesis_bba_analysis_slot_and_promote_move` (backlog 4146768d). A hypothesis's
   belief was split: a second analysis by one agent replaced the first (both sat on the agent's
   unslotted key), and a promotion copied only the latest `hypothesis_assessment` row onto
@@ -7068,7 +7051,7 @@ the commit that closes it. No block is open.
   `epigraph-api/tests/hypothesis_one_fold.rs`. Undo: `docs/runbooks/422-undo.sql` (roll the
   binary back first; refuses while any `analysis` slot row exists; run it before
   `372-undo.sql`). **Deploy order:** migrate, then the binary (an older binary runs unchanged
-  beside 422). **Applied to throwaway databases only, NOT to any deployed database.**
+  beside 422). **Validated on a throwaway database when written.**
 - **423**: `external_identifiers` (backlog 16f30831, native-research-structure K9 part 1: the
   kinds that exist today). A record imported from another system (DOI, ORCID, at-uri, accession,
   remote EpiGraph id) had no enforced or resolvable external identity, so a re-import duplicated.
@@ -7112,8 +7095,8 @@ the commit that closes it. No block is open.
   above. `CREATE TRIGGER` holds a SHARE ROW EXCLUSIVE lock on the three tables (writers wait,
   readers do not) until COMMIT, so the backfill's scan of each table runs under it; the file sets
   `lock_timeout = '3s'`. **Deploy order:** migrate, then the binary (an older binary runs
-  unchanged beside the table; a 423 binary's resolve tool needs it). **Applied to throwaway
-  databases only, NOT to any deployed database.**
+  unchanged beside the table; a 423 binary's resolve tool needs it). **Validated
+  on a throwaway database when written.**
 - **424**: `prompt_frame_conflict` (backlog 510d3fe3). The database runs neither zstd nor BLAKE3,
   so 388's registration stored the FIRST frame under a prompt-file key forever (`ON CONFLICT
   (blob_hash) DO NOTHING`, comparing only `raw_size`) and dropped every later frame unseen: a
@@ -7135,8 +7118,8 @@ the commit that closes it. No block is open.
   that does is re-sent byte for byte. Pinned by `epigraph-db/tests/prompt_frame_conflict.rs`.
   Undo: `docs/runbooks/424-undo.sql` (roll a reconciling binary back first; restores 388's body
   and drops the read). **Deploy order:** migrate, then the binary (a binary that reconciles needs
-  424; writers that do not reconcile run unchanged on it). **Applied to throwaway databases only,
-  NOT to any deployed database.**
+  424; writers that do not reconcile run unchanged on it). **Validated on a
+  throwaway database when written.**
 - **425**: `workflow_runs` (backlog e85a6d5f). A harness outside the host that pins workflow
   generations chained `find_workflow_hierarchical` and `get_workflow_plan` and then reported with
   nothing tying the report to the plan it read. Adds `workflow_runs` (`principal_id uuid NOT NULL`,
@@ -7190,8 +7173,8 @@ the commit that closes it. No block is open.
   (roll the binary back FIRST; run it before 405's undo, since it restores 405's oracle body).
   Before deploying, measure the live schema of both tables (023 was applied out of band) and
   the count of rows whose parent is missing. **Deploy order:** migrate, then the binary (an
-  older operator binary refuses batches over hypotheses with experiments). **Applied to
-  throwaway databases only, NOT to any deployed database.**
+  older operator binary refuses batches over hypotheses with experiments). **Validated
+  on a throwaway database when written.**
 - **429**: `external_identifiers_definer_guard` (backlog 8d65c171). Under an owner that is not a
   member of `epigraph_maintenance` (a tenancy backfill re-own under the wrong owner), 423's
   `epigraph_sync_external_identifiers` was refused 42501 on every write of a declared record, but
@@ -7208,7 +7191,7 @@ the commit that closes it. No block is open.
   maintenance, superuser and BYPASSRLS owners still clear the rows; the precondition; the undo).
   Undo: `docs/runbooks/429-undo.sql` (restores 423's body; md5 precondition, 55000 on a later
   re-statement). **Deploy order:** migrate, then any binary (no binary depends on it).
-  **Applied to throwaway databases only, NOT to any deployed database.**
+  **Validated on a throwaway database when written.**
 - **430**: `owner_group_control_guards` (umbrella backlog 2e2c3ec3: control follows the owner
   group, the writer is credited). Re-states two definers, each md5-gated on its current body
   (55000 over any other). `epigraph_share_claims_with_team` (406's body): the author arm
@@ -7300,8 +7283,8 @@ the commit that closes it. No block is open.
   Pre-check, must be 0: `SELECT count(*) FROM edges e JOIN claims s ON s.id = e.target_id JOIN
   claims p ON p.id = s.supersedes WHERE e.relationship = 'AUTHORED' AND e.source_type = 'agent'
   AND e.properties->>'supersede_act' = 'supersede_claim' AND p.retired_by IS NULL AND
-  e.created_at > <the last binary deploy>`. **Applied to throwaway databases only, NOT to any
-  deployed database.**
+  e.created_at > <the last binary deploy>`. **Validated on a throwaway
+  database when written.**
 - **433**: `claim_versions` is frozen history. Its only writer was the HTTP supersede route,
   which added a successor snapshot (`created_by` = the acting agent) under a SAVEPOINT; the MCP
   supersede and every other act wrote none, and the act's `AUTHORED` edge onto the successor
@@ -7398,7 +7381,7 @@ the commit that closes it. No block is open.
   only; this measures what is there): `SELECT relationship, source_type, target_type, count(*) FROM
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
-  that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+  that introduces the verb. **Validated on a throwaway database when written.**
 
 ## `-- no-transaction` migrations
 
@@ -7554,25 +7537,18 @@ opened — not when it lands.
 `epigraph-internal` allocated `060`–`112` (110 migration files, `060_prov_o_agent_typing`
 onward) long before the tenancy series reserved `060`–`090`, so the two ranges
 overlap outright. This is recorded rather than fixed, because internal no
-longer shares prod's `_sqlx_migrations`:
+longer shares a deployed database's `_sqlx_migrations`: on 2026-09-02 no row
+of the long-lived database matched an internal migration's description.
 
-```
-prod `epigraph` DB, max applied version            : 59   (2026-09-02)
-prod rows matching internal migration descriptions : 0
-```
-
-Verify both before assuming it still holds. If a database is ever found that
+That is a dated measurement of one database. Check any other database before
+assuming it holds there. If a database is ever found that
 ran internal *and* is targeted by public migrations, `060`–`112` is a minefield
 there and public must allocate above `112` for that database.
 
 **The 092–099 tenancy block sits inside internal's 060–112, and that is a known
 consequence of the reservation, not an oversight.** It rests on exactly the
-measurement above and on nothing else. **The measurement was NOT re-run when 092
-was claimed on 2026-09-16** — this batch is confined to a throwaway database and
-has no read of any deployed cluster — so the two numbers quoted in the block
-above are still the 2026-09-02 ones. Re-run them before the first deploy that
-carries a migration in this block; if a database is found that ran internal, the
-whole `092`–`099` reservation is void for that database and the rule in the
+measurement above and on nothing else; it was not re-run when 092 was claimed
+on 2026-09-16. If a database is found that ran internal, the whole `092`–`099` reservation is void for that database and the rule in the
 paragraph above applies instead.
 
 Note also that `crates/epigraph-api/src/migrate.rs::embedded_migrator` sets
