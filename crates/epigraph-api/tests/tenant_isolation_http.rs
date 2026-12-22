@@ -238,7 +238,10 @@ async fn evidence_search_hides_evidence_of_a_group_private_claim(pool: PgPool) {
     .await
     .expect("seed evidence");
 
-    let owner_hits = EvidenceRepository::search_by_embedding(&pool, &owner, &vec_literal, 10)
+    // The read runs its scan settings in a rolled-back transaction, so it
+    // takes a connection rather than the pool.
+    let mut conn = pool.acquire().await.expect("acquire");
+    let owner_hits = EvidenceRepository::search_by_embedding(&mut conn, &owner, &vec_literal, 10)
         .await
         .expect("owner evidence search");
     assert!(
@@ -246,9 +249,10 @@ async fn evidence_search_hides_evidence_of_a_group_private_claim(pool: PgPool) {
         "the owner must find evidence on its own claim; got {owner_hits:?}"
     );
 
-    let stranger_hits = EvidenceRepository::search_by_embedding(&pool, &stranger, &vec_literal, 10)
-        .await
-        .expect("stranger evidence search");
+    let stranger_hits =
+        EvidenceRepository::search_by_embedding(&mut conn, &stranger, &vec_literal, 10)
+            .await
+            .expect("stranger evidence search");
     assert!(
         !stranger_hits.iter().any(|h| h.id == evidence_id),
         "a stranger must not find evidence of a group-private claim; got {stranger_hits:?}"

@@ -97,8 +97,9 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("community_members", COMMUNITY),
     ("entities", REGISTRY),
     ("entity_types", REGISTRY),
-    ("experiment_results", OPERATIONAL),
-    ("experiments", OPERATIONAL),
+    // `experiments` and `experiment_results` left this list with migration 426
+    // (backlog 75d6dd3c): both carry their parent's tenancy under FORCEd row
+    // security.
     ("graph_cluster_runs", DERIVED_CLUSTER),
     ("graph_clusters", DERIVED_CLUSTER),
     ("match_candidates", MATCH),

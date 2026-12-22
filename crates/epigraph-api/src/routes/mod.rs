@@ -150,6 +150,9 @@ pub mod rulings_docket;
 pub mod rulings_record;
 #[cfg(feature = "db")]
 pub mod search;
+/// Image (sketch) query over figure evidence (`POST /api/v1/search/sketch`).
+#[cfg(feature = "db")]
+pub mod sketch_search;
 pub mod sources;
 pub mod spans;
 pub mod staging;
@@ -1133,6 +1136,11 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/search/semantic",
             post(search::semantic_search)
+                .layer(middleware::map_response(viewer_scoped_cache_headers)),
+        )
+        .route(
+            "/api/v1/search/sketch",
+            post(sketch_search::sketch_search)
                 .layer(middleware::map_response(viewer_scoped_cache_headers)),
         )
         .route("/api/v1/claims", get(claims_query::list_claims_query_route))

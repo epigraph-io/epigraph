@@ -542,6 +542,10 @@ const PROTECTED: &[&str] = &[
     "external_identifiers",
     // Migration 425 (backlog e85a6d5f): 380's posture, each principal's own runs.
     "workflow_runs",
+    // Migration 426 (backlog 75d6dd3c): an experiment carries its hypothesis's
+    // tenancy, a result its experiment's.
+    "experiments",
+    "experiment_results",
 ];
 
 // ===========================================================================
