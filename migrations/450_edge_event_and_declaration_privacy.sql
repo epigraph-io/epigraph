@@ -1,5 +1,6 @@
 -- 450: an edge event is shown only to a reader of its edge, and a private
--- declaration on an edge is always recorded and never widened
+-- declaration on an edge is always recorded and is not widened by its endpoint
+-- or by a plain UPDATE (one re-meet shape is left open: see LIMITS)
 -- (no backlog item: both gaps are described in PR #1408).
 --
 -- ===================================================================
@@ -83,9 +84,11 @@
 --     records it as a declaration: the database cannot tell the two apart.
 --     The new row then stays private when its endpoint is widened (fail
 --     closed). No production writer copies a tuple.
---   * 284's rule for a declared edge RE-MET between two groups it was not
---     declared to is unchanged: a row names two owners, the meet wins, and the
---     edge is reported `unmet`. (An INSERT of that shape is refused, above.)
+--   * STILL OPEN: 284's rule for a declared edge RE-MET between two groups it
+--     was not declared to is unchanged, whether its endpoints were re-tenanted
+--     or it was re-pointed. A row names two owners, the meet wins, the declared
+--     group is no longer required to read the edge, and the edge is reported
+--     `unmet`. (An INSERT of that shape is refused, above.)
 --   * A privileged session may still move a declared edge onto two groups in
 --     that same `unmet` shape, as the re-meets must; an application session
 --     cannot change either owner column (`TEN01`).

@@ -7416,7 +7416,8 @@ the commit that closes it. No block is open.
   (the endpoints' group stays the owner, so 077's write rule admits no one new), or refuses a
   declaration that needs a third owner (`TEN07`, 23514). NEW `edges_tenancy_declared_guard` refuses
   an UPDATE that would make a declared edge readable beyond its declaration (`TEN08`, 42501). An
-  edge nobody declared follows its endpoints as before. **No backfill:** an older row does not say
+  edge nobody declared follows its endpoints as before. **Still open:** a declared edge RE-MET
+  between two groups it was not declared to follows the meet (284's `unmet` rule). **No backfill:** an older row does not say
   whether its tuple was declared. Pinned by `epigraph-db/tests/edge_declaration_recorded_450.rs`;
   the event half by
   `epigraph-db/tests/event_edge_visibility_450.rs`, `epigraph-api/tests/edge_event_privacy.rs` and
