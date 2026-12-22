@@ -3218,6 +3218,16 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // every key that already holds a different frame: fail CLOSED (loud), but
     // with a misleading "read it again" reason, which this entry reports.
     ("epigraph_agent_prompt_stored_frame", 424),
+    // 436 (backlog 96c04e99), the recorder of a claims:admin borrow. It reads
+    // the FORCEd `system_agents` and `oauth_clients` and writes the FORCEd
+    // `admin_borrow_acts` and `security_events` through
+    // `epigraph_definer_bypass()` (the owner). Under a non-member owner it
+    // finds no registered 'mcp-server' agent and refuses ABR02, or its writes
+    // are refused 42501, so every MCP claims:admin borrow (supersede,
+    // mark_duplicate, retract, consolidate) is refused and writes nothing:
+    // fail CLOSED (loud), but with a misleading "register the server agent"
+    // reason, which this entry reports.
+    ("epigraph_record_admin_borrow", 436),
 ];
 
 /// Registered definers that a LATER migration re-owns from

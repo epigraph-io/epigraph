@@ -1447,3 +1447,68 @@ async fn the_436_rollback_keeps_the_role_while_a_server_agent_is_registered(pool
     .expect("probe");
     assert!(kept, "the registration is kept");
 }
+
+/// Every object 436 adds is registered where the repo's ratchets and the
+/// backfill's `verify` look: each definer 436 creates is on a
+/// `tenancy_backfill.rs` ownership list (a definer silently left with a
+/// non-maintenance owner fails every borrow), the undo drops the recorder,
+/// and `admin_borrow_acts` is in `state.rs`'s FORCE set and `079-undo.sql`.
+#[test]
+fn every_436_object_is_registered() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |rel: &str| {
+        std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    };
+    let migration = read("migrations/436_admin_borrow_recorded_arm.sql");
+    let backfill = read("crates/epigraph-cli/src/bin/tenancy_backfill.rs");
+    let state = read("crates/epigraph-api/src/state.rs");
+    let undo = read("docs/runbooks/436-undo.sql");
+    let undo_079 = read("docs/runbooks/079-undo.sql");
+
+    let mut definers = Vec::new();
+    let mut rest = migration.as_str();
+    while let Some(i) = rest.find("CREATE OR REPLACE FUNCTION public.") {
+        let after = &rest[i + "CREATE OR REPLACE FUNCTION public.".len()..];
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let body_end = after.find("$$;").unwrap_or(after.len());
+        let header_end = after.find(" AS $$").unwrap_or(body_end);
+        if after[..header_end].contains("SECURITY DEFINER") {
+            definers.push(name);
+        }
+        rest = &after[body_end..];
+    }
+    definers.sort();
+    assert_eq!(
+        definers,
+        [
+            "epigraph_claims_require_operator_binding",
+            "epigraph_record_admin_borrow"
+        ],
+        "CALIBRATION: the scan finds 436's two definers"
+    );
+    assert!(
+        backfill.contains("(\"epigraph_record_admin_borrow\", 436)"),
+        "the recorder is registered at 436 in tenancy_backfill.rs"
+    );
+    assert!(
+        backfill.contains("(\"epigraph_claims_require_operator_binding\", "),
+        "the claims trigger function stays registered in tenancy_backfill.rs"
+    );
+    assert!(
+        undo.contains(
+            "DROP FUNCTION IF EXISTS public.epigraph_record_admin_borrow(uuid, uuid, uuid)"
+        ),
+        "436-undo.sql drops the recorder"
+    );
+    assert!(
+        state.contains("\"admin_borrow_acts\""),
+        "state.rs FORCE_PROTECTED_SET lacks admin_borrow_acts"
+    );
+    assert!(
+        undo_079.contains("'admin_borrow_acts'"),
+        "079-undo.sql lacks admin_borrow_acts"
+    );
+}
