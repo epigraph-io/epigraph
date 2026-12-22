@@ -250,7 +250,7 @@
 //!   with BetP above 0.8 and no in-force `corroborates` edge the viewer can
 //!   read, as deterministic JSON keyed by the run date; one READ ONLY
 //!   transaction, no writes.
-//! * `hallucination-screen snowballs --viewer <agent>` — the derivation chains
+//! * `hallucination-screen snowballs --viewer <agent>` — the `supports` chains
 //!   of three or more current claims the viewer can read whose ignorance
 //!   (plausibility minus belief) rises at every step; same output rules.
 //!

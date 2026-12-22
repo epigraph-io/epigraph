@@ -10,22 +10,21 @@
 //!   never listed: its BetP is derived from its atoms (SPEC §7.2), not
 //!   evidence of its own, so the atoms are what the screen judges.
 //! * `snowballs` (check 4, ignorance-increasing derivation chains): chains of
-//!   at least [`SNOWBALL_MIN_CLAIMS`] claims, each derived from the one
+//!   at least [`SNOWBALL_MIN_CLAIMS`] claims, each supported by the one
 //!   before, whose ignorance (`claims.plausibility - claims.belief`, the
 //!   cached interval's width) rises by more than [`SNOWBALL_MIN_STEP_RISE`]
-//!   at EVERY step. Each claim there is less well known than what it was
-//!   derived from: the shape of an early error carried forward. See
-//!   "Snowball chains" below.
+//!   at EVERY step. Each claim there is less well known than the premise
+//!   it rests on: the shape of an early error carried forward. See "Snowball
+//!   chains" below.
 //!
 //! # Snowball chains
 //!
-//! * A derivation step is an in-force claim -> claim edge of the ancestry
-//!   [`epigraph_db::repos::lineage`] walks (the ancestor is the edge's
-//!   SOURCE): `supports` / `elaborates` in either case, and the
-//!   `derived_from` family in its exact lower-case spelling. Two of its
-//!   neighbours are left out: `decomposes_to`, which splits a text and infers
-//!   nothing, and the upper-case `DERIVED_FROM`, a different relationship
-//!   written descendant -> origin (a paraphrase to its source).
+//! * A derivation step is an in-force claim -> claim [`SNOWBALL_RELATIONSHIP`]
+//!   edge, in either case: its source is a premise of its target. No other
+//!   relationship is a step. `elaborates` and the `derived_from` family
+//!   (`derived_from`, `derives_from`, `DERIVED_FROM`) are left out because the
+//!   direction their stored edges run in is not settled: read the wrong way
+//!   round, a chain whose ignorance FALLS would be reported as rising.
 //! * Both ends must be CURRENT, not compound (as in `orphans`) and carry a
 //!   cached belief AND plausibility. A claim with no cached interval has no
 //!   measured ignorance, so no chain passes through it.
@@ -61,21 +60,20 @@
 //! The output is keyed by the run date (`--run-date`, default the current
 //! UTC date) and carries no timestamp of its own. `orphans` rows are ordered
 //! by BetP descending, then claim id; `snowballs` chains by total rise
-//! descending, then the end claim's id. So two runs on one unchanged corpus on one date
-//! give byte-identical output, whatever order the rows are stored in.
+//! descending, then the end claim's id. So two runs on one unchanged corpus
+//! on one date give byte-identical output, whatever order the rows are stored
+//! in.
 //!
 //! `--run-date` LABELS the report; it does not date the read. The read is of
 //! the graph as it is when the screen runs: an edge is in force by
 //! `valid_to > now()`, and BetP, belief and plausibility are the claim's
-//! current cached values. So a run
-//! labelled with a past date reports today's graph under that label, and an
-//! edge whose window closes between two runs changes the output although no
-//! row was written.
+//! current cached values. So a run labelled with a past date reports today's
+//! graph under that label, and an edge whose window closes between two runs
+//! changes the output although no row was written.
 
 use anyhow::{bail, Context};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use epigraph_db::repos::claim_role::is_compound_sql;
-use epigraph_db::repos::lineage::{ANCESTOR_DERIVATION_RELATIONSHIPS, LINEAGE_INCOMING};
 use epigraph_db::visibility::Viewer;
 use serde::Serialize;
 use sqlx::{Connection, PgPool};
@@ -85,11 +83,19 @@ use uuid::Uuid;
 
 /// Check 5's threshold: a claim is listed when its BetP is strictly above it.
 pub const ORPHAN_MIN_BETP: f64 = 0.8;
-/// Check 4's shortest reported chain, in claims: two successive rises.
+/// Check 4's only derivation step, compared lower-cased: `supports`, written
+/// premise -> conclusion.
+///
+/// `elaborates` and the `derived_from` family are deliberately absent: the
+/// direction of their stored edges is not settled, and a step read backwards
+/// turns falling ignorance into a rise. Add one only once its direction is.
+pub const SNOWBALL_RELATIONSHIP: &str = "supports";
+/// Check 4's shortest reported chain, in claims: two successive rises. A
+/// default, not calibrated.
 pub const SNOWBALL_MIN_CLAIMS: usize = 3;
 /// Check 4's step threshold: a step counts when the derived claim's ignorance
 /// exceeds its parent's by strictly more than this, so rounding noise between
-/// two folds is not a rise.
+/// two folds is not a rise. A default, not calibrated.
 pub const SNOWBALL_MIN_STEP_RISE: f64 = 0.01;
 /// At most this many characters of a claim's content are reported.
 pub const CONTENT_CHARS: usize = 200;
@@ -361,16 +367,6 @@ pub async fn snowballs(
     run_date: NaiveDate,
 ) -> anyhow::Result<SnowballReport> {
     let (viewer, groups) = scoped_viewer(pool, viewer_agent).await?;
-    // Splitting a text is not inferring from it.
-    let folded: Vec<String> = LINEAGE_INCOMING
-        .iter()
-        .filter(|r| **r != "decomposes_to")
-        .map(|r| (*r).to_string())
-        .collect();
-    let exact: Vec<String> = ANCESTOR_DERIVATION_RELATIONSHIPS
-        .iter()
-        .map(|r| (*r).to_string())
-        .collect();
     let edge_sql = format!(
         "SELECT e.source_id, e.target_id, e.relationship, \
                 s.plausibility - s.belief AS source_ignorance, \
@@ -379,15 +375,14 @@ pub async fn snowballs(
            JOIN claims s ON s.id = e.source_id \
            JOIN claims t ON t.id = e.target_id \
           WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
-            AND (lower(e.relationship) = ANY($1::text[]) \
-                 OR e.relationship = ANY($2::text[])) \
+            AND lower(e.relationship) = $1 \
             AND (e.valid_to IS NULL OR e.valid_to > now()) \
             AND s.is_current AND t.is_current \
-            AND (t.plausibility - t.belief) - (s.plausibility - s.belief) > $3 \
+            AND (t.plausibility - t.belief) - (s.plausibility - s.belief) > $2 \
             {edge_pred} {source_pred} {target_pred}",
-        edge_pred = viewer.render_edge_predicate("e", 4),
-        source_pred = viewer.render_predicate("s", 4),
-        target_pred = viewer.render_predicate("t", 4),
+        edge_pred = viewer.render_edge_predicate("e", 3),
+        source_pred = viewer.render_predicate("s", 3),
+        target_pred = viewer.render_predicate("t", 3),
     );
     // Separate from the edge read: the compound test walks the decomposition,
     // so it runs once per claim here, not once per edge end.
@@ -400,9 +395,11 @@ pub async fn snowballs(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
         .await?;
+    sqlx::query("SET LOCAL statement_timeout = '60s'")
+        .execute(&mut *tx)
+        .await?;
     let mut edges: Vec<RisingEdge> = sqlx::query_as(&edge_sql)
-        .bind(&folded)
-        .bind(&exact)
+        .bind(SNOWBALL_RELATIONSHIP)
         .bind(SNOWBALL_MIN_STEP_RISE)
         .bind(&groups)
         .fetch_all(&mut *tx)

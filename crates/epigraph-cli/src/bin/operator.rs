@@ -2310,11 +2310,10 @@ enum HallucinationCheck {
         run_date: Option<chrono::NaiveDate>,
     },
     /// Check 4, snowballs: chains of three or more current claims, each
-    /// derived from the one before (`supports`, `elaborates`, the
-    /// `derived_from` family), whose ignorance (plausibility minus belief)
-    /// rises at every step, both claims and edges as the VIEWER may read
-    /// them. One chain per end claim, the longest. Deterministic JSON, as
-    /// for `orphans`.
+    /// supported by the one before (`supports` edges only), whose ignorance
+    /// (plausibility minus belief) rises at every step, both claims and
+    /// edges as the VIEWER may read them. One chain per end claim, the
+    /// longest. Deterministic JSON, as for `orphans`.
     Snowballs {
         /// The agent whose read scope the screen applies (its live groups).
         #[arg(long)]

@@ -11,7 +11,7 @@
 //!
 //! Pinned for `snowballs`: a chain is listed only when ignorance rises at
 //! every step over three or more current, assessed, non-compound claims joined
-//! by in-force derivation edges the VIEWER may read; the same determinism and
+//! by in-force `supports` edges (no other relationship) the VIEWER may read; the same determinism and
 //! no-write rules.
 
 mod viewer_fixture;
@@ -320,8 +320,8 @@ async fn snowballs_lists_exactly_the_rising_chains_the_viewer_reads(pool: PgPool
     let long = chain(&pool, stranger, "long", &[0.1, 0.2, 0.4, 0.7], "supports").await;
     let vacuous = chain(&pool, stranger, "vacuous", &[0.5, 0.7, 0.8], "SUPPORTS").await;
     interval(&pool, vacuous[2], 0.0, 1.0).await;
-    let derived = chain(&pool, stranger, "derived", &rising, "derived_from").await;
-    let elaborated = chain(&pool, stranger, "elaborated", &rising, "elaborates").await;
+    let tie_a = chain(&pool, stranger, "tie a", &rising, "supports").await;
+    let tie_b = chain(&pool, stranger, "tie b", &rising, "supports").await;
     // A step back to the start of `long` closes a cycle: ignorance falls
     // along it, so it is no step.
     corroborates(&pool, long[3], long[0], "supports").await;
@@ -331,7 +331,17 @@ async fn snowballs_lists_exactly_the_rising_chains_the_viewer_reads(pool: PgPool
     chain(&pool, stranger, "dips", &[0.1, 0.3, 0.2, 0.4], "supports").await;
     chain(&pool, stranger, "noise", &[0.1, 0.3, 0.305], "supports").await;
     chain(&pool, stranger, "falls", &[0.5, 0.3, 0.1], "supports").await;
-    for rel in ["refutes", "corroborates", "decomposes_to", "DERIVED_FROM"] {
+    // Rising all the same, but over a relationship that is no step: another
+    // meaning, or a stored direction that is not settled.
+    for rel in [
+        "elaborates",
+        "derived_from",
+        "derives_from",
+        "DERIVED_FROM",
+        "refutes",
+        "corroborates",
+        "decomposes_to",
+    ] {
         chain(&pool, stranger, rel, &rising, rel).await;
     }
     let unassessed = chain(&pool, stranger, "unassessed", &rising, "supports").await;
@@ -429,7 +439,7 @@ async fn snowballs_lists_exactly_the_rising_chains_the_viewer_reads(pool: PgPool
     let before = write_counts(&pool).await;
     let first = run_with(&args, &dsn);
     assert_eq!(first.code, 0, "{}", first.show());
-    let mut tied = [derived.clone(), elaborated.clone()];
+    let mut tied = [tie_a.clone(), tie_b.clone()];
     tied.sort_by_key(|c| c[2]);
     let [t1, t2] = tied;
     assert_eq!(
@@ -451,7 +461,7 @@ async fn snowballs_lists_exactly_the_rising_chains_the_viewer_reads(pool: PgPool
 
     // Move rows' tuples (an unrelated column), then run again.
     sqlx::query("UPDATE claims SET updated_at = now() + interval '1 hour' WHERE id = ANY($1)")
-        .bind(vec![long[0], derived[1]])
+        .bind(vec![long[0], tie_a[1]])
         .execute(&pool)
         .await
         .unwrap();
