@@ -5128,6 +5128,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_revoke_team_authority_reader(uuid, text)",
         false,
     ),
+    // 450: the event list and the webhook fan-out call it as the request DSN;
+    // without EXECUTE every event read fails (42501).
+    (
+        "epigraph_edge_tenancy_by_ids",
+        "public.epigraph_edge_tenancy_by_ids(uuid[])",
+        true,
+    ),
 ];
 
 /// The EXECUTE grants to `epigraph_app` of the definers in
@@ -5887,6 +5894,9 @@ mod definer_register_tests {
         // trigger, propagation, publicize and share definers. EXECUTE is the
         // maintenance role's alone.
         "epigraph_edge_declared_meet",
+        // 450: the declaration capture. It reads the row being inserted and
+        // nothing else; its owner changes no answer.
+        "epigraph_edges_capture_declaration",
         // 319: the role projection edge guard. It MUST run as the caller: it
         // admits a write when the session is a maintenance member or the
         // current frame is a maintenance-owned definer, which a definer body
@@ -7045,6 +7055,8 @@ mod definer_register_tests {
         "epigraph_events_assessment_guard",
         // 260: the edge declaration recorder.
         "epigraph_edges_record_declaration",
+        // 450: the declared-edge guard.
+        "epigraph_edges_declared_guard",
         // 285: an anchored passkey's anchor, recorded and kept.
         "epigraph_person_authenticators_anchor",
         // 315: the binding trigger that re-owns a role's projection edges.
