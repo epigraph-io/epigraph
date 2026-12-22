@@ -237,9 +237,10 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("update_labels", "claims:write"),
     // The visibility controls (migration 206, docs/tenancy/claim-visibility-
     // controls.md). The per-claim rule is the definer's own: a live ADMIN of
-    // the owning group to publish (owner decision D-V2); the author, or an admin
-    // of the home group, to share a private claim with a team the caller
-    // writes. Every act is audited in its own transaction.
+    // the owning group to publish (owner decision D-V2); a live writer or admin
+    // of the home group (migration 430; writing the claim alone admits
+    // nothing), to share a private claim with a team the caller writes. Every
+    // act is audited in its own transaction.
     ("publicize_claims", "claims:write"),
     ("share_claims_with_team", "claims:write"),
     // Narrowing (migration 396): a person takes their OWN claims back from
