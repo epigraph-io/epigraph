@@ -7154,7 +7154,8 @@ the commit that closes it. No block is open.
   only from its own principal (an agent) onto a claim, spelled `CORROBORATED`, and the stamp is
   judged before the login, so a stamped privileged login is held to the same rule; an UNSTAMPED
   session writes it only when privileged (`epigraph_bypass()`). Anything else is `COR02` (42501;
-  `refusal_codes.rs`, `Answer::Guard(Authority)`), naming only the principal and the source. 391's
+  `refusal_codes.rs`, `Answer::Guard(Authority)`), naming the principal and the edge's source,
+  relationship and endpoint types, never the target's id. 391's
   operated-agent and claim-author arms are absent: every act stamps the agent it credits. Retracting
   an edge or putting it back in force, its `properties`, signature and tenancy are never judged, and the supersede, dedup
   and merge cascades leave an agent's CORROBORATED edge where it is. **Residual:** the database
