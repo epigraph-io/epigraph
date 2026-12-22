@@ -2171,6 +2171,14 @@ restart.
   means 185 refuses (`55000`, nothing changed) and the migration run stops
   there, so later migrations in the same run do not apply either.
   **Applied to throwaway databases only, NOT to any deployed database.**
+  **Since ownership P3 (backlog 3d02368f, no migration):**
+  `supersede_act_conn` no longer writes the inherited-author shape. It
+  credits the successor to its writer (the stamped actor, or the calling
+  admin on a borrow), so the act meets this trigger's writer branch with
+  author == writer; the inherited-author relief stays in the body for any
+  other INSERT of that shape until a later re-body removes it (which must
+  deploy after the P3 binary). Successors written before P3 keep their
+  inherited author (no backfill).
 
 
 - **184**: public `mass_function_retract` (operator ruling R-79, backlog
@@ -6235,7 +6243,9 @@ the commit that closes it. No block is open.
   role). Undo: `docs/runbooks/389-undo.sql` (restores 185's body; run it before `185-undo.sql`; no
   binary rollback needed). **Deploy order:** either order. A 389 binary on an older database sets a
   setting nothing reads (the borrow is bound on the server agent, as before); an older binary on
-  389 never sets it (the same). **Predeploy check:** `SELECT md5(prosrc) FROM pg_proc WHERE oid =
+  389 never sets it (the same). Since ownership P3 (backlog 3d02368f, no migration) the borrowed act
+  credits the successor to that caller, so the trigger's writer branch decides it with author ==
+  writer; the body is unchanged. **Predeploy check:** `SELECT md5(prosrc) FROM pg_proc WHERE oid =
   to_regprocedure('public.epigraph_claims_require_operator_binding()')` must print
   `d020b941751e59019c46a284e6ff6d98` (185's body); any other value means 389 refuses (`55000`,
   nothing changed) and the migration run stops there. **Applied to throwaway databases only, NOT to
@@ -6270,7 +6280,12 @@ the commit that closes it. No block is open.
   can, by raw SQL in that transaction, write the act edge from any agent; a recorded,
   definer-written borrow actor is the follow-up that replaces (e) (5fb527c4 stays open; 432
   binds (e)'s source to the predecessor's recorded retirer and sends every act edge to (e), and
-  the borrow setting it trusts is still open). Otherwise
+  the borrow setting it trusts is still open). Arm (d)'s header gives the successor exclusion's
+  reason as "since 185 its author is INHERITED"; since ownership P3 (backlog 3d02368f, no
+  migration) the supersede act credits a successor to its writer, so that reason holds only for
+  pre-P3 successors, and the exclusion is kept because the act edge (arm (e); before 432 also arm
+  (b)) is the one path that writes a successor's `AUTHORED` edge. The body is unchanged by P3
+  (the 391 file is applied and is not edited). Otherwise
   `AUT02` (42501; `refusal_codes.rs`, `Answer::Guard(Authority)`: REST 403, MCP the coded text),
   naming only the principal and the source. The claim is read as the caller, so a claim it cannot
   see is never compared. Existing rows are untouched; to measure edges a generic

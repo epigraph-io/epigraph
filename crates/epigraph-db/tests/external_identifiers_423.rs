@@ -627,6 +627,77 @@ async fn an_import_is_a_no_op_a_supersession_or_an_insert(pool: PgPool) {
     );
 }
 
+/// The supersede arm of an import credits the successor to the IMPORTER
+/// (ownership P3): writer B of the team that holds A's imported record
+/// re-imports the source with changed content. The successor is B's, the
+/// retired record keeps A's credit, and the act's AUTHORED edge names B.
+///
+/// Red with `supersede_act_conn` binding the predecessor's author (the pre-P3
+/// shape): the successor is credited to A.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_import_by_another_writer_is_credited_to_the_importer(pool: PgPool) {
+    let (human, _) = fixture::seed_human_operator(&pool, "p3-import-admin").await;
+    let team = fixture::verb_team_group(&pool, "p3-import-team", human).await;
+    let (a, _) = fixture::seed_agent_with_group(&pool, "p3-importer-a").await;
+    let (b, _) = fixture::seed_agent_with_group(&pool, "p3-importer-b").await;
+    for agent in [a, b] {
+        // A team member must be bound to a live human operator.
+        sqlx::query("SELECT * FROM epigraph_link_operator($1, $2)")
+            .bind(agent)
+            .bind(human)
+            .execute(&pool)
+            .await
+            .expect("live link");
+        fixture::verb_team_group_add(&pool, team, agent, "writer").await;
+    }
+    let doi = ext("doi", "10.5555/p3-import");
+
+    let ExternalImport::Inserted {
+        claim_id: first, ..
+    } = import_as(&pool, a, team, &doi, "the source says A").await
+    else {
+        panic!("a new identity inserts");
+    };
+    let ExternalImport::Superseded { old, new } =
+        import_as(&pool, b, team, &doi, "the source now says B").await
+    else {
+        panic!("changed content supersedes");
+    };
+    assert_eq!(old, first);
+    let credit = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT agent_id, owner_group_id FROM claims WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("claim")
+        }
+    };
+    assert_eq!(
+        credit(first).await,
+        (a, team),
+        "the retired record keeps A's credit"
+    );
+    assert_eq!(
+        credit(new).await,
+        (b, team),
+        "the successor is credited to its importer, in the record's group"
+    );
+    let act_sources: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT source_id FROM edges WHERE relationship = 'AUTHORED' \
+           AND source_type = 'agent' AND target_type = 'claim' AND target_id = $1 \
+           AND properties ? 'supersede_act'",
+    )
+    .bind(new)
+    .fetch_all(&pool)
+    .await
+    .expect("act edge");
+    assert_eq!(act_sources, vec![b], "the act edge names the importer");
+}
+
 /// A source re-imported after its claim was retired (withdrawn, retracted)
 /// with the identity gone: the content dedup finds the retired row, and
 /// declaring the identity there would leave it with no current holder, so

@@ -3786,13 +3786,14 @@ async fn main_inner() -> anyhow::Result<i32> {
             match custodian::custodial_supersede(mconn, viewer, embedder.as_deref(), &req).await? {
                 custodian::SupersedeOutcome::Done(r) => {
                     println!(
-                        "{}SUPERSEDED\told={}\tnew={}\tauthor={}\towner={}\t\
-                         cascade_deferral={}\tcustodial_act={}\tassignment={assignment}\t\
+                        "{}SUPERSEDED\told={}\tnew={}\tauthor={}\tpredecessor_author={}\t\
+                         owner={}\tcascade_deferral={}\tcustodial_act={}\tassignment={assignment}\t\
                          actor={actor}{}\tembedded={}",
                         if r.applied { "" } else { "WOULD BE " },
                         r.old,
                         r.new,
                         r.author,
+                        r.predecessor_author,
                         r.owner,
                         r.cascade_deferral,
                         r.act_event,

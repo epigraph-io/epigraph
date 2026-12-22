@@ -266,8 +266,10 @@ async fn a_borrow_is_refused_when_its_caller_would_be(pool: PgPool) {
 }
 
 /// A caller INSIDE the scope still supersedes on the borrow: Y is bound to B,
-/// who writes G (Y itself is no member). The successor keeps X as its author,
-/// the act edge names Y, the predecessor is retired.
+/// who writes G (Y itself is no member). The successor is credited to Y, the
+/// caller that wrote it (ownership P3; a borrow credits the caller, never the
+/// stamp), it stays in G, the act edge names Y, and the predecessor is
+/// retired with its own author X.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_borrow_whose_caller_is_in_scope_lands(pool: PgPool) {
     let w = world(&pool).await;
@@ -277,7 +279,12 @@ async fn a_borrow_whose_caller_is_in_scope_lands(pool: PgPool) {
     let new = supersede_on_stamp(&pool, Some(w.v), w.g, w.y, true, old)
         .await
         .unwrap_or_else(|e| panic!("Y's human writes the group: {e:?}"));
-    assert_eq!(author_of(&pool, new).await, w.x, "the author is inherited");
+    assert_eq!(
+        author_of(&pool, new).await,
+        w.y,
+        "the successor is credited to the borrowing caller, not the stamp V"
+    );
+    assert_eq!(author_of(&pool, old).await, w.x, "the predecessor keeps X");
     assert_eq!(
         act_edge_sources(&pool, new).await,
         vec![w.y],
@@ -287,31 +294,34 @@ async fn a_borrow_whose_caller_is_in_scope_lands(pool: PgPool) {
 }
 
 /// With no borrow named, the trigger binds the principal exactly as 185
-/// does: on V's stamp, the act recording V as its caller lands (only the
-/// stamp is checked). This is the pre-389 behaviour every non-borrowed write
-/// keeps. An act claiming the unbound U as its caller with no borrow named is
-/// refused by migration 432, not by the binding: the claims trigger bound V
-/// and admitted the successor, and only the act edge from U, an agent other
-/// than the retirer the database recorded (V), is refused `AUT02`.
+/// does: on V's stamp, V's own act lands, credited to V (ownership P3: the
+/// writer is the author). An act that credits an agent which is neither the
+/// stamp nor a named borrow (the unbound U) is a successor attributed to an
+/// unrelated agent, and the trigger binds that author: `OPL01`, nothing
+/// written. (Before P3 the successor inherited X, so that act passed the
+/// binding, and migration 432 refused its act edge `AUT02`; the binding now
+/// refuses it first, at the successor's INSERT. 432's own refusal is pinned
+/// by `authored_source_guard.rs`.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn with_no_borrow_named_the_stamp_is_bound_as_before(pool: PgPool) {
     let w = world(&pool).await;
     let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    let other = insert_claim(&pool, w.x, w.g).await.expect("claim");
     arm(&pool).await;
-
-    let r = supersede_on_stamp(&pool, Some(w.v), w.g, w.u, false, old).await;
-    assert!(
-        matches!(&r, Err(epigraph_db::DbError::Refused { message, .. })
-                 if message.starts_with("AUT02: ")),
-        "an unborrowed act naming U is refused at its act edge, not by the binding: {r:?}"
-    );
-    assert!(is_current(&pool, old).await, "nothing landed");
 
     let new = supersede_on_stamp(&pool, Some(w.v), w.g, w.v, false, old)
         .await
         .unwrap_or_else(|e| panic!("V is bound and writes the group: {e:?}"));
-    assert_eq!(author_of(&pool, new).await, w.x, "the author is inherited");
+    assert_eq!(author_of(&pool, new).await, w.v, "credited to the stamp V");
     assert!(!is_current(&pool, old).await, "the predecessor is retired");
+
+    let r = supersede_on_stamp(&pool, Some(w.v), w.g, w.u, false, other).await;
+    assert!(
+        matches!(r, Err(epigraph_db::DbError::OperatorLinkRequired { .. })),
+        "a successor credited to an unbound agent the stamp did not borrow: {r:?}"
+    );
+    assert!(is_current(&pool, other).await, "nothing retired");
+    assert_eq!(successors(&pool, other).await, 0, "no successor");
 }
 
 /// The borrow never stands in for a missing stamp: unstamped, a borrow naming

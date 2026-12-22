@@ -292,6 +292,22 @@ fn author_filter(mode: LegacyOwner, agent_expr: &str) -> String {
     }
 }
 
+/// The author the claims arm classifies the claim aliased `alias` by: the
+/// ORIGIN author of its supersede chain
+/// (`epigraph_cli::operator::tables::origin_author_sql`), never a successor's
+/// credit. A supersede successor is credited to the agent that wrote it (a
+/// custodial one to the custodian, a registered human operator), but it
+/// restates its predecessor's claim, so it is selected, counted and stamped
+/// as that claim is: platform corpus stays corpus, and an `operator` run
+/// stamps it to the group its predecessor goes to. A claim that supersedes
+/// nothing is its own origin; the CASE spares those rows the chain walk.
+fn claim_author_sql(alias: &str) -> String {
+    format!(
+        "(CASE WHEN {alias}.supersedes IS NULL THEN {alias}.agent_id ELSE {} END)",
+        epigraph_cli::operator::tables::origin_author_sql(&format!("{alias}.id"))
+    )
+}
+
 /// The owner a batch stamps for `mode` on an `{agent}` expression (NULL: leave
 /// the row as it is). Under `platform`: a live-linked author's operator group,
 /// or, for a registered human operator, its own personal group.
@@ -923,7 +939,7 @@ async fn backfill_claims(
               ORDER BY c.id
               LIMIT $3
               FOR UPDATE SKIP LOCKED",
-                author_filter(mode, "c.agent_id")
+                author_filter(mode, &claim_author_sql("c"))
             ))
             .bind(WORLD)
             .bind(cursor)
@@ -1012,11 +1028,12 @@ async fn backfill_claims(
 }
 
 /// The claims arm's per-batch UPDATE: `$1` the batch's claim ids, `$2` the
-/// world group. The owner is resolved once per distinct author of the batch.
+/// world group. The owner is resolved once per distinct ORIGIN author of the
+/// batch ([`claim_author_sql`]).
 fn claims_batch_update_sql(mode: LegacyOwner) -> String {
     format!(
         "WITH batch AS MATERIALIZED (
-            SELECT c.id, c.agent_id FROM claims c
+            SELECT c.id, {author} AS agent_id FROM claims c
              WHERE c.id = ANY($1) AND c.owner_group_id = $2),
          map AS MATERIALIZED (
             SELECT a.agent_id, {gid} AS gid
@@ -1026,6 +1043,7 @@ fn claims_batch_update_sql(mode: LegacyOwner) -> String {
            FROM batch b JOIN map m ON m.agent_id = b.agent_id
           WHERE c.id = b.id
             AND m.gid IS NOT NULL",
+        author = claim_author_sql("c"),
         gid = owner_sql(mode, "a.agent_id")
     )
 }
@@ -5224,8 +5242,9 @@ async fn residual(pool: &PgPool, table: &str) -> anyhow::Result<i64> {
 ///
 /// * `None` / `operator`: every world-owned row ([`residual`], the strict
 ///   check).
-/// * `platform`: a world-owned claim counts only if its author holds a LIVE
-///   link to a registered human; a world-owned derived row only
+/// * `platform`: a world-owned claim counts only if its origin author
+///   ([`claim_author_sql`]) holds a LIVE link to a registered human or is
+///   one; a world-owned derived row only
 ///   if its claim is no longer world-owned (it should have followed); an
 ///   agent-keyed row only if its agent is live-linked. The rest is the platform
 ///   corpus, by decision.
@@ -5238,7 +5257,7 @@ async fn residual_for(
         return residual(pool, table).await;
     }
     let extra = match table {
-        "claims" => author_filter(LegacyOwner::Platform, "t.agent_id"),
+        "claims" => author_filter(LegacyOwner::Platform, &claim_author_sql("t")),
         "recall_events" => author_filter(LegacyOwner::Platform, "t.agent_id"),
         t if t == "evidence" || CLAIM_DERIVED.contains(&t) => {
             "EXISTS (SELECT 1 FROM claims c WHERE c.id = t.claim_id AND c.owner_group_id <> $1)"

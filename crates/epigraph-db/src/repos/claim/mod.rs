@@ -1471,7 +1471,8 @@ impl DuplicateProvenance {
 
 /// Labels a supersession does NOT carry from the retired claim onto its
 /// replacement ([`ClaimRepository::supersede_act_conn`] carries every other
-/// one). `near-duplicate` is the novelty gate's flag on one submission (its
+/// one; the replacement takes the retired claim's labels and owner, never its
+/// author, which since ownership P3 is the writer). `near-duplicate` is the novelty gate's flag on one submission (its
 /// content was near another claim's); on the replacement, whose content is
 /// new, it would read as pointing at its own predecessor.
 pub const NON_CARRIED_LABELS: &[&str] = &["near-duplicate"];

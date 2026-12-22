@@ -354,8 +354,9 @@ async fn edge_owner(pool: &PgPool, edge: Uuid) -> (Uuid, Option<Uuid>) {
 }
 
 /// The red case. S holds an attested signing row and signs a legacy edge,
-/// and it is CREDITED with one claim (raw INSERT: the stdio supersede shape
-/// that credits the server's write identity is not on main yet). No other
+/// and it is CREDITED with one claim (a raw INSERT standing in for the stdio
+/// supersede, which since ownership P3 credits the server's write identity;
+/// MCP `require_owner_or_admin_transport.rs` drives the real act). No other
 /// arm names S: its display name is not the API signer's, its claim is
 /// unsigned (so it signed no claim another agent wrote), and its edges carry
 /// no recorded writer. Before 430 arm (d) skipped S because it had authored a

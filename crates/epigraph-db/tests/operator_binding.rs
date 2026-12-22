@@ -1147,7 +1147,9 @@ async fn an_inherited_author_is_one_retired_predecessor_restated_in_its_group(po
         );
     }
 
-    // The real supersede act still admits the inherited author, once.
+    // The real supersede act lands, once. Since ownership P3 (backlog
+    // 3d02368f) its successor is credited to the writer X, not to the
+    // retired identity, so the act never poses an inherited author.
     let s1 = as_app_stamped(&pool, x, &ga, |mut conn| async move {
         let r = {
             let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
@@ -1219,7 +1221,19 @@ async fn an_inherited_author_is_one_retired_predecessor_restated_in_its_group(po
         .fetch_one(&pool)
         .await
         .expect("count");
-    assert_eq!(named, 6, "five seeded claims and the one real successor");
+    assert_eq!(
+        named, 5,
+        "the five seeded claims: nothing was minted under the retired identity"
+    );
+    let s1_author: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(s1)
+        .fetch_one(&pool)
+        .await
+        .expect("s1");
+    assert_eq!(
+        s1_author, x,
+        "the real successor is credited to its writer X"
+    );
 
     // Controls: re-pointing while retiring (the dedup/consolidate shape) and a
     // privileged session are untouched.

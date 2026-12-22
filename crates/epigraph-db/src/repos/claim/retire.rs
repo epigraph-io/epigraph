@@ -11,16 +11,22 @@
 use super::*;
 
 /// The agent that PERFORMS a supersession, and the write path it came through
-/// (backlog 73085534, operator ruling R-23).
+/// (backlog 73085534; ownership P3, backlog 3d02368f).
 ///
-/// The replacement keeps the documented contract: it inherits the retired
-/// claim's author (`claims.agent_id`) and owner. The acting agent is recorded
-/// as a graph relationship instead, the convention the workflow writes use for
-/// claims authored by someone other than the agent that called (#600,
-/// `epigraph_ingest_executor::record_caller_authorship`): one `AUTHORED` edge,
-/// `agent` -> `claim`, from `agent` to the replacement, with properties
-/// `{"tool": tool, "was_created": true}`, written in the act's own transaction,
-/// plus the act's reserved marker ([`SUPERSEDE_ACT_PROPERTY`]: `tool`).
+/// The writer of a new claim is its author: the replacement is credited to
+/// this agent (`claims.agent_id = agent`), and it inherits only the retired
+/// claim's OWNER (the tenancy trigger, from `supersedes`), because control
+/// belongs to the owning group and credit confers none. The retired claim
+/// keeps its own author, so the original authorship stays recorded along the
+/// `supersedes` chain. The act is also recorded as a graph relationship, the
+/// #600 convention (`epigraph_ingest_executor::record_caller_authorship`): one
+/// `AUTHORED` edge, `agent` -> `claim`, from `agent` to the replacement, with
+/// properties `{"tool": tool, "was_created": true}`, written in the act's own
+/// transaction, plus the act's reserved marker ([`SUPERSEDE_ACT_PROPERTY`]:
+/// `tool`). Before P3 the replacement inherited the
+/// retired claim's author and this edge was the only record of the writer;
+/// those historical successors keep that credit (no backfill), and the edge
+/// still names their writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SupersedeActor {
     /// The acting agent (`agents.id`): the caller's agent over HTTP and MCP,
@@ -47,8 +53,10 @@ impl SupersedeActor {
 /// apart from every other `AUTHORED` edge on a claim (the #600 properties
 /// stay as they are beside it): the edge records who wrote THAT claim, so a later
 /// supersession's edge migration leaves it where it is
-/// ([`SUPERSEDE_ACT_TOOLS`] in `migrate_superseded_edges`), and the operator
-/// arming census reads it to attribute the successor to its actor.
+/// ([`SUPERSEDE_ACT_TOOLS`] in `migrate_superseded_edges`), the operator
+/// arming census reads it to attribute a (pre-P3) successor to its actor,
+/// and the operator CLI's chain walk reads it to find a successor's origin
+/// author.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupersedeTool {
     /// HTTP `POST /api/v1/claims/:id/supersede` and MCP `supersede_claim`.
@@ -278,8 +286,9 @@ impl ClaimRepository {
 
     /// The supersession's own act, and nothing else: retire `old_claim_id`,
     /// insert its replacement and the `supersedes` edge between them, and
-    /// record `actor` as the replacement's `AUTHORED` edge (the replacement
-    /// itself keeps the retired claim's author; see [`SupersedeActor`]).
+    /// record `actor` as the replacement's `AUTHORED` edge. The replacement is
+    /// credited to `actor` and owned by the retired claim's owner (see
+    /// [`SupersedeActor`]).
     /// Returns `(new_id, old_id)`.
     ///
     /// Every row it writes is a row the superseder authors (its own claim, the
@@ -314,8 +323,8 @@ impl ClaimRepository {
         let content_hash = ContentHasher::hash(new_content.as_bytes());
         let new_truth_val = new_truth.value();
 
-        // Retire the old claim and read what the replacement inherits in ONE
-        // statement. `AND is_current` is what makes two concurrent
+        // Retire the old claim and read the labels the replacement carries in
+        // ONE statement. `AND is_current` is what makes two concurrent
         // supersessions of one claim mutually exclusive: under READ COMMITTED
         // the second blocks on the first's row lock, re-evaluates the WHERE
         // once the first commits, and matches nothing. A separate unlocked
@@ -344,17 +353,17 @@ impl ClaimRepository {
         let retire_sql = format!(
             "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
              {record}, updated_at = NOW() WHERE id = $1 AND is_current \
-             RETURNING agent_id, COALESCE(labels, ARRAY[]::text[])",
+             RETURNING COALESCE(labels, ARRAY[]::text[])",
             record = retirement_record_set_sql("$2", "NULL", "$3"),
         );
-        let retired: Option<(Uuid, Vec<String>)> = sqlx::query_as(&retire_sql)
+        let retired: Option<Vec<String>> = sqlx::query_scalar(&retire_sql)
             .bind(old_uuid)
             .bind(RETIRED_KIND_REVISION)
             .bind(actor.agent)
             .fetch_optional(&mut *conn)
             .await?;
 
-        let (agent_id, mut old_labels) = match retired {
+        let mut old_labels = match retired {
             Some(r) => r,
             None => {
                 // Nothing retired: tell a missing claim from a retired one, the
@@ -395,8 +404,10 @@ impl ClaimRepository {
         // replacement's, so they do not carry (see `NON_CARRIED_LABELS`).
         old_labels.retain(|l| !NON_CARRIED_LABELS.contains(&l.as_str()));
 
-        // Insert new claim with supersedes link, carrying forward only labels
-        // from the old row. Embeddings are intentionally NOT copied: the new
+        // Insert new claim with supersedes link, credited to its writer (the
+        // acting agent; ownership P3) and carrying forward only labels from
+        // the old row. Its owner and visibility are the old claim's, through
+        // the tenancy trigger's `supersedes` inheritance. Embeddings are intentionally NOT copied: the new
         // claim's content differs and any stale vector would mislead semantic
         // search. Properties are NOT copied either (see above) — callers must
         // re-set them explicitly if needed.
@@ -410,7 +421,7 @@ impl ClaimRepository {
         .bind(new_content)
         .bind(content_hash.as_slice())
         .bind(new_truth_val)
-        .bind(agent_id)
+        .bind(actor.agent)
         .bind(old_uuid)
         .bind(&old_labels)
         .execute(&mut *conn)
@@ -444,10 +455,12 @@ impl ClaimRepository {
         )
         .await?;
 
-        // The acting agent (backlog 73085534, ruling R-23): the replacement
-        // above is authored as the RETIRED claim's author, so without this
-        // edge the agent that restated it appears nowhere in the graph. The
-        // #600 convention, spelled as
+        // The acting agent (backlog 73085534): the act's own record of who
+        // wrote the replacement. Since ownership P3 it names the replacement's
+        // author; before P3 the replacement was credited to the RETIRED
+        // claim's author and this edge was the only record of its writer, so
+        // readers of historical successors (the census, the operator CLI's
+        // chain walk) still read it. The #600 convention, spelled as
         // `epigraph_ingest_executor::record_caller_authorship` writes it (that
         // crate depends on this one, so the call is the repo function it
         // uses), plus the reserved `SUPERSEDE_ACT_PROPERTY` marker that tells
@@ -987,7 +1000,7 @@ async fn migrate_superseded_edges(
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    // A supersession's own act edge (backlog 73085534, R-23) records who
+    // A supersession's own act edge (backlog 73085534) records who
     // wrote the claim it points at, so it stays on that claim when the claim
     // is itself superseded: carried onto the successor it would credit the
     // earlier actor with a claim it never wrote and strip the retired claim of
