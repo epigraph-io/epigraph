@@ -448,6 +448,112 @@ async fn counterfactuals_are_gated_on_both_claims(pool: PgPool) {
     assert!(alone.is_empty(), "the predicate hides the pair by itself");
 }
 
+/// Migration 166's ROL01: an agent attached to a role nobody holds may not
+/// write once armed. Called directly, as `experiment_loop_app_role.rs` does: the
+/// bearer layer refuses an operated agent's token first, and what is under test
+/// is how each handler maps the database's refusal.
+///
+/// CONTROL: once the human holds the role, both requests land.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_role_agent_without_its_holder_gets_the_coded_403(pool: PgPool) {
+    const ROLE: &str = "role:test-conflicts-rol01";
+    let (human, group) = viewer_fixture::seed_human_operator(&pool, "rol01-human").await;
+    let (agent, _) = seed_agent_with_group(&pool, "rol01-agent").await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, agent, human)
+            .await
+            .expect("live link");
+    }
+    let winner = public_claim_in(&pool, human, group, "winner").await;
+    let loser = public_claim_in(&pool, human, group, "loser").await;
+    seed_unheld_role(&pool, ROLE, agent).await;
+    sqlx::query("INSERT INTO operator_binding_arming DEFAULT VALUES")
+        .execute(&pool)
+        .await
+        .expect("arm (the harness stands in for the maintenance role)");
+    let state = state_without_a_raw_pool(&pool).await;
+    let store = || async {
+        conflicts::store_counterfactuals(
+            write_scope(agent),
+            viewer(&pool, agent).await,
+            State(state.clone()),
+            Path((winner, loser)),
+            body(json!({"scenario_a": {}, "scenario_b": {}})),
+        )
+        .await
+    };
+
+    let resolved = resolve(&pool, &state, agent, (winner, loser)).await;
+    let stored = store().await;
+    for (handler, refused) in [("resolve", resolved), ("store", stored)] {
+        match refused {
+            Err(ApiError::Forbidden { reason }) => {
+                assert!(reason.starts_with("ROL01"), "{handler}: {reason}");
+                assert!(!reason.contains(&agent.to_string()), "{handler}: {reason}");
+            }
+            other => panic!("{handler}: a coded 403, not {other:?}"),
+        }
+    }
+    assert_eq!(challenges(&pool).await, 0, "no challenge");
+    assert_eq!(count(&pool, SCENARIOS_ON, winner).await, 0, "no scenario");
+
+    let _: Uuid = sqlx::query_scalar(
+        "SELECT public.epigraph_grant_role($1, $2, now() - interval '5 seconds', NULL, NULL, \
+                'test grant')",
+    )
+    .bind(ROLE)
+    .bind(human)
+    .fetch_one(&pool)
+    .await
+    .expect("grant role");
+    let _ = resolve(&pool, &state, agent, (winner, loser))
+        .await
+        .expect("CONTROL: resolves under a holder");
+    let _ = store().await.expect("CONTROL: stores under a holder");
+    assert_eq!(challenges(&pool).await, 1);
+    assert_eq!(count(&pool, SCENARIOS_ON, winner).await, 1);
+}
+
+const SCENARIOS_ON: &str = "SELECT count(*) FROM counterfactual_scenarios WHERE claim_a_id = $1";
+
+/// A platform role nobody holds, with `agent` attached to it.
+async fn seed_unheld_role(pool: &PgPool, key: &'static str, agent: Uuid) {
+    let node = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, agent_type, role, labels) \
+         VALUES ($1, uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()), $2, 'role', \
+                 'custom', ARRAY['role'])",
+    )
+    .bind(node)
+    .bind(key)
+    .execute(pool)
+    .await
+    .expect("role node");
+    sqlx::query(
+        "INSERT INTO platform_roles (key, elevates, reads_audit, role_node_id, description) \
+         VALUES ($1, false, false, $2, 'test role')",
+    )
+    .bind(key)
+    .bind(node)
+    .execute(pool)
+    .await
+    .expect("platform role");
+    viewer_fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        let _: Uuid = sqlx::query_scalar(
+            "SELECT public.epigraph_attach_agent_to_role($1, $2, now() - interval '5 seconds', \
+                                                         NULL, 'test attach')",
+        )
+        .bind(key)
+        .bind(agent)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("the maintenance role attaches");
+        (conn, ())
+    })
+    .await;
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn silence_check_reads_without_the_raw_pool(pool: PgPool) {
     let state = state_without_a_raw_pool(&pool).await;

@@ -371,10 +371,13 @@ pub async fn resolve_conflict(
     }
 
     // The database decides again (077's WITH CHECK, 168's CR03): a membership
-    // that ended since the read above is the same 403.
+    // that ended since the read above is the same 403. A coded refusal of the
+    // writer keeps its own 403 (`DbError::is_write_authority_refusal`).
     let write_failed = |what: &'static str| {
         move |e: epigraph_db::DbError| {
-            if crate::errors::db_is_insufficient_privilege(&e) {
+            if e.is_write_authority_refusal() {
+                ApiError::from(e)
+            } else if crate::errors::db_is_insufficient_privilege(&e) {
                 tracing::warn!(
                     target: "tenancy.scoped_write",
                     handler = "resolve_conflict",
@@ -532,8 +535,14 @@ pub async fn store_counterfactuals(
         request.discriminating_tests.as_ref(),
     )
     .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("Failed to store counterfactuals: {e}"),
+    .map_err(|e| {
+        if e.is_write_authority_refusal() {
+            ApiError::from(e)
+        } else {
+            ApiError::InternalError {
+                message: format!("Failed to store counterfactuals: {e}"),
+            }
+        }
     })?;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the counterfactuals: {e}"),
