@@ -608,6 +608,151 @@ async fn a_record_admits_only_its_own_act(pool: PgPool) {
     assert_eq!(author_of(&pool, new).await, w.b);
 }
 
+/// Record a dedup deferral for `dup` onto `canonical` on a
+/// V-stamped application transaction, attributed to `named`, after marking the
+/// pair and recording `records` (each a `(caller, client, claim)`). Returns
+/// the deferral row's agent, or the refusal; commits only on success.
+async fn deferral_naming(
+    pool: &PgPool,
+    w: &World,
+    named: Uuid,
+    records: &[(Uuid, Uuid, Uuid)],
+    restamp: Option<Uuid>,
+    dup: Uuid,
+    canonical: Uuid,
+) -> Result<Option<Uuid>, DbError> {
+    let records = records.to_vec();
+    let id = as_app_stamped(pool, Some(w.v), w.g, |mut conn| async move {
+        let r = {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            // The setting always names the agent asked for: it must admit
+            // nothing on its own.
+            epigraph_db::stamp_borrow_actor(&mut tx, named)
+                .await
+                .expect("the setting");
+            for (caller, client, claim) in records {
+                SecurityEventRepository::record_admin_borrow(&mut tx, caller, client, claim)
+                    .await
+                    .expect("record");
+            }
+            epigraph_db::ClaimRepository::mark_duplicate_act_attributed_conn(
+                &mut tx,
+                None,
+                epigraph_core::ClaimId::from_uuid(dup),
+                epigraph_core::ClaimId::from_uuid(canonical),
+                &epigraph_db::DuplicateProvenance::new(
+                    "mark_duplicate",
+                    epigraph_db::DuplicateProvenance::RULE_CALLER_ASSERTED,
+                ),
+            )
+            .await
+            .expect("the act lands on V's stamp");
+            if let Some(to) = restamp {
+                sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+                    .bind(to.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .expect("re-stamp");
+            }
+            let r = epigraph_db::repos::admin_cascade::record_deferral(
+                &mut *tx,
+                "dedup",
+                Some(named),
+                dup,
+                Some(canonical),
+                &[],
+                None,
+                "test",
+            )
+            .await;
+            if r.is_ok() {
+                tx.commit().await.expect("commit");
+            }
+            r
+        };
+        (conn, r)
+    })
+    .await?;
+    Ok(
+        sqlx::query_scalar("SELECT agent_id FROM security_events WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("the deferral row"),
+    )
+}
+
+/// 436's delta to the cascade deferral definer (`CX02`): on the server agent's
+/// stamp, a deferral may name the caller of a borrow RECORDED for its own
+/// subject on its own transaction, and nobody else. Refused: no record (the
+/// self-settable setting names the caller all the same), a record of another
+/// claim, a record of another caller, a record made under another session
+/// principal, and a record from an earlier, committed transaction. The session
+/// principal itself is still admitted.
+///
+/// Red before: the recorded caller is refused `CX02` too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deferral_names_only_the_recorded_caller_of_its_own_borrow(pool: PgPool) {
+    let w = world(&pool).await;
+    let canonical = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    let dup = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    let elsewhere = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    let b_client = seed_client(&pool, w.b, &["claims:admin"], "active").await;
+    as_app_stamped(&pool, Some(w.v), w.g, |mut conn| async move {
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        SecurityEventRepository::record_admin_borrow(&mut tx, w.a, w.a_client, dup)
+            .await
+            .expect("record");
+        tx.commit().await.expect("commit");
+        (conn, ())
+    })
+    .await;
+
+    for (what, records, restamp) in [
+        ("a record from an earlier transaction only", vec![], None),
+        (
+            "a record of another claim",
+            vec![(w.a, w.a_client, elsewhere)],
+            None,
+        ),
+        (
+            "a record of another caller",
+            vec![(w.b, b_client, dup)],
+            None,
+        ),
+        (
+            "a record of another principal",
+            vec![(w.a, w.a_client, dup)],
+            Some(w.x),
+        ),
+    ] {
+        let e = deferral_naming(&pool, &w, w.a, &records, restamp, dup, canonical)
+            .await
+            .expect_err(what);
+        let (code, message) = db_code(&e);
+        assert_eq!(code.as_deref(), Some("42501"), "{what}: {message}");
+        assert!(message.contains("CX02"), "{what}: {message}");
+        assert!(is_current(&pool, dup).await, "{what}: nothing committed");
+    }
+
+    let who = deferral_naming(
+        &pool,
+        &w,
+        w.a,
+        &[(w.a, w.a_client, dup)],
+        None,
+        dup,
+        canonical,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the recorded caller is named: {e:?}"));
+    assert_eq!(who, Some(w.a), "the row names the recorded caller");
+    let who = deferral_naming(&pool, &w, w.v, &[], None, elsewhere, canonical)
+        .await
+        .unwrap_or_else(|e| panic!("the session principal is still named: {e:?}"));
+    assert_eq!(who, Some(w.v));
+}
+
 /// Arm 370's agent-scope switch (the superuser moves it, as
 /// `agent_scope_write_doors.rs` does).
 async fn arm_agent_scopes(pool: &PgPool) {
@@ -1215,8 +1360,21 @@ async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) -> Result<()
     r
 }
 
-/// The definition, owner and ACL of the function 436 re-bodies, and the role
-/// CHECK it re-states.
+/// The definition, owner and ACL of the deferral definer 436 re-bodies.
+async fn the_deferral_definer(pool: &PgPool) -> (String, String, Option<String>) {
+    sqlx::query_as(
+        "SELECT pg_get_functiondef(p.oid), p.proowner::regrole::text, p.proacl::text \
+           FROM pg_proc p \
+          WHERE p.oid = 'public.epigraph_record_cascade_deferral(text, uuid, uuid, uuid, \
+                         uuid[], jsonb, text)'::regprocedure",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("the deferral definer")
+}
+
+/// The definition, owner and ACL of the trigger function 436 re-bodies, and
+/// the role CHECK it re-states.
 async fn what_436_changes(pool: &PgPool) -> (String, String, Option<String>, String) {
     sqlx::query_as(
         "SELECT pg_get_functiondef(p.oid), p.proowner::regrole::text, p.proacl::text, \
@@ -1248,15 +1406,16 @@ async fn added_by_436(pool: &PgPool) -> (bool, bool, bool) {
 
 /// `docs/runbooks/436-undo.sql`, applied twice to a database that went
 /// pre-436 -> 436, restores 389's definition of the claims binding trigger
-/// function byte for byte with its owner and ACL, and 208's role CHECK, and
-/// drops what 436 added; at 436 the function is maintenance-owned and
-/// carries the 436 delta.
+/// function and 398's of the deferral definer byte for byte with their owners
+/// and ACLs, and 208's role CHECK, and drops what 436 added; at 436 both
+/// functions are maintenance-owned and carry the 436 delta.
 #[sqlx::test(migrations = false)]
 async fn the_436_rollback_restores_389(pool: PgPool) {
     migrate(&pool, &up_to_below(436))
         .await
         .expect("migrate below 436");
     let before = what_436_changes(&pool).await;
+    let deferral_before = the_deferral_definer(&pool).await;
     assert_eq!(added_by_436(&pool).await, (false, false, false));
     migrate(&pool, &up_to_below(437))
         .await
@@ -1270,6 +1429,16 @@ async fn the_436_rollback_restores_389(pool: PgPool) {
     assert!(at_436.3.contains("mcp-server"), "436 widened the CHECK");
     assert_eq!(at_436.1, "epigraph_maintenance", "maintenance-owned");
     assert_eq!(at_436.2, before.2, "436 keeps the function's ACL");
+    let deferral = the_deferral_definer(&pool).await;
+    assert!(deferral
+        .0
+        .contains("436 (ownership P5): THE RECORDED CALLER"));
+    assert!(
+        !deferral_before.0.contains("436"),
+        "CALIBRATION: 398's body"
+    );
+    assert_eq!(deferral.1, "epigraph_maintenance", "maintenance-owned");
+    assert_eq!(deferral.2, deferral_before.2, "436 keeps the definer's ACL");
     assert_eq!(added_by_436(&pool).await, (true, true, true));
 
     let undo = std::fs::read_to_string(
@@ -1286,6 +1455,11 @@ async fn the_436_rollback_restores_389(pool: PgPool) {
         what_436_changes(&pool).await,
         before,
         "the function and CHECK are not their pre-436 selves after the undo"
+    );
+    assert_eq!(
+        the_deferral_definer(&pool).await,
+        deferral_before,
+        "the deferral definer is not its pre-436 self after the undo"
     );
     assert_eq!(
         added_by_436(&pool).await,
@@ -1343,6 +1517,43 @@ async fn migration_436_refuses_to_apply_over_another_body(pool: PgPool) {
     migrate(&pool, &up_to_below(437))
         .await
         .expect("POSITIVE CONTROL: over 389's body, 436 applies");
+}
+
+/// 436 re-states 398's deferral definer whole, so it refuses to apply over any
+/// other body and changes nothing. POSITIVE CONTROL: restored to 398's exact
+/// body, 436 applies (so the md5 it pins is 398's).
+#[sqlx::test(migrations = false)]
+async fn migration_436_refuses_to_apply_over_another_deferral_definer(pool: PgPool) {
+    migrate(&pool, &up_to_below(436))
+        .await
+        .expect("migrate below 436");
+    let original = the_deferral_definer(&pool).await.0;
+    let altered = original.replacen(
+        "\nBEGIN\n",
+        "\nBEGIN\n    -- a later migration's delta\n",
+        1,
+    );
+    assert_ne!(altered, original, "CALIBRATION: the body was altered");
+    sqlx::raw_sql(&altered)
+        .execute(&pool)
+        .await
+        .expect("re-body");
+    let err = migrate(&pool, &up_to_below(437))
+        .await
+        .expect_err("436 over another deferral definer");
+    assert!(
+        err.contains("epigraph_record_cascade_deferral is not the body 436"),
+        "the refusal names the function: {err}"
+    );
+    assert_eq!(added_by_436(&pool).await, (false, false, false));
+
+    sqlx::raw_sql(&original)
+        .execute(&pool)
+        .await
+        .expect("restore 398's body");
+    migrate(&pool, &up_to_below(437))
+        .await
+        .expect("POSITIVE CONTROL: over 398's body, 436 applies");
 }
 
 /// 436 re-states 208's role CHECK whole, so it refuses to apply over any other
@@ -1485,9 +1696,10 @@ fn every_436_object_is_registered() {
         definers,
         [
             "epigraph_claims_require_operator_binding",
-            "epigraph_record_admin_borrow"
+            "epigraph_record_admin_borrow",
+            "epigraph_record_cascade_deferral"
         ],
-        "CALIBRATION: the scan finds 436's two definers"
+        "CALIBRATION: the scan finds 436's three definers"
     );
     assert!(
         backfill.contains("(\"epigraph_record_admin_borrow\", 436)"),
@@ -1496,6 +1708,10 @@ fn every_436_object_is_registered() {
     assert!(
         backfill.contains("(\"epigraph_claims_require_operator_binding\", "),
         "the claims trigger function stays registered in tenancy_backfill.rs"
+    );
+    assert!(
+        backfill.contains("(\"epigraph_record_cascade_deferral\", "),
+        "the deferral definer stays registered in tenancy_backfill.rs"
     );
     assert!(
         undo.contains(

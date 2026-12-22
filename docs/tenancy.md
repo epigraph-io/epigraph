@@ -2390,7 +2390,8 @@ The replay acts on `security_events` rows, so 117 makes those rows the
 server's: a non-privileged session cannot write any `cascade.*` row itself (a
 RESTRICTIVE INSERT policy), and a request path records its deferral through the
 definer `epigraph_record_cascade_deferral`, which attributes the row to the
-session principal and admits it only for an act that session made (write
+session principal (or, on a recorded `claims:admin` borrow, to its recorded
+caller: migration 436) and admits it only for an act that session made (write
 authority over the retired claim and its successor for a supersede; over the
 duplicate, onto a canonical that is public or written by the session, for a
 dedup; over every source for a consolidation; an existing candidate for a

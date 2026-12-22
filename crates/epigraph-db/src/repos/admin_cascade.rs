@@ -87,8 +87,10 @@ pub const EVENT_RETIRED: &str = "cascade.retired";
 /// Record a deferred cascade on the CALLER's session, through 117's
 /// `epigraph_record_cascade_deferral` definer, and return the row's id.
 ///
-/// The definer builds the row itself: `agent_id` is the session principal
-/// (a different `agent_id` is refused, CX02), `created_at` is the time of the
+/// The definer builds the row itself: `agent_id` is the session principal, or
+/// for a supersede, dedup or retraction the caller of the `claims:admin` borrow
+/// recorded for that subject on this transaction (migration 436); any other
+/// `agent_id` is refused, CX02. `created_at` is the time of the
 /// write, and the act must be one the session made -- the subject (and, for a
 /// supersede, its successor; for a consolidation, every source) written by the
 /// session, a dedup's canonical public or written by it (CX03). Call it inside

@@ -7217,8 +7217,13 @@ the commit that closes it. No block is open.
   (ROL01), and is relieved only of the membership test of the caller's writer scope (OPL02); and 185's inherited-successor relief is
   REMOVED (a writer that is not the author always meets `epigraph_require_attributable`; a
   privileged session's custodial revision is unchanged). 389's `epigraph.borrow_actor_id`
-  setting stays (a later change replaces it). GUARD: runs only over 389's body (md5 of
-  `prosrc` 9c575e0cd939487c9d866b234c962868) and 208's CHECK, and fails 55000 otherwise.
+  setting stays (a later change replaces it). (e) 398's `epigraph_record_cascade_deferral`
+  re-stated: a non-privileged supersede, dedup or retraction deferral may name the caller of a
+  borrow recorded for its own subject, on its own transaction, under its own session principal,
+  as well as the session principal; anyone else is still CX02, so the deferred cascade and its
+  replay name the calling admin and not the lending server agent. GUARD: runs only over 389's
+  body (md5 of `prosrc` 9c575e0cd939487c9d866b234c962868), 398's deferral definer (md5
+  7199c3168a4bcd884ac9edaeecb3fc82) and 208's CHECK, and fails 55000 otherwise.
   Pinned by `epigraph-db/tests/admin_borrow_recorded_arm.rs` (the cross-human recorded borrow
   lands with one audit row; a setting-only borrow, a record of another claim or of an earlier
   transaction, and a record of another caller are refused OPL02; an unbound admin OPL01; the
@@ -7227,8 +7232,8 @@ the commit that closes it. No block is open.
   refusals on the application role AND the superuser harness; the md5 precondition and the
   undo). The binary records every borrow in `begin_claim_act`
   (`crates/epigraph-mcp/src/tools/supersede.rs`). Undo: `docs/runbooks/436-undo.sql` (roll
-  the binary back FIRST; restores 389's body, drops the recorder, the table and the policy, and
-  narrows the CHECK only while no 'mcp-server' row exists; run it before `389-undo.sql`). **Deploy order:** (1) the ownership
+  the binary back FIRST; restores 389's and 398's bodies, drops the recorder, the table and the policy, and
+  narrows the CHECK only while no 'mcp-server' row exists; run it before `398-undo.sql` and `389-undo.sql`). **Deploy order:** (1) the ownership
   P3 binary is live; (2) measure the inherited-shape successors a non-author wrote in the last
   30 days (must be 0); (3) migrate; (4) an OPERATOR registers the HTTP MCP server's own agent
   on the maintenance DSN: `epigraph-operator register-system-agent --role mcp-server --agent

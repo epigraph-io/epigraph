@@ -95,19 +95,33 @@
 --     (still the transport for an unrecorded borrow and for 398's retirement
 --     record; a later change replaces it with the record).
 --
+-- 2e. THE DEFERRAL DEFINER (re-states 398's
+--     `epigraph_record_cascade_deferral(...)`; one delta, marked `436`). It
+--     attributed a non-privileged deferral to the session principal and
+--     refused any other name (CX02), so on a borrow the deferred cascade, and
+--     the applied row its replay writes, named the lending server agent. A
+--     supersede, dedup or retraction deferral may now also name the CALLER of
+--     a borrow recorded for its own subject, on its own transaction, under
+--     its own session principal. Everyone else is still CX02: a record of
+--     another claim, another caller or an earlier transaction, and the
+--     setting alone. A consolidation (its subject is the merged claim, never
+--     a borrowed one), a match retirement and an edge retraction have no
+--     borrow and are unchanged.
+--
 -- ===================================================================
 -- 3. PRECONDITIONS, MECHANICS AND UNDO
 -- ===================================================================
 --
 -- Refuses (55000, nothing changed) unless the trigger function carries 389's
--- body (md5 of `prosrc` 9c575e0cd939487c9d866b234c962868) and the role CHECK
--- is 208's (`role IN ('workflow-ingest', 'legacy-ingest')`). A later
--- migration that re-bodies the trigger starts from this body. Owners
--- re-asserted below; the trigger function stays registered at 122 in
--- `tenancy_backfill.rs`.
+-- body (md5 of `prosrc` 9c575e0cd939487c9d866b234c962868), the deferral
+-- definer carries 398's (md5 7199c3168a4bcd884ac9edaeecb3fc82) and the role
+-- CHECK is 208's (`role IN ('workflow-ingest', 'legacy-ingest')`). A later
+-- migration that re-bodies either function starts from the body here. Owners
+-- re-asserted below; the trigger function stays registered at 122 and the
+-- deferral definer at 117 in `tenancy_backfill.rs`.
 --
--- `docs/runbooks/436-undo.sql` restores 389's body, drops the recorder and
--- the table, and narrows the CHECK back only while no 'mcp-server' row exists
+-- `docs/runbooks/436-undo.sql` restores 389's and 398's bodies, drops the
+-- recorder and the table, and narrows the CHECK back only while no 'mcp-server' row exists
 -- (a registration is immutable). Roll the binary back FIRST: a binary that
 -- records a borrow is refused on every borrow once the recorder is gone.
 --
@@ -152,6 +166,18 @@ BEGIN
             USING ERRCODE = '55000',
                   HINT = 'Apply a reconciling migration that re-states the trigger body with '
                          'every delta instead of this one.';
+    END IF;
+    SELECT md5(p.prosrc) INTO v_found FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure(
+         'public.epigraph_record_cascade_deferral(text, uuid, uuid, uuid, uuid[], jsonb, text)');
+    IF v_found IS DISTINCT FROM '7199c3168a4bcd884ac9edaeecb3fc82' THEN
+        RAISE EXCEPTION '436: public.epigraph_record_cascade_deferral is not the body 436 '
+                        're-states (398''s, md5 7199c3168a4bcd884ac9edaeecb3fc82); found md5 %. '
+                        'Another migration re-bodied it, or 398 is not applied; nothing was '
+                        'changed', COALESCE(v_found, '(absent)')
+            USING ERRCODE = '55000',
+                  HINT = 'Apply a reconciling migration that re-states the deferral definer '
+                         'with every delta instead of this one.';
     END IF;
     SELECT pg_catalog.pg_get_constraintdef(c.oid) INTO v_found
       FROM pg_catalog.pg_constraint c
@@ -581,6 +607,179 @@ END $$;
 
 REVOKE EXECUTE ON FUNCTION public.epigraph_claims_require_operator_binding() FROM PUBLIC;
 
+-- -------------------------------------------------------------------
+-- 2e. The deferral definer: 398's body; delta: the `436` arm.
+-- -------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.epigraph_record_cascade_deferral(p_cause text, p_agent_id uuid, p_subject uuid, p_object uuid, p_sources uuid[], p_oauth jsonb, p_reason text)
+ RETURNS uuid
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+AS $$
+DECLARE
+    -- session_user, not current_user: inside this frame current_user is the
+    -- owner (epigraph_maintenance).
+    v_priv boolean := public.epigraph_bypass()
+        OR COALESCE((SELECT r.rolsuper OR r.rolbypassrls FROM pg_catalog.pg_roles r
+                      WHERE r.rolname = session_user), false);
+    v_principal uuid := public.epigraph_principal_id();
+    v_sources uuid[] := COALESCE(p_sources, ARRAY[]::uuid[]);
+    v_agent uuid;
+    v_ok boolean;
+    v_oauth jsonb;
+    v_status text;
+    v_trigger jsonb;
+    v_id uuid := gen_random_uuid();
+BEGIN
+    IF p_cause IS NULL OR p_cause NOT IN ('supersede', 'dedup', 'consolidate', 'match_retire',
+                                          'edge_retract', 'retraction') THEN
+        RAISE EXCEPTION 'CX01: unknown cascade cause %; no deferral was recorded', p_cause
+            USING ERRCODE = '22023';
+    END IF;
+    IF p_subject IS NULL
+       OR (p_cause IN ('supersede', 'dedup', 'retraction')) <> (p_object IS NOT NULL)
+       OR (p_cause = 'edge_retract'
+           AND (p_object IS NOT NULL OR cardinality(v_sources) > 0))
+       OR (p_cause <> 'edge_retract'
+           AND (p_cause = 'consolidate') <> (cardinality(v_sources) > 0)) THEN
+        RAISE EXCEPTION 'CX01: a % deferral names a subject%; no deferral was recorded', p_cause,
+            CASE p_cause WHEN 'supersede' THEN ' and an object, and no sources'
+                         WHEN 'dedup' THEN ' and an object, and no sources'
+                         WHEN 'retraction' THEN ' and an object, and no sources'
+                         WHEN 'consolidate' THEN ' and its sources, and no object'
+                         WHEN 'edge_retract' THEN
+                             ', and no object or sources (the database derives them)'
+                         ELSE ', and no object or sources' END
+            USING ERRCODE = '22023';
+    END IF;
+
+    IF v_priv THEN
+        v_agent := COALESCE(p_agent_id, v_principal);
+    ELSIF v_principal IS NOT NULL AND p_cause IN ('supersede', 'dedup', 'retraction')
+          AND EXISTS (SELECT 1 FROM public.admin_borrow_acts b
+                       WHERE b.txid = pg_catalog.txid_current()
+                         AND b.claim = p_subject
+                         AND b.caller = p_agent_id
+                         AND b.server_agent = v_principal) THEN
+        -- 436 (ownership P5): THE RECORDED CALLER. On a `claims:admin` borrow
+        -- the session principal is the MCP server's agent, which lends its
+        -- stamp; the act is the calling admin's. The record of THIS
+        -- transaction, this subject and this principal names that admin, so
+        -- the deferral may too. The self-settable `epigraph.borrow_actor_id`
+        -- is never read here: without the record, naming anyone but the
+        -- session principal is CX02, as before.
+        v_agent := p_agent_id;
+    ELSIF v_principal IS NULL OR p_agent_id IS DISTINCT FROM v_principal THEN
+        RAISE EXCEPTION 'CX02: a deferral is attributed to the session principal, and this '
+            'session''s principal (%) is not the one named (%); no deferral was recorded',
+            v_principal, p_agent_id
+            USING ERRCODE = '42501';
+    ELSE
+        v_agent := v_principal;
+    END IF;
+
+    IF p_cause = 'supersede' THEN
+        v_ok := EXISTS (SELECT 1 FROM public.claims o JOIN public.claims n ON n.id = p_object
+                         WHERE o.id = p_subject AND NOT COALESCE(o.is_current, true)
+                           AND n.supersedes = o.id)
+            AND (v_priv OR (public.epigraph_session_writes_node(p_subject, 'claim')
+                            AND public.epigraph_session_writes_node(p_object, 'claim')));
+    ELSIF p_cause = 'dedup' THEN
+        v_ok := EXISTS (SELECT 1 FROM public.claims d
+                         WHERE d.id = p_subject AND d.supersedes = p_object
+                           AND NOT COALESCE(d.is_current, true))
+            AND (v_priv OR (public.epigraph_session_writes_node(p_subject, 'claim')
+                            AND EXISTS (SELECT 1 FROM public.claims k
+                                         WHERE k.id = p_object
+                                           AND (k.visibility::text = 'public'
+                                                OR public.epigraph_session_writes_node(k.id, 'claim')))));
+    ELSIF p_cause = 'consolidate' THEN
+        v_ok := (SELECT count(DISTINCT s) FROM unnest(v_sources) s) = cardinality(v_sources)
+            AND (SELECT count(*) FROM public.claims s
+                  WHERE s.id = ANY (v_sources) AND s.supersedes = p_subject
+                    AND NOT COALESCE(s.is_current, true)) = cardinality(v_sources)
+            AND (v_priv OR NOT EXISTS (
+                    SELECT 1 FROM unnest(v_sources) s
+                     WHERE NOT public.epigraph_session_writes_node(s, 'claim')));
+    ELSIF p_cause = 'edge_retract' THEN
+        -- The edge is out of force (a retract, or a row the act closed before
+        -- deleting it: `withdraw_edge_bbas_conn` sets `valid_to = now()` first),
+        -- so no deferral names an edge in force.
+        v_ok := EXISTS (SELECT 1 FROM public.edges e
+                         WHERE e.id = p_subject
+                           AND e.valid_to <= now()
+                           AND (v_priv
+                                OR e.owner_group_id = ANY (public.epigraph_writable_groups())
+                                OR e.co_owner_group_id = ANY (public.epigraph_writable_groups())))
+            -- 267: the edge carries a BBA keyed on its slot (any writer's,
+            -- retracted or live; this frame reads past row security).
+            AND EXISTS (SELECT 1 FROM public.mass_functions m
+                         WHERE m.slot_kind = 'edge' AND m.slot_id = p_subject);
+        -- The sources are STATE, never the caller's word: the claims of the
+        -- session's OWN BBA rows keyed on the edge (the rows the act deletes
+        -- right after this call). A caller naming another writer's claims
+        -- would otherwise make the privileged replay rewrite or clear their
+        -- belief caches.
+        IF COALESCE(v_ok, false) THEN
+            v_sources := ARRAY(SELECT DISTINCT m.claim_id FROM public.mass_functions m
+                                WHERE m.slot_kind = 'edge' AND m.slot_id = p_subject
+                                  AND m.owner_group_id
+                                      = ANY (public.epigraph_writable_groups())
+                                ORDER BY m.claim_id);
+        END IF;
+    ELSIF p_cause = 'retraction' THEN
+        -- 398: the TYPED RECORD, never the `retracted_by` edge (any writer of
+        -- the claim may write an edge): the subject is retired as a
+        -- retraction pointing at the object, and the session writes it.
+        v_ok := EXISTS (SELECT 1 FROM public.claims r
+                         WHERE r.id = p_subject AND NOT COALESCE(r.is_current, true)
+                           AND r.retired_kind = 'retraction'
+                           AND r.retired_into = p_object)
+            AND (v_priv OR public.epigraph_session_writes_node(p_subject, 'claim'));
+    ELSE
+        SELECT mc.status INTO v_status FROM public.match_candidates mc WHERE mc.id = p_subject;
+        v_ok := v_status IS NOT NULL;
+    END IF;
+    IF NOT COALESCE(v_ok, false) THEN
+        RAISE EXCEPTION 'CX03: the % act on % is not recorded as one this session made; a '
+            'deferral names only a committed act of its own session; no deferral was recorded',
+            p_cause, p_subject
+            USING ERRCODE = '42501';
+    END IF;
+
+    IF p_oauth IS NULL OR jsonb_typeof(p_oauth) = 'null' THEN
+        v_oauth := 'null'::jsonb;
+    ELSIF jsonb_typeof(p_oauth) <> 'object'
+          OR EXISTS (SELECT 1 FROM jsonb_object_keys(p_oauth) k
+                      WHERE k NOT IN ('client_id', 'owner_id', 'agent_id')) THEN
+        RAISE EXCEPTION 'CX01: the OAuth principal must be an object of client_id, owner_id and '
+            'agent_id; no deferral was recorded'
+            USING ERRCODE = '22023';
+    ELSE
+        v_oauth := jsonb_build_object('client_id', (p_oauth->>'client_id')::uuid,
+                                      'owner_id',  (p_oauth->>'owner_id')::uuid,
+                                      'agent_id',  (p_oauth->>'agent_id')::uuid);
+    END IF;
+
+    v_trigger := jsonb_build_object('agent_id', v_agent, 'oauth', v_oauth,
+                                    'subject_id', p_subject, 'object_id', p_object);
+    IF p_cause = 'consolidate'
+       OR (p_cause = 'edge_retract' AND cardinality(v_sources) > 0) THEN
+        v_trigger := v_trigger || jsonb_build_object('sources', to_jsonb(v_sources));
+    ELSIF p_cause = 'match_retire' THEN
+        v_trigger := v_trigger || jsonb_build_object('candidate_status', v_status);
+    END IF;
+    INSERT INTO public.security_events (id, event_type, agent_id, success, details)
+    VALUES (v_id, 'cascade.deferred', v_agent, false,
+            jsonb_build_object('cause', p_cause, 'trigger', v_trigger, 'migration', 117,
+                               'reason', p_reason, 'session_user', session_user::text,
+                               'recorded_by', 'epigraph_record_cascade_deferral'));
+    RETURN v_id;
+END $$;
+
+REVOKE EXECUTE ON FUNCTION public.epigraph_record_cascade_deferral(
+    text, uuid, uuid, uuid, uuid[], jsonb, text) FROM PUBLIC;
+
 -- ===================================================================
 -- OWNERSHIP AND GRANTS, guarded as every such block since 060 is. 077's
 -- default privileges hand the application role DML on a new table: taken
@@ -592,7 +791,10 @@ DO $$ BEGIN
                 'OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_claims_require_operator_binding() '
                 'OWNER TO epigraph_maintenance';
-        -- The recorder and the claims trigger run as this role.
+        EXECUTE 'ALTER FUNCTION public.epigraph_record_cascade_deferral('
+                'text, uuid, uuid, uuid, uuid[], jsonb, text) OWNER TO epigraph_maintenance';
+        -- The recorder, the claims trigger and the deferral definer run as
+        -- this role.
         EXECUTE 'GRANT SELECT, INSERT ON public.admin_borrow_acts TO epigraph_maintenance';
     ELSE
         RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 436 recorder is '
