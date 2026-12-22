@@ -283,11 +283,14 @@ async fn sources_degrade_without_the_route_or_on_a_timed_out_page() {
 async fn the_view_routes_require_sign_in() {
     let app = spawn().await;
     let timeline = format!("/explorer/bff/atlas/timeline?theme_id={T}");
+    let lanes = format!("/explorer/bff/atlas/timeline/sources?ids={C1}");
     for uri in [
         "/explorer/bff/atlas/sources",
         "/bff/atlas/sources",
         timeline.as_str(),
         &timeline["/explorer".len()..],
+        lanes.as_str(),
+        &lanes["/explorer".len()..],
     ] {
         let res = app.get(uri).await;
         assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{uri}");
@@ -502,4 +505,177 @@ async fn timeline_never_draws_an_unfiltered_page_as_the_theme() {
         .as_str()
         .unwrap()
         .contains("no longer valid"));
+}
+
+// ---- /bff/atlas/timeline/sources --------------------------------------------------
+
+const LANES: &str = "/explorer/bff/atlas/timeline/sources";
+const HUMAN: &str = "1b9a5a4e-5f43-4c4b-9a52-3f0d1e2c7a12";
+
+async fn mount_claim(app: &TestApp, id: &str, res: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(format!("{CLAIMS}/{id}")))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(res)
+        .mount(&app.upstream)
+        .await;
+}
+
+fn claim_with(id: &str, authored_by: Value) -> ResponseTemplate {
+    let mut c = page_claim(id, "secret text", json!(0.5), "2026-01-01T00:00:00Z");
+    c["authored_by"] = authored_by;
+    ok(c)
+}
+
+fn paper_ref(id: &str, doi: &str, title: &str) -> Value {
+    json!({"paper": {"id": id, "doi": doi, "title": title}, "authors": [], "pending_authors": [],
+           "added_authors": [], "authors_truncated": false})
+}
+
+#[tokio::test]
+async fn lane_sources_name_the_creating_document_then_the_person_then_the_agent() {
+    let app = spawn().await;
+    let agent = json!({"id": AGENT, "display_name": "ingest  bot"});
+    mount_claim(
+        &app,
+        C1,
+        claim_with(
+            C1,
+            json!({"source": "literature", "paper": paper_ref(PAPER, "10.1234/abc", "A\n paper"),
+                   "ingested_by": {"agent": agent, "human": null, "prompt_snapshot": null}}),
+        ),
+    )
+    .await;
+    // A document that only repeats the claim is not its source.
+    mount_claim(
+        &app,
+        C2,
+        claim_with(
+            C2,
+            json!({"source": "agent", "agent": agent, "human": {"id": HUMAN, "display_name": "Hal"},
+                   "corroborated_by": [paper_ref(PAPER, "10.1234/abc", "A paper")]}),
+        ),
+    )
+    .await;
+    mount_claim(
+        &app,
+        C3,
+        claim_with(
+            C3,
+            json!({"source": "agent", "agent": agent, "human": null}),
+        ),
+    )
+    .await;
+    mount_claim(
+        &app,
+        OFF,
+        ResponseTemplate::new(404)
+            .set_body_json(json!({"error": "NotFound", "message": "Claim not found"})),
+    )
+    .await;
+    let sid = app.sign_in("tok");
+
+    // The unreadable claim comes first: it must not stop the others.
+    let res = app
+        .get_as(&format!("{LANES}?ids={OFF},{C1},{C2},{C3},{C1}"), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_private(&res, "lane sources");
+    let v = res.json();
+    assert_no_belief_keys(&v);
+    assert!(!res.body.contains("secret text"), "no claim text is sent");
+    assert_eq!(
+        v["claims"],
+        json!([
+            {"id": C1, "source": format!("paper:{PAPER}")},
+            {"id": C2, "source": format!("person:{HUMAN}")},
+            {"id": C3, "source": format!("agent:{AGENT}")}
+        ])
+    );
+    assert_eq!(v["unavailable"], json!([OFF]));
+    assert_eq!(
+        v["sources"],
+        json!([
+            {"key": format!("agent:{AGENT}"), "kind": "agent", "id": AGENT, "name": "ingest bot",
+             "doi": null, "doi_href": null, "href": format!("/explorer/agent/{AGENT}")},
+            {"key": format!("paper:{PAPER}"), "kind": "paper", "id": PAPER, "name": "A paper",
+             "doi": "10.1234/abc", "doi_href": "https://doi.org/10.1234/abc", "href": null},
+            {"key": format!("person:{HUMAN}"), "kind": "person", "id": HUMAN, "name": "Hal",
+             "doi": null, "doi_href": null, "href": format!("/explorer/agent/{HUMAN}")}
+        ])
+    );
+    assert_eq!(
+        requests(&app, &format!("{CLAIMS}/{C1}")).await.len(),
+        1,
+        "an id asked twice is read once"
+    );
+}
+
+#[tokio::test]
+async fn lane_sources_stop_at_the_first_overload_and_never_guess() {
+    let ids: Vec<String> = (1..=9u128)
+        .map(|n| uuid::Uuid::from_u128(n).to_string())
+        .collect();
+    let app = spawn().await;
+    for (i, id) in ids.iter().enumerate() {
+        let res = match i {
+            // No block, and a source this build does not know.
+            0 => ok(page_claim(id, "x", json!(0.5), "2026-01-01T00:00:00Z")),
+            1 => claim_with(id, json!({"source": "oracle"})),
+            4 => ResponseTemplate::new(429)
+                .set_body_json(json!({"error": "RateLimited", "message": "slow down"})),
+            _ => claim_with(
+                id,
+                json!({"source": "agent", "agent": {"id": AGENT, "display_name": "A"}}),
+            ),
+        };
+        mount_claim(&app, id, res).await;
+    }
+    let sid = app.sign_in("tok");
+    let v = app
+        .get_as(&format!("{LANES}?ids={}", ids.join(",")), &sid)
+        .await
+        .json();
+    let got: Vec<&str> = v["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(got, [&ids[2], &ids[3], &ids[5]]);
+    assert_eq!(
+        v["unavailable"],
+        json!([ids[0], ids[1], ids[4], ids[6], ids[7], ids[8]])
+    );
+    for late in &ids[6..] {
+        assert!(
+            requests(&app, &format!("{CLAIMS}/{late}")).await.is_empty(),
+            "no read starts after the API said to slow down"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lane_sources_take_one_to_twenty_five_ids() {
+    let app = spawn().await;
+    let sid = app.sign_in("tok");
+    let many: Vec<String> = (1..=26u128)
+        .map(|n| uuid::Uuid::from_u128(n).to_string())
+        .collect();
+    for q in [
+        String::new(),
+        "ids=".to_string(),
+        "ids=nope".to_string(),
+        format!("ids={C1},"),
+        format!("ids={}", many.join(",")),
+    ] {
+        let res = app.get_as(&format!("{LANES}?{q}"), &sid).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{q}: {}", res.body);
+    }
+    assert!(app.upstream.received_requests().await.unwrap().is_empty());
+    let res = app
+        .get_as(&format!("{LANES}?ids={}", many[..25].join(",")), &sid)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.json()["unavailable"].as_array().unwrap().len(), 25);
 }

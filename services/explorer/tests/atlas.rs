@@ -457,6 +457,7 @@ async fn atlas_page_signed_in_is_a_shell_without_inline_script_or_style() {
     assert!(body.contains(r#"data-themes-url="/explorer/bff/themes""#));
     assert!(body.contains(r#"data-sources-url="/explorer/bff/atlas/sources""#));
     assert!(body.contains(r#"data-timeline-url="/explorer/bff/atlas/timeline""#));
+    assert!(body.contains(r#"data-timeline-sources-url="/explorer/bff/atlas/timeline/sources""#));
     // The view rules load before atlas.js reads them, content-hashed.
     let views = body
         .find("src=\"/explorer/static/atlas_views.js?v=")
@@ -584,6 +585,7 @@ async fn every_atlas_route_is_built_at_both_mounts() {
             format!("/bff/atlas/resolve/c-{}", simple(C1)),
             format!("/bff/atlas/sources?theme_id={T}"),
             format!("/bff/atlas/timeline?theme_id={T}"),
+            format!("/bff/atlas/timeline/sources?ids={C1}"),
         ] {
             let uri = format!("{base}{route}");
             let res = app.get_as(&uri, &sid).await;
@@ -619,6 +621,7 @@ async fn atlas_bff_routes_require_sign_in() {
         format!("/explorer/bff/atlas/resolve/c-{}", simple(C1)),
         format!("/explorer/bff/atlas/sources?theme_id={T}"),
         format!("/explorer/bff/atlas/timeline?theme_id={T}"),
+        format!("/explorer/bff/atlas/timeline/sources?ids={C1}"),
     ] {
         let res = app.get(&uri).await;
         assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{uri}");
