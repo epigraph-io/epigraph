@@ -63,6 +63,42 @@ impl Hash for Strength {
     }
 }
 
+impl PartialOrd for Strength {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.0.partial_cmp(&other.0)
+    }
+}
+
+/// `Strength` is a lattice ordered by its value, with `join` = max and
+/// `meet` = min. `transitive_support` uses it as a lattice value so that a
+/// pair of claims reachable by many support chains keeps ONE tuple carrying
+/// the strongest chain, instead of one tuple per distinct path. Without this,
+/// a dense graph (k stacked diamonds has 2^k paths between its endpoints, each
+/// a distinct strength product) makes `transitive_support` grow exponentially,
+/// which a small request could use to exhaust CPU and memory. The strongest
+/// chain is also what the result DTO already reports, so collapsing to the
+/// join changes no reported value. Sound because our strengths are a bounded
+/// `[0.0, 1.0]` with no NaN (see the `PartialEq` note above).
+impl ascent::Lattice for Strength {
+    fn meet_mut(&mut self, other: Self) -> bool {
+        if other.0 < self.0 {
+            self.0 = other.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn join_mut(&mut self, other: Self) -> bool {
+        if other.0 > self.0 {
+            self.0 = other.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Ascent Datalog program
 // ---------------------------------------------------------------------------
@@ -149,12 +185,15 @@ mod datalog {
         //    Each hop multiplies strengths; chains below 0.1 are pruned.
         //    Self-loops (a == c) are excluded.
 
-        relation transitive_support(Uuid, Uuid, Strength);
+        // A LATTICE keyed on (source, target): the strength column is a
+        // max-lattice, so each pair keeps one tuple with the strongest chain
+        // rather than one per path. See the `Lattice for Strength` note.
+        lattice transitive_support(Uuid, Uuid, Strength);
         transitive_support(a, b, s) <--
             supports(a, b, s), if a != b;
         transitive_support(a, c, Strength(s.0 * t.0)) <--
             supports(a, b, s),
-            transitive_support(b, c, t),
+            transitive_support(b, c, ?t),
             if s.0 * t.0 > 0.1 && a != c;
 
         // == Contradiction detection ==========================================
@@ -186,7 +225,7 @@ mod datalog {
         relation indirect_challenge(Uuid, Uuid);
         indirect_challenge(challenger, target) <--
             challenges(challenger, mid, _),
-            transitive_support(mid, target, s),
+            transitive_support(mid, target, ?s),
             if s.0 > 0.2;
 
         // == Corroboration chains =============================================
@@ -632,11 +671,20 @@ mod tests {
             .filter(|ts| ts.source == id(1) && ts.target == id(4))
             .collect();
 
-        assert_eq!(to_4.len(), 2, "Expected two transitive paths from 1 to 4");
-
-        let strengths: HashSet<u64> = to_4.iter().map(|ts| ts.chain_strength.to_bits()).collect();
-        assert!(strengths.contains(&(0.9_f64 * 0.7).to_bits()));
-        assert!(strengths.contains(&(0.8_f64 * 0.6).to_bits()));
+        // `transitive_support` is a max-lattice keyed on (source, target), so
+        // the two paths 1->2->4 (0.9*0.7 = 0.63) and 1->3->4 (0.8*0.6 = 0.48)
+        // collapse to ONE tuple carrying the strongest chain. Keeping one tuple
+        // per path is what let a dense graph grow this relation exponentially.
+        assert_eq!(
+            to_4.len(),
+            1,
+            "The two paths from 1 to 4 must collapse to one strongest-chain tuple"
+        );
+        assert_eq!(
+            to_4[0].chain_strength.to_bits(),
+            (0.9_f64 * 0.7).to_bits(),
+            "The retained chain strength must be the maximum over all paths"
+        );
     }
 
     // 4. Elaboration chain
