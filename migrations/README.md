@@ -7213,7 +7213,8 @@ the commit that closes it. No block is open.
   (d) 389's `epigraph_claims_require_operator_binding()` re-stated: a record for
   (txid_current(), NEW.supersedes) whose server agent is the session principal makes its
   caller the writer, and a successor credited to that caller keeps the bound-author check
-  (OPL01) and skips the caller's writer scope (OPL02); and 185's inherited-successor relief is
+  (OPL01), the caller's declared claim_write scope (AGS01) and, armed, its role-holder rule
+  (ROL01), and is relieved only of the membership test of the caller's writer scope (OPL02); and 185's inherited-successor relief is
   REMOVED (a writer that is not the author always meets `epigraph_require_attributable`; a
   privileged session's custodial revision is unchanged). 389's `epigraph.borrow_actor_id`
   setting stays (a later change replaces it). GUARD: runs only over 389's body (md5 of

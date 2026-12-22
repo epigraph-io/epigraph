@@ -591,6 +591,204 @@ async fn a_record_admits_only_its_own_act(pool: PgPool) {
     assert_eq!(author_of(&pool, new).await, w.b);
 }
 
+/// Arm 370's agent-scope switch (the superuser moves it, as
+/// `agent_scope_write_doors.rs` does).
+async fn arm_agent_scopes(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE public.agent_scope_arming \
+            SET armed = true, changed_at = now(), changed_by = session_user, \
+                reason = 'admin borrow recorded arm test'",
+    )
+    .execute(pool)
+    .await
+    .expect("the superuser arms agent scopes");
+}
+
+/// A declared scope of `agent` in `group`, granted by the maintenance verb.
+async fn grant_scope(pool: &PgPool, agent: Uuid, group: Uuid, class: &str) {
+    let class = class.to_string();
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        let _: Uuid = sqlx::query_scalar(
+            "SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'test', NULL, NULL, NULL)",
+        )
+        .bind(agent)
+        .bind(group)
+        .bind(&class)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("grant a scope");
+        (conn, ())
+    })
+    .await;
+}
+
+/// A synthetic catalog role with its role node (166's fixture shape).
+async fn seed_role(pool: &PgPool, key: &str) {
+    let node = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, agent_type, role, labels) \
+         VALUES ($1, uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()), $2, 'role', \
+                 'custom', ARRAY['role'])",
+    )
+    .bind(node)
+    .bind(key)
+    .execute(pool)
+    .await
+    .expect("role node");
+    sqlx::query(
+        "INSERT INTO platform_roles (key, elevates, reads_audit, role_node_id, description) \
+         VALUES ($1, false, false, $2, 'test role')",
+    )
+    .bind(key)
+    .bind(node)
+    .execute(pool)
+    .await
+    .expect("platform role");
+}
+
+/// Attach `agent` to `role` through the maintenance definer.
+async fn attach_to_role(pool: &PgPool, role: &str, agent: Uuid) {
+    let role = role.to_string();
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        let _: Uuid = sqlx::query_scalar(
+            "SELECT public.epigraph_attach_agent_to_role($1, $2, now() - interval '5 seconds', \
+                                                         NULL, 'test attach')",
+        )
+        .bind(&role)
+        .bind(agent)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("the maintenance role attaches");
+        (conn, ())
+    })
+    .await;
+}
+
+/// THE RECORDED ARM RELIEVES ONLY THE MEMBERSHIP TEST (OPL02), not 370's
+/// agent-scope door. With agent scopes armed and the server agent V holding
+/// every write class in G, the admin A's recorded borrow is refused `AGS01`
+/// on A (A declares no `claim_write` scope in G) and nothing is written; once
+/// an operator grants A `claim_write` in G, the same recorded borrow lands,
+/// credited to A.
+///
+/// Only the application role is measured: 370's `epigraph_require_agent_scope`
+/// returns early on `epigraph_bypass()` (a privileged session's custodial
+/// write, which takes the first branch whatever its record), a rule this
+/// migration does not touch; nothing here keys on the login.
+///
+/// Red on 436 as first built (the recorded arm skipped the whole writer
+/// scope, AGS01 included): the first borrow landed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_recorded_borrow_still_needs_the_callers_agent_scope(pool: PgPool) {
+    let w = world(&pool).await;
+    let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    arm(&pool).await;
+    arm_agent_scopes(&pool).await;
+    for class in ["claim_write", "edge_write", "label_write", "evidence_write"] {
+        grant_scope(&pool, w.v, w.g, class).await;
+    }
+
+    let r = borrowed_supersede(
+        &pool,
+        w.v,
+        w.g,
+        w.a,
+        Borrow::Recorded { client: w.a_client },
+        old,
+    )
+    .await;
+    let err = r.expect_err("a recorded borrow by an admin with no claim_write scope in G");
+    assert!(
+        err.is_agent_scope_refusal(),
+        "refused AGS01 on the admin: {err:?}"
+    );
+    assert!(
+        err.to_string().contains(&w.a.to_string()),
+        "the refusal names the admin, not the server agent: {err}"
+    );
+    assert!(is_current(&pool, old).await, "nothing retired");
+    assert_eq!(successors(&pool, old).await, 0, "no successor");
+    assert_eq!(borrow_records(&pool).await, 0, "the record rolled back");
+
+    grant_scope(&pool, w.a, w.g, "claim_write").await;
+    let new = borrowed_supersede(
+        &pool,
+        w.v,
+        w.g,
+        w.a,
+        Borrow::Recorded { client: w.a_client },
+        old,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("CONTROL: with its scope declared the admin's borrow lands: {e:?}"));
+    assert_eq!(author_of(&pool, new).await, w.a, "credited to the admin");
+}
+
+/// THE RECORDED ARM KEEPS 166's ROLE-HOLDER RULE. An admin agent A attached
+/// to a role nobody holds is refused `ROL01` on its recorded borrow, and
+/// nothing is written; once A's linked human C holds the role, the same
+/// recorded borrow lands, credited to A.
+///
+/// Only the application role is measured: 166's `epigraph_require_role_holder`
+/// returns early on `epigraph_bypass()` by design (a custodial write), a rule
+/// this migration does not touch; nothing here keys on the login.
+///
+/// Red on 436 as first built (the recorded arm skipped the whole writer
+/// scope, ROL01 included): the first borrow landed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_recorded_borrow_still_needs_a_role_holder(pool: PgPool) {
+    const ROLE: &str = "role:test-borrowing-curator";
+    let w = world(&pool).await;
+    let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    seed_role(&pool, ROLE).await;
+    attach_to_role(&pool, ROLE, w.a).await;
+    arm(&pool).await;
+
+    let r = borrowed_supersede(
+        &pool,
+        w.v,
+        w.g,
+        w.a,
+        Borrow::Recorded { client: w.a_client },
+        old,
+    )
+    .await;
+    assert!(
+        matches!(r, Err(DbError::RoleHolderRequired { .. })),
+        "a recorded borrow by an attached admin in a gap: {r:?}"
+    );
+    assert!(is_current(&pool, old).await, "nothing retired");
+    assert_eq!(successors(&pool, old).await, 0, "no successor");
+
+    let c: Uuid = sqlx::query_scalar(
+        "SELECT operator_id FROM operator_links WHERE agent_id = $1 AND NOT retired",
+    )
+    .bind(w.a)
+    .fetch_one(&pool)
+    .await
+    .expect("A's human");
+    let _: Uuid = sqlx::query_scalar(
+        "SELECT public.epigraph_grant_role($1, $2, now() - interval '5 seconds', \
+                NULL::timestamptz, NULL, 'test grant')",
+    )
+    .bind(ROLE)
+    .bind(c)
+    .fetch_one(&pool)
+    .await
+    .expect("grant the role to A's human");
+    let new = borrowed_supersede(
+        &pool,
+        w.v,
+        w.g,
+        w.a,
+        Borrow::Recorded { client: w.a_client },
+        old,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("CONTROL: with the role held the admin's borrow lands: {e:?}"));
+    assert_eq!(author_of(&pool, new).await, w.a, "credited to the admin");
+}
+
 /// The recorded arm keeps the binding: an admin bound to NO human is refused
 /// `OPL01` even on its recorded borrow, and nothing is written (the record is
 /// rolled back with it).

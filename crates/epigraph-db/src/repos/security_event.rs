@@ -221,9 +221,11 @@ impl SecurityEventRepository {
     /// and one `admin_borrow_acts` row for (this transaction, `claim`). Once
     /// the operator binding is armed, the claims trigger reads that row: a
     /// successor of `claim` written on this transaction and credited to
-    /// `caller` is bound on `caller` (`OPL01`) and not held to `caller`'s own
-    /// writer scope. Row security still holds the act to the server agent's
-    /// writable groups.
+    /// `caller` is bound on `caller` (`OPL01`), still needs `caller`'s own
+    /// declared claim_write scope (`AGS01`) and role-holder rule (`ROL01`),
+    /// and is relieved only of the membership test of `caller`'s writer
+    /// scope (`OPL02`). Row security still holds the act to the server
+    /// agent's writable groups.
     ///
     /// The one caller is the MCP server's `tools::supersede::begin_claim_act`
     /// (`crates/epigraph-mcp/tests/write_identity_ratchet.rs` pins it).

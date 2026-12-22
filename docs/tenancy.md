@@ -632,9 +632,11 @@ unless the session principal is the registered 'mcp-server' system agent
 writes a `claims.admin_borrow` audit row, and records (transaction,
 predecessor, caller). A successor of that predecessor written on that
 transaction by that server agent is credited to the recorded caller, which
-must still be bound (`OPL01`) but is not held to its own human's writer scope:
-the audited admin grant is the authority, and row security still holds the
-act to the server agent's writable groups. Nothing unrecorded is admitted, and
+must still be bound (`OPL01`), hold its own declared `claim_write` scope in
+the group (`AGS01`) and meet the role-holder rule (`ROL01`), but is not held to
+its own human's membership of the group (`OPL02`): the audited admin grant is
+that authority, and row security still holds the act to the server agent's
+writable groups. Nothing unrecorded is admitted, and
 the record is not keyed on the login. The server agent's registration is an
 operator step (`epigraph-operator register-system-agent --role mcp-server`);
 until it is made every borrow is refused `ABR02`.

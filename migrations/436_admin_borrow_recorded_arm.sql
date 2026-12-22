@@ -76,12 +76,16 @@
 --         (in place of the setting and of the stamp). When the successor is
 --         credited to that caller (ownership P3: the act credits its writer),
 --         the trigger keeps `epigraph_require_bound_author` (OPL01: the
---         credited admin must be bound to a human) and skips the caller's
---         writer-scope check (OPL02). Row security still evaluates the stamp,
---         so the borrow still needs the server agent to write the group. A
---         successor credited to anyone else meets the writer branch, bound on
---         the recorded caller, as before. A record for another claim, or from
---         another transaction, never matches.
+--         credited admin must be bound to a human), the caller's own declared
+--         claim_write scope in the group (370's AGS01) and, armed, 166's
+--         role-holder rule (ROL01); it relieves only the membership test of
+--         the caller's writer scope (OPL02), the cross-human check ruling
+--         eeef48e0 lifts for an audited borrow. Row security still evaluates
+--         the stamp, so the borrow still needs the server agent to write the
+--         group. A successor credited to anyone else meets the writer branch,
+--         bound on the recorded caller, as before. A record for another
+--         claim, from another transaction, or recorded under another session
+--         principal never matches.
 --       * THE RELIEF IS REMOVED. A non-privileged INSERT whose writer is not
 --         its author always meets `epigraph_require_attributable`, inherited
 --         shape or not (166's ROL01 relief for a RETIRED inherited author is
@@ -434,8 +438,9 @@ BEGIN
     -- principal is still the server agent that recorded it. A record for
     -- another claim or another transaction never matches. Not keyed on the
     -- login: a privileged session reads the same record the same way. The
-    -- first branch below then skips the recorded caller's writer scope, and
-    -- only for a successor credited to that caller.
+    -- first branch below then relieves only the recorded caller's
+    -- membership test (OPL02), and only for a successor credited to that
+    -- caller; its agent scope (AGS01) and role-holder rule (ROL01) stand.
     IF v_writer IS NOT NULL AND TG_OP = 'INSERT' AND NEW.supersedes IS NOT NULL THEN
         SELECT b.caller INTO v_recorded
           FROM public.admin_borrow_acts b
@@ -514,11 +519,20 @@ BEGIN
         END IF;
         -- 436: THE RECORDED ARM. A successor credited to the recorded
         -- borrow's caller keeps the binding above (OPL01: the credited admin
-        -- is bound to a human) and is not held to that caller's own writer
-        -- scope (OPL02): the audited claims:admin borrow is the authority,
-        -- and row security still holds the act to the server agent's
-        -- writable groups.
-        IF v_recorded IS NULL OR v_recorded IS DISTINCT FROM NEW.agent_id THEN
+        -- is bound to a human) and every check of 370's writer scope except
+        -- its membership test (OPL02): the caller's own declared claim_write
+        -- scope in the group (370's AGS01, a no-op disarmed) and, once the
+        -- binding is armed, 166's role-holder rule (ROL01), in 370's order.
+        -- Only the cross-human membership is relieved: the audited
+        -- claims:admin borrow is that authority, and row security still
+        -- holds the act to the server agent's writable groups.
+        IF v_recorded IS NOT NULL AND v_recorded = NEW.agent_id THEN
+            PERFORM public.epigraph_require_agent_scope(NEW.agent_id, NEW.owner_group_id,
+                                                        'claim_write');
+            IF public.epigraph_operator_binding_armed() THEN
+                PERFORM public.epigraph_require_role_holder(NEW.agent_id);
+            END IF;
+        ELSE
             PERFORM public.epigraph_require_writer_scope(NEW.agent_id, NEW.owner_group_id);
         END IF;
     ELSE
