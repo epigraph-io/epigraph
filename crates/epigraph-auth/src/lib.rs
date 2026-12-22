@@ -260,6 +260,20 @@ pub fn without_elevated_only_scope(mut scopes: Vec<String>) -> Vec<String> {
 /// module asks [`AuthContext::has_scope`] for it without spelling it.
 pub const CLAIMS_ADMIN_SCOPE: &str = "claims:admin";
 
+/// The scope of the team-scoped authority read,
+/// `GET /api/v1/groups/:id/authority/:agent_id` (migration 431): may this token
+/// ASK whether one agent is a live writer or admin of one group. The scope is
+/// only the door; the database answers only a principal on its maintenance-only
+/// reader registry (the host resolver's service client) or a live admin of the
+/// group, and refuses (and audits) everyone else.
+///
+/// Deliberately in no canonical role, no registration set, not in
+/// [`ADMIN_ONLY_SCOPES`] (the armed admin-scope switch would hide it from the
+/// resolver, which never elevates) and not in [`DELEGATED_SCOPE_CEILING`] (a
+/// delegated run token never reads another agent's standing). It is granted to
+/// a service client at approval, on the maintenance DSN. Not exposed over MCP.
+pub const GROUPS_AUTHORITY_SCOPE: &str = "groups:authority";
+
 /// The admin-only scopes (`epigraph_core::canonical_scopes::ADMIN_ONLY_SCOPES`,
 /// spelled here because this crate does not depend on `epigraph-core`; a test
 /// in `epigraph-api` pins the two equal). THE CHECK CHOKEPOINT
@@ -1660,6 +1674,33 @@ mod tests {
             .exchange_token(&raw, EXT, &allowed(), Some(&only_retired))
             .unwrap();
         assert_eq!(ex.claims.scopes, vec!["claims:read", "episcience:tools"]);
+    }
+
+    /// `groups:authority` (migration 431) is an ordinary carried scope: in no
+    /// admin-only, delegated-ceiling or retired list, so an armed, unelevated
+    /// service token (the host resolver) keeps it, a token without it does not
+    /// hold it, and a delegated run token never does.
+    #[test]
+    fn the_groups_authority_scope_is_carried_never_admin_only_or_delegated() {
+        assert_eq!(GROUPS_AUTHORITY_SCOPE, "groups:authority");
+        assert!(!ADMIN_ONLY_SCOPES.contains(&GROUPS_AUTHORITY_SCOPE));
+        assert!(!DELEGATED_SCOPE_CEILING.contains(&GROUPS_AUTHORITY_SCOPE));
+        assert!(!is_retired_scope(GROUPS_AUTHORITY_SCOPE));
+        let armed = ctx(&[GROUPS_AUTHORITY_SCOPE], AdminScopePosture::Armed, false);
+        assert!(armed.has_scope(GROUPS_AUTHORITY_SCOPE));
+        let without = ctx(
+            &["groups:admin", "claims:admin"],
+            AdminScopePosture::Unarmed,
+            false,
+        );
+        assert!(!without.has_scope(GROUPS_AUTHORITY_SCOPE));
+        let mut delegated = armed.clone();
+        delegated.delegated_by = Some(Uuid::new_v4());
+        assert!(!delegated.has_scope(GROUPS_AUTHORITY_SCOPE));
+        assert_eq!(
+            outside_delegated_ceiling(&[GROUPS_AUTHORITY_SCOPE.to_string()]),
+            vec![GROUPS_AUTHORITY_SCOPE]
+        );
     }
 
     /// A delegated token carrying a retired scope is inside the ceiling: the

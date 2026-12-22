@@ -3363,6 +3363,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "group_membership.rs",
+        "team_authority_conn",
+        "READ of NO table directly: ONE (group, agent) pair's live role and live operator, \
+         through migration 431's `epigraph_team_authority` definer. Its gate is the CALLER, not \
+         the row: the definer answers only a registered team-authority reader or a live admin \
+         of the group (the session principal) and refuses everyone else, writing one audit row \
+         per call. It returns one row and lists nothing, so a viewer predicate has no row set \
+         to filter.",
+    ),
+    (
+        "group_membership.rs",
         "live_team_writer_groups_conn",
         "READ of the CALLER's own live writer/admin memberships (migration 077's \
          `epigraph_live_memberships` definer, the read `Viewer::resolve` is built from) joined \

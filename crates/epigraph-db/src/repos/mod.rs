@@ -357,7 +357,8 @@ pub use evidence_encryption::{EvidenceEncryptionRepository, EvidenceEncryptionRo
 pub use group::{GroupRepository, GroupRow};
 pub use group_key_epoch::{GroupKeyEpochRepository, KeyEpochRow, RotateOutcome};
 pub use group_membership::{
-    Control, ControlVerb, GroupMembershipRepository, MembershipRow, RevokeOutcome,
+    Control, ControlVerb, GroupMembershipRepository, MembershipRow, RevokeOutcome, TeamAuthority,
+    TeamAuthorityOutcome,
 };
 pub use instance_admin::{InstanceAdminRepository, InstanceAdminRow};
 pub use job::{JobRepository, JobRow, JobTxError, ReapedRow, StrandedPlanRow};

@@ -19,7 +19,7 @@ privileged role's reach comes from policy ARMS (section 3), not an attribute.
 |---|---|
 | the migrating login (`<migrator>`) | Provisioned by the deployment, not by a migration. Owns most tables and the invoker helpers. |
 | `epigraph_app` | The application DSN (`epigraph-api`, `epigraph-mcp`). Meets every policy, including the elevation arms (section 6). |
-| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 338 of the 344 SECURITY DEFINER functions. |
+| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 345 of the 351 SECURITY DEFINER functions. |
 | `epigraph_seed` | Test and seeding harnesses only. An explicit member (a superuser alone does not count, migration 216) may insert an undeclared row, which the require-tenancy triggers then stamp into the seed group instead of refusing; `epigraph_session_is_seed()` is the check. |
 | `epigraph_identity_attestor` | The host's agent-identity registrar (161). Its one privilege is EXECUTE on `epigraph_register_agent_identity`. |
 | `epigraph_bba_guard_owner` | Owns only `epigraph_mf_guard_grant`, `epigraph_mf_guard_consume` and `epigraph_mf_purge_granted` (251), so no maintenance login can forge the retracted-BBA purge ledger. |
@@ -77,8 +77,8 @@ a `BYPASSRLS` login for the triggers that must also recognise one.
 
 A maintenance-owned SECURITY DEFINER runs with `epigraph_definer_bypass()` true, so inside it every
 policy admits every row. That is deliberate: each is a narrow verb that makes its own check on the
-stamped principal before it acts (`epigraph_accept_group_invitation`,
-`epigraph_team_group_add_member`, `epigraph_share_claims_with_team`, `epigraph_publicize_claims`), a
+stamped principal before it acts (`epigraph_accept_group_invitation`, `epigraph_publicize_claims`,
+`epigraph_team_group_add_member`, `epigraph_share_claims_with_team`, `epigraph_team_authority`), a
 trigger that must see rows the session cannot (`epigraph_propagate_tenancy`,
 `epigraph_edges_tenancy`, `epigraph_cascade_delete_node_edges`, `auto_create_factor_from_edge` and
 its mint `epigraph_mint_edge_factor`, shared with `epigraph_mint_factors_on_candidate_commit`), or a
