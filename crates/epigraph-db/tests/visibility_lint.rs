@@ -3542,6 +3542,20 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          nothing a viewer could filter; the walk spends its viewer on the stamp.",
     ),
     (
+        "ingest_written.rs",
+        "record_author_replacement_signed_conn",
+        "WRITE. One signed, marked `agent -author_replacement-> paper` INSERT through \
+         EdgeRepository::create_signed_conn on the document walk's own transaction, authorised \
+         by edges_tenancy's WITH CHECK. It reads nothing.",
+    ),
+    (
+        "ingest_written.rs",
+        "declare_ingest_authorship",
+        "SESSION SETTING. Sets or clears migration 399's transaction-local declaration \
+         `INGEST_AUTHORSHIP_SETTING` around record_author_replacement_signed_conn's INSERT; \
+         touches no table, so there is nothing a viewer could filter.",
+    ),
+    (
         "claim_ingest.rs",
         "declare_ingest_record",
         "SESSION SETTING. Sets or clears migration 399's transaction-local declaration \

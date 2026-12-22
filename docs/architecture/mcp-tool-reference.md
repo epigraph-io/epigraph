@@ -297,7 +297,10 @@ names, as its primary authors, the authors its creating ingest RECORDED when
 it created the claim, and a replacement does not rewrite that record. The
 replacing author's authored edge names the author it replaced
 (`properties.replaces_author`, a reserved key only the operator replacement
-writes). `authored_by` lists the replacing author in the replaced one's
+writes). When that author already had an authored edge from the same ingester,
+that signed edge is left as it is and the key goes on a separate signed
+`author_replacement` edge from the replacing author to the paper, which counts
+as long as the author's authored edge is in force. `authored_by` lists the replacing author in the replaced one's
 place when both of these hold:
 
 - the creating ingest's own authored edge of the replaced (recorded) author

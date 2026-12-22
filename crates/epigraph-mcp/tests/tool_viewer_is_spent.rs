@@ -1494,6 +1494,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
             "epigraph_db::create_ingest_written_edge_if_absent_conn",
+            "epigraph_db::record_author_replacement_signed_conn",
             "epigraph_ingest_executor::record_caller_authorship",
             "ingest_plan_for_scope",
             "label_resolved_claim",
