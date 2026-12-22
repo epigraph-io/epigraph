@@ -356,6 +356,18 @@ async fn attach(pool: &PgPool, agent: Uuid) -> Uuid {
     .await
 }
 
+/// 166's detach verb.
+async fn detach(pool: &PgPool, agent: Uuid) {
+    let rows: i32 = maintenance(
+        pool,
+        "detach the curator from the role",
+        "SELECT public.epigraph_detach_agent_from_role($1, $2::uuid, 'role handover test')",
+        vec![ROLE.into(), agent.to_string()],
+    )
+    .await;
+    assert_eq!(rows, 1, "PREMISE: the attachment was live");
+}
+
 async fn arm(pool: &PgPool) {
     let armed: bool = maintenance(
         pool,
@@ -672,8 +684,17 @@ async fn is_refused_every_edit(pool: &PgPool, w: &World, c: &Curator, generation
             .await
             .expect_err("evolve_step is refused");
         if visibility == "public" {
-            // It reads the plan, so the workflow gate itself refuses it.
-            for (tool, refusal) in [("add_step", &add), ("evolve_step", &evolve)] {
+            // It reads the plan, so the workflow gate itself refuses it. An
+            // undeclared generation meets that gate too; a generation declared
+            // into G (below) is refused earlier, by the tenancy declaration.
+            let undeclared = publish(&c.server, name, generation, Value::Null)
+                .await
+                .expect_err("an undeclared next generation is refused");
+            for (tool, refusal) in [
+                ("add_step", &add),
+                ("evolve_step", &evolve),
+                ("the next generation", &undeclared),
+            ] {
                 assert!(
                     refusal.contains("of the workflow's owner group"),
                     "{tool} on {name} is refused by the owner-group rule: {refusal}"
@@ -735,7 +756,9 @@ async fn may_run(pool: &PgPool, agent: Uuid) -> (bool, String) {
 /// submitter, is refused once its own holder leaves.
 ///
 /// Verified to fail: without `C2`'s writer row its first `add_step` is refused;
-/// with `H1`'s assignment left live, `C1` is still admitted.
+/// with `H1`'s assignment left live, `C1` is still admitted; with an
+/// operator-of-the-submitter arm restored in the REST gate, `H1`'s refusal
+/// comes from the database's later check and not from the owner-group rule.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_new_holders_curator_carries_the_lineages_and_the_old_one_is_refused(pool: PgPool) {
     let w = world(&pool).await;
@@ -750,6 +773,16 @@ async fn the_new_holders_curator_carries_the_lineages_and_the_old_one_is_refused
             .unwrap_or_else(|e| panic!("C1 still edits {name} during the overlap: {e}"));
     }
 
+    // CONTROL for H1's refusals below: the same REST route admits it, on both
+    // workflows, while it holds the role.
+    let router = epigraph_api::routes::create_router(w.state.clone());
+    let h1_token = rest_token(&w.state, w.h1);
+    for (name, _, _) in plans(w.g) {
+        add_step(&router, &h1_token, name, &format!("{name}: H1 in office"))
+            .await
+            .unwrap_or_else(|e| panic!("CONTROL: H1 edits {name} while it holds R: {e}"));
+    }
+
     end_assignment(&pool, w.a1).await;
 
     for (name, _, _) in plans(w.g) {
@@ -758,15 +791,28 @@ async fn the_new_holders_curator_carries_the_lineages_and_the_old_one_is_refused
     is_refused_every_edit(&pool, &w, &w.c1, 3).await;
 
     // The humans: H1 is refused on both workflows, though it is still the
-    // recorded submitter's operator, and H2 is admitted.
-    let router = epigraph_api::routes::create_router(w.state.clone());
-    let h1_token = rest_token(&w.state, w.h1);
+    // recorded submitter's operator, and H2 is admitted. The route's own gate
+    // must be what refuses H1: a gate that admitted it as the submitter's
+    // operator would still answer 403, from the database's later check.
     let h2_token = rest_token(&w.state, w.h2);
     let before = rows(&pool).await;
-    for name in [PRIVATE_WF, PUBLIC_WF] {
-        let r = add_step(&router, &h1_token, name, &format!("H1 step on {name}")).await;
-        assert!(r.is_err(), "H1 is refused on {name}: {r:?}");
-    }
+    let public = add_step(&router, &h1_token, PUBLIC_WF, "H1 step")
+        .await
+        .expect_err("H1 is refused on the public workflow");
+    assert!(
+        public.starts_with("403") && public.contains("of the workflow's owner group"),
+        "H1 is refused on {PUBLIC_WF} by the owner-group rule: {public}"
+    );
+    // It no longer reads the private one: the answer is an unknown name's.
+    const UNKNOWN: &str = "handover-curator-unknown";
+    let private = add_step(&router, &h1_token, PRIVATE_WF, "H1 step")
+        .await
+        .expect_err("H1 is refused on the private workflow");
+    let unknown = add_step(&router, &h1_token, UNKNOWN, "H1 step")
+        .await
+        .expect_err("an unknown workflow");
+    assert!(private.starts_with("404"), "{private}");
+    assert_eq!(private, unknown.replace(UNKNOWN, PRIVATE_WF));
     assert_eq!(
         rows(&pool).await,
         before,
@@ -797,7 +843,11 @@ async fn the_new_holders_curator_carries_the_lineages_and_the_old_one_is_refused
         "the old curator does not follow the role to its new holder"
     );
     let (may, reason) = may_run(&pool, w.c1.id).await;
-    assert!(!may, "ROL01 holds for the old curator: {reason}");
+    assert_eq!(
+        (may, reason.as_str()),
+        (false, "not_holder"),
+        "ROL01 holds for the old curator, because its human does not hold R"
+    );
     const PROBE: &str = "handover-curator-probe";
     let fresh = publish(&w.c1.server, PROBE, 0, Value::Null).await;
     assert!(
@@ -810,6 +860,19 @@ async fn the_new_holders_curator_carries_the_lineages_and_the_old_one_is_refused
         Err("55000".to_string()),
         "an agent is linked to one operator, ever"
     );
+
+    // CONTROL: the attachment is what silenced it. Detached, the same publish
+    // succeeds, into its own group; the team's lineages stay closed to it.
+    detach(&pool, w.c1.id).await;
+    publish(&w.c1.server, PROBE, 0, Value::Null)
+        .await
+        .expect("detached, the old curator publishes a workflow of its own");
+    let (_, owner, _) = workflow_gen(&pool, PROBE, 0).await.expect("the probe");
+    assert_ne!(
+        owner, w.g,
+        "a detached curator's own workflow is not the team's"
+    );
+    is_refused_every_edit(&pool, &w, &w.c1, 3).await;
 }
 
 /// The NEXT handover. `C2` was admitted by an explicit roster row, which no
