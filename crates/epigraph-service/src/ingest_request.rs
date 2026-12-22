@@ -538,12 +538,13 @@ fn queued_response(
 ) -> serde_json::Value {
     let mut note = String::from(
         "wait=false: DB writes are running as a detached background task, as ONE transaction \
-         that also writes the papers row: for a new document, query_paper(`document_key`) finds \
-         nothing until the walk commits, and a document that never appears means the walk \
+         that also writes the papers row: for a new document, query_paper(`document_key`) (over \
+         HTTP, GET /api/v1/papers?doi=`document_key`) finds nothing until the walk commits, and a document that never appears means the walk \
          failed (see the server log); resubmit with wait omitted (it defaults to true) to see \
          the error. Confirm the writes \
-         landed by query_paper's claim_count rising, not with check_already_ingested, which is \
-         already true after ingest_document_spine or any earlier ingest of this document. \
+         landed by query_paper's claim_count rising, not with check_already_ingested (over HTTP, \
+         GET /api/v1/ingest/already-ingested), which is already true after \
+         ingest_document_spine (POST /api/v1/ingest/document/spine) or any earlier ingest of this document. \
          `title` is the title the papers row holds, which an earlier ingest may have set.",
     );
     if is_synthetic_key(doi) {
