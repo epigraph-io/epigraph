@@ -438,8 +438,28 @@ impl PostgresJobQueue {
     /// `JobError::ProcessingFailed` if a statement fails.
     #[instrument(skip(self, job), fields(job_id = %job.id, job_type = %job.job_type))]
     pub async fn enqueue_unique_pending(&self, job: Job) -> Result<Option<JobId>, JobError> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| JobError::ProcessingFailed {
+                message: format!("Failed to enqueue (unique pending): acquire: {e}"),
+            })?;
+        Self::enqueue_unique_pending_on(&mut conn, job).await
+    }
+
+    /// [`Self::enqueue_unique_pending`] on a maintenance connection the caller
+    /// already holds, outside any transaction. The Atlas nightly enqueues a
+    /// split's `ClusterGraph` this way, on the session it holds its lock on.
+    ///
+    /// # Errors
+    /// As [`Self::enqueue_unique_pending`].
+    pub async fn enqueue_unique_pending_on(
+        conn: &mut sqlx::PgConnection,
+        job: Job,
+    ) -> Result<Option<JobId>, JobError> {
         let inserted = JobRepository::insert_unless_pending_of_type(
-            &self.pool,
+            conn,
             &job_row(&job),
             ENQUEUE_UNIQUE_LOCK_CLASS,
         )
