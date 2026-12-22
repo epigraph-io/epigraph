@@ -588,8 +588,8 @@ async fn scheduled_tenancy_and_bba_pairs_are_held_and_the_pair_factor_stays(pool
         held_line(
             &dry.stdout,
             wider,
-            "an edge to retract has no open-ended kept edge with the same readers (public, or \
-             the same owner and co-owner groups)"
+            "an edge to retract has no committed, open-ended kept edge with the same readers \
+             (public, or the same owner and co-owner groups)"
         ),
         "{}",
         dry.show()
@@ -830,8 +830,8 @@ async fn the_pair_factor_is_rekeyed_to_the_kept_edge_and_back(pool: PgPool) {
         apply.code == 0
             && apply.stdout.contains("APPLIED: 3 edge(s) retracted")
             && apply.stdout.contains(
-                "factors re-keyed to a kept edge: 3; left on a retracted edge (no committed \
-                 in-force edge to take them): 0"
+                "factors re-keyed to a kept edge: 3; left on a retracted edge (no edge of the pair \
+                 couples): 0"
             ),
         "{}",
         apply.show()
@@ -1008,4 +1008,83 @@ async fn a_reversal_reinserts_a_factor_deleted_with_the_retired_kept_edge(pool: 
         "the holder of the slot stays"
     );
     assert_eq!(pair_factors(&pool, pairs[2].0, pairs[2].1).await, 0);
+}
+
+/// Review of #1422, finding 4: a pair whose kept edge is not COMMITTED is
+/// held, in the census and again in the batch, so its only standing edge is
+/// not retracted for one that may yet be rejected; and an uncommitted kept
+/// edge does not stand in for the readers a committed, narrower one lacks.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_whose_kept_edge_is_not_committed_is_held(pool: PgPool) {
+    use epigraph_cli::operator::reciprocal_edges as re;
+
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "reciprocal-candidate").await;
+    let nil = Uuid::nil();
+    let none = || serde_json::json!({});
+    let (ao, an) = aged_pair(&pool, agent, "candidate").await;
+    let a_retract = edge(&pool, ao, an, "corroborates").await;
+    let a_keep = edge(&pool, an, ao, "corroborates").await;
+    let (bo, bn) = aged_pair(&pool, agent, "narrower").await;
+    let b_retract = edge(&pool, bo, bn, "corroborates").await;
+    let b_candidate = edge(&pool, bn, bo, "corroborates").await;
+    edge_with(&pool, bn, bo, "group", group, none()).await;
+    // Committed at the census, a candidate by the batch.
+    let (co, cn) = aged_pair(&pool, agent, "since the census").await;
+    let c_retract = edge(&pool, co, cn, "corroborates").await;
+    let c_keep = edge_with(&pool, cn, co, "public", nil, none()).await;
+    as_candidate(&pool, a_keep).await;
+    as_candidate(&pool, b_candidate).await;
+
+    let manifest = scratch("candidate.jsonl");
+    let o = re::Options {
+        relationship: "corroborates".into(),
+        apply: true,
+        confirm_count: Some(1),
+        manifest_out: Some(manifest),
+        reason: "test".into(),
+        batch_size: 10,
+        lock_timeout: "5s".into(),
+        statement_timeout: "1min".into(),
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let census = re::census(&mut conn, &o).await.expect("census");
+    assert_eq!((census.to_retract, census.held), (1, 2));
+    let held = |e: Uuid| {
+        census
+            .pairs
+            .iter()
+            .find(|d| d.retract.iter().any(|r| r.id == e))
+            .expect("the pair")
+            .held
+    };
+    assert_eq!(held(a_retract), Some(re::HOLD_KEPT_NOT_COMMITTED));
+    assert_eq!(held(b_retract), Some(re::HOLD_TENANCY));
+    assert_eq!(held(c_retract), None);
+
+    as_candidate(&pool, c_keep).await;
+    let mut out = Vec::new();
+    let report = re::apply_census(&mut conn, &o, &census, "test", &mut out)
+        .await
+        .expect("apply");
+    assert_eq!(report.batch_failure, None);
+    assert_eq!((report.retracted, report.changed_since_census), (0, 1));
+    for e in [a_retract, b_retract, c_retract] {
+        assert!(in_force(&pool, e).await, "a held edge stays in force");
+    }
+}
+
+/// Make a committed edge a candidate. The state machine only goes the other
+/// way (417), so its trigger is off for this one statement.
+async fn as_candidate(pool: &PgPool, edge: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE edges SET candidate_state = 'candidate' WHERE id = $1")
+        .bind(edge)
+        .execute(&mut *tx)
+        .await
+        .expect("candidate edge");
+    tx.commit().await.unwrap();
 }

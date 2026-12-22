@@ -46,10 +46,13 @@
 //! * an edge it would retract carries a SCHEDULED `valid_to` (in force now,
 //!   closing later): [`EdgeRepository::retract_by_id`] closes only open-ended
 //!   rows, and the reversal could not put the scheduled value back;
-//! * no kept edge is open-ended: once the kept edge's scheduled `valid_to`
-//!   passes, the pair would hold no corroboration at all;
-//! * an edge it would retract has no open-ended kept edge with the SAME
-//!   readers ([`EdgeTenancy::readers`]: both `public`, or both `group` with
+//! * no kept edge is committed (`candidate_state`): a candidate may still be
+//!   rejected, and until it is committed it couples nothing, so the pair would
+//!   lose its only standing corroboration;
+//! * no committed kept edge is open-ended: once the kept edge's scheduled
+//!   `valid_to` passes, the pair would hold no corroboration at all;
+//! * an edge it would retract has no committed, open-ended kept edge with the
+//!   SAME readers ([`EdgeTenancy::readers`]: both `public`, or both `group` with
 //!   the same owner and co-owner groups): a reader who can see the retracted
 //!   edge but not the kept one would go from one visible corroboration to
 //!   none, not from two to one;
@@ -72,8 +75,8 @@
 //! `factor-audit` does not see a factor on a retracted edge. Its whole row
 //! before and after is in the retracted edge's manifest line
 //! (`rekeyed_factors`), and the reversal puts the old row back with the edge.
-//! A factor with no edge to go to (the kept edge is not committed) is left
-//! and counted. Factors keyed on such an edge but on another pair or type
+//! A factor with no edge to go to (an endpoint claim is not committed or not
+//! current, so no edge of the pair couples) is left and counted. Factors keyed on such an edge but on another pair or type
 //! are `factor-audit`'s, not this verb's. The
 //! census prints, read-only, how many factors are keyed on an edge to retract
 //! and how many pairs hold more than one `evidential_support` factor (a pair
@@ -414,16 +417,24 @@ pub struct PairEdge {
     /// `None` open-ended; `Some` a scheduled close (still in force now).
     pub valid_to: Option<DateTime<Utc>>,
     pub tenancy: EdgeTenancy,
+    /// `candidate_state = 'committed'`: a candidate or rejected edge couples
+    /// nothing and most readers do not serve it.
+    pub committed: bool,
 }
 
 /// Held: an edge to retract carries a scheduled `valid_to`.
 pub const HOLD_SCHEDULED_RETRACT: &str = "an edge to retract has a scheduled valid_to";
-/// Held: every kept edge carries a scheduled `valid_to`.
-pub const HOLD_KEPT_NOT_OPEN: &str = "no kept edge is open-ended (each has a scheduled valid_to)";
-/// Held: an edge to retract has no open-ended kept edge its readers read.
+/// Held: no kept edge is committed.
+pub const HOLD_KEPT_NOT_COMMITTED: &str =
+    "no kept edge is committed (each is a candidate or rejected)";
+/// Held: every committed kept edge carries a scheduled `valid_to`.
+pub const HOLD_KEPT_NOT_OPEN: &str =
+    "no committed kept edge is open-ended (each has a scheduled valid_to)";
+/// Held: an edge to retract has no committed, open-ended kept edge its
+/// readers read.
 pub const HOLD_TENANCY: &str =
-    "an edge to retract has no open-ended kept edge with the same readers (public, or the same \
-     owner and co-owner groups)";
+    "an edge to retract has no committed, open-ended kept edge with the same readers (public, or \
+     the same owner and co-owner groups)";
 /// Held: an edge to retract keys a live BBA.
 pub const HOLD_BBA: &str = "an edge to retract keys a live BBA";
 /// Held: an endpoint has no claims row.
@@ -438,13 +449,16 @@ pub fn hold_reason(keep: &[PairEdge], retract: &[PairEdge]) -> Option<&'static s
     if retract.iter().any(|e| e.valid_to.is_some()) {
         return Some(HOLD_SCHEDULED_RETRACT);
     }
-    if !keep.iter().any(|k| k.valid_to.is_none()) {
+    if !keep.iter().any(|k| k.committed) {
+        return Some(HOLD_KEPT_NOT_COMMITTED);
+    }
+    if !keep.iter().any(|k| k.committed && k.valid_to.is_none()) {
         return Some(HOLD_KEPT_NOT_OPEN);
     }
     if retract.iter().any(|r| {
-        !keep
-            .iter()
-            .any(|k| k.valid_to.is_none() && k.tenancy.readers() == r.tenancy.readers())
+        !keep.iter().any(|k| {
+            k.committed && k.valid_to.is_none() && k.tenancy.readers() == r.tenancy.readers()
+        })
     }) {
         return Some(HOLD_TENANCY);
     }
@@ -496,12 +510,14 @@ fn pair_edge(r: &sqlx::postgres::PgRow) -> PairEdge {
             owner_group_id: r.get(6),
             co_owner_group_id: r.get(7),
         },
+        committed: r.get(8),
     }
 }
 
 /// The columns [`pair_edge`] reads, in its order.
 const PAIR_EDGE_COLUMNS: &str = "e.id, e.source_id, e.target_id, e.relationship::text, \
-     e.valid_to, e.visibility::text, e.owner_group_id, e.co_owner_group_id";
+     e.valid_to, e.visibility::text, e.owner_group_id, e.co_owner_group_id, \
+     e.candidate_state = 'committed'";
 
 /// Every in-force claim-to-claim edge of `rel` whose reverse is in force too.
 async fn reciprocal_edges(conn: &mut PgConnection, rel: &str) -> anyhow::Result<Vec<PairEdge>> {
@@ -1023,8 +1039,8 @@ async fn apply_census_locked(
     )?;
     writeln!(
         out,
-        "factors re-keyed to a kept edge: {}; left on a retracted edge (no committed in-force \
-         edge to take them): {}",
+        "factors re-keyed to a kept edge: {}; left on a retracted edge (no edge of the pair \
+         couples): {}",
         report.factors_rekeyed, report.factors_left
     )?;
     writeln!(
@@ -1566,6 +1582,7 @@ mod tests {
                 owner_group_id: Uuid::from_u128(group),
                 co_owner_group_id: None,
             },
+            committed: true,
         }
     }
 
@@ -1613,6 +1630,31 @@ mod tests {
         let mut co_kept = edge(1, None, "group", 9);
         co_kept.tenancy.co_owner_group_id = Some(Uuid::from_u128(7));
         assert_eq!(hold_reason(&[co_kept], &[co]), None, "the same two groups");
+        // Nor does a kept edge that is not committed, alone or beside a
+        // committed one with other readers.
+        let mut candidate = open_pub.clone();
+        candidate.committed = false;
+        assert_eq!(
+            hold_reason(
+                std::slice::from_ref(&candidate),
+                &[edge(2, None, "public", 0)]
+            ),
+            Some(HOLD_KEPT_NOT_COMMITTED)
+        );
+        assert_eq!(
+            hold_reason(
+                &[candidate.clone(), edge(3, None, "group", 7)],
+                &[edge(2, None, "public", 0)]
+            ),
+            Some(HOLD_TENANCY)
+        );
+        assert_eq!(
+            hold_reason(
+                &[candidate, edge(3, Some(4_000_000_000), "public", 0)],
+                &[edge(2, None, "public", 0)]
+            ),
+            Some(HOLD_KEPT_NOT_OPEN)
+        );
         // A matching kept edge that closes later does not count.
         assert_eq!(
             hold_reason(
