@@ -954,25 +954,21 @@ const SEAL_EVIDENCE_DIGEST_SENTINEL: &str =
 ///
 /// # Who can read it
 ///
-/// The row is UNATTRIBUTED (`agent_id` NULL). `security_events_read`
-/// (migration 169) admits a non-bypassing session to a row only through its
-/// own-principal arm, which a NULL `agent_id` never matches, or as an instance
-/// admin (an elevated session once admin scopes are armed). So no group
-/// member's application session reads it, and the maintenance role does.
+/// The maintenance session only (migration 445). Its RESTRICTIVE policy
+/// `security_events_seal_themes_read` requires `epigraph_bypass()` for a row
+/// of this type, on top of every permissive read arm, so an instance admin's
+/// application session does not read it either, elevated or not. The seal
+/// routes require an instance admin, so that covers the sealing actor's own
+/// session. The row is also UNATTRIBUTED (`agent_id` NULL).
 ///
-/// An instance admin's session DOES read it while admin scopes are unarmed
-/// (an elevated one once they are armed), as it reads every `security_events`
-/// row. The seal routes require an instance admin, so that includes the
-/// sealing actor's own session. Closing that needs a SELECT policy that
-/// admits only the maintenance role to this event type, or a maintenance-only
-/// table, either of which is a migration.
+/// # Who can write it
 ///
-/// # What it does not prove
-///
-/// `security_events_append` admits an unattributed row from any session, so a
-/// row of this type is not proof that a seal wrote it. A forged one can only
-/// make the relabel script re-derive a theme's label from its public members,
-/// which `--relabel-all` does for every theme; it discloses nothing.
+/// The maintenance session, which the seal runs on, or a maintenance-owned
+/// definer (445's `security_events_seal_themes_privileged`); an application
+/// session's INSERT is refused `42501`. A row written before 445 may have been
+/// forged. That discloses nothing: it can only make the relabel script
+/// re-derive a theme's label from its public members, which `--relabel-all`
+/// does for every theme.
 pub const SEAL_THEMES_TOUCHED_EVENT: &str = "privatization.seal_themes_touched";
 
 /// The `details` key of a [`SEAL_THEMES_TOUCHED_EVENT`] row: a JSON array of
