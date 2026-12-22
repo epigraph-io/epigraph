@@ -226,9 +226,8 @@
 //! # Taking an act back
 //!
 //! The answer carries the `narrow_claims` call that reverses the act
-//! ([`Undo`]). Narrowing is for a person's own claims (ruling ee0b52d1), and
-//! the acts move any claim of a group the caller controls, so the claims the
-//! caller could not take back are listed apart, in the preview too.
+//! ([`Undo`]), in the preview too: every moved claim, whoever wrote it, since
+//! the undo window belongs to the person who acted (ruling R12).
 //!
 //! # Narrowing (migration 396, backlog c83619e4)
 //!
@@ -1196,31 +1195,16 @@ impl ActReport {
 pub struct Undo {
     /// `narrow_claims`' `to`.
     pub to: String,
-    /// `narrow_claims`' `claim_ids`: every moved claim the caller may narrow,
-    /// saved revisions included.
+    /// `narrow_claims`' `claim_ids`: every moved claim, saved revisions
+    /// included.
     pub claim_ids: Vec<Uuid>,
-    /// Moved claims the caller may NOT narrow: written by someone else. Their
-    /// author, or an operator, takes them back.
-    pub not_yours: Vec<Uuid>,
 }
 
-async fn undo_of(
-    conn: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    act: WideningAct,
-    moved: &[Uuid],
-) -> Result<Undo, VisibilityActError> {
-    let not_yours =
-        ClaimRepository::not_narrowable_by_session_conn(&mut *conn, viewer, moved).await?;
-    Ok(Undo {
+fn undo_of(act: WideningAct, moved: &[Uuid]) -> Undo {
+    Undo {
         to: act.inverse().as_str().to_string(),
-        claim_ids: moved
-            .iter()
-            .filter(|id| !not_yours.contains(id))
-            .copied()
-            .collect(),
-        not_yours,
-    })
+        claim_ids: moved.to_vec(),
+    }
 }
 
 /// The report of an act that ran.
@@ -1240,7 +1224,7 @@ async fn done(
         (None, Vec::new())
     } else {
         (
-            Some(undo_of(&mut *conn, viewer, act, &moved).await?),
+            Some(undo_of(act, &moved)),
             ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &moved, true).await?,
         )
     };
@@ -1636,7 +1620,7 @@ async fn trial(
 
     let mut out = PlanEffects {
         revisions_left_behind,
-        undo: undo_of(&mut *conn, viewer, act, movers).await?,
+        undo: undo_of(act, movers),
         truncated: edges_before.len() > MAX_EFFECT_ROWS || evidence_before.len() > MAX_EFFECT_ROWS,
         ..PlanEffects::default()
     };

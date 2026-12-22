@@ -1154,35 +1154,6 @@ impl ClaimRepository {
         preview_conn(conn, claim_ids, Some((group_id, hull))).await
     }
 
-    /// Of `claim_ids`, those `narrow_claims` would refuse the session
-    /// principal as not its own (396's rule: written by neither it nor an
-    /// agent whose human it is). A widening act moves such a claim on group
-    /// authority, and its mover cannot undo it.
-    ///
-    /// # Errors
-    /// `DbError::QueryFailed` if the read fails.
-    pub async fn not_narrowable_by_session_conn(
-        conn: &mut PgConnection,
-        viewer: &Viewer,
-        claim_ids: &[Uuid],
-    ) -> Result<Vec<Uuid>, DbError> {
-        let sql = viewer.splice(
-            "SELECT c.id FROM claims c \
-              WHERE c.id = ANY($1) \
-                AND c.agent_id IS DISTINCT FROM public.epigraph_principal_id() \
-                AND public.epigraph_human_of(c.agent_id, false) \
-                    IS DISTINCT FROM public.epigraph_principal_id() \
-                /* {VISIBILITY:c} */ \
-              ORDER BY c.id",
-            2,
-        );
-        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(claim_ids);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        Ok(q.fetch_all(&mut *conn).await?)
-    }
-
     /// Saved revisions of `claim_ids` (the `supersedes` neighbours and the
     /// step-lineage siblings, one hop, a rejected proposal aside) that the
     /// viewer reads and that are not where their claim is: for a claim just

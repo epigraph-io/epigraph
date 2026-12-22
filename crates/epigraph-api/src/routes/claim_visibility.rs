@@ -202,8 +202,7 @@ pub struct VisibilityActResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_step: Option<&'static str>,
     /// The `POST /api/v1/claims/narrow` body (less its reason) that takes the
-    /// act back, and `not_yours`, the moved claims the caller cannot narrow
-    /// (`epigraph_engine::visibility_act::Undo`).
+    /// act back (`epigraph_engine::visibility_act::Undo`).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub undo: Option<visibility_act::Undo>,

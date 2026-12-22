@@ -455,8 +455,8 @@ Share and publicize **preview by default** (MCP and REST alike): the act runs on
 * `changed`: whether anything was changed;
 * `next_step`, on a dry run: how to go ahead, or that the call would be refused;
 * `results[].revision_of`: the claim a moved revision belongs to;
-* `undo`: `{to, claim_ids, not_yours}`, the `narrow_claims` call that takes the act back.
-  `not_yours` are moved claims someone else wrote, which that call would refuse for the caller;
+* `undo`: `{to, claim_ids}`, the `narrow_claims` call that takes the act back: every moved
+  claim, whoever wrote it (share-with-team ruling R12);
 * `revisions_left_behind`: revisions the caller reads and the new audience does not. After
   `narrow_claims`, those the wider audience still reads.
 

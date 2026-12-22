@@ -1909,8 +1909,8 @@ async fn a_call_that_does_not_say_dry_run_previews(pool: PgPool) {
     }
 }
 
-/// The share answers with the call that takes it back, revisions included;
-/// a claim someone else wrote is listed apart, because that call refuses it.
+/// The share answers with the call that takes it back: revisions and a claim
+/// someone else wrote included.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_undo_a_share_returns_takes_every_moved_claim_back(pool: PgPool) {
     let s = app_role(&pool).await;
@@ -1941,46 +1941,32 @@ async fn the_undo_a_share_returns_takes_every_moved_claim_back(pool: PgPool) {
     );
     assert_eq!(body["changed"], true, "{body}");
     assert_eq!(body["undo"]["to"], "private", "{body}");
-    assert_eq!(
-        body["undo"]["not_yours"],
-        serde_json::json!([carols.to_string()]),
-        "{body}"
-    );
     let ids: Vec<String> =
         serde_json::from_value(body["undo"]["claim_ids"].clone()).expect("undo ids");
     assert_eq!(
         ids.iter()
             .cloned()
             .collect::<std::collections::BTreeSet<_>>(),
-        [v1.to_string(), v2.to_string()].into(),
+        [v1.to_string(), v2.to_string(), carols.to_string()].into(),
         "{body}"
     );
 
-    let own = token(alice);
-    let narrow = |claim_ids: Vec<String>| {
-        epigraph_mcp::tools::visibility::narrow_claims(
-            &s.server,
-            &av,
-            epigraph_mcp::types::NarrowClaimsParams {
-                claim_ids,
-                to: "private".to_string(),
-                reason: "undo".to_string(),
-            },
-            Some(&own),
-        )
-    };
-    narrow(vec![carols.to_string()])
-        .await
-        .expect_err("not alice's to take back");
-    narrow(ids).await.expect("the undo as it was returned");
-    for c in [v1, v2] {
+    epigraph_mcp::tools::visibility::narrow_claims(
+        &s.server,
+        &av,
+        epigraph_mcp::types::NarrowClaimsParams {
+            claim_ids: ids,
+            to: "private".to_string(),
+            reason: "undo".to_string(),
+        },
+        Some(&token(alice)),
+    )
+    .await
+    .expect("the undo as it was returned");
+    for c in [v1, v2, carols] {
         assert_eq!(
             tenancy(&pool, "claims", c).await,
             ("group".to_string(), home)
         );
     }
-    assert_eq!(
-        tenancy(&pool, "claims", carols).await,
-        ("group".to_string(), t)
-    );
 }
