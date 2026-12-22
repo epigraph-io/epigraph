@@ -345,7 +345,7 @@ test('an answer that stopped early ends the lookup across batches and says so', 
   overloaded = false;
   await page.press(AGAIN);
   const next = new URL(page.asked('/b/lanes')[1], 'http://atlas.test').searchParams.get('ids').split(',');
-  assert.equal(next[0], uid(4), 'the retry starts with the claims that were not reached');
+  assert.equal(next[0], uid(26), 'the retry starts with the claims not sent yet');
   assert.match(page.text(), /An agent · 100 of the claims loaded/);
   assert.equal(page.status(), '');
 });
@@ -366,6 +366,59 @@ test('claims the viewer cannot read do not stop the lookup; a batch with no answ
   await none.press(LANES);
   assert.equal(none.asked('/b/lanes').length, 1);
   assert.match(none.status(), /could not be looked up/);
+});
+
+/**
+ * /b/lanes as src/bff/atlas_lanes.rs answers it: claims are read three at a
+ * time, and a group with one of `failing` in it is the last one read.
+ */
+function lanesRoute(failing, sourceless) {
+  return (u) => {
+    if (u.pathname !== '/b/lanes') return undefined;
+    const ids = u.searchParams.get('ids').split(',');
+    const found = [];
+    let stopped = false;
+    for (let i = 0; i < ids.length && !stopped; i += 3) {
+      const group = ids.slice(i, i + 3);
+      found.push(...group.filter((id) => !failing.includes(id) && !sourceless.includes(id)));
+      stopped = group.some((id) => failing.includes(id));
+    }
+    return { claims: found.map((id) => ({ id, source: 'agent:' + AGENT })), sources: [{ key: 'agent:' + AGENT, kind: 'agent', id: AGENT, name: 'An agent' }], unavailable: ids.filter((id) => !found.includes(id)), stopped };
+  };
+}
+
+/** Claims with a known source after the lookup and after each of `n` retries. */
+async function retries(n, failing, sourceless) {
+  const page = await open('#tc-' + simple(49), { answer: lanesRoute(failing.map(uid), sourceless.map(uid)) });
+  const known = () => Number((/An agent · (\d+) of the claims loaded/.exec(page.text()) || [0, 0])[1]);
+  await page.press(LANES);
+  const out = [known()];
+  for (let i = 0; i < n; i++) {
+    await page.press(AGAIN);
+    out.push(known());
+  }
+  assert.match(page.status(), /stopped early/);
+  return out;
+}
+
+test('a claim that always fails does not hold up the other claims', async () => {
+  assert.deepEqual(await retries(2, [1], []), [2, 99, 99]);
+});
+
+test('nor does one with claims without a source ahead of it', async () => {
+  const known = await retries(4, [3], [1, 2]);
+  assert.equal(known[0], 0, 'the first group brings nothing');
+  assert.ok(known[1] >= 75, 'the claims not sent yet come first: ' + known);
+  assert.equal(known[4], 97, 'all but the three: ' + known);
+});
+
+test('retries get past more claims without a source than one batch holds', async () => {
+  const none = Array.from({ length: 30 }, (_, i) => i + 1);
+  const page = await open('#tc-' + simple(49), { answer: lanesRoute([], none.map(uid)) });
+  await page.press(LANES);
+  assert.match(page.status(), /could not be looked up/);
+  await page.press(AGAIN);
+  assert.match(page.text(), /An agent · 70 of the claims loaded/);
 });
 
 // ---- finding the followed claim --------------------------------------------

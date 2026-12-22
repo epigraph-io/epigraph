@@ -336,9 +336,12 @@
   // ---- lanes per source ----------------------------------------------------
 
   /**
-   * `prev` ({byClaim, sources, tried}) with a lane-sources answer to `asked`
-   * added. An answer that `stopped` early did not get to every claim, so only
-   * the claims it names count as tried.
+   * `prev` ({byClaim, sources, tried, sent}) with a lane-sources answer to
+   * `asked` added. An answer that `stopped` early did not get to every claim,
+   * so only the claims it names count as tried. `sent` is every claim asked
+   * for without an answer, the longest ago first. The answer does not say
+   * which claim stopped it, so the first of them goes behind the others: one
+   * that always fails cannot hold up the rest.
    */
   function mergeLaneSources(prev, body, asked) {
     const out = {
@@ -355,14 +358,24 @@
       out.tried.add(c.id);
       if (out.sources.has(c.source)) out.byClaim.set(c.id, c.source);
     }
+    const again = new Set(asked);
+    const open = [...again].filter((id) => !out.byClaim.has(id));
+    if (open.length) open.push(open.shift());
+    out.sent = (prev ? prev.sent : []).filter((id) => !again.has(id)).concat(open);
     return out;
   }
 
-  /** The next claims whose source was not asked for yet, at most LANE_IDS. */
+  /**
+   * The next claims to ask a source for, at most LANE_IDS: those never sent
+   * first, then those sent without an answer, the longest ago first.
+   */
   function laneIdsToAsk(claims, state) {
+    const turn = new Map((state ? state.sent : []).map((id, i) => [id, i]));
+    const at = (id) => (turn.has(id) ? turn.get(id) : -1);
     return timelineDots(claims)
       .map((d) => d.id)
       .filter((id) => !state || !state.tried.has(id))
+      .sort((a, b) => at(a) - at(b))
       .slice(0, LANE_IDS);
   }
 

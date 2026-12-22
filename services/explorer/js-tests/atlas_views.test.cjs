@@ -243,8 +243,19 @@ test('an answer that stopped early leaves the claims it did not name to ask', ()
   const claims = [1, 2, 3].map((n) => claim(n, '2026-01-0' + n + 'T00:00:00Z'));
   const body = { claims: [{ id: id(1), source: 'agent:' + id(20) }], sources: [src('agent', 20, 'A')], unavailable: [id(2), id(3)] };
   const asked = [id(1), id(2), id(3)];
-  assert.deepEqual(V.laneIdsToAsk(claims, V.mergeLaneSources(null, Object.assign({ stopped: true }, body), asked)), [id(2), id(3)]);
+  assert.deepEqual(V.laneIdsToAsk(claims, V.mergeLaneSources(null, Object.assign({ stopped: true }, body), asked)), [id(3), id(2)], 'the one asked first goes last');
   assert.deepEqual(V.laneIdsToAsk(claims, V.mergeLaneSources(null, Object.assign({ stopped: false }, body), asked)), []);
+});
+
+test('claims already sent are asked again last, the longest ago first', () => {
+  const claims = [1, 2, 3, 4, 5].map((n) => claim(n, '2026-01-0' + n + 'T00:00:00Z'));
+  const stopped = { claims: [], sources: [], stopped: true };
+  let state = V.mergeLaneSources(null, stopped, [id(1), id(2)]);
+  assert.deepEqual(V.laneIdsToAsk(claims, state), [id(3), id(4), id(5), id(2), id(1)]);
+  state = V.mergeLaneSources(state, stopped, [id(3), id(4)]);
+  assert.deepEqual(V.laneIdsToAsk(claims, state), [id(5), id(2), id(1), id(4), id(3)]);
+  state = V.mergeLaneSources(state, { claims: [{ id: id(2), source: 'agent:' + id(20) }], sources: [src('agent', 20, 'A')], stopped: true }, [id(2), id(1)]);
+  assert.deepEqual(V.laneIdsToAsk(claims, state), [id(5), id(4), id(3), id(1)]);
 });
 
 test('lanes past the cap share one lane, and no claim is dropped', () => {
