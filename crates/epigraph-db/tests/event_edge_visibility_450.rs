@@ -214,6 +214,19 @@ async fn an_edge_event_whose_edge_is_gone_is_hidden(pool: PgPool) {
         event(&pool, "edge.added", json!({ "source_id": member })).await,
         event(&pool, "edge.added", json!({ "edge_id": "not a uuid" })).await,
         event(&pool, "edge.added", json!(["edge_id"])).await,
+        // Holds a live public edge's id and is not one: the whole value counts.
+        event(
+            &pool,
+            "edge.added",
+            json!({ "edge_id": format!("x{open}") }),
+        )
+        .await,
+        event(
+            &pool,
+            "edge.added",
+            json!({ "edge_id": format!("{open}x") }),
+        )
+        .await,
     ]);
     // And one that only starts like it is not held to the rule.
     let unrelated = event(&pool, "edgecase.found", json!({ "id": Uuid::new_v4() })).await;
@@ -231,6 +244,7 @@ async fn an_edge_event_whose_edge_is_gone_is_hidden(pool: PgPool) {
     let for_stranger = listed(&app, &s, None).await;
     assert!(for_stranger.is_disjoint(&events));
     assert!(for_stranger.is_superset(&public_events));
+    assert!(for_stranger.is_disjoint(&shapeless), "while the edge lives");
 
     sqlx::query("DELETE FROM edges WHERE id = ANY($1)")
         .bind(vec![edge, open])

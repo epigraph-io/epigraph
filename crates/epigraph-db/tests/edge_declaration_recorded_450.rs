@@ -532,6 +532,77 @@ async fn an_update_cannot_drop_the_declared_group(pool: PgPool) {
     assert!(msg.starts_with("TEN08: "), "{msg}");
 }
 
+/// A declaration of two groups needs both: dropping its co-owner is refused.
+/// The two owners are compared as a set, so naming them the other way round is
+/// not a widening.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_update_keeps_both_declared_groups_in_either_order(pool: PgPool) {
+    let w = world(&pool).await;
+    let (_, k) = fixture::seed_agent_with_group(&pool, "agent-k").await;
+    let p2 = fixture::seed_public_claim(&pool, w.a, "another public end").await;
+    let edge = declare(&pool, (w.p, p2), w.h, Some(k))
+        .await
+        .expect("declare");
+    let both = t(w.h, "group", Some(k));
+    assert_eq!(tuple(&pool, edge).await, both);
+    let (code, msg) = refusal(
+        sqlx::query("UPDATE edges SET co_owner_group_id = NULL WHERE id = $1")
+            .bind(edge)
+            .execute(&pool)
+            .await,
+    );
+    assert_eq!(code, "42501", "{msg}");
+    assert!(msg.starts_with("TEN08: "), "{msg}");
+    assert_eq!(tuple(&pool, edge).await, both);
+
+    for (owner, co) in [(k, w.h), (w.h, k)] {
+        sqlx::query("UPDATE edges SET owner_group_id = $2, co_owner_group_id = $3 WHERE id = $1")
+            .bind(edge)
+            .bind(owner)
+            .bind(co)
+            .execute(&pool)
+            .await
+            .expect("the same two groups");
+        assert_eq!(tuple(&pool, edge).await, t(owner, "group", Some(co)));
+    }
+}
+
+/// The record is not a column to write, even on a privileged session: a
+/// re-point that binds one keeps the INSERT's, and a declaration changed under
+/// a tuple that does not name it is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_privileged_update_does_not_rewrite_the_record(pool: PgPool) {
+    let w = world(&pool).await;
+    let p2 = fixture::seed_public_claim(&pool, w.a, "another public end").await;
+    let c = fixture::seed_group_claim(&pool, w.a, w.g, "private to G").await;
+    let edge = declare(&pool, (c, w.p), w.g, None).await.expect("declare");
+    for column in ["declared_owner_group_id", "declared_co_owner_group_id"] {
+        let (_, msg) = refusal(
+            sqlx::query(&format!("UPDATE edges SET {column} = $2 WHERE id = $1"))
+                .bind(edge)
+                .bind(w.h)
+                .execute(&pool)
+                .await,
+        );
+        assert!(msg.starts_with("TEN08: "), "{column}: {msg}");
+        for source in [p2, c] {
+            for value in [Some(w.h), None] {
+                sqlx::query(&format!(
+                    "UPDATE edges SET source_id = $3, {column} = $2 WHERE id = $1"
+                ))
+                .bind(edge)
+                .bind(value)
+                .bind(source)
+                .execute(&pool)
+                .await
+                .expect("a re-point");
+                assert_eq!(declaration(&pool, edge).await, (Some(w.g), None));
+                assert_eq!(tuple(&pool, edge).await, t(w.g, "group", None));
+            }
+        }
+    }
+}
+
 /// The re-meets keep honouring a declaration made on a private endpoint: a
 /// re-tenant, the privatization re-meet, and a re-point.
 #[sqlx::test(migrations = "../../migrations")]
@@ -622,6 +693,17 @@ async fn a_caller_cannot_forge_the_record(pool: PgPool) {
     }
 }
 
+/// A 'group' tuple naming the world names no group: nothing is declared, and
+/// the endpoints decide.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_world_is_not_a_declared_owner(pool: PgPool) {
+    let w = world(&pool).await;
+    let c = fixture::seed_group_claim(&pool, w.a, w.g, "private to G").await;
+    let edge = declare(&pool, (c, w.p), WORLD, None).await.expect("insert");
+    assert_eq!(declaration(&pool, edge).await, (None, None));
+    assert_eq!(tuple(&pool, edge).await, t(w.g, "group", None));
+}
+
 fn repo_file(path: &str) -> String {
     std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -689,6 +771,8 @@ async fn the_450_undo_restores_260s_record_and_450_re_applies(pool: PgPool) {
             gone,
             ["edges_declaration_capture", "edges_tenancy_declared_guard"]
         );
+        let gone: Vec<_> = at_450.3.iter().filter(|x| !policies.contains(x)).collect();
+        assert_eq!(gone, ["edges_declared_by_a_writer"]);
     }
     assert_eq!(declaration(&pool, edge).await, (Some(w.g), None));
 
@@ -702,5 +786,3 @@ async fn the_450_undo_restores_260s_record_and_450_re_applies(pool: PgPool) {
     tx.commit().await.expect("commit");
     assert_eq!(objects(&pool).await, at_450);
 }
-        let gone: Vec<_> = at_450.3.iter().filter(|x| !policies.contains(x)).collect();
-        assert_eq!(gone, ["edges_declared_by_a_writer"]);
