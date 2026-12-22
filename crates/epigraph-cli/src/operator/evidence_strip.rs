@@ -1477,6 +1477,68 @@ mod tests {
         ));
     }
 
+    /// Under a placeholder DOI the new body names the asserting paper only to
+    /// readers who may read both the paper and that it asserts the claim, and
+    /// never the merged row.
+    #[test]
+    fn a_placeholder_rows_new_body_names_only_what_its_readers_may_read() {
+        let (signer, group) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let paper = |title: &str, licence: Option<&str>, visibility: &str, owner| {
+            let (title, licence) = (Some(title.to_string()), licence.map(str::to_string));
+            Paper::new(
+                Uuid::new_v4(),
+                title,
+                licence,
+                visibility.to_string(),
+                owner,
+            )
+        };
+        let world = Uuid::nil();
+        for (paper_at, edge_at, readable) in [
+            (("public", world), ("public", world), true),
+            (("public", world), ("group", group), false),
+            (("group", group), ("public", world), false),
+        ] {
+            let row = EvidenceRow {
+                id: Uuid::new_v4(),
+                claim_id: Uuid::new_v4(),
+                evidence_type: "reference".to_string(),
+                raw_content: Some("a passage".to_string()),
+                content_hash: ContentHasher::hash(b"a passage").to_vec(),
+                signature: None,
+                signer_id: Some(signer),
+                visibility: "public".to_string(),
+                owner_group_id: world,
+                doi: Some("unknown".to_string()),
+                target: Some("Page 1".to_string()),
+                has_vector: false,
+                sealed: false,
+            };
+            let asserting = Asserter {
+                paper: paper("The Work", Some("CC-BY-NC-4.0"), paper_at.0, paper_at.1),
+                keyed: true,
+                edge_visibility: edge_at.0.to_string(),
+                edge_owner: edge_at.1,
+            };
+            let merged = paper("Merged", None, "public", world);
+            let named = BTreeSet::from([signer]);
+            let Verdict::Strip(s) = judge_row(row, &[merged], &[asserting], &named) else {
+                panic!("not stripped");
+            };
+            let (title, licence) = if readable {
+                ("The Work", "licence: CC-BY-NC-4.0")
+            } else {
+                (NO_TITLE, "licence unknown")
+            };
+            assert!(
+                s.body.starts_with(&format!("Source: {title} (DOI")),
+                "{}",
+                s.body
+            );
+            assert!(s.body.contains(&format!("({licence})")), "{}", s.body);
+        }
+    }
+
     #[test]
     fn a_key_file_is_read_only_when_private_and_never_echoed() {
         use std::os::unix::fs::PermissionsExt;
