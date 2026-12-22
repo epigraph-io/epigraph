@@ -534,6 +534,183 @@ async fn every_http_edge_write_records_its_caller(pool: PgPool) {
     }
 }
 
+/// A call refused for its scope is not recorded: `check_scopes` comes before the
+/// `tool.invoked` event in every edge write handler, and nothing else is left.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_call_refused_for_its_scope_leaves_no_event(pool: PgPool) {
+    let w = world(&pool).await;
+    let edge = w.http_create().await;
+    let left = || async {
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM provenance_log), \
+                    (SELECT count(*) FROM edges)",
+        )
+        .fetch_one(&w.pool)
+        .await
+        .expect("counts");
+        counts
+    };
+    let before = left().await;
+    assert_eq!(
+        w.calls().await.len(),
+        1,
+        "CALIBRATION: the scoped call is recorded"
+    );
+
+    let mut weak = w.auth.clone();
+    weak.scopes = vec!["edges:read".to_string(), "claims:write".to_string()];
+    let weak = || Some(Extension(weak.clone()));
+    let create = CreateEdgeRequest {
+        source_id: w.over_mcp.0,
+        target_id: w.over_mcp.1,
+        source_type: "claim".to_string(),
+        target_type: "claim".to_string(),
+        relationship: "supports".to_string(),
+        properties: None,
+        labels: None,
+        valid_from: None,
+        valid_to: None,
+        if_not_exists: true,
+    };
+    let patch = PatchEdgeRequest {
+        valid_to: None,
+        properties: Some(json!({"note": "n"})),
+    };
+    let link = LinkHierarchicalRequest {
+        source_claim_id: w.http.0,
+        target_claim_id: w.over_mcp.0,
+        relationship: "decomposes_to".to_string(),
+        properties: None,
+    };
+    let relate = RelateClaimsRequest {
+        target_claim_id: w.http.1,
+        properties: None,
+    };
+    let refusals = [
+        create_edge(w.viewer().await, w.state(), weak(), Json(create))
+            .await
+            .err(),
+        patch_edge(w.viewer().await, w.state(), weak(), Path(edge), Json(patch))
+            .await
+            .err(),
+        delete_edge(w.viewer().await, w.state(), weak(), Path(edge))
+            .await
+            .err(),
+        create_hierarchical_edge(w.viewer().await, w.state(), weak(), Json(link))
+            .await
+            .err(),
+        relate_claims(
+            w.viewer().await,
+            w.state(),
+            weak(),
+            Path(w.http.0),
+            Json(relate),
+        )
+        .await
+        .err(),
+    ];
+    for refusal in refusals {
+        let refusal = format!("{:?}", refusal.expect("refused"));
+        assert!(refusal.contains("edges:write"), "by its scope: {refusal}");
+    }
+    assert_eq!(left().await, before, "(events, provenance rows, edges)");
+}
+
+/// Collects what a `tracing` subscriber writes.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The span of each provenance append names the record and the action, and
+/// neither the patch's content nor the ids and scopes of the caller's token.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_provenance_append_logs_no_patch_content_or_token(pool: PgPool) {
+    use epigraph_db::ProvenanceRepository;
+    use tracing_subscriber::fmt::format::FmtSpan;
+
+    let (client, principal) = (oauth_client(&pool).await, oauth_client(&pool).await);
+    let (writer, _) = seed_agent_with_group(&pool, "append-span").await;
+    let claim = seed_public_claim(&pool, writer, "append span").await;
+    let jti = Uuid::new_v4();
+    let scopes = ["scope-sentinel".to_string()];
+    let chain = [epigraph_db::repos::provenance::AUTO_POLICY_AUTHORIZER_ID];
+    let patch = json!({"note": "patch-sentinel"});
+    let mut conn = pool.acquire().await.expect("a connection");
+
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_span_events(FmtSpan::NEW)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    ProvenanceRepository::append(
+        &pool,
+        "claim",
+        claim,
+        "patch",
+        client,
+        principal,
+        &chain,
+        "auto_policy",
+        &[7; 32],
+        &[],
+        jti,
+        &scopes,
+        Some(&patch),
+    )
+    .await
+    .expect("append");
+    ProvenanceRepository::append_conn(
+        &mut conn,
+        "claim",
+        claim,
+        "patch",
+        client,
+        principal,
+        &chain,
+        "auto_policy",
+        &[7; 32],
+        &[],
+        jti,
+        &scopes,
+        Some(&patch),
+    )
+    .await
+    .expect("append_conn");
+    drop(guard);
+
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).expect("utf-8");
+    for span in ["append{", "append_conn{"] {
+        assert!(
+            log.lines()
+                .any(|l| l.contains(span) && l.contains(&claim.to_string())),
+            "CALIBRATION: the {span} span is captured with its record: {log}"
+        );
+    }
+    for absent in [
+        "patch-sentinel",
+        "scope-sentinel",
+        &jti.to_string(),
+        &client.to_string(),
+        &principal.to_string(),
+    ] {
+        assert!(!log.contains(absent), "{absent} was logged: {log}");
+    }
+}
+
 /// A `provenance_log` row the database refuses costs neither channel its edge
 /// or the edge's event, and a call with no token (stdio) leaves the event only.
 #[sqlx::test(migrations = "../../migrations")]
