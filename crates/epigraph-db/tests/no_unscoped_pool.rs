@@ -1564,8 +1564,8 @@ fn the_scan_root_resolves_and_is_not_empty() {
     // The count falls as files are converted: 40 once `routes/graph.rs` left
     // (backlog 82d84fc9). The floor only has to catch a scan that broke.
     assert!(
-        measured.len() > 30,
-        "expected >30 files to carry at least one {NEEDLE} site; found {}. \
+        measured.len() > 20,
+        "expected >20 files to carry at least one {NEEDLE} site; found {}. \
          A scanner that suddenly finds almost nothing has broken, not been fixed.",
         measured.len()
     );
