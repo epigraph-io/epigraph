@@ -466,10 +466,14 @@
     requestAnimationFrame(frame);
   }
 
+  /** Kept in front of every notice while a view link falls back to the map. */
+  let noticeLead = '';
+
   function setNotice(text) {
     if (!dom.notice) return;
-    dom.notice.textContent = text || '';
-    dom.notice.hidden = !text;
+    const words = [noticeLead, text].filter(Boolean).join(' ');
+    dom.notice.textContent = words;
+    dom.notice.hidden = !words;
   }
 
   function setCaption(text) {
@@ -3109,9 +3113,14 @@
     const offered = !NS.on && cfg[view];
     const claimId = uuid(res.claim_id);
     if (!offered || !claimId) {
-      // Said first, so a reason the claim cannot be opened replaces it.
-      setNotice('The ' + (view === 'timeline' ? 'Timeline' : 'Sources') + ' view is not offered on this map, so the link goes to the claim on the map.');
-      await goToResolved(res);
+      const lead = 'The ' + (view === 'timeline' ? 'Timeline' : 'Sources') + ' view is not offered on this map, so the link goes to the claim on the map.';
+      noticeLead = lead;
+      setNotice('');
+      try {
+        await goToResolved(res);
+      } finally {
+        if (noticeLead === lead) noticeLead = '';
+      }
       return;
     }
     const theme = await resolvedTheme(res);
@@ -3224,6 +3233,7 @@
   }
 
   async function followClaim(id) {
+    noticeLead = '';
     const key = 'c-' + simple(id);
     try {
       const res = await getJSON(cfg.resolve + encodeURIComponent(key), signalFor('resolve'));
@@ -3287,6 +3297,7 @@
   async function followHash() {
     const hash = location.hash;
     if (!HASH_KEY.test(hash)) return;
+    noticeLead = '';
     const view = VIEWS ? VIEWS.parseViewHash(hash) : null;
     const key = view ? view.key : hash.slice(1);
     if (key.startsWith('t-')) {
