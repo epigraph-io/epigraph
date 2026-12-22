@@ -32,7 +32,10 @@ pub const OFFLINE_EMBEDDING_SPACE: &str = "openai-3-large-3072";
 pub struct EmbeddingSpaceRow {
     pub id: Uuid,
     pub name: String,
+    pub model: String,
     pub dimension: i32,
+    /// Set for a local model's space, and only for one.
+    pub weights_hash: Option<String>,
     pub retired: bool,
 }
 
@@ -59,7 +62,9 @@ impl EmbeddingSpaceRow {
 pub struct StoredSpace {
     id: Uuid,
     name: String,
+    model: String,
     dimension: u32,
+    weights_hash: Option<String>,
 }
 
 impl StoredSpace {
@@ -72,13 +77,27 @@ impl StoredSpace {
         Some(Self {
             id: row.id,
             name: row.name.clone(),
+            model: row.model.clone(),
             dimension: u32::try_from(row.dimension).ok()?,
+            weights_hash: row.weights_hash.clone(),
         })
     }
 
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The model whose vectors the space holds.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// The weights a local model must run; `None` for an API model.
+    #[must_use]
+    pub fn weights_hash(&self) -> Option<&str> {
+        self.weights_hash.as_deref()
     }
 
     #[must_use]
@@ -178,7 +197,8 @@ impl EmbeddingSpaceRepository {
         executor: E,
     ) -> Result<Vec<EmbeddingSpaceRow>, DbError> {
         Ok(sqlx::query_as(
-            "SELECT id, name, dimension, retired_at IS NOT NULL AS retired \
+            "SELECT id, name, model, dimension, weights_hash, \
+                    retired_at IS NOT NULL AS retired \
                FROM embedding_spaces ORDER BY name",
         )
         .fetch_all(executor)
@@ -347,7 +367,9 @@ mod tests {
         EmbeddingSpaceRow {
             id: Uuid::nil(),
             name: name.into(),
+            model: "test-model".into(),
             dimension: 8,
+            weights_hash: Some("sha256:00".into()),
             retired,
         }
     }

@@ -173,11 +173,12 @@ Every reader of a vector takes a space, not a dimension:
   there before the parameter. The registry is not read.
 - **`openai-3-large-3072`, a retired space, an unknown name:** rejected.
 - **Any other space:** searched in `claim_embeddings`, with the query embedded by the provider this
-  process holds for that space (`EpiGraphMcpFull::with_space_embedder`). With none, the call is
-  rejected; it is never answered from the default. `epigraph-mcp-full` configures none yet, and
-  `POST /api/v1/recall` and `/recall/context` have only the default's provider, so both reject
-  every other space until a provider exists. The response echoes `space`, and so does the audit
-  row.
+  process holds for that space (`EpiGraphMcpFull::with_space_embedder`). The provider declares the
+  model and weights it runs, and one that differs from the registry row in model, weights or
+  dimension is an error. With no provider, the call is rejected; it is never answered from the default.
+  `epigraph-mcp-full` configures none yet, and `POST /api/v1/recall` and `/recall/context` have only
+  the default's provider, so both reject every other space until a provider exists. The response
+  echoes `space`, and so does the audit row.
 
 What a space does not have is rejected or left out, not borrowed from the default:
 

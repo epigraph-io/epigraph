@@ -4101,7 +4101,7 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "embedding_space.rs",
         "list",
         "READ of `embedding_spaces`, the deployment's registry of embedding spaces (migration 420): \
-         a name, a dimension and whether it is retired. It has no tenancy columns and no row \
+         a name, a model, its dimension and weights hash, and whether it is retired. It has no tenancy columns and no row \
          security, and says nothing about any claim or group.",
     ),
     // Backlog 57943a39: a verifier holding key BYTES asks whether they are a

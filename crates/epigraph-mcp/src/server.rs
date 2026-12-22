@@ -30,6 +30,25 @@ use epigraph_crypto::AgentSigner;
 /// minutes is one upsert per active principal per process per five minutes.
 pub const DEFAULT_AUTH_LINEAGE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// The query embedder of one embedding space other than the default, with the
+/// identity of the model it runs (backlog e54da21d).
+///
+/// `space`, `model` and `weights_hash` are what the PROVIDER was started with
+/// and checked, not what the registry says. [`EpiGraphMcpFull::space_embedder`]
+/// compares them with the registry row on every use, so a provider bound to
+/// another space's model is refused rather than searched with: two models of
+/// one dimension would otherwise give a plausible, wrong ranking.
+#[derive(Clone)]
+pub struct SpaceEmbedder {
+    /// The registered name of the space the provider is bound to.
+    pub space: String,
+    /// The model the provider runs, as `embedding_spaces.model` spells it.
+    pub model: String,
+    /// The hash of the weights it loaded; `None` for an API model.
+    pub weights_hash: Option<String>,
+    pub service: Arc<dyn epigraph_embeddings::service::EmbeddingService>,
+}
+
 #[derive(Clone)]
 pub struct EpiGraphMcpFull {
     pub(crate) tool_router: ToolRouter<Self>,
@@ -55,8 +74,7 @@ pub struct EpiGraphMcpFull {
     /// space name (backlog e54da21d). Empty unless
     /// [`Self::with_space_embedder`] is called: a reader asked for a space
     /// missing here is refused, never answered from `embedder`'s space.
-    pub(crate) space_embedders:
-        Arc<HashMap<String, Arc<dyn epigraph_embeddings::service::EmbeddingService>>>,
+    pub(crate) space_embedders: Arc<HashMap<String, SpaceEmbedder>>,
     pub(crate) read_only: bool,
     /// The federation gateway's routing table over downstream extension MCPs.
     /// Built once in `main` (from `EPIGRAPH_MCP_EXTENSIONS`) and injected into
@@ -1009,20 +1027,14 @@ impl EpiGraphMcpFull {
         self
     }
 
-    /// Serve the readers' `space` parameter for the registered space `name`,
-    /// embedding queries with `embedder` (backlog e54da21d). The caller vouches
-    /// that `embedder` runs that space's model; only the dimension can be
-    /// checked, when a query is embedded.
+    /// Serve the readers' `space` parameter for the space `embedder` is bound
+    /// to (backlog e54da21d).
     ///
     /// Consumed-self builder, like [`Self::with_auth_lineage_ttl`].
     #[must_use]
-    pub fn with_space_embedder(
-        mut self,
-        name: impl Into<String>,
-        embedder: Arc<dyn epigraph_embeddings::service::EmbeddingService>,
-    ) -> Self {
+    pub fn with_space_embedder(mut self, embedder: SpaceEmbedder) -> Self {
         let mut embedders = (*self.space_embedders).clone();
-        embedders.insert(name.into(), embedder);
+        embedders.insert(embedder.space.clone(), embedder);
         self.space_embedders = Arc::new(embedders);
         self
     }
@@ -1031,7 +1043,8 @@ impl EpiGraphMcpFull {
     ///
     /// # Errors
     /// `invalid_params` when this server has none for it, an internal error
-    /// when the configured one does not have the space's dimension.
+    /// when the configured one does not run the space's model, weights and
+    /// dimension.
     pub(crate) fn space_embedder(
         &self,
         space: &epigraph_db::StoredSpace,
@@ -1039,15 +1052,20 @@ impl EpiGraphMcpFull {
         let embedder = self.space_embedders.get(space.name()).ok_or_else(|| {
             crate::errors::from_service(epigraph_service::spaces::no_provider(space))
         })?;
-        if embedder.dimension() != space.dimension() as usize {
-            return Err(crate::errors::internal_error_text(format!(
-                "the embedder configured for space {} has dimension {}, not the space's {}",
-                space.name(),
-                embedder.dimension(),
-                space.dimension()
-            )));
-        }
-        Ok(embedder.as_ref())
+        let differs = if embedder.model != space.model() {
+            "model"
+        } else if embedder.weights_hash.as_deref() != space.weights_hash() {
+            "weights"
+        } else if embedder.service.dimension() != space.dimension() as usize {
+            "dimension"
+        } else {
+            return Ok(embedder.service.as_ref());
+        };
+        Err(crate::errors::internal_error_text(format!(
+            "the embedder configured for space {} does not match the registered {differs} of that \
+             space, so nothing was searched",
+            space.name()
+        )))
     }
 
     /// Return an error if the server is in read-only mode.

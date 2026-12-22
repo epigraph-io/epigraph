@@ -27,7 +27,7 @@ use epigraph_mcp::tools::memory::recall;
 use epigraph_mcp::tools::recall::recall_with_context;
 use epigraph_mcp::tools::themes::{get_theme, list_themes};
 use epigraph_mcp::tools::workflows::{find_workflow, store_workflow};
-use epigraph_mcp::EpiGraphMcpFull;
+use epigraph_mcp::{EpiGraphMcpFull, SpaceEmbedder};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -90,10 +90,20 @@ async fn bare_server(pool: &PgPool) -> EpiGraphMcpFull {
     EpiGraphMcpFull::new(plain, signer, embedder, false).with_scoped_pool(scoped)
 }
 
+/// The embedder [`register_space`] expects of `space`: axis 0 of `dimension`.
+fn embedder_for(space: &str, dimension: usize) -> SpaceEmbedder {
+    SpaceEmbedder {
+        space: space.into(),
+        model: "test-model".into(),
+        weights_hash: Some("test-weights".into()),
+        service: Arc::new(AxisZero(dimension)),
+    }
+}
+
 async fn space_server(pool: &PgPool) -> EpiGraphMcpFull {
     bare_server(pool)
         .await
-        .with_space_embedder(SPACE, Arc::new(AxisZero(8)))
+        .with_space_embedder(embedder_for(SPACE, 8))
 }
 
 async fn register_space(pool: &PgPool, name: &str, dimension: i32) -> Uuid {
@@ -428,15 +438,7 @@ async fn find_workflow_ranks_by_the_thesis_in_the_named_space(pool: PgPool) {
             .execute(&pool)
             .await
             .expect("goal embedding");
-        let thesis: Uuid = sqlx::query_scalar(
-            "SELECT c.id FROM edges e JOIN claims c ON c.id = e.target_id \
-              WHERE e.source_id = $1 AND e.relationship = 'executes' \
-                AND c.properties->>'kind' = 'workflow_thesis'",
-        )
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .expect("the workflow's thesis claim");
+        let thesis = thesis_of(&pool, id).await;
         if let Some(cos) = space_cos {
             store_in(&pool, c.space, thesis, &vector(8, cos, 5)).await;
         }
@@ -617,19 +619,61 @@ async fn a_space_that_cannot_be_searched_is_refused(pool: PgPool) {
         .await
         .expect("list_themes embeds nothing");
 
-    // A provider of the wrong dimension is a server fault, not an answer.
-    let wrong = bare_server(&pool)
+    // A provider that is not the space's is a server fault, not an answer. One
+    // of the right dimension would otherwise rank plausibly and wrongly.
+    let right = || embedder_for(SPACE, 8);
+    for (differs, embedder) in [
+        ("dimension", embedder_for(SPACE, 4)),
+        (
+            "model",
+            SpaceEmbedder {
+                model: "another-model".into(),
+                ..right()
+            },
+        ),
+        (
+            "weights",
+            SpaceEmbedder {
+                weights_hash: Some("other-weights".into()),
+                ..right()
+            },
+        ),
+        (
+            "weights",
+            SpaceEmbedder {
+                weights_hash: None,
+                ..right()
+            },
+        ),
+    ] {
+        let wrong = bare_server(&pool).await.with_space_embedder(embedder);
+        let e = recall(
+            &wrong,
+            &viewer,
+            params(json!({"query": QUERY, "space": SPACE})),
+        )
         .await
-        .with_space_embedder(SPACE, Arc::new(AxisZero(4)));
-    let e = recall(
-        &wrong,
-        &viewer,
-        params(json!({"query": QUERY, "space": SPACE})),
+        .expect_err(differs);
+        assert_eq!(e.code.0, -32603, "{differs}: {e:?}");
+        assert!(
+            e.message.contains(&format!("registered {differs}")),
+            "{differs}: {}",
+            e.message
+        );
+    }
+}
+
+/// The thesis claim of `workflow`.
+async fn thesis_of(pool: &PgPool, workflow: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT c.id FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE e.source_id = $1 AND e.relationship = 'executes' \
+            AND c.properties->>'kind' = 'workflow_thesis'",
     )
+    .bind(workflow)
+    .fetch_one(pool)
     .await
-    .expect_err("wrong dimension");
-    assert_eq!(e.code.0, -32603, "{e:?}");
-    assert!(e.message.contains("dimension 4"), "{}", e.message);
+    .expect("the workflow's thesis claim")
 }
 
 /// Options that read theme centroids, goal vectors or the columns have no
