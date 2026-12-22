@@ -85,6 +85,7 @@ function | epigraph_claim_embedding_guard() | owner=epigraph_maintenance | secur
 function | epigraph_claim_experiments_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=15981cc2a7a77888cfb645c2bd99e950 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_claim_is_compound(p_claim_id uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=ac006d1ad5eb2d1e8d9c504522914629 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_claim_tenancy_by_ids(p_ids uuid[]) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=4f468b38fe0a7b30de99141283911a6f | config=search_path=public, pg_temp | public_execute=false
+function | epigraph_claim_versions_frozen() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=ea4be01c974539a6ff1d70645cf12356 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_claims_block_widening() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=48728cf66ad07a7cae2d96a5f0577f5d | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_claims_require_operator_binding() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=9c575e0cd939487c9d866b234c962868 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_claims_require_tenancy() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=34ae82be5d1b42d134e5826b656d848e | config=search_path=public, pg_temp | public_execute=false
@@ -1645,7 +1646,7 @@ grant | table | claim_themes | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | claim_themes | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | claim_version_encryption | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | claim_version_encryption | epigraph_maintenance | INSERT,SELECT,UPDATE
-grant | table | claim_versions | epigraph_app | DELETE,INSERT,SELECT,UPDATE
+grant | table | claim_versions | epigraph_app | DELETE,SELECT,UPDATE
 grant | table | claim_versions | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | claim_withdrawals | epigraph_maintenance | INSERT,SELECT
 grant | table | claims | epigraph_app | DELETE,INSERT,SELECT,UPDATE

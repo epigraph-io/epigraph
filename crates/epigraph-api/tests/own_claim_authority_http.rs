@@ -385,19 +385,29 @@ async fn a_writers_supersede_records_the_writer_as_the_successors_author_edge(po
     );
 }
 
-/// Backlog 1a54283d (ruling R-85 (b)), over HTTP on the application role: the
-/// version-history row the supersede route writes for the successor names
-/// the agent that PERFORMED the act (`claim_versions.created_by` = W), not the
-/// author the successor inherits (H). The row is supplementary (a refused
-/// insert is logged and the act still commits), so its existence and its
-/// creator are asserted, not only the act's success.
+/// Backlog 1a54283d (ruling R-85 (b)), over HTTP on the application role:
+/// the agent that PERFORMED the act (W), not the author the successor
+/// inherits (H), is the act's recorded actor. Since migration 433
+/// `claim_versions` is frozen history: no version row is added (the table is
+/// unchanged, for the successor and overall) and the actor is the successor's
+/// `AUTHORED` act edge from W alone. Either layer alone yields that outcome
+/// (the route no longer writes the row, and 433 refuses an application INSERT),
+/// so this test pins the outcome; `viewer_spend_lint` and `visibility_lint`
+/// pin the route's deletion (their `ClaimVersionRepository::create` entries are
+/// gone, and a restored call or repo fn turns them red).
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_writers_supersede_records_the_writer_as_the_version_rows_creator(pool: PgPool) {
+async fn a_writers_supersede_writes_no_version_row_and_records_the_writer_as_authored(
+    pool: PgPool,
+) {
     let state = app_role_state(&pool).await;
     let (h, hg) = seed_agent_with_group(&pool, "r85-http-human").await;
     let (w, _) = seed_agent_with_group(&pool, "r85-http-writer").await;
     add_member(&pool, hg, w, "writer").await;
     let c = claim_of(&pool, h, hg, "group", "the group's claim").await;
+    let versions_before: i64 = sqlx::query_scalar("SELECT count(*) FROM claim_versions")
+        .fetch_one(&pool)
+        .await
+        .expect("count claim_versions");
 
     let (_, Json(resp)) = supersede_claim(
         ViewerExtractor(viewer(&pool, w).await),
@@ -415,17 +425,32 @@ async fn a_writers_supersede_records_the_writer_as_the_version_rows_creator(pool
         .await
         .expect("the successor");
     assert_eq!(author, h, "the successor inherits the predecessor's author");
-    let rows: Vec<(Option<Uuid>, String)> =
-        sqlx::query_as("SELECT created_by, content FROM claim_versions WHERE claim_id = $1")
+    let successor_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM claim_versions WHERE claim_id = $1")
             .bind(new)
-            .fetch_all(&pool)
+            .fetch_one(&pool)
             .await
             .expect("the successor's version rows");
     assert_eq!(
-        rows,
-        vec![(Some(w), format!("a correction of {c}"))],
-        "one version row for the successor, created by the acting writer W, not the \
-         inherited author H"
+        successor_rows, 0,
+        "no version row for the successor: claim_versions is frozen"
+    );
+    let versions_after: i64 = sqlx::query_scalar("SELECT count(*) FROM claim_versions")
+        .fetch_one(&pool)
+        .await
+        .expect("count claim_versions");
+    assert_eq!(
+        versions_after, versions_before,
+        "the supersede adds no claim_versions row anywhere"
+    );
+    assert_eq!(
+        authored_into(&pool, new).await,
+        vec![(
+            w,
+            "agent".to_string(),
+            serde_json::json!({"tool": "supersede_claim", "was_created": true, "supersede_act": "supersede_claim"}),
+        )],
+        "the acting writer W, not the inherited author H, is the successor's AUTHORED act edge"
     );
 }
 

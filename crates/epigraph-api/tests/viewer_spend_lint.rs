@@ -1528,7 +1528,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "supersede_claim",
         &[
             "ClaimRepository::supersede_act_conn",
-            "ClaimVersionRepository::create",
             "EventRepository::publish_or_log_conn",
             "supersede_session_or_deferral",
         ],
