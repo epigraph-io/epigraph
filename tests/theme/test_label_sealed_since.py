@@ -64,12 +64,12 @@ def _record(cur, theme_ids, at):
 def _run(monkeypatch, capsys, *extra):
     """label_themes_llm.main against the test DB, the Claude CLI replaced by a
     recorder. Returns (the `sealed-theme` ids printed, the prompts sent)."""
-    listed, prompts, _ = _run_with_cutoff(monkeypatch, capsys, *extra)
+    listed, prompts, _, _ = _run_with_cutoff(monkeypatch, capsys, *extra)
     return listed, prompts
 
 
 def _run_with_cutoff(monkeypatch, capsys, *extra, answers=True):
-    """As _run, plus the `next-cutoff` timestamps printed. With
+    """As _run, plus the `next-cutoff` timestamps printed, and stderr. With
     answers=False the CLI gives no valid answer, so every theme fails."""
     prompts = []
 
@@ -86,13 +86,13 @@ def _run_with_cutoff(monkeypatch, capsys, *extra, answers=True):
     )
     capsys.readouterr()
     status = L.main()
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
     listed = [line.split()[1] for line in out.splitlines() if line.startswith("sealed-theme ")]
     cutoffs = [
         line.split(" ", 1)[1] for line in out.splitlines() if line.startswith("next-cutoff ")
     ]
     assert status == (L.EXIT_SOME_FAILED if prompts and not answers else 0)
-    return listed, prompts, cutoffs
+    return listed, prompts, cutoffs, err
 
 
 def _labels(db, ids):
@@ -166,12 +166,18 @@ def test_only_a_complete_run_prints_the_next_cutoff(db, seed_agent, monkeypatch,
     db.commit()
     try:
         assert _run_with_cutoff(monkeypatch, capsys, *since, "--dry-run")[2] == []
-        listed, prompts, cutoffs = _run_with_cutoff(monkeypatch, capsys, *since, "--limit", "1")
+        listed, prompts, cutoffs, err = _run_with_cutoff(
+            monkeypatch, capsys, *since, "--limit", "1"
+        )
         assert (len(listed), len(prompts), cutoffs) == (2, 1, [])
-        _, prompts, cutoffs = _run_with_cutoff(monkeypatch, capsys, *since, answers=False)
+        advice = "without --limit or with --limit 2 or more"
+        assert advice in err, "the same --limit would pick the same first theme for ever"
+        _, prompts, cutoffs, err = _run_with_cutoff(monkeypatch, capsys, *since, answers=False)
         assert (len(prompts), cutoffs) == (2, [])
-        _, prompts, cutoffs = _run_with_cutoff(monkeypatch, capsys, *since, "--limit", "2")
+        assert "Not every sealed theme was relabelled" in err and advice not in err
+        _, prompts, cutoffs, _ = _run_with_cutoff(monkeypatch, capsys, *since, "--limit", "2")
         assert (len(prompts), len(cutoffs)) == (2, 1), "a limit that cut nothing is complete"
+        assert len(cutoffs[0].split()) == 1, f"one shell word: {cutoffs}"
     finally:
         db.rollback()
         with db.cursor() as cur:

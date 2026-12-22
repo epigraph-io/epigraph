@@ -61,7 +61,9 @@ Chaining runs: a run that relabelled every theme it listed prints
 `next-cutoff <timestamp>` on stdout. Pass that as the next run's
 --relabel-sealed-since and no seal is missed, one in flight during the run
 included (sealed_theme_ids_since). A dry run, a run cut by --limit and a run
-with a failure print none: repeat them with the same cutoff. That relies on the server clock: if it steps back
+with a failure print none: repeat them with the same cutoff, and a cut one
+without --limit or with one that covers every listed theme (a repeat starts
+from the first theme again). That relies on the server clock: if it steps back
 between the cutoff reading and a later seal, that seal can be stamped before
 the cutoff, so after such a step pass an earlier one. Seals written by a
 build from before the record carried its own write time stamped the seal
@@ -197,7 +199,11 @@ def sealed_theme_ids_since(conn, since):
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (PRIVATIZATION_LOCK_KEY,))
         # A seal gives up on the lock after 3 s, so never queue that long here.
         cur.execute("SET LOCAL lock_timeout = '1s'")
-        cur.execute("SELECT clock_timestamp()::text")
+        # UTC and with no space, so it is one shell word.
+        cur.execute(
+            "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', "
+            "'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
+        )
         cutoff = cur.fetchone()[0]
         cur.execute(
             """
@@ -742,7 +748,8 @@ def main():
         # The exact set, on stdout, one per line: what a dry run is for.
         for theme_id in sealed_ids:
             print(f"sealed-theme {theme_id}")
-        all_sealed = not args.limit or len(sealed_ids) <= args.limit
+        listed = len(sealed_ids)
+        all_sealed = not args.limit or listed <= args.limit
         if args.limit:
             sealed_ids = sealed_ids[: args.limit]
 
@@ -816,9 +823,14 @@ def main():
     )
     if sealed_ids is not None and not args.dry_run:
         if failed or not all_sealed:
+            # A repeat starts from the first theme again, so the same --limit
+            # would never reach the rest.
+            limit_advice = (
+                "" if all_sealed else f", without --limit or with --limit {listed} or more"
+            )
             print(
                 "Not every sealed theme was relabelled: run again with the same "
-                f"--relabel-sealed-since {args.relabel_sealed_since}",
+                f"--relabel-sealed-since {args.relabel_sealed_since}{limit_advice}",
                 file=sys.stderr,
             )
         else:
