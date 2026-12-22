@@ -2217,7 +2217,9 @@
     if (dom.panelStatus) dom.panelStatus.textContent = text || '';
   }
 
+  /** Empty the panel for a new view; the view it held stops loading. */
   function clearPanel(title) {
+    if (aborts.panel) aborts.panel.abort();
     if (dom.panelTitle) dom.panelTitle.textContent = title;
     while (dom.panelBody.firstChild) dom.panelBody.removeChild(dom.panelBody.firstChild);
     setPanelStatus('');
