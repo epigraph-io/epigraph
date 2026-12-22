@@ -29,6 +29,7 @@ use epigraph_db::{
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use tower::ServiceExt;
 use uuid::Uuid;
 use viewer_fixture::{as_role, database_url_for, downgraded_pool};
@@ -96,16 +97,15 @@ async fn registered_agent(pool: &PgPool, operator: Uuid) -> (Uuid, Uuid) {
         parent_agent_id: None,
         model: "test-model-7".to_string(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
-        group_folder: "g-authored".to_string(),
+        context_key: "g-authored".to_string(),
         group_id: None,
         signing_pubkey: Some(random32()),
-        identity_md: PromptFile::Absent,
-        global_claude_md: PromptFile::Absent,
-        group_claude_md: PromptFile::Stored(b"group rules\n".to_vec()),
-        learned_md: PromptFile::Absent,
+        parts: BTreeMap::from([(
+            "group_claude_md".to_string(),
+            PromptFile::Stored(b"group rules\n".to_vec()),
+        )]),
         in_prompt: json!({"global_claude_md": false, "group_claude_md": true, "learned_md": false}),
-        runner_version: Some("runner-test".to_string()),
-        host_sha: None,
+        host_meta: json!({"runner_version": "runner-test"}),
     };
     let out = as_role(pool, "epigraph_identity_attestor", |mut conn| async move {
         let r = AgentIdentityRepository::register(&mut conn, &reg).await;

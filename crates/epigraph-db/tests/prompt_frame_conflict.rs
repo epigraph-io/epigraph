@@ -29,6 +29,7 @@ mod fixture;
 use epigraph_db::{AgentIdentityRepository, IdentityRegistration, PromptFile};
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -88,16 +89,12 @@ fn identity(key: [u8; 32]) -> IdentityRegistration {
         parent_agent_id: None,
         model: "model-x".into(),
         prompt_hash: blake3::hash(&key).to_hex().to_string(),
-        group_folder: "g-frames".into(),
+        context_key: "g-frames".into(),
         group_id: None,
         signing_pubkey: None,
-        identity_md: PromptFile::Absent,
-        global_claude_md: PromptFile::Absent,
-        group_claude_md: PromptFile::Stored(text()),
-        learned_md: PromptFile::Absent,
+        parts: BTreeMap::from([("group_claude_md".to_string(), PromptFile::Stored(text()))]),
         in_prompt: json!({"group_claude_md": true}),
-        runner_version: None,
-        host_sha: None,
+        host_meta: json!({}),
     }
 }
 
@@ -227,12 +224,14 @@ async fn the_same_text_compressed_differently_is_accepted_and_the_stored_frame_k
         .await
         .expect("the same text, compressed differently, is accepted");
     assert!(r.agent_created && r.snapshot_created);
-    let named: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT group_claude_md FROM agent_prompt_snapshots WHERE id = $1")
-            .bind(r.snapshot_id)
-            .fetch_one(&pool)
-            .await
-            .expect("the snapshot");
+    let named: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT blob_hash FROM agent_prompt_snapshot_parts \
+              WHERE snapshot_id = $1 AND part_name = 'group_claude_md'",
+    )
+    .bind(r.snapshot_id)
+    .fetch_one(&pool)
+    .await
+    .expect("the snapshot");
     assert_eq!(
         named.as_deref(),
         Some(blake3::hash(&text()).as_bytes().as_slice())

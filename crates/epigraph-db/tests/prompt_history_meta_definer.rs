@@ -32,6 +32,7 @@ use epigraph_db::{
 };
 use serde_json::json;
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const META: &str =
@@ -77,17 +78,22 @@ async fn register(pool: &PgPool, group: &str, parent: Option<Uuid>) -> (Uuid, Uu
         parent_agent_id: parent,
         model: "model-x".into(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
-        group_folder: group.into(),
+        context_key: group.into(),
         group_id: None,
         signing_pubkey: Some(random32()),
-        identity_md: PromptFile::Absent,
-        global_claude_md: PromptFile::Absent,
-        group_claude_md: PromptFile::Stored(b"group rules\n".to_vec()),
-        learned_md: PromptFile::Stored(format!("lesson of {group}\n").into_bytes()),
+        parts: BTreeMap::from([
+            (
+                "group_claude_md".to_string(),
+                PromptFile::Stored(b"group rules\n".to_vec()),
+            ),
+            (
+                "learned_md".to_string(),
+                PromptFile::Stored(format!("lesson of {group}\n").into_bytes()),
+            ),
+        ]),
         in_prompt: json!({"identity_md": false, "global_claude_md": false,
                           "group_claude_md": true, "learned_md": true}),
-        runner_version: Some("runner-test".into()),
-        host_sha: None,
+        host_meta: json!({"runner_version": "runner-test"}),
     };
     fixture::as_role(pool, ATTESTOR, |mut conn| async move {
         let r = AgentIdentityRepository::register(&mut conn, &reg).await;
@@ -119,7 +125,7 @@ async fn scope_snapshots_to_writers(pool: &PgPool, writers: &[Uuid]) {
 async fn snapshot_row(pool: &PgPool, agent: Uuid, tag: &str, first_seen: DateTime<Utc>) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO agent_prompt_snapshots \
-             (agent_id, group_folder, model, prompt_hash, in_prompt, first_seen, last_seen) \
+             (agent_id, context_key, model, prompt_hash, in_prompt, first_seen, last_seen) \
          VALUES ($1, $2, 'model-x', $3, '{}'::jsonb, $4, $4) RETURNING id",
     )
     .bind(agent)
@@ -179,7 +185,8 @@ type Key = (
 );
 
 const ROWS_161: &str = "SELECT agent_id, relation, depth, readable, snapshot_id, \
-                                group_claude_md_hash, learned_md_hash \
+                                part_hashes[array_position(part_names, 'group_claude_md')], \
+                                part_hashes[array_position(part_names, 'learned_md')] \
                            FROM public.epigraph_agent_prompt_history($1)";
 const ROWS_268: &str = "SELECT agent_id, relation, depth, readable, snapshot_id, \
                                 group_claude_md_hash, learned_md_hash \
@@ -285,32 +292,39 @@ async fn the_definer_is_owned_pinned_content_free_and_granted_to_the_request_rol
         assert_eq!(can, expected, "{role} EXECUTE");
     }
 
-    let content = [
-        "identity_md bytea",
-        "global_claude_md bytea",
-        "group_claude_md bytea",
-        "learned_md bytea",
-    ];
     let full = columns(&catalog(&pool, HISTORY).await.result);
-    for col in content {
-        assert!(
-            full.iter().any(|c| c == col),
-            "CALIBRATION: 161 returns {col}: {full:?}"
-        );
-    }
-    let mut want: Vec<String> = full
-        .into_iter()
-        .filter(|c| !content.contains(&c.as_str()))
-        .collect();
-    want.extend([
-        "lineage_min_depth integer".to_string(),
-        "lineage_max_depth integer".to_string(),
-    ]);
-    assert_eq!(
-        columns(&c.result),
-        want,
-        "268 is 161's result without the content columns, plus the walk's extent"
+    assert!(
+        full.iter().any(|c| c == "part_contents bytea[]"),
+        "CALIBRATION: 161's read returns the contents: {full:?}"
     );
+    // 268's columns, in its order: an API built before 444 selects them by
+    // name. Then 444's.
+    let want = [
+        "agent_id uuid",
+        "relation text",
+        "depth integer",
+        "readable boolean",
+        "snapshot_id uuid",
+        "group_folder text",
+        "model text",
+        "prompt_hash text",
+        "in_prompt jsonb",
+        "blob_refused text[]",
+        "runner_version text",
+        "host_sha text",
+        "first_seen timestamp with time zone",
+        "last_seen timestamp with time zone",
+        "identity_md_hash bytea",
+        "global_claude_md_hash bytea",
+        "group_claude_md_hash bytea",
+        "learned_md_hash bytea",
+        "lineage_min_depth integer",
+        "lineage_max_depth integer",
+        "context_key text",
+        "host_meta jsonb",
+        "parts jsonb",
+    ];
+    assert_eq!(columns(&c.result), want, "hashes and metadata, no content");
     assert!(
         !c.src.contains("agent_prompt_blobs"),
         "268 never reads the blob table"

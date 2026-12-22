@@ -978,6 +978,7 @@ const NEITHER_SEED: u8 = 0x5E;
 /// server and the agent registered under the identity key.
 async fn rung0_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
     use epigraph_db::{AgentIdentityRepository, IdentityRegistration, PromptFile};
+    use std::collections::BTreeMap;
     let identity = epigraph_crypto::AgentSigner::from_bytes(&[RUNG0_IDENTITY_SEED; 32])
         .expect("identity key")
         .public_key();
@@ -988,16 +989,12 @@ async fn rung0_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
         parent_agent_id: None,
         model: "test-model-rung0".to_string(),
         prompt_hash: blake3::hash(&identity).to_hex().to_string(),
-        group_folder: "g-stdio-auth-rung0".to_string(),
+        context_key: "g-stdio-auth-rung0".to_string(),
         group_id: None,
         signing_pubkey: Some(signing.public_key()),
-        identity_md: PromptFile::Absent,
-        global_claude_md: PromptFile::Absent,
-        group_claude_md: PromptFile::Absent,
-        learned_md: PromptFile::Absent,
+        parts: BTreeMap::from([("learned_md".to_string(), PromptFile::Absent)]),
         in_prompt: json!({}),
-        runner_version: Some("runner-test".to_string()),
-        host_sha: None,
+        host_meta: json!({"runner_version": "runner-test"}),
     };
     let registered = fixture::as_role(pool, "epigraph_identity_attestor", |mut conn| async move {
         let r = AgentIdentityRepository::register(&mut conn, &reg).await;

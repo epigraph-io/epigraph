@@ -1,6 +1,10 @@
 //! Host-attested agent identity registration and prompt history (migration 161,
 //! agent identity lineage design D3/D4).
 //!
+//! A snapshot is a set of NAMED PARTS (migration 444): the host chooses the
+//! names, the key it files the prompt under (`context_key`) and what it says
+//! about itself (`host_meta`); nothing here knows any of them.
+//!
 //! The database stores each prompt file as a zstd frame addressed by the BLAKE3
 //! of its RAW bytes, and runs neither algorithm itself. This repository owns
 //! both ends:
@@ -44,6 +48,7 @@
 //!   and readable mark), which fetches that one blob row and no other.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -78,14 +83,6 @@ const ZSTD_LEVEL: i32 = 19;
 /// the decompression bound, so a stored frame cannot expand past it.
 pub const MAX_PROMPT_FILE_BYTES: usize = 8 * 1024 * 1024;
 
-/// The snapshot document's file keys, in the definer's order.
-const PROMPT_FILES: [&str; 4] = [
-    "identity_md",
-    "global_claude_md",
-    "group_claude_md",
-    "learned_md",
-];
-
 /// One prompt file at registration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptFile {
@@ -108,8 +105,9 @@ pub struct IdentityRegistration {
     pub model: String,
     /// The identity prompt hash: 64 lowercase hex characters.
     pub prompt_hash: String,
-    pub group_folder: String,
-    /// The tenancy group `group_folder` belongs to, when the host knows it
+    /// The key the host files this prompt under (opaque to the kernel).
+    pub context_key: String,
+    /// The tenancy group `context_key` belongs to, when the host knows it
     /// (migration 388). A non-admin operator reads a snapshot only if it
     /// writes this group, so a snapshot registered with `None` is readable
     /// by admins only.
@@ -117,14 +115,13 @@ pub struct IdentityRegistration {
     /// The agent's signing public key: bound if it has no active one, a no-op
     /// if it is the bound one, refused [`SIGNING_KEY_CONFLICT`] otherwise.
     pub signing_pubkey: Option<[u8; 32]>,
-    pub identity_md: PromptFile,
-    pub global_claude_md: PromptFile,
-    pub group_claude_md: PromptFile,
-    pub learned_md: PromptFile,
+    /// The prompt's parts, by the name the host gives each: a lowercase
+    /// letter, then lowercase letters, digits and underscores, at most 63.
+    pub parts: BTreeMap<String, PromptFile>,
     /// Which files actually reached the prompt (a JSON object).
     pub in_prompt: Value,
-    pub runner_version: Option<String>,
-    pub host_sha: Option<String>,
+    /// What the host says about itself, e.g. its versions (a JSON object).
+    pub host_meta: Value,
 }
 
 /// The outcome of [`AgentIdentityRepository::register`].
@@ -172,27 +169,24 @@ impl PromptBlob {
 #[derive(Debug, Clone)]
 pub struct PromptSnapshot {
     pub id: Uuid,
-    pub group_folder: String,
+    pub context_key: String,
     pub model: String,
     pub prompt_hash: String,
-    pub identity_md: Option<PromptBlob>,
-    pub global_claude_md: Option<PromptBlob>,
-    pub group_claude_md: Option<PromptBlob>,
-    pub learned_md: Option<PromptBlob>,
+    /// The stored parts, by name (a withheld one is absent here).
+    pub parts: BTreeMap<String, PromptBlob>,
     pub in_prompt: Value,
     /// Files the host refused to store, by name.
     pub blob_refused: Vec<String>,
     /// Files whose stored blob failed verification on this read (it did not
     /// decompress, exceeded the size bound, or no longer hashes to its key),
-    /// by name. Their field above is `None`: a blob that is not what its key
+    /// by name. They are not in `parts`: a blob that is not what its key
     /// says is never returned.
     pub withheld_files: Vec<String>,
-    /// The runner version and host build of the FIRST start in this state:
-    /// a snapshot is one per (agent, group, model, files, `in_prompt`,
-    /// refused files), and a later start that differs only in these two
-    /// bumps `last_seen` without recording them (design D4's key).
-    pub runner_version: Option<String>,
-    pub host_sha: Option<String>,
+    /// The host's metadata at the FIRST start in this state: a snapshot is
+    /// one per (agent, context, model, parts, `in_prompt`, refused files),
+    /// and a later start that differs only in this bumps `last_seen` without
+    /// recording it (design D4's key).
+    pub host_meta: Value,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
 }
@@ -218,19 +212,16 @@ pub struct PromptHistoryEntry {
 #[derive(Debug, Clone)]
 pub struct PromptSnapshotIndex {
     pub id: Uuid,
-    pub group_folder: String,
+    pub context_key: String,
     pub model: String,
     pub prompt_hash: String,
-    pub identity_md: Option<[u8; 32]>,
-    pub global_claude_md: Option<[u8; 32]>,
-    pub group_claude_md: Option<[u8; 32]>,
-    pub learned_md: Option<[u8; 32]>,
+    /// Each stored part's key, by part name.
+    pub parts: BTreeMap<String, [u8; 32]>,
     pub in_prompt: Value,
     /// Files the host refused to store, by name.
     pub blob_refused: Vec<String>,
     /// As in [`PromptSnapshot`]: the FIRST start in this state.
-    pub runner_version: Option<String>,
-    pub host_sha: Option<String>,
+    pub host_meta: Value,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
 }
@@ -359,19 +350,15 @@ struct IndexRow {
     depth: i32,
     readable: bool,
     snapshot_id: Option<Uuid>,
-    group_folder: Option<String>,
+    context_key: Option<String>,
     model: Option<String>,
     prompt_hash: Option<String>,
     in_prompt: Option<Value>,
     blob_refused: Option<Vec<String>>,
-    runner_version: Option<String>,
-    host_sha: Option<String>,
+    host_meta: Option<Value>,
     first_seen: Option<DateTime<Utc>>,
     last_seen: Option<DateTime<Utc>>,
-    identity_md_hash: Option<Vec<u8>>,
-    global_claude_md_hash: Option<Vec<u8>>,
-    group_claude_md_hash: Option<Vec<u8>>,
-    learned_md_hash: Option<Vec<u8>>,
+    parts: Option<sqlx::types::Json<BTreeMap<String, String>>>,
     lineage_min_depth: i32,
     lineage_max_depth: i32,
 }
@@ -383,31 +370,26 @@ struct HistoryRow {
     depth: i32,
     readable: bool,
     snapshot_id: Option<Uuid>,
-    group_folder: Option<String>,
+    context_key: Option<String>,
     model: Option<String>,
     prompt_hash: Option<String>,
     in_prompt: Option<Value>,
     blob_refused: Option<Vec<String>>,
-    runner_version: Option<String>,
-    host_sha: Option<String>,
+    host_meta: Option<Value>,
     first_seen: Option<DateTime<Utc>>,
     last_seen: Option<DateTime<Utc>>,
-    identity_md_hash: Option<Vec<u8>>,
-    identity_md: Option<Vec<u8>>,
-    global_claude_md_hash: Option<Vec<u8>>,
-    global_claude_md: Option<Vec<u8>>,
-    group_claude_md_hash: Option<Vec<u8>>,
-    group_claude_md: Option<Vec<u8>>,
-    learned_md_hash: Option<Vec<u8>>,
-    learned_md: Option<Vec<u8>>,
+    /// Three aligned arrays (migration 444), in name order.
+    part_names: Option<Vec<String>>,
+    part_hashes: Option<Vec<Vec<u8>>>,
+    part_contents: Option<Vec<Option<Vec<u8>>>>,
 }
 
 /// Registration and prompt history for host-attested agent identities.
 pub struct AgentIdentityRepository;
 
 impl AgentIdentityRepository {
-    /// The snapshot document the registration definer takes: each file as
-    /// `null`, `{"refused": true}`, or `{blob_hash, raw_size, codec, content}`
+    /// The snapshot document the registration definer takes (migration 444's
+    /// form): under `parts`, each file by name as `null`, `{"refused": true}`, or `{blob_hash, raw_size, codec, content}`
     /// with the BLAKE3 of the RAW bytes and the zstd frame, both hex.
     ///
     /// # Errors
@@ -442,14 +424,15 @@ impl AgentIdentityRepository {
                 }
             })
         };
+        let parts = reg
+            .parts
+            .iter()
+            .map(|(name, f)| Ok((name.clone(), file(f)?)))
+            .collect::<Result<serde_json::Map<_, _>, DbError>>()?;
         let mut doc = json!({
-            "identity_md": file(&reg.identity_md)?,
-            "global_claude_md": file(&reg.global_claude_md)?,
-            "group_claude_md": file(&reg.group_claude_md)?,
-            "learned_md": file(&reg.learned_md)?,
+            "parts": parts,
             "in_prompt": reg.in_prompt,
-            "runner_version": reg.runner_version,
-            "host_sha": reg.host_sha,
+            "host_meta": reg.host_meta,
         });
         // Only when known: a definer before migration 388 refuses the key.
         if let Some(group) = reg.group_id {
@@ -462,7 +445,8 @@ impl AgentIdentityRepository {
     /// file's `content` must decompress (under the reader's bound) to exactly
     /// `raw_size` bytes whose BLAKE3 is `blob_hash`. `null` and
     /// `{"refused": true}` entries pass; any other shape is left to the
-    /// definer, which refuses it.
+    /// definer, which refuses it. A document with no `parts` object (the form
+    /// before migration 444) is refused rather than passed unchecked.
     ///
     /// The definer cannot run zstd or BLAKE3, so it checks only the shape and,
     /// when the hash is already stored, the size: a frame under an existing
@@ -481,15 +465,19 @@ impl AgentIdentityRepository {
     /// decompress, or decompresses to the wrong size or to bytes that do not
     /// hash to its `blob_hash`.
     pub fn verify_snapshot_document(snapshot: &Value) -> Result<(), DbError> {
-        for file in PROMPT_FILES {
-            let Some(entry) = snapshot.get(file).and_then(Value::as_object) else {
+        let parts = snapshot
+            .get("parts")
+            .and_then(Value::as_object)
+            .ok_or_else(no_parts)?;
+        for (file, entry) in parts {
+            let Some(entry) = entry.as_object() else {
                 continue;
             };
             if entry.contains_key("refused") {
                 continue;
             }
             let invalid = |why: String| DbError::InvalidData {
-                reason: format!("snapshot.{file}: {why}; refusing to send it"),
+                reason: format!("snapshot.parts.{file}: {why}; refusing to send it"),
             };
             let decode = |key: &str| -> Result<Vec<u8>, DbError> {
                 entry
@@ -507,7 +495,7 @@ impl AgentIdentityRepository {
             // `verified_blob`'s reasons already start with "{file}: ".
             let blob = verified_blob(file, Some(hash), Some(content))
                 .map_err(|why| DbError::InvalidData {
-                    reason: format!("snapshot.{why}; refusing to send it"),
+                    reason: format!("snapshot.parts.{why}; refusing to send it"),
                 })?
                 .ok_or_else(|| invalid("no blob".into()))?;
             if blob.bytes.len() as u64 != raw_size {
@@ -545,8 +533,12 @@ impl AgentIdentityRepository {
         conn: &mut sqlx::PgConnection,
         snapshot: &mut Value,
     ) -> Result<(), DbError> {
-        for file in PROMPT_FILES {
-            let Some(entry) = snapshot.get_mut(file).and_then(Value::as_object_mut) else {
+        let parts = snapshot
+            .get_mut("parts")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(no_parts)?;
+        for (file, entry) in parts {
+            let Some(entry) = entry.as_object_mut() else {
                 continue;
             };
             if entry.contains_key("refused") {
@@ -571,7 +563,7 @@ impl AgentIdentityRepository {
             let Some(stored) = stored else { continue };
             let refuse = |why: String| DbError::InvalidData {
                 reason: format!(
-                    "snapshot.{file}: the frame already stored under its blob_hash {} {why}; \
+                    "snapshot.parts.{file}: the frame already stored under its blob_hash {} {why}; \
                      stored blobs are append-only, refusing to register",
                     hex::encode(&hash)
                 ),
@@ -623,7 +615,7 @@ impl AgentIdentityRepository {
         .bind(reg.parent_agent_id)
         .bind(&reg.model)
         .bind(&reg.prompt_hash)
-        .bind(&reg.group_folder)
+        .bind(&reg.context_key)
         .bind(reg.signing_pubkey.as_ref().map(|k| k.as_slice()))
         .bind(&snapshot)
         .fetch_one(&mut *conn)
@@ -649,11 +641,9 @@ impl AgentIdentityRepository {
         agent_id: Uuid,
     ) -> Result<Vec<PromptHistoryEntry>, DbError> {
         let rows = sqlx::query_as::<_, HistoryRow>(
-            "SELECT agent_id, relation, depth, readable, snapshot_id, group_folder, model, \
-                    prompt_hash, in_prompt, blob_refused, runner_version, host_sha, first_seen, \
-                    last_seen, identity_md_hash, identity_md, global_claude_md_hash, \
-                    global_claude_md, group_claude_md_hash, group_claude_md, learned_md_hash, \
-                    learned_md \
+            "SELECT agent_id, relation, depth, readable, snapshot_id, context_key, model, \
+                    prompt_hash, in_prompt, blob_refused, host_meta, first_seen, last_seen, \
+                    part_names, part_hashes, part_contents \
                FROM public.epigraph_agent_prompt_history($1)",
         )
         .bind(agent_id)
@@ -687,10 +677,9 @@ impl AgentIdentityRepository {
         let limit = i32::try_from(limit.clamp(1, PROMPT_HISTORY_PAGE_MAX))
             .expect("PROMPT_HISTORY_PAGE_MAX fits an i32");
         let rows = sqlx::query_as::<_, IndexRow>(
-            "SELECT agent_id, relation, depth, readable, snapshot_id, group_folder, model, \
-                    prompt_hash, in_prompt, blob_refused, runner_version, host_sha, first_seen, \
-                    last_seen, identity_md_hash, global_claude_md_hash, group_claude_md_hash, \
-                    learned_md_hash, lineage_min_depth, lineage_max_depth \
+            "SELECT agent_id, relation, depth, readable, snapshot_id, context_key, model, \
+                    prompt_hash, in_prompt, blob_refused, host_meta, first_seen, last_seen, \
+                    parts, lineage_min_depth, lineage_max_depth \
                FROM public.epigraph_agent_prompt_history_meta($1, $2, $3, $4, $5, $6)",
         )
         .bind(agent_id)
@@ -761,13 +750,20 @@ impl AgentIdentityRepository {
     }
 }
 
-fn blob_key(file: &str, hash: Option<Vec<u8>>) -> Result<Option<[u8; 32]>, DbError> {
-    hash.map(|h| {
-        <[u8; 32]>::try_from(h.as_slice()).map_err(|_| DbError::InvalidData {
+/// A document in no form this repository builds.
+fn no_parts() -> DbError {
+    DbError::InvalidData {
+        reason: "snapshot.parts is not an object; refusing to send it".into(),
+    }
+}
+
+fn blob_key(file: &str, hash: &str) -> Result<[u8; 32], DbError> {
+    hex::decode(hash)
+        .ok()
+        .and_then(|h| <[u8; 32]>::try_from(h.as_slice()).ok())
+        .ok_or_else(|| DbError::InvalidData {
             reason: format!("prompt history: the {file} key is not 32 bytes"),
         })
-    })
-    .transpose()
 }
 
 fn index_entry(r: IndexRow) -> Result<PromptHistoryIndexEntry, DbError> {
@@ -775,17 +771,19 @@ fn index_entry(r: IndexRow) -> Result<PromptHistoryIndexEntry, DbError> {
         None => None,
         Some(id) => Some(PromptSnapshotIndex {
             id,
-            group_folder: r.group_folder.unwrap_or_default(),
+            context_key: r.context_key.unwrap_or_default(),
             model: r.model.unwrap_or_default(),
             prompt_hash: r.prompt_hash.unwrap_or_default(),
-            identity_md: blob_key("identity_md", r.identity_md_hash)?,
-            global_claude_md: blob_key("global_claude_md", r.global_claude_md_hash)?,
-            group_claude_md: blob_key("group_claude_md", r.group_claude_md_hash)?,
-            learned_md: blob_key("learned_md", r.learned_md_hash)?,
+            parts: r
+                .parts
+                .map(|p| p.0)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, hash)| blob_key(&name, &hash).map(|key| (name, key)))
+                .collect::<Result<_, _>>()?,
             in_prompt: r.in_prompt.unwrap_or(Value::Null),
             blob_refused: r.blob_refused.unwrap_or_default(),
-            runner_version: r.runner_version,
-            host_sha: r.host_sha,
+            host_meta: r.host_meta.unwrap_or(Value::Null),
             first_seen: r.first_seen.unwrap_or_default(),
             last_seen: r.last_seen.unwrap_or_default(),
         }),
@@ -802,44 +800,38 @@ fn index_entry(r: IndexRow) -> Result<PromptHistoryIndexEntry, DbError> {
 fn history_entry(r: HistoryRow) -> PromptHistoryEntry {
     let snapshot = r.snapshot_id.map(|id| {
         let mut withheld_files = Vec::new();
-        let mut take =
-            |file: &str, hash: Option<Vec<u8>>, content: Option<Vec<u8>>| match verified_blob(
-                file, hash, content,
-            ) {
-                Ok(blob) => blob,
+        let mut parts = BTreeMap::new();
+        let names = r.part_names.unwrap_or_default();
+        let hashes = r.part_hashes.unwrap_or_default();
+        let contents = r.part_contents.unwrap_or_default();
+        for ((name, hash), content) in names.into_iter().zip(hashes).zip(contents) {
+            match verified_blob(&name, Some(hash), content) {
+                Ok(Some(blob)) => {
+                    parts.insert(name, blob);
+                }
+                // Unreachable: a key was given.
+                Ok(None) => {}
                 Err(reason) => {
                     tracing::warn!(
                         snapshot = %id,
-                        file,
+                        file = %name,
                         %reason,
                         "prompt history: withholding a stored file that failed verification"
                     );
-                    withheld_files.push(file.to_string());
-                    None
+                    withheld_files.push(name);
                 }
-            };
-        let identity_md = take("identity_md", r.identity_md_hash, r.identity_md);
-        let global_claude_md = take(
-            "global_claude_md",
-            r.global_claude_md_hash,
-            r.global_claude_md,
-        );
-        let group_claude_md = take("group_claude_md", r.group_claude_md_hash, r.group_claude_md);
-        let learned_md = take("learned_md", r.learned_md_hash, r.learned_md);
+            }
+        }
         PromptSnapshot {
             id,
-            group_folder: r.group_folder.unwrap_or_default(),
+            context_key: r.context_key.unwrap_or_default(),
             model: r.model.unwrap_or_default(),
             prompt_hash: r.prompt_hash.unwrap_or_default(),
-            identity_md,
-            global_claude_md,
-            group_claude_md,
-            learned_md,
+            parts,
             in_prompt: r.in_prompt.unwrap_or(Value::Null),
             blob_refused: r.blob_refused.unwrap_or_default(),
             withheld_files,
-            runner_version: r.runner_version,
-            host_sha: r.host_sha,
+            host_meta: r.host_meta.unwrap_or(Value::Null),
             first_seen: r.first_seen.unwrap_or_default(),
             last_seen: r.last_seen.unwrap_or_default(),
         }
@@ -895,16 +887,15 @@ mod tests {
             parent_agent_id: None,
             model: "m".into(),
             prompt_hash: "0".repeat(64),
-            group_folder: "g".into(),
+            context_key: "g".into(),
             group_id: None,
             signing_pubkey: None,
-            identity_md: PromptFile::Absent,
-            global_claude_md: PromptFile::Absent,
-            group_claude_md: PromptFile::Absent,
-            learned_md: learned,
+            parts: BTreeMap::from([
+                ("identity_md".into(), PromptFile::Absent),
+                ("learned_md".into(), learned),
+            ]),
             in_prompt: json!({}),
-            runner_version: None,
-            host_sha: None,
+            host_meta: json!({}),
         }
     }
 
@@ -932,7 +923,7 @@ mod tests {
         let raw = b"lesson one\nlesson two\n".to_vec();
         let doc = AgentIdentityRepository::snapshot_document(&reg(PromptFile::Stored(raw.clone())))
             .expect("document");
-        let f = &doc["learned_md"];
+        let f = &doc["parts"]["learned_md"];
         assert_eq!(
             f["blob_hash"],
             json!(blake3::hash(&raw).to_hex().to_string())
@@ -944,7 +935,7 @@ mod tests {
             zstd::bulk::decompress(&frame, MAX_PROMPT_FILE_BYTES).expect("frame"),
             raw
         );
-        assert_eq!(doc["identity_md"], Value::Null);
+        assert_eq!(doc["parts"]["identity_md"], Value::Null);
     }
 
     #[test]
@@ -999,7 +990,7 @@ mod tests {
     fn document_with_learned(learned: Value) -> Value {
         let mut doc =
             AgentIdentityRepository::snapshot_document(&reg(PromptFile::Absent)).expect("document");
-        doc["learned_md"] = learned;
+        doc["parts"]["learned_md"] = learned;
         doc
     }
 
@@ -1022,7 +1013,7 @@ mod tests {
         .expect_err("a frame that is not the hashed text must be refused");
         match err {
             DbError::InvalidData { reason } => {
-                assert!(reason.contains("snapshot.learned_md:"), "{reason}");
+                assert!(reason.contains("snapshot.parts.learned_md:"), "{reason}");
                 assert!(reason.contains("does not hash to its key"), "{reason}");
                 // Nothing is stored at write time: the refusal must not say
                 // it is, nor repeat the file key.
@@ -1098,12 +1089,33 @@ mod tests {
         AgentIdentityRepository::verify_snapshot_document(&document_with_learned(Value::Null))
             .expect("an absent file");
         let built = AgentIdentityRepository::snapshot_document(&IdentityRegistration {
-            identity_md: PromptFile::Stored(b"identity\n".to_vec()),
-            group_claude_md: PromptFile::Refused,
-            ..reg(PromptFile::Stored(raw))
+            parts: BTreeMap::from([
+                ("system_prompt".into(), PromptFile::Stored(raw)),
+                ("notes".into(), PromptFile::Refused),
+            ]),
+            ..reg(PromptFile::Absent)
         })
         .expect("document");
         AgentIdentityRepository::verify_snapshot_document(&built).expect("a built document");
+    }
+
+    /// The check covers every part whatever its name, and a document whose
+    /// files it would not look at (the form before migration 444) is refused,
+    /// not passed.
+    #[test]
+    fn a_part_of_any_name_is_checked_and_a_document_without_parts_is_refused() {
+        let frame = zstd::bulk::compress(b"other text", ZSTD_LEVEL).expect("compress");
+        let bad = entry(b"named text", &frame);
+        let err = AgentIdentityRepository::verify_snapshot_document(
+            &json!({"parts": {"a_new_part": bad.clone()}, "in_prompt": {}}),
+        )
+        .expect_err("a bad frame under a new name");
+        assert!(format!("{err:?}").contains("a_new_part"), "{err:?}");
+        let err = AgentIdentityRepository::verify_snapshot_document(
+            &json!({"learned_md": bad, "in_prompt": {}}),
+        )
+        .expect_err("the pre-444 form is not this repository's");
+        assert!(format!("{err:?}").contains("snapshot.parts"), "{err:?}");
     }
 
     /// A frame written by the PREVIOUS zstd binding (0.13.3 / zstd-safe 7.3.0,

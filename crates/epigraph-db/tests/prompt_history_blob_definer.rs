@@ -33,6 +33,7 @@ use epigraph_db::{
 };
 use serde_json::json;
 use sqlx::{Connection, PgConnection, PgPool};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const BLOB: &str = "public.epigraph_agent_prompt_history_blob(uuid, bytea)";
@@ -91,17 +92,22 @@ async fn register(pool: &PgPool, group: &str, parent: Option<Uuid>) -> Uuid {
         parent_agent_id: parent,
         model: "model-x".into(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
-        group_folder: group.into(),
+        context_key: group.into(),
         group_id: None,
         signing_pubkey: Some(random32()),
-        identity_md: PromptFile::Absent,
-        global_claude_md: PromptFile::Absent,
-        group_claude_md: PromptFile::Stored(SHARED.to_vec()),
-        learned_md: PromptFile::Stored(learned_of(group)),
+        parts: BTreeMap::from([
+            (
+                "group_claude_md".to_string(),
+                PromptFile::Stored(SHARED.to_vec()),
+            ),
+            (
+                "learned_md".to_string(),
+                PromptFile::Stored(learned_of(group)),
+            ),
+        ]),
         in_prompt: json!({"identity_md": false, "global_claude_md": false,
                           "group_claude_md": true, "learned_md": true}),
-        runner_version: Some("runner-test".into()),
-        host_sha: None,
+        host_meta: json!({"runner_version": "runner-test"}),
     };
     fixture::as_role(pool, ATTESTOR, |mut conn| async move {
         let r = AgentIdentityRepository::register(&mut conn, &reg).await;
@@ -225,14 +231,9 @@ async fn counted_read(
             .flatten()
             .map(|z| zstd::decode_all(z.as_slice()).expect("a zstd frame")),
             Read::History161 => sqlx::query_scalar::<_, Option<Vec<u8>>>(
-                "SELECT CASE $2 WHEN identity_md_hash      THEN identity_md \
-                                WHEN global_claude_md_hash THEN global_claude_md \
-                                WHEN group_claude_md_hash  THEN group_claude_md \
-                                ELSE learned_md END \
+                "SELECT part_contents[array_position(part_hashes, $2)] \
                    FROM public.epigraph_agent_prompt_history($1) \
-                  WHERE readable \
-                    AND $2 IN (identity_md_hash, global_claude_md_hash, group_claude_md_hash, \
-                               learned_md_hash) \
+                  WHERE readable AND $2 = ANY (part_hashes) \
                   LIMIT 1",
             )
             .bind(agent)
@@ -551,15 +552,10 @@ async fn content_as(
 
 /// 161's answer for one key: the content of the first readable row that
 /// names it (the route's read before 276).
-const FILE_161: &str = "SELECT CASE $2 WHEN identity_md_hash      THEN identity_md \
-                                       WHEN global_claude_md_hash THEN global_claude_md \
-                                       WHEN group_claude_md_hash  THEN group_claude_md \
-                                       ELSE learned_md END \
-                          FROM public.epigraph_agent_prompt_history($1) \
-                         WHERE readable \
-                           AND $2 IN (identity_md_hash, global_claude_md_hash, \
-                                      group_claude_md_hash, learned_md_hash) \
-                         LIMIT 1";
+const FILE_161: &str = "SELECT part_contents[array_position(part_hashes, $2)] \
+                   FROM public.epigraph_agent_prompt_history($1) \
+                  WHERE readable AND $2 = ANY (part_hashes) \
+                  LIMIT 1";
 const FILE_276: &str = "SELECT content FROM public.epigraph_agent_prompt_history_blob($1, $2)";
 
 /// As the agent's operator and as an unarmed custodian, 276 answers every key

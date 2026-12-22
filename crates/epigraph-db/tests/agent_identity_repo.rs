@@ -16,6 +16,7 @@ use epigraph_db::{
 };
 use serde_json::json;
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const ATTESTOR: &str = "epigraph_identity_attestor";
@@ -37,16 +38,17 @@ fn registration(files: [PromptFile; 4]) -> IdentityRegistration {
         parent_agent_id: None,
         model: "test-model-1".to_string(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
-        group_folder: "g-repo".to_string(),
+        context_key: "g-repo".to_string(),
         group_id: None,
         signing_pubkey: Some(random32()),
-        identity_md,
-        global_claude_md,
-        group_claude_md,
-        learned_md,
+        parts: BTreeMap::from([
+            ("identity_md".to_string(), identity_md),
+            ("global_claude_md".to_string(), global_claude_md),
+            ("group_claude_md".to_string(), group_claude_md),
+            ("learned_md".to_string(), learned_md),
+        ]),
         in_prompt: json!({"global_claude_md": true, "group_claude_md": true, "learned_md": true}),
-        runner_version: Some("runner-test".to_string()),
-        host_sha: None,
+        host_meta: json!({"runner_version": "runner-test"}),
     }
 }
 
@@ -130,8 +132,9 @@ async fn every_file_round_trips_byte_for_byte_under_its_raw_hash(pool: PgPool) {
     let operator = operate(&pool, out.agent_id).await;
 
     let stored: Vec<(i32, i32)> = sqlx::query_as(
-        "SELECT b.raw_size, octet_length(b.content) FROM agent_prompt_snapshots s \
-           JOIN agent_prompt_blobs b ON b.blob_hash = s.learned_md WHERE s.id = $1",
+        "SELECT b.raw_size, octet_length(b.content) FROM agent_prompt_snapshot_parts s \
+           JOIN agent_prompt_blobs b USING (blob_hash) \
+          WHERE s.snapshot_id = $1 AND s.part_name = 'learned_md'",
     )
     .bind(out.snapshot_id)
     .fetch_all(&pool)
@@ -155,19 +158,24 @@ async fn every_file_round_trips_byte_for_byte_under_its_raw_hash(pool: PgPool) {
         .expect("self entry");
     let snap = me.snapshot.as_ref().expect("a readable snapshot");
     assert_eq!(snap.id, out.snapshot_id);
-    assert!(snap.identity_md.is_none(), "an absent file stays absent");
+    assert!(
+        snap.parts.get("identity_md").is_none(),
+        "an absent file stays absent"
+    );
     assert!(snap.blob_refused.is_empty());
     for (got, want) in [
-        (&snap.global_claude_md, &global),
-        (&snap.group_claude_md, &group),
-        (&snap.learned_md, &learned),
+        (snap.parts.get("global_claude_md"), &global),
+        (snap.parts.get("group_claude_md"), &group),
+        (snap.parts.get("learned_md"), &learned),
     ] {
-        let blob = got.as_ref().expect("a stored file");
+        let blob = got.expect("a stored file");
         assert_eq!(&blob.bytes, want, "the file must come back byte for byte");
         assert_eq!(&blob.blob_hash, blake3::hash(want).as_bytes());
     }
     assert_eq!(
-        snap.group_claude_md.as_ref().map(|b| b.text().into_owned()),
+        snap.parts
+            .get("group_claude_md")
+            .map(|b| b.text().into_owned()),
         Some("groupe — règles locales ✓\n".to_string())
     );
 }
@@ -214,7 +222,7 @@ async fn a_blob_that_no_longer_matches_its_hash_is_withheld_not_fatal(pool: PgPo
         .and_then(|e| e.snapshot.as_ref())
         .expect("self snapshot");
     assert_eq!(
-        snap.group_claude_md.as_ref().map(|f| f.bytes.clone()),
+        snap.parts.get("group_claude_md").map(|f| f.bytes.clone()),
         Some(template.clone()),
         "CALIBRATION: the template reads before the tamper"
     );
@@ -228,7 +236,8 @@ async fn a_blob_that_no_longer_matches_its_hash_is_withheld_not_fatal(pool: PgPo
         .expect("disable the append-only guard (superuser, test only)");
     let n = sqlx::query(
         "UPDATE agent_prompt_blobs SET content = $1, raw_size = $2 \
-          WHERE blob_hash = (SELECT group_claude_md FROM agent_prompt_snapshots WHERE id = $3)",
+          WHERE blob_hash = (SELECT p.blob_hash FROM agent_prompt_snapshot_parts p \
+                               WHERE p.snapshot_id = $3 AND p.part_name = 'group_claude_md')",
     )
     .bind(&forged)
     .bind(b"a forged template\n".len() as i32)
@@ -262,12 +271,12 @@ async fn a_blob_that_no_longer_matches_its_hash_is_withheld_not_fatal(pool: PgPo
             .and_then(|e| e.snapshot.as_ref())
             .expect("self snapshot");
         assert!(
-            snap.group_claude_md.is_none(),
+            snap.parts.get("group_claude_md").is_none(),
             "a blob that does not hash to its key must not be returned"
         );
         assert_eq!(snap.withheld_files, vec!["group_claude_md".to_string()]);
         assert_eq!(
-            snap.learned_md.as_ref().map(|f| f.bytes.clone()),
+            snap.parts.get("learned_md").map(|f| f.bytes.clone()),
             Some(own),
             "the agent's other files are intact"
         );
@@ -295,8 +304,8 @@ async fn a_refused_file_is_named_and_an_absent_file_is_not(pool: PgPool) {
         .and_then(|e| e.snapshot.as_ref())
         .expect("self snapshot");
     assert_eq!(snap.blob_refused, vec!["learned_md".to_string()]);
-    assert!(snap.learned_md.is_none());
-    assert!(snap.identity_md.is_none());
+    assert!(snap.parts.get("learned_md").is_none());
+    assert!(snap.parts.get("identity_md").is_none());
     assert!(!snap.blob_refused.contains(&"identity_md".to_string()));
-    assert!(snap.group_claude_md.is_some());
+    assert!(snap.parts.get("group_claude_md").is_some());
 }

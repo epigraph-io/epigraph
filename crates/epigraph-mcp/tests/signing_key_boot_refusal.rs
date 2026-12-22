@@ -14,6 +14,7 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -159,16 +160,15 @@ async fn register(pool: &PgPool, identity: [u8; 32], signing: [u8; 32]) -> Uuid 
         parent_agent_id: None,
         model: "test-model-s2-boot".to_string(),
         prompt_hash: blake3::hash(&identity).to_hex().to_string(),
-        group_folder: "g-s2-boot".to_string(),
+        context_key: "g-s2-boot".to_string(),
         group_id: None,
         signing_pubkey: Some(signing),
-        identity_md: PromptFile::Absent,
-        global_claude_md: PromptFile::Absent,
-        group_claude_md: PromptFile::Absent,
-        learned_md: PromptFile::Stored(b"boot lesson\n".to_vec()),
+        parts: BTreeMap::from([(
+            "learned_md".to_string(),
+            PromptFile::Stored(b"boot lesson\n".to_vec()),
+        )]),
         in_prompt: json!({"learned_md": true}),
-        runner_version: None,
-        host_sha: None,
+        host_meta: json!({}),
     };
     fixture::as_role(pool, ATTESTOR, |mut conn| async move {
         let r = AgentIdentityRepository::register(&mut conn, &reg).await;
