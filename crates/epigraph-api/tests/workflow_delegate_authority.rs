@@ -4,7 +4,8 @@
 //! its MCP twin `tools/workflow_authority.rs`, authenticated and stdio arms)
 //! decides on the workflow's OWNER GROUP alone: an edit needs a live writer
 //! (or admin) of it, a retirement a live admin of it, and the audited
-//! `claims:admin` arm stays over HTTP. An agent whose live operator link names
+//! `claims:admin` arm stays over HTTP for edits, never for a retirement
+//! (ruling 99bf36ee). An agent whose live operator link names
 //! the workflow's submitter (a DELEGATE), the submitter's operator, and the
 //! recorded submitter itself hold nothing by that standing. This suite pins
 //! it on every transport: a delegate is refused where it does not write the

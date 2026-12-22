@@ -5,7 +5,8 @@
 //! live WRITER of that group; a retirement (`deprecate_workflow`,
 //! `delete_step`) needs a live ADMIN of it. The recorded submitter, its
 //! operator and its delegate admit nothing of their own; the audited
-//! `claims:admin` arm stays (HTTP only).
+//! `claims:admin` arm stays for edits (HTTP only) and is no arm of a
+//! retirement (ruling 99bf36ee).
 //!
 //! Each case runs on the APPLICATION ROLE (`epigraph_app`, no BYPASSRLS) and
 //! on the SUPERUSER harness, so a refusal is the gate's and never row
@@ -16,8 +17,8 @@
 //! * (b) a NEW agent that writes the head's owner group (never the submitter)
 //!   publishes generation N+1 and evolves its step (ee290133);
 //! * (c) hierarchical `deprecate_workflow` and `delete_step` refuse a plain
-//!   writer of the owner group and admit its admin; `claims:admin` deprecates
-//!   through the audited arm;
+//!   writer of the owner group, and a `claims:admin` token that administers
+//!   no owner group, and admit its admin;
 //! * (d) flat `deprecate_workflow` refuses a claim with no `workflow` label,
 //!   and refuses a writer (not admin) of a flat workflow claim's owner group;
 //!   its cascade is all-or-nothing;
