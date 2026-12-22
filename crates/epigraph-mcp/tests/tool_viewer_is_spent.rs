@@ -1513,6 +1513,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "labels_for_resolved_claim",
         &["GroupMembershipRepository::owner_group_control_conn"],
     ),
+    // resolves: `Viewer::resolve`, the acting agent's live memberships, read to
+    // stamp the operator CLI's privileged ingest transaction with its principal
+    // (`stamp_transaction_as`, which spends the viewer). The agent is the signer
+    // the ingest already credits, never an argument; a failed read stamps
+    // nothing and warns. It returns no row.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "stamp_privileged_ingest",
+        &["Viewer::resolve"],
+    ),
     // no SQL: `spawn_ingest_embeds` queues the walk's embeddings on the host's
     // background tasks after `walk_document` returned (backlog 15f37caf split the
     // walk on `&Ctx` from this host-generic shell); it returns a count.
