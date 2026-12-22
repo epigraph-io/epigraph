@@ -2492,6 +2492,97 @@ async fn the_447_undo_restores_each_old_path(pool: PgPool) {
     );
 }
 
+/// A person who is the agent of an active human OAuth client, registered as a
+/// human operator through the definer.
+async fn register_person(pool: &PgPool) -> uuid::Uuid {
+    let person = uuid::Uuid::new_v4();
+    let key: Vec<u8> = person.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query("INSERT INTO public.agents (id, public_key, agent_type) VALUES ($1, $2, 'human')")
+        .bind(person)
+        .bind(&key)
+        .execute(pool)
+        .await
+        .expect("seed a person");
+    let client = seed_oauth_client(pool, "active").await;
+    sqlx::query("UPDATE public.oauth_clients SET agent_id = $1 WHERE id = $2")
+        .bind(person)
+        .bind(client)
+        .execute(pool)
+        .await
+        .expect("the person is the agent of an active human client");
+    sqlx::query("SELECT * FROM public.epigraph_register_human_operator($1, 'why')")
+        .bind(person)
+        .execute(pool)
+        .await
+        .expect("register the person");
+    person
+}
+
+/// Why `docs/runbooks/447-undo.sql` runs before `docs/runbooks/271-undo.sql`:
+/// 271's undo unpins the INVOKER edge triggers, which then inherit the path of
+/// the definer that fired them. On 447's path the edge check of an operator
+/// link and the edge cascade of the telemetry prune no longer resolve; 447's
+/// undo puts both back to work, so it is also the repair for the wrong order.
+#[sqlx::test(migrations = false)]
+async fn the_271_undo_breaks_edge_writing_definers_until_447_is_undone(pool: PgPool) {
+    /// The SQLSTATE of an operator link (inserts an edge) and of a telemetry
+    /// prune (deletes an event, whose trigger deletes its edges).
+    async fn link_and_prune(pool: &PgPool, operator: uuid::Uuid) -> [Option<String>; 2] {
+        let agent = seed_plain_agent(pool).await;
+        sqlx::query(
+            "INSERT INTO public.events (event_type, payload, graph_version, created_at) \
+             VALUES ('tool.invoked', '{}'::jsonb, 0, now() - interval '200 days')",
+        )
+        .execute(pool)
+        .await
+        .expect("seed an expired telemetry event");
+        let link = sqlx::query("SELECT * FROM public.epigraph_link_retired_agent($1, $2)")
+            .bind(agent)
+            .bind(operator)
+            .execute(pool)
+            .await;
+        let prune =
+            sqlx::query_scalar::<_, i64>("SELECT public.epigraph_prune_telemetry_events(90)")
+                .fetch_one(pool)
+                .await;
+        if let Ok(n) = &prune {
+            assert!(*n > 0, "CALIBRATION: the prune deleted an event");
+        }
+        for r in [link.as_ref().err(), prune.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(r.as_database_error().is_some(), "a database error: {r}");
+        }
+        [sqlstate(&link), sqlstate(&prune)]
+    }
+    migrate(&pool, &below(448)).await.expect("migrate to 447");
+    let operator = register_person(&pool).await;
+    assert_eq!(
+        link_and_prune(&pool, operator).await,
+        [None, None],
+        "at 447"
+    );
+    sqlx::raw_sql(&repo_text("docs/runbooks/271-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("271's undo alone");
+    assert_eq!(
+        link_and_prune(&pool, operator).await,
+        [Some("42883".to_string()), Some("42P01".to_string())],
+        "271's undo with 447 still applied"
+    );
+    sqlx::raw_sql(&repo_text("docs/runbooks/447-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("447's undo");
+    assert_eq!(
+        link_and_prune(&pool, operator).await,
+        [None, None],
+        "both undone"
+    );
+}
+
 /// Every SQL-language definer off `public` is accepted by PostgreSQL's own
 /// validator on its pinned path: `CREATE OR REPLACE` with
 /// `check_function_bodies` on parses and resolves the whole body under the
@@ -2542,28 +2633,7 @@ async fn every_sql_definer_off_public_validates_on_its_pinned_path(pool: PgPool)
 #[sqlx::test(migrations = false)]
 async fn the_human_operator_audit_ignores_a_public_overload_from_447(pool: PgPool) {
     async fn audited_reason(pool: &PgPool) -> Option<String> {
-        let person = uuid::Uuid::new_v4();
-        let key: Vec<u8> = person.as_bytes().iter().copied().cycle().take(32).collect();
-        sqlx::query(
-            "INSERT INTO public.agents (id, public_key, agent_type) VALUES ($1, $2, 'human')",
-        )
-        .bind(person)
-        .bind(&key)
-        .execute(pool)
-        .await
-        .expect("seed a person");
-        let client = seed_oauth_client(pool, "active").await;
-        sqlx::query("UPDATE public.oauth_clients SET agent_id = $1 WHERE id = $2")
-            .bind(person)
-            .bind(client)
-            .execute(pool)
-            .await
-            .expect("the person is the agent of an active human client");
-        sqlx::query("SELECT * FROM public.epigraph_register_human_operator($1, 'why')")
-            .bind(person)
-            .execute(pool)
-            .await
-            .expect("register the person");
+        let person = register_person(pool).await;
         sqlx::query_scalar(
             "SELECT details->>'reason' FROM public.security_events \
               WHERE event_type = 'operator.human_registered' AND agent_id = $1",
