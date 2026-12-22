@@ -166,7 +166,7 @@ async fn each_space_reports_its_own_missing_stale_and_sealed_vectors(pool: PgPoo
     .expect("register space");
 
     let mut c = Vec::new();
-    for i in 0..12 {
+    for i in 0..14 {
         c.push(seed_claim(&pool, agent, &format!("audit claim {i}")).await);
     }
     // Owed nothing in any space, whatever else holds.
@@ -187,15 +187,19 @@ async fn each_space_reports_its_own_missing_stale_and_sealed_vectors(pool: PgPoo
     for claim in c[0..4].iter().chain(&c[6..9]) {
         store(&pool, *claim, local, 8).await;
     }
-    // A row of the default space's id does not fill the gap in its column.
-    store(&pool, c[9], SMALL, 1536).await;
+    // A row of the default space's id does not fill the gap in its column, but
+    // it is stale (c12) or sealed (c13) like any other vector of the space.
+    for i in [9, 12, 13] {
+        store(&pool, c[i], SMALL, 1536).await;
+    }
 
-    // Stale: c5 (default only), c0 and c1 (all three). Sealed: c2 (all three),
-    // c4 (default and 3072), c6, c7 and c8 (default and local-8).
-    for i in [0, 1, 5] {
+    // Stale: c5 and c12 (default only), c0 and c1 (all three). Sealed: c2 (all
+    // three), c4 (default and 3072), c6, c7 and c8 (default and local-8), c13
+    // (default only).
+    for i in [0, 1, 5, 12] {
         past_the_guards(&pool, RETIRE, c[i]).await;
     }
-    for i in [2, 4, 6, 7, 8] {
+    for i in [2, 4, 6, 7, 8, 13] {
         past_the_guards(&pool, SEAL, c[i]).await;
     }
     cancel_outbox(&pool).await;
@@ -205,7 +209,7 @@ async fn each_space_reports_its_own_missing_stale_and_sealed_vectors(pool: PgPoo
     // space.
     assert_eq!(
         numbers(&report, "openai-3-small-1536"),
-        (Some(3), 3, 5),
+        (Some(3), 4, 6),
         "{report}"
     );
     assert_eq!(
@@ -278,4 +282,73 @@ async fn live_missing_is_counted_against_the_space_s_own_store(pool: PgPool) {
     assert_eq!(numbers(&report, "old-8"), (None, 0, 0), "{report}");
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(claude_md_live_missing(&pool).await, 4);
+}
+
+/// A sealed evidence row that kept its vector fails the run on its own, with
+/// no sealed claim anywhere, and is counted in the space whose column holds
+/// it. A claim of a plan that opted out of embedding is owed no vector.
+#[sqlx::test(migrations = "../../migrations")]
+async fn sealed_evidence_fails_the_run_and_an_opted_out_plan_is_owed_nothing(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let owed = seed_claim(&pool, agent, "an ordinary claim").await;
+    let opted_out = seed_claim(&pool, agent, "a step of an opted-out plan").await;
+    let workflow: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, metadata, embed_opt_out) \
+         VALUES (gen_random_uuid(), 'opted-out', 0, 'g', '{}'::jsonb, true) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("seed workflow");
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'workflow', $2, 'claim', 'executes')",
+    )
+    .bind(workflow)
+    .bind(opted_out)
+    .execute(&pool)
+    .await
+    .expect("executes edge");
+    // Two evidence rows with a vector, one of them sealed.
+    let mut evidence = Vec::new();
+    for text in ["sealed evidence", "plain evidence"] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO evidence (claim_id, evidence_type, content_hash, raw_content, embedding) \
+             VALUES ($1, 'document', sha256($2::bytea), $2, $3::vector) RETURNING id",
+        )
+        .bind(owed)
+        .bind(text)
+        .bind(vector(1536))
+        .fetch_one(&pool)
+        .await
+        .expect("seed evidence");
+        evidence.push(id);
+    }
+    past_the_guards(
+        &pool,
+        "INSERT INTO evidence_encryption (evidence_id, group_id, epoch, privacy_tier, \
+                                          encrypted_content) \
+         SELECT id, owner_group_id, 0, 'fully_private', decode('0badc0de', 'hex') \
+           FROM evidence WHERE id = $1",
+        evidence[0],
+    )
+    .await;
+    cancel_outbox(&pool).await;
+
+    let (code, report, stderr) = audit(&pool).await;
+    for (space, sealed) in [("openai-3-small-1536", 1), ("openai-3-large-3072", 0)] {
+        assert_eq!(
+            numbers(&report, space),
+            (Some(1), 0, 0),
+            "{space}: {report}"
+        );
+        let row = report
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|r| r["space"] == space)
+            .expect("space");
+        assert_eq!(row["sealed_evidence_with_embedding"], sealed, "{report}");
+    }
+    assert_eq!(code, Some(3), "{stderr}");
+    assert_eq!(claude_md_live_missing(&pool).await, 1);
 }

@@ -115,3 +115,37 @@ pub(crate) fn refuse_default_space_only(
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A front end that did not resolve the space it was asked for, or resolved
+    /// another, is refused; the default agrees with no space only.
+    #[test]
+    fn the_resolved_space_must_be_the_named_one() {
+        let space = StoredSpace::from_row(&epigraph_db::EmbeddingSpaceRow {
+            id: uuid::Uuid::nil(),
+            name: "local-8".into(),
+            model: "test-model".into(),
+            dimension: 8,
+            weights_hash: None,
+            retired: false,
+        })
+        .expect("a stored space");
+        for (named, resolved, agrees) in [
+            (None, None, true),
+            (Some(DEFAULT_EMBEDDING_SPACE), None, true),
+            (Some("local-8"), Some(&space), true),
+            (Some("local-8"), None, false),
+            (Some("local-9"), Some(&space), false),
+            (None, Some(&space), false),
+        ] {
+            assert_eq!(
+                require_named_space(named, resolved).is_ok(),
+                agrees,
+                "{named:?} resolved to {resolved:?}"
+            );
+        }
+    }
+}

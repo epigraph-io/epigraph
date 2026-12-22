@@ -786,6 +786,70 @@ async fn a_failed_workflow_search_in_a_named_space_is_an_error(pool: PgPool) {
     assert_eq!(e.code.0, -32603, "{e:?}");
 }
 
+/// Affinity is measured on default goal vectors. The space here has the
+/// default's dimension, so a query vector that reached them would be compared
+/// without an error and reported.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_named_space_of_the_default_s_dimension_reports_no_affinity(pool: PgPool) {
+    let c = seed(&pool).await;
+    let wide = register_space(&pool, "local-1536", 1536).await;
+    let writer = common::build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let public = fixture::public_viewer(&pool).await;
+    let id = stored_workflow(&writer, &public, "temper steel blades").await;
+    store_in(
+        &pool,
+        wide,
+        thesis_of(&pool, id).await,
+        &vector(1536, 0.9, 5),
+    )
+    .await;
+    sqlx::query("UPDATE workflows SET goal_embedding = $2::vector WHERE id = $1")
+        .bind(id)
+        .bind(vector(1536, 0.9, 5))
+        .execute(&pool)
+        .await
+        .expect("goal embedding");
+    sqlx::query(
+        "INSERT INTO behavioral_executions (workflow_id, goal_text, success, goal_embedding) \
+         VALUES ($1, 'an earlier run', true, $2::vector)",
+    )
+    .bind(id)
+    .bind(vector(1536, 1.0, 1))
+    .execute(&pool)
+    .await
+    .expect("run");
+    let server = bare_server(&pool)
+        .await
+        .with_space_embedder(embedder_for("local-1536", 1536));
+    let viewer = viewer_of(&pool, c.stranger).await;
+
+    let named = json_of(
+        &find_workflow(
+            &server,
+            &viewer,
+            params(json!({"goal": QUERY, "min_truth": 0.0, "space": "local-1536"})),
+        )
+        .await
+        .expect("find_workflow"),
+    );
+    assert_eq!(named[0]["workflow_id"], json!(id), "{named}");
+    assert!(named[0].get("behavioral_affinity").is_none(), "{named}");
+
+    // The default space, same vector: the run is there to be found.
+    let default = json_of(
+        &epigraph_mcp::tools::workflows::__test_only::find_workflow_with_pgvec(
+            &server,
+            &viewer,
+            params(json!({"goal": QUERY, "min_truth": 0.0})),
+            Some(vector(1536, 1.0, 1)),
+        )
+        .await
+        .expect("default find_workflow"),
+    );
+    assert_eq!(default[0]["workflow_id"], json!(id), "{default}");
+    assert!(default[0]["behavioral_affinity"].is_number(), "{default}");
+}
+
 /// Options that read theme centroids, goal vectors or the columns have no
 /// counterpart in another space, and are refused there only.
 #[sqlx::test(migrations = "../../migrations")]
