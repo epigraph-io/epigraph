@@ -409,7 +409,7 @@ fn only_begin_claim_act_borrows_the_server_stamp() {
     );
 }
 
-/// Scan 8 (ownership P5, migration 436). `SecurityEventRepository::record_admin_borrow`
+/// Scan 8 (ownership P5, migration 439). `SecurityEventRepository::record_admin_borrow`
 /// records a `claims:admin` borrow on the borrowed transaction, and the claims
 /// trigger then credits the recorded caller across humans. Its sanctioned calls
 /// in the whole workspace are two, both in `tools/supersede.rs`:

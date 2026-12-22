@@ -210,7 +210,7 @@ pub struct CascadeTrigger {
     /// Why the cascade runs.
     pub cause: CascadeCause,
     /// The agent that called: the session principal of the act's stamped
-    /// transaction, or on a recorded `claims:admin` borrow (migration 436) the
+    /// transaction, or on a recorded `claims:admin` borrow (migration 439) the
     /// calling admin, not the agent that lent its stamp. This is the audit
     /// row's `agent_id`.
     pub agent_id: Option<Uuid>,

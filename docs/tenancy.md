@@ -564,7 +564,7 @@ credits the successor to its writer (the stamped actor, or on a claims:admin
 borrow the calling admin) and records that writer as the successor's
 `AUTHORED` act edge, so the act meets the writer branch of this rule with
 author == writer, and the predecessor keeps its author; successors written
-before P3 keep the author they inherited (no backfill). Since migration 436
+before P3 keep the author they inherited (no backfill). Since migration 439
 (backlog 09c2f9d0) an application INSERT of the inherited shape gets no
 relief: a writer that is not the successor's author is checked like any other
 writer (bound, a writer of the owner group) and the author is attributed to
@@ -625,7 +625,7 @@ in `epigraph.borrow_actor_id` (transaction-local) and the trigger binds that
 agent in place of the principal (migration 389), so an admin bound to no human
 (`OPL01`), or whose human does not write the claim's group (`OPL02`), is
 refused there however the server agent is bound. The one exception is a
-RECORDED borrow (migration 436): `begin_claim_act` calls the definer
+RECORDED borrow (migration 439): `begin_claim_act` calls the definer
 `epigraph_record_admin_borrow` on the borrowed transaction, which refuses
 unless the session principal is the registered 'mcp-server' system agent
 (`ABR02`) and the caller's client is a live `claims:admin` grant (`ADM02`),
@@ -2407,7 +2407,7 @@ server's: a non-privileged session cannot write any `cascade.*` row itself (a
 RESTRICTIVE INSERT policy), and a request path records its deferral through the
 definer `epigraph_record_cascade_deferral`, which attributes the row to the
 session principal (or, on a recorded `claims:admin` borrow, to its recorded
-caller: migration 436) and admits it only for an act that session made (write
+caller: migration 439) and admits it only for an act that session made (write
 authority over the retired claim and its successor for a supersede; over the
 duplicate, onto a canonical that is public or written by the session, for a
 dedup; over every source for a consolidation; an existing candidate for a

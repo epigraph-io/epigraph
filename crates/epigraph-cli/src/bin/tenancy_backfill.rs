@@ -3292,7 +3292,7 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // The two maintenance definers meet the table's grants and the audit.
     ("epigraph_register_team_authority_reader", 431),
     ("epigraph_revoke_team_authority_reader", 431),
-    // 436 (backlog 96c04e99), the recorder of a claims:admin borrow. It reads
+    // 439 (backlog 96c04e99), the recorder of a claims:admin borrow. It reads
     // the FORCEd `system_agents` and `oauth_clients` and writes the FORCEd
     // `admin_borrow_acts` and `security_events` through
     // `epigraph_definer_bypass()` (the owner). Under a non-member owner it
@@ -3301,7 +3301,7 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // mark_duplicate, retract, consolidate) is refused and writes nothing:
     // fail CLOSED (loud), but with a misleading "register the server agent"
     // reason, which this entry reports.
-    ("epigraph_record_admin_borrow", 436),
+    ("epigraph_record_admin_borrow", 439),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -3824,7 +3824,7 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
 /// checked. Module scope so the tests can hold it against
 /// [`DEFERRED_DEFINER_FUNCTIONS`] (backlog a2b079a1).
 const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
-    // 436: records a `claims:admin` borrow. The MCP server calls it on the
+    // 439: records a `claims:admin` borrow. The MCP server calls it on the
     // borrowed act's own stamped transaction, which the application role runs.
     (
         "epigraph_record_admin_borrow",

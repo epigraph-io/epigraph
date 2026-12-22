@@ -185,8 +185,8 @@ DECLARE t text;
           -- FORCEd by 426 with their tenancy columns, same precedent and reason.
           'experiments',
           'experiment_results',
-          -- ---- recorded claims:admin borrows (436) -----------------------
-          -- FORCEd by 436 at creation, same precedent and reason.
+          -- ---- recorded claims:admin borrows (439) -----------------------
+          -- FORCEd by 439 at creation, same precedent and reason.
           'admin_borrow_acts'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP

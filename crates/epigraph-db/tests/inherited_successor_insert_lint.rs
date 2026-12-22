@@ -4,7 +4,7 @@
 //! Once the operator binding is armed, the claims trigger checks every INSERT
 //! that names `supersedes` on its writer: bound, a writer of the owner group,
 //! and, when the writer is not the successor's author, attributable to the
-//! writer's human. Since migration 436 an inherited successor (a new claim
+//! writer's human. Since migration 439 an inherited successor (a new claim
 //! restating a retired predecessor under that predecessor's author and group)
 //! gets no relief from the attribution check; the only exception the trigger
 //! makes on such an INSERT is a borrow RECORDED by

@@ -208,7 +208,7 @@ impl SecurityEventRepository {
     pub const ADMIN_BORROW: &'static str = "claims.admin_borrow";
 
     /// Record a `claims:admin` BORROW of this MCP server's stamp on the
-    /// borrowed transaction itself, through migration 436's SECURITY DEFINER
+    /// borrowed transaction itself, through migration 439's SECURITY DEFINER
     /// `epigraph_record_admin_borrow`, so the record commits or rolls back
     /// with the act it admits.
     ///
@@ -261,7 +261,7 @@ impl SecurityEventRepository {
     /// [`Self::record_admin_borrow`], which refuses any principal but the
     /// registered MCP server agent (`ABR02`), and rolled back; this connection
     /// carries no principal, so it cannot call the recorder. It inserts the
-    /// row directly, which migration 436's
+    /// row directly, which migration 439's
     /// `security_events_admin_borrow_privileged` admits from a privileged
     /// session only: on an application session the INSERT is refused.
     ///

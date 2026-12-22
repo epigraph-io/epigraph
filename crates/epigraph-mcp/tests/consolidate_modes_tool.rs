@@ -659,7 +659,7 @@ async fn identity_mode_refuses_sources_that_need_different_write_identities(pool
             .await
             .with_maintenance_pool(pool.clone()),
     );
-    // The borrow records itself on the server agent's stamp (migration 436).
+    // The borrow records itself on the server agent's stamp (migration 439).
     common::register_server_agent(&server).await;
     let (caller, auth, viewer) =
         common::seed_caller(&pool, &["claims:write", "claims:admin"]).await;

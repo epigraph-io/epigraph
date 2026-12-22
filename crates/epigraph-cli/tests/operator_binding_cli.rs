@@ -1674,7 +1674,7 @@ async fn register_system_agent_dry_run_changes_nothing_and_apply_records_once(po
     assert_eq!(system_audit_rows(&pool).await, 1, "no second audit row");
 }
 
-/// Migration 436's operator deploy step, end to end: `register-system-agent
+/// Migration 439's operator deploy step, end to end: `register-system-agent
 /// --role mcp-server` registers the HTTP MCP server's own agent. That agent
 /// never held the role's legacy key (it signs with its own), so `--apply`
 /// without `--key-not-legacy-ok` is refused and registers nothing; with it,

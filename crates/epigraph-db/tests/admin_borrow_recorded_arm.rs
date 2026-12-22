@@ -1,4 +1,4 @@
-//! Ownership P5, first half (migration 436; backlog 96c04e99 part, 09c2f9d0
+//! Ownership P5, first half (migration 439; backlog 96c04e99 part, 09c2f9d0
 //! part 1): the MCP server's `claims:admin` borrow is RECORDED by a definer,
 //! the recorded borrow credits the calling admin across humans, nothing
 //! unrecorded does, and 185's inherited-successor relief is gone.
@@ -7,7 +7,7 @@
 //! agent V (a writer of the owner group G through its human S) and names the
 //! calling admin. Since 389 the claims trigger binds that caller: bound to a
 //! human (`OPL01`) and a writer of G through its own human (`OPL02`), so an
-//! admin of ANOTHER human was refused. 436 has `epigraph_record_admin_borrow`
+//! admin of ANOTHER human was refused. 439 has `epigraph_record_admin_borrow`
 //! (maintenance-owned; it re-checks that the session principal is the
 //! registered 'mcp-server' system agent and that the caller's OAuth client
 //! still grants `claims:admin`, and audits the borrow) write one
@@ -444,7 +444,7 @@ async fn world(pool: &PgPool) -> World {
 /// predecessor is retired with its own author X, and the borrow is audited
 /// exactly once.
 ///
-/// Red before 436: the trigger binds the caller's writer scope (`OPL02`).
+/// Red before 439: the trigger binds the caller's writer scope (`OPL02`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_recorded_admin_borrow_credits_the_caller_across_humans(pool: PgPool) {
     let w = world(&pool).await;
@@ -726,7 +726,7 @@ async fn deferral_naming(
     )
 }
 
-/// 436's delta to the cascade deferral definer (`CX02`): on the server agent's
+/// 439's delta to the cascade deferral definer (`CX02`): on the server agent's
 /// stamp, a deferral may name the caller of a borrow RECORDED for its own
 /// subject on its own transaction, and nobody else. Refused: no record (the
 /// self-settable setting names the caller all the same), a record of another
@@ -803,7 +803,7 @@ async fn a_deferral_names_only_the_recorded_caller_of_its_own_borrow(pool: PgPoo
 /// `admin_borrow_acts` record. Written only while the lending agent is the
 /// registered server agent and the client is the caller's own active grant;
 /// each of the others answers `false` with no row. An application session is
-/// refused by 436's policy, whoever its principal is (the registered server
+/// refused by 439's policy, whoever its principal is (the registered server
 /// agent, the admin), though the same arguments are the ones just admitted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_unmark_audit_is_written_by_the_maintenance_role_alone(pool: PgPool) {
@@ -941,7 +941,7 @@ async fn attach_to_role(pool: &PgPool, role: &str, agent: Uuid) {
 /// write, which takes the first branch whatever its record), a rule this
 /// migration does not touch; nothing here keys on the login.
 ///
-/// Red on 436 as first built (the recorded arm skipped the whole writer
+/// Red on 439 as first built (the recorded arm skipped the whole writer
 /// scope, AGS01 included): the first borrow landed.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_recorded_borrow_still_needs_the_callers_agent_scope(pool: PgPool) {
@@ -998,7 +998,7 @@ async fn a_recorded_borrow_still_needs_the_callers_agent_scope(pool: PgPool) {
 /// returns early on `epigraph_bypass()` by design (a custodial write), a rule
 /// this migration does not touch; nothing here keys on the login.
 ///
-/// Red on 436 as first built (the recorded arm skipped the whole writer
+/// Red on 439 as first built (the recorded arm skipped the whole writer
 /// scope, ROL01 included): the first borrow landed.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_recorded_borrow_still_needs_a_role_holder(pool: PgPool) {
@@ -1137,7 +1137,7 @@ async fn a_recorded_borrow_by_an_unbound_admin_is_refused(pool: PgPool) {
 /// inherited shape), crediting S's agent X with it: refused `OPL02` (E is not
 /// S), nothing written.
 ///
-/// Red before 436: 185's relief checked the inherited INSERT on its writer
+/// Red before 439: 185's relief checked the inherited INSERT on its writer
 /// alone (bound, in scope) and the row landed.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_inherited_successor_by_another_humans_writer_is_refused(pool: PgPool) {
@@ -1165,7 +1165,7 @@ async fn an_inherited_successor_by_another_humans_writer_is_refused(pool: PgPool
 /// * the same inherited INSERT on a PRIVILEGED session (the maintenance
 ///   role) lands: the custodial revision of a canonical claim, untouched;
 /// * on the superuser harness it lands too, by design: `epigraph_bypass()`
-///   is the custodial exemption 122 defines (not a login arm 436 adds).
+///   is the custodial exemption 122 defines (not a login arm 439 adds).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_author_and_a_custodial_revision_still_supersede(pool: PgPool) {
     let w = world(&pool).await;
@@ -1434,7 +1434,7 @@ async fn the_recorder_refuses_on_the_app_role_and_the_superuser_harness(pool: Pg
 }
 
 // =====================================================================
-// 7. Migration 436's precondition and its rollback.
+// 7. Migration 439's precondition and its rollback.
 // =====================================================================
 
 fn up_to_below(version: i64) -> sqlx::migrate::Migrator {
@@ -1463,7 +1463,7 @@ async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) -> Result<()
     r
 }
 
-/// The definition, owner and ACL of the deferral definer 436 re-bodies.
+/// The definition, owner and ACL of the deferral definer 439 re-bodies.
 async fn the_deferral_definer(pool: &PgPool) -> (String, String, Option<String>) {
     sqlx::query_as(
         "SELECT pg_get_functiondef(p.oid), p.proowner::regrole::text, p.proacl::text \
@@ -1476,9 +1476,9 @@ async fn the_deferral_definer(pool: &PgPool) -> (String, String, Option<String>)
     .expect("the deferral definer")
 }
 
-/// The definition, owner and ACL of the trigger function 436 re-bodies, and
+/// The definition, owner and ACL of the trigger function 439 re-bodies, and
 /// the role CHECK it re-states.
-async fn what_436_changes(pool: &PgPool) -> (String, String, Option<String>, String) {
+async fn what_439_changes(pool: &PgPool) -> (String, String, Option<String>, String) {
     sqlx::query_as(
         "SELECT pg_get_functiondef(p.oid), p.proowner::regrole::text, p.proacl::text, \
                 (SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c \
@@ -1492,8 +1492,8 @@ async fn what_436_changes(pool: &PgPool) -> (String, String, Option<String>, Str
     .expect("the claims binding trigger function")
 }
 
-/// The objects 436 adds: the table, the recorder, the audit policy.
-async fn added_by_436(pool: &PgPool) -> (bool, bool, bool) {
+/// The objects 439 adds: the table, the recorder, the audit policy.
+async fn added_by_439(pool: &PgPool) -> (bool, bool, bool) {
     sqlx::query_as(
         "SELECT to_regclass('public.admin_borrow_acts') IS NOT NULL, \
                 to_regprocedure('public.epigraph_record_admin_borrow(uuid, uuid, uuid)') \
@@ -1507,47 +1507,47 @@ async fn added_by_436(pool: &PgPool) -> (bool, bool, bool) {
     .expect("probe")
 }
 
-/// `docs/runbooks/436-undo.sql`, applied twice to a database that went
-/// pre-436 -> 436, restores 389's definition of the claims binding trigger
+/// `docs/runbooks/439-undo.sql`, applied twice to a database that went
+/// pre-439 -> 439, restores 389's definition of the claims binding trigger
 /// function and 398's of the deferral definer byte for byte with their owners
-/// and ACLs, and 208's role CHECK, and drops what 436 added; at 436 both
-/// functions are maintenance-owned and carry the 436 delta.
+/// and ACLs, and 208's role CHECK, and drops what 439 added; at 439 both
+/// functions are maintenance-owned and carry the 439 delta.
 #[sqlx::test(migrations = false)]
-async fn the_436_rollback_restores_389(pool: PgPool) {
-    migrate(&pool, &up_to_below(436))
+async fn the_439_rollback_restores_389(pool: PgPool) {
+    migrate(&pool, &up_to_below(439))
         .await
-        .expect("migrate below 436");
-    let before = what_436_changes(&pool).await;
+        .expect("migrate below 439");
+    let before = what_439_changes(&pool).await;
     let deferral_before = the_deferral_definer(&pool).await;
-    assert_eq!(added_by_436(&pool).await, (false, false, false));
-    migrate(&pool, &up_to_below(437))
+    assert_eq!(added_by_439(&pool).await, (false, false, false));
+    migrate(&pool, &up_to_below(440))
         .await
-        .expect("migrate to 436");
-    let at_436 = what_436_changes(&pool).await;
+        .expect("migrate to 439");
+    let at_439 = what_439_changes(&pool).await;
     assert_ne!(
-        at_436.0, before.0,
-        "CALIBRATION: 436 re-bodied the function"
+        at_439.0, before.0,
+        "CALIBRATION: 439 re-bodied the function"
     );
-    assert!(at_436.0.contains("436 (ownership P5"), "the body is 436's");
-    assert!(at_436.3.contains("mcp-server"), "436 widened the CHECK");
-    assert_eq!(at_436.1, "epigraph_maintenance", "maintenance-owned");
-    assert_eq!(at_436.2, before.2, "436 keeps the function's ACL");
+    assert!(at_439.0.contains("439 (ownership P5"), "the body is 439's");
+    assert!(at_439.3.contains("mcp-server"), "439 widened the CHECK");
+    assert_eq!(at_439.1, "epigraph_maintenance", "maintenance-owned");
+    assert_eq!(at_439.2, before.2, "439 keeps the function's ACL");
     let deferral = the_deferral_definer(&pool).await;
     assert!(deferral
         .0
-        .contains("436 (ownership P5): THE RECORDED CALLER"));
+        .contains("439 (ownership P5): THE RECORDED CALLER"));
     assert!(
-        !deferral_before.0.contains("436"),
+        !deferral_before.0.contains("439"),
         "CALIBRATION: 398's body"
     );
     assert_eq!(deferral.1, "epigraph_maintenance", "maintenance-owned");
-    assert_eq!(deferral.2, deferral_before.2, "436 keeps the definer's ACL");
-    assert_eq!(added_by_436(&pool).await, (true, true, true));
+    assert_eq!(deferral.2, deferral_before.2, "439 keeps the definer's ACL");
+    assert_eq!(added_by_439(&pool).await, (true, true, true));
 
     let undo = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/436-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/439-undo.sql"),
     )
-    .expect("436-undo.sql");
+    .expect("439-undo.sql");
     for run in 1..=2 {
         sqlx::raw_sql(&undo)
             .execute(&pool)
@@ -1555,31 +1555,31 @@ async fn the_436_rollback_restores_389(pool: PgPool) {
             .unwrap_or_else(|e| panic!("the undo script applies (run {run}): {e}"));
     }
     assert_eq!(
-        what_436_changes(&pool).await,
+        what_439_changes(&pool).await,
         before,
-        "the function and CHECK are not their pre-436 selves after the undo"
+        "the function and CHECK are not their pre-439 selves after the undo"
     );
     assert_eq!(
         the_deferral_definer(&pool).await,
         deferral_before,
-        "the deferral definer is not its pre-436 self after the undo"
+        "the deferral definer is not its pre-439 self after the undo"
     );
     assert_eq!(
-        added_by_436(&pool).await,
+        added_by_439(&pool).await,
         (false, false, false),
         "the undo drops the table, the recorder and the policy"
     );
 }
 
-/// 436 re-states 389's body whole, so it refuses to apply over any other body
-/// and changes nothing. POSITIVE CONTROL: restored to 389's exact body, 436
+/// 439 re-states 389's body whole, so it refuses to apply over any other body
+/// and changes nothing. POSITIVE CONTROL: restored to 389's exact body, 439
 /// applies (which also proves the md5 and the CHECK text it pins are 389's
 /// and 208's).
 #[sqlx::test(migrations = false)]
-async fn migration_436_refuses_to_apply_over_another_body(pool: PgPool) {
-    migrate(&pool, &up_to_below(436))
+async fn migration_439_refuses_to_apply_over_another_body(pool: PgPool) {
+    migrate(&pool, &up_to_below(439))
         .await
-        .expect("migrate below 436");
+        .expect("migrate below 439");
     let original: String = sqlx::query_scalar(
         "SELECT prosrc FROM pg_proc \
           WHERE oid = 'public.epigraph_claims_require_operator_binding()'::regprocedure",
@@ -1601,35 +1601,35 @@ async fn migration_436_refuses_to_apply_over_another_body(pool: PgPool) {
         }
     };
     set_body(format!("{original}-- a later migration's delta\n")).await;
-    let err = migrate(&pool, &up_to_below(437))
+    let err = migrate(&pool, &up_to_below(440))
         .await
-        .expect_err("436 over another body");
+        .expect_err("439 over another body");
     assert!(
-        err.contains("is not the body 436 re-states"),
+        err.contains("is not the body 439 re-states"),
         "the refusal names the reason: {err}"
     );
     let applied: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 436)")
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 439)")
             .fetch_one(&pool)
             .await
             .expect("probe");
-    assert!(!applied, "a refused 436 is not recorded");
-    assert_eq!(added_by_436(&pool).await, (false, false, false));
+    assert!(!applied, "a refused 439 is not recorded");
+    assert_eq!(added_by_439(&pool).await, (false, false, false));
 
     set_body(original).await;
-    migrate(&pool, &up_to_below(437))
+    migrate(&pool, &up_to_below(440))
         .await
-        .expect("POSITIVE CONTROL: over 389's body, 436 applies");
+        .expect("POSITIVE CONTROL: over 389's body, 439 applies");
 }
 
-/// 436 re-states 398's deferral definer whole, so it refuses to apply over any
+/// 439 re-states 398's deferral definer whole, so it refuses to apply over any
 /// other body and changes nothing. POSITIVE CONTROL: restored to 398's exact
-/// body, 436 applies (so the md5 it pins is 398's).
+/// body, 439 applies (so the md5 it pins is 398's).
 #[sqlx::test(migrations = false)]
-async fn migration_436_refuses_to_apply_over_another_deferral_definer(pool: PgPool) {
-    migrate(&pool, &up_to_below(436))
+async fn migration_439_refuses_to_apply_over_another_deferral_definer(pool: PgPool) {
+    migrate(&pool, &up_to_below(439))
         .await
-        .expect("migrate below 436");
+        .expect("migrate below 439");
     let original = the_deferral_definer(&pool).await.0;
     let altered = original.replacen(
         "\nBEGIN\n",
@@ -1641,35 +1641,35 @@ async fn migration_436_refuses_to_apply_over_another_deferral_definer(pool: PgPo
         .execute(&pool)
         .await
         .expect("re-body");
-    let err = migrate(&pool, &up_to_below(437))
+    let err = migrate(&pool, &up_to_below(440))
         .await
-        .expect_err("436 over another deferral definer");
+        .expect_err("439 over another deferral definer");
     assert!(
-        err.contains("epigraph_record_cascade_deferral is not the body 436"),
+        err.contains("epigraph_record_cascade_deferral is not the body 439"),
         "the refusal names the function: {err}"
     );
-    assert_eq!(added_by_436(&pool).await, (false, false, false));
+    assert_eq!(added_by_439(&pool).await, (false, false, false));
 
     sqlx::raw_sql(&original)
         .execute(&pool)
         .await
         .expect("restore 398's body");
-    migrate(&pool, &up_to_below(437))
+    migrate(&pool, &up_to_below(440))
         .await
-        .expect("POSITIVE CONTROL: over 398's body, 436 applies");
+        .expect("POSITIVE CONTROL: over 398's body, 439 applies");
 }
 
-/// 436 re-states 208's role CHECK whole, so it refuses to apply over any other
+/// 439 re-states 208's role CHECK whole, so it refuses to apply over any other
 /// CHECK and changes nothing: a CHECK another migration widened keeps its
-/// role. POSITIVE CONTROL: restored to 208's CHECK, 436 applies.
+/// role. POSITIVE CONTROL: restored to 208's CHECK, 439 applies.
 ///
-/// Red with 436's CHECK comparison disabled (436 silently drops the widened
+/// Red with 439's CHECK comparison disabled (439 silently drops the widened
 /// CHECK and the extra role with it).
 #[sqlx::test(migrations = false)]
-async fn migration_436_refuses_to_apply_over_another_role_check(pool: PgPool) {
-    migrate(&pool, &up_to_below(436))
+async fn migration_439_refuses_to_apply_over_another_role_check(pool: PgPool) {
+    migrate(&pool, &up_to_below(439))
         .await
-        .expect("migrate below 436");
+        .expect("migrate below 439");
     let set_check = |roles: &'static str| {
         let pool = pool.clone();
         async move {
@@ -1684,63 +1684,63 @@ async fn migration_436_refuses_to_apply_over_another_role_check(pool: PgPool) {
         }
     };
     set_check("'workflow-ingest', 'legacy-ingest', 'another-role'").await;
-    let err = migrate(&pool, &up_to_below(437))
+    let err = migrate(&pool, &up_to_below(440))
         .await
-        .expect_err("436 over another CHECK");
+        .expect_err("439 over another CHECK");
     assert!(
-        err.contains("is not the CHECK 436 re-states"),
+        err.contains("is not the CHECK 439 re-states"),
         "the refusal names the reason: {err}"
     );
     let applied: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 436)")
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 439)")
             .fetch_one(&pool)
             .await
             .expect("probe");
-    assert!(!applied, "a refused 436 is not recorded");
-    assert_eq!(added_by_436(&pool).await, (false, false, false));
-    let check = what_436_changes(&pool).await.3;
+    assert!(!applied, "a refused 439 is not recorded");
+    assert_eq!(added_by_439(&pool).await, (false, false, false));
+    let check = what_439_changes(&pool).await.3;
     assert!(
         check.contains("another-role") && !check.contains("mcp-server"),
         "the widened CHECK is untouched: {check}"
     );
 
     set_check("'workflow-ingest', 'legacy-ingest'").await;
-    migrate(&pool, &up_to_below(437))
+    migrate(&pool, &up_to_below(440))
         .await
-        .expect("POSITIVE CONTROL: over 208's CHECK, 436 applies");
+        .expect("POSITIVE CONTROL: over 208's CHECK, 439 applies");
 }
 
 /// A registration is immutable (148), so with an 'mcp-server' row registered
-/// `docs/runbooks/436-undo.sql` keeps the CHECK widened (and NOTICEs) while
-/// still restoring 389's trigger body and dropping what 436 added; it applies
+/// `docs/runbooks/439-undo.sql` keeps the CHECK widened (and NOTICEs) while
+/// still restoring 389's trigger body and dropping what 439 added; it applies
 /// twice.
 #[sqlx::test(migrations = false)]
-async fn the_436_rollback_keeps_the_role_while_a_server_agent_is_registered(pool: PgPool) {
-    migrate(&pool, &up_to_below(436))
+async fn the_439_rollback_keeps_the_role_while_a_server_agent_is_registered(pool: PgPool) {
+    migrate(&pool, &up_to_below(439))
         .await
-        .expect("migrate below 436");
-    let before = what_436_changes(&pool).await;
-    migrate(&pool, &up_to_below(437))
+        .expect("migrate below 439");
+    let before = what_439_changes(&pool).await;
+    migrate(&pool, &up_to_below(440))
         .await
-        .expect("migrate to 436");
+        .expect("migrate to 439");
     let (server, _) = fixture::seed_agent_with_group(&pool, "server-v").await;
     register_mcp_server(&pool, server).await;
 
     let undo = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/436-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/439-undo.sql"),
     )
-    .expect("436-undo.sql");
+    .expect("439-undo.sql");
     for run in 1..=2 {
         sqlx::raw_sql(&undo)
             .execute(&pool)
             .await
             .unwrap_or_else(|e| panic!("the undo script applies (run {run}): {e}"));
     }
-    let after = what_436_changes(&pool).await;
+    let after = what_439_changes(&pool).await;
     assert_eq!(
         (&after.0, &after.1, &after.2),
         (&before.0, &before.1, &before.2),
-        "the trigger function is its pre-436 self after the undo"
+        "the trigger function is its pre-439 self after the undo"
     );
     assert!(
         after.3.contains("mcp-server"),
@@ -1748,7 +1748,7 @@ async fn the_436_rollback_keeps_the_role_while_a_server_agent_is_registered(pool
         after.3
     );
     assert_eq!(
-        added_by_436(&pool).await,
+        added_by_439(&pool).await,
         (false, false, false),
         "the undo drops the table, the recorder and the policy"
     );
@@ -1762,21 +1762,21 @@ async fn the_436_rollback_keeps_the_role_while_a_server_agent_is_registered(pool
     assert!(kept, "the registration is kept");
 }
 
-/// Every object 436 adds is registered where the repo's ratchets and the
-/// backfill's `verify` look: each definer 436 creates is on a
+/// Every object 439 adds is registered where the repo's ratchets and the
+/// backfill's `verify` look: each definer 439 creates is on a
 /// `tenancy_backfill.rs` ownership list (a definer silently left with a
 /// non-maintenance owner fails every borrow), the undo drops the recorder,
 /// and `admin_borrow_acts` is in `state.rs`'s FORCE set and `079-undo.sql`.
 #[test]
-fn every_436_object_is_registered() {
+fn every_439_object_is_registered() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let read = |rel: &str| {
         std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
     };
-    let migration = read("migrations/436_admin_borrow_recorded_arm.sql");
+    let migration = read("migrations/439_admin_borrow_recorded_arm.sql");
     let backfill = read("crates/epigraph-cli/src/bin/tenancy_backfill.rs");
     let state = read("crates/epigraph-api/src/state.rs");
-    let undo = read("docs/runbooks/436-undo.sql");
+    let undo = read("docs/runbooks/439-undo.sql");
     let undo_079 = read("docs/runbooks/079-undo.sql");
 
     let mut definers = Vec::new();
@@ -1802,11 +1802,11 @@ fn every_436_object_is_registered() {
             "epigraph_record_admin_borrow",
             "epigraph_record_cascade_deferral"
         ],
-        "CALIBRATION: the scan finds 436's three definers"
+        "CALIBRATION: the scan finds 439's three definers"
     );
     assert!(
-        backfill.contains("(\"epigraph_record_admin_borrow\", 436)"),
-        "the recorder is registered at 436 in tenancy_backfill.rs"
+        backfill.contains("(\"epigraph_record_admin_borrow\", 439)"),
+        "the recorder is registered at 439 in tenancy_backfill.rs"
     );
     assert!(
         backfill.contains("(\"epigraph_claims_require_operator_binding\", "),
@@ -1820,7 +1820,7 @@ fn every_436_object_is_registered() {
         undo.contains(
             "DROP FUNCTION IF EXISTS public.epigraph_record_admin_borrow(uuid, uuid, uuid)"
         ),
-        "436-undo.sql drops the recorder"
+        "439-undo.sql drops the recorder"
     );
     assert!(
         state.contains("\"admin_borrow_acts\""),

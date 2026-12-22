@@ -14,7 +14,7 @@
 //! inherited author: an inherited author that belongs to no human was refused
 //! `OPL01`, and one of another human `OPL02`, although the actor is bound and
 //! writes the group. The act's INSERT is checked on its writer. Since
-//! migration 436 a raw INSERT of the inherited shape by a writer who is not
+//! migration 439 a raw INSERT of the inherited shape by a writer who is not
 //! its author gets no relief: it meets the attribution check like any other
 //! write (`admin_borrow_recorded_arm.rs`).
 //!

@@ -50,7 +50,7 @@ pub enum SystemAgentRole {
     /// Created with a random public key whose secret never existed.
     LegacyIngest,
     /// The HTTP MCP server's own agent: the agent its `claims:admin` borrow
-    /// stamps (migration 436). Only that agent's transaction may record a
+    /// stamps (migration 439). Only that agent's transaction may record a
     /// borrow (`epigraph_record_admin_borrow`, `ABR02`), so the registry,
     /// not the key, names it. Registered by an operator (`epigraph-operator
     /// register-system-agent --role mcp-server --key-not-legacy-ok`); no
@@ -66,14 +66,14 @@ impl SystemAgentRole {
     /// Every role `system_agents` may hold (migration 148's CHECK, widened by
     /// 208), in the order the CLI lists them: [`Self::ALL`] plus the roles no
     /// request writes as ([`Self::LegacyIngest`], a marker principal only;
-    /// [`Self::McpServer`], migration 436's borrow recorder's principal).
+    /// [`Self::McpServer`], migration 439's borrow recorder's principal).
     pub const REGISTRABLE: &'static [SystemAgentRole] = &[
         SystemAgentRole::WorkflowIngest,
         SystemAgentRole::LegacyIngest,
         SystemAgentRole::McpServer,
     ];
 
-    /// The `system_agents.role` value. Migrations 148/208/436's CHECK holds
+    /// The `system_agents.role` value. Migrations 148/208/439's CHECK holds
     /// exactly [`Self::REGISTRABLE`], so a test that registers through this
     /// constant fails on any drift between the two vocabularies.
     #[must_use]

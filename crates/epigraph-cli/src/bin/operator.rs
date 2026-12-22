@@ -719,7 +719,7 @@ enum Command {
     RegisterSystemAgent {
         /// The role (`workflow-ingest`, `legacy-ingest` or `mcp-server`: the
         /// HTTP MCP server's own agent, whose `claims:admin` borrow migration
-        /// 436 records; pass `--key-not-legacy-ok`, it never held a legacy
+        /// 439 records; pass `--key-not-legacy-ok`, it never held a legacy
         /// key).
         #[arg(long)]
         role: String,

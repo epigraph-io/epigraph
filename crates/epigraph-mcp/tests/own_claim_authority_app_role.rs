@@ -894,7 +894,7 @@ async fn an_admin_borrowed_supersede_records_the_caller_not_the_server_agent(poo
 
 /// The `claims:admin` borrow with the operator binding ARMED (backlog
 /// 1a54283d, backlog 199f9c76 / migration 389, then ownership P5 / migration
-/// 436). The borrowed transaction is stamped with the SERVER agent's
+/// 439). The borrowed transaction is stamped with the SERVER agent's
 /// identity, whose write authority over its group row security sees, and the
 /// borrow is RECORDED on it (`epigraph_record_admin_borrow`); the operator
 /// binding is checked on the CALLER. The predecessor is a claim in the server
@@ -912,7 +912,7 @@ async fn an_admin_borrowed_supersede_records_the_caller_not_the_server_agent(poo
 ///   is credited to the caller, its act edge names the caller, X keeps its
 ///   claim, and the borrow is audited once.
 ///
-/// Red before migration 436 at the third step (389 bound the caller's writer
+/// Red before migration 439 at the third step (389 bound the caller's writer
 /// scope: `OPL02`), and with the recorder call removed from
 /// `begin_claim_act` (the same `OPL02`).
 #[sqlx::test(migrations = "../../migrations")]

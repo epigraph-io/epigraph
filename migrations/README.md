@@ -7399,7 +7399,7 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
-- **436**: `admin_borrow_recorded_arm` (backlog 96c04e99 part and 09c2f9d0 part 1, under the
+- **439**: `admin_borrow_recorded_arm` (backlog 96c04e99 part and 09c2f9d0 part 1, under the
   ownership umbrella 2e2c3ec3: teams own, writers get credit). The MCP server's `claims:admin`
   borrow (a supersede, retract or dedup act on a transaction stamped as the server's own agent)
   is RECORDED, and the recorded borrow credits the calling admin across humans; nothing
@@ -7435,7 +7435,7 @@ the commit that closes it. No block is open.
   refusals on the application role AND the superuser harness; the deferral that names only its
   own transaction's recorded caller; the md5 preconditions and the undo). The binary records
   every borrow in `begin_claim_act`, and the further sources of a batch in `mark_duplicates_onto`
-  (`crates/epigraph-mcp/src/tools/supersede.rs`). Undo: `docs/runbooks/436-undo.sql` (roll
+  (`crates/epigraph-mcp/src/tools/supersede.rs`). Undo: `docs/runbooks/439-undo.sql` (roll
   the binary back FIRST; restores 389's and 398's bodies, drops the recorder, the table and the policy, and
   narrows the CHECK only while no 'mcp-server' row exists; run it before `398-undo.sql` and `389-undo.sql`). **Deploy order:** (1) the ownership
   P3 binary is live; (2) measure the inherited-shape successors a non-author wrote in the last

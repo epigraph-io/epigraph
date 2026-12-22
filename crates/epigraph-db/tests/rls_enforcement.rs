@@ -447,21 +447,21 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          the absent DELETE policy default-denies every non-superuser role, and 425 grants \
          the application SELECT and INSERT only.",
     ),
-    // ---- Migration 436: recorded claims:admin borrows. --------------------
+    // ---- Migration 439: recorded claims:admin borrows. --------------------
     (
         "admin_borrow_acts",
         "UPDATE",
-        "A recorded claims:admin borrow (436) is written once, by its recorder definer on \
+        "A recorded claims:admin borrow (439) is written once, by its recorder definer on \
          the borrowed transaction, and is the record the claims trigger reads; nothing edits \
          it. Under FORCE the absent UPDATE policy default-denies every non-superuser role, \
-         and 436 grants the application no privilege on the table.",
+         and 439 grants the application no privilege on the table.",
     ),
     (
         "admin_borrow_acts",
         "DELETE",
-        "A recorded claims:admin borrow (436) is never deleted by a session: it is the \
+        "A recorded claims:admin borrow (439) is never deleted by a session: it is the \
          record of which admin borrowed the server agent's stamp for which claim. Under \
-         FORCE the absent DELETE policy default-denies every non-superuser role, and 436 \
+         FORCE the absent DELETE policy default-denies every non-superuser role, and 439 \
          grants DELETE to nobody.",
     ),
 ];
@@ -563,7 +563,7 @@ const PROTECTED: &[&str] = &[
     // tenancy, a result its experiment's.
     "experiments",
     "experiment_results",
-    // Migration 436 (backlog 96c04e99): 356's posture, privileged policies only.
+    // Migration 439 (backlog 96c04e99): 356's posture, privileged policies only.
     "admin_borrow_acts",
 ];
 
@@ -1954,13 +1954,13 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
         (
             "security_events_admin_borrow_privileged",
             "claims.admin_borrow",
-            "436's RESTRICTIVE insert policy: its row-only arm (the event type is not \
+            "439's RESTRICTIVE insert policy: its row-only arm (the event type is not \
              `claims.admin_borrow`) says WHICH rows the restriction applies to, and grants \
              nothing. A restrictive policy is AND-ed with the permissive `security_events_append`, \
              so every other row still needs 077's attribution arms; an admin-borrow audit row \
              needs one of the two session arms beside it (`epigraph_bypass()` / \
              `epigraph_definer_bypass()`, each with `created_at = now()`), i.e. the maintenance \
-             session or 436's recorder `epigraph_record_admin_borrow`.",
+             session or 439's recorder `epigraph_record_admin_borrow`.",
         ),
     ];
 
@@ -2296,7 +2296,7 @@ const COLUMN_RESTRICTED_SELECT: &[(&str, &str, &str)] = &[(
 const NO_APP_SELECT: &[(&str, &str)] = &[
     (
         "admin_borrow_acts",
-        "migration 436 (backlog 96c04e99): the recorded claims:admin borrows; REVOKE ALL \
+        "migration 439 (backlog 96c04e99): the recorded claims:admin borrows; REVOKE ALL \
          from epigraph_app, written only by the borrow's recorder definer and read only by \
          the claims trigger",
     ),

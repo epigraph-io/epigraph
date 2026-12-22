@@ -592,7 +592,7 @@ pub fn parse_uuid_field(json: &Value, key: &str) -> Uuid {
 }
 
 /// Register THIS SERVER's own agent as the 'mcp-server' system agent (the
-/// operator deploy step migration 436 documents) on the server's own pool;
+/// operator deploy step migration 439 documents) on the server's own pool;
 /// returns the agent. See [`register_mcp_server_agent`]. [`server_admin`]
 /// calls it, BEFORE any [`seed_admin_grant`] can make the server agent an
 /// OAuth principal (registration refuses one). A server built on a

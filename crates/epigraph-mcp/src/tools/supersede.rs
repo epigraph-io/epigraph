@@ -362,7 +362,7 @@ const ADMIN_GRANT_GONE: &str =
     "the token's client record no longer grants claims:admin, so this caller may not act under \
      this server's own agent's stamp (ADM02); nothing was written";
 
-/// The answer to a refused `claims:admin` borrow record (migration 436's
+/// The answer to a refused `claims:admin` borrow record (migration 439's
 /// `epigraph_record_admin_borrow`), nothing written:
 /// * `ADM02`: the caller's client stopped granting `claims:admin` between the
 ///   borrow's own re-check and the record. The caller's denial, in the
@@ -492,7 +492,7 @@ pub struct BorrowedStamp {
 ///    armed the claims trigger binds THAT agent in place of the stamp
 ///    (migration 389, backlog 199f9c76): a caller bound to no human is refused
 ///    `OPL01`, and one whose human does not write the owning group `OPL02`,
-///    however the server agent is bound. Since migration 436 (ownership P5)
+///    however the server agent is bound. Since migration 439 (ownership P5)
 ///    the borrow is also RECORDED on the borrowed transaction
 ///    ([`epigraph_db::SecurityEventRepository::record_admin_borrow`]: the
 ///    server agent must be the registered 'mcp-server' system agent, the
@@ -613,7 +613,7 @@ async fn begin_claim_act<'p>(
     epigraph_db::stamp_borrow_actor(&mut tx, caller.agent_id())
         .await
         .map_err(internal_error)?;
-    // RECORD the borrow on this transaction (migration 436, ownership P5):
+    // RECORD the borrow on this transaction (migration 439, ownership P5):
     // the maintenance-owned definer re-checks that this transaction's stamp is
     // the registered MCP server agent and that the caller's client still
     // grants `claims:admin` (ADM02, on THIS transaction's clock), and writes
@@ -1318,12 +1318,12 @@ pub(crate) fn unmark_refusal(e: admin_cascade::UnmarkRefusal) -> McpError {
 /// on the transaction the un-mark commits on.
 ///
 /// The gate ([`unmark_gate`]) borrows, and records the borrow through
-/// migration 436's recorder like every other act, so an unregistered server
+/// migration 439's recorder like every other act, so an unregistered server
 /// agent (`ABR02`) or a caller without the grant (`ADM02`) is refused there.
 /// But the gate rolls back, and the act and its reversal commit on the
 /// maintenance connection, which carries no session principal: the recorder
 /// refuses it, and nothing here stamps one. That connection holds the
-/// authority 436's audit policy leaves to a privileged session, so it writes
+/// authority 439's audit policy leaves to a privileged session, so it writes
 /// the audit row itself, after re-checking the registration and the grant on
 /// its own transaction. It writes no `admin_borrow_acts` record: a record
 /// lends authority to a stamped transaction, and this one borrows none.

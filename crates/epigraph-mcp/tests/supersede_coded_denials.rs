@@ -71,7 +71,7 @@ async fn app_role_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
     let server = build_scoped_test_server(plain, app_scoped(pool).await);
     let agent = server.server_agent_id().await.expect("server agent");
     // Every `claims:admin` borrow records itself on this agent's stamp, which
-    // migration 436's recorder admits only for the registered server agent.
+    // migration 439's recorder admits only for the registered server agent.
     register_mcp_server_agent(pool, agent).await;
     (server, agent)
 }

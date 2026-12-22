@@ -1,52 +1,309 @@
+-- Migration 439: the MCP server's `claims:admin` borrow is RECORDED by a
+-- definer, the recorded borrow credits the calling admin across humans, and
+-- the inherited-successor relief is removed (ownership P5, first half;
+-- backlog 96c04e99 part, 09c2f9d0 part 1; umbrella 2e2c3ec3).
+--
 -- ===================================================================
--- 436-undo.sql: take migration 436 (the recorded `claims:admin` borrow and
--- the removal of the inherited-successor relief) back out, in ONE
--- transaction, on the migration (superuser) DSN.
---
--- ROLL THE BINARY BACK FIRST. A 436 binary records every borrow through
--- `epigraph_record_admin_borrow`, which this script drops: on an undone
--- database with that binary still live, every `claims:admin` borrow fails
--- (the function does not exist) and writes nothing. The same binary names the
--- calling admin on a borrowed act's cascade deferral, which 398's definer
--- refuses (`CX02`).
---
--- READ FIRST. Once undone, the claims trigger is 389's again: a borrow binds
--- the caller named in `epigraph.borrow_actor_id` on its own writer scope, so
--- a `claims:admin` caller whose human does not write the claim's owner group
--- is refused (`OPL02`), and 185's inherited-successor relief is back (an
--- application INSERT that restates a retired predecessor under that
--- predecessor's author is checked on its writer alone; backlog 09c2f9d0).
---
--- WHAT IT DOES
---   * Restores migration 389's body of
---     `public.epigraph_claims_require_operator_binding()` byte for byte, and
---     re-asserts its owner. The trigger (122) is untouched.
---   * Restores migration 398's body of
---     `public.epigraph_record_cascade_deferral(...)` byte for byte, and
---     re-asserts its owner: a deferral names the session principal only.
---   * Drops the recorder `epigraph_record_admin_borrow(uuid, uuid, uuid)`,
---     the record table `admin_borrow_acts` (its rows go with it: export them
---     first if they are wanted), and the restrictive audit policy
---     `security_events_admin_borrow_privileged`. The 'claims.admin_borrow'
---     audit rows in `security_events` are kept (append-only).
---   * Narrows `system_agents_role_known` back to 208's
---     `role IN ('workflow-ingest', 'legacy-ingest')` ONLY while no
---     'mcp-server' row exists. A registration is immutable (148), so with
---     one registered the CHECK stays widened and a NOTICE says so; the row
---     is inert once the recorder is gone.
---
--- ORDER: newest first. Run this BEFORE `398-undo.sql`, which restores 267's
--- body of the deferral definer, and BEFORE `389-undo.sql`, which restores
--- 185's body of the trigger function.
---
--- WHAT IT LEAVES: 436's `_sqlx_migrations` row, and every successor written
--- while 436 was in force. Re-introducing the rule is a NEW migration, never a
--- re-run of 436. Idempotent.
+-- 1. WHY
 -- ===================================================================
-BEGIN;
+--
+-- `supersede_claim`, `mark_duplicate` and `retract_claim` admit a
+-- `claims:admin` caller on a claim whose owner group it does not write by
+-- BORROWING the MCP server's own agent: the act runs on a transaction stamped
+-- as that agent (`begin_claim_act` in crates/epigraph-mcp/src/tools/
+-- supersede.rs). Since 389 the transaction names the caller in the
+-- self-settable setting `epigraph.borrow_actor_id`, and the claims trigger
+-- binds THAT agent: bound to a human (`OPL01`) and a writer of the owner
+-- group through its own human (`OPL02`). So a `claims:admin` caller whose
+-- human does not write the group was refused, which contradicts the
+-- ruling eeef48e0: the calling admin is credited, and the
+-- cross-human attribution check is amended for this one RECORDED arm. And
+-- nothing recorded the borrow: the database could not tell a borrow from any
+-- session that set the setting.
+--
+-- Separately, 185's INHERITED-SUCCESSOR RELIEF (`IF TG_OP = 'INSERT' AND
+-- v_inherited`) checked an INSERT that restates a retired predecessor under
+-- that predecessor's author on its WRITER alone, never attributing the
+-- inherited author to the writer's human. It existed for the supersede act,
+-- which credited the predecessor's author. Since ownership P3 the act
+-- credits its writer, so no act writes that shape any more, and the relief
+-- only lets a raw application INSERT credit another human's agent with a
+-- successor (backlog 09c2f9d0).
+--
+-- ===================================================================
+-- 2. WHAT THIS FILE CHANGES
+-- ===================================================================
+--
+-- 2a. THE MCP SERVER ROLE. `system_agents_role_known` (148, widened by 208)
+--     gains 'mcp-server': the agent the MCP server stamps a borrow with.
+--     Registration is 148's own, unchanged: maintenance only, audited,
+--     immutable, and refused by 148/352's guard for an agent that operates
+--     another, is a human operator, a platform role node, holds a retired
+--     operator link, is the principal of a non-revoked OAuth client or holds
+--     an agent client's key. One row per role, so one MCP server agent.
+--
+-- 2b. THE RECORD. `admin_borrow_acts (txid, claim, caller, server_agent,
+--     client_id, recorded_at)`, one row per borrowed act, keyed (txid,
+--     claim). Row security FORCEd with privileged policies only (356's
+--     posture): a maintenance session and a maintenance-owned definer frame
+--     read and insert; nobody updates or deletes it; the application role
+--     holds no privilege on it at all.
+--
+-- 2c. THE RECORDER. `epigraph_record_admin_borrow(p_caller, p_client_id,
+--     p_claim)`, maintenance-owned SECURITY DEFINER on `pg_catalog, pg_temp`,
+--     EXECUTE to `epigraph_app`. It refuses (nothing written):
+--       * ABR01 (22004) a NULL argument;
+--       * ABR02 (42501) unless the session principal is the registered
+--         'mcp-server' system agent (no `epigraph_bypass()` or superuser arm:
+--         a maintenance or superuser session is refused the same);
+--       * ADM02 (42501) unless `p_client_id` is an ACTIVE `oauth_clients` row
+--         bound to `p_caller` that grants `claims:admin` (111's predicate, as
+--         112/252's audit definer and `SecurityEventRepository::
+--         admin_grant_is_live` read it).
+--     Then it writes one `security_events` row 'claims.admin_borrow'
+--     attributed to the caller (details: the claim, the client, the server
+--     agent, the transaction) and the record (txid_current(), claim, caller,
+--     principal, client). A second record of the same claim on the same
+--     transaction is refused by the key (23505). A RESTRICTIVE insert policy
+--     reserves that event type to the definer (and a privileged session), so
+--     no application session forges the audit row.
+--
+-- 2d. THE CLAIMS TRIGGER (re-states 389's
+--     `epigraph_claims_require_operator_binding()`; deltas marked `439:`):
+--       * THE RECORDED ARM. On a stamped INSERT naming
+--         `supersedes`, a record for (txid_current(), NEW.supersedes) whose
+--         server agent is the session principal makes its caller the writer
+--         (in place of the setting and of the stamp). When the successor is
+--         credited to that caller (ownership P3: the act credits its writer),
+--         the trigger keeps `epigraph_require_bound_author` (OPL01: the
+--         credited admin must be bound to a human), the caller's own declared
+--         claim_write scope in the group (370's AGS01) and, armed, 166's
+--         role-holder rule (ROL01); it relieves only the membership test of
+--         the caller's writer scope (OPL02), the cross-human check ruling
+--         eeef48e0 lifts for an audited borrow. Row security still evaluates
+--         the stamp, so the borrow still needs the server agent to write the
+--         group. A successor credited to anyone else meets the writer branch,
+--         bound on the recorded caller, as before. A record for another
+--         claim, from another transaction, or recorded under another session
+--         principal never matches.
+--       * THE RELIEF IS REMOVED. A non-privileged INSERT whose writer is not
+--         its author always meets `epigraph_require_attributable`, inherited
+--         shape or not (166's ROL01 relief for a RETIRED inherited author is
+--         kept inside that function). A privileged session's custodial
+--         revision is untouched (the first branch).
+--     Unchanged: every code and message, every other branch, 389's setting
+--     (still the transport for an unrecorded borrow and for 398's retirement
+--     record; a later change replaces it with the record).
+--
+-- 2e. THE DEFERRAL DEFINER (re-states 398's
+--     `epigraph_record_cascade_deferral(...)`; one delta, marked `439`). It
+--     attributed a non-privileged deferral to the session principal and
+--     refused any other name (CX02), so on a borrow the deferred cascade, and
+--     the applied row its replay writes, named the lending server agent. A
+--     supersede, dedup or retraction deferral may now also name the CALLER of
+--     a borrow recorded for its own subject, on its own transaction, under
+--     its own session principal. Everyone else is still CX02: a record of
+--     another claim, another caller or an earlier transaction, and the
+--     setting alone. A consolidation (its subject is the merged claim, never
+--     a borrowed one), a match retirement and an edge retraction have no
+--     borrow and are unchanged.
+--
+-- ===================================================================
+-- 3. PRECONDITIONS, MECHANICS AND UNDO
+-- ===================================================================
+--
+-- Refuses (55000, nothing changed) unless the trigger function carries 389's
+-- body (md5 of `prosrc` 9c575e0cd939487c9d866b234c962868), the deferral
+-- definer carries 398's (md5 7199c3168a4bcd884ac9edaeecb3fc82) and the role
+-- CHECK is 208's (`role IN ('workflow-ingest', 'legacy-ingest')`). A later
+-- migration that re-bodies either function starts from the body here. Owners
+-- re-asserted below; the trigger function stays registered at 122 and the
+-- deferral definer at 117 in `tenancy_backfill.rs`.
+--
+-- `docs/runbooks/439-undo.sql` restores 389's and 398's bodies, drops the
+-- recorder and the table, and narrows the CHECK back only while no 'mcp-server' row exists
+-- (a registration is immutable). Roll the binary back FIRST: a binary that
+-- records a borrow is refused on every borrow once the recorder is gone.
+--
+-- ===================================================================
+-- 4. DEPLOY ORDER (OPERATOR STEPS)
+-- ===================================================================
+--
+--   1. The ownership P3 binary is live (the supersede act credits its
+--      writer). Before it, the act still writes the inherited shape, and
+--      without the relief every non-author supersede is refused.
+--   2. Measure: inherited-shape successors written by a non-author in the
+--      last 30 days (the act edge's source is not the successor's author).
+--      Must be 0.
+--   3. Apply this migration.
+--   4. REGISTER THE MCP SERVER AGENT, on the maintenance DSN (an operator
+--      step; no migration names an agent):
+--        epigraph-operator register-system-agent --role mcp-server \
+--            --agent <the HTTP MCP server's own agent> --key-not-legacy-ok \
+--            --reason TEXT --apply
+--      The agent is the one the borrow stamps (`Ctx::agent_id`, the
+--      server's identity key; the signer in the single-key modes).
+--   5. Deploy the binary that records the borrow. Before step 4, every
+--      borrow is refused ABR02 (the act writes nothing); nothing else
+--      changes.
+
 SET LOCAL lock_timeout = '3s';
 
--- Migration 389's body, verbatim.
+-- -------------------------------------------------------------------
+-- Preconditions.
+-- -------------------------------------------------------------------
+DO $$
+DECLARE
+    v_found text;
+BEGIN
+    SELECT md5(p.prosrc) INTO v_found FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('public.epigraph_claims_require_operator_binding()');
+    IF v_found IS DISTINCT FROM '9c575e0cd939487c9d866b234c962868' THEN
+        RAISE EXCEPTION '439: public.epigraph_claims_require_operator_binding() is not the body '
+                        '439 re-states (389''s, md5 9c575e0cd939487c9d866b234c962868); found '
+                        'md5 %. Another migration re-bodied it, or 389 is not applied; nothing '
+                        'was changed', COALESCE(v_found, '(absent)')
+            USING ERRCODE = '55000',
+                  HINT = 'Apply a reconciling migration that re-states the trigger body with '
+                         'every delta instead of this one.';
+    END IF;
+    SELECT md5(p.prosrc) INTO v_found FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure(
+         'public.epigraph_record_cascade_deferral(text, uuid, uuid, uuid, uuid[], jsonb, text)');
+    IF v_found IS DISTINCT FROM '7199c3168a4bcd884ac9edaeecb3fc82' THEN
+        RAISE EXCEPTION '439: public.epigraph_record_cascade_deferral is not the body 439 '
+                        're-states (398''s, md5 7199c3168a4bcd884ac9edaeecb3fc82); found md5 %. '
+                        'Another migration re-bodied it, or 398 is not applied; nothing was '
+                        'changed', COALESCE(v_found, '(absent)')
+            USING ERRCODE = '55000',
+                  HINT = 'Apply a reconciling migration that re-states the deferral definer '
+                         'with every delta instead of this one.';
+    END IF;
+    SELECT pg_catalog.pg_get_constraintdef(c.oid) INTO v_found
+      FROM pg_catalog.pg_constraint c
+     WHERE c.conrelid = 'public.system_agents'::regclass
+       AND c.conname = 'system_agents_role_known';
+    IF v_found IS DISTINCT FROM
+       'CHECK ((role = ANY (ARRAY[''workflow-ingest''::text, ''legacy-ingest''::text])))' THEN
+        RAISE EXCEPTION '439: system_agents_role_known is not the CHECK 439 re-states (208''s, '
+                        'role IN (''workflow-ingest'', ''legacy-ingest'')); found %. Another '
+                        'migration re-stated it; nothing was changed', COALESCE(v_found, '(absent)')
+            USING ERRCODE = '55000',
+                  HINT = 'Apply a reconciling migration that re-states the CHECK with every '
+                         'role instead of this one.';
+    END IF;
+END $$;
+
+-- -------------------------------------------------------------------
+-- 2a. The 'mcp-server' role.
+-- -------------------------------------------------------------------
+ALTER TABLE public.system_agents
+    DROP CONSTRAINT system_agents_role_known,
+    ADD CONSTRAINT system_agents_role_known
+        CHECK (role IN ('workflow-ingest', 'legacy-ingest', 'mcp-server'));
+
+-- -------------------------------------------------------------------
+-- 2b. The record.
+-- -------------------------------------------------------------------
+CREATE TABLE public.admin_borrow_acts (
+    txid         bigint      NOT NULL,
+    claim        uuid        NOT NULL,
+    caller       uuid        NOT NULL,
+    server_agent uuid        NOT NULL,
+    client_id    uuid        NOT NULL,
+    recorded_at  timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT admin_borrow_acts_pkey PRIMARY KEY (txid, claim)
+);
+COMMENT ON TABLE public.admin_borrow_acts IS
+    'Migration 439: one row per claims:admin borrow of the MCP server''s stamp, written only by '
+    'epigraph_record_admin_borrow on the borrowed transaction (txid_current()), read by the '
+    'claims trigger. Append-only; the application role holds no privilege on it.';
+REVOKE ALL ON public.admin_borrow_acts FROM PUBLIC;
+
+ALTER TABLE public.admin_borrow_acts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.admin_borrow_acts FORCE ROW LEVEL SECURITY;
+CREATE POLICY admin_borrow_acts_privileged_read ON public.admin_borrow_acts
+    FOR SELECT TO PUBLIC
+    USING ((SELECT public.epigraph_bypass()) OR (SELECT public.epigraph_definer_bypass()));
+CREATE POLICY admin_borrow_acts_privileged_insert ON public.admin_borrow_acts
+    FOR INSERT TO PUBLIC
+    WITH CHECK ((SELECT public.epigraph_bypass()) OR (SELECT public.epigraph_definer_bypass()));
+
+-- -------------------------------------------------------------------
+-- 2c. The recorder.
+-- -------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.epigraph_record_admin_borrow(
+    p_caller uuid, p_client_id uuid, p_claim uuid)
+RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_server uuid := public.epigraph_principal_id();
+    v_txid   bigint := pg_catalog.txid_current();
+BEGIN
+    IF p_caller IS NULL OR p_client_id IS NULL OR p_claim IS NULL THEN
+        RAISE EXCEPTION 'ABR01: a claims:admin borrow is recorded with its caller, the caller''s '
+                        'client and the claim; nothing was written'
+            USING ERRCODE = '22004';
+    END IF;
+    -- The SESSION PRINCIPAL must be the registered MCP server agent: the
+    -- borrow lends that agent's stamp, and only the server records it. No
+    -- privileged arm: a maintenance or superuser session borrows nothing.
+    IF v_server IS NULL
+       OR NOT EXISTS (SELECT 1 FROM public.system_agents s
+                       WHERE s.agent_id = v_server AND s.role = 'mcp-server') THEN
+        RAISE EXCEPTION 'ABR02: the session principal % is not the registered MCP server agent '
+                        '(system_agents role mcp-server); only that agent''s borrowed '
+                        'transaction records a claims:admin borrow; nothing was written',
+                        COALESCE(v_server::text, '(none)')
+            USING ERRCODE = '42501',
+                  HINT = 'Register the server agent on the maintenance DSN: epigraph-operator '
+                         'register-system-agent --role mcp-server.';
+    END IF;
+    -- 111's ADM02 predicate: the caller's token's client record is active,
+    -- bound to the caller and still grants claims:admin.
+    IF NOT EXISTS (
+        SELECT 1 FROM public.oauth_clients c
+         WHERE c.id = p_client_id
+           AND c.agent_id = p_caller
+           AND c.status = 'active'
+           AND 'claims:admin' = ANY (c.granted_scopes)) THEN
+        RAISE EXCEPTION 'ADM02: principal % holds no active claims:admin grant through '
+                        'client %; nothing was written', p_caller, p_client_id
+            USING ERRCODE = '42501';
+    END IF;
+
+    INSERT INTO public.security_events (event_type, agent_id, success, details)
+    VALUES (
+        'claims.admin_borrow',
+        p_caller,
+        true,
+        pg_catalog.jsonb_build_object(
+            'admin_agent_id',  p_caller,
+            'client_id',       p_client_id,
+            'claim_id',        p_claim,
+            'server_agent_id', v_server,
+            'txid',            v_txid));
+    INSERT INTO public.admin_borrow_acts (txid, claim, caller, server_agent, client_id)
+    VALUES (v_txid, p_claim, p_caller, v_server, p_client_id);
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_record_admin_borrow(uuid, uuid, uuid) FROM PUBLIC;
+
+-- The borrow's audit row is the recorder's: 077's append policy lets a
+-- session write an event attributed to its own principal, so without this an
+-- application session stamped as an admin could forge a 'claims.admin_borrow'
+-- row for a borrow that never happened (the pattern of 207, 208, 255, 396).
+DROP POLICY IF EXISTS security_events_admin_borrow_privileged ON public.security_events;
+CREATE POLICY security_events_admin_borrow_privileged ON public.security_events
+    AS RESTRICTIVE FOR INSERT TO PUBLIC
+    WITH CHECK (
+        lower(btrim(event_type)) <> 'claims.admin_borrow'
+        OR ((SELECT public.epigraph_bypass()) AND created_at = pg_catalog.now())
+        OR ((SELECT public.epigraph_definer_bypass()) AND created_at = pg_catalog.now()));
+
+-- -------------------------------------------------------------------
+-- 2d. The claims trigger: 389's body; deltas: the `439:` blocks.
+-- -------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.epigraph_claims_require_operator_binding()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
@@ -55,6 +312,7 @@ DECLARE
     v_writer uuid;
     v_inherited boolean := false;
     v_reopen boolean := false;
+    v_recorded uuid;
 BEGIN
     -- 123 (round 4 DIS-R4-1): A CLAIM NEVER SUPERSEDES ITSELF, on every
     -- session, armed or not. The FIRST statement: the cheap early return
@@ -196,6 +454,29 @@ BEGIN
         v_writer := COALESCE(NULLIF(current_setting('epigraph.borrow_actor_id', true), '')::uuid,
                              v_writer);
     END IF;
+    -- 439 (ownership P5, ruling eeef48e0): A RECORDED claims:admin BORROW.
+    -- `epigraph_record_admin_borrow` (maintenance-owned; it re-checked the
+    -- caller's live claims:admin grant and that the session principal is the
+    -- registered MCP server agent, and audited the borrow) wrote one
+    -- `admin_borrow_acts` row on THIS transaction for the predecessor. Its
+    -- caller is the writer, in place of the setting and of the stamp, on a
+    -- stamped INSERT naming `supersedes` only, and only while the session
+    -- principal is still the server agent that recorded it. A record for
+    -- another claim or another transaction never matches. Not keyed on the
+    -- login: a privileged session reads the same record the same way. The
+    -- first branch below then relieves only the recorded caller's
+    -- membership test (OPL02), and only for a successor credited to that
+    -- caller; its agent scope (AGS01) and role-holder rule (ROL01) stand.
+    IF v_writer IS NOT NULL AND TG_OP = 'INSERT' AND NEW.supersedes IS NOT NULL THEN
+        SELECT b.caller INTO v_recorded
+          FROM public.admin_borrow_acts b
+         WHERE b.txid = pg_catalog.txid_current()
+           AND b.claim = NEW.supersedes
+           AND b.server_agent = public.epigraph_principal_id();
+        IF v_recorded IS NOT NULL THEN
+            v_writer := v_recorded;
+        END IF;
+    END IF;
     IF (TG_OP = 'INSERT' OR v_reopen) AND NEW.supersedes IS NOT NULL THEN
         v_inherited :=
             EXISTS (SELECT 1 FROM public.claims p
@@ -262,29 +543,39 @@ BEGIN
         IF NOT (v_inherited AND public.epigraph_bypass()) THEN
             PERFORM public.epigraph_require_bound_author(NEW.agent_id);
         END IF;
-        PERFORM public.epigraph_require_writer_scope(NEW.agent_id, NEW.owner_group_id);
-    ELSE
-        PERFORM public.epigraph_require_bound_writer(v_writer);
-        PERFORM public.epigraph_require_writer_scope(v_writer, NEW.owner_group_id);
-        -- 185 (ruling R-85, backlog 1a54283d): THE ACTOR, NOT THE INHERITED
-        -- AUTHOR. The supersede act's INSERT (`v_inherited`, the shape only
-        -- `supersede_act_conn` writes, which also records the writer as the
-        -- successor's act edge) is checked on its WRITER alone, just above:
-        -- bound, and a writer of the owner group. The author it restates is
-        -- inherited, not chosen, so it is no longer attributed to the writer's
-        -- human: an unbound legacy author (was OPL01) or another human's agent
-        -- (was OPL02) no longer refuses a bound writer of the group. 166's
-        -- ROL01 on that author is kept as `epigraph_require_attributable`
-        -- applied it (relieved for a RETIRED identity only). A RE-OPEN of an
-        -- inherited successor is not the act and writes no act edge: it keeps
-        -- the attribution check, as does every fresh claim.
-        IF TG_OP = 'INSERT' AND v_inherited THEN
-            IF NOT public.epigraph_agent_is_retired(NEW.agent_id) THEN
+        -- 439: THE RECORDED ARM. A successor credited to the recorded
+        -- borrow's caller keeps the binding above (OPL01: the credited admin
+        -- is bound to a human) and every check of 370's writer scope except
+        -- its membership test (OPL02): the caller's own declared claim_write
+        -- scope in the group (370's AGS01, a no-op disarmed) and, once the
+        -- binding is armed, 166's role-holder rule (ROL01), in 370's order.
+        -- Only the cross-human membership is relieved: the audited
+        -- claims:admin borrow is that authority, and row security still
+        -- holds the act to the server agent's writable groups.
+        IF v_recorded IS NOT NULL AND v_recorded = NEW.agent_id THEN
+            PERFORM public.epigraph_require_agent_scope(NEW.agent_id, NEW.owner_group_id,
+                                                        'claim_write');
+            IF public.epigraph_operator_binding_armed() THEN
                 PERFORM public.epigraph_require_role_holder(NEW.agent_id);
             END IF;
         ELSE
-            PERFORM public.epigraph_require_attributable(NEW.agent_id, v_writer, v_inherited);
+            PERFORM public.epigraph_require_writer_scope(NEW.agent_id, NEW.owner_group_id);
         END IF;
+    ELSE
+        PERFORM public.epigraph_require_bound_writer(v_writer);
+        PERFORM public.epigraph_require_writer_scope(v_writer, NEW.owner_group_id);
+        -- 439 (backlog 09c2f9d0): NO INHERITED-SUCCESSOR RELIEF. 185 checked
+        -- an INSERT of the inherited shape (a successor restating a retired
+        -- predecessor under that predecessor's author and group) on its
+        -- WRITER alone. It existed for the supersede act, which credited the
+        -- predecessor's author; since ownership P3 the act credits its
+        -- writer, so the shape is no act's, and the relief only let a writer
+        -- credit another human's agent with a successor. Every writer that
+        -- is not the author now meets the attribution check, inherited or
+        -- not; 166's ROL01 relief for a RETIRED inherited author stays inside
+        -- `epigraph_require_attributable`. A privileged session's custodial
+        -- revision takes the first branch and is untouched.
+        PERFORM public.epigraph_require_attributable(NEW.agent_id, v_writer, v_inherited);
     END IF;
     -- 153: A LINEAGE STAYS IN ITS OWNER GROUP, second door: a non-privileged
     -- INSERT, or re-open, of a CURRENT claim naming `supersedes` is owned by
@@ -313,9 +604,12 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
+
 REVOKE EXECUTE ON FUNCTION public.epigraph_claims_require_operator_binding() FROM PUBLIC;
 
--- Migration 398's body, verbatim.
+-- -------------------------------------------------------------------
+-- 2e. The deferral definer: 398's body; delta: the `439` arm.
+-- -------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.epigraph_record_cascade_deferral(p_cause text, p_agent_id uuid, p_subject uuid, p_object uuid, p_sources uuid[], p_oauth jsonb, p_reason text)
  RETURNS uuid
  LANGUAGE plpgsql
@@ -361,6 +655,20 @@ BEGIN
 
     IF v_priv THEN
         v_agent := COALESCE(p_agent_id, v_principal);
+    ELSIF v_principal IS NOT NULL AND p_cause IN ('supersede', 'dedup', 'retraction')
+          AND EXISTS (SELECT 1 FROM public.admin_borrow_acts b
+                       WHERE b.txid = pg_catalog.txid_current()
+                         AND b.claim = p_subject
+                         AND b.caller = p_agent_id
+                         AND b.server_agent = v_principal) THEN
+        -- 439 (ownership P5): THE RECORDED CALLER. On a `claims:admin` borrow
+        -- the session principal is the MCP server's agent, which lends its
+        -- stamp; the act is the calling admin's. The record of THIS
+        -- transaction, this subject and this principal names that admin, so
+        -- the deferral may too. The self-settable `epigraph.borrow_actor_id`
+        -- is never read here: without the record, naming anyone but the
+        -- session principal is CX02, as before.
+        v_agent := p_agent_id;
     ELSIF v_principal IS NULL OR p_agent_id IS DISTINCT FROM v_principal THEN
         RAISE EXCEPTION 'CX02: a deferral is attributed to the session principal, and this '
             'session''s principal (%) is not the one named (%); no deferral was recorded',
@@ -472,30 +780,29 @@ END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_record_cascade_deferral(
     text, uuid, uuid, uuid, uuid[], jsonb, text) FROM PUBLIC;
 
+-- ===================================================================
+-- OWNERSHIP AND GRANTS, guarded as every such block since 060 is. 077's
+-- default privileges hand the application role DML on a new table: taken
+-- back here, all of it.
+-- ===================================================================
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
+        EXECUTE 'ALTER FUNCTION public.epigraph_record_admin_borrow(uuid, uuid, uuid) '
+                'OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_claims_require_operator_binding() '
                 'OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_record_cascade_deferral('
                 'text, uuid, uuid, uuid, uuid[], jsonb, text) OWNER TO epigraph_maintenance';
-    END IF;
-END $$;
-
-DROP POLICY IF EXISTS security_events_admin_borrow_privileged ON public.security_events;
-DROP FUNCTION IF EXISTS public.epigraph_record_admin_borrow(uuid, uuid, uuid);
-DROP TABLE IF EXISTS public.admin_borrow_acts;
-
-DO $$ BEGIN
-    IF EXISTS (SELECT 1 FROM public.system_agents WHERE role = 'mcp-server') THEN
-        RAISE NOTICE '436-undo: an mcp-server system agent is registered (immutable); '
-                     'system_agents_role_known stays widened. The row is inert without the '
-                     'recorder.';
+        -- The recorder, the claims trigger and the deferral definer run as
+        -- this role.
+        EXECUTE 'GRANT SELECT, INSERT ON public.admin_borrow_acts TO epigraph_maintenance';
     ELSE
-        ALTER TABLE public.system_agents
-            DROP CONSTRAINT IF EXISTS system_agents_role_known,
-            ADD CONSTRAINT system_agents_role_known
-                CHECK (role IN ('workflow-ingest', 'legacy-ingest'));
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 439 recorder is '
+                     'owned by the migrating role.';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN
+        EXECUTE 'REVOKE ALL ON public.admin_borrow_acts FROM epigraph_app';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_record_admin_borrow(uuid, uuid, uuid) '
+                'TO epigraph_app';
     END IF;
 END $$;
-
-COMMIT;

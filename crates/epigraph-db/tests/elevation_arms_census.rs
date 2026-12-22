@@ -177,7 +177,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     (
         "admin_borrow_acts",
-        "recorded claims:admin borrows (436): no application privilege on the table; written \
+        "recorded claims:admin borrows (439): no application privilege on the table; written \
          only by the borrow's recorder definer and read only by the claims trigger, keyed on \
          the writing transaction",
     ),

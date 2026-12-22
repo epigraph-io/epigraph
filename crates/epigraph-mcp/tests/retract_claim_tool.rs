@@ -32,7 +32,7 @@ async fn app_role_server(pool: &PgPool) -> EpiGraphMcpFull {
     let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
     let server = build_scoped_test_server(plain, scoped);
     // Every `claims:admin` borrow records itself on the server agent's stamp,
-    // which migration 436's recorder admits only for the registered agent.
+    // which migration 439's recorder admits only for the registered agent.
     let agent = server.server_agent_id().await.expect("server agent");
     register_mcp_server_agent(pool, agent).await;
     server
@@ -298,7 +298,7 @@ async fn an_owner_group_admin_retracts_and_a_reader_a_writer_or_a_retired_target
 /// retirement record and the edge still name the CALLER (the borrow lends
 /// row-level reach, not attribution: migration 389's setting, read by 398's
 /// guard), and so does the deferral, which CX02 binds to the session principal
-/// or, on a recorded borrow, to its recorded caller (migration 436). Without
+/// or, on a recorded borrow, to its recorded caller (migration 439). Without
 /// `claims:admin` the same caller is refused by name.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_claims_admin_borrow_retracts_and_records_the_caller(pool: PgPool) {

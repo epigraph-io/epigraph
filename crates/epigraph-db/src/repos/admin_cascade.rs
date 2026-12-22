@@ -89,7 +89,7 @@ pub const EVENT_RETIRED: &str = "cascade.retired";
 ///
 /// The definer builds the row itself: `agent_id` is the session principal, or
 /// for a supersede, dedup or retraction the caller of the `claims:admin` borrow
-/// recorded for that subject on this transaction (migration 436); any other
+/// recorded for that subject on this transaction (migration 439); any other
 /// `agent_id` is refused, CX02. `created_at` is the time of the
 /// write, and the act must be one the session made -- the subject (and, for a
 /// supersede, its successor; for a consolidation, every source) written by the

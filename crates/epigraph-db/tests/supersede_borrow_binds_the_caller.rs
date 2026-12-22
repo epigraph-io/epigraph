@@ -239,7 +239,7 @@ async fn world(pool: &PgPool) -> World {
 /// written:
 /// * U, bound to no human: `OPL01`;
 /// * Z, whose human C does not write G: `OPL02`. The borrow here is the
-///   setting alone, with no `admin_borrow_acts` record, so migration 436's
+///   setting alone, with no `admin_borrow_acts` record, so migration 439's
 ///   recorded arm does not apply and the caller's writer scope still binds.
 ///
 /// Red before 389 (185's trigger binds the principal V): both land.
