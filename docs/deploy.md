@@ -2157,7 +2157,9 @@ writer it cannot verify.
 Limits:
 
 * A human's existing refresh chain does not gain the scope: the person signs
-  in again, as for `grant-client-scope` above.
+  in again, as for `grant-client-scope` above, through a client that names no
+  scopes or names `groups:authority`. The scope is not advertised, so a client
+  that requests the advertised list never receives it.
 * After a revoke, an access token already minted keeps the scope until it
   expires. To stop a registered reader at once, use
   `revoke-team-authority-reader` (final for that client) or `suspend-client`:
