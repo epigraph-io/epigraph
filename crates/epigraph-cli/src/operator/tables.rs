@@ -907,7 +907,8 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// moves it. The provenance half is a no-op before 421. Since migration 457
 /// (backlog 4e88eb1c) a group-visible row that carries a `patch_payload` is
 /// not widened with its record, and once left behind does not follow it: such
-/// a row may stand where it stood before the batch ([`stayed_behind`]).
+/// a row may stand where it stood before the batch ([`stayed_behind`]), unless
+/// its record ends at the pair the row was written under: then it returns.
 ///
 /// Since migration 426 (backlog 75d6dd3c) an `experiments` row carries its
 /// hypothesis claim's pair and an `experiment_results` row its experiment's;
@@ -986,10 +987,46 @@ type ProvenanceAndRecord = (
     bool,
 );
 
+/// The pair each payload row was written under (migration 457). A row written
+/// before 457 has none.
+const PROVENANCE_WRITTEN_SQL: &str = "\
+    SELECT provenance_id, written_owner_group_id, written_visibility::text, \
+           written_co_owner_group_id \
+      FROM provenance_log_written_tenancy WHERE provenance_id = ANY($1)";
+
+/// The written pairs of `ids`; empty on a database without migration 457, where
+/// every row follows its record and none is read as kept because of it.
+async fn written_pairs(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> anyhow::Result<BTreeMap<Uuid, ProvenancePair>> {
+    if !has_column(conn, "provenance_log_written_tenancy", "provenance_id").await? {
+        return Ok(BTreeMap::new());
+    }
+    let rows: Vec<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as(PROVENANCE_WRITTEN_SQL)
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await
+        .context("reading the pairs the batch's provenance rows were written under")?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, g, v, co)| (id, (g, v, co)))
+        .collect())
+}
+
 /// Whether migration 457 leaves a group-visible payload row at `row` when its
 /// record ends at `record`: the record is public, or was co-owned by two groups
 /// and is now one of them's alone, or the row stood `apart` from it already.
-fn stayed_behind(row: &ProvenancePair, record: &ProvenancePair, apart: bool) -> bool {
+/// Never when `record` is the pair the row was `written` under: it returns.
+fn stayed_behind(
+    row: &ProvenancePair,
+    record: &ProvenancePair,
+    apart: bool,
+    written: Option<&ProvenancePair>,
+) -> bool {
+    if written == Some(record) {
+        return false;
+    }
     let (owner, visibility, co_owner) = row;
     let (now_owner, now_visibility, now_co_owner) = record;
     visibility == "group"
@@ -1174,6 +1211,7 @@ impl RunsFollow {
                 .fetch_all(&mut *conn)
                 .await
                 .context("re-reading the provenance rows of the batch's parents")?;
+            let written = written_pairs(conn, &ids).await?;
             let mut changed = 0_i64;
             for (id, g, vis, co, rg, rv, rco, payload) in rows {
                 let now = (g, vis, co);
@@ -1187,13 +1225,19 @@ impl RunsFollow {
                 let record = (rg, rv, rco);
                 let kept = payload
                     && !moved
-                    && stayed_behind(&now, &record, self.provenance_apart.contains(&id));
+                    && stayed_behind(
+                        &now,
+                        &record,
+                        self.provenance_apart.contains(&id),
+                        written.get(&id),
+                    );
                 if now != record && !kept {
                     let ((g, vis, co), (rg, rv, rco)) = (now, record);
                     v.push(format!(
                         "provenance_log {id}: the row carries ({vis}, {g}, co-owner {co:?}) \
-                         but its record is ({rv}, {rg}, co-owner {rco:?}); migration 421's \
-                         follow trigger did not re-stamp it"
+                         but its record is ({rv}, {rg}, co-owner {rco:?}); the row neither \
+                         followed its record nor may stay behind it (the follow function of \
+                         migrations 421 and 457)"
                     ));
                 }
             }

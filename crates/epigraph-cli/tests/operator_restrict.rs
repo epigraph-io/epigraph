@@ -2422,6 +2422,188 @@ async fn a_reversal_leaves_the_patch_rows_with_the_group(pool: PgPool) {
     }
 }
 
+/// The ids among `ids` an `epigraph_app` session whose read set is exactly
+/// `groups` reads from `provenance_log`.
+async fn provenance_read_by(pool: &PgPool, groups: &[Uuid], ids: &[Uuid]) -> Vec<Uuid> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL SESSION AUTHORIZATION epigraph_app")
+        .execute(&mut *tx)
+        .await
+        .expect("become epigraph_app");
+    let csv: Vec<String> = groups.iter().map(Uuid::to_string).collect();
+    sqlx::query(
+        "SELECT set_config('epigraph.group_ids', $1, true), \
+                set_config('epigraph.writable_group_ids', '', true), \
+                set_config('epigraph.principal_id', '', true)",
+    )
+    .bind(csv.join(","))
+    .execute(&mut *tx)
+    .await
+    .expect("stamp");
+    let read: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM provenance_log WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("read as epigraph_app");
+    tx.rollback().await.expect("rollback");
+    ids.iter().copied().filter(|i| read.contains(i)).collect()
+}
+
+/// Restrict public claim A and reverse it, with patches written BEFORE the
+/// restrict: one on A (public), one on its edge to group K's claim D (K's
+/// alone; co-owned by K and the target in between). After the reversal every
+/// row is read by whom it was read by before.
+async fn restrict_and_reverse_returns_the_patches(pool: &PgPool) {
+    let fx = seed(pool).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let create = provenance_row(pool, "edge", fx.e_ad).await;
+    let on_edge = patch_row(pool, create, "edge", fx.e_ad).await;
+    let on_claim = patch_row(pool, create, "claim", fx.a).await;
+    let rows = [create, on_edge, on_claim];
+    let calibrate = |k: Vec<Uuid>, none: Vec<Uuid>, when: &str| {
+        assert_eq!(
+            k, rows,
+            "{when}: K reads its edge's rows and the public patch"
+        );
+        assert_eq!(
+            none,
+            [on_claim],
+            "{when}: anyone reads the public patch only"
+        );
+    };
+    calibrate(
+        provenance_read_by(pool, &[fx.k_group], &rows).await,
+        provenance_read_by(pool, &[], &rows).await,
+        "before",
+    );
+
+    let r = restrict(
+        pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert!(
+        provenance_read_by(pool, &[fx.k_group], &rows)
+            .await
+            .is_empty(),
+        "PREMISE: restricted, the claim is the target's and the edge is co-owned"
+    );
+    assert_eq!(
+        provenance_read_by(pool, &[fx.k_group, fx.target], &rows).await,
+        rows
+    );
+
+    let rv = reverse(pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    calibrate(
+        provenance_read_by(pool, &[fx.k_group], &rows).await,
+        provenance_read_by(pool, &[], &rows).await,
+        "after the reversal",
+    );
+}
+
+/// Migration 457: a reversal gives the patches written before the restrict back
+/// to the readers they were written for, and the follow check requires it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_returns_the_patches_written_before_the_restrict(pool: PgPool) {
+    restrict_and_reverse_returns_the_patches(&pool).await;
+}
+
+/// The CLI is installed before migration 457: on a database without it (no
+/// recorded pairs, 421's follow body) the same run works.
+#[sqlx::test(migrations = false)]
+async fn a_restrict_and_its_reversal_work_on_a_database_without_457(pool: PgPool) {
+    let all = sqlx::migrate!("../../migrations");
+    let below = sqlx::migrate::Migrator {
+        migrations: all.iter().filter(|m| m.version < 457).cloned().collect(),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    };
+    let mut conn = pool.acquire().await.expect("acquire");
+    below.run(&mut *conn).await.expect("migrate below 457");
+    sqlx::query("RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("RESET ALL");
+    drop(conn);
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public.provenance_log_written_tenancy')::text")
+            .fetch_one(&pool)
+            .await
+            .expect("to_regclass");
+    assert_eq!(table, None, "PREMISE: 457 has not run");
+    restrict_and_reverse_returns_the_patches(&pool).await;
+}
+
+/// The follow check, not only the trigger: with the return taken out of the
+/// trigger's reach (its recorded pair is hidden from the follow function by a
+/// body without that arm), a reversal that leaves a returning row behind is
+/// refused and rolled back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_that_strands_a_returning_patch_is_refused(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let create = provenance_row(&pool, "edge", fx.e_ad).await;
+    let patch = patch_row(&pool, create, "edge", fx.e_ad).await;
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let restricted = row(&pool, "claims", fx.a).await;
+    let replaced: bool = sqlx::query_scalar(
+        "SELECT prosrc LIKE '%w.provenance_id = p.id%' FROM pg_proc \
+          WHERE oid = 'public.epigraph_provenance_log_follow()'::regprocedure",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the follow body");
+    assert!(replaced, "PREMISE: the body has the return arm");
+    sqlx::raw_sql(
+        "DO $x$ BEGIN EXECUTE replace(pg_get_functiondef(\
+           'public.epigraph_provenance_log_follow()'::regprocedure), \
+           'w.provenance_id = p.id', 'false'); END $x$",
+    )
+    .execute(&pool)
+    .await
+    .expect("a follow body that returns nothing");
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_ne!(rv.code, 0, "{}", rv.show());
+    let said = format!("{}{}", rv.stdout, rv.stderr);
+    assert!(
+        said.contains(&format!("provenance_log {patch}")),
+        "{}",
+        rv.show()
+    );
+    assert_eq!(
+        row(&pool, "claims", fx.a).await,
+        restricted,
+        "the refused batch is rolled back"
+    );
+}
+
 /// Migration 457, a later move: a claim and its edge restricted into one group,
 /// published by the reversal and restricted into ANOTHER group. The patch rows
 /// already stand apart from their records; the follow check must accept them
