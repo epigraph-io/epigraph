@@ -2,7 +2,8 @@
 
 use super::{canonical, Blocker, CandidatePair};
 use async_trait::async_trait;
-use sqlx::PgPool;
+use epigraph_db::repos::match_blocker::MatchBlockerRepository;
+use epigraph_db::MaintenanceSession;
 use uuid::Uuid;
 
 pub struct SharedTripleBlocker {
@@ -22,14 +23,14 @@ impl Blocker for SharedTripleBlocker {
     /// every matcher run, so a sweep paid one round trip per seed even with
     /// an empty triple index.
     ///
-    /// The `LATERAL` subquery keeps the per-seed semantics exactly: each
-    /// seed's neighbours are `DISTINCT` and capped at `per_triple_cap` on
-    /// their own, so a seed with many neighbours cannot use up another seed's
-    /// share. A duplicated seed is collapsed before the query; it could only
-    /// repeat pairs the final `dedup` removes.
+    /// The statement keeps the per-seed semantics exactly
+    /// ([`MatchBlockerRepository::shared_triple_mates`]): each seed's
+    /// neighbours are capped at `per_triple_cap` on their own. A duplicated
+    /// seed is collapsed before the query; it could only repeat pairs the
+    /// final `dedup` removes.
     async fn candidates(
         &self,
-        pool: &PgPool,
+        session: &mut MaintenanceSession<'_>,
         seeds: &[Uuid],
     ) -> Result<Vec<CandidatePair>, sqlx::Error> {
         let mut distinct: Vec<Uuid> = seeds.to_vec();
@@ -38,23 +39,13 @@ impl Blocker for SharedTripleBlocker {
         if distinct.is_empty() {
             return Ok(Vec::new());
         }
-        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT s.seed, n.claim_id
-             FROM unnest($1::uuid[]) AS s(seed)
-             CROSS JOIN LATERAL (
-                 SELECT DISTINCT t2.claim_id
-                 FROM triples t1
-                 JOIN triples t2
-                      ON t2.subject_id = t1.subject_id
-                     AND t2.predicate  = t1.predicate
-                     AND t2.claim_id  <> t1.claim_id
-                 WHERE t1.claim_id = s.seed
-                 LIMIT $2
-             ) n",
+        let (conn, viewer) = session.split();
+        let rows = MatchBlockerRepository::shared_triple_mates(
+            conn,
+            viewer,
+            &distinct,
+            self.per_triple_cap as i64,
         )
-        .bind(&distinct)
-        .bind(self.per_triple_cap as i64)
-        .fetch_all(pool)
         .await?;
         let mut out: Vec<CandidatePair> = rows
             .into_iter()

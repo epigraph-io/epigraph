@@ -93,15 +93,15 @@ pub struct RunReport {
     pub probe_only_routed: usize,
 }
 
-/// Run the matcher over `inputs.seeds`. The pair scorer (`score_pair`) reads
-/// on `scorer`, a maintenance session: its privileged connection and the
-/// bypass viewer minted for it, together, so the corpus-wide sweep's feature
-/// reads never run a viewer on a raw pool (which admits public rows only under
-/// row security, whatever the viewer says). `pool` carries the blockers, the
-/// candidate repository and the policy's writes, as before.
+/// Run the matcher over `inputs.seeds`. The blockers and the pair scorer
+/// (`score_pair`) read on `session`, a maintenance session: its privileged
+/// connection and the bypass viewer minted for it, together, so the corpus-wide
+/// sweep's reads never run a viewer on a raw pool (which admits public rows only
+/// under row security, whatever the viewer says). `pool` carries the source-key
+/// derivation, the candidate repository and the policy's writes.
 pub async fn run_pipeline(
     pool: &PgPool,
-    scorer: &mut MaintenanceSession<'_>,
+    session: &mut MaintenanceSession<'_>,
     inputs: RunInputs,
 ) -> anyhow::Result<RunReport> {
     let run_id = Uuid::new_v4();
@@ -120,12 +120,13 @@ pub async fn run_pipeline(
     let mut stance_probe = StanceProbeStats::default();
     if let Some(embedder) = &inputs.probe_embedder {
         let (probe, stats) =
-            StanceProbeBlocker::prepare(pool, embedder.as_ref(), &inputs.seeds, fan_out).await?;
+            StanceProbeBlocker::prepare(session, embedder.as_ref(), &inputs.seeds, fan_out).await?;
         stance_probe = stats;
         blockers.push(Box::new(probe));
     }
     let outcome = union_block_detailed(
         pool,
+        session,
         &blockers,
         &inputs.seeds,
         inputs.cfg.filter,
@@ -149,7 +150,7 @@ pub async fn run_pipeline(
     let mut mid_pairs: Vec<(Uuid, Uuid)> = Vec::new();
     let mut mid_features: Vec<MatchFeatures> = Vec::new();
     for (a, b) in &pairs {
-        let (conn, viewer) = scorer.split();
+        let (conn, viewer) = session.split();
         let f = score_pair(conn, viewer, *a, *b, &inputs.cfg.weights).await?;
         // Route BOTH high- and mid-band pairs through the verifier. The former
         // high-band fast path (`score >= bands.high`) auto-promoted to

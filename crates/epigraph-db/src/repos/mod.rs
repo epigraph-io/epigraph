@@ -87,6 +87,7 @@ pub mod learning_event;
 pub mod lineage;
 pub mod maintenance_lock;
 pub mod mass_function;
+pub mod match_blocker;
 pub mod match_candidate;
 pub mod match_features;
 pub mod method;
@@ -365,6 +366,7 @@ pub use group_membership::{
 };
 pub use instance_admin::{InstanceAdminRepository, InstanceAdminRow};
 pub use job::{JobRepository, JobRow, JobTxError, ReapedRow, StrandedPlanRow};
+pub use match_blocker::MatchBlockerRepository;
 pub use match_features::{MatchFeatureRepository, PairFeatureRow};
 pub use oauth_client::{OAuthClientRepository, OAuthClientRow};
 pub use passkey::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
