@@ -7443,7 +7443,8 @@ the commit that closes it. No block is open.
   30 days (must be 0); (3) migrate; (4) an OPERATOR registers the HTTP MCP server's own agent
   on the maintenance DSN: `epigraph-operator register-system-agent --role mcp-server --agent
   <id> --key-not-legacy-ok --reason TEXT --apply` (no migration names an agent); (5) deploy
-  the binary. Until step 4 every borrow is refused ABR02 and writes nothing.
+  the binary. Until step 4 every borrow is refused ABR02 and writes nothing. A build that also
+  holds 440 applies both at step 3: see `docs/deploy.md`, "Releasing 439 and 440".
 - **440**: `borrow_caller_is_only_the_record` (backlog 96c04e99, 5fb527c4 and the borrow half of
   29e5a7dc). No value a session can set for itself names the caller of a `claims:admin` borrow:
   389's `epigraph.borrow_actor_id` has no reader left, and 439's `admin_borrow_acts` record is
@@ -7469,8 +7470,10 @@ the commit that closes it. No block is open.
   names the setting; the md5 preconditions and the undo). Undo: `docs/runbooks/440-undo.sql`
   (roll the binary back FIRST; run it before `439-undo.sql`, `432-undo.sql`, `398-undo.sql` and
   `389-undo.sql`; it refuses over a later body of any of the three). **Deploy order:** (1) 439 is
-  applied, the server agent registered, and the binary that records every borrow live; (2)
-  migrate; (3) check the reader's owner (`epigraph-tenancy-backfill verify`): under another owner
+  applied, the server agent registered, and the binary that records every borrow live, or, when
+  one build holds both migrations (the migrator applies both in one run), every HTTP MCP server
+  stopped until step 4 and the agent registered after migrating (`docs/deploy.md`, "Releasing 439
+  and 440"); (2) migrate; (3) check the reader's owner (`epigraph-tenancy-backfill verify`): under another owner
   a borrowed supersede is refused AUT02 but a borrowed retraction or dedup silently records the
   server agent; (4) deploy the binary built with 440, whose every retirement fails 42883 before
   step 2. **Applied to throwaway databases only, NOT to any deployed database.**

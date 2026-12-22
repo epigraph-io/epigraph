@@ -5439,11 +5439,79 @@ here. Each migration's header is authoritative and holds its full undo.
 | 359 | The three `*_require_tenancy` trigger bodies' caller-reachable refusals carry a refusal code (`TEN03`–`TEN06`): 216's bodies re-stated with only the RAISE text changed (and row ids moved from the message to DETAIL) and every SQLSTATE kept. No order against the binaries: an older binary answers them as before; this change's binary answers each 400 with its code (a coded `23503` is an input refusal, an uncoded one keeps the foreign-key answer). **Precondition** (`55000`, nothing changed): each body must still be 216's (`md5(prosrc)` `f7b1d866f389d2ab9d92c214c3bdd91c` claims, `e2bfce6d72f7ddc4fdbe887239b0e130` derived, `892f65582789246ab3aeaf29213957a2` root); **measure first** that the deployed database's three bodies carry those md5s, and a database where one was re-stated otherwise needs a reconciling migration instead. Undo: `docs/runbooks/359-undo.sql` (re-states 216's bodies; refuses over a body a later migration re-stated). |
 | 410 | **Binding order.** Install the `delete-frames` built with 410 together with it: an older binary's `DELETE FROM frames` is refused 42501 over 410 and a 410 binary finds no definer before it (both roll back, nothing written). Moves DELETE on `frames` from the maintenance role to `epigraph_frame_purger`, the NOLOGIN owner of `epigraph_custodial_delete_frames`, which deletes only for a live `role:platform-custodian` and writes a `platform.frames_deleted` row. Needs a superuser migration login and the maintenance role (it refuses otherwise, nothing changed). `epigraph-tenancy-backfill verify` re-checks the owner, the revoke, the role's attributes, memberships and isolation, and reports a missing definer while 410 is recorded applied. Undo: `docs/runbooks/410-undo.sql`. |
 | 426 | `experiments` and `experiment_results` carry their hypothesis claim's tenancy (`owner_group_id`, `visibility`; a result takes its experiment's) under FORCEd row security, and follow the claim when it is re-tenanted; `epigraph_node_tenancy` meets an experiment or result edge endpoint with its own row, and a one-time re-meet narrows the existing edges onto group-private ones. Apply as the maintenance role or a superuser (`EXP01` otherwise, when either table holds rows). **Measure first:** the live schema of both tables (023 was applied out of band) and the rows whose parent is missing, which make it refuse (`EXP02`, nothing changed); `epigraph_node_tenancy` must still have 405's body (`55000` otherwise). **Migrate before, or with,** the binary built with it: that binary lists both tables in `FORCE_PROTECTED_SET` and requires 426's triggers at boot once 426's functions exist, and its operator CLIs account for the re-stamped experiments; an older operator CLI rolls back a batch that re-tenants a hypothesis with experiments. Undo: `docs/runbooks/426-undo.sql` after rolling the binary back, and before 405's undo. |
-| 439 | The MCP server's `claims:admin` borrow is recorded by a definer and the recorded borrow credits the calling admin across humans; a deferred cascade of a recorded borrow names the calling admin; 185's inherited-successor relief is removed. **Order:** the ownership P3 binary first; measure that no non-author wrote an inherited-shape successor in the last 30 days; migrate; an OPERATOR registers the HTTP MCP server's own agent (`epigraph-operator register-system-agent --role mcp-server --agent <id> --key-not-legacy-ok --reason TEXT --apply`, maintenance DSN); then deploy the binary that records the borrow (until the registration every borrow is refused `ABR02`, nothing written). A precondition refuses (`55000`) unless the trigger body is 389's (md5 `9c575e0cd939487c9d866b234c962868`), the deferral definer is 398's (md5 `7199c3168a4bcd884ac9edaeecb3fc82`) and the role CHECK is 208's. Undo: `439-undo.sql` before `398-undo.sql` and `389-undo.sql`. |
-| 440 | The caller of a `claims:admin` borrow is read only from 439's record: the claims trigger (439's body), `claims.retired_by` (398's guard) and the supersession act edge (432's guard) stop reading the self-settable setting 389 introduced, and read the maintenance-owned `epigraph_admin_borrow_caller(uuid)`. **Order:** 439 applied, the MCP server's agent registered and the binary that RECORDS every borrow live; then migrate; check that the reader is owned by `epigraph_maintenance` (`epigraph-tenancy-backfill verify`; under another owner a borrowed retraction or dedup silently records the server agent as the retirer); then deploy the binary built with it, whose every retirement fails (`42883`, nothing written) until 440 is applied. A precondition refuses (`55000`) unless the three bodies are 439's (md5 `fd2cf2d66fc80c82bad7c9e881c67c65`), 398's (md5 `649d78efd1aab31af59f2369e75f753a`) and 432's (md5 `411aa3196f72ea6ba991de0db94ea8c2`). Undo: roll the binary back, then `440-undo.sql` before `439-undo.sql`, `432-undo.sql`, `398-undo.sql` and `389-undo.sql`. |
+| 439 | The MCP server's `claims:admin` borrow is recorded by a definer and the recorded borrow credits the calling admin across humans; a deferred cascade of a recorded borrow names the calling admin; 185's inherited-successor relief is removed. **Order:** see [Releasing 439 and 440](#releasing-439-and-440): one migrator run applies both when the build holds both. The ownership P3 binary first; measure that no non-author wrote an inherited-shape successor in the last 30 days; migrate; an OPERATOR registers the HTTP MCP server's own agent (`epigraph-operator register-system-agent --role mcp-server --agent <id> --key-not-legacy-ok --reason TEXT --apply`, maintenance DSN); then deploy the binary that records the borrow (until the registration every borrow is refused `ABR02`, nothing written). A precondition refuses (`55000`) unless the trigger body is 389's (md5 `9c575e0cd939487c9d866b234c962868`), the deferral definer is 398's (md5 `7199c3168a4bcd884ac9edaeecb3fc82`) and the role CHECK is 208's. Undo: `439-undo.sql` before `398-undo.sql` and `389-undo.sql`. |
+| 440 | The caller of a `claims:admin` borrow is read only from 439's record: the claims trigger (439's body), `claims.retired_by` (398's guard) and the supersession act edge (432's guard) stop reading the self-settable setting 389 introduced, and read the maintenance-owned `epigraph_admin_borrow_caller(uuid)`. **Order:** no HTTP MCP server that does not RECORD its borrows may serve on 440, so either release 439 on its own first or stop the MCP server across the migration: [Releasing 439 and 440](#releasing-439-and-440). After migrating, check that the reader is owned by `epigraph_maintenance` (`epigraph-tenancy-backfill verify`; under another owner a borrowed retraction or dedup silently records the server agent as the retirer). Every retirement by a binary built with 440 fails (`42883`, nothing written) until 440 is applied. A precondition refuses (`55000`) unless the three bodies are 439's (md5 `fd2cf2d66fc80c82bad7c9e881c67c65`), 398's (md5 `649d78efd1aab31af59f2369e75f753a`) and 432's (md5 `411aa3196f72ea6ba991de0db94ea8c2`). Undo: roll the binary back, then `440-undo.sql` before `439-undo.sql`, `432-undo.sql`, `398-undo.sql` and `389-undo.sql`. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.
+
+### Releasing 439 and 440
+
+`epigraph-migrate` (and `EPIGRAPH_MIGRATE_ON_BOOT`) applies every migration its
+build holds, and has no option to stop at one. A build that holds both 439 and
+440 therefore cannot apply 439, wait for the binary that records the borrow,
+and then apply 440. Use one of the two procedures below.
+
+What must not happen is an HTTP `epigraph-mcp-full` that does not record its
+borrows (a build without 439) serving on 440. On such a server a `claims:admin`
+caller's borrowed supersede is refused, but its borrowed retraction or dedup
+succeeds and names the server's agent, not the caller, as the retirer, with no
+`claims.admin_borrow` row.
+
+Both procedures need, before they start:
+
+- the ownership P3 change (a supersede credits its writer) live in the API and
+  in every copy of the MCP server, stdio copies included. A release that would
+  introduce P3 together with 439 is covered by neither: release P3 first;
+- the measurement and the body checks that rows 439 and 440 name;
+- `EPIGRAPH_MIGRATE_ON_BOOT` unset on every unit, or the first restarted API
+  applies both migrations early.
+
+**(a) Two releases.** Nothing is stopped for longer than a restart.
+
+1. Build every binary from a commit that holds 439 and not 440. Run its
+   `epigraph-migrate`: the marker line must say `binary_head=439`.
+2. Register the MCP server's agent (row 439's command, with this build's
+   `epigraph-operator`), then deploy this build's binaries. The server now
+   records every borrow.
+3. Build from a commit that holds 440, run its `epigraph-migrate`, run its
+   `epigraph-tenancy-backfill verify`, then deploy its binaries. The binaries
+   of step 2 keep working on 440.
+
+**(b) One release that holds both.** The HTTP MCP server is down from step 1 to
+step 5.
+
+1. Stop every HTTP `epigraph-mcp-full` listener and check that none is left
+   running.
+2. Run the new `epigraph-migrate`. It applies 439 and 440.
+3. Run the new `epigraph-tenancy-backfill verify`: `epigraph_maintenance` must
+   own `epigraph_admin_borrow_caller(uuid)`.
+4. Register the MCP server's agent with the new `epigraph-operator`. The role
+   does not exist before 439, so this cannot be done ahead of the window.
+5. Start the new MCP server, then deploy the API, the stdio copies and the CLI
+   and timer binaries. If step 4 was refused, the server may still start: every
+   borrow then answers `ABR02` and writes nothing, and nothing else changes.
+
+In (b) only the HTTP MCP listeners have to stop. The other writers that retire
+claims, and the timers, may run on through the window **on their old build**.
+None of them borrows, so on 439 and 440 each names its caller as before:
+
+| Writer | Why it may keep running |
+|---|---|
+| HTTP API (supersede, dedup, retract, workflow evolve and deprecate) | acts on the caller's own stamp; it never borrows the server agent's |
+| stdio copies of `epigraph-mcp-full` | the borrow needs an HTTP token; over stdio there is none, so a claim the agent does not write is refused |
+| `epigraph-operator` and the dedup sweep, on the maintenance DSN | their retiring statement names the acting agent itself |
+| `replay_deferred_cascades`, `drain_jobs` | retire no claim: they finish acts already committed and run queued jobs |
+
+The **new** build of any of these must not run before step 2 has finished:
+every retirement it makes calls 440's reader and fails with `42883`, nothing
+written. This covers files that a scheduled job or an agent container picks up
+by path, so replace those after the migration too.
+
+**Rolling back.** With every HTTP MCP listener stopped, run `440-undo.sql`
+before an MCP server older than 440 that does not record the borrow serves
+again; then `439-undo.sql` if 439 is to go too. Roll the other binaries back
+before `440-undo.sql`, as its header says.
 
 ### Migration 175: one spelling for the case-folded edge relationships
 
