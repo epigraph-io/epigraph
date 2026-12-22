@@ -17,9 +17,9 @@ epigraph-io stack is built on it.
 
 Who signs: the MCP server signs the claims its submission tools write with
 its own key, and the HTTP API signs the claims its submission routes write
-(claims, signed packets, hypotheses, conventions, shared skills) with the
-API's own key once `EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they
-are unsigned). The signer is recorded apart from the author.
+(claims, signed packets, hypotheses, conventions) with the API's own key once
+`EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). The
+signer is recorded apart from the author.
 `POST /api/v1/claims` no longer creates sealed claims:
 `privacy_tier: "fully_private"` is refused, and a claim is sealed after it
 exists, through the privatization seal flow (the server holds the plaintext
@@ -183,8 +183,8 @@ Newest first. Each line gives the commit that changed this file. Where a
 commit reached `main` through a merge, the PR is given as "via #N".
 
 - 2026-12-22 (backlog 953d5707): "Who signs" names signed packets,
-  hypotheses, conventions and shared skills as signed by the HTTP API, and
-  the writers that still store unsigned claims.
+  hypotheses and conventions as signed by the HTTP API, and the writers that
+  still store unsigned claims.
 - 2026-11-27 (backlog 953d5707): the opening no longer says each agent signs
   what it asserts. The server attests: MCP with its key, the HTTP claim
   routes with the API's key when one is configured. Added the "Who signs"

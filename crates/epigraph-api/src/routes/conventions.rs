@@ -649,19 +649,13 @@ pub async fn share_skill(
     let mut shared_claim =
         epigraph_core::Claim::new(claim.content.clone(), agent_id, pub_key, claim.truth_value);
     shared_claim.content_hash = epigraph_crypto::ContentHasher::hash(claim.content.as_bytes());
-    // The server attests the copy it inserts (backlog 953d5707).
-    let signer_id = crate::edge_signer::attest_claim(state.edge_signing_key(), &mut shared_claim);
 
     // Same as `record_convention` above: the system agent's personal group.
     // A "shared" workflow claim is explicitly instance-wide; making it
     // group-private would defeat the sharing this endpoint exists to do.
     let decl =
         epigraph_db::ClaimRepository::default_decl_for_author_pool(pool, agent_id.into()).await?;
-    {
-        let mut conn = pool.acquire().await.map_err(epigraph_db::DbError::from)?;
-        epigraph_db::ClaimRepository::create_signed_conn(&mut conn, &shared_claim, decl, signer_id)
-            .await?;
-    }
+    epigraph_db::ClaimRepository::create(pool, &shared_claim, decl).await?;
 
     // Set labels
     let labels = vec![

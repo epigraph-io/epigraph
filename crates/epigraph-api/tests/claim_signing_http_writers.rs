@@ -5,8 +5,7 @@
 //! rows unsigned:
 //!
 //! * `POST /api/v1/hypothesis` (`create_hypothesis`);
-//! * `POST /api/v1/conventions` (`learn_convention`);
-//! * `POST /api/v1/skills/share` (`share_skill`).
+//! * `POST /api/v1/conventions` (`learn_convention`).
 //!
 //! `POST /api/v1/submit/packet` is pinned in `edge_signing_http_writers.rs`,
 //! beside the packet's edges.
@@ -16,9 +15,8 @@
 //! is the API's agent, never the claim's author. The other arm runs the same
 //! handler with no key: the claim is written unsigned (no fail-closed boot).
 //!
-//! Handlers are invoked directly, in the shapes `conventions_policies_embed.rs`
-//! documents: `share_skill` writes on the raw pool, so its state's raw pool is
-//! the harness superuser; the other two run on the application role.
+//! Handlers are invoked directly, on the application role as production
+//! serves.
 
 mod viewer_fixture;
 
@@ -29,9 +27,7 @@ use axum::{Extension, Json};
 use epigraph_api::edge_signer::{self, ApiEdgeSigner};
 use epigraph_api::middleware::bearer::{AuthContext, RequireScopeWrite, ViewerExtractor};
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::conventions::{
-    learn_convention, share_skill, LearnConventionRequest, ShareSkillRequest,
-};
+use epigraph_api::routes::conventions::{learn_convention, LearnConventionRequest};
 use epigraph_api::routes::hypothesis::{create_hypothesis, CreateHypothesisRequest};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_crypto::{
@@ -42,7 +38,7 @@ use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_embeddings::{EmbeddingConfig, MockProvider};
 use sqlx::PgPool;
 use uuid::Uuid;
-use viewer_fixture::{database_url_for, downgraded_pool, seed_agent_with_group, seed_public_claim};
+use viewer_fixture::{database_url_for, downgraded_pool, seed_agent_with_group};
 
 /// The API key of a test: its public half and the agent it signs for.
 struct Key {
@@ -68,20 +64,20 @@ async fn with_key(pool: &PgPool, state: AppState) -> (AppState, Key) {
     )
 }
 
-async fn state_on(pool: &PgPool, raw: PgPool) -> AppState {
-    let url = database_url_for(pool).await;
+fn state_on(raw: PgPool, scoped: ScopedPool) -> AppState {
     let mut state = AppState::with_db(raw, ApiConfig::default());
-    state.scoped = Some(
-        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
-            .await
-            .expect("app-role ScopedPool"),
-    );
+    state.scoped = Some(scoped);
     state.with_embedding_service(Arc::new(MockProvider::new(EmbeddingConfig::openai(1536))))
 }
 
 /// Both pools on the application role, as production serves.
 async fn app_role_state(pool: &PgPool) -> AppState {
-    state_on(pool, downgraded_pool(pool, "epigraph_app").await).await
+    let url = database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    state_on(downgraded_pool(pool, "epigraph_app").await, scoped)
 }
 
 fn auth(agent: Uuid, scope: &str) -> AuthContext {
@@ -148,10 +144,17 @@ async fn assert_signed_by(pool: &PgPool, claim: Uuid, key: Option<&Key>, what: &
     assert_eq!(scheme, Some(SignatureScheme::V1), "{what}: the signature");
 }
 
-async fn hypothesis(pool: &PgPool, state: AppState, author: Uuid, statement: &str) -> Uuid {
+/// `caller` creates a hypothesis whose author is `author`.
+async fn hypothesis(
+    pool: &PgPool,
+    state: AppState,
+    caller: Uuid,
+    author: Uuid,
+    statement: &str,
+) -> Uuid {
     let Json(out) = create_hypothesis(
-        RequireScopeWrite(auth(author, "claims:write")),
-        viewer(pool, author).await,
+        RequireScopeWrite(auth(caller, "claims:write")),
+        viewer(pool, caller).await,
         State(state),
         Json(CreateHypothesisRequest {
             statement: statement.to_string(),
@@ -169,21 +172,32 @@ async fn hypothesis(pool: &PgPool, state: AppState, author: Uuid, statement: &st
         .expect("uuid")
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn create_hypothesis_attests_its_claim(pool: PgPool) {
+async fn seed_frame(pool: &PgPool) {
     sqlx::query(
         "INSERT INTO frames (name, hypotheses, visibility, owner_group_id) \
          VALUES ('hypothesis_assessment', ARRAY['true','false'], 'public', $1) \
          ON CONFLICT (name) DO NOTHING",
     )
     .bind(Uuid::nil())
-    .execute(&pool)
+    .execute(pool)
     .await
     .expect("seed the frame");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn create_hypothesis_attests_its_claim(pool: PgPool) {
+    seed_frame(&pool).await;
     let (author, _) = seed_agent_with_group(&pool, "hypothesis-author").await;
 
     let (state, key) = with_key(&pool, app_role_state(&pool).await).await;
-    let signed = hypothesis(&pool, state, author, "a hypothesis the server records").await;
+    let signed = hypothesis(
+        &pool,
+        state,
+        author,
+        author,
+        "a hypothesis the server records",
+    )
+    .await;
     assert_signed_by(&pool, signed, Some(&key), "hypothesis").await;
     // The insert moved into the repo layer unchanged: the row still carries
     // the lifecycle fields and the cached score every later step reads.
@@ -200,7 +214,7 @@ async fn create_hypothesis_attests_its_claim(pool: PgPool) {
     assert!(properties["voi_score"].is_number(), "{properties}");
 
     let state = app_role_state(&pool).await;
-    let unsigned = hypothesis(&pool, state, author, "a hypothesis with no key").await;
+    let unsigned = hypothesis(&pool, state, author, author, "a hypothesis with no key").await;
     assert_signed_by(&pool, unsigned, None, "hypothesis").await;
 }
 
@@ -231,37 +245,4 @@ async fn learn_convention_attests_its_claim(pool: PgPool) {
     let state = app_role_state(&pool).await;
     let unsigned = convention(&pool, state, admin, "a convention with no key").await;
     assert_signed_by(&pool, unsigned, None, "convention").await;
-}
-
-async fn share(pool: &PgPool, state: AppState, sharer: Uuid, workflow: Uuid) -> Uuid {
-    let (_, Json(out)) = share_skill(
-        RequireScopeWrite(auth(sharer, "claims:write")),
-        viewer(pool, sharer).await,
-        State(state),
-        Json(ShareSkillRequest {
-            workflow_id: workflow,
-        }),
-    )
-    .await
-    .expect("the workflow is shared");
-    out.shared_claim_id
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn share_skill_attests_the_shared_copy(pool: PgPool) {
-    let (author, _) = seed_agent_with_group(&pool, "workflow-author").await;
-    let (sharer, _) = seed_agent_with_group(&pool, "sharer").await;
-    let first = seed_public_claim(&pool, author, "a workflow the server copies").await;
-    let second = seed_public_claim(&pool, author, "a workflow copied with no key").await;
-
-    let (state, key) = with_key(&pool, state_on(&pool, pool.clone()).await).await;
-    let signed = share(&pool, state, sharer, first).await;
-    assert_signed_by(&pool, signed, Some(&key), "shared copy").await;
-    // The source claim is another write's: sharing it signs only the copy.
-    let source = row(&pool, first).await;
-    assert_eq!((source.signature, source.signer_id), (None, None));
-
-    let state = state_on(&pool, pool.clone()).await;
-    let unsigned = share(&pool, state, sharer, second).await;
-    assert_signed_by(&pool, unsigned, None, "shared copy").await;
 }
