@@ -545,3 +545,96 @@ async fn a_run_stopped_early_is_finished_by_the_next(pool: PgPool) {
     .unwrap();
     assert_eq!(runs, 2, "one audit row per run");
 }
+
+/// A DOI-less document's rows name `unknown`, the key several works were once
+/// merged under. The merged row answers for none of them: the works asserting
+/// the claim do, and anything they do not settle keeps its passage.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_placeholder_doi_is_answered_by_the_works_asserting_the_claim(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 45).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-placeholder").await;
+    paper(&pool, "unknown", "Merged", None, None).await;
+    // (works asserting the claim: key, licence, still asserted), stripped?
+    let work = |n: u32| format!("urn:epigraph:doc:split-w{n}-0011223344556677");
+    type Works = Vec<(String, Option<&'static str>, bool)>;
+    let cases: Vec<(&str, Works, bool)> = vec![
+        ("licensed", vec![(work(1), Some("CC-BY-4.0"), true)], false),
+        (
+            "one of two licensed",
+            vec![
+                (work(2), Some("CC-BY-NC-4.0"), true),
+                (work(3), Some("CC0"), true),
+            ],
+            false,
+        ),
+        (
+            "licensed, no longer asserting",
+            vec![
+                (work(4), Some("CC-BY-NC-4.0"), true),
+                (work(5), Some("CC0"), false),
+            ],
+            false,
+        ),
+        ("no licence recorded", vec![(work(6), None, true)], false),
+        (
+            "still on the merged row too",
+            vec![
+                (work(7), Some("CC-BY-NC-4.0"), true),
+                ("unknown".to_string(), None, true),
+            ],
+            false,
+        ),
+        ("asserted by no paper", vec![], false),
+        (
+            "every work closed",
+            vec![(work(8), Some("CC-BY-NC-4.0"), true)],
+            true,
+        ),
+    ];
+    guard(&pool, "DISABLE").await;
+    for (name, works, _) in &cases {
+        let claim = fixture::seed_public_claim(&pool, agent, &format!("strip: {name}")).await;
+        for (key, licence, current) in works {
+            if key != "unknown" {
+                paper(&pool, key, name, *licence, None).await;
+            }
+            sqlx::query(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, valid_from, valid_to) \
+                 SELECT id, 'paper', $1, 'claim', 'asserts', now() - interval '2 days', \
+                        CASE WHEN $3 THEN NULL ELSE now() - interval '1 day' END \
+                   FROM papers WHERE doi = $2",
+            )
+            .bind(claim)
+            .bind(key)
+            .bind(current)
+            .execute(&pool)
+            .await
+            .expect("asserts");
+        }
+        old_row(
+            &pool,
+            claim,
+            (cli, &cli_key),
+            "unknown",
+            "level_3",
+            &marker(name, "unknown"),
+        )
+        .await;
+    }
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    let stripped = cases.iter().filter(|(_, _, strip)| *strip).count();
+    assert!(
+        dry.stdout.contains(&format!("to_strip: {stripped}\n")),
+        "{}",
+        dry.show()
+    );
+    for line in [
+        "a paper asserting its claim permits retention: 3\n",
+        "the papers asserting its claim do not settle its licence: 3\n",
+    ] {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+    }
+}

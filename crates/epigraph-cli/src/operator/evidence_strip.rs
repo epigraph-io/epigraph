@@ -17,7 +17,14 @@
 //! every scope) has a licence that permits retention
 //! ([`passage_retention_permitted`]), which is migration 349's rule. When NO
 //! paper row has the DOI (a re-keyed paper), a paper asserting the claim
-//! answers instead, and with none of those the licence is unknown.
+//! (now, or in a retracted `asserts` edge) keeps the row if its licence
+//! permits; with none of those the licence is unknown.
+//!
+//! A PLACEHOLDER DOI (`unknown`, `n/a`: [`is_placeholder_document_key`]) names
+//! no document, so the paper row under it answers for none of the works merged
+//! there. Such a row is stripped only when the papers asserting its claim
+//! settle it: at least one, each under its own key, each with a RECORDED
+//! licence, none permitting. Anything less is counted and left alone.
 //!
 //! The strip cannot be undone from the graph, so the match is exact and
 //! everything else is counted and left alone: a sealed row, a row whose
@@ -70,13 +77,13 @@ use epigraph_crypto::{
     AgentSigner, ContentHasher, SignatureScheme, SignatureVerifier, SignedEntity,
 };
 use epigraph_db::repos::agent_key::KeyAdmissionEnd;
-use epigraph_db::repos::paper::canonical_document_key;
+use epigraph_db::repos::paper::{canonical_document_key, is_placeholder_document_key};
 use epigraph_db::AgentKeyRepository;
 use epigraph_ingest::common::licence::{passage_retention_permitted, withheld_passage_body};
 use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, PgPool};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -283,10 +290,34 @@ struct Paper {
 }
 
 impl Paper {
-    /// Whether every reader of a row in this tenancy may read the paper row.
-    fn readable_by_readers_of(&self, visibility: &str, owner: Uuid) -> bool {
-        self.visibility == "public" || (visibility == "group" && self.owner == owner)
+    fn new(
+        title: Option<String>,
+        licence: Option<String>,
+        visibility: String,
+        owner: Uuid,
+    ) -> Self {
+        let filled = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
+        Self {
+            title: filled(title),
+            licence: filled(licence),
+            visibility,
+            owner,
+        }
     }
+
+    fn permits(&self) -> bool {
+        passage_retention_permitted(self.licence.as_deref())
+    }
+
+    /// Whether every reader of a row in this tenancy may read the paper row.
+    fn readable_by_readers_of(&self, row: &EvidenceRow) -> bool {
+        readable(&self.visibility, self.owner, row)
+    }
+}
+
+/// Whether every reader of `row` may read something in this tenancy.
+fn readable(visibility: &str, owner: Uuid, row: &EvidenceRow) -> bool {
+    visibility == "public" || (row.visibility == "group" && owner == row.owner_group_id)
 }
 
 /// Every paper row by canonical document key, so a DOI finds its rows under
@@ -303,15 +334,9 @@ async fn read_papers(conn: &mut PgConnection) -> anyhow::Result<Papers> {
     .await?;
     let mut out = Papers::new();
     for (doi, title, licence, visibility, owner) in rows {
-        let filled = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
         out.entry(canonical_document_key(&doi))
             .or_default()
-            .push(Paper {
-                title: filled(title),
-                licence: filled(licence),
-                visibility,
-                owner,
-            });
+            .push(Paper::new(title, licence, visibility, owner));
     }
     Ok(out)
 }
@@ -331,6 +356,13 @@ struct EvidenceRow {
     target: Option<String>,
     has_vector: bool,
     sealed: bool,
+}
+
+impl EvidenceRow {
+    /// Whether its DOI is one that names no document.
+    fn has_placeholder_doi(&self) -> bool {
+        is_placeholder_document_key(self.doi.as_deref().unwrap_or(""))
+    }
 }
 
 const COLUMNS: &str = "\
@@ -386,7 +418,60 @@ enum Verdict {
 
 const LEAVE_LICENSED: &str = "licensed: a paper under its DOI permits retention";
 const LEAVE_ASSERTER: &str =
-    "licensed: no paper has its DOI, and a paper asserting its claim permits retention";
+    "licensed: its DOI names no paper, and a paper asserting its claim permits retention";
+const LEAVE_UNSETTLED: &str =
+    "placeholder DOI: the papers asserting its claim do not settle its licence";
+
+/// A paper asserting a row's claim.
+#[derive(Debug, Clone)]
+struct Asserter {
+    paper: Paper,
+    /// Whether the paper row's own key names a document.
+    keyed: bool,
+    edge_visibility: String,
+    edge_owner: Uuid,
+}
+
+/// The papers asserting each claim, by a current or a retracted edge.
+async fn read_asserters(
+    conn: &mut PgConnection,
+    claims: &[Uuid],
+) -> anyhow::Result<HashMap<Uuid, Vec<Asserter>>> {
+    type Row = (
+        Uuid,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Uuid,
+        String,
+        Uuid,
+    );
+    let mut out: HashMap<Uuid, Vec<Asserter>> = HashMap::new();
+    if claims.is_empty() {
+        return Ok(out);
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT e.target_id, p.doi, p.title, p.licence, p.visibility::text, p.owner_group_id, \
+                e.visibility::text, e.owner_group_id \
+           FROM public.edges e JOIN public.papers p ON p.id = e.source_id \
+          WHERE e.source_type = 'paper' AND e.target_type = 'claim' \
+            AND e.relationship = 'asserts' AND e.target_id = ANY($1) \
+          ORDER BY e.target_id, p.id, e.id",
+    )
+    .bind(claims)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (claim, doi, title, licence, visibility, owner, edge_visibility, edge_owner) in rows {
+        out.entry(claim).or_default().push(Asserter {
+            paper: Paper::new(title, licence, visibility, owner),
+            keyed: !is_placeholder_document_key(&doi),
+            edge_visibility,
+            edge_owner,
+        });
+    }
+    Ok(out)
+}
 
 /// Judge a page of rows.
 async fn judge(
@@ -399,39 +484,24 @@ async fn judge(
             .as_deref()
             .and_then(|d| papers.get(&canonical_document_key(d)))
     };
-    let orphans: Vec<Uuid> = rows
+    // Whose licence its DOI does not answer.
+    let unanswered: Vec<Uuid> = rows
         .iter()
-        .filter(|r| of_doi(r).is_none())
+        .filter(|r| of_doi(r).is_none() || r.has_placeholder_doi())
         .map(|r| r.claim_id)
         .collect();
-    let mut asserted_licensed: HashSet<Uuid> = HashSet::new();
-    if !orphans.is_empty() {
-        let found: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-            "SELECT DISTINCT e.target_id, p.licence FROM public.edges e \
-               JOIN public.papers p ON p.id = e.source_id \
-              WHERE e.source_type = 'paper' AND e.target_type = 'claim' \
-                AND e.relationship = 'asserts' AND e.target_id = ANY($1) \
-                AND (e.valid_to IS NULL OR e.valid_to > now())",
-        )
-        .bind(&orphans)
-        .fetch_all(&mut *conn)
-        .await?;
-        for (claim, licence) in found {
-            if passage_retention_permitted(licence.as_deref()) {
-                asserted_licensed.insert(claim);
-            }
-        }
-    }
+    let asserters = read_asserters(conn, &unanswered).await?;
     Ok(rows
         .into_iter()
         .map(|r| {
             let under_doi = of_doi(&r).map_or(&[][..], Vec::as_slice);
-            judge_row(r, under_doi, &asserted_licensed)
+            let asserting = asserters.get(&r.claim_id).map_or(&[][..], Vec::as_slice);
+            judge_row(r, under_doi, asserting)
         })
         .collect())
 }
 
-fn judge_row(r: EvidenceRow, papers: &[Paper], asserted_licensed: &HashSet<Uuid>) -> Verdict {
+fn judge_row(r: EvidenceRow, papers: &[Paper], asserting: &[Asserter]) -> Verdict {
     if r.sealed {
         return Verdict::Leave("sealed");
     }
@@ -444,27 +514,40 @@ fn judge_row(r: EvidenceRow, papers: &[Paper], asserted_licensed: &HashSet<Uuid>
     if shape == Shape::Withheld {
         return Verdict::Withheld;
     }
-    if papers
-        .iter()
-        .any(|p| passage_retention_permitted(p.licence.as_deref()))
-    {
+    if papers.iter().any(Paper::permits) {
         return Verdict::Leave(LEAVE_LICENSED);
     }
-    if papers.is_empty() && asserted_licensed.contains(&r.claim_id) {
+    let placeholder = r.has_placeholder_doi();
+    if (papers.is_empty() || placeholder) && asserting.iter().any(|a| a.paper.permits()) {
         return Verdict::Leave(LEAVE_ASSERTER);
     }
     if doi.trim().is_empty() {
         return Verdict::Leave("no DOI");
     }
+    if placeholder
+        && (asserting.is_empty()
+            || asserting
+                .iter()
+                .any(|a| !a.keyed || a.paper.licence.is_none()))
+    {
+        return Verdict::Leave(LEAVE_UNSETTLED);
+    }
     if r.evidence_type != "reference" {
         return Verdict::Leave("not a reference row");
     }
-    // What the row's own readers may read of the paper.
-    let readable = || {
-        papers
+    // What the row's own readers may read of the paper that answered: under a
+    // placeholder DOI an asserting one, and only if they may read that it
+    // asserts the claim.
+    let answered: Vec<&Paper> = if placeholder {
+        asserting
             .iter()
-            .filter(|p| p.readable_by_readers_of(&r.visibility, r.owner_group_id))
+            .filter(|a| readable(&a.edge_visibility, a.edge_owner, &r))
+            .map(|a| &a.paper)
+            .collect()
+    } else {
+        papers.iter().collect()
     };
+    let readable = || answered.iter().filter(|p| p.readable_by_readers_of(&r));
     let (kind, title, passage, locator) = match shape {
         Shape::Marker { title, passage } => ("marker", Some(title), passage, target.to_string()),
         Shape::Bare { passage } => (
