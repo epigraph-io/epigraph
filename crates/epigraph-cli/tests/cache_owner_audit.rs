@@ -434,6 +434,26 @@ async fn snapshot(pool: &PgPool) -> Vec<Option<String>> {
     out
 }
 
+/// A create row on an edge an API signer signed counts beside its signature:
+/// the row is disregarded only under another agent's signature.
+///
+/// Mutation: the row trusted on an unsigned edge only -> `http_provenance` is
+/// false here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_create_row_on_an_api_signed_edge_counts(pool: PgPool) {
+    let w = seed_world(&pool).await;
+    create_provenance(&pool, w.signed_edge).await;
+    let (report, lines) = audit(&pool, &Options::default()).await;
+    let line = lines
+        .iter()
+        .find(|l| l["edge_id"] == w.signed_edge.to_string())
+        .expect("the edge's line");
+    assert_eq!(line["http_signed"], true);
+    assert_eq!(line["http_provenance"], true);
+    assert_eq!(report.edges_without_bba_http_provenance, 2);
+    assert_eq!(report.edges_without_bba_http.count, 2, "counted once");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn each_category_holds_exactly_its_seeded_rows(pool: PgPool) {
     let w = seed_world(&pool).await;
