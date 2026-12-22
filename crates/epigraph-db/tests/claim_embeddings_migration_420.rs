@@ -5,7 +5,8 @@
 //! `claim_embeddings` holds one vector per (claim, space). These tests pin the
 //! rules the vector columns keep today, carried over per space:
 //!
-//! * the two spaces today's columns hold are registered, with their dimensions;
+//! * the two spaces the vector columns hold are registered, with their
+//!   dimensions (449 registers an image space beside them);
 //! * a space is immutable except a one-time retirement;
 //! * a vector has its space's dimension, and a retired space takes none;
 //! * a sealed or non-current claim takes no row (the guard), and a claim
@@ -108,7 +109,8 @@ async fn register_space(pool: &PgPool, name: &str, dim: i32) -> Uuid {
 async fn the_existing_columns_are_registered_as_two_spaces(pool: PgPool) {
     let spaces: Vec<(Uuid, String, String, String, i32, Option<String>)> = sqlx::query_as(
         "SELECT id, name, provider, model, dimension, weights_hash \
-           FROM embedding_spaces WHERE retired_at IS NULL ORDER BY dimension",
+           FROM embedding_spaces WHERE retired_at IS NULL AND provider = 'openai' \
+          ORDER BY dimension",
     )
     .fetch_all(&pool)
     .await
@@ -684,7 +686,8 @@ async fn the_app_role_reads_the_registry_and_cannot_change_it(pool: PgPool) {
         .fetch_one(&app)
         .await
         .expect("the app role reads the registry");
-    assert_eq!(n, 2);
+    // 420's two column spaces and 449's image space.
+    assert_eq!(n, 3);
     for sql in [
         "INSERT INTO embedding_spaces (id, name, provider, model, dimension) \
          VALUES (gen_random_uuid(), 'app-space', 'openai', 'm', 8)",
@@ -710,6 +713,17 @@ async fn the_undo_runbook_takes_420_back_out(pool: PgPool) {
     embed(&pool, claim, SMALL, 1536)
         .await
         .expect("a row to lose");
+
+    // 449's `evidence_embeddings` references 420's `embedding_spaces`, which
+    // 420's undo drops, so 449's undo runs first.
+    let undo_449 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/449-undo.sql"),
+    )
+    .expect("449-undo.sql");
+    sqlx::raw_sql(&undo_449)
+        .execute(&pool)
+        .await
+        .expect("the 449 undo applies at head");
 
     for run in 1..=2 {
         sqlx::raw_sql(&undo)

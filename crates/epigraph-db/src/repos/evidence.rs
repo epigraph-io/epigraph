@@ -12,6 +12,28 @@ use sqlx::PgPool;
 use tracing::instrument;
 use uuid::Uuid;
 
+/// One row of the `embedding_spaces` registry (migration 420): the id and the
+/// dimension a reader must repeat in its SQL to use the space's index.
+///
+/// The constants mirror rows a migration seeds. A registry row is immutable,
+/// so a constant cannot drift from it; `evidence_embeddings_449.rs` compares
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingSpace {
+    /// `embedding_spaces.id`.
+    pub id: Uuid,
+    /// `embedding_spaces.dimension`.
+    pub dimension: u32,
+}
+
+impl EmbeddingSpace {
+    /// `jina-v4-1536`, the first image space (migration 449).
+    pub const JINA_V4_1536: Self = Self {
+        id: uuid::uuid!("7275ad55-8832-471a-a56d-3ffe62e04846"),
+        dimension: 1536,
+    };
+}
+
 /// Repository for Evidence operations
 pub struct EvidenceRepository;
 
@@ -1749,6 +1771,75 @@ impl EvidenceRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Store `vector_pgvector` as an evidence row's vector in `space`
+    /// (`evidence_embeddings`, migration 449), replacing the one it has there.
+    ///
+    /// The per-space sibling of [`Self::store_embedding_as`], with the same
+    /// answers: only for a row `viewer` may write, and only while the row
+    /// carries no ciphertext. `evidence.embedding` is not touched, so a
+    /// figure's caption vector and its image vector are kept side by side.
+    ///
+    /// 449's row guard enforces both rules again whatever the statement says
+    /// (it judges the SESSION, so `conn` must be stamped with `viewer`), and
+    /// its stamp gives the row the evidence row's tenancy. The splice and the
+    /// seal predicate here turn those two refusals into `false`.
+    ///
+    /// The evidence row is locked first, as its own statement, for the reason
+    /// [`Self::store_embedding_as`] gives: a seal that commits during the wait
+    /// must be in the INSERT's snapshot. `FOR NO KEY UPDATE` is the lock the
+    /// guard takes, and conflicts with the seal's UPDATE of the row.
+    ///
+    /// # Returns
+    /// `true` when a vector was stored; `false` when the row does not exist,
+    /// is sealed, or is not one `viewer` may write.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails, which includes
+    /// 449's refusal (23514) of a vector whose dimension is not the space's
+    /// and of any vector in a retired space.
+    #[instrument(skip(conn, viewer, vector_pgvector))]
+    pub async fn store_embedding_in_space_as(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        id: EvidenceId,
+        space: EmbeddingSpace,
+        vector_pgvector: &str,
+    ) -> Result<bool, DbError> {
+        let uuid: Uuid = id.into();
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+
+        sqlx::query("SELECT 1 FROM evidence WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(uuid)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+        let sql = viewer.splice_write(
+            "INSERT INTO evidence_embeddings \
+                    (evidence_id, space_id, vector, owner_group_id, visibility) \
+             SELECT e.id, $2, $3::vector, e.owner_group_id, e.visibility \
+               FROM evidence AS e \
+              WHERE e.id = $1 \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = e.id \
+                ) \
+                /* {WRITABLE:e} */ \
+             ON CONFLICT (evidence_id, space_id) \
+             DO UPDATE SET vector = EXCLUDED.vector, created_at = now()",
+            4,
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(uuid)
+            .bind(space.id)
+            .bind(vector_pgvector);
+        // Conditional: a `Bypass` viewer renders no `$4` to fill.
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        let result = q.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Search evidence by vector similarity using cosine distance
     ///
     /// Returns evidence IDs and similarity scores for the closest matches.
@@ -1950,6 +2041,96 @@ impl EvidenceRepository {
                 rows,
                 "search_figure_claims_by_embedding",
             );
+        }
+        Ok(rows)
+    }
+
+    /// The claims whose FIGURE evidence is nearest to a query vector IN ONE
+    /// EMBEDDING SPACE, one row per claim (its best figure).
+    ///
+    /// [`Self::search_figure_claims_by_embedding`] over `evidence_embeddings`
+    /// (migration 449) instead of `evidence.embedding`: the same viewer
+    /// predicates, `is_current` exclusion, candidate pool, ranking and exact
+    /// retry. Only `space`'s vectors are read, so a query embedded by an
+    /// image model is never ranked against caption vectors. A figure with no
+    /// vector in `space` is not found.
+    ///
+    /// The cast and the `space_id` predicate are written into the statement,
+    /// not bound: the planner uses a space's partial expression index only
+    /// when both repeat the index definition.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails, which includes a
+    /// query vector whose dimension is not the space's.
+    #[instrument(skip(conn, viewer, query_embedding_pgvector))]
+    pub async fn search_figure_claims_in_space(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        space: EmbeddingSpace,
+        query_embedding_pgvector: &str,
+        limit: i64,
+    ) -> Result<Vec<FigureClaimSearchResult>, DbError> {
+        let EmbeddingSpace { id, dimension } = space;
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            WITH nearest AS (
+                SELECT
+                    e.id AS evidence_id,
+                    e.claim_id,
+                    c.content,
+                    e.properties ->> 'figure_id' AS figure_id,
+                    e.properties ->> 'caption' AS caption,
+                    1 - (v.vector::vector({dimension}) <=> $1::vector({dimension})) AS similarity
+                FROM evidence_embeddings v
+                JOIN evidence e ON e.id = v.evidence_id
+                JOIN claims c ON c.id = e.claim_id
+                WHERE v.space_id = '{id}'::uuid
+                  AND e.evidence_type = 'figure'
+                  AND COALESCE(c.is_current, true) = true
+                  /* {{VISIBILITY:c}} */
+                  /* {{VISIBILITY:e}} */
+                  /* {{VISIBILITY:v}} */
+                ORDER BY v.vector::vector({dimension}) <=> $1::vector({dimension})
+                LIMIT $3
+            ),
+            best AS (
+                SELECT DISTINCT ON (n.claim_id) n.*
+                FROM nearest n
+                ORDER BY n.claim_id, n.similarity DESC, n.evidence_id
+            )
+            SELECT claim_id, content, evidence_id, figure_id, caption, similarity
+            FROM best
+            ORDER BY similarity DESC, claim_id
+            LIMIT $2
+            "#
+            ),
+            4,
+        );
+        let candidates = limit.saturating_mul(Self::FIGURE_CANDIDATES_PER_CLAIM);
+        // A macro, not a closure: see `search_figure_claims_by_embedding`.
+        macro_rules! build {
+            () => {{
+                let mut q = sqlx::query_as::<_, FigureClaimSearchResult>(&sql)
+                    .bind(query_embedding_pgvector)
+                    .bind(limit)
+                    .bind(candidates);
+                if let Some(g) = viewer.group_bind() {
+                    q = q.bind(g);
+                }
+                q
+            }};
+        }
+
+        let mut tx = begin_iterative_hnsw(&mut *conn, candidates).await?;
+        let fetched = build!().fetch_all(&mut *tx).await;
+        tx.rollback().await?;
+        let rows = fetched?;
+        if (rows.len() as i64) < limit {
+            let mut tx = begin_exact_vector_scan(&mut *conn).await?;
+            let retried = build!().fetch_all(&mut *tx).await;
+            tx.rollback().await?;
+            return exact_retry_or_first_pass(retried, rows, "search_figure_claims_in_space");
         }
         Ok(rows)
     }

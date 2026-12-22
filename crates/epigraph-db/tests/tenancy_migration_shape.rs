@@ -944,6 +944,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 421 undo applies at head");
+    // 449's `evidence_embeddings` references 420's `embedding_spaces`, which
+    // 420's undo drops, so 449's undo runs first.
+    let undo_449 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/449-undo.sql"),
+    )
+    .expect("449-undo.sql");
+    sqlx::raw_sql(&undo_449)
+        .execute(&pool)
+        .await
+        .expect("the 449 undo applies at head");
     // 420 re-states 405's propagation (the vector store in its derived
     // list), whose body 405's undo checks, so its undo runs first.
     let undo_420 = std::fs::read_to_string(
@@ -1343,6 +1353,10 @@ async fn every_tier_a_table_has_both_columns(pool: PgPool) {
         // 75d6dd3c): each row takes its parent's pair from that migration
         // itself, which refuses when it cannot, so neither has a ledger row.
         .chain(["experiments", "experiment_results"])
+        // Plus migration 449's `evidence_embeddings` (backlog 770e32e0): the
+        // table is created empty and each row takes its evidence row's pair at
+        // INSERT, so there is nothing to back-fill and no ledger row.
+        .chain(std::iter::once("evidence_embeddings"))
         .collect();
     assert_eq!(
         observed, expected,

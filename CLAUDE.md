@@ -646,6 +646,10 @@ FROM claims;
 SELECT COUNT(*) FROM evidence e
  WHERE (e.embedding IS NOT NULL OR e.embedding_3072 IS NOT NULL)
    AND EXISTS (SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = e.id);
+
+-- AND THE PER-SPACE EVIDENCE STORE (migration 449), under the same key. Must be 0.
+SELECT COUNT(*) FROM evidence_embeddings v
+ WHERE EXISTS (SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = v.evidence_id);
 ```
 
 `live_missing` and `stale_present` should trend toward zero. `live_missing`

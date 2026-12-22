@@ -7399,6 +7399,32 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **449**: `evidence_embeddings` (backlog 770e32e0, a partial; related c5f3bf83). 420's per-space
+  store for EVIDENCE, and the first image space. Registers `jina-v4-1536` (`jina`,
+  `jina-embeddings-v4`, 1536) in `embedding_spaces`, and adds `evidence_embeddings(evidence_id,
+  space_id, vector)` (untyped `vector`, PK `(evidence_id, space_id)`, evidence FK `ON DELETE
+  CASCADE`, space FK `RESTRICT`) with a partial HNSW index for that space (a reader repeats the
+  cast and the `space_id` literal). So a figure keeps its caption vector in `evidence.embedding`
+  and its image vector here. The row guard (`epigraph_evidence_embedding_guard`, definer) refuses,
+  in this order, a changed key (55000), a writer that is neither a maintenance session nor writes
+  the evidence row's owner group (42501, naming no state), sealed evidence (42501, keyed on
+  `evidence_encryption`), and a retired space or a wrong dimension (23514); it holds the evidence
+  row `FOR NO KEY UPDATE` and the space `FOR SHARE`. A deferred constraint trigger on
+  `evidence_encryption` refuses a COMMIT that seals evidence whose rows remain; the seal in this
+  release deletes them. **Tenancy is the EVIDENCE row's**, which can differ from its claim's
+  (pinned evidence 110, writer-owned evidence 114): 421's form, a BEFORE INSERT stamp and an AFTER
+  UPDATE follow trigger on `evidence`, not 070's claim arm, so `epigraph_propagate_tenancy()` is
+  not re-stated and there is no `tenancy_backfill_progress` row (the table starts empty). RLS
+  ENABLEd and FORCEd with 420's policies. No claim-retirement check: `evidence.embedding` is kept
+  on a retired claim today, and readers filter on `is_current`. The API's boot check requires the
+  tenancy triggers once 449's functions exist. No route or tool uses the store yet: the image
+  provider, the figure writer and the sketch route are later steps. Pinned by
+  `epigraph-db/tests/evidence_embeddings_449.rs`, `epigraph-api/tests/privatization_seal.rs`,
+  `epigraph-api/tests/tenancy_trigger_boot_refusal.rs` and
+  `epigraph-cli/tests/operator_restrict.rs`. Undo: `docs/runbooks/449-undo.sql` (roll the binary
+  back first; run it before 420's undo; loses the store's rows). **Deploy order:** migrate, then
+  the binary (its seal deletes from the table). **Applied to throwaway databases only, NOT to any
+  deployed database.**
 
 ## `-- no-transaction` migrations
 

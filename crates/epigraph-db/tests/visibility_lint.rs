@@ -6492,10 +6492,28 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "vector_scan::begin_iterative_hnsw",
         ],
     ),
+    // The same read over one space of `evidence_embeddings` (449): both `?.fetch_all` run the
+    // spliced `sql` (`{VISIBILITY:c}`, `{VISIBILITY:e}`, `{VISIBILITY:v}`).
+    (
+        "evidence.rs",
+        "search_figure_claims_in_space",
+        &[
+            "?.fetch_all",
+            "?.fetch_all",
+            "begin_exact_vector_scan",
+            "begin_iterative_hnsw",
+        ],
+    ),
     // write: the `FOR UPDATE` row lock before the `{WRITABLE}` update; it returns nothing.
     (
         "evidence.rs",
         "store_embedding_as",
+        &["sqlx::query(SELECT).fetch_optional"],
+    ),
+    // write: the same lock before the per-space store's `{WRITABLE}` INSERT.
+    (
+        "evidence.rs",
+        "store_embedding_in_space_as",
         &["sqlx::query(SELECT).fetch_optional"],
     ),
     // write: the previous content hash, read inside the write's own transaction and only

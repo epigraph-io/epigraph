@@ -115,6 +115,14 @@ a 3072 space would index as `halfvec(3072)` instead (up to 4,000). The same shap
 `evidence_embeddings` and, for the goal vectors, `workflow_goal_embeddings`; the claim table is the
 first.
 
+**Evidence (migration 449).** `evidence_embeddings` exists, with the first image space,
+`jina-v4-1536`. It differs from the claim table in two ways. Its rows carry the EVIDENCE row's
+tenancy, not the claim's, because the two can differ (pinned evidence, writer-owned evidence), and
+"sealed" means the evidence row's own `evidence_encryption` row. And it has no retirement check:
+evidence has no retired state of its own, so readers exclude a retired claim's evidence through
+`is_current`, as they do for `evidence.embedding`. Caption vectors stay in `evidence.embedding`. No
+route or tool uses the table yet.
+
 The rows carry the claim's tenancy the same way every tier-A table does (a declared row, or the
 inherited arm from the claim); the migration that adds the table declares it in the tenancy
 register.

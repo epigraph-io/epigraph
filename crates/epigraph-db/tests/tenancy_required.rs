@@ -135,14 +135,16 @@ async fn a1_no_tier_a_tenancy_column_has_a_default_or_is_nullable(pool: PgPool) 
     // 31 -> 32 (backlog 95c3f4fc): migration 421's `provenance_log`.
     // 32 -> 34 (backlog 75d6dd3c): migration 426's `experiments` and
     // `experiment_results`.
+    // 34 -> 35 (backlog 770e32e0): migration 449's `evidence_embeddings`.
     assert_eq!(
-        covered, 34,
+        covered, 35,
         "expected the 25 tier-A tables from migration 062's tier_a array less the two \
          harvester tables migration 354 drops, plus migration 183's workflows (ruling \
          R-74), migration 210's three atlas_map_* tables, migration 240's \
          behavioral_executions, migration 246's papers, migration 363's \
          workflow_outcome_reports, migration 420's claim_embeddings, migration \
-         421's provenance_log and migration 426's experiments and experiment_results, \
+         421's provenance_log, migration 426's experiments and experiment_results and \
+         migration 449's evidence_embeddings, \
          to carry \
          owner_group_id; \
          found {covered}. A different number means the tier-A set \

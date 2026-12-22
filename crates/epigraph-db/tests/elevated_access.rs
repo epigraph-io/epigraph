@@ -914,6 +914,9 @@ async fn every_readable_owner_group_table_is_attributed(pool: PgPool) {
         "claim_embeddings",
         "claim_frames",
         "claim_neighborhood_membership",
+        // 449 (backlog 770e32e0): keyed (evidence_id, space_id); a vector row
+        // is reached through its evidence row, which the recorder attributes.
+        "evidence_embeddings",
     ];
     let body: String = sqlx::query_scalar(
         "SELECT pg_get_functiondef('public.epigraph_record_elevated_access(text, jsonb, \

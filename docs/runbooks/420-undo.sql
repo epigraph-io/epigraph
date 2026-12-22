@@ -27,6 +27,10 @@
 -- to be re-applied by `epigraph-migrate`:
 --     DELETE FROM _sqlx_migrations WHERE version = 420;
 --
+-- ORDER: run 449's undo first. Its `evidence_embeddings` references
+-- `embedding_spaces`, so this file fails (2BP01, nothing changed) while 449 is
+-- in place.
+--
 -- Idempotent: a second run changes nothing.
 -- ===================================================================
 BEGIN;

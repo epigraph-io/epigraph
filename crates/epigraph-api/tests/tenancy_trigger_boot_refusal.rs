@@ -75,6 +75,16 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 421 undo applies at head");
+    // 449's `evidence_embeddings` references 420's `embedding_spaces`, which
+    // 420's undo drops, so 449's undo runs first.
+    let undo_449 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/449-undo.sql"),
+    )
+    .expect("449-undo.sql");
+    sqlx::raw_sql(&undo_449)
+        .execute(&pool)
+        .await
+        .expect("the 449 undo applies at head");
     // 420 re-states 405's propagation (the vector store in its derived
     // list), whose body 405's undo checks, so its undo runs first.
     let undo_420 = std::fs::read_to_string(
@@ -402,6 +412,16 @@ async fn a_database_with_420_undone_still_boots(pool: PgPool) {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/420-undo.sql"),
     )
     .expect("420-undo.sql");
+    // 449's `evidence_embeddings` references 420's `embedding_spaces`, which
+    // 420's undo drops, so 449's undo runs first.
+    let undo_449 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/449-undo.sql"),
+    )
+    .expect("449-undo.sql");
+    sqlx::raw_sql(&undo_449)
+        .execute(&pool)
+        .await
+        .expect("the 449 undo applies at head");
     sqlx::raw_sql(&undo)
         .execute(&pool)
         .await
@@ -496,5 +516,53 @@ async fn a_database_with_426_undone_still_boots(pool: PgPool) {
     assert!(
         state.assert_tenancy_triggers_armed().await.is_ok(),
         "426's triggers must be required only where 426's functions say 426 ran"
+    );
+}
+
+// ── migration 449: the evidence vector store's tenancy triggers ───────────
+//
+// A dropped follow trigger errors nowhere: the vectors of narrowed evidence
+// stay readable to its old readers.
+
+/// Either trigger dropped, with 449's functions still installed: refused, and
+/// named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dropped_449_trigger_is_refused(pool: PgPool) {
+    for (table, trigger) in [
+        ("evidence", "evidence_evidence_embeddings_inherit_tenancy"),
+        ("evidence_embeddings", "evidence_embeddings_inherit_tenancy"),
+    ] {
+        sqlx::query(&format!("DROP TRIGGER {trigger} ON public.{table}"))
+            .execute(&pool)
+            .await
+            .expect("drop the 449 trigger");
+        let msg = AppState::with_db(pool.clone(), ApiConfig::default())
+            .assert_tenancy_triggers_armed()
+            .await
+            .expect_err("a database at 449 without its tenancy trigger must not serve")
+            .to_string();
+        assert!(
+            msg.contains(&format!("{table}.{trigger}")),
+            "the refusal must name {table}.{trigger}; got: {msg}"
+        );
+    }
+}
+
+/// The discriminator: a database with 449 undone by its documented runbook is
+/// behind, not broken, and boots.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_database_with_449_undone_still_boots(pool: PgPool) {
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/449-undo.sql"),
+    )
+    .expect("449-undo.sql");
+    sqlx::raw_sql(&undo)
+        .execute(&pool)
+        .await
+        .expect("run 449's undo");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    assert!(
+        state.assert_tenancy_triggers_armed().await.is_ok(),
+        "449's triggers must be required only where 449's functions say 449 ran"
     );
 }

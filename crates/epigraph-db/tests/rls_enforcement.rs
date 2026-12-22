@@ -546,6 +546,9 @@ const PROTECTED: &[&str] = &[
     // tenancy, a result its experiment's.
     "experiments",
     "experiment_results",
+    // Migration 449 (backlog 770e32e0): a vector carries its evidence row's
+    // tenancy.
+    "evidence_embeddings",
 ];
 
 // ===========================================================================

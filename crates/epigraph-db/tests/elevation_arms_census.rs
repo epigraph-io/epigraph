@@ -33,6 +33,9 @@ const ARMED_READ_WRITE: &[(&str, &str)] = &[
     // T-DER (migration 420, backlog 19eebcc5): a claim's per-space vectors
     // carry its tenancy, with 126's T-DER policy block.
     ("claim_embeddings", "T-DER"),
+    // T-DER (migration 449, backlog 770e32e0): an evidence row's per-space
+    // vectors carry its tenancy, with the same policy block.
+    ("evidence_embeddings", "T-DER"),
     ("claim_clusters", "T-DER"),
     ("claim_frames", "T-DER"),
     ("claim_neighborhood_membership", "T-DER"),
@@ -125,6 +128,7 @@ const ARMED_AFTER_126: &[&str] = &[
     "workflow_runs",
     "experiments",
     "experiment_results",
+    "evidence_embeddings",
 ];
 
 /// No elevated policy, each for a reason. None grants the application a write
@@ -780,6 +784,16 @@ async fn restore_126_tables(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("the 421 undo applies at head");
+    // 449's `evidence_embeddings` references 420's `embedding_spaces`, which
+    // 420's undo drops, so 449's undo runs first.
+    let undo_449 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/449-undo.sql"),
+    )
+    .expect("449-undo.sql");
+    sqlx::raw_sql(&undo_449)
+        .execute(pool)
+        .await
+        .expect("the 449 undo applies at head");
     // 420 re-states 405's propagation (the vector store in its derived
     // list), whose body 405's undo checks, so its undo runs first.
     let undo_420 = std::fs::read_to_string(
@@ -868,8 +882,9 @@ async fn rerunning_126_changes_nothing(pool: PgPool) {
         .collect();
     // `restore_126_tables` runs 430's undo, which changes no policy, then
     // 426's, which drops the `experiments` and `experiment_results` policies,
-    // then 421's, which drops `provenance_log`'s, and 420's, which drops
-    // `claim_embeddings` with its policies; the rest of head's census holds.
+    // then 421's, which drops `provenance_log`'s, 449's, which drops
+    // `evidence_embeddings` with its policies, and 420's, which drops
+    // `claim_embeddings` with its own; the rest of head's census holds.
     assert_eq!(
         before,
         expected()
@@ -882,6 +897,7 @@ async fn rerunning_126_changes_nothing(pool: PgPool) {
                             | "provenance_log"
                             | "experiments"
                             | "experiment_results"
+                            | "evidence_embeddings"
                     )
             })
             .collect()

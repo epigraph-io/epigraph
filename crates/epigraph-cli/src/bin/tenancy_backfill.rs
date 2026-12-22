@@ -3271,6 +3271,22 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // CLIs' `tables::RunsFollow` check would notice.
     ("epigraph_claim_experiments_follow", 426),
     ("epigraph_experiment_results_follow", 426),
+    // 449 (backlog 770e32e0), the per-space evidence vector store's row guard,
+    // its commit-time seal check, its stamp and its follow. Each reads or
+    // writes the FORCEd `evidence`, `evidence_encryption` and
+    // `evidence_embeddings` through `epigraph_definer_bypass()` (the owner).
+    // Under a non-member owner the stamp does not find evidence the writing
+    // session cannot read, so that INSERT is refused 23503: fail CLOSED
+    // (loud). The rest fail OPEN (quiet): the guard misses a ciphertext row
+    // the session cannot read and admits a vector on sealed evidence, the
+    // seal check misses vector rows the sealing session cannot read, and the
+    // follow matches only rows its session may write, so narrowed evidence's
+    // vectors can keep the old pair. Only this entry, and for the follow
+    // `tables::RunsFollow`, reports them.
+    ("epigraph_evidence_embedding_guard", 449),
+    ("epigraph_sealed_evidence_has_no_embeddings", 449),
+    ("epigraph_evidence_embedding_inherit_tenancy", 449),
+    ("epigraph_evidence_embeddings_follow", 449),
     // 431 (backlog 2e2c3ec3), the team-scoped authority read and its reader
     // registry. The read is the control: under a non-member owner its reads of
     // the FORCEd `operator_links` and membership tables are filtered, so a
@@ -7068,6 +7084,11 @@ mod definer_register_tests {
         "epigraph_experiment_result_inherit_tenancy",
         "epigraph_claim_experiments_follow",
         "epigraph_experiment_results_follow",
+        // 449: the evidence-vector guard, its seal check, its stamp and follow.
+        "epigraph_evidence_embedding_guard",
+        "epigraph_sealed_evidence_has_no_embeddings",
+        "epigraph_evidence_embedding_inherit_tenancy",
+        "epigraph_evidence_embeddings_follow",
         // 431: the reader registry's guards and audit.
         "epigraph_team_authority_readers_guard_insert",
         "epigraph_team_authority_readers_guard_update",
