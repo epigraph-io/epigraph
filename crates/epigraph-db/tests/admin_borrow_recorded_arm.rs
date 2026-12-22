@@ -753,6 +753,65 @@ async fn a_deferral_names_only_the_recorded_caller_of_its_own_borrow(pool: PgPoo
     assert_eq!(who, Some(w.v));
 }
 
+/// The audit row an un-mark's own transaction writes for the borrow its gate
+/// rested on (`SecurityEventRepository::audit_admin_borrowed_unmark`). As the
+/// MAINTENANCE role: one row, shaped as the recorder's, and no
+/// `admin_borrow_acts` record. Written only while the lending agent is the
+/// registered server agent and the client is the caller's own active grant;
+/// each of the others answers `false` with no row. An application session is
+/// refused by 436's policy, whoever its principal is (the registered server
+/// agent, the admin), though the same arguments are the ones just admitted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_unmark_audit_is_written_by_the_maintenance_role_alone(pool: PgPool) {
+    let w = world(&pool).await;
+    let claim = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    let revoked = seed_client(&pool, w.b, &["claims:admin"], "revoked").await;
+    let ungranted = seed_client(&pool, w.y, &["claims:write"], "active").await;
+    let maintenance = fixture::downgraded_pool(&pool, "epigraph_maintenance").await;
+    let mut conn = maintenance.acquire().await.expect("maintenance");
+    for (what, caller, client, server) in [
+        ("an unregistered lender", w.a, w.a_client, w.x),
+        ("another agent's client", w.b, w.a_client, w.v),
+        ("a revoked client", w.b, revoked, w.v),
+        ("a client without claims:admin", w.y, ungranted, w.v),
+    ] {
+        assert!(
+            !SecurityEventRepository::audit_admin_borrowed_unmark(
+                &mut conn, caller, client, claim, server,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}")),
+            "{what}: not written"
+        );
+        assert_eq!(borrow_events(&pool, caller, claim).await, 0, "{what}");
+    }
+    assert!(SecurityEventRepository::audit_admin_borrowed_unmark(
+        &mut conn, w.a, w.a_client, claim, w.v,
+    )
+    .await
+    .expect("the maintenance role writes it"));
+    assert_eq!(borrow_events(&pool, w.a, claim).await, 1);
+    assert_eq!(
+        borrow_records(&pool).await,
+        0,
+        "no record: no authority lent"
+    );
+
+    for principal in [w.v, w.a] {
+        let r = as_app_stamped(&pool, Some(principal), w.g, |mut conn| async move {
+            let r = SecurityEventRepository::audit_admin_borrowed_unmark(
+                &mut conn, w.a, w.a_client, claim, w.v,
+            )
+            .await;
+            (conn, r)
+        })
+        .await;
+        let (code, message) = db_code(&r.expect_err("an application session is refused"));
+        assert_eq!(code.as_deref(), Some("42501"), "{message}");
+        assert_eq!(borrow_events(&pool, w.a, claim).await, 1, "no row added");
+    }
+}
+
 /// Arm 370's agent-scope switch (the superuser moves it, as
 /// `agent_scope_write_doors.rs` does).
 async fn arm_agent_scopes(pool: &PgPool) {

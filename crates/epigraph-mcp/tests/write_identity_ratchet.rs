@@ -420,6 +420,10 @@ fn only_begin_claim_act_borrows_the_server_stamp() {
 /// names the SQL definer `epigraph_record_admin_borrow`). Another caller would
 /// be a new borrow path that needs its own review.
 ///
+/// The one other writer of a `claims.admin_borrow` row is pinned here too:
+/// `SecurityEventRepository::audit_admin_borrowed_unmark`, called once, by
+/// `BorrowedUnmarkAudit::check` on the un-mark's maintenance transaction.
+///
 /// Verified load-bearing by planting: a second `record_admin_borrow(` call
 /// added to `tools/claims.rs` fails this scan (the file appears in the call
 /// list).
@@ -445,6 +449,7 @@ fn only_the_claim_acts_record_an_admin_borrow() {
         roots.len()
     );
     let mut calls: Vec<(String, usize)> = Vec::new();
+    let mut audits: Vec<(String, usize)> = Vec::new();
     let mut definitions = 0usize;
     while let Some(dir) = roots.pop() {
         for entry in std::fs::read_dir(&dir).expect("read dir") {
@@ -457,6 +462,16 @@ fn only_the_claim_acts_record_an_admin_borrow() {
                 continue;
             }
             let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
+            let audited = text.matches("audit_admin_borrowed_unmark(").count();
+            if audited > 0 {
+                audits.push((
+                    path.strip_prefix(&workspace)
+                        .expect("under the workspace")
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    audited,
+                ));
+            }
             let mut n = 0usize;
             for line in text.lines().filter(|l| l.contains(NEEDLE)) {
                 if line.contains("fn record_admin_borrow(") {
@@ -485,6 +500,19 @@ fn only_the_claim_acts_record_an_admin_borrow() {
         vec![("crates/epigraph-mcp/src/tools/supersede.rs".to_string(), 2)],
         "record_admin_borrow may be called only from tools/supersede.rs::begin_claim_act and \
          ::mark_duplicates_onto; a new recorder of a claims:admin borrow needs its own review"
+    );
+    audits.sort();
+    assert_eq!(
+        audits,
+        vec![
+            (
+                "crates/epigraph-db/src/repos/security_event.rs".to_string(),
+                1
+            ),
+            ("crates/epigraph-mcp/src/tools/supersede.rs".to_string(), 1),
+        ],
+        "audit_admin_borrowed_unmark is defined once and called only from tools/supersede.rs; a \
+         new direct writer of a claims.admin_borrow row needs its own review"
     );
     let supersede = std::fs::read_to_string(tools_dir().join("supersede.rs")).expect("read");
     let body_at = supersede
@@ -533,6 +561,11 @@ fn only_the_claim_acts_record_an_admin_borrow() {
             && batch[record..].starts_with("record_admin_borrow(\n            &mut tx,"),
         "mark_duplicates_onto records each borrowed source on the batch's own transaction, \
          before any mark"
+    );
+    assert!(
+        body_of("impl admin_cascade::UnmarkPrecondition for BorrowedUnmarkAudit")
+            .contains("audit_admin_borrowed_unmark(\n            tx,"),
+        "the un-mark's audit row is written on the un-mark's own transaction"
     );
 }
 

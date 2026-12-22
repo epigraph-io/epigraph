@@ -637,7 +637,19 @@ the group (`AGS01`) and meet the role-holder rule (`ROL01`), but is not held to
 its own human's membership of the group (`OPL02`): the audited admin grant is
 that authority, and row security still holds the act to the server agent's
 writable groups. Nothing unrecorded is admitted, and
-the record is not keyed on the login. The server agent's registration is an
+the record is not keyed on the login. Every borrowed claim has its own record
+and audit row: a batch dedup records each source on its one transaction. The
+act names the calling admin in what it writes about itself (a mark's
+`marked_by`, the cascade deferral and the applied row its replay writes),
+never the lending agent: the deferral definer admits the caller of a borrow
+recorded for its own subject on its own transaction beside the session
+principal, and refuses anyone else (`CX02`). An un-mark is the one borrow whose
+act commits on another connection: its gate records the borrow through the
+recorder and rolls back, and the maintenance transaction that carries the
+un-mark re-checks the registration and the grant and writes the
+`claims.admin_borrow` row itself (`details.act = 'unmark_duplicate'`, no
+`admin_borrow_acts` record), so the row stands exactly when the un-mark does.
+The server agent's registration is an
 operator step (`epigraph-operator register-system-agent --role mcp-server`);
 until it is made every borrow is refused `ABR02`.
 

@@ -2394,6 +2394,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          admits only the act the same borrowed transaction then makes.",
     ),
     (
+        "security_event.rs",
+        "audit_admin_borrowed_unmark",
+        "WRITE of one `security_events` row on the MAINTENANCE transaction an un-mark commits \
+         on: the audit of the `claims:admin` borrow its gate rested on. The `system_agents` and \
+         `oauth_clients` reads only decide whether the row is written (registration and grant); \
+         the caller learns that one bit. 436's restrictive policy refuses an application \
+         session.",
+    ),
+    (
         "person_team_group.rs",
         "accept_conn",
         "WRITE through migration 263's principal-bound app-callable definer \

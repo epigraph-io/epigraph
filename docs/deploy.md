@@ -2041,7 +2041,9 @@ retires, and whether the human writes them.
   bound on the CALLER (migration 389): an admin bound to no human is refused
   (`OPL01`). Since migration 436 the borrow is RECORDED (the server agent must
   be the registered 'mcp-server' system agent, the grant is re-checked, and one
-  `security_events` row 'claims.admin_borrow' is written), and the recorded
+  `security_events` row 'claims.admin_borrow' is written for every borrowed
+  claim, an un-mark's on the transaction it commits on), the act's
+  `marked_by` and cascade rows name the admin, and the recorded
   admin is credited with the successor across humans: its own writer scope is
   not checked. An unrecorded borrow is still refused `OPL02` when the admin's
   human does not write the claim's group. Over HTTP the database still decides a `claims:admin` write,

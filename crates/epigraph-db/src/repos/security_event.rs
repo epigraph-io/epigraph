@@ -252,6 +252,61 @@ impl SecurityEventRepository {
         Ok(())
     }
 
+    /// Write the [`Self::ADMIN_BORROW`] audit row of an UN-MARK admitted by a
+    /// `claims:admin` borrow, on the un-mark's own transaction, and return
+    /// whether it was written.
+    ///
+    /// `conn` must be the MAINTENANCE transaction the un-mark commits on. The
+    /// request's gate already recorded the borrow through
+    /// [`Self::record_admin_borrow`], which refuses any principal but the
+    /// registered MCP server agent (`ABR02`), and rolled back; this connection
+    /// carries no principal, so it cannot call the recorder. It inserts the
+    /// row directly, which migration 436's
+    /// `security_events_admin_borrow_privileged` admits from a privileged
+    /// session only: on an application session the INSERT is refused.
+    ///
+    /// The row is the recorder's, plus `details.act = 'unmark_duplicate'`. It
+    /// is written only while `server_agent` is the registered `mcp-server`
+    /// system agent and `client_id` is active, bound to `caller` and grants
+    /// `claims:admin` (the recorder's own `ADM02` predicate); otherwise
+    /// `false`, nothing written, and the caller must refuse the un-mark. No
+    /// `admin_borrow_acts` row is written: that record lends authority to a
+    /// stamped transaction, and nothing is borrowed on this one.
+    ///
+    /// The one caller is the MCP server's `tools::supersede`
+    /// `BorrowedUnmarkAudit` (`write_identity_ratchet.rs` pins it).
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the INSERT fails or is refused.
+    pub async fn audit_admin_borrowed_unmark(
+        conn: &mut sqlx::PgConnection,
+        caller: Uuid,
+        client_id: Uuid,
+        claim: Uuid,
+        server_agent: Uuid,
+    ) -> Result<bool, DbError> {
+        let done = sqlx::query(
+            "INSERT INTO public.security_events (event_type, agent_id, success, details) \
+             SELECT $1, $2, true, jsonb_build_object( \
+                        'admin_agent_id', $2, 'client_id', $3, 'claim_id', $4, \
+                        'server_agent_id', $5, 'txid', pg_catalog.txid_current(), \
+                        'act', 'unmark_duplicate') \
+              WHERE EXISTS (SELECT 1 FROM public.system_agents s \
+                             WHERE s.agent_id = $5 AND s.role = 'mcp-server') \
+                AND EXISTS (SELECT 1 FROM public.oauth_clients c \
+                             WHERE c.id = $3 AND c.agent_id = $2 AND c.status = 'active' \
+                               AND 'claims:admin' = ANY (c.granted_scopes))",
+        )
+        .bind(Self::ADMIN_BORROW)
+        .bind(caller)
+        .bind(client_id)
+        .bind(claim)
+        .bind(server_agent)
+        .execute(&mut *conn)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     /// The `event_type` of [`Self::workflow_caller_write`]'s row.
     pub const WORKFLOW_CALLER_WRITE: &'static str = "workflows.caller_write";
 

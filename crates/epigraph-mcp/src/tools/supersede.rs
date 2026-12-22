@@ -356,6 +356,12 @@ fn caller_denial(message: String) -> McpError {
     crate::errors::denied(message)
 }
 
+/// The denial a borrow gets when the caller's client stopped granting
+/// `claims:admin` after the borrow's own re-check.
+const ADMIN_GRANT_GONE: &str =
+    "the token's client record no longer grants claims:admin, so this caller may not act under \
+     this server's own agent's stamp (ADM02); nothing was written";
+
 /// The answer to a refused `claims:admin` borrow record (migration 436's
 /// `epigraph_record_admin_borrow`), nothing written:
 /// * `ADM02`: the caller's client stopped granting `claims:admin` between the
@@ -367,11 +373,7 @@ fn caller_denial(message: String) -> McpError {
 /// * anything else: an internal error.
 fn admin_borrow_record_error(e: epigraph_db::DbError) -> McpError {
     match epigraph_db::refusal_codes::route_code(&e) {
-        Some(epigraph_db::refusal_codes::ADM02) => caller_denial(
-            "the token's client record no longer grants claims:admin, so this caller may not \
-             act under this server's own agent's stamp (ADM02); nothing was written"
-                .to_string(),
-        ),
+        Some(epigraph_db::refusal_codes::ADM02) => caller_denial(ADMIN_GRANT_GONE.to_string()),
         _ => internal_error(e),
     }
 }
@@ -433,6 +435,8 @@ pub struct BorrowedStamp {
     /// The caller's token's client record, whose `claims:admin` grant admits
     /// the borrow and is re-checked wherever the borrow is recorded.
     client_id: uuid::Uuid,
+    /// This server's agent, which lends the stamp.
+    server_agent: uuid::Uuid,
 }
 
 /// The gate read, the authority decision and the stamped transaction a claim
@@ -631,6 +635,7 @@ async fn begin_claim_act<'p>(
         Some(BorrowedStamp {
             owner_group,
             client_id: token.client_id,
+            server_agent: server_agent.agent_id(),
         }),
     ))
 }
@@ -1160,6 +1165,10 @@ pub(crate) struct UnmarkGate {
     /// The agent that called. The un-mark is attributed to it on the
     /// `claims:admin` borrow as off it.
     caller: uuid::Uuid,
+    /// The borrow this gate's authority rests on, when it is one. The gate's
+    /// own record of it rolled back with the gate, so the act that commits
+    /// audits it again ([`BorrowedUnmarkAudit`]).
+    borrowed: Option<BorrowedStamp>,
 }
 
 /// Every check `unmark_duplicate` makes before it writes, and nothing else:
@@ -1223,7 +1232,7 @@ pub(crate) async fn unmark_gate(
              written"
         )));
     }
-    let (mut tx, _, caller, _) = begin_claim_act(
+    let (mut tx, _, caller, borrowed) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -1283,6 +1292,7 @@ pub(crate) async fn unmark_gate(
         author,
         content,
         caller,
+        borrowed,
     })
 }
 
@@ -1304,6 +1314,48 @@ pub(crate) fn unmark_refusal(e: admin_cascade::UnmarkRefusal) -> McpError {
     }
 }
 
+/// The audit row of an un-mark admitted by the `claims:admin` borrow, written
+/// on the transaction the un-mark commits on.
+///
+/// The gate ([`unmark_gate`]) borrows, and records the borrow through
+/// migration 436's recorder like every other act, so an unregistered server
+/// agent (`ABR02`) or a caller without the grant (`ADM02`) is refused there.
+/// But the gate rolls back, and the act and its reversal commit on the
+/// maintenance connection, which carries no session principal: the recorder
+/// refuses it, and nothing here stamps one. That connection holds the
+/// authority 436's audit policy leaves to a privileged session, so it writes
+/// the audit row itself, after re-checking the registration and the grant on
+/// its own transaction. It writes no `admin_borrow_acts` record: a record
+/// lends authority to a stamped transaction, and this one borrows none.
+struct BorrowedUnmarkAudit {
+    caller: uuid::Uuid,
+    borrow: BorrowedStamp,
+    claim: uuid::Uuid,
+}
+
+#[async_trait::async_trait]
+impl admin_cascade::UnmarkPrecondition for BorrowedUnmarkAudit {
+    async fn check(&self, tx: &mut sqlx::PgConnection) -> Result<(), admin_cascade::UnmarkRefusal> {
+        let written = epigraph_db::SecurityEventRepository::audit_admin_borrowed_unmark(
+            tx,
+            self.caller,
+            self.borrow.client_id,
+            self.claim,
+            self.borrow.server_agent,
+        )
+        .await
+        .map_err(|e| admin_cascade::UnmarkRefusal::Failed(e.to_string()))?;
+        if written {
+            Ok(())
+        } else {
+            Err(admin_cascade::UnmarkRefusal::Act {
+                kind: epigraph_db::RefusalKind::Authority,
+                message: ADMIN_GRANT_GONE.to_string(),
+            })
+        }
+    }
+}
+
 /// [`unmark_duplicate`]'s body, for a caller that knows which dedup it means
 /// to undo (`revert_label_dedup`, see [`UnmarkExpectation`]). Returns the
 /// tool's response object.
@@ -1320,6 +1372,7 @@ pub(crate) async fn unmark_duplicate_expecting(
         author,
         content,
         caller,
+        borrowed,
     } = unmark_gate(server, viewer, auth, dup, expected).await?;
     let chain =
         chain.map_err(|why| invalid_params(format!("claim {dup} {why}; nothing was written")))?;
@@ -1338,6 +1391,11 @@ pub(crate) async fn unmark_duplicate_expecting(
         dup,
         Some(canonical),
     );
+    let audit = borrowed.map(|borrow| BorrowedUnmarkAudit {
+        caller,
+        borrow,
+        claim: dup,
+    });
     let (conn, admin_viewer) = session.split();
     let (outcome, belief_cascade) = admin_cascade::apply_unmark_checked(
         conn,
@@ -1347,7 +1405,9 @@ pub(crate) async fn unmark_duplicate_expecting(
         dup,
         canonical,
         Some(&chain),
-        None,
+        audit
+            .as_ref()
+            .map(|a| a as &dyn admin_cascade::UnmarkPrecondition),
     )
     .await
     .map_err(unmark_refusal)?;
@@ -1660,6 +1720,7 @@ mod tests {
             let borrow = BorrowedStamp {
                 owner_group: g,
                 client_id: uuid::Uuid::nil(),
+                server_agent: uuid::Uuid::nil(),
             };
             for (row, message) in [
                 ("row security", RLS),

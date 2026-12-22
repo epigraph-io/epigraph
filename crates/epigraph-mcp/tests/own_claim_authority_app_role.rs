@@ -1867,3 +1867,139 @@ async fn an_unborrowed_consolidation_by_an_admin_leaves_no_borrow_row(pool: PgPo
     }
     assert_eq!(borrows(&pool).await, vec![], "nothing was borrowed");
 }
+
+/// The application-role server whose administrative connection is a pool
+/// downgraded to `epigraph_maintenance`, not the harness superuser: the audit
+/// row must be one the MAINTENANCE role may write.
+/// Its agent is NOT yet registered as the 'mcp-server' system agent.
+async fn app_role_server_with_maintenance(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
+    let url = fixture::database_url_for(pool).await;
+    let maintenance = fixture::downgraded_pool(pool, "epigraph_maintenance").await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool")
+            .with_maintenance_pool(maintenance);
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let server = build_scoped_test_server(plain, scoped);
+    let agent = server.server_agent_id().await.expect("server agent");
+    (server, agent)
+}
+
+async fn unmark(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    token: &AuthContext,
+    dup: Uuid,
+) -> Result<rmcp::model::CallToolResult, epigraph_mcp::errors::McpError> {
+    epigraph_mcp::tools::supersede::unmark_duplicate(
+        server,
+        &viewer(pool, token.agent_id.expect("agent")).await,
+        epigraph_mcp::types::UnmarkDuplicateParams {
+            claim_id: dup.to_string(),
+        },
+        Some(token),
+    )
+    .await
+}
+
+/// A borrowed un-mark leaves exactly one `claims.admin_borrow` row, naming the
+/// calling admin, committed with the reversal; one whose reversal fails after
+/// the row was written leaves none, and the duplicate stays marked. The
+/// `undedup` cascade row names the admin too. An un-mark by a writer of the
+/// group (no borrow) leaves none.
+///
+/// The failure is planted at the LAST write of the reversal's transaction (a
+/// trigger that refuses its applied row), so everything before it, the borrow's
+/// audit row included, had been written.
+///
+/// While the server's agent is not the registered 'mcp-server' system agent
+/// the un-mark is refused by the recorder (`ABR02`) as every borrow is, with
+/// nothing un-marked and no row: the audit written with the reversal does not
+/// stand in for that refusal.
+///
+/// Red before: no row after the successful un-mark (the borrow was recorded
+/// only on the gate's rolled-back transaction).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_borrowed_unmark_audits_its_borrow_with_the_reversal(pool: PgPool) {
+    let (server, server_agent) = app_role_server_with_maintenance(&pool).await;
+    let w = borrow_cast(&pool, server_agent).await;
+    let (h, _) = fixture::seed_agent_with_group(&pool, "audit-writer").await;
+    add_member(&pool, w.server_group, h, "writer").await;
+    let writer = human(h, &["claims:write"]);
+    let canonical = claim_of(&pool, w.x, w.server_group, "public", "the canonical").await;
+    let dup = claim_of(&pool, w.x, w.server_group, "public", "the duplicate").await;
+    let hv = viewer(&pool, h).await;
+    mark_duplicate(&server, &hv, dedup_params(dup, canonical), Some(&writer))
+        .await
+        .expect("the writer marks it, no borrow");
+    assert_eq!(borrows(&pool).await, vec![], "CALIBRATION: no borrow yet");
+
+    let err = unmark(&pool, &server, &w.token, dup)
+        .await
+        .expect_err("ABR02: the server agent is not registered");
+    assert_eq!(
+        err.code,
+        rmcp::model::ErrorCode::INTERNAL_ERROR,
+        "a deployment fault: {err:?}"
+    );
+    assert!(!is_current(&pool, dup).await, "nothing un-marked");
+    assert_eq!(borrows(&pool).await, vec![], "no audit row");
+    assert!(register_mcp_server_agent(&pool, server_agent).await);
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.test_refuse_undedup() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'planted failure'; END $$; \
+         CREATE TRIGGER test_refuse_undedup BEFORE INSERT ON public.security_events \
+         FOR EACH ROW WHEN (NEW.event_type = 'cascade.admin_applied') \
+         EXECUTE FUNCTION public.test_refuse_undedup();",
+    )
+    .execute(&pool)
+    .await
+    .expect("plant the failure");
+    unmark(&pool, &server, &w.token, dup)
+        .await
+        .expect_err("the reversal's last write fails");
+    assert!(!is_current(&pool, dup).await, "the reversal rolled back");
+    assert_eq!(
+        borrows(&pool).await,
+        vec![],
+        "a rolled-back un-mark leaves no audit row"
+    );
+    sqlx::raw_sql("DROP TRIGGER test_refuse_undedup ON public.security_events")
+        .execute(&pool)
+        .await
+        .expect("remove the failure");
+
+    unmark(&pool, &server, &w.token, dup)
+        .await
+        .expect("the borrowed un-mark lands");
+    assert!(
+        is_current(&pool, dup).await,
+        "the duplicate is current again"
+    );
+    assert_eq!(
+        borrows(&pool).await,
+        vec![(dup, w.a, w.server_agent)],
+        "one audit row, naming the calling admin"
+    );
+    let applied = cascade_agents(&pool, "cascade.admin_applied", &[dup]).await;
+    assert_eq!(
+        applied,
+        vec![(dup, Some(h), Some(h)), (dup, Some(w.a), Some(w.a))]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        "the mark names the writer and the un-mark the calling admin"
+    );
+
+    // CONTROL: the writer's own mark and un-mark borrow nothing.
+    mark_duplicate(&server, &hv, dedup_params(dup, canonical), Some(&writer))
+        .await
+        .expect("marked again");
+    unmark(&pool, &server, &writer, dup)
+        .await
+        .expect("the writer un-marks it");
+    assert_eq!(borrows(&pool).await.len(), 1, "no borrow, no row");
+}

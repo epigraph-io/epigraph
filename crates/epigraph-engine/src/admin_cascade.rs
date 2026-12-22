@@ -1323,18 +1323,19 @@ pub async fn apply_unmark_authorized(
 /// A check of the caller's authority that must hold on the un-mark's OWN
 /// transaction, not only on the request's earlier, rolled-back one: run by
 /// [`apply_unmark_checked`] first, before the act, on the transaction the
-/// un-mark commits on. A refusal (`Err` with its text) rolls back with nothing
-/// changed and is answered as an authority [`UnmarkRefusal::Act`] (403).
+/// un-mark commits on. A refusal (an [`UnmarkRefusal`]: an authority
+/// [`UnmarkRefusal::Act`] for a denial, [`UnmarkRefusal::Failed`] for a fault,
+/// whose text the transports keep in the server log) rolls back with nothing
+/// changed.
 ///
-/// What it is for (backlog 9a5bc055): a request path that admitted the caller
-/// through an operator link re-decides that admission here, under the link
-/// lock, so a retire of the link cannot commit between the request's gate and
-/// this commit.
+/// What it is for: a request path whose gate rolled back re-decides here what
+/// must still hold at the commit, and writes what must commit or roll back
+/// with the un-mark (the MCP server's audit row of a `claims:admin` borrow).
 #[allow(clippy::double_must_use)] // async_trait's generated #[must_use] on an already-must-use boxed future
 #[async_trait::async_trait]
 pub trait UnmarkPrecondition: Send + Sync {
     /// Decide on `tx`, the un-mark's own transaction.
-    async fn check(&self, tx: &mut sqlx::PgConnection) -> Result<(), String>;
+    async fn check(&self, tx: &mut sqlx::PgConnection) -> Result<(), UnmarkRefusal>;
 }
 
 /// [`apply_unmark_authorized`] with `precondition` run first on the un-mark's
@@ -1342,9 +1343,7 @@ pub trait UnmarkPrecondition: Send + Sync {
 /// [`apply_unmark_authorized`].
 ///
 /// # Errors
-/// As [`apply_unmark`], and an authority [`UnmarkRefusal::Act`]
-/// ([`epigraph_db::RefusalKind::Authority`]) with the precondition's text
-/// when it refuses.
+/// As [`apply_unmark`], and the precondition's own refusal.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_unmark_checked(
     admin: &mut sqlx::PgConnection,
@@ -1363,16 +1362,7 @@ pub async fn apply_unmark_checked(
     // Before the act takes any row lock, so a precondition that waits on a
     // lock (the link lock) holds none a link writer could be waiting on.
     if let Some(precondition) = precondition {
-        precondition
-            .check(&mut tx)
-            .await
-            // The one precondition (the link grant's re-check, #999) is an
-            // authority decision: its refusal is a 403, as the act's own
-            // authority refusals are.
-            .map_err(|message| UnmarkRefusal::Act {
-                kind: epigraph_db::RefusalKind::Authority,
-                message,
-            })?;
+        precondition.check(&mut tx).await?;
     }
     // The act re-reads the canonical's chain and refuses one other than
     // `authorized_chain` (the canonical was replaced again since the caller
