@@ -30,7 +30,7 @@
 //! | `put_agents` | `agents: [{id,display_name,role,aliases?}]` | `inserted`, `existing`, `updated` |
 //! | `relate` | `relations: [{id,source,target,kind,turn}]` | `inserted`, `existing` |
 //! | `agents` | — | `agents: [{id,display_name,role,aliases}]` |
-//! | `put_atoms` | `atoms: [{id,text,kind,speaker_agent,about?,turn,epoch,at?,quote?,evidence?,seed:{confidence,reliability}}]` | `inserted`, `existing` |
+//! | `put_atoms` | `atoms: [{id,text,kind,speaker_agent,about?,turn,epoch,at?,quote?,evidence?,seed:{confidence,reliability}}]`, `agents`? (as `put_agents`) | `inserted`, `existing` (atoms), `agents_inserted`, `agents_existing`, `agents_updated` |
 //! | `corroborate` | `corroboration_id`, `target`, `seed`, `evidence`? | `applied` |
 //! | `add_edges` | `edges: [{id,source,target,rel}]` | `inserted`, `existing` |
 //! | `supersede` | `old`, `new`, `reason`? | `changed` |
@@ -59,7 +59,14 @@
 //! Agents (slice 1b): a role is `user`, `assistant`, `participant` or
 //! `tool`. `put_agents` refuses a known id with another role (`conflict`).
 //! An atom's `speaker_agent` and `about` must name stored agents
-//! (`unknown_agent`), so the runner sends `put_agents` before `put_atoms`.
+//! (`unknown_agent`) or agents of the same `put_atoms` request: its optional
+//! `agents` are stored with the atoms in one write, or not at all when any
+//! agent or atom of the request is refused. Sending `put_agents` first also
+//! works, but a `put_atoms` refused after it leaves those agents in the graph
+//! with no atom. Every agent of an accepted request is stored, so the runner
+//! sends only agents that an atom or relation of the turn names. A binary
+//! without inline agents refuses the whole request (`bad_request`, unknown
+//! field `agents`) and stores nothing.
 //! `speaker` in a `candidates` or `digest` item is the speaker agent's display
 //! name, which is chat text like the atom's own.
 //!
@@ -185,6 +192,9 @@ struct CandidatesParams {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PutAtomsParams {
+    /// Agents the atoms name, stored in the same write.
+    #[serde(default)]
+    agents: Vec<NewAgent>,
     atoms: Vec<NewAtom>,
 }
 
@@ -456,10 +466,16 @@ impl Session {
             }
             "put_atoms" => {
                 let p: PutAtomsParams = params(rest)?;
-                let out = self.store.put_atoms(p.atoms, now)?;
+                let out = self.store.put_atoms_with_agents(p.agents, p.atoms, now)?;
                 self.commit(
-                    out.inserted > 0,
-                    json!({ "inserted": out.inserted, "existing": out.existing }),
+                    out.changed(),
+                    json!({
+                        "inserted": out.atoms.inserted,
+                        "existing": out.atoms.existing,
+                        "agents_inserted": out.agents.inserted,
+                        "agents_existing": out.agents.existing,
+                        "agents_updated": out.agents_updated,
+                    }),
                 )
             }
             "corroborate" => {
