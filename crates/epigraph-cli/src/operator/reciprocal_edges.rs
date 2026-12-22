@@ -118,7 +118,11 @@
 //! pair written since) is held and counted, under a savepoint. A dry run
 //! rolls each batch back. A second reversal restores nothing. A factor the run
 //! re-keyed goes back only with its edge, and only while its row is exactly
-//! the one the run left; otherwise it stays where it is and is counted.
+//! the one the run left; a factor changed since stays where it is and is
+//! counted. A factor DELETED since (retiring a match deletes the factors keyed
+//! on its edges, and this one was moved to the kept edge) is inserted again as
+//! it was before the run, unless another factor holds its slot or an endpoint
+//! was retired; each case has its own count.
 
 use super::factor_rekey;
 use anyhow::{anyhow, bail, Context};
@@ -1318,6 +1322,11 @@ pub struct ReverseReport {
     pub held_duplicate: u64,
     /// Factors put back on the restored edge they were keyed on.
     pub factors_restored: u64,
+    /// Factors of a restored edge deleted since the run: inserted again.
+    pub factors_reinserted: u64,
+    /// Factors of a restored edge deleted since the run and not inserted
+    /// again: their slot is held, or the edge couples nothing now.
+    pub factors_gone: u64,
     /// Factors of a restored edge whose row changed since the run: left.
     pub factors_changed: u64,
     pub touched_claims: BTreeSet<Uuid>,
@@ -1389,12 +1398,12 @@ async fn reverse_locked(
             let mut sp = tx.begin().await?;
             match EdgeRepository::unretract_at_stamp_conn(&mut sp, l.edge, l.retracted_at).await {
                 Ok(true) => {
-                    let (before, after): (Vec<String>, Vec<String>) =
-                        l.rekeyed.iter().cloned().unzip();
-                    let back = factor_rekey::swap(&mut sp, &after, &before).await?.len();
+                    let back = factor_rekey::put_back(&mut sp, l.edge, &l.rekeyed).await?;
                     sp.commit().await?;
-                    r.factors_restored += back as u64;
-                    r.factors_changed += (l.rekeyed.len() - back) as u64;
+                    r.factors_restored += back.restored;
+                    r.factors_reinserted += back.reinserted;
+                    r.factors_gone += back.gone;
+                    r.factors_changed += back.changed;
                     restored_here += 1;
                     r.touched_claims.insert(l.source);
                     r.touched_claims.insert(l.target);
@@ -1450,8 +1459,10 @@ async fn reverse_locked(
     )?;
     writeln!(
         out,
-        "factors put back on their restored edge: {}; changed since the run (left alone): {}",
-        r.factors_restored, r.factors_changed
+        "factors put back on their restored edge: {}; deleted since the run and inserted again: \
+         {}; deleted since the run, not inserted (slot held, or an endpoint no longer couples): \
+         {}; changed since the run (left alone): {}",
+        r.factors_restored, r.factors_reinserted, r.factors_gone, r.factors_changed
     )?;
     Ok(r)
 }

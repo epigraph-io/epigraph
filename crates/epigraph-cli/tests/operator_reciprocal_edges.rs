@@ -900,7 +900,8 @@ async fn the_pair_factor_is_rekeyed_to_the_kept_edge_and_back(pool: PgPool) {
             && rev.stdout.contains("3 recorded edge(s); 2 restored")
             && rev
                 .stdout
-                .contains("on their restored edge: 1; changed since the run (left alone): 1"),
+                .contains("on their restored edge: 1; deleted since the run and inserted again: 0;")
+            && rev.stdout.contains("changed since the run (left alone): 1"),
         "{}",
         rev.show()
     );
@@ -909,4 +910,102 @@ async fn the_pair_factor_is_rekeyed_to_the_kept_edge_and_back(pool: PgPool) {
     for (old, new, _, _, keep, _) in &pairs[1..] {
         assert_eq!(pair_factor(&pool, *old, *new).await.0, keep.to_string());
     }
+}
+
+/// Review of #1422, finding 1: the kept edge is a matcher edge, and its match
+/// is RETIRED after the run, which deletes the factor the run moved to it. The
+/// reversal inserts the recorded factor again with its edge, so no restored
+/// edge is left without one. Where another factor holds the slot, or an
+/// endpoint was retired, it does not, and says so apart from "changed".
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_reinserts_a_factor_deleted_with_the_retired_kept_edge(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "reciprocal-retire").await;
+    let nil = Uuid::nil();
+    let scored = serde_json::json!({"source": "cross_source_matcher", "score": 0.42});
+    let mut pairs = Vec::new();
+    for name in ["free slot", "held slot", "retired endpoint"] {
+        let (old, new) = aged_pair(&pool, agent, name).await;
+        let retract = edge(&pool, old, new, "corroborates").await;
+        let keep = edge_with(&pool, new, old, "public", nil, scored.clone()).await;
+        let before = pair_factor(&pool, old, new).await;
+        assert_eq!(before.0, retract.to_string(), "PREMISE: keyed on it");
+        pairs.push((old, new, retract, keep, before.1));
+    }
+    let manifest = scratch("retire.jsonl");
+    let apply = run_op(
+        &pool,
+        &[
+            "retract-reciprocal-edges",
+            "--relationship",
+            "corroborates",
+            "--apply",
+            "--confirm-count",
+            "3",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    assert_eq!(apply.code, 0, "{}", apply.show());
+
+    let repo = epigraph_db::MatchCandidateRepo::new(pool.clone());
+    for (old, new, _, keep, _) in &pairs {
+        assert_eq!(pair_factor(&pool, *old, *new).await.0, keep.to_string());
+        let candidate: Uuid = sqlx::query_scalar(
+            "INSERT INTO match_candidates (claim_a, claim_b, score, features, status) \
+             VALUES (LEAST($1::uuid, $2::uuid), GREATEST($1::uuid, $2::uuid), 0.42, '{}'::jsonb, \
+                     'promoted') RETURNING id",
+        )
+        .bind(old)
+        .bind(new)
+        .fetch_one(&pool)
+        .await
+        .expect("match candidate");
+        repo.retire(candidate, None).await.expect("retire");
+        assert_eq!(
+            pair_factors(&pool, *old, *new).await,
+            0,
+            "PREMISE: the retirement deletes the factor"
+        );
+    }
+    // Another edge takes the second pair's slot; the third pair loses a claim.
+    let taker = edge(&pool, pairs[1].1, pairs[1].0, "corroborates").await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(pairs[2].0)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let rev = run_op(
+        &pool,
+        &[
+            "reverse-reciprocal-edges",
+            "--manifest",
+            p(&manifest),
+            "--apply",
+        ],
+    )
+    .await;
+    assert!(
+        rev.code == 0
+            && rev.stdout.contains("3 recorded edge(s); 3 restored")
+            && rev.stdout.contains(
+                "on their restored edge: 0; deleted since the run and inserted again: 1; deleted \
+                 since the run, not inserted (slot held, or an endpoint no longer couples): 2; \
+                 changed since the run (left alone): 0"
+            ),
+        "{}",
+        rev.show()
+    );
+    let (old, new, retract, _, before) = &pairs[0];
+    assert!(in_force(&pool, *retract).await);
+    assert_eq!(&pair_factor(&pool, *old, *new).await.1, before, "exact");
+    assert_eq!(
+        pair_factor(&pool, pairs[1].0, pairs[1].1).await.0,
+        taker.to_string(),
+        "the holder of the slot stays"
+    );
+    assert_eq!(pair_factors(&pool, pairs[2].0, pairs[2].1).await, 0);
 }

@@ -46,6 +46,16 @@ pub(super) const EDGE_POTENTIAL_SQL: &str = r"CASE WHEN m.ft = 'mutual_exclusion
                          WHEN m.ft IS NOT NULL THEN jsonb_build_object('strength', m.fwd)
                     END";
 
+/// Whether the edge aliased `l`, already known to be an in-force
+/// claim-to-claim edge of a mapped relationship other than `decomposes_to`,
+/// couples its claims `ls` and `lt`: the rest of the mint's conditions
+/// (`REGENERATE_EDGE_FACTORS_SQL`, epigraph-db). An edge that fails it can
+/// hold no factor.
+pub(super) const COUPLES_SQL: &str = r"NOT (l.relationship = 'same_as' AND l.properties ? 'dedup')
+             AND l.candidate_state = 'committed'
+             AND ls.candidate_state = 'committed' AND lt.candidate_state = 'committed'
+             AND COALESCE(ls.is_current, true) AND COALESCE(lt.is_current, true)";
+
 /// A scalar subquery: the edge the factor aliased `f`, keyed on the edge
 /// aliased `e`, is re-keyed to; NULL when there is none.
 ///
@@ -69,10 +79,7 @@ pub(super) fn target_edge_sql() -> String {
              AND lft.factor_type = f.factor_type
              AND {in_force}
              AND lower(l.relationship) <> 'decomposes_to'
-             AND NOT (l.relationship = 'same_as' AND l.properties ? 'dedup')
-             AND l.candidate_state = 'committed'
-             AND ls.candidate_state = 'committed' AND lt.candidate_state = 'committed'
-             AND COALESCE(ls.is_current, true) AND COALESCE(lt.is_current, true)
+             AND {COUPLES_SQL}
            ORDER BY
              (CASE WHEN e.visibility::text = 'public' OR l.visibility::text = 'public'
                    THEN e.visibility::text = l.visibility::text
@@ -188,6 +195,72 @@ pub(super) async fn swap(
     .fetch_all(&mut *conn)
     .await
     .context("re-keying factors")
+}
+
+/// What [`put_back`] did with the factors re-keyed off one edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PutBack {
+    /// Still the row the run left: its old row is back.
+    pub restored: u64,
+    /// Deleted since the run: its old row was inserted again.
+    pub reinserted: u64,
+    /// Deleted since the run and not inserted again: another factor holds the
+    /// slot, or the edge couples nothing now (an endpoint was retired).
+    pub gone: u64,
+    /// Another row under the same id: left alone.
+    pub changed: u64,
+}
+
+/// Undo the re-keys `(row before, row after)` off `edge`, which is in force
+/// again. A re-keyed factor lives and dies with the edge it was moved to
+/// (retiring a match deletes the factors keyed on its edges), so a factor that
+/// is gone is inserted again, or the restored edge would couple nothing.
+///
+/// # Errors
+/// A statement fails.
+pub(super) async fn put_back(
+    conn: &mut PgConnection,
+    edge: Uuid,
+    rekeyed: &[(String, String)],
+) -> anyhow::Result<PutBack> {
+    if rekeyed.is_empty() {
+        return Ok(PutBack::default());
+    }
+    let (before, after): (Vec<String>, Vec<String>) = rekeyed.iter().cloned().unzip();
+    let restored = swap(&mut *conn, &after, &before).await?.len();
+    let missing: Vec<String> = sqlx::query_scalar(
+        "-- VISIBILITY-EXEMPT: maintenance read; factor re-keys run on the privileged connection.
+         SELECT t.row_text FROM unnest($1::text[]) AS t(row_text)
+          WHERE NOT EXISTS (SELECT 1 FROM factors f
+                             WHERE f.id = (t.row_text::jsonb->>'id')::uuid)",
+    )
+    .bind(&before)
+    .fetch_all(&mut *conn)
+    .await
+    .context("reading which re-keyed factors are gone")?;
+    let reinserted = sqlx::query(&format!(
+        "-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+         INSERT INTO factors
+         SELECT r.* FROM unnest($1::text[]) AS t(row_text)
+          CROSS JOIN LATERAL jsonb_populate_record(NULL::public.factors, t.row_text::jsonb) r
+          WHERE EXISTS (SELECT 1 FROM edges l
+                          JOIN claims ls ON ls.id = l.source_id
+                          JOIN claims lt ON lt.id = l.target_id
+                         WHERE l.id = $2 AND {COUPLES_SQL})
+         ON CONFLICT DO NOTHING"
+    ))
+    .bind(&missing)
+    .bind(edge)
+    .execute(&mut *conn)
+    .await
+    .context("re-inserting the factors that are gone")?
+    .rows_affected();
+    Ok(PutBack {
+        restored: restored as u64,
+        reinserted,
+        gone: missing.len() as u64 - reinserted,
+        changed: (rekeyed.len() - restored - missing.len()) as u64,
+    })
 }
 
 /// The factors keyed on one of `retracted` (edges already out of force) that
