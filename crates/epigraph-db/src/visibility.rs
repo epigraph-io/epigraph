@@ -415,7 +415,8 @@ impl std::fmt::Debug for MaintenanceLease {
 }
 
 impl Viewer {
-    /// The ONLY constructor reachable from a request path.
+    /// The constructor for a request path. [`Self::resolve_conn`] is this body on a
+    /// borrowed connection, for a caller that stamps its own transaction.
     ///
     /// One round trip:
     ///
