@@ -37,7 +37,8 @@ added here with a line saying what it is for.
 - [`conventions/`](conventions/): how recurring work is done: backlog
   retirement, duplicates versus index hygiene, label-family dedup, git
   history on `main` (bisecting with `--first-parent`), REST pagination,
-  and `/api/v1` versus the deprecated unversioned aliases.
+  `/api/v1` versus the deprecated unversioned aliases, and what a bug
+  report's reporter sees of its triage.
 - [`governance/`](governance/): policy notes and preregistrations (the
   release gate; the experiment preregistrations).
 - [`decisions/`](decisions/README.md): decision records. Retrospective
