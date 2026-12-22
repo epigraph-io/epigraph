@@ -7153,10 +7153,11 @@ the commit that closes it. No block is open.
   agents. A personal group answers only the caller's rows. A second SECURITY DEFINER,
   `epigraph_reads_group_roster(group) RETURNS boolean` (no agent argument, no login read), is the
   one decision both the roster and the binaries use: the stamp holds the group AND the session
-  principal is a live member of it (236's bound `epigraph_live_memberships`), or holds a live
-  `operator_links` row while 234's `epigraph_readable_teams` answers the group through its
-  'operator' arm (its person holds a live direct row in that team; operator ruling 8d00cdba,
-  backlog d90b0956). Refused with no row, as for an unknown id: a retired link, a person who left
+  principal is a live member of it (236's bound `epigraph_live_memberships`), or has an ACTING
+  link (107's `epigraph_operator_actor`) while 234's `epigraph_readable_teams` answers the group
+  through its 'operator' arm (its person holds a live direct row in that team; operator ruling
+  8d00cdba, backlog d90b0956). Refused with no row, as for an unknown id: a retired link, a link
+  whose agent's or person's row in the person's personal group is revoked, a person who left
   or whose registration is revoked, an agent of a non-member or of nobody, a client allowance
   without a link, an agent of a person who is a member only through a role (unless the binding
   admits agents, which makes the agent a member), and a person's personal group. An UNSTAMPED

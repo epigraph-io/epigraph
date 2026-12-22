@@ -3207,10 +3207,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // helpers as their owner. Under a non-member owner those calls are refused
     // 42501: every roster read errors, fail CLOSED (loud).
     ("epigraph_group_member_roster", 427),
-    // 427, the roster's decision for the stamped principal. It reads
-    // `operator_links` (no grant to the application role) and calls 234's
-    // team derivation as its owner. Under a non-member owner the link read
-    // finds or may read nothing: fail CLOSED (an acting agent is refused).
+    // 427, the roster's decision for the stamped principal. It reads no table
+    // itself: as its owner it calls 236's membership read, 107's acting-link
+    // read and 234's team derivation. Under an owner that may not execute
+    // them every decision errors 42501: fail CLOSED (loud).
     ("epigraph_reads_group_roster", 427),
 ];
 

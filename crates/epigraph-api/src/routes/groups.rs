@@ -706,8 +706,8 @@ pub struct GroupMembersResponse {
 ///
 /// Requires `groups:read` AND, checked before existence as [`get_group`]
 /// checks membership, that the caller is a live member of the group or an
-/// agent live-linked to a person who is a live direct member of it. Anyone
-/// else, a lapsed member or link included, and an id that names no group all
+/// agent with an ACTING link (migration 107) to a person who is a live direct
+/// member of it. Anyone else, a lapsed member or link included, and an id that names no group all
 /// get the same 403. A personal group lists only the caller.
 ///
 /// The acting arm is about the caller the bearer layer admits: an operated

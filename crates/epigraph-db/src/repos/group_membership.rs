@@ -705,9 +705,11 @@ impl GroupMembershipRepository {
     /// `group_id` (migration 427's `epigraph_reads_group_roster`, the decision
     /// the roster definer itself makes): the stamp holds the group AND the
     /// principal is a LIVE member of it (a lapsed row is not, a role-derived
-    /// member is), or an agent live-linked to a person who is a live direct
-    /// member (migration 234's operator arm). `false` on an unstamped
-    /// connection, whatever its login.
+    /// member is), or an agent with an ACTING link (migration 107's
+    /// `epigraph_operator_actor`: not retired, and both its own and its
+    /// person's rows in the person's personal group live) to a person who is a
+    /// live direct member (migration 234's operator arm). `false` on an
+    /// unstamped connection, whatever its login.
     ///
     /// This is NOT membership: [`Self::is_member_conn`] stays the gate of
     /// every surface that needs a member.

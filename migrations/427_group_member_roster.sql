@@ -1,7 +1,7 @@
 -- 427: `epigraph_group_member_roster(group)`, the LIVE members of ONE group,
 -- direct and role-derived, each with its role, answered only to a session
--- whose principal is itself a live member of that group, or an agent
--- live-linked to a person who is a live direct member of it
+-- whose principal is itself a live member of that group, or an agent acting
+-- (107's acting link) for a person who is a live direct member of it
 -- (`epigraph_reads_group_roster(group)` decides). Backlogs a73da110, d90b0956.
 --
 -- ===================================================================
@@ -34,7 +34,10 @@
 --     with the role it answers. `since` = the later of the binding's creation
 --     and the start of the holder's live assignment (for an agent, its
 --     human's), the earliest such instant when several bindings derive the
---     same role.
+--     same role. A binding that admits only ATTACHED agents (179) counts
+--     toward that minimum for every agent of its holder, so an agent admitted
+--     by another binding at the same role can be dated by the earlier one; who
+--     is listed, and at which role, is unaffected.
 -- A member that is both (a direct row and a binding) has one row per source.
 -- Rows are ordered by agent, then source, then role.
 --
@@ -57,19 +60,25 @@
 --   * MEMBER: it is a LIVE member of `p_group`, decided by 236's bound
 --     `epigraph_live_memberships(principal)` (direct or role-derived, lapsed
 --     rows excluded: the read every viewer's group set comes from);
---   * ACTING FOR A MEMBER: it has a LIVE, not retired, `operator_links` row
---     (107), AND 234's `epigraph_readable_teams(principal)` answers `p_group`
---     through its 'operator' arm: an active team or community the linked
---     person, a live human operator, holds an unrevoked DIRECT row of.
+--   * ACTING FOR A MEMBER: 107's `epigraph_operator_actor(principal)` answers
+--     (its ACTING link: a not-retired `operator_links` row, AND the agent's
+--     live writer or admin row in its person's personal group, AND the
+--     person's own live row there), AND 234's
+--     `epigraph_readable_teams(principal)` answers `p_group` through its
+--     'operator' arm: an active team or community the linked person, a live
+--     human operator, holds an unrevoked DIRECT row of.
 --
--- The acting arm is 234's derivation, called and not copied, so a LINKED agent reads
--- the roster of a team exactly while it reads the team through its person, and
--- loses it when the link retires, the person leaves the group or the person's
--- registration is revoked. The stamp is never the proof: any holder of the
--- application DSN can set it. The arm does NOT admit:
+-- Both derivations are called and not copied. An acting agent loses the roster
+-- when the link retires, when its row (or its person's) in the person's
+-- personal group is revoked (107's ordinary way to end an agent's authority),
+-- when the person leaves the group, or when the person's registration is
+-- revoked. This is narrower than 234's own read rule, which asks only that the
+-- link is not retired: an agent whose acting row was revoked still reads the
+-- team's rows through 234 but not its roster. The stamp is never the proof:
+-- any holder of the application DSN can set it. The arm does NOT admit:
 --   * an agent bound to a person by a client allowance only (149): 234 reads
---     such an agent's teams through the same helper, so the link row is asked
---     for by name;
+--     such an agent's teams through the same helper, so the acting link is
+--     asked for by name;
 --   * an agent of a holder whose membership is role-derived: whether a role
 --     reaches the holder's agents is the binding's own rule (179), and an
 --     agent the binding admits is a MEMBER above;
@@ -97,7 +106,7 @@
 -- derived roster maintenance-only because 165's helpers answer for ANY
 -- principal and any group ("an unbound roster read is an oracle", 123). This
 -- function is bound: it answers one group, only to a live member of it or an
--- agent live-linked to a live direct member of it. The second audience is
+-- agent acting (section 3) for a live direct member of it. The second audience is
 -- wider than 236's, 273's and 346's, and is the operator's decision (ruling
 -- 8d00cdba): the agent already reads the team's rows (234), and now also reads
 -- who is on it. It reads the same rows its person reads, not more.
@@ -132,8 +141,9 @@
 -- empty index scan of `group_role_bindings`.
 --
 -- The gate decides MEMBER first; the acting arm runs only when that fails, and
--- starts from the caller's OWN `operator_links` row (its primary key), so an
--- unlinked caller calls no team derivation and no caller walks the link table.
+-- asks first for the caller's OWN acting link (`operator_links` by its primary
+-- key), as a CASE arm of its own so the order is fixed: an unlinked caller
+-- calls no team derivation and no caller walks the link table.
 --
 -- If a later migration widens the derivation to a candidate this enumeration
 -- does not reach, the roster UNDER-lists that member (fail closed), it never
@@ -188,12 +198,12 @@ SET search_path = pg_catalog, pg_temp AS $$
                        FROM public.epigraph_live_memberships(public.epigraph_principal_id()) lm
                       WHERE lm.group_id = p_group)
             THEN true
+        WHEN NOT EXISTS (SELECT 1
+                           FROM public.epigraph_operator_actor(public.epigraph_principal_id()))
+            THEN false
         ELSE EXISTS (SELECT 1
-                       FROM public.operator_links l
-                      CROSS JOIN LATERAL public.epigraph_readable_teams(l.agent_id) t
-                      WHERE l.agent_id = public.epigraph_principal_id()
-                        AND NOT l.retired
-                        AND t.group_id = p_group
+                       FROM public.epigraph_readable_teams(public.epigraph_principal_id()) t
+                      WHERE t.group_id = p_group
                         AND t.via = 'operator')
     END
 $$;

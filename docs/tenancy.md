@@ -1604,9 +1604,10 @@ database functions these commands call:
   one group's live roster, 273's direct rows plus its role-derived members,
   through `epigraph_group_member_roster`. `epigraph_reads_group_roster`
   decides who is answered: the stamp holds the group, and the caller is a
-  live member of it or an agent with a live operator link to a person who
-  holds a live direct row in it (migration 234's operator arm). A retired
-  link, a person who left the group or whose registration is revoked, a
+  live member of it or an agent with an ACTING operator link (107's
+  `epigraph_operator_actor`) to a person who holds a live direct row in it
+  (migration 234's operator arm). A retired link, a link whose agent's or
+  person's row in the person's personal group is revoked, a person who left the group or whose registration is revoked, a
   client allowance without a link and a person who is in the group only
   through a role open nothing, and a person's PERSONAL group is never opened
   this way. Everyone refused gets the answer an unknown id gets. An operated
