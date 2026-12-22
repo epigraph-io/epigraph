@@ -131,8 +131,11 @@ pub struct CompoundGroup {
 /// Every node and edge projection is read as the caller's `Viewer` through
 /// `GraphViewRepository`: node `label`s are `claims.content`, and every
 /// `edges` read is filtered (F-edges-unfiltered), so the node and edge arrays
-/// describe one graph. The neighborhood/run metadata is not viewer-filtered;
-/// it carries no tenancy columns (see `GraphViewRepository`'s module docs).
+/// describe one graph.
+///
+/// A neighborhood the caller cannot read answers 404: one 404 covers an
+/// unknown id, an id of an earlier run, a corpus with no completed run, and a
+/// neighborhood with no member the caller can read.
 pub async fn expand(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
@@ -140,15 +143,9 @@ pub async fn expand(
     Query(params): Query<ExpandParams>,
 ) -> Result<Json<NeighborhoodExpandResponse>, (axum::http::StatusCode, String)> {
     use axum::http::StatusCode;
-    // Conversion shard 5. ONE viewer-stamped connection for the whole response.
-    //
-    // The run lookup and the existence probe immediately below read the
-    // clustering-run tables; measured at migration head 92 NEITHER carries row
-    // level security (`pg_class.relrowsecurity` is false on both, and no policy
-    // exists on either), so stamping these statements narrows nothing and the
-    // probe is NOT made viewer-filtered by the change. What the stamp is for is
-    // the node projections in `atomic_response` / `compound_response`, which
-    // read `claims`, `edges` and `claim_neighborhood_membership`.
+    // ONE viewer-stamped connection for the whole response, so the readability
+    // check and the projections in `atomic_response` / `compound_response`
+    // describe the same corpus.
     let mut read = state.read_as(&viewer).await.map_err(|e| {
         tracing::error!(
             target: "tenancy.scoped_read",
@@ -161,34 +158,25 @@ pub async fn expand(
             "Failed to acquire a scoped connection".to_string(),
         )
     })?;
-    // The latest-run lookup was a SUBQUERY inside the existence probe below.
-    // It is split out so it goes through `ClusterRunRepository::latest`, the
-    // one spelling `GET /claims/:id/placement` also reads: this route must
-    // accept the `neighborhood_id`s that route hands out, and two copies of
-    // "newest completed_at" are free to drift the day either changes. The
-    // lookup runs on the same viewer-stamped connection as the probe.
-    //
-    // Splitting it also makes "no run has ever completed" its own arm. The
-    // subquery form returned NULL there, the probe matched nothing, and the
-    // handler answered "neighborhood not found in latest run" — the same 404
-    // this arm returns, so the behaviour is unchanged.
+    // The latest-run lookup is `ClusterRunRepository::latest`, the one spelling
+    // `GET /claims/:id/placement` also reads: this route must accept the
+    // `neighborhood_id`s that route hands out, and two copies of "newest
+    // completed_at" are free to drift the day either changes.
     let latest_run = epigraph_db::ClusterRunRepository::latest(&mut *read)
         .await
         .map_err(internal)?;
-    let Some(run_id) = latest_run.map(|r| r.run_id) else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            "neighborhood not found in latest run".into(),
-        ));
+    let readable = match latest_run {
+        Some(run) => epigraph_db::GraphViewRepository::neighborhood_is_readable(
+            &mut *read,
+            &viewer,
+            neighborhood_id,
+            run.run_id,
+        )
+        .await
+        .map_err(internal)?,
+        None => false,
     };
-    let exists: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM graph_neighborhoods WHERE id = $1 AND run_id = $2")
-            .bind(neighborhood_id)
-            .bind(run_id)
-            .fetch_optional(&mut *read)
-            .await
-            .map_err(internal)?;
-    if exists.is_none() {
+    if !readable {
         return Err((
             StatusCode::NOT_FOUND,
             "neighborhood not found in latest run".into(),

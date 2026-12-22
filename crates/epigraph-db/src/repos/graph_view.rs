@@ -578,6 +578,43 @@ impl GraphViewRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
+    /// Whether `neighborhood_id` belongs to run `run_id` and holds at least one
+    /// member the viewer can read. `false` covers an unknown neighborhood and
+    /// an unreadable one alike, so a caller that answers 404 on it gives one
+    /// answer for both.
+    ///
+    /// Both the membership row and the claim carry a marker, as in the node
+    /// projections below.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn neighborhood_is_readable<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        neighborhood_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM graph_neighborhoods n
+                JOIN claim_neighborhood_membership m ON m.neighborhood_id = n.id
+                JOIN claims c ON c.id = m.claim_id
+                WHERE n.id = $1 AND n.run_id = $2
+                  /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+             )",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql)
+            .bind(neighborhood_id)
+            .bind(run_id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
     /// Compound-mode nodes of one precomputed neighborhood: each compound that
     /// owns atoms in the neighborhood, plus each standalone atom.
     ///
