@@ -218,6 +218,20 @@ async fn create_hypothesis_attests_its_claim(pool: PgPool) {
     assert_signed_by(&pool, unsigned, None, "hypothesis").await;
 }
 
+/// The frame is found by name whatever its nullable columns hold.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_frame_with_a_null_is_refinable_still_takes_a_hypothesis(pool: PgPool) {
+    seed_frame(&pool).await;
+    sqlx::query("UPDATE frames SET is_refinable = NULL WHERE name = 'hypothesis_assessment'")
+        .execute(&pool)
+        .await
+        .expect("null is_refinable");
+    let (author, _) = seed_agent_with_group(&pool, "null-refinable").await;
+    let state = app_role_state(&pool).await;
+    let id = hypothesis(&pool, state, author, author, "on a null is_refinable").await;
+    assert_eq!(row(&pool, id).await.agent_id, author);
+}
+
 async fn convention(pool: &PgPool, state: AppState, admin: Uuid, content: &str) -> Uuid {
     let request: LearnConventionRequest = serde_json::from_value(serde_json::json!({
         "content": content,

@@ -341,13 +341,13 @@ pub async fn hypothesis_status(
             .get("hypothesis_status")
             .and_then(serde_json::Value::as_str),
     );
-    let frame = epigraph_db::FrameRepository::get_by_name(&mut *read, &viewer, belief_frame)
+    let frame_id = epigraph_db::FrameRepository::id_by_name(&mut *read, &viewer, belief_frame)
         .await
         .map_err(|e| ApiError::InternalError {
             message: format!("{e}"),
         })?;
 
-    let (bel_supported, bel_unsupported) = if let Some(frame) = frame {
+    let (bel_supported, bel_unsupported) = if let Some(frame_id) = frame_id {
         // THE FOLD, not one row (backlog 4146768d): every BBA on the frame
         // (each analysis, each edge factor, each evidence row), discounted and
         // combined by the same pipeline that writes the claim's cache
@@ -360,7 +360,7 @@ pub async fn hypothesis_status(
         // `SessionGucMode::Transaction` a swallow here would abort the
         // transaction and make the later defaults fire silently.
         match epigraph_engine::edge_factor::preview_claim_belief_on_frame(
-            &mut read, &viewer, id, frame.id,
+            &mut read, &viewer, id, frame_id,
         )
         .await
         .map_err(|e| ApiError::InternalError {
@@ -624,12 +624,11 @@ async fn frame_id_by_name(
     viewer: &epigraph_db::Viewer,
     name: &str,
 ) -> Result<Uuid, ApiError> {
-    epigraph_db::FrameRepository::get_by_name(&mut *conn, viewer, name)
+    epigraph_db::FrameRepository::id_by_name(&mut *conn, viewer, name)
         .await
         .map_err(|e| ApiError::InternalError {
             message: format!("{name} frame not found: {e}"),
         })?
-        .map(|frame| frame.id)
         .ok_or_else(|| ApiError::InternalError {
             message: format!("{name} frame not found"),
         })
