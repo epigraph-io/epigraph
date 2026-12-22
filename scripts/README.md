@@ -97,9 +97,14 @@ an owner decision, not a mechanical one.
 python3 scripts/audit_claims_content_hash_agent.py            # report
 python3 scripts/audit_claims_content_hash_agent.py --json     # machine-readable
 
-# Adds the constraint; refuses (exit 1) unless zero rows violate it:
-python3 scripts/audit_claims_content_hash_agent.py --apply-constraint full
+# Adds the partial unique index; refuses (exit 1) unless zero rows violate it.
+# Not `full`: migrations/README.md, "Do not re-add the full constraint".
+python3 scripts/audit_claims_content_hash_agent.py --apply-constraint partial
 ```
+
+`--apply-constraint` needs the owner of `claims` on a login row-level security
+does not narrow, and refuses one that would count only a subset of the
+duplicates.
 
 This is the **S2 content-hash-keyed** gate referenced below — distinct from
 `fuzzy_dedup_claims.py`'s S3 semantic layer.

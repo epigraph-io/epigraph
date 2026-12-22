@@ -49,7 +49,10 @@ Usage:
     # migrations/README.md "Do not re-add the full constraint":
     python3 scripts/audit_claims_content_hash_agent.py --apply-constraint partial
 
-Read-only by default. `--apply-constraint` needs DDL rights on `claims`.
+Read-only by default. `--apply-constraint` needs DDL rights on `claims`, and a
+session that row-level security does not narrow: its safety check counts
+duplicates, and a login that sees a subset would count too few. It refuses such
+a session; the report alone only warns.
 """
 
 from __future__ import annotations
@@ -60,7 +63,11 @@ import sys
 
 import psycopg2
 
-from maintenance_dsn import maintenance_dsn
+from maintenance_dsn import (
+    maintenance_dsn,
+    require_maintenance_session,
+    warn_unless_maintenance_session,
+)
 
 
 CONSTRAINT = "uq_claims_content_hash_agent"
@@ -301,7 +308,10 @@ def apply_constraint(conn, shape: str, report: dict) -> int:
         )
         return 1
 
-    # CREATE INDEX CONCURRENTLY cannot run inside a transaction block.
+    # CREATE INDEX CONCURRENTLY cannot run inside a transaction block, and
+    # psycopg2 refuses to switch autocommit on while the report's reads still
+    # hold one open.
+    conn.rollback()
     conn.autocommit = True
     with conn.cursor() as cur:
         print(f"Applying: {ddl}")
@@ -331,6 +341,11 @@ def main() -> int:
 
     conn = psycopg2.connect(args.database_url)
     try:
+        if args.apply_constraint:
+            require_maintenance_session(conn)
+        else:
+            warn_unless_maintenance_session(conn)
+
         with conn.cursor() as cur:
             report = collect(cur)
 

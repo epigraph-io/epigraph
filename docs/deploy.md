@@ -1279,10 +1279,11 @@ A dry run of one of them is not refused, so a read-only login still works for
 it; it prints a WARNING that its counts cover only what that login reads. Not
 checked, so they can still see a subset without saying so: a read-only script,
 a script that writes only through the API (`classify_paper_document_type.py`,
-`fuzzy_dedup_claims.py`, `update_theme_workflow_steps.py`),
-`audit_claims_content_hash_agent.py --apply-constraint` (DDL, which needs the
-owner of `claims`), and `run_assessment_worker.py`, whose only write is to
-`assessment_queue`.
+`fuzzy_dedup_claims.py`, `update_theme_workflow_steps.py`), and
+`run_assessment_worker.py`, whose only write is to `assessment_queue`.
+`audit_claims_content_hash_agent.py --apply-constraint` is refused like a
+writing script, because it first counts the duplicates that block its index;
+its DDL also needs the owner of `claims`.
 
 The precedence carries a refusal that is not optional politeness. Giving
 `MAINTENANCE_DATABASE_URL` precedence means that an operator who points

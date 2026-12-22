@@ -179,6 +179,7 @@ _MIGRATE = ["--frame-ids", _UUID, "--perspective-id", _UUID, "--source-agent-id"
 # every mode writes).
 _WRITERS = [
     ("anchor_papers_to_themes.py", [], ["--dry-run"]),
+    ("audit_claims_content_hash_agent.py", ["--apply-constraint", "partial"], []),
     ("backfill_intra_source_evidence_discount.py", ["--execute"], []),
     ("backfill_locality_tag.py", ["--execute"], []),
     ("backfill_source_strength.py", ["--execute"], []),
