@@ -1163,6 +1163,78 @@ async fn recall_twin_answers_the_tools_invalid_params_as_a_400(pool: PgPool) {
     assert_eq!(bad_request_message(status, &body), err.message);
 }
 
+/// Backlog e54da21d: the routes take the tools' `space`. Naming the default is
+/// the answer without it; a space this process cannot embed into is the tool's
+/// own 400, on both routes, never an answer from the default space.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_twins_refuse_a_space_they_cannot_embed_into(pool: PgPool) {
+    let (router, server) = surfaces(&pool).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "recall-space").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "feldspar crystal habit").await;
+    sqlx::query(
+        "INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash) \
+         VALUES (gen_random_uuid(), 'local-8', 'local', 'test-model', 8, 'test-weights')",
+    )
+    .execute(&pool)
+    .await
+    .expect("register space");
+    let token = bearer(agent, &["claims:read"]);
+    let viewer = mcp_viewer(&server, agent).await;
+
+    for name in ["local-8", "no-such-space"] {
+        let params = json!({ "query": "feldspar crystal", "space": name });
+        let recall = tools::memory::recall(
+            &server,
+            &viewer,
+            serde_json::from_value(params.clone()).unwrap(),
+        )
+        .await
+        .expect_err("the tool refuses");
+        let context = tools::recall::recall_with_context(
+            &server,
+            &viewer,
+            serde_json::from_value(params.clone()).unwrap(),
+        )
+        .await
+        .expect_err("the tool refuses");
+        for (path, tool_error) in [
+            ("/api/v1/recall", recall),
+            ("/api/v1/recall/context", context),
+        ] {
+            let (status, body) = call(
+                &router,
+                Method::POST,
+                path,
+                Some(&token),
+                Some(params.clone()),
+            )
+            .await;
+            assert_eq!(
+                bad_request_message(status, &body),
+                tool_error.message,
+                "{path} {name}"
+            );
+        }
+    }
+
+    let mut answers = Vec::new();
+    for space in [None, Some("openai-3-small-1536")] {
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/api/v1/recall",
+            Some(&token),
+            Some(json!({ "query": "feldspar crystal", "min_truth": 0.0, "space": space })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("space").is_none(), "{body}");
+        answers.push(recall_hits("agent", "route", &body));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0][0].0, claim.to_string());
+}
+
 /// The route ranks its dense leg by a query vector only when the process's
 /// embedding provider owns `claims.embedding` (OpenAI), as the tool's
 /// OpenAI-only embedder does. `embedding_service_from_env` falls through to

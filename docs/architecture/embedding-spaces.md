@@ -1,8 +1,14 @@
 # Embedding spaces: a per-space vector store
 
-**Status:** Proposed design (backlog a5589fe9, 2026-12-05). Not implemented, and it binds no code
-until the operator signs it off. Nothing in this note matches the current schema; the "Today"
-section is the only part that does.
+**Status:** Option (a) is accepted and being built (design backlog a5589fe9). In place:
+
+- the registry and `claim_embeddings`, with their guards (migration 420, whose text is the
+  authority on the schema);
+- the readers' `space` parameter (backlog e54da21d; "What the readers accept today" below).
+
+Not in place: a local provider, writers of `claim_embeddings`, and the tables that would hold theme
+centroids, workflow goal vectors and evidence vectors per space. "Today" describes the columns,
+which every default read still uses.
 
 ## Why
 
@@ -156,6 +162,33 @@ Every reader of a vector takes a space, not a dimension:
 - `find_workflow` and the hierarchical workflow searches read the goal vectors of their space.
 - A space the viewer's policy does not allow is not searched, and recall says which space it
   searched.
+
+#### What the readers accept today
+
+`recall`, `recall_with_context`, `list_themes`, `get_theme` and `find_workflow` take an optional
+`space`, a registered name (`epigraph_service::spaces::resolve_space`).
+
+- **Omitted, or `openai-3-small-1536`:** the statements and the response are the ones that were
+  there before the parameter. The registry is not read.
+- **`openai-3-large-3072`, a retired space, an unknown name:** rejected.
+- **Any other space:** searched in `claim_embeddings`, with the query embedded by the provider this
+  process holds for that space (`EpiGraphMcpFull::with_space_embedder`). With none, the call is
+  rejected; it is never answered from the default. `epigraph-mcp-full` configures none yet, and
+  `POST /api/v1/recall` and `/recall/context` have only the default's provider, so both reject
+  every other space until a provider exists. The response echoes `space`, and so does the audit
+  row.
+
+What a space does not have is rejected or left out, not borrowed from the default:
+
+| Reader | In a space other than the default |
+|---|---|
+| `recall` | `route` other than `similarity` and `include_workflows` are rejected (theme centroids and goal vectors). Lexical matches and `diversity_radius` work; distances are the space's. |
+| `recall_with_context` | `diverse` and `centroid_dim` are rejected. |
+| `list_themes`, `get_theme` | Embed nothing, so need no provider. They add `space_member_count` and, per member, `in_space`; `centroid_dim` is null. |
+| `find_workflow` | A hierarchical workflow is ranked by its thesis claim's vector, a flat one by its claim's. No behavioral affinity, which is measured on default goal vectors. |
+
+The minimum similarity that counts as a match in `recall`'s coverage numbers was chosen on the
+default model and is not recalibrated per space.
 
 ### Choosing the space
 

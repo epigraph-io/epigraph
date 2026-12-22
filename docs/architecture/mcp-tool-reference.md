@@ -1250,6 +1250,10 @@ Use REST endpoint POST /api/v1/claims/:id/dedup for audit-trail provenance.
 
 ## recall_with_context
 
+**`space`.** The embedding space searched; see `embedding-spaces.md`, "What the
+readers accept today", which also covers `recall`, `list_themes`, `get_theme`
+and `find_workflow`. Omitting it changes nothing.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.

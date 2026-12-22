@@ -134,6 +134,14 @@
       "format": "date-time",
       "default": null
     },
+    "space": {
+      "description": "Embedding space the dense leg searches, by registered name. Omit for the default, openai-3-small-1536. Another space is searched only when this server has its embedding provider (rejected otherwise, never answered from the default), and it is echoed as `space`. route other than \"similarity\" and include_workflows=true read theme centroids and workflow goal vectors, which only the default space has, so they are rejected with another space.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
     "tags": {
       "description": "Restrict recall to claims carrying ALL these labels/tags (array containment). Default: no tag filter.",
       "type": "array",

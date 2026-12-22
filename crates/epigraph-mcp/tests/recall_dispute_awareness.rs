@@ -80,6 +80,7 @@ async fn seed_edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str
 
 fn params(query: &str, exclude_contested: bool) -> RecallParams {
     RecallParams {
+        space: None,
         query: query.to_string(),
         min_truth: Some(0.0),
         limit: Some(10),

@@ -181,6 +181,14 @@
       ],
       "format": "date-time",
       "default": null
+    },
+    "space": {
+      "description": "Embedding space to search, by registered name. Omit for the default,\n`openai-3-small-1536`. Another space is searched only when this server\nhas its embedding provider (rejected otherwise, never answered from the\ndefault); it is echoed as `space`, and `centroid_dim_used` is its\ndimension. Rejected with `diverse=true`, which reads theme centroids\nonly the default space has, and with `centroid_dim`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
     }
   },
   "required": [

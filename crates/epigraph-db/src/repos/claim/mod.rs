@@ -3,6 +3,7 @@
 use crate::errors::DbError;
 use crate::repos::claim_role::is_compound_sql;
 use crate::repos::edge_signature::EdgeSigningKey;
+use crate::repos::embedding_space::{StoredSpace, VectorSource};
 use crate::repos::vector_scan::{
     begin_exact_vector_scan, begin_iterative_hnsw, exact_retry_or_first_pass,
 };
@@ -4747,6 +4748,65 @@ impl ClaimRepository {
                 });
             }
         };
+        Self::search_by_embedding_from(
+            conn,
+            viewer,
+            VectorSource::Column(column),
+            query_embedding_pgvector,
+            limit,
+            paper_doi_filter,
+            since,
+            scope,
+        )
+        .await
+    }
+
+    /// [`Self::search_by_embedding_since_conn`] over `space`'s vectors. The
+    /// query vector must be from the same space.
+    ///
+    /// # Errors
+    /// As [`Self::search_by_embedding_since`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_by_embedding_in_space_since_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        space: &StoredSpace,
+        query_embedding_pgvector: &str,
+        limit: i64,
+        paper_doi_filter: Option<&str>,
+        since: Option<DateTime<Utc>>,
+        scope: EmbeddingSeedScope,
+    ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
+        Self::search_by_embedding_from(
+            conn,
+            viewer,
+            VectorSource::Space(space),
+            query_embedding_pgvector,
+            limit,
+            paper_doi_filter,
+            since,
+            scope,
+        )
+        .await
+    }
+
+    /// The one flat kNN statement behind both, reading `source`.
+    #[allow(clippy::too_many_arguments)]
+    async fn search_by_embedding_from(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        source: VectorSource<'_>,
+        query_embedding_pgvector: &str,
+        limit: i64,
+        paper_doi_filter: Option<&str>,
+        since: Option<DateTime<Utc>>,
+        scope: EmbeddingSeedScope,
+    ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
+        let (from, vector, present) = (
+            source.relation_sql(),
+            source.vector_sql(),
+            source.present_sql(),
+        );
 
         // Two query shapes — paper-filter vs no-filter — to keep both
         // index-friendly. In the `Paragraphs` scope the shared WHERE
@@ -4776,9 +4836,9 @@ impl ClaimRepository {
             format!(
                 r#"
                 SELECT c.id AS claim_id,
-                       1 - (c.{column} <=> $1::vector) AS similarity
-                FROM claims c
-                WHERE {level_clause} c.{column} IS NOT NULL
+                       1 - ({vector} <=> $1::vector) AS similarity
+                FROM {from}
+                WHERE {level_clause} {present}
                   AND c.is_current
                   AND ($3::timestamptz IS NULL OR c.created_at >= $3::timestamptz)
                   AND EXISTS (
@@ -4789,7 +4849,7 @@ impl ClaimRepository {
                         AND {doi_matches}
                   )
                   /* {{VISIBILITY:c}} */
-                ORDER BY c.{column} <=> $1::vector
+                ORDER BY {vector} <=> $1::vector
                 LIMIT $2
                 "#
             )
@@ -4797,13 +4857,13 @@ impl ClaimRepository {
             format!(
                 r#"
                 SELECT c.id AS claim_id,
-                       1 - (c.{column} <=> $1::vector) AS similarity
-                FROM claims c
-                WHERE {level_clause} c.{column} IS NOT NULL
+                       1 - ({vector} <=> $1::vector) AS similarity
+                FROM {from}
+                WHERE {level_clause} {present}
                   AND c.is_current
                   AND ($3::timestamptz IS NULL OR c.created_at >= $3::timestamptz)
                   /* {{VISIBILITY:c}} */
-                ORDER BY c.{column} <=> $1::vector
+                ORDER BY {vector} <=> $1::vector
                 LIMIT $2
                 "#
             )
@@ -4844,7 +4904,8 @@ impl ClaimRepository {
         let rows = fetched?;
         // See "Exact retry" above. The 3072d column has no ANN index, so its
         // first pass was already exact.
-        if column == "embedding" && (rows.len() as i64) < limit {
+        if !matches!(source, VectorSource::Column("embedding_3072")) && (rows.len() as i64) < limit
+        {
             let mut tx = begin_exact_vector_scan(&mut *conn).await?;
             let retried = build!().fetch_all(&mut *tx).await;
             tx.rollback().await?;
@@ -4928,6 +4989,33 @@ impl ClaimRepository {
         tags: Option<&[String]>,
         agent_id: Option<Uuid>,
     ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
+        Self::search_by_embedding_scoped_in_space(
+            conn,
+            viewer,
+            None,
+            query_embedding_pgvector,
+            limit,
+            tags,
+            agent_id,
+        )
+        .await
+    }
+
+    /// [`Self::search_by_embedding_scoped`] over `space`'s vectors (`None`,
+    /// the default space, runs that function's statement unchanged). The query
+    /// vector must be from the same space.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub async fn search_by_embedding_scoped_in_space(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        space: Option<&StoredSpace>,
+        query_embedding_pgvector: &str,
+        limit: i64,
+        tags: Option<&[String]>,
+        agent_id: Option<Uuid>,
+    ) -> Result<Vec<ClaimEmbeddingHit>, DbError> {
         // Empty tag slice scopes to nothing meaningful (`@> '{}'` is all rows);
         // collapse it to None so the IS NULL branch short-circuits.
         let tags_owned: Option<Vec<String>> = match tags {
@@ -4935,19 +5023,27 @@ impl ClaimRepository {
             _ => None,
         };
 
+        let source = VectorSource::of(space);
+        let (from, vector, present) = (
+            source.relation_sql(),
+            source.vector_sql(),
+            source.present_sql(),
+        );
         let sql = viewer.splice(
-            r#"
+            &format!(
+                r#"
             SELECT c.id AS claim_id,
-                   1 - (c.embedding <=> $1::vector) AS similarity
-            FROM claims c
-            WHERE c.embedding IS NOT NULL
+                   1 - ({vector} <=> $1::vector) AS similarity
+            FROM {from}
+            WHERE {present}
               AND c.is_current
               AND ($3::text[] IS NULL OR c.labels @> $3::text[])
               AND ($4::uuid IS NULL OR c.agent_id = $4::uuid)
-              /* {VISIBILITY:c} */
-            ORDER BY c.embedding <=> $1::vector
+              /* {{VISIBILITY:c}} */
+            ORDER BY {vector} <=> $1::vector
             LIMIT $2
-            "#,
+            "#
+            ),
             5,
         );
         // A macro, not a closure: a closure returning a query that borrows its
@@ -8628,6 +8724,45 @@ impl ClaimRepository {
                 });
             }
         };
+        Self::pairwise_cosine_distance_from(
+            executor,
+            viewer,
+            claim_ids,
+            max_distance,
+            VectorSource::Column(column),
+        )
+        .await
+    }
+
+    /// [`Self::pairwise_cosine_distance_at_dim`] over `space`'s vectors.
+    ///
+    /// # Errors
+    /// As [`Self::pairwise_cosine_distance_at_dim`], minus the `dim` check.
+    pub async fn pairwise_cosine_distance_in_space<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_ids: &[Uuid],
+        max_distance: f64,
+        space: &StoredSpace,
+    ) -> Result<Vec<ClaimPairDistance>, DbError> {
+        Self::pairwise_cosine_distance_from(
+            executor,
+            viewer,
+            claim_ids,
+            max_distance,
+            VectorSource::Space(space),
+        )
+        .await
+    }
+
+    /// The one pairwise statement behind both, reading `source`.
+    async fn pairwise_cosine_distance_from<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_ids: &[Uuid],
+        max_distance: f64,
+        source: VectorSource<'_>,
+    ) -> Result<Vec<ClaimPairDistance>, DbError> {
         if claim_ids.len() < 2 {
             return Ok(vec![]);
         }
@@ -8644,6 +8779,22 @@ impl ClaimRepository {
             });
         }
 
+        // Each side's vector, whether it has one, and the join that brings a
+        // space's row into scope (none for a column).
+        let side = |n: u8| match source {
+            VectorSource::Column(column) => (
+                String::new(),
+                format!("c{n}.{column}"),
+                format!("c{n}.{column} IS NOT NULL"),
+            ),
+            VectorSource::Space(space) => (
+                format!(" JOIN claim_embeddings v{n} ON v{n}.claim_id = c{n}.id"),
+                space.vector_sql(&format!("v{n}")),
+                space.rows_sql(&format!("v{n}")),
+            ),
+        };
+        let ((join1, vector1, present1), (join2, vector2, present2)) = (side(1), side(2));
+
         // `{{VISIBILITY:…}}` is doubled because this is now a `format!`
         // template; see `search_by_embedding_since` for the same doubling and
         // why `visibility_lint.rs` normalises it before matching. Both aliases
@@ -8656,16 +8807,16 @@ impl ClaimRepository {
             SELECT
                 c1.id AS claim_a,
                 c2.id AS claim_b,
-                (c1.{column} <=> c2.{column})::float8 AS distance
+                ({vector1} <=> {vector2})::float8 AS distance
             FROM claims c1
-            JOIN claims c2 ON c1.id < c2.id
+            JOIN claims c2 ON c1.id < c2.id{join1}{join2}
             WHERE c1.id = ANY($1)
               AND c2.id = ANY($1)
-              AND c1.{column} IS NOT NULL
-              AND c2.{column} IS NOT NULL
-              AND (c1.{column} <=> c2.{column}) < $2
+              AND {present1}
+              AND {present2}
+              AND ({vector1} <=> {vector2}) < $2
               /* {{VISIBILITY:c1}} */ /* {{VISIBILITY:c2}} */
-            ORDER BY (c1.{column} <=> c2.{column})
+            ORDER BY ({vector1} <=> {vector2})
             "#
             ),
             3,

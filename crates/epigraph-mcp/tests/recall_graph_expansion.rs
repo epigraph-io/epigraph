@@ -165,6 +165,7 @@ mod fixture {
 ///     (depth=2) test needs.
 fn base_params(depth: Option<u32>, limit: u32) -> RecallWithContextParams {
     RecallWithContextParams {
+        space: None,
         query: "ignored — pgvec is passed directly".to_string(),
         limit: Some(limit),
         min_truth: Some(0.0),

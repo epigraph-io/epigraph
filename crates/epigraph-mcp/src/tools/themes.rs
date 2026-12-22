@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::errors::{internal_error, invalid_params, McpError};
 use crate::server::EpiGraphMcpFull;
 
-use epigraph_db::{ClaimThemeRepository, ThemeSummaryRow};
+use crate::tools::memory::resolve_space;
+use epigraph_db::{ClaimThemeRepository, EmbeddingSpaceRepository, ThemeSummaryRow};
 
 // ─────────────────────────────────────────────────────────────────────────
 // READ SIDE — `list_themes` / `get_theme`
@@ -67,6 +68,20 @@ pub struct ThemeSummaryOut {
     pub centroid_dim: Option<i32>,
     pub created_at: String,
     pub updated_at: String,
+    /// How many of the `member_count` members have a vector in the requested
+    /// space. Present exactly when `space` names one other than the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_member_count: Option<i64>,
+}
+
+impl ThemeSummaryOut {
+    /// Restate the summary for `space`. `centroid_dim` becomes null: both
+    /// stored centroids are means of the column spaces' vectors, so the theme
+    /// has none here.
+    fn in_space(&mut self, space_member_count: i64) {
+        self.centroid_dim = None;
+        self.space_member_count = Some(space_member_count);
+    }
 }
 
 impl From<ThemeSummaryRow> for ThemeSummaryOut {
@@ -79,6 +94,7 @@ impl From<ThemeSummaryRow> for ThemeSummaryOut {
             centroid_dim: r.centroid_dim,
             created_at: r.created_at.to_rfc3339(),
             updated_at: r.updated_at.to_rfc3339(),
+            space_member_count: None,
         }
     }
 }
@@ -114,6 +130,13 @@ pub struct ListThemesParams {
     /// page; compare `returned` against `total` to know when to stop.
     #[serde(default)]
     pub offset: Option<u32>,
+    /// Embedding space to report on, by registered name. Omit for the default,
+    /// `openai-3-small-1536`. For another space each theme gains
+    /// `space_member_count` (its members you can read that have a vector
+    /// there), `centroid_dim` is null and `space` is echoed. Themes and their
+    /// members do not depend on the space.
+    #[serde(default)]
+    pub space: Option<String>,
 }
 
 /// `list_themes` — paged, read-only inventory of the theme layer.
@@ -128,6 +151,8 @@ pub async fn list_themes(
         .clamp(1, THEME_PAGE_MAX);
     let offset = params.offset.unwrap_or(0);
     let prefix = params.label_prefix.as_deref();
+
+    let space = resolve_space(server, viewer, params.space.as_deref()).await?;
 
     let mut read = server.read_as(viewer, "list_themes").await?;
     let rows = ClaimThemeRepository::list_summaries(
@@ -146,11 +171,32 @@ pub async fn list_themes(
     let total = ClaimThemeRepository::count_summaries(&mut *read, viewer, prefix)
         .await
         .map_err(internal_error)?;
+    let in_space = match &space {
+        None => None,
+        Some(space) => {
+            let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();
+            Some(
+                EmbeddingSpaceRepository::theme_member_counts(&mut *read, viewer, space, &ids)
+                    .await
+                    .map_err(internal_error)?,
+            )
+        }
+    };
     read.commit().await.map_err(internal_error)?;
 
-    let themes: Vec<ThemeSummaryOut> = rows.into_iter().map(Into::into).collect();
+    let themes: Vec<ThemeSummaryOut> = rows
+        .into_iter()
+        .map(|row| {
+            let id = row.id;
+            let mut theme = ThemeSummaryOut::from(row);
+            if let Some(counts) = &in_space {
+                theme.in_space(counts.get(&id).copied().unwrap_or(0));
+            }
+            theme
+        })
+        .collect();
     let returned = themes.len() as i64;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "themes": themes,
         // `total` applies the SAME label_prefix predicate as the page, so
         // `offset + returned < total` is an exact "there is more" signal
@@ -161,6 +207,9 @@ pub async fn list_themes(
         "offset": offset,
         "has_more": i64::from(offset) + returned < total,
     });
+    if let Some(space) = &space {
+        body["space"] = space.name().into();
+    }
 
     Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&body).map_err(internal_error)?,
@@ -187,6 +236,11 @@ pub struct GetThemeParams {
     /// yields each member exactly once.
     #[serde(default)]
     pub members_offset: Option<u32>,
+    /// Embedding space to report on, by registered name, as in `list_themes`.
+    /// For a space other than the default each member also carries `in_space`:
+    /// whether it has a vector there.
+    #[serde(default)]
+    pub space: Option<String>,
 }
 
 /// `get_theme` — one theme's summary plus a page of its member claim IDs.
@@ -199,6 +253,7 @@ pub async fn get_theme(
     viewer: &epigraph_db::visibility::Viewer,
     params: GetThemeParams,
 ) -> Result<CallToolResult, McpError> {
+    let space = resolve_space(server, viewer, params.space.as_deref()).await?;
     let mut read = server.read_as(viewer, "get_theme").await?;
     let resolved = resolve_theme_selector(
         &mut read,
@@ -218,7 +273,7 @@ pub async fn get_theme(
     // Re-read the full summary: `resolve_theme_selector` keeps only the three
     // fields the recall path needs, and duplicating the projection there would
     // let the two diverge.
-    let summary: ThemeSummaryOut =
+    let mut summary: ThemeSummaryOut =
         ClaimThemeRepository::get_summary(&mut *read, viewer, resolved.id)
             .await
             .map_err(internal_error)?
@@ -239,20 +294,45 @@ pub async fn get_theme(
         .map_err(internal_error)?
     };
 
+    let with_vector = match &space {
+        None => None,
+        Some(space) => {
+            let counts = EmbeddingSpaceRepository::theme_member_counts(
+                &mut *read,
+                viewer,
+                space,
+                &[resolved.id],
+            )
+            .await
+            .map_err(internal_error)?;
+            summary.in_space(counts.get(&resolved.id).copied().unwrap_or(0));
+            let ids: Vec<uuid::Uuid> = members.iter().map(|m| m.claim_id).collect();
+            Some(
+                EmbeddingSpaceRepository::claims_with_vector(&mut *read, viewer, space, &ids)
+                    .await
+                    .map_err(internal_error)?,
+            )
+        }
+    };
+
     let members_json: Vec<serde_json::Value> = members
         .iter()
         .map(|m| {
-            serde_json::json!({
+            let mut member = serde_json::json!({
                 "claim_id": m.claim_id.to_string(),
                 "truth_value": m.truth_value,
                 "created_at": m.created_at.to_rfc3339(),
-            })
+            });
+            if let Some(with_vector) = &with_vector {
+                member["in_space"] = with_vector.contains(&m.claim_id).into();
+            }
+            member
         })
         .collect();
 
     let members_total = summary.member_count;
     let members_returned = members_json.len() as i64;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "theme": summary,
         "members": members_json,
         // `members_total` is the same live count reported as `member_count`,
@@ -264,6 +344,9 @@ pub async fn get_theme(
         "members_offset": members_offset,
         "members_has_more": i64::from(members_offset) + members_returned < members_total,
     });
+    if let Some(space) = &space {
+        body["space"] = space.name().into();
+    }
 
     Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&body).map_err(internal_error)?,

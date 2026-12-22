@@ -250,6 +250,7 @@ fn rwc_params(
     perspective_id: Option<Uuid>,
 ) -> RecallWithContextParams {
     RecallWithContextParams {
+        space: None,
         query: query.to_string(),
         limit: Some(10),
         min_truth: Some(0.0),
@@ -672,6 +673,7 @@ async fn plain_recall_lens_attaches_diverging_belief(pool: PgPool) {
             &server,
             &viewer,
             RecallParams {
+                space: None,
                 query: "lens".to_string(),
                 min_truth: Some(0.0),
                 limit: Some(20),
@@ -814,6 +816,7 @@ async fn plain_recall_lens_degrades_one_bad_claim_without_failing_page(pool: PgP
         &server,
         &viewer,
         RecallParams {
+            space: None,
             query: "lens".to_string(),
             min_truth: Some(0.0),
             limit: Some(20),

@@ -22,6 +22,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use epigraph_db::StoredSpace;
+
 use crate::errors::ServiceError;
 use crate::recall::{write_recall_audit, RecallAuditNotWritten, RecallHost};
 
@@ -295,6 +297,24 @@ pub struct RecallWithContextParams {
     /// unchanged.
     #[serde(default)]
     pub group_by_parent: bool,
+    /// Embedding space to search, by registered name. Omit for the default,
+    /// `openai-3-small-1536`. Another space is searched only when this server
+    /// has its embedding provider (rejected otherwise, never answered from the
+    /// default); it is echoed as `space`, and `centroid_dim_used` is its
+    /// dimension. Rejected with `diverse=true`, which reads theme centroids
+    /// only the default space has, and with `centroid_dim`.
+    #[serde(default)]
+    pub space: Option<String>,
+}
+
+/// The audit row's `params`, with the searched space when it is not the
+/// default: it changes which claims came back. A row without the key searched
+/// the default, as every row before the parameter existed did.
+fn audit_params(space: Option<&StoredSpace>, mut params: serde_json::Value) -> serde_json::Value {
+    if let Some(space) = space {
+        params["space"] = space.name().into();
+    }
+    params
 }
 
 /// Spawn the fire-and-forget recall audit write (backlog 8cbffa0e).
@@ -374,6 +394,10 @@ pub struct RecallWithContextResponse {
     pub epistemic_partition: Option<crate::recall::EpistemicPartition<RecallHit>>,
     pub corpus_scope: CorpusScope,
     pub centroid_dim_used: u32,
+    /// The embedding space searched. Present exactly when it is not the
+    /// default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
     /// How many retrieved candidates the `min_truth` belief floor dropped
     /// (backlog 75920ad6), counted over every candidate this request
     /// retrieved, not only the returned page (backlog d830c073): the floor
@@ -776,6 +800,32 @@ pub fn reject_diverse_with_paper_doi_filter(
     Ok(())
 }
 
+/// Refuse what a space other than the default cannot serve: `diverse`, whose
+/// theme centroids exist only in the default space, and `centroid_dim`, which
+/// chooses between the default space's columns.
+///
+/// # Errors
+/// [`ServiceError::InvalidParams`] naming the refused option, or when `space`
+/// is not the space `params` names.
+pub fn reject_space_combinations(
+    params: &RecallWithContextParams,
+    space: Option<&StoredSpace>,
+) -> Result<(), ServiceError> {
+    crate::spaces::require_named_space(params.space.as_deref(), space)?;
+    crate::spaces::refuse_default_space_only(
+        space,
+        params.diverse.unwrap_or(false),
+        "diverse=true",
+        "theme centroids",
+    )?;
+    crate::spaces::refuse_default_space_only(
+        space,
+        params.centroid_dim.is_some(),
+        "centroid_dim",
+        "the columns it selects between",
+    )
+}
+
 /// The `centroid_dim` a recall reads: online recall reads only
 /// `claims.embedding` (1536-d), the column every write path fills (backlog
 /// c54590e7). `embedding_3072` has one writer, the offline `epigraph-cli
@@ -808,8 +858,9 @@ pub fn resolve_centroid_dim(params: &RecallWithContextParams) -> Result<u32, Ser
 /// the bounded post-pass never round-trips the repo per claim for existence),
 /// then [`recall_with_context_core`].
 ///
-/// `centroid_dim` is [`resolve_centroid_dim`]'s answer; `pgvec` the query's
-/// pgvector literal.
+/// `centroid_dim` is [`resolve_centroid_dim`]'s answer, `space`
+/// [`crate::spaces::resolve_space`]'s, and `pgvec` the query embedded in that
+/// space, as a pgvector literal.
 ///
 /// # Errors
 /// [`ServiceError::InvalidParams`] for a rejected parameter or lens; whatever
@@ -820,6 +871,7 @@ pub async fn recall_with_context_post_embed(
     viewer: &epigraph_db::visibility::Viewer,
     params: &RecallWithContextParams,
     centroid_dim: u32,
+    space: Option<&StoredSpace>,
     pgvec: &str,
 ) -> Result<RecallWithContextResponse, ServiceError> {
     let limit = params.limit.unwrap_or(10).clamp(1, 50);
@@ -842,6 +894,7 @@ pub async fn recall_with_context_post_embed(
         viewer,
         params,
         centroid_dim,
+        space,
         pgvec,
         limit,
         min_truth,
@@ -872,6 +925,7 @@ pub async fn recall_with_context_core(
     viewer: &epigraph_db::visibility::Viewer,
     params: &RecallWithContextParams,
     centroid_dim: u32,
+    space: Option<&StoredSpace>,
     pgvec: &str,
     limit: u32,
     min_truth: f64,
@@ -894,6 +948,10 @@ pub async fn recall_with_context_core(
         .map_err(invalid_params)?;
     // Same placement, for the same reason.
     reject_diverse_with_paper_doi_filter(params)?;
+    reject_space_combinations(params, space)?;
+    // The dimension of the vectors actually searched, which is what the
+    // response and the audit row report.
+    let centroid_dim = space.map_or(centroid_dim, StoredSpace::dimension);
 
     // Every read of the pipeline on ONE connection stamped with the caller's
     // viewer: on the plain pool row security admits public rows only, so a
@@ -1003,18 +1061,35 @@ pub async fn recall_with_context_core(
         }
     } else {
         // Flat whole-corpus kNN (every embedded claim the viewer can see, at
-        // any level; optional paper_doi pre-filter).
-        epigraph_db::ClaimRepository::search_by_embedding_since_conn(
-            &mut read,
-            viewer,
-            pgvec,
-            centroid_dim,
-            flat_limit,
-            params.paper_doi_filter.as_deref(),
-            params.since,
-            epigraph_db::EmbeddingSeedScope::AllClaims,
-        )
-        .await
+        // any level; optional paper_doi pre-filter), in the space asked for.
+        match space {
+            None => {
+                epigraph_db::ClaimRepository::search_by_embedding_since_conn(
+                    &mut read,
+                    viewer,
+                    pgvec,
+                    centroid_dim,
+                    flat_limit,
+                    params.paper_doi_filter.as_deref(),
+                    params.since,
+                    epigraph_db::EmbeddingSeedScope::AllClaims,
+                )
+                .await
+            }
+            Some(space) => {
+                epigraph_db::ClaimRepository::search_by_embedding_in_space_since_conn(
+                    &mut read,
+                    viewer,
+                    space,
+                    pgvec,
+                    flat_limit,
+                    params.paper_doi_filter.as_deref(),
+                    params.since,
+                    epigraph_db::EmbeddingSeedScope::AllClaims,
+                )
+                .await
+            }
+        }
         .map_err(|e| recall_fault("the kNN search failed", e))?
     };
 
@@ -1034,12 +1109,15 @@ pub async fn recall_with_context_core(
             // returned nothing at that time" is exactly the claim an audit
             // has to be able to settle, and it is unsettleable without the
             // window that produced it.
-            serde_json::json!({
-                "limit": limit,
-                "min_truth": min_truth,
-                "empty": true,
-                "since": params.since,
-            }),
+            audit_params(
+                space,
+                serde_json::json!({
+                    "limit": limit,
+                    "min_truth": min_truth,
+                    "empty": true,
+                    "since": params.since,
+                }),
+            ),
             vec![],
         );
         // The empty page honours `epistemic_partition` too: a caller that
@@ -1053,6 +1131,7 @@ pub async fn recall_with_context_core(
             epistemic_partition,
             corpus_scope,
             centroid_dim_used: centroid_dim,
+            space: space.map(|s| s.name().to_string()),
             // No candidates: the floor had nothing to drop. This is the
             // "nothing relevant" answer, not "insufficient confidence".
             below_confidence_floor: 0,
@@ -1538,19 +1617,29 @@ pub async fn recall_with_context_core(
     //
     // `centroid_dim` is the space the retrieval used, passed through rather
     // than restated, so the distance is always measured in the vector space
-    // the page was ranked in. Since backlog c54590e7 it is always 1536: the
-    // 3072-d column is offline-only and stage 1 refuses it.
+    // the page was ranked in: the 1536-d column (the 3072-d one is
+    // offline-only and stage 1 refuses it), or the space the caller named.
     if let Some(radius) = diversity_radius {
         let ids: Vec<Uuid> = results.iter().map(|h| h.paragraph_id).collect();
-        match epigraph_db::ClaimRepository::pairwise_cosine_distance_at_dim(
-            &mut *read,
-            viewer,
-            &ids,
-            radius,
-            centroid_dim,
-        )
-        .await
-        {
+        let pairs = match space {
+            None => {
+                epigraph_db::ClaimRepository::pairwise_cosine_distance_at_dim(
+                    &mut *read,
+                    viewer,
+                    &ids,
+                    radius,
+                    centroid_dim,
+                )
+                .await
+            }
+            Some(space) => {
+                epigraph_db::ClaimRepository::pairwise_cosine_distance_in_space(
+                    &mut *read, viewer, &ids, radius, space,
+                )
+                .await
+            }
+        };
+        match pairs {
             Ok(pairs) => {
                 // The repo applied the `< radius` cut in SQL, so every returned
                 // pair IS a too-similar pair. A pair that is ABSENT is kept —
@@ -1623,24 +1712,27 @@ pub async fn recall_with_context_core(
             viewer.principal(),
             &params.query,
             pgvec,
-            serde_json::json!({
-                "limit": limit,
-                "min_truth": min_truth,
-                "centroid_dim": centroid_dim,
-                "diverse": params.diverse,
-                "rerank": params.rerank,
-                "graph_expansion_depth": params.graph_expansion_depth,
-                "exclude_contested": params.exclude_contested,
-                // See the empty-path literal above: the window is part of the
-                // question, so it has to survive into the audit row.
-                "since": params.since,
-                // Same argument: the radius changes WHICH paragraphs came back, so
-                // a retrieval whose diversity cut cannot be reconstructed from its
-                // audit row is an unauditable retrieval. `epistemic_partition` and
-                // `group_by_parent` are deliberately absent — they regroup the
-                // response without changing the set.
-                "diversity_radius": params.diversity_radius,
-            }),
+            audit_params(
+                space,
+                serde_json::json!({
+                    "limit": limit,
+                    "min_truth": min_truth,
+                    "centroid_dim": centroid_dim,
+                    "diverse": params.diverse,
+                    "rerank": params.rerank,
+                    "graph_expansion_depth": params.graph_expansion_depth,
+                    "exclude_contested": params.exclude_contested,
+                    // See the empty-path literal above: the window is part of the
+                    // question, so it has to survive into the audit row.
+                    "since": params.since,
+                    // Same argument: the radius changes WHICH paragraphs came back, so
+                    // a retrieval whose diversity cut cannot be reconstructed from its
+                    // audit row is an unauditable retrieval. `epistemic_partition` and
+                    // `group_by_parent` are deliberately absent — they regroup the
+                    // response without changing the set.
+                    "diversity_radius": params.diversity_radius,
+                }),
+            ),
             results.iter().map(|h| h.paragraph_id).collect(),
         );
         Some(event_id)
@@ -1666,6 +1758,7 @@ pub async fn recall_with_context_core(
         epistemic_partition,
         corpus_scope,
         centroid_dim_used: centroid_dim,
+        space: space.map(|s| s.name().to_string()),
         below_confidence_floor,
         insufficient_confidence,
         recall_event_id: event_id.map(|id| id.to_string()),

@@ -109,6 +109,7 @@ async fn seed_claim(pool: &PgPool, agent: Uuid, content: &str, pgvec: Option<&st
 
 fn params(query: &str, diversity_radius: Option<f64>, include_workflows: bool) -> RecallParams {
     RecallParams {
+        space: None,
         query: query.to_string(),
         min_truth: Some(0.0),
         limit: Some(10),
@@ -430,6 +431,7 @@ async fn seed_paragraph_3072_at_truth(
 
 fn ctx_params(diversity_radius: Option<f64>) -> RecallWithContextParams {
     RecallWithContextParams {
+        space: None,
         query: "diversity probe".to_string(),
         limit: Some(10),
         min_truth: Some(0.0),

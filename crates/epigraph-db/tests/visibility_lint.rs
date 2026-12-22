@@ -1328,6 +1328,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "vector_scan.rs",
+        "begin_bounded_scan",
+        "NO ROW READ. A crate-private helper that opens a savepoint and sets a capped \
+         `statement_timeout` for the viewer-spliced distance scan its caller runs next (backlog \
+         e54da21d). Its one read is `pg_settings`, for the caller's own timeout; it reads and \
+         writes no table, so there is nothing to filter.",
+    ),
+    (
+        "vector_scan.rs",
         "begin_exact_vector_scan",
         "NO ROW READ. A crate-private helper that opens a savepoint and sets transaction-local \
          planner knobs (`enable_indexscan` off; seqscan, bitmapscan, sort on) and a capped \
@@ -4086,6 +4094,13 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// [`CONN_WITHOUT_VIEWER`] are, so each entry is a visible diff naming the
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
+    (
+        "embedding_space.rs",
+        "list",
+        "READ of `embedding_spaces`, the deployment's registry of embedding spaces (migration 420): \
+         a name, a dimension and whether it is retired. It has no tenancy columns and no row \
+         security, and says nothing about any claim or group.",
+    ),
     // Backlog 57943a39: a verifier holding key BYTES asks whether they are a
     // signature verifier.
     (
@@ -6296,7 +6311,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "migrate_superseded_edges_to_head_conn",
         &["migrate_superseded_edges", "require_privileged_session"],
     ),
-    // session: as `search_by_embedding_scoped` (below): the novelty gate's kNN (backlog
+    // session: as `search_by_embedding_scoped_in_space` (below): the novelty gate's kNN (backlog
     // b00aa40e).
     (
         "claim.rs",
@@ -6314,7 +6329,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // not see through it): the iterative scan, then the exact retry of a short dense leg.
     (
         "claim.rs",
-        "search_by_embedding_scoped",
+        "search_by_embedding_scoped_in_space",
         &[
             "?.fetch_all",
             "?.fetch_all",
@@ -6322,10 +6337,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
-    // session: as `search_by_embedding_scoped`.
+    // session: as `search_by_embedding_scoped_in_space`.
     (
         "claim.rs",
-        "search_by_embedding_since_conn",
+        "search_by_embedding_from",
         &[
             "?.fetch_all",
             "?.fetch_all",
@@ -6333,10 +6348,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
-    // session: as `search_by_embedding_scoped`.
+    // session: as `search_by_embedding_scoped_in_space`.
     (
         "claim.rs",
-        "search_hybrid_page_conn",
+        "search_hybrid_page_in_space_conn",
         &[
             "?.fetch_all",
             "?.fetch_all",
@@ -6344,7 +6359,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
-    // session: as `search_by_embedding_scoped`, plus a third `build!()` run of the same spliced
+    // session: as `search_by_embedding_scoped_in_space`, plus a third `build!()` run of the same spliced
     // `sql` on the caller's connection for the unranked path (`semantic_search_flat` delegates
     // here).
     (
@@ -6466,7 +6481,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_scalar(INSERT).fetch_one",
         ],
     ),
-    // session: as `claim.rs::search_by_embedding_scoped`: the evidence kNN behind
+    // session: as `claim.rs::search_by_embedding_scoped_in_space`: the evidence kNN behind
     // `GET /api/v1/search/evidence` (backlogs b00aa40e, 28b79b1e).
     (
         "evidence.rs",
@@ -6478,7 +6493,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_iterative_hnsw",
         ],
     ),
-    // session: as `claim.rs::search_by_embedding_scoped`: the figure-evidence kNN behind the
+    // session: as `claim.rs::search_by_embedding_scoped_in_space`: the figure-evidence kNN behind the
     // image query route (backlog c5f3bf83). The two `?.fetch_all` are `build!()` runs of the
     // viewer-spliced `sql` (`{VISIBILITY:c}` and `{VISIBILITY:e}`, `viewer.group_bind()` bound
     // inside the macro); the scan helpers are named by path here, hence the `vector_scan::` prefix.
@@ -6620,7 +6635,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Self::max_generation_by_canonical",
         ],
     ),
-    // session: as `claim.rs::search_by_embedding_scoped`, on the IVFFlat goal index:
+    // session: as `claim.rs::search_by_embedding_scoped_in_space`, on the IVFFlat goal index:
     // `begin_iterative_ivfflat` / `begin_exact_vector_scan` open the transaction and set the
     // vector scan; the two `?.fetch_all` are `build!()` runs of the viewer-spliced `sql`
     // (backlog b00aa40e).
@@ -6645,6 +6660,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_exact_vector_scan",
             "begin_iterative_ivfflat",
         ],
+    ),
+    // session: `begin_bounded_scan` opens the transaction and sets its timeout; the one read
+    // after it is the viewer-spliced `sql`.
+    (
+        "workflow.rs",
+        "search_hierarchical_by_thesis_in_space",
+        &["begin_bounded_scan"],
     ),
 ];
 

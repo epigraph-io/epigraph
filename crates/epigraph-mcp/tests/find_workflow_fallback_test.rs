@@ -51,6 +51,7 @@ async fn find_workflow_falls_back_to_text_search_when_semantic_empty(pool: PgPoo
     // (no evidence embeddings seeded) so the fallback must surface this row.
     let server = build_test_server(pool.clone());
     let params = epigraph_mcp::types::FindWorkflowParams {
+        space: None,
         portability: None,
         goal: unique_phrase.clone(),
         limit: Some(5),

@@ -1069,6 +1069,12 @@ pub struct FindWorkflowParams {
     )]
     #[serde(default)]
     pub portability: Option<String>,
+
+    #[schemars(
+        description = "Embedding space the goal is searched in, by registered name. Omit for the default, openai-3-small-1536. Another space is searched only when this server has its embedding provider (rejected otherwise, never answered from the default); each result then echoes it as `space`, a hierarchical workflow is ranked by its thesis claim's vector there, and no behavioral_affinity is reported."
+    )]
+    #[serde(default)]
+    pub space: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2872,6 +2878,10 @@ pub struct FindWorkflowResult {
     /// `"host:<name>"`, null when unmarked (host-bound). A flat workflow claim
     /// has no marker: null.
     pub portability: Option<String>,
+    /// The embedding space the search ran in. Present exactly when it is not
+    /// the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
 
 /// The promotion gate's verdict on a workflow variant as discovery shows it.

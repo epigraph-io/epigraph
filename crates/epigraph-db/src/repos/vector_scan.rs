@@ -161,6 +161,29 @@ pub(crate) async fn begin_exact_vector_scan(
     Ok(tx)
 }
 
+/// Open a transaction on `conn` (a savepoint when `conn` is already in one)
+/// that only bounds the next statement: `statement_timeout` as
+/// [`begin_exact_vector_scan`] sets it, and no planner setting. For a read
+/// that computes distances over rows it reaches through ordinary indexes.
+///
+/// The caller MUST roll the returned transaction back, never commit it.
+pub(crate) async fn begin_bounded_scan(
+    conn: &mut sqlx::PgConnection,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, DbError> {
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    sqlx::query(
+        "SELECT set_config('statement_timeout', \
+                    (SELECT CASE WHEN s.setting::bigint = 0 THEN $1::bigint \
+                                 ELSE LEAST(s.setting::bigint, $1::bigint) END \
+                       FROM pg_settings s WHERE s.name = 'statement_timeout')::text, \
+                    true)",
+    )
+    .bind(EXACT_RETRY_TIMEOUT_MS)
+    .execute(&mut *tx)
+    .await?;
+    Ok(tx)
+}
+
 /// The result of an exact retry, given the first pass's result `first`.
 ///
 /// A retry cancelled by `statement_timeout` (SQLSTATE 57014) yields `first`,

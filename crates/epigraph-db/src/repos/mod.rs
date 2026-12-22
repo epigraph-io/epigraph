@@ -64,6 +64,7 @@ pub mod edge_signature;
 pub mod ego;
 pub mod elevated_access;
 pub mod elevation_ceremony;
+pub mod embedding_space;
 pub mod entity;
 pub mod entity_type;
 pub mod event;
@@ -262,6 +263,10 @@ pub use elevated_access::ElevatedAccess;
 pub use elevation_ceremony::{
     record_standing_refusal, AssertedCredential, CeremonyTicket, Confirmation, ElevationCeremony,
     EndReason, LiveElevation, Redemption, StandingCeremony, TicketMode, TicketPasskey,
+};
+pub use embedding_space::{
+    EmbeddingSpaceRepository, EmbeddingSpaceRow, StoredSpace, DEFAULT_EMBEDDING_SPACE,
+    OFFLINE_EMBEDDING_SPACE,
 };
 pub use entity::{EntityRepository, EntityRow};
 pub use entity_type::{EntityTypeEntry, EntityTypeRepository, TenancyPrecondition};
