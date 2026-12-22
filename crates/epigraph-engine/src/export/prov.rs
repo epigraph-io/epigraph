@@ -130,13 +130,7 @@ impl RecordIriBase {
 ///   a `prov:` term.
 #[must_use]
 pub fn prov_context(base: &RecordIriBase) -> serde_json::Value {
-    let mut ctx = serde_json::Map::new();
-    ctx.insert("@version".into(), serde_json::json!(1.1));
-    ctx.insert("@vocab".into(), EPIGRAPH_RR_VOCAB.into());
-    ctx.insert("prov".into(), PROV_NAMESPACE.into());
-    for kind in RECORD_KINDS {
-        ctx.insert(kind.into(), base.kind_namespace(kind).into());
-    }
+    let mut ctx = base_context(&RECORD_KINDS, Some(base));
     for list in ["entities", "agents", "relations"] {
         ctx.insert(list.into(), "@included".into());
     }
@@ -151,6 +145,61 @@ pub fn prov_context(base: &RecordIriBase) -> serde_json::Value {
     }
     ctx.insert("predicate".into(), serde_json::json!({"@type": "@vocab"}));
     serde_json::Value::Object(ctx)
+}
+
+/// The record kinds a lineage bundle (MCP `get_provenance`) names by compact
+/// IRI.
+pub const LINEAGE_RECORD_KINDS: [&str; 3] = ["claim", "evidence", "trace"];
+
+/// The inline JSON-LD 1.1 `@context` of a lineage bundle (MCP
+/// `get_provenance`), for the reasons [`prov_context`] gives (backlog
+/// fd501d58). It declares `prov` and `@vocab` as that context does, plus:
+///
+/// * each of [`LINEAGE_RECORD_KINDS`] as `<base>/r/<kind>/`, or, on an
+///   instance with no public base (`None`), as `urn:uuid:`, so the ids are
+///   absolute either way and never name an origin nobody configured;
+/// * `entities` as an alias of `@included`;
+/// * `@id` coercion on `root_claim`, `claim_id`, `parent_ids`,
+///   `evidence_ids`, `parent_trace_ids` and, as an ordered list,
+///   `topological_order`;
+/// * `dataset`, a structured field copied from the evidence row, as a JSON
+///   literal.
+#[must_use]
+pub fn lineage_context(base: Option<&RecordIriBase>) -> serde_json::Value {
+    let mut ctx = base_context(&LINEAGE_RECORD_KINDS, base);
+    ctx.insert("entities".into(), "@included".into());
+    for reference in [
+        "root_claim",
+        "claim_id",
+        "parent_ids",
+        "evidence_ids",
+        "parent_trace_ids",
+    ] {
+        ctx.insert(reference.into(), serde_json::json!({"@type": "@id"}));
+    }
+    ctx.insert(
+        "topological_order".into(),
+        serde_json::json!({"@type": "@id", "@container": "@list"}),
+    );
+    ctx.insert("dataset".into(), serde_json::json!({"@type": "@json"}));
+    serde_json::Value::Object(ctx)
+}
+
+/// What every context here declares: the JSON-LD version, `@vocab`, `prov`
+/// and one prefix per record kind (`urn:uuid:` without a base).
+fn base_context(
+    kinds: &[&str],
+    base: Option<&RecordIriBase>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut ctx = serde_json::Map::new();
+    ctx.insert("@version".into(), serde_json::json!(1.1));
+    ctx.insert("@vocab".into(), EPIGRAPH_RR_VOCAB.into());
+    ctx.insert("prov".into(), PROV_NAMESPACE.into());
+    for kind in kinds {
+        let namespace = base.map_or_else(|| "urn:uuid:".to_string(), |b| b.kind_namespace(kind));
+        ctx.insert((*kind).into(), namespace.into());
+    }
+    ctx
 }
 
 /// Map an internal `edges.relationship` value to its PROV-O predicate,
