@@ -3750,6 +3750,13 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
 /// checked. Module scope so the tests can hold it against
 /// [`DEFERRED_DEFINER_FUNCTIONS`] (backlog a2b079a1).
 const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
+    // 436: records a `claims:admin` borrow. The MCP server calls it on the
+    // borrowed act's own stamped transaction, which the application role runs.
+    (
+        "epigraph_record_admin_borrow",
+        "public.epigraph_record_admin_borrow(uuid, uuid, uuid)",
+        true,
+    ),
     // 413: the source-end ownership predicate. Read by the tenancy trigger and
     // the publicize definer as their (maintenance) owner; the application
     // role never calls it.
