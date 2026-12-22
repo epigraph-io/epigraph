@@ -608,13 +608,7 @@ fn promotion_params(variant: Uuid) -> EvaluateWorkflowPromotionParams {
 /// with no error, that its variant is a lineage root with nothing to promote
 /// over. A stranger still gets no parent.
 ///
-/// `refresh_workflow_promotion` is not called here: its `properties.promotion`
-/// write is still on the plain pool (registered in
-/// `residual_unstamped_writes.rs`), so on this server it fails at that write
-/// for a group-private variant, a defect this read conversion does not own.
-/// That answer is pinned by
-/// `refresh_promotion_on_a_members_private_variant_fails_at_the_unstamped_write`
-/// below.
+/// `refresh_workflow_promotion`'s own write is measured by the tests below.
 #[sqlx::test(migrations = "../../migrations")]
 async fn promotion_reads_the_members_private_variant_edge(pool: PgPool) {
     let server = app_role_server(&pool).await;
@@ -651,73 +645,185 @@ async fn promotion_reads_the_members_private_variant_edge(pool: PgPool) {
     );
 }
 
-/// `refresh_workflow_promotion` on a member's own group-private variant, as it
-/// answers TODAY, in both session modes. The variant-parent read runs as the
-/// caller and finds the private parent, so refresh reaches its
-/// `properties.promotion` write, which is still on the plain pool (the
-/// `ClaimRepository::merge_properties` entry in `residual_unstamped_writes.rs`).
-/// On the application role that unstamped UPDATE cannot see the group-private
-/// row, so it fails with the opaque -32603 and writes nothing.
-///
-/// This pins a KNOWN DEFECT so that any change to it is visible:
-///
-/// * `refreshed: false` (the lineage-root answer) means the variant-parent read
-///   went back to the plain pool and the member is again told, silently, that
-///   its variant has nothing to promote over. That is a regression.
-/// * `refreshed: true` means the write is now stamped. Flip this test to assert
-///   the written `properties.promotion` and remove the register entry.
-#[sqlx::test(migrations = "../../migrations")]
-async fn refresh_promotion_on_a_members_private_variant_fails_at_the_unstamped_write(pool: PgPool) {
-    let (agent, _auth, viewer, group) = member(&pool).await;
-    let (variant, _parent) = private_variant(&pool, agent, group).await;
+/// `properties.promotion` of `claim`.
+async fn promotion_of(pool: &PgPool, claim: Uuid) -> Option<serde_json::Value> {
+    sqlx::query_scalar("SELECT properties -> 'promotion' FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("read back the variant's properties")
+}
 
+/// A PUBLIC flat variant and its public parent, owned by `group`.
+async fn public_variant(pool: &PgPool, author: Uuid, group: Uuid) -> Uuid {
+    let mut ids = Vec::new();
+    for role in ["variant", "parent"] {
+        let id = fixture::seed_public_claim(pool, author, &format!("public workflow {role}")).await;
+        sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(group)
+            .execute(pool)
+            .await
+            .expect("own the claim");
+        ids.push(id);
+    }
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'variant_of')",
+    )
+    .bind(ids[0])
+    .bind(ids[1])
+    .execute(pool)
+    .await
+    .expect("seed the variant_of edge");
+    ids[0]
+}
+
+/// `refresh_workflow_promotion` writes `properties.promotion` on a member's
+/// own group-private variant, in both session modes: the write runs on the
+/// caller's stamped transaction (backlog d7368e01). It ran on the plain pool,
+/// where the unstamped UPDATE cannot see a group-private row, and answered the
+/// opaque -32603 with nothing written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn refresh_promotion_writes_a_members_private_variant(pool: PgPool) {
+    let (agent, _auth, viewer, group) = member(&pool).await;
     for mode in [SessionGucMode::Session, SessionGucMode::Transaction] {
+        let (variant, parent) = private_variant(&pool, agent, group).await;
         let server = app_role_server_in(&pool, mode).await;
-        let res = epigraph_mcp::tools::workflows::refresh_workflow_promotion(
+        let out = epigraph_mcp::tools::workflows::refresh_workflow_promotion(
             &server,
             &viewer,
             promotion_params(variant),
         )
-        .await;
-        let err = match res {
-            Err(e) => e,
-            Ok(out) => {
-                let body = first_text(&out);
-                if body["refreshed"] == serde_json::Value::Bool(false) {
-                    panic!(
-                        "{mode:?}: refresh answered the lineage-root skip, so the \
-                         variant-parent read no longer sees the member's private edge \
-                         (regression): {body}"
-                    );
-                }
-                panic!(
-                    "{mode:?}: refresh now succeeds; if the properties.promotion write \
-                     is stamped, assert the written flag here and remove the \
-                     merge_properties entry from residual_unstamped_writes.rs: {body}"
-                );
-            }
-        };
-        assert_eq!(
-            err.code,
-            rmcp::model::ErrorCode::INTERNAL_ERROR,
-            "{mode:?}: the unstamped write fails as an internal error: {err:?}"
-        );
-        assert_eq!(
-            err.message,
-            epigraph_mcp::errors::INTERNAL_ERROR_MESSAGE,
-            "{mode:?}: the failure is the opaque internal error, not a designed refusal; a \
-             different message means the write fails by a different mechanism: {err:?}"
-        );
+        .await
+        .unwrap_or_else(|e| panic!("{mode:?}: a member refreshes its own variant: {e:?}"));
+        // `false` is the lineage-root answer: the parent read went unstamped.
+        assert_eq!(first_text(&out)["refreshed"], true, "{mode:?}");
+        let written = promotion_of(&pool, variant)
+            .await
+            .unwrap_or_else(|| panic!("{mode:?}: the verdict is committed"));
+        assert_eq!(written["parent_id"], parent.to_string(), "{mode:?}");
+        assert_eq!(written["promotable"], false, "{mode:?}: no runs yet");
+    }
+}
 
-        let written: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT properties -> 'promotion' FROM claims WHERE id = $1")
-                .bind(variant)
-                .fetch_one(&pool)
-                .await
-                .expect("read back the variant's properties");
-        assert!(
-            written.is_none(),
-            "{mode:?}: the failed refresh must write nothing, found {written:?}"
+/// The role-holder rule (migration 166) reaches the promotion write: an agent
+/// attached to a role nobody holds may write nothing. Row security is made to
+/// admit every UPDATE, as on a database that still carries a permissive policy.
+/// Verified to fail before: the unstamped write landed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_role_gap_agents_promotion_refresh_is_refused_rol01(pool: PgPool) {
+    let gap = fixture::role_gap(&pool, "own16-promotion").await;
+    let variant = public_variant(&pool, gap.human, gap.group).await;
+    fixture::admit_every_claims_update(&pool).await;
+    let server = app_role_server(&pool).await;
+    let refresh = || async {
+        let viewer = Viewer::resolve(&pool, gap.agent).await.expect("viewer");
+        epigraph_mcp::tools::workflows::refresh_workflow_promotion(
+            &server,
+            &viewer,
+            promotion_params(variant),
+        )
+        .await
+    };
+
+    let e = refresh()
+        .await
+        .expect_err("an agent of an unheld role may write nothing");
+    assert!(e.message.contains("ROL01"), "the code is named: {e:?}");
+    assert_eq!(promotion_of(&pool, variant).await, None, "nothing written");
+
+    gap.close(&pool).await;
+    let out = refresh()
+        .await
+        .unwrap_or_else(|e| panic!("CONTROL: the role is held now: {e:?}"));
+    assert_eq!(first_text(&out)["refreshed"], true, "CONTROL");
+    assert!(promotion_of(&pool, variant).await.is_some(), "CONTROL");
+}
+
+/// Another group's PUBLIC variant is readable and not the caller's to edit:
+/// the refusal is named, and it is the statement's own, so it answers alike on
+/// the application role and on the superuser harness. Verified to fail before:
+/// the opaque -32603 on the application role, a landed write on the superuser
+/// one. Mutation caught: `{WRITABLE:c}` dropped from `merge_properties`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn refresh_promotion_refuses_a_foreign_public_variant_on_both_roles(pool: PgPool) {
+    let (_caller, _auth, viewer, _group) = member(&pool).await;
+    let (author, _a, _v, theirs) = member(&pool).await;
+    let variant = public_variant(&pool, author, theirs).await;
+    for (role, server) in [
+        ("app", app_role_server(&pool).await),
+        ("superuser", build_test_server(pool.clone())),
+    ] {
+        let e = epigraph_mcp::tools::workflows::refresh_workflow_promotion(
+            &server,
+            &viewer,
+            promotion_params(variant),
+        )
+        .await
+        .expect_err("a non-writer may not edit the variant");
+        let data = e.data.clone().unwrap_or_default();
+        assert_eq!(data["rule"], "not_claim_writer", "{role}: {e:?}");
+        assert_eq!(data["claim_id"], variant.to_string(), "{role}");
+        assert_eq!(promotion_of(&pool, variant).await, None, "{role}");
+    }
+}
+
+/// Another group's PRIVATE variant behind a PUBLIC `variant_of` edge:
+/// the caller reads the edge, so the refresh reaches its write, but not the
+/// claim. The answer is "not found" and never `not_claim_writer`, which would
+/// confirm the claim. On both roles. Mutation caught: the unreadable arm
+/// removed from `refresh_workflow_promotion`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn refresh_promotion_does_not_confirm_an_unreadable_variant(pool: PgPool) {
+    let (_caller, _auth, viewer, _group) = member(&pool).await;
+    let (author, _a, _v, theirs) = member(&pool).await;
+    let parent = private_claim(&pool, author, theirs, "unreadable workflow parent", 0.5).await;
+    let variant = private_claim(&pool, author, theirs, "unreadable workflow variant", 0.5).await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'variant_of') RETURNING id",
+    )
+    .bind(variant)
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .expect("variant_of edge");
+    sqlx::query(
+        "UPDATE edges SET visibility = 'public', owner_group_id = $2, co_owner_group_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(edge)
+    .bind(fixture::world_group(&pool).await)
+    .execute(&pool)
+    .await
+    .expect("make the edge public");
+    for (role, server) in [
+        ("app", app_role_server(&pool).await),
+        ("superuser", build_test_server(pool.clone())),
+    ] {
+        let assessed = epigraph_mcp::tools::workflows::evaluate_workflow_promotion(
+            &server,
+            &viewer,
+            promotion_params(variant),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{role}: evaluate answers: {e:?}"));
+        assert_eq!(
+            first_text(&assessed)["parent_id"],
+            parent.to_string(),
+            "PREMISE: {role}: the caller reads the edge"
         );
+        let e = epigraph_mcp::tools::workflows::refresh_workflow_promotion(
+            &server,
+            &viewer,
+            promotion_params(variant),
+        )
+        .await
+        .expect_err("an unreadable variant is not refreshed");
+        assert!(e.message.contains("not found"), "{role}: {e:?}");
+        let data = e.data.clone().unwrap_or_default();
+        assert_ne!(data["rule"], "not_claim_writer", "{role}: {e:?}");
+        assert_eq!(promotion_of(&pool, variant).await, None, "{role}");
     }
 }

@@ -2373,14 +2373,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "matching_workflow",
         &["claim_helper::begin_caller_workflow_tx"],
     ),
-    // write: `ClaimRepository::merge_properties`. Raw pool: `merge_properties` writes the
-    // `promotion` property on `server.pool` after the viewer-gated assessment (registered in
-    // `raw_pool_register.rs`; a write-authority question, not a read).
-    (
-        "workflows.rs",
-        "refresh_workflow_promotion",
-        &["ClaimRepository::merge_properties"],
-    ),
     // write: `BehavioralExecutionRepository::create` (since migration 240 on the author's stamped
     // transaction, the second opener: the run carries its workflow's tenancy),
     // `ClaimRepository::update_truth_value_conn`, `EvidenceRepository::create`; opener:

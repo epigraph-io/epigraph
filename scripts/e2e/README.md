@@ -554,11 +554,10 @@ decision or conversion before the operator drops `claims_privacy`,
      for the submitter or for the submitter's operator through a live operator
      link, a writer of the
      workflow's owner group, or the audited admin path).
-   - `refresh_workflow_promotion`'s `merge_properties`: same population, same H3
-     question. Its A behaviour is measured: on a member's own group-private
-     variant the tool fails at this write with the opaque -32603 and writes
-     nothing (`epigraph-mcp/tests/write_tool_source_reads_app_role.rs`,
-     `refresh_promotion_on_a_members_private_variant_fails_at_the_unstamped_write`).
+   - `refresh_workflow_promotion`: CONVERTED (backlog d7368e01). The verdict is
+     written on the caller's stamped transaction and needs a writer of the
+     variant's owner group; another group's variant is refused `not_claim_writer`
+     (`epigraph-mcp/tests/write_tool_source_reads_app_role.rs`).
    - `mark_duplicate`: CONVERTED in batch H-b (gate read, dedup and cascade on
      one caller-stamped transaction); both retraction cascades are stamped from
      the caller with a savepoint per edge and per target. A downstream claim the
@@ -636,9 +635,9 @@ decision or conversion before the operator drops `claims_privacy`,
    generation of a legacy lineage records no submitter either, and stdio is
    unchanged. The `--allow-unauthenticated-http` context (claims:admin, no
    client record) now gets ADM02 on legacy rows.
-   `evolve_step`, `refresh_workflow_promotion` and `report_hierarchical_outcome`
-   (item 4; the last is an unguarded read-modify-write of `workflows.metadata`
-   counters) are not covered. Measured by
+   `evolve_step` and `report_hierarchical_outcome` (item 4; the last is an
+   unguarded read-modify-write of `workflows.metadata` counters) are not
+   covered. Measured by
    `epigraph-mcp/tests/workflow_caller_authority.rs`, the API
    `workflow_lineage_and_admin_arm_are_checked_over_http` and
    `a_legacy_workflow_is_refused_to_a_stranger_over_http`, and

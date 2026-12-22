@@ -17,7 +17,7 @@
 //! removed anywhere in `src/routes/` and no routed handler signature changed.
 //! The header was describing a contract the code had already left behind.)
 //!
-//! # Tenancy: 2 of this file's 4 raw-pool sites are converted
+//! # Tenancy: 3 of this file's 4 raw-pool sites are converted
 //!
 //! Conversion shard 7. `list_skills` reads through a viewer-stamped connection
 //! from [`AppState::read_as`]. It shares `WorkflowRepository::list` with
@@ -30,11 +30,16 @@
 //! viewer: the convention is authored by its `claims:admin` caller and owned
 //! by the caller's home group. It holds no raw-pool alias any more.
 //!
-//! The other 2 sites — `forget_convention`, `share_skill` — WRITE on the raw
-//! pool apart from their evidence / edge statements. [`AppState::read_as`] is
-//! documented read-only and a write routed through a `ScopedRead` is rolled
-//! back on drop under `SessionGucMode::Transaction` while still
-//! type-checking. Their owner is `AppState::write_as`, and
+//! `forget_convention` (backlog d7368e01) also reads and writes on ONE
+//! `AppState::write_as` transaction.
+//!
+//! The remaining site, `share_skill`, WRITES on the raw pool apart from its
+//! edge statement: it authors its copy as the system agent, into that agent's
+//! group, which no caller's stamp may write, and who authors and owns a shared
+//! copy is not ruled. [`AppState::read_as`] is documented read-only and a
+//! write routed through a `ScopedRead` is rolled back on drop under
+//! `SessionGucMode::Transaction` while still type-checking. Its owner is
+//! `AppState::write_as`, and
 //! `viewer_route_table_lint.rs::ROUTE_LAYER_WRITES` carries this file's
 //! remaining inline scoped-table writes.
 //!
@@ -81,6 +86,12 @@ pub struct ConventionResponse {
     pub content: String,
     pub truth_value: f64,
     pub labels: Vec<String>,
+    /// Answered by a forget: whether the convention's truth was lowered.
+    /// `false` means the refuting evidence was attached and the truth was left
+    /// to the convention's owner, whose group the caller does not write;
+    /// `truth_value` is then the unchanged stored truth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truth_written: Option<bool>,
 }
 
 /// Request to share a workflow skill to global scope
@@ -353,6 +364,7 @@ pub async fn learn_convention(
             content: request.content,
             truth_value: confidence,
             labels,
+            truth_written: None,
         }),
     ))
 }
@@ -365,11 +377,23 @@ pub async fn learn_convention(
 ///
 /// Only a writer of a private convention's owner group may forget it; a
 /// reader who cannot write it is refused and nothing is written. A PRIVATE
-/// convention is one whose visibility is not `public`. A public convention is
-/// not judged by this check, and its writes are unchanged: the evidence on
-/// the caller's stamped transaction, the truth update on the raw pool after
-/// it. On a private one the truth update joins the transaction, so the forget
-/// is one write.
+/// convention is one whose visibility is not `public`.
+///
+/// # A public convention of another group: evidence, never its truth
+///
+/// Any caller may attach refuting evidence to a PUBLIC convention (migration
+/// 114's rule), but its truth belongs to its owner group. A caller that writes
+/// that group lowers it; one that does not leaves it as it is, and the answer
+/// says so (`truth_written: false`). That is what `report_workflow_outcome`
+/// does with a foreign public claim.
+///
+/// # One write, as the caller (backlog d7368e01)
+///
+/// Every write is on ONE transaction stamped with the caller, so the forget
+/// lands whole or not at all. The truth update of a public convention used to
+/// run on the raw pool after the evidence had committed: a session no
+/// writer-keyed rule could judge, refused by row security on a clean migrate,
+/// so the forget answered 500 over evidence it had already stored.
 ///
 /// The claim and its tenancy are read on the caller's stamped transaction,
 /// through the caller's viewer, and the writer check runs before ANY write:
@@ -398,11 +422,10 @@ pub async fn forget_convention(
         .0;
     crate::middleware::scopes::check_scopes(&auth, &["claims:admin"])?;
 
-    let pool = &state.db_pool;
     let claim_id_typed = epigraph_core::ClaimId::from_uuid(claim_id);
 
     // ONE transaction stamped with the CALLER's viewer carries the read, the
-    // writer check and the evidence write. The read is on it, not on the raw
+    // writer check and every write. The read is on it, not on the raw
     // pool: an unstamped application session sees no private row, so a raw
     // read 404'd every private convention, its writers' included.
     let mut tx = state.write_as(&viewer, "forget_convention").await?;
@@ -428,7 +451,8 @@ pub async fn forget_convention(
         });
     };
     let private = visibility != "public";
-    if private && !viewer.writable_groups().contains(owner) {
+    let writes_owner_group = viewer.writable_groups().contains(owner);
+    if private && !writes_owner_group {
         return Err(ApiError::Forbidden {
             reason: "only a writer of a private convention's owner group may forget it; \
                      a reader who cannot write it is refused and nothing is written"
@@ -495,14 +519,6 @@ pub async fn forget_convention(
     )
     .await?;
 
-    // Drive truth to near-zero via Bayesian refutation
-    // TODO: migrate to CDST pignistic probability (BayesianUpdater is deprecated)
-    #[allow(deprecated)]
-    let updater = epigraph_engine::BayesianUpdater::new();
-    let new_truth = updater
-        .update_with_refutation(claim.truth_value, 1.0)
-        .unwrap_or(epigraph_core::TruthValue::clamped(0.05));
-
     // Read labels, on the transaction: the caller read the claim through its
     // viewer above, and an unstamped application session sees no private row.
     let labels: Vec<String> = sqlx::query_scalar("SELECT labels FROM claims WHERE id = $1")
@@ -514,27 +530,31 @@ pub async fn forget_convention(
         })?
         .unwrap_or_default();
 
-    // The truth update. On a PRIVATE convention it is the checked writer's
-    // write, on the same transaction, so the forget is one write (backlog
-    // 5b98b7ce): on the raw pool after the commit, an application-role
-    // deployment's unstamped session sees no private row, and a writer's
-    // forget committed its evidence and then answered 404. On a PUBLIC
-    // convention it stays where it was, on the raw pool after the commit, so
-    // this change leaves the public path exactly as it behaved.
-    if private {
+    // The truth update, on the same transaction. Decided in Rust from the
+    // tenancy read above, not left to row security, so every login answers
+    // alike: a public convention's truth is its owner group's to write.
+    let truth = if writes_owner_group {
+        // Drive truth to near-zero via Bayesian refutation
+        // TODO: migrate to CDST pignistic probability (BayesianUpdater is deprecated)
+        #[allow(deprecated)]
+        let updater = epigraph_engine::BayesianUpdater::new();
+        let new_truth = updater
+            .update_with_refutation(claim.truth_value, 1.0)
+            .unwrap_or(epigraph_core::TruthValue::clamped(0.05));
         epigraph_db::ClaimRepository::update_truth_value(&mut *tx, claim_id_typed, new_truth)
             .await?;
-        tx.commit().await?;
+        new_truth
     } else {
-        tx.commit().await?;
-        epigraph_db::ClaimRepository::update_truth_value(pool, claim_id_typed, new_truth).await?;
-    }
+        claim.truth_value
+    };
+    tx.commit().await?;
 
     Ok(Json(ConventionResponse {
         claim_id,
         content: claim.content,
-        truth_value: new_truth.value(),
+        truth_value: truth.value(),
         labels,
+        truth_written: Some(writes_owner_group),
     }))
 }
 

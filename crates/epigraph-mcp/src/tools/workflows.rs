@@ -406,6 +406,12 @@ async fn assess_workflow_promotion(
 /// `promotable: false` on the next run rather than keeping a stale `true`. A
 /// lineage root (no parent) is left untouched. The maintenance pass / scheduled
 /// job calls this per candidate variant; `find_workflow` surfaces the flag.
+///
+/// The write runs on the caller's stamped transaction (backlog d7368e01) and
+/// is an edit of the variant claim, so it needs a writer of the claim's owner
+/// group: another group's readable variant is refused `not_claim_writer`, and
+/// an agent attached to a role nobody holds is refused `ROL01`. Nothing is
+/// written on a refusal.
 pub async fn refresh_workflow_promotion(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -436,13 +442,43 @@ pub async fn refresh_workflow_promotion(
             "evaluated_at": chrono::Utc::now().to_rfc3339(),
         }
     });
-    ClaimRepository::merge_properties(
-        &server.pool,
+    let scoped = server.scoped.as_ref().ok_or_else(|| {
+        crate::errors::internal_error_text(
+            "refresh_workflow_promotion needs a tenancy-aware pool; this server has none",
+        )
+    })?;
+    let mut tx = scoped
+        .begin_as(viewer)
+        .await
+        .map_err(crate::errors::db_caller_error)?;
+    let written = ClaimRepository::merge_properties(
+        &mut tx,
+        viewer,
         epigraph_core::ClaimId::from_uuid(variant_id),
         &promotion,
     )
     .await
-    .map_err(internal_error)?;
+    .map_err(crate::errors::db_caller_error)?;
+    if !written {
+        // A claim the caller can read is named. One it cannot read is reached
+        // through a `variant_of` edge it CAN read (a public edge), and is
+        // answered as not found, so the refusal does not confirm it.
+        let readable = ClaimRepository::tenancy_of_conn(&mut tx, viewer, &[variant_id])
+            .await
+            .map_err(internal_error)?;
+        if readable.is_empty() {
+            return Err(invalid_params(format!("claim {variant_id} not found")));
+        }
+        return Err(McpError {
+            message: format!(
+                "claim {variant_id} is owned by a group you do not write: only a writer of that \
+                 group may refresh its promotion verdict; nothing was written"
+            )
+            .into(),
+            ..crate::errors::claim_not_writer(variant_id, "refresh")
+        });
+    }
+    tx.commit().await.map_err(crate::errors::db_caller_error)?;
 
     success_json(&serde_json::json!({
         "workflow_id": variant_id,

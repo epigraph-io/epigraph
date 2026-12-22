@@ -609,17 +609,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // (backlog 2d60f619) and the labels read are ONE
     // transaction stamped with the caller's viewer (`state.write_as(&viewer,
     // ..)`, passed as `&mut *tx`): the evidence and edge triggers and WITH
-    // CHECK decide the write. The truth update joins it on a private
-    // convention, and stays on the raw pool after the commit on a public one.
+    // CHECK decide the write. The truth update is on it too (backlog d7368e01),
+    // and only for a writer of the convention's owner group.
     (
         "conventions.rs",
         "forget_convention",
         &[
             "AgentRepository::create_conn",
             "AgentRepository::get_by_public_key",
-            // Twice: on the stamped transaction (private), on the raw pool
-            // after the commit (public).
-            "ClaimRepository::update_truth_value",
             "ClaimRepository::update_truth_value",
             "EvidenceRepository::create",
             "sqlx::query_scalar(SELECT).fetch_optional",
@@ -744,14 +741,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // gated (the claim's embedding is read through the viewer, and an
-    // unreadable claim is skipped) then theme reads and writes.
+    // unreadable claim is skipped) then theme reads on the caller's `read_as`
+    // connection. Both writes receive the viewer and run on its `write_as`
+    // transaction (backlog d7368e01), so they are not listed.
     (
         "crud.rs",
         "reassign_claim",
         &[
-            "ClaimThemeRepository::assign_claim",
-            "ClaimThemeRepository::find_similar_themes",
-            "ClaimThemeRepository::unassign_claim",
+            "ClaimThemeRepository::find_similar_themes_at_dim",
             "sqlx::query(SELECT).fetch_optional",
         ],
     ),

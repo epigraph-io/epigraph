@@ -2414,7 +2414,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Re-evaluate a workflow variant's promotion verdict and write it to the variant's properties.promotion, overwriting any prior value (so a regressed variant is demoted, not left stale). The apply layer of the workflow-evolution gate; the maintenance pass calls this per candidate variant. Write. The flag is advisory (promotion_basis self_reported: it rests on outcome reports callers submitted themselves); nothing acts on it automatically."
+        description = "Re-evaluate a workflow variant's promotion verdict and write it to the variant's properties.promotion, overwriting any prior value (so a regressed variant is demoted, not left stale). The apply layer of the workflow-evolution gate; the maintenance pass calls this per candidate variant. Write: the caller must write the variant's owner group. The flag is advisory (promotion_basis self_reported: it rests on outcome reports callers submitted themselves); nothing acts on it automatically."
     )]
     async fn refresh_workflow_promotion(
         &self,

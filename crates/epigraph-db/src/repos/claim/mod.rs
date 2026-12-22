@@ -4308,32 +4308,35 @@ impl ClaimRepository {
     /// incrementally attaching/refreshing a sub-object — e.g. the workflow
     /// promotion verdict — without clobbering hierarchy metadata like `level`.
     ///
+    /// Runs as `viewer`, on a CONNECTION and never the pool: hand it a
+    /// transaction stamped with that viewer, so the rules the database keys on
+    /// the writer apply (migration 166's role-holder rule reads the stamped
+    /// principal; backlog d7368e01). The statement also splices
+    /// `{WRITABLE:c}`, so `false` means no row matched: no such claim, or one
+    /// whose owner group the viewer does not write.
+    ///
     /// # Errors
-    /// Returns `DbError::NotFound` if no claim has `claim_id`;
-    /// `DbError::QueryFailed` on other database errors.
-    #[instrument(skip(pool, patch))]
+    /// Returns `DbError::QueryFailed` on database errors, and
+    /// `DbError::RoleHolderRequired` when the role-holder rule refuses.
+    #[instrument(skip(conn, viewer, patch))]
     pub async fn merge_properties(
-        pool: &PgPool,
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
         claim_id: ClaimId,
         patch: &serde_json::Value,
-    ) -> Result<(), DbError> {
-        let id: Uuid = claim_id.into();
-        let result = sqlx::query(
-            "UPDATE claims SET properties = COALESCE(properties, '{}'::jsonb) || $2, \
-             updated_at = NOW() WHERE id = $1",
-        )
-        .bind(id)
-        .bind(patch)
-        .execute(pool)
-        .await?;
-
-        if result.rows_affected() == 0 {
-            return Err(DbError::NotFound {
-                entity: "Claim".to_string(),
-                id,
-            });
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice_write(
+            "UPDATE claims AS c \
+                SET properties = COALESCE(c.properties, '{}'::jsonb) || $2, updated_at = NOW() \
+              WHERE c.id = $1 /* {WRITABLE:c} */",
+            3,
+        );
+        let mut q = sqlx::query(&sql).bind(Uuid::from(claim_id)).bind(patch);
+        // Conditional: a `Bypass` viewer renders `" "` and has no `$3`.
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
         }
-        Ok(())
+        Ok(q.execute(&mut *conn).await?.rows_affected() > 0)
     }
 
     /// Create a new claim within an existing transaction (LEGACY — implicit content-hash dedup)
