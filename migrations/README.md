@@ -7399,6 +7399,21 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **448**: `events_written_xact` (backlog 5dbfa597). `events.written_xact xid8 NOT NULL DEFAULT
+  pg_current_xact_id()`, the top-level transaction that wrote the event, and
+  `idx_events_written_xact (written_xact, graph_version, id)`. `EventRepository::list_after` (the
+  `after` cursor of `GET /api/v1/events` and MCP `list_events`) pages in that order below
+  `pg_snapshot_xmin(pg_current_snapshot())`, so an event that commits late is never behind a cursor.
+  Existing rows take 448's own transaction id from the catalog, with no table rewrite, and page in
+  `graph_version` order. No grant, policy, function or trigger. **Lock:** ACCESS EXCLUSIVE on
+  `events` for one index build (`lock_timeout` 3s to acquire it). **Predeploy check:** `SELECT
+  count(*), pg_size_pretty(pg_total_relation_size('events')) FROM events` sizes that build.
+  **Residual:** a login that may INSERT into `events` can name the column and so misplace its own
+  event; no code does. A logical restore into another cluster needs the steps in the file's header.
+  Pinned by `epigraph-db/tests/event_log_after_cursor.rs`, `epigraph-mcp/tests/list_events_cursor.rs`
+  and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/448-undo.sql` (roll the
+  binary back first). **Deploy order:** before the binary that serves `after`; without it only
+  `after` requests fail. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

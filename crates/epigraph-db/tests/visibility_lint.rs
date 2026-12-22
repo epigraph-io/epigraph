@@ -1445,6 +1445,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "event.rs",
+        "log_bounds",
+        "READ of two transaction ids: the snapshot horizon and the highest `events.written_xact` \
+         below it (migration 448). Neither names an event, a claim or an owner; like \
+         `graph_version` they only count writes. The events themselves are read by \
+         `EventRepository::fetch`, which splices the viewer.",
+    ),
+    (
+        "event.rs",
         "publish_or_log_conn",
         "WRITE, append-only. Publishes an event row inside the caller's transaction and returns \
          only the new id. The read side of `events` is where tenancy is enforced \
@@ -6453,6 +6461,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // disclosure on the caller's stamped connection (a definer that applies
     // its own audience).
     ("ego.rs", "hydrate", &["AgentDisclosureRepository::names"]),
+    // untenanted: `events` has no tenancy columns, and `log_bounds` returns two transaction ids
+    // (the snapshot horizon and the newest `written_xact` below it), never an event's id, type or
+    // payload. The page's events come from `fetch`, which splices the viewer.
+    ("event.rs", "list_after", &["Self::log_bounds"]),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     ("evidence.rs", "delete", &["sqlx::query!(WITH).fetch_one"]),
     // write: the evidence insert, its tenancy dedup probe and its link edge, all for a parent
