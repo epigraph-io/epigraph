@@ -10,6 +10,8 @@
 //! * a recorded snapshot's part set is closed: no late, partial, changed or
 //!   deleted part, for a superuser included; and a snapshot without the parts
 //!   its key names does not commit;
+//! * the request role reads and writes no part, and the snapshot guard is on
+//!   after the migration;
 //! * the listing keeps every column of 268, so an API built before 459 reads
 //!   it unchanged;
 //! * the migration keeps every row and id, refuses any count but 14, and
@@ -661,6 +663,137 @@ async fn a_snapshot_without_the_parts_its_key_names_does_not_commit(pool: PgPool
     assert_eq!(
         parts_of(&pool, made.snapshot_id).await,
         BTreeMap::from([("a".to_string(), hash_hex(b"x"))])
+    );
+}
+
+/// The request role reads no part, whatever `epigraph.*` settings its session
+/// gives itself, and writes none: it holds SELECT and nothing else, and were it
+/// granted INSERT the row policy would still refuse. Row security is forced.
+/// CALIBRATION: the part is there for a superuser.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_request_role_reads_and_writes_no_part(pool: PgPool) {
+    let r = register_raw(&pool, random32(), None, "g", legacy("rules\n", "lesson\n"))
+        .await
+        .expect("register");
+    assert_eq!(parts_of(&pool, r.snapshot_id).await.len(), 2, "CALIBRATION");
+    let forced: bool = sqlx::query_scalar(
+        "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class \
+          WHERE oid = 'public.agent_prompt_snapshot_parts'::regclass",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("pg_class");
+    assert!(forced, "row security applies to the table's owner too");
+
+    let groups: String =
+        sqlx::query_scalar("SELECT COALESCE(string_agg(id::text, ','), '') FROM groups")
+            .fetch_one(&pool)
+            .await
+            .expect("groups");
+    let insert = "INSERT INTO agent_prompt_snapshot_parts \
+                  VALUES ($1, 'forged', decode(repeat('ab', 32), 'hex'))";
+    let writes = [
+        insert,
+        "UPDATE agent_prompt_snapshot_parts SET part_name = 'x' WHERE snapshot_id = $1",
+        "DELETE FROM agent_prompt_snapshot_parts WHERE snapshot_id = $1",
+        "TRUNCATE agent_prompt_snapshot_parts",
+    ];
+    fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        for stamped in [false, true] {
+            if stamped {
+                sqlx::query(
+                    "SELECT set_config('epigraph.principal_id', $1, false), \
+                            set_config('epigraph.group_ids', $2, false), \
+                            set_config('epigraph.writable_group_ids', $2, false), \
+                            set_config('epigraph.elevation_id', $3, false), \
+                            set_config('epigraph.bypass', 'on', false)",
+                )
+                .bind(r.agent_id.to_string())
+                .bind(&groups)
+                .bind(Uuid::new_v4().to_string())
+                .execute(&mut *conn)
+                .await
+                .expect("an app session may set these");
+            }
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_prompt_snapshot_parts")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("SELECT is granted");
+            assert_eq!(n, 0, "stamped={stamped}");
+            for stmt in writes {
+                let mut q = sqlx::query(stmt);
+                if stmt.contains("$1") {
+                    q = q.bind(r.snapshot_id);
+                }
+                let e = q.execute(&mut *conn).await.expect_err(stmt).to_string();
+                assert!(e.contains("permission denied"), "{stmt}: {e}");
+            }
+        }
+        (conn, ())
+    })
+    .await;
+
+    sqlx::query("GRANT INSERT ON agent_prompt_snapshot_parts TO epigraph_app")
+        .execute(&pool)
+        .await
+        .expect("grant");
+    let err = fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        let e = sqlx::query(insert)
+            .bind(r.snapshot_id)
+            .execute(&mut *conn)
+            .await
+            .expect_err("the policy admitted the request role");
+        sqlx::query("RESET ALL")
+            .execute(&mut *conn)
+            .await
+            .expect("RESET ALL");
+        (conn, e.to_string())
+    })
+    .await;
+    assert!(err.contains("row-level security"), "{err}");
+}
+
+/// 459 rewrites the recorded rows once, with the snapshot guard off, and turns
+/// it on again: afterwards every recorded value is fixed and no row can be
+/// deleted, for a superuser too. POSITIVE CONTROL: `last_seen` moves forward.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_snapshot_guard_is_enabled_after_the_migration(pool: PgPool) {
+    let r = register_raw(&pool, random32(), None, "g", legacy("rules\n", "lesson\n"))
+        .await
+        .expect("register");
+    let run = |stmt: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(&stmt)
+                .bind(r.snapshot_id)
+                .execute(&pool)
+                .await
+                .map(|x| x.rows_affected())
+                .map_err(|e| sqlstate(&e).unwrap_or_else(|| e.to_string()))
+        }
+    };
+    let set = |what: &str| format!("UPDATE agent_prompt_snapshots SET {what} WHERE id = $1");
+    for change in [
+        "context_key = 'other'",
+        "model = 'other'",
+        "prompt_hash = repeat('a', 64)",
+        "parts_key = sha256('other')",
+        "in_prompt = '{\"x\": true}'",
+        "blob_refused = '{x}'",
+        "host_meta = '{\"x\": 1}'",
+        "first_seen = first_seen - interval '1 day'",
+        "last_seen = last_seen - interval '1 day'",
+    ] {
+        assert_eq!(run(set(change)).await, Err("55000".to_string()), "{change}");
+    }
+    assert_eq!(
+        run("DELETE FROM agent_prompt_snapshots WHERE id = $1".to_string()).await,
+        Err("55000".to_string())
+    );
+    assert_eq!(
+        run(set("last_seen = last_seen + interval '1 day'")).await,
+        Ok(1),
+        "CONTROL"
     );
 }
 
