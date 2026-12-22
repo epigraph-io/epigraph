@@ -567,11 +567,12 @@ fn refusal_text(outcome: &str) -> &'static str {
 fn narrow_refusal_text(outcome: &str) -> &'static str {
     match outcome {
         "refused_not_person" => {
-            "only a person narrows their own claims from the app: an operated agent or a service \
-             does not; the person makes this call"
+            "only a person narrows claims from the app: an operated agent or a service does not; the \
+             person makes this call"
         }
         "refused_not_own" => {
-            "the claim is not yours: you did not write it, and no agent you operate did"
+            "the claim is not yours: neither you nor an agent you operate wrote it, and its audience \
+             does not come from a share or publicize of yours inside the undo window"
         }
         "refused_no_home" => "you have no home group to take the claim private into",
         "refused_not_narrowable" => {
@@ -1069,13 +1070,15 @@ impl ClaimRepository {
         outcomes_or_refusal("share_claims_with_team", rows, &["shared"])
     }
 
-    /// Narrow the caller's OWN claims (migration 396,
-    /// `epigraph_narrow_claims`): `to` [`NarrowTo::Group`] takes public claims
+    /// Narrow the caller's own claims, or take back the caller's own act
+    /// (migrations 396 and 439, `epigraph_narrow_claims`): `to` [`NarrowTo::Group`] takes public claims
     /// back to their group, [`NarrowTo::Private`] takes team claims back to
-    /// the caller's home group. Admitted only for a person, only on its own
-    /// claims, and only when the act removes no current reader or falls
-    /// inside the undo window of the caller's own publicize or share of the
-    /// claim (and nobody outside the narrower audience has built on it since).
+    /// the caller's home group. Admitted only for a person, and only when the
+    /// act removes no current reader or falls inside the undo window of the
+    /// caller's own publicize or share of the claim (and nobody outside the
+    /// narrower audience has built on it since). A claim someone else wrote
+    /// is admitted by that window alone, and only while no later act has
+    /// replaced the caller's (migration 439).
     /// All or nothing; one `claim.narrowed` audit row.
     ///
     /// Nothing is refolded: a cached belief folded for a wider audience leaks
@@ -1086,7 +1089,7 @@ impl ClaimRepository {
     /// `DbError::NotFound` for a claim the caller cannot read (as if missing);
     /// `DbError::Refused` for the act's refusals with nothing changed:
     /// `Authority` for `SHR11` (readers would lose it, outside the window),
-    /// `SHR13` (built on), not a person, not the caller's own claim, not a
+    /// `SHR13` (built on), not a person, neither the caller's claim nor its act, not a
     /// member of its group; `State` for a claim not in the state the
     /// narrowing leaves, a sealed claim, no home group, and `VIS04`; `Input`
     /// for `VIS03`; `DbError::QueryFailed` for faults.

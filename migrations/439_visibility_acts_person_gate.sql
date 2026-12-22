@@ -1,6 +1,7 @@
 -- 439: only a registered person shares or publicizes existing claims, and
 -- neither act moves a sealed or rejected row or takes a reader away
--- (share-with-team P1, `docs/tenancy/share-with-team.md` rulings R1 and R2).
+-- (share-with-team P1, `docs/tenancy/share-with-team.md` rulings R1, R2, R11
+-- and R12).
 --
 -- ===================================================================
 -- 0. WHY
@@ -55,6 +56,16 @@
 --      does not read the target. The caller's own operated agents, linked or
 --      retired, are not counted. A personal group carries no role binding
 --      (164), so its members are all its readers.
+--   5. UNDO OF ONE'S OWN ACT (`narrow_claims`; ruling R12, an
+--      exception to 396's own-claims rule): a claim someone else wrote is
+--      admitted through the caller's own `claim.publicized` or
+--      `claim.shared_with_team` row inside the undo window, matched as 396
+--      matches it. The act must be the one the claim's audience still comes
+--      from: a later share, publicize or narrowing of the same kind, by
+--      anyone, spends it, so nobody reverses an act that is not theirs. A
+--      claim built on since is refused (`refused_built_on`), whether or not a
+--      reader loses it. Without such a row it stays `refused_not_own`; no
+--      reader losing it admits only the caller's own claims.
 --
 -- Unchanged: the classification order around the new arms, all or nothing,
 -- the moves, the edge re-meets, 406's paper widening, the scoped-row
@@ -649,7 +660,8 @@ END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_publicize_claims(uuid[], text) FROM PUBLIC;
 
 -- ===================================================================
--- 4. NARROW: 396's body; delta = the own-personal-group arm (section 3)
+-- 4. NARROW: 396's body; deltas = the own-personal-group arm (section 3) and
+--    the undo of the caller's own act (section 5)
 -- ===================================================================
 
 CREATE OR REPLACE FUNCTION public.epigraph_narrow_claims(
@@ -739,18 +751,60 @@ BEGIN
                c.visibility::text AS vis,
                c.owner_group_id AS own,
                c.agent_id AS author,
+               CASE WHEN p_to = 'group' THEN c.owner_group_id ELSE v_home END AS tgt,
                (c.id IS NOT NULL
                 AND (c.visibility::text = 'public' OR c.owner_group_id = ANY(v_readable)))
                  AS readable
           FROM unnest(v_ids) AS i(id)
           LEFT JOIN public.claims c ON c.id = i.id
+    ), act AS (
+        -- The caller's latest act in the window that this narrowing reverses.
+        SELECT c0.*, w.id AS ev, w.created_at AS ev_at,
+               (c0.author IS NOT DISTINCT FROM v_principal
+                OR public.epigraph_human_of(c0.author, false) IS NOT DISTINCT FROM v_principal)
+                 AS mine
+          FROM c0
+          LEFT JOIN LATERAL (
+               SELECT e.id, e.created_at FROM public.security_events e
+                WHERE c0.readable AND v_person
+                  AND e.agent_id = v_principal
+                  AND e.success
+                  AND e.created_at >= v_trusted_from
+                  AND e.created_at <= pg_catalog.now()
+                  AND (e.details -> 'claim_ids') @> pg_catalog.jsonb_build_array(c0.id)
+                  AND CASE WHEN p_to = 'group' THEN
+                             e.event_type = 'claim.publicized'
+                             AND (e.details -> 'owner_group_ids')
+                                 @> pg_catalog.jsonb_build_array(c0.own)
+                           ELSE
+                             e.event_type = 'claim.shared_with_team'
+                             AND (e.details ->> 'to_group_id') = c0.own::text
+                             AND (e.details ->> 'from_group_id') = v_home::text
+                      END
+                ORDER BY e.created_at DESC, e.id
+                LIMIT 1) w ON true
     ), c1 AS (
-        SELECT c0.id, c0.vis, c0.own,
+        SELECT c0.id, c0.vis, c0.own, c0.tgt, c0.mine, c0.ev, c0.ev_at,
                CASE
                  WHEN NOT c0.readable THEN 'not_found'
                  WHEN NOT v_person THEN 'refused_not_person'
-                 WHEN c0.author IS DISTINCT FROM v_principal
-                      AND public.epigraph_human_of(c0.author, false) IS DISTINCT FROM v_principal
+                 -- 439 section 5: someone else's claim, only by undoing the
+                 -- caller's own act, while no later act of that kind (or its
+                 -- undo) has replaced it.
+                 WHEN NOT c0.mine
+                      AND (c0.ev IS NULL OR EXISTS (
+                           SELECT 1 FROM public.security_events l
+                            WHERE l.id <> c0.ev
+                              AND l.success
+                              AND l.created_at >= c0.ev_at
+                              AND l.event_type IN ('claim.publicized', 'claim.shared_with_team',
+                                                   'claim.narrowed')
+                              AND (l.details -> 'claim_ids')
+                                  @> pg_catalog.jsonb_build_array(c0.id)
+                              AND CASE l.event_type
+                                    WHEN 'claim.narrowed' THEN (l.details ->> 'to') = p_to
+                                    WHEN 'claim.publicized' THEN p_to = 'group'
+                                    ELSE p_to = 'private' END))
                    THEN 'refused_not_own'
                  WHEN p_to = 'private' AND v_home IS NULL THEN 'refused_no_home'
                  WHEN p_to = 'group' AND c0.vis <> 'public' THEN 'refused_not_narrowable'
@@ -764,9 +818,8 @@ BEGIN
                  WHEN EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = c0.id)
                    THEN 'refused_sealed'
                  ELSE 'candidate'
-               END AS o,
-               CASE WHEN p_to = 'group' THEN c0.own ELSE v_home END AS tgt
-          FROM c0
+               END AS o
+          FROM act c0
     ), rl AS MATERIALIZED (
         -- Once per distinct (from, to), not once per claim.
         SELECT k.fp, k.own, k.tgt,
@@ -776,25 +829,8 @@ BEGIN
     ), c2 AS (
         SELECT c1.*,
                r.n AS rl,
-               CASE WHEN c1.o = 'candidate' THEN (
-                    SELECT e.id FROM public.security_events e
-                     WHERE e.agent_id = v_principal
-                       AND e.success
-                       AND e.created_at >= v_trusted_from
-                       AND e.created_at <= pg_catalog.now()
-                       AND (e.details -> 'claim_ids') @> pg_catalog.jsonb_build_array(c1.id)
-                       AND CASE WHEN p_to = 'group' THEN
-                                  e.event_type = 'claim.publicized'
-                                  AND (e.details -> 'owner_group_ids')
-                                      @> pg_catalog.jsonb_build_array(c1.own)
-                                ELSE
-                                  e.event_type = 'claim.shared_with_team'
-                                  AND (e.details ->> 'to_group_id') = c1.own::text
-                                  AND (e.details ->> 'from_group_id') = v_home::text
-                           END
-                     ORDER BY e.created_at DESC, e.id
-                     LIMIT 1)
-               END AS ev
+               -- Admitted without the window: the caller's own claim only.
+               (r.n = 0 AND c1.mine) AS free
           FROM c1
           LEFT JOIN rl r
             ON c1.o = 'candidate' AND r.fp = (c1.vis = 'public')
@@ -803,17 +839,15 @@ BEGIN
         SELECT c2.*,
                CASE
                  WHEN c2.o <> 'candidate' THEN c2.o
-                 WHEN c2.rl = 0 THEN 'narrow'
+                 WHEN c2.free THEN 'narrow'
                  WHEN c2.ev IS NULL THEN 'refused_readers_losing'
-                 WHEN public.epigraph_narrowing_built_on(
-                        c2.id, c2.tgt,
-                        (SELECT e.created_at FROM public.security_events e WHERE e.id = c2.ev))
+                 WHEN public.epigraph_narrowing_built_on(c2.id, c2.tgt, c2.ev_at)
                    THEN 'refused_built_on'
                  ELSE 'narrow'
                END AS fo,
                CASE
                  WHEN c2.o <> 'candidate' THEN NULL
-                 WHEN c2.rl = 0 THEN 'no_reader_loses'
+                 WHEN c2.free THEN 'no_reader_loses'
                  WHEN c2.ev IS NULL THEN NULL
                  ELSE 'undo_window'
                END AS adm

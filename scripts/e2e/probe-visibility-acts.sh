@@ -38,6 +38,9 @@
 #          neither. hull: false leaves the earlier version and says so. An
 #          earlier version in another team PAT reads refuses the share; one
 #          PAT cannot read is not mentioned.
+#   UNDO   PAT shares and publishes a claim SAM wrote, then takes each back,
+#          one per server; SAM, its author, cannot. A claim an outsider
+#          challenged stays public.
 #   TWICE  two simultaneous shares of one claim: one moves it, the other is
 #          refused, and there is one audit record.
 #
@@ -362,6 +365,35 @@ q "UPDATE claims SET owner_group_id = '$E2E_WRITER_GROUP' WHERE id = '$W1'" >/de
 OUT="$(rest "$T_PAT" POST $SHARE "$(share_args "$W2")")"
 e2e_check "a version pat cannot read: the share goes ahead" 200 "$(status "$OUT")"
 e2e_check "and does not mention it" 0 "$(printf '%s' "$OUT" | grep -c "$W1")"
+
+# ---------------------------------------------------------------------------
+echo; echo "=== UNDO: pat takes back pat's own acts on a claim sam wrote ==="
+undo() { printf '{"claim_ids":["%s"],"to":"%s","reason":"e2e undo"}' "$1" "$2"; }
+SAMS="$(note "$T_PAT" "a claim sam wrote")"
+q "ALTER TABLE claims DISABLE TRIGGER USER;
+   UPDATE claims SET agent_id = '$SAM' WHERE id = '$SAMS';
+   ALTER TABLE claims ENABLE TRIGGER USER" >/dev/null
+e2e_check "CALIBRATION: sam's claim, in pat's space" "$SAM group pat" \
+  "$(q "SELECT agent_id FROM claims WHERE id = '$SAMS'") $(where "$SAMS")"
+e2e_check_like "no act of pat's yet: refused (MCP)" '^refused ' "$(mcp "$T_PAT" narrow_claims "$(undo "$SAMS" private)")"
+rest "$T_PAT" POST $SHARE "$(share_args "$SAMS")" >/dev/null
+rest "$T_PAT" POST $PUBLISH "$(publish_args "$SAMS")" >/dev/null
+e2e_check "shared, then published" "public team" "$(where "$SAMS")"
+e2e_check "sam cannot take pat's act back (HTTP)" 403 \
+  "$(status "$(rest "$T_SAM" POST /api/v1/claims/narrow "$(undo "$SAMS" group)")")"
+e2e_check_like "pat takes the publish back (MCP)" '^ok .*undo_window' \
+  "$(mcp "$T_PAT" narrow_claims "$(undo "$SAMS" group)")"
+e2e_check "it is the team's again" "group team" "$(where "$SAMS")"
+e2e_check "pat takes the share back (HTTP)" undo_window \
+  "$(field "$(rest "$T_PAT" POST /api/v1/claims/narrow "$(undo "$SAMS" private)")" 'd["results"][0]["admitted_by"]')"
+e2e_check "it is in pat's space again" "group pat" "$(where "$SAMS")"
+rest "$T_PAT" POST $SHARE "$(share_args "$SAMS")" >/dev/null
+rest "$T_PAT" POST $PUBLISH "$(publish_args "$SAMS")" >/dev/null
+q "INSERT INTO challenges (claim_id, challenger_id, challenge_type, explanation)
+   VALUES ('$SAMS', '$E2E_WRITER', 'factual_error', 'an outsider disagrees')" >/dev/null
+e2e_check_like "built on since: refused (HTTP)" '^403 .*SHR13' \
+  "$(rest "$T_PAT" POST /api/v1/claims/narrow "$(undo "$SAMS" group)")"
+e2e_check "it stays public" "public team" "$(where "$SAMS")"
 
 # ---------------------------------------------------------------------------
 echo; echo "=== TWICE: two shares of one claim at once ==="

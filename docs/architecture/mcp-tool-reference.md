@@ -746,11 +746,14 @@ not-found error as an unknown id, and nothing is written.
 
 ## narrow_claims
 
-Narrows the caller's own claims through the definer
-`epigraph_narrow_claims(claim_ids, to, reason)` (migration 396).
+Narrows the caller's own claims, or takes back the caller's own share or
+publicize, through the definer `epigraph_narrow_claims(claim_ids, to, reason)`
+(migrations 396 and 439).
 
 **Whose claims.** Claims the caller wrote, or that an agent the caller operates
-wrote. Only a person may narrow: an operated agent or a service is refused.
+wrote; and claims anyone wrote that the caller's own share or publicize moved,
+inside the undo window and until a later share, publicize or undo replaces that
+act. Only a person may narrow: an operated agent or a service is refused.
 
 **The two moves.**
 
@@ -761,7 +764,8 @@ wrote. Only a person may narrow: an operated agent or a service is refused.
 
 **When it is admitted.**
 
-- When no current reader loses the claim (`admitted_by: no_reader_loses`), or
+- When no current reader loses the claim and it is the caller's own
+  (`admitted_by: no_reader_loses`), or
 - inside the undo window (48 hours by default) of the caller's OWN
   `publicize_claims` or `share_claims_with_team` of those same claims
   (`admitted_by: undo_window`), and only while nobody outside the narrower

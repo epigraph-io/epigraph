@@ -208,8 +208,8 @@ pub async fn share_claims_with_team(
     respond(report, dry_run)
 }
 
-/// `narrow_claims` (migration 396, backlog c83619e4): a person takes their own
-/// claims back from public to their group (`to: group`) or from a team to
+/// `narrow_claims` (migrations 396 and 439): a person takes their own claims, or
+/// the claims their own act moved, back from public to their group (`to: group`) or from a team to
 /// their home group (`to: private`), admitted only when no current reader
 /// loses them or inside the undo window of their own publicize or share
 /// (`epigraph_engine::visibility_act::narrow_claims`). One stamped
@@ -218,7 +218,7 @@ pub async fn share_claims_with_team(
 /// # Errors
 /// `INVALID_PARAMS` for a bad request or a claim the caller cannot read (as if
 /// missing); `INVALID_REQUEST` for a refusal (`SHR11`, `SHR13`, not a person,
-/// not the caller's own claim, ...), with nothing changed.
+/// neither the caller's claim nor its act, ...), with nothing changed.
 pub async fn narrow_claims(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
