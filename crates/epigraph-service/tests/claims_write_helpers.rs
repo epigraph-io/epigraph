@@ -26,7 +26,9 @@ const CLAIMS_ONLY: &[&str] = &[
     "emit_verb_edge_best_effort",
     "store_embedding_author_stamped",
     "store_embedding_author_stamped_for",
+    "submission_evidence",
     "wire_ds_for_new_claim_in_tx",
+    "write_submission",
 ];
 
 fn crates_root() -> PathBuf {

@@ -18,15 +18,20 @@
 
 use std::future::Future;
 
-use epigraph_core::Claim;
+use epigraph_core::{
+    AgentId, Claim, ClaimId, Evidence, EvidenceType, Methodology, ReasoningTrace, TraceInput,
+};
+use epigraph_crypto::ContentHasher;
 use epigraph_db::repos::EdgeSigningKey;
-use epigraph_db::{ClaimRepository, EdgeRepository};
+use epigraph_db::{ClaimRepository, EdgeRepository, EvidenceRepository, ReasoningTraceRepository};
 use serde_json::json;
 use sqlx::{Acquire, PgConnection};
 
-use crate::ctx::{author_write_authority, ServiceHost};
+use crate::ctx::{author_write_authority, Ctx, ServiceHost};
+use crate::ds_auto;
 use crate::errors::{
-    internal_error, internal_error_logged, internal_error_text, Fault, ServiceError,
+    db_caller_error, internal_error, internal_error_logged, internal_error_text, Fault,
+    ServiceError,
 };
 
 /// A host that can turn a claim's text into an embedding vector: the MCP
@@ -646,4 +651,381 @@ pub async fn wire_ds_for_new_claim_in_tx(
     }
 
     Ok(result)
+}
+
+/// One submission, as [`write_submission`] writes it: a front end's validated
+/// and resolved input, borrowed. What the front end decided before the write
+/// (the novelty gate, the truth seeded into `claim`) arrives as values.
+#[derive(Debug, Clone)]
+pub struct Submission<'a> {
+    /// The author (`claims.agent_id`), whose viewer stamped the transaction.
+    pub agent_id: uuid::Uuid,
+    /// [`Self::agent_id`], typed.
+    pub agent_id_typed: AgentId,
+    /// The server's agent, whose key signs the claim and its evidence.
+    pub signer_agent_id: uuid::Uuid,
+    /// The server's public key.
+    pub pub_key: [u8; 32],
+    /// The caller's confidence, in `[0, 1]`.
+    pub confidence: f64,
+    /// The weight the DS wiring discounts that confidence by.
+    pub weight: f64,
+    /// The claim to insert, content-hashed and signed.
+    pub claim: &'a Claim,
+    /// The labels to union onto the claim, already validated.
+    pub labels: &'a [String],
+    /// The methodology's trust bucket.
+    pub methodology: Methodology,
+    /// The methodology string as submitted, kept verbatim on the trace.
+    pub submitted_methodology: &'a str,
+    /// The `reasoning_traces.reasoning_type` of that string.
+    pub reasoning_type: &'static str,
+    /// The caller's reasoning, when it gave one.
+    pub reasoning: Option<&'a str>,
+    /// The evidence body.
+    pub evidence_data: &'a str,
+    /// The evidence type, parsed.
+    pub evidence_type: &'a EvidenceType,
+    /// The caller's source URL, stored in `evidence.source_url`.
+    pub source_url: Option<&'a str>,
+    /// The resolved `visibility` / `group_id` (docs/tenancy/claim-visibility-controls.md).
+    pub tenancy: &'a epigraph_db::ResolvedWriteDecl,
+    /// How the front end's write path classified this submission: the
+    /// properties recorded on its verb-edge (backlog c9e81bb0).
+    pub gate: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What [`write_submission`] wrote.
+#[derive(Debug)]
+pub struct WrittenSubmission {
+    /// The canonical claim: the one inserted, or the existing one a
+    /// content-hash hit answered with.
+    pub claim: Claim,
+    /// Whether this submission inserted it.
+    pub was_created: bool,
+    /// The DS wiring's result, on a creation only.
+    pub ds: Option<ds_auto::DsAutoResult>,
+    /// Where the claim actually is (an existing claim keeps its own, D-V4).
+    pub tenancy: epigraph_db::WriteTenancyReport,
+}
+
+/// Why [`write_submission`] wrote nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteSubmissionError {
+    /// The claim already exists with this content and already holds this
+    /// `evidence_data` in the evidence row's tenancy, so the new evidence row
+    /// duplicates one it has (backlog 24719c37). The caller's input: a front
+    /// end names the claim and the input to change.
+    #[error("claim {claim_id} already holds this evidence_data")]
+    EvidenceDataAlreadyOnClaim {
+        /// The existing claim.
+        claim_id: uuid::Uuid,
+    },
+    /// Any other failure, by class.
+    #[error(transparent)]
+    Service(#[from] ServiceError),
+}
+
+/// This submission's evidence row for `claim_id`, signed by this server: the
+/// submission's own claim, or the existing claim it corroborates.
+#[must_use]
+pub fn submission_evidence(server: &Ctx, sub: &Submission<'_>, claim_id: ClaimId) -> Evidence {
+    let evidence_hash = ContentHasher::hash(sub.evidence_data.as_bytes());
+    // `Evidence::agent_id` IS `evidence.signer_id` (the table has no author
+    // column), and the digest is signed with THIS SERVER's key below. So it names
+    // the signer, not the author: naming the author recorded a caller's agent as
+    // the signer of a signature it never made, which `SignatureVerifier` then
+    // checks against the wrong public key.
+    let mut e = Evidence::new(
+        AgentId::from_uuid(sub.signer_agent_id),
+        sub.pub_key,
+        evidence_hash,
+        sub.evidence_type.clone(),
+        Some(sub.evidence_data.to_string()),
+        claim_id,
+    );
+    e.signature = Some(
+        server
+            .signer
+            .sign_entity(epigraph_crypto::SignedEntity::Evidence, &evidence_hash),
+    );
+    // The row signature above covers `content_hash` (BLAKE3 of
+    // evidence_data) only. A dataset's structured fields (root, manifest
+    // digest, counts) get a signature of their own, bound to this row's
+    // evidence and claim ids, under the separate `Dataset` signing domain,
+    // so the bytes every existing evidence signature covers are unchanged
+    // (backlog c8beb101). A no-op for any other evidence type.
+    e.evidence_type
+        .attest_dataset(e.id, e.claim_id, &server.signer);
+    e
+}
+
+/// Phase 2 of a submission: every write, on the caller's author-stamped
+/// transaction. See the comment at the top of the body for why they share one.
+/// The caller COMMITs.
+///
+/// # Errors
+/// [`WriteSubmissionError::EvidenceDataAlreadyOnClaim`] when a content-hash
+/// hit repeats evidence the claim already holds, else the failed step's
+/// [`ServiceError`]. The caller drops the transaction on either, so nothing is
+/// written.
+pub async fn write_submission(
+    conn: &mut sqlx::PgConnection,
+    server: &Ctx,
+    viewer: &epigraph_db::visibility::Viewer,
+    sub: &Submission<'_>,
+    tool_name: &'static str,
+) -> Result<WrittenSubmission, WriteSubmissionError> {
+    let Submission {
+        agent_id,
+        agent_id_typed,
+        signer_agent_id,
+        pub_key,
+        confidence,
+        weight,
+        claim,
+        methodology,
+        ..
+    } = sub;
+    let (agent_id, agent_id_typed, signer_agent_id, pub_key, confidence, weight) = (
+        *agent_id,
+        *agent_id_typed,
+        *signer_agent_id,
+        *pub_key,
+        *confidence,
+        *weight,
+    );
+    // ── THE ONE TRANSACTION THIS SUBMISSION RUNS IN ─────────────────────
+    //
+    // Claim + labels + Trace + Evidence + the two verb-edges + `update_trace_id`
+    // all run on ONE connection stamped from the AUTHOR's viewer. Two defects
+    // are closed by the same construction, which is why it is one change:
+    //
+    // 1. **42501.** Nothing on the MCP path stamped the session GUCs migration
+    //    077's policies read, so `epigraph_writable_groups` was `{}` and the
+    //    `reasoning_traces` INSERT was refused — on a connection where the claim
+    //    INSERT had already been admitted by an orphan `claims_privacy` policy.
+    // 2. **Non-atomic writes.** Every step used to take its own pool checkout,
+    //    so a refused trace left a COMMITTED claim with no trace, no evidence
+    //    and no AUTHORED edge, and returned an error carrying no claim id — the
+    //    caller could not even find what it had created.
+    //
+    // Follows `epigraph-api/src/routes/groups.rs::rotate_key`'s "why the whole
+    // body runs on `ScopedPool::begin_as`"; this is that pattern, not a new one.
+    //
+    // The DS auto-wire is INSIDE it too (see below, before COMMIT). Only the
+    // embedding is deliberately outside, below the commit: that is CLAUDE.md's
+    // policy (best-effort, post-commit, warn on failure, never block the write),
+    // and a provider round trip must not hold a transaction open.
+
+    // Idempotent canonical claim create + its verb-edge (AUTHORED on a
+    // creation, CORROBORATED on a dedup hit).
+    // The AUTHORED / CORROBORATED / DERIVED_FROM / HAS_TRACE verb-edges are attested at
+    // INSERT by this server's key (R-49/R-50); the signer is not their author.
+    let edge_key = server.edge_signing_key().await?;
+    let (claim, was_created) = create_claim_idempotent_gated(
+        &mut *conn,
+        viewer,
+        claim,
+        Some(signer_agent_id),
+        tool_name,
+        Some(edge_key),
+        sub.tenancy.decl,
+        Some(sub.gate.clone()),
+    )
+    .await?;
+    let claim_uuid = claim.id.as_uuid();
+    let tenancy = claim_tenancy_report(&mut *conn, claim_uuid, sub.tenancy, was_created).await?;
+
+    // Already validated above, before the claim write. This call can now only
+    // fail for server-side reasons; `db_caller_error` keeps those
+    // INTERNAL_ERROR while still reporting a caller-caused `InvalidData`
+    // correctly if a future label rule is added to the repo layer. Inside the
+    // transaction, so a rejected label no longer leaves a labelled-nothing claim.
+    if !sub.labels.is_empty() {
+        ClaimRepository::update_labels_conn(&mut *conn, claim_uuid, sub.labels, &[])
+            .await
+            .map_err(db_caller_error)?;
+    }
+
+    // Build Evidence + Trace from this submission. Both are noun-claims with
+    // their own UUIDs and signatures regardless of was_created.
+    let evidence_with_sig = submission_evidence(server, sub, claim.id);
+
+    let explanation = sub.reasoning.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "Claim submitted via MCP with {} methodology",
+            sub.submitted_methodology
+        )
+    });
+    let trace = ReasoningTrace::new(
+        agent_id_typed,
+        pub_key,
+        *methodology,
+        vec![TraceInput::Evidence {
+            id: evidence_with_sig.id,
+        }],
+        confidence,
+        explanation,
+    );
+
+    // Persist Trace + Evidence on every submission. In the transaction: a
+    // refusal here now rolls the claim back instead of committing it as an
+    // orphan.
+    //
+    // The trace's reasoning_type comes from the SUBMITTED string, not the
+    // coarser `methodology` bucket, so a direct observation is stored as
+    // `observational` rather than `statistical` (backlog e207bb6d). The string
+    // itself is kept verbatim at `properties.submitted_methodology`. It is the
+    // EFFECTIVE string, defaults included: a `batch_submit_claims` entry that
+    // omitted `methodology` records `BATCH_DEFAULT_METHODOLOGY`, and a
+    // `resolve_backlog_item` call without one records `expert_elicitation`.
+    ReasoningTraceRepository::create_with_reasoning_type(
+        &mut *conn,
+        &trace,
+        claim.id,
+        sub.reasoning_type,
+        Some(sub.submitted_methodology),
+    )
+    .await
+    .map_err(internal_error)?;
+    // The caller's URL goes in `evidence.source_url` whatever the evidence
+    // type: `empirical` evidence (an `Observation`) has no URL slot of its own,
+    // so the column is the only place it can live (backlog 43ab8c73). With
+    // the creation BBA's `evidence_id` (below) it is the source identity that
+    // lets a later re-sighting of the same page fold as a repeat, not as
+    // corroboration (backlog 4c42c0bf).
+    EvidenceRepository::create_with_source_url(
+        &mut *conn,
+        &evidence_with_sig,
+        sub.source_url
+            .or_else(|| EvidenceRepository::source_url_of(&evidence_with_sig.evidence_type)),
+        // The evidence's own edge to the claim, in this transaction (backlog
+        // 2d60f619). A submission's evidence supports its claim: its BBA is
+        // built with `supports: true`.
+        epigraph_db::EvidenceEdge::supports(Some(edge_key)),
+    )
+    .await
+    // Only a content-hash hit can get here with a duplicate: the claim
+    // already holds this `evidence_data` in the evidence row's tenancy (the
+    // per-owner de-duplication, migration 171). A named refusal, not an
+    // internal error (backlog 24719c37); the caller drops the transaction,
+    // so the label merge and the trace above are undone with it.
+    .map_err(|e| match e {
+        epigraph_db::DbError::DuplicateKey { .. } => {
+            WriteSubmissionError::EvidenceDataAlreadyOnClaim {
+                claim_id: claim_uuid,
+            }
+        }
+        other => internal_error(other).into(),
+    })?;
+
+    // Verb-edges: every submission references its own Evidence + Trace.
+    // Emitted on both branches per the architecture doc's "re-occurrence
+    // = new edge" rule (S3a Task 6, fix #1).
+    // The was_created marker on properties lets queries distinguish
+    // first-create from resubmit edges.
+    //
+    // SAVEPOINT-wrapped rather than `let _ =`: inside a transaction a failed
+    // INSERT aborts everything that follows, so a swallowed edge error would
+    // surface at COMMIT as `current transaction is aborted` with the real cause
+    // lost. `emit_verb_edge_best_effort` keeps the architecture doc's
+    // best-effort policy without that trade.
+    //
+    // Note: the API handler at routes/claims.rs still follows the pre-S3a
+    // skip-on-resubmit rule. Aligning the API to MCP's accumulating semantics is
+    // spec backlog item #10.
+    emit_verb_edge_best_effort(
+        &mut *conn,
+        claim_uuid,
+        "claim",
+        evidence_with_sig.id.as_uuid(),
+        "evidence",
+        "DERIVED_FROM",
+        Some(serde_json::json!({"was_created": was_created})),
+        tool_name,
+        Some(edge_key),
+    )
+    .await?;
+    emit_verb_edge_best_effort(
+        &mut *conn,
+        claim_uuid,
+        "claim",
+        trace.id.as_uuid(),
+        "trace",
+        "HAS_TRACE",
+        Some(serde_json::json!({"was_created": was_created})),
+        tool_name,
+        Some(edge_key),
+    )
+    .await?;
+
+    // A resubmit whose canonical claim has NO `trace_id` is a PRE-EXISTING
+    // ORPHAN — the residue of a submission that committed the claim and then
+    // lost its trace to the 42501. `was_created` is false for it, so the old
+    // code skipped `update_trace_id` and returned bare HTTP success forever: the
+    // retry a caller performs precisely to repair the row could not repair it.
+    // This submission already wrote a fresh Trace and Evidence above, so linking
+    // them is the repair. Gated on `trace_id.is_none()` alone, never widened to
+    // every resubmit: relinking a claim that already has a canonical trace would
+    // rewrite settled provenance.
+    let needs_trace_link = was_created || claim.trace_id.is_none();
+    if needs_trace_link {
+        ClaimRepository::update_trace_id_conn(&mut *conn, claim.id, trace.id)
+            .await
+            .map_err(internal_error)?;
+    }
+
+    // DS auto-wire: FIRST-CREATE ONLY, and that asymmetry with the embed below is
+    // deliberate. Re-running it on an existing claim would combine the same mass
+    // into the same frame twice, so a resubmit must not; re-embedding a claim that
+    // has no vector is idempotent and is the only way a repaired orphan becomes
+    // recallable again.
+    //
+    // IN THIS TRANSACTION, BEFORE COMMIT, AND A FAILURE FAILS THE SUBMISSION.
+    // `claim_frames`, `mass_functions`, the cached-belief `UPDATE claims` and the
+    // `truth_value` derived from the pignistic land with the claim or not at all.
+    // It used to run post-commit and warn-only, so a wiring failure returned
+    // success with `belief: null` over a committed claim that had no BBA: partial
+    // state behind a success response. See
+    // `wire_ds_for_new_claim_in_tx` for why that is now safe to make
+    // fatal, and why retrying is safe.
+    let ds = if was_created {
+        Some(
+            wire_ds_for_new_claim_in_tx(
+                &mut *conn,
+                viewer,
+                agent_id,
+                claim_uuid,
+                ds_auto::DsAutoInput {
+                    confidence,
+                    weight,
+                    supports: true,
+                    // The caller's confidence, not the declared type's
+                    // (backlog 331f7e57); the declared type is on the
+                    // evidence row below.
+                    evidence_type: Some(
+                        epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE,
+                    ),
+                    // Written above in this transaction, so the FK holds.
+                    evidence_id: Some(evidence_with_sig.id.as_uuid()),
+                },
+                /* persist_truth_from_pignistic */ true,
+                tool_name,
+            )
+            .await?,
+        )
+    } else {
+        // Resubmit (Option B): verb-edges already emitted above, and the canonical
+        // trace stays as it is unless the claim had none (the orphan-repair arm
+        // above). No DS: canonical truth was set on first create.
+        None
+    };
+
+    Ok(WrittenSubmission {
+        claim,
+        was_created,
+        ds,
+        tenancy,
+    })
 }

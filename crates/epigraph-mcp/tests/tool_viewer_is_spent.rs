@@ -1083,20 +1083,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `ClaimRepository::update_labels_conn`, `ClaimRepository::update_trace_id_conn`,
     // `EvidenceRepository::create_with_source_url`,
     // `ReasoningTraceRepository::create_with_reasoning_type`,
-    // `claim_helper::emit_verb_edge_best_effort`; authority:
-    // `claim_helper::claim_tenancy_report`; no SQL: `submission_evidence` (builds and signs
-    // the evidence row in memory).
+    // `emit_verb_edge_best_effort`; authority: `claim_tenancy_report`; no SQL:
+    // `submission_evidence` (builds and signs the evidence row in memory).
+    // (Keyed by its service-crate path since backlog 371bd58a moved it.)
     (
-        "claims.rs",
+        "epigraph-service/src/claims.rs",
         "write_submission",
         &[
             "ClaimRepository::update_labels_conn",
             "ClaimRepository::update_trace_id_conn",
             "EvidenceRepository::create_with_source_url",
             "ReasoningTraceRepository::create_with_reasoning_type",
-            "claim_helper::claim_tenancy_report",
-            "claim_helper::emit_verb_edge_best_effort",
-            "claim_helper::emit_verb_edge_best_effort",
+            "claim_tenancy_report",
+            "emit_verb_edge_best_effort",
+            "emit_verb_edge_best_effort",
             "submission_evidence",
         ],
     ),
