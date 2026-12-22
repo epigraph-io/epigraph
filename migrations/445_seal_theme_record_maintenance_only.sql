@@ -13,8 +13,7 @@
 --     when elevated. The seal routes require an instance admin, so the
 --     sealing actor's own session read it;
 --   * WRITTEN by any session: 077's `security_events_append` admits every
---     unattributed row, so a record could be forged. A forged one only has a
---     theme relabelled from its public members, which discloses nothing.
+--     unattributed row, so a record could be forged.
 --
 -- CHANGE: two RESTRICTIVE policies, each AND-ed with the policies that exist.
 -- No existing policy is re-stated.
@@ -32,10 +31,6 @@
 --     chain cutoffs (`label_themes_llm.py --relabel-sealed-since`).
 -- The type is matched whole, ignoring case and surrounding blanks (396's
 -- form). The rest of the `privatization.` prefix is not reserved.
---
--- WHAT IT DOES NOT PROVE. A row written BEFORE this migration may be forged:
--- nothing on it says which session wrote it. Reading a forged one is harmless
--- (above). A holder of the maintenance DSN can still write any row.
 --
 -- WHO LOSES A READ: a custodian's application session, elevated or not, for
 -- this one type. Every other row reads as before, and `/api/v1/audit/security`
