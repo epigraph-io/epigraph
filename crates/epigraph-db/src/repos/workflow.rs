@@ -535,6 +535,10 @@ pub struct FlatWorkflowClaim {
     pub truth_value: Option<f64>,
     /// `claims.properties` (the outcome counters live here).
     pub properties: Option<serde_json::Value>,
+    /// `claims.is_current`: `false` once the workflow is retired or superseded.
+    pub is_current: bool,
+    /// `claims.visibility`.
+    pub visibility: String,
 }
 
 impl WorkflowRepository {
@@ -3637,7 +3641,8 @@ impl WorkflowRepository {
     /// `viewer` reads it; `None` for a claim `viewer` may not read, exactly as
     /// for an unknown id or a claim without the label. Run it on `viewer`'s
     /// STAMPED connection (a `ScopedRead` or a `ScopedTx`), so the in-query
-    /// predicate and the row security agree.
+    /// predicate and the row security agree. A retired workflow and a private one
+    /// `viewer` reads are both answered: `is_current` and `visibility` say so.
     ///
     /// Moved here from two inline statements in `epigraph-api`'s
     /// `routes/workflows.rs`: `get_workflow`'s flat fallback, which already
@@ -3654,7 +3659,8 @@ impl WorkflowRepository {
         id: Uuid,
     ) -> Result<Option<FlatWorkflowClaim>, DbError> {
         let sql = viewer.splice(
-            "SELECT c.id, c.content, c.truth_value, c.properties \
+            "SELECT c.id, c.content, c.truth_value, c.properties, c.is_current, \
+                    c.visibility::text AS visibility \
              FROM claims c WHERE c.id = $1 AND 'workflow' = ANY(c.labels) /* {VISIBILITY:c} */",
             2,
         );

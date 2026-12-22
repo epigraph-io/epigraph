@@ -91,7 +91,7 @@ pub struct ConventionResponse {
 /// Request to share a workflow skill to global scope
 #[derive(Debug, Deserialize)]
 pub struct ShareSkillRequest {
-    /// UUID of the workflow to share. It must be public already.
+    /// UUID of the workflow to share. It must be public already, and current.
     pub workflow_id: Uuid,
     /// The team that will own the shared copy; the caller must be able to
     /// write it. Omitted: the caller's default team, else the only team it
@@ -556,6 +556,46 @@ pub async fn list_skills(
     Ok(Json(results))
 }
 
+/// The flat workflow `share_skill` may copy: labelled `workflow`, public and
+/// current. A claim the caller cannot read and one that is no workflow are the
+/// same 404.
+async fn shareable_workflow(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    id: Uuid,
+) -> Result<epigraph_db::FlatWorkflowClaim, ApiError> {
+    let workflow = epigraph_db::WorkflowRepository::flat_workflow_claim(conn, viewer, id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound {
+            entity: "workflow".to_string(),
+            id: id.to_string(),
+        })?;
+    if workflow.visibility != epigraph_core::Visibility::Public.as_str() {
+        return Err(ApiError::Forbidden {
+            reason: "this workflow is not public, and a shared copy is; publish the workflow \
+                     first (publicize_claims), then share it. Nothing was written"
+                .to_string(),
+        });
+    }
+    if !workflow.is_current {
+        return Err(ApiError::Conflict {
+            reason: "this workflow is retired or superseded, and a shared copy would be current; \
+                     share its current version. Nothing was written"
+                .to_string(),
+        });
+    }
+    Ok(workflow)
+}
+
+/// The workflow stopped being shareable while it was being shared.
+fn source_changed() -> ApiError {
+    ApiError::Conflict {
+        reason: "the workflow changed while it was being shared (made private, retired or \
+                 relabelled); nothing was written"
+            .to_string(),
+    }
+}
+
 /// Share a workflow skill to global scope: a public copy owned by a team.
 ///
 /// `POST /api/v1/skills/share`
@@ -568,7 +608,11 @@ pub async fn list_skills(
 /// (`ClaimRepository::resolve_visibility_choice`): a team the sharer may not
 /// write is refused, and a personal group is never one.
 ///
-/// # Only a public workflow
+/// # Only a current, public workflow
+///
+/// The copy is current and labelled `workflow`, so sharing a retired workflow
+/// would bring it back, and sharing any other claim would list it as a skill.
+/// Both are refused.
 ///
 /// The copy is public, so copying a private workflow would publish it on the
 /// word of anyone who can read it. That is `publicize_claims`' act, under its
@@ -584,7 +628,10 @@ pub async fn list_skills(
 /// The copy has the original's exact content, so it is inserted with
 /// `create_strict_signed`: the deduplicating create answers with the original
 /// itself. In its place, a team that already owns a current claim with this
-/// content is answered 409, serialized per (content, team).
+/// content is answered 409. That holds against a concurrent share into the team
+/// and a concurrent create by the same author. It is not an invariant of the
+/// team: `POST /api/v1/claims` looks for duplicates per author, so another
+/// member can still record the same content there, before or after a share.
 ///
 /// With the API's signing key configured the copy is attested by the server,
 /// as `POST /api/v1/claims` attests its row; without one it is unsigned.
@@ -594,8 +641,10 @@ pub async fn list_skills(
 /// - 400: no `group_id`, and no single team is implied
 /// - 403: no `claims:write` scope, a team the caller may not write, or a
 ///   workflow that is not public
-/// - 404: the caller cannot read the workflow, or it does not exist
-/// - 409: the team already owns a current claim with this content
+/// - 404: the caller cannot read the workflow, it does not exist, or the claim
+///   is not labelled `workflow`
+/// - 409: the workflow is retired, or stopped being shareable during the
+///   request; or the team already owns a current claim with this content
 pub async fn share_skill(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
     _scope: crate::middleware::bearer::RequireScopeWrite,
@@ -633,29 +682,13 @@ pub async fn share_skill(
 
     let mut tx = state.write_as(&viewer, "share_skill").await?;
 
-    let workflow_not_found = || ApiError::NotFound {
-        entity: "workflow".to_string(),
-        id: request.workflow_id.to_string(),
-    };
-    let original = epigraph_db::ClaimRepository::get_by_id(
-        &mut *tx,
-        &viewer,
-        epigraph_core::ClaimId::from_uuid(request.workflow_id),
-    )
-    .await?
-    .ok_or_else(workflow_not_found)?;
-    let (_, visibility, _) =
-        epigraph_db::ClaimRepository::tenancy_on_session_conn(&mut tx, &[request.workflow_id])
-            .await?
-            .pop()
-            .ok_or_else(workflow_not_found)?;
-    if visibility != epigraph_core::Visibility::Public.as_str() {
-        return Err(ApiError::Forbidden {
-            reason: "this workflow is not public, and a shared copy is; publish the workflow \
-                     first (publicize_claims), then share it. Nothing was written"
-                .to_string(),
-        });
-    }
+    let original = shareable_workflow(&mut tx, &viewer, request.workflow_id).await?;
+    let truth = original
+        .truth_value
+        .and_then(|t| epigraph_core::TruthValue::new(t).ok())
+        .ok_or_else(|| ApiError::InternalError {
+            message: format!("workflow {} has no usable truth value", original.id),
+        })?;
 
     let author = epigraph_core::AgentId::from_uuid(sharer);
     let pub_key = epigraph_db::AgentRepository::get_by_id(&mut *tx, author)
@@ -665,10 +698,14 @@ pub async fn share_skill(
         })?
         .public_key;
 
-    // Lock, then find, then insert: two shares into one team yield one copy.
+    // Lock, then find, then insert. The team's pair serializes two shares into
+    // it; the sharer's is the lock an ordinary create by the same author takes.
     let content_hash = epigraph_crypto::ContentHasher::hash(original.content.as_bytes());
-    epigraph_db::ClaimRepository::lock_content_hash_agent(&mut tx, content_hash.as_slice(), team)
-        .await?;
+    epigraph_db::ClaimRepository::lock_content_hash_agents(
+        &mut tx,
+        &[team, sharer].map(|id| (content_hash.to_vec(), id)),
+    )
+    .await?;
     if let Some(existing) = epigraph_db::ClaimRepository::find_current_by_content_hash_and_owner(
         &mut tx,
         &viewer,
@@ -684,12 +721,8 @@ pub async fn share_skill(
         });
     }
 
-    let mut shared_claim = epigraph_core::Claim::new(
-        original.content.clone(),
-        author,
-        pub_key,
-        original.truth_value,
-    );
+    let mut shared_claim =
+        epigraph_core::Claim::new(original.content.clone(), author, pub_key, truth);
     shared_claim.content_hash = content_hash;
     // The server attests the copy it inserts (backlog 953d5707).
     let signer_id = crate::edge_signer::attest_claim(state.edge_signing_key(), &mut shared_claim);
@@ -702,8 +735,11 @@ pub async fn share_skill(
     )
     .await
     .map_err(|e| {
-        // The membership can end between the resolution and this INSERT. A
-        // coded refusal (e.g. ROL01) keeps its own answer.
+        // The transaction is stamped with the groups the viewer had when the
+        // request came in, while the team was resolved after that: a team the
+        // caller joined in between is resolved but not in the stamp. (One it
+        // LEFT since then is still in the stamp, so that share lands.) A coded
+        // refusal (e.g. ROL01) keeps its own answer.
         let refused = crate::errors::db_is_insufficient_privilege(&e);
         match ApiError::from(e) {
             ApiError::DatabaseError { .. } if refused => crate::errors::write_refused("copy"),
@@ -733,7 +769,9 @@ pub async fn share_skill(
     )
     .await?;
     // From the copy to the original. Between two public claims the edge is its
-    // writer's (migration 120, D8), so the sharer can retract it.
+    // writer's today (migration 120, D8), so the sharer can retract it. That is
+    // interim: decision 88a74b48 gives such an edge to its source claim's group,
+    // here the team, and needs a migration of its own.
     let edge_id = epigraph_db::EdgeRepository::create_signed_conn(
         &mut tx,
         state.edge_signing_key(),
@@ -746,7 +784,26 @@ pub async fn share_skill(
         None,
         None,
     )
-    .await?;
+    .await
+    .map_err(|e| match e {
+        // The copy is this transaction's own row, so the endpoint that is gone
+        // is the original: the caller can no longer read it.
+        epigraph_db::DbError::ForeignKeyViolation { .. } => source_changed(),
+        other => other.into(),
+    })?;
+
+    // Again, LAST: the original may have been made private, retired or
+    // relabelled since it was read above. This narrows that window to the
+    // commit itself; it does not close it (a row lock would take the UPDATE
+    // policy, which refuses another group's row).
+    shareable_workflow(&mut tx, &viewer, request.workflow_id)
+        .await
+        .map_err(|e| match e {
+            ApiError::NotFound { .. } | ApiError::Forbidden { .. } | ApiError::Conflict { .. } => {
+                source_changed()
+            }
+            other => other,
+        })?;
     tx.commit().await?;
 
     // After the commit, so a failed embed changes nothing.

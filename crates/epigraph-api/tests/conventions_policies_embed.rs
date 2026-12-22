@@ -140,6 +140,17 @@ async fn assert_learn_convention_embeds(pool: PgPool, state: AppState) {
     );
 }
 
+/// A public claim labelled `workflow`, the only kind `share_skill` copies.
+async fn public_workflow(pool: &PgPool, author: Uuid, content: &str) -> Uuid {
+    let id = seed_public_claim(pool, author, content).await;
+    sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("label the workflow");
+    id
+}
+
 /// A sharer and the one team it writes, which `share_skill` then implies.
 async fn sharer_with_a_team(pool: &PgPool) -> Uuid {
     let (sharer, _) = seed_human_operator(pool, "sharer").await;
@@ -152,7 +163,7 @@ async fn share_skill_embeds_the_shared_copy(pool: PgPool) {
     let state = app_role_state(&pool).await;
     let (author, _) = seed_agent_with_group(&pool, "workflow-author").await;
     let sharer = sharer_with_a_team(&pool).await;
-    let workflow = seed_public_claim(&pool, author, "a workflow worth sharing").await;
+    let workflow = public_workflow(&pool, author, "a workflow worth sharing").await;
 
     let Some(Extension(write)) = token(sharer, ClientType::Service, "claims:write") else {
         unreachable!("token always returns a context")
@@ -197,7 +208,7 @@ async fn share_skill_stores_a_vector_only_from_the_owning_provider(pool: PgPool)
         let state = app_role_state(&pool)
             .await
             .with_embedding_provider(provider);
-        let workflow = seed_public_claim(
+        let workflow = public_workflow(
             &pool,
             author,
             &format!("a workflow shared under {provider:?}"),

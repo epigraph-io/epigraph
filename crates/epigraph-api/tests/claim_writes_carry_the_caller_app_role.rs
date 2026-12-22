@@ -504,10 +504,12 @@ async fn a_non_writers_forget_leaves_a_public_conventions_truth(pool: PgPool) {
 
 const SKILL: &str = "own16 shared workflow";
 
-/// A public workflow with the content hash production stores, which is the one
-/// the copy will have: a deduplicating insert would answer with this claim.
+/// A public claim labelled `workflow`, with the content hash production stores,
+/// which is the one the copy will have: a deduplicating insert would answer
+/// with this claim.
 async fn workflow(pool: &PgPool, author: Uuid, group: Uuid) -> Uuid {
     let id = public_claim(pool, author, group, SKILL).await;
+    label(pool, id, "workflow").await;
     sqlx::query("UPDATE claims SET content_hash = $2 WHERE id = $1")
         .bind(id)
         .bind(epigraph_crypto::ContentHasher::hash(SKILL.as_bytes()).as_slice())
@@ -515,6 +517,25 @@ async fn workflow(pool: &PgPool, author: Uuid, group: Uuid) -> Uuid {
         .await
         .expect("real content hash");
     id
+}
+
+/// Make `label` the claim's only label.
+async fn label(pool: &PgPool, claim: Uuid, label: &str) {
+    sqlx::query("UPDATE claims SET labels = ARRAY[$2] WHERE id = $1")
+        .bind(claim)
+        .bind(label)
+        .execute(pool)
+        .await
+        .expect("label");
+}
+
+/// Retire the claim. A retired row holds no vector (`chk_deprecated_no_embedding`).
+async fn retire(pool: &PgPool, claim: Uuid) {
+    sqlx::query("UPDATE claims SET is_current = false, embedding = NULL WHERE id = $1")
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("retire");
 }
 
 /// A team with `members`. Its `did_key` is outside the group verbs' namespace,
@@ -737,6 +758,7 @@ async fn a_private_workflow_is_not_shared(pool: PgPool) {
     let (w, _) = fixture::seed_agent_with_group(&pool, "own16-writer").await;
     let t = team(&pool, "own16 private", &[(w, "writer")]).await;
     let private = fixture::seed_group_claim(&pool, w, t, "own16 private workflow").await;
+    label(&pool, private, "workflow").await;
     let (z, _) = fixture::seed_agent_with_group(&pool, "own16-outsider").await;
     let z_team = team(&pool, "own16 outsider", &[(z, "writer")]).await;
     for (kind, state) in [
@@ -751,8 +773,173 @@ async fn a_private_workflow_is_not_shared(pool: PgPool) {
     }
 }
 
+/// A retired workflow is not brought back by sharing it, and a public claim
+/// that is no workflow does not become a skill. The control: the same claim,
+/// labelled, is shared.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_current_workflow_is_shared(pool: PgPool) {
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let (sharer, _) = fixture::seed_agent_with_group(&pool, "own16-sharer").await;
+    let t = team(&pool, "own16 current", &[(sharer, "writer")]).await;
+    let retired = workflow(&pool, author, author_group).await;
+    retire(&pool, retired).await;
+    let fact = public_claim(&pool, author, author_group, "own16 just a fact").await;
+    label(&pool, fact, "fact").await;
+    let app = app_state(&pool).await;
+    for (kind, state) in [("app", &app), ("superuser", &superuser_state(&pool).await)] {
+        let (status, body) = refused_share(&pool, state, sharer, retired, Some(t)).await;
+        assert_eq!(status, 409, "{kind}: {body}");
+        assert!(body.contains("retired"), "{kind}: {body}");
+        let (status, body) = refused_share(&pool, state, sharer, fact, Some(t)).await;
+        assert_eq!(status, 404, "{kind}: {body}");
+    }
+    label(&pool, fact, "workflow").await;
+    share(&pool, &app, sharer, fact, Some(t))
+        .await
+        .expect("CONTROL: labelled, it is shared");
+}
+
+/// Run `meanwhile` while a share of [`SKILL`] waits for the `(content, holder)`
+/// dedup lock, which is after it read the original and before it wrote
+/// anything; answers the share's outcome.
+async fn share_interrupted(
+    pool: &PgPool,
+    state: &AppState,
+    who: Uuid,
+    workflow_id: Uuid,
+    group: Uuid,
+    holder: Uuid,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> Result<ShareSkillResponse, ApiError> {
+    let mut lock = pool.begin().await.expect("begin");
+    let hash = epigraph_crypto::ContentHasher::hash(SKILL.as_bytes());
+    epigraph_db::ClaimRepository::lock_content_hash_agent(&mut lock, hash.as_slice(), holder)
+        .await
+        .expect("hold the lock");
+    let interrupt = async {
+        for _ in 0..400 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+                  WHERE l.locktype = 'advisory' AND NOT l.granted AND d.datname = current_database())",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("pg_locks");
+            if waiting {
+                meanwhile.await;
+                lock.commit().await.expect("release the lock");
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        false
+    };
+    let (out, waited) = tokio::join!(share(pool, state, who, workflow_id, Some(group)), interrupt);
+    assert!(waited, "PREMISE: the share waits for the lock: {out:?}");
+    out
+}
+
+/// A workflow that stops being shareable during the request is not shared: a
+/// clear 409, and no part of the write is left (the copy, its labels and its
+/// AUTHORED edge are already written when the refusal comes). Made private is
+/// measured for a sharer who still reads it, where only the last check
+/// refuses, and for one who no longer does, where the SHARED_BY edge does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_that_changes_during_the_share_leaves_nothing_written(pool: PgPool) {
+    let state = app_state(&pool).await;
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let (sharer, _) = fixture::seed_agent_with_group(&pool, "own16-sharer").await;
+    let t = team(&pool, "own16 target", &[(sharer, "writer")]).await;
+    let source_team = team(&pool, "own16 source", &[(sharer, "writer")]).await;
+    let private = "UPDATE claims SET visibility = 'group' WHERE id = $1";
+    for (what, owner, change) in [
+        ("private, still read", source_team, private),
+        ("private, no longer read", author_group, private),
+        (
+            "retired",
+            author_group,
+            "UPDATE claims SET is_current = false, embedding = NULL WHERE id = $1",
+        ),
+        (
+            "relabelled",
+            author_group,
+            "UPDATE claims SET labels = ARRAY['fact'] WHERE id = $1",
+        ),
+    ] {
+        let original = workflow(&pool, author, owner).await;
+        let before = rows(&pool).await;
+        let change = async {
+            let done = sqlx::query(change).bind(original).execute(&pool).await;
+            assert_eq!(done.expect(what).rows_affected(), 1, "PREMISE: {what}");
+        };
+        let e = share_interrupted(&pool, &state, sharer, original, t, t, change)
+            .await
+            .expect_err(what);
+        let (status, body) = rendered(e).await;
+        assert_eq!(status, 409, "{what}: {body}");
+        assert!(
+            body.contains("changed while it was being shared"),
+            "{what}: {body}"
+        );
+        assert_eq!(rows(&pool).await, before, "{what}: nothing is left");
+    }
+}
+
+/// A create by the sharer that lands in the team first is seen: the share
+/// waits for the create's own `(content, author)` lock, then answers 409.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_waits_for_the_sharers_own_create_of_the_same_content(pool: PgPool) {
+    let state = app_state(&pool).await;
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let original = workflow(&pool, author, author_group).await;
+    let (sharer, _) = fixture::seed_agent_with_group(&pool, "own16-sharer").await;
+    let t = team(&pool, "own16 race", &[(sharer, "writer")]).await;
+    let created = async {
+        workflow(&pool, sharer, t).await;
+    };
+    let e = share_interrupted(&pool, &state, sharer, original, t, sharer, created)
+        .await
+        .expect_err("the team owns this content now");
+    let (status, body) = rendered(e).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("already owns this content"), "{body}");
+}
+
+/// A team joined after the request's groups were resolved is no team of the
+/// transaction's stamp: the database refuses the copy, and the answer is a 403
+/// that says so, not a 500.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_team_joined_after_the_viewer_was_resolved_is_a_403(pool: PgPool) {
+    let state = app_state(&pool).await;
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let original = workflow(&pool, author, author_group).await;
+    let (sharer, _) = fixture::seed_agent_with_group(&pool, "own16-sharer").await;
+    let stale = viewer(&pool, sharer).await;
+    let t = team(&pool, "own16 joined late", &[(sharer, "writer")]).await;
+    let before = rows(&pool).await;
+    let e = share_skill(
+        RequireScopeWrite(auth(sharer)),
+        stale,
+        State(state.clone()),
+        Json(ShareSkillRequest {
+            workflow_id: original,
+            group_id: Some(t),
+        }),
+    )
+    .await
+    .expect_err("the stamp does not carry the team");
+    let (status, body) = rendered(e).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("no write authority"), "{body}");
+    assert_eq!(rows(&pool).await, before, "nothing written");
+    share(&pool, &state, sharer, original, Some(t))
+        .await
+        .expect("CONTROL: the next request carries the team");
+}
+
 /// One team holds one current copy: a repeat, by any of its writers, is a 409,
-/// and of two concurrent shares one lands. Another team still gets its own.
+/// and of two concurrent shares one lands. Another team still gets its own, and
+/// a retired copy does not stand in the way of a new one.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_team_gets_one_copy_of_a_workflow(pool: PgPool) {
     let state = app_state(&pool).await;
@@ -782,6 +969,10 @@ async fn a_team_gets_one_copy_of_a_workflow(pool: PgPool) {
     share(&pool, &state, b, original, Some(other))
         .await
         .expect("CONTROL: another team gets its own copy");
+    retire(&pool, won.shared_claim_id).await;
+    share(&pool, &state, a, original, Some(t))
+        .await
+        .expect("the team holds no current copy now");
 }
 
 /// A team the sharer writes only through its live human: the copy is still the

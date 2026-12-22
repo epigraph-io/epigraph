@@ -647,17 +647,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // The source is read through the viewer. The copy, its labels and edges
     // are ONE transaction stamped with the sharer's viewer (backlog d7368e01),
     // so the claims trigger and WITH CHECK decide the write; the writable team
-    // comes from a definer bound to that principal. The tenancy read is on the
-    // same stamped transaction, of the claim just read through the viewer.
+    // comes from a definer bound to that principal.
     (
         "conventions.rs",
         "share_skill",
         &[
             "AgentRepository::get_by_id",
             "ClaimRepository::create_strict_signed",
-            "ClaimRepository::lock_content_hash_agent",
+            "ClaimRepository::lock_content_hash_agents",
             "ClaimRepository::resolve_visibility_choice",
-            "ClaimRepository::tenancy_on_session_conn",
             "ClaimRepository::update_labels_conn",
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_signed_conn",

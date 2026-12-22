@@ -6874,8 +6874,8 @@ impl ClaimRepository {
     ///
     /// The dedup probe of a write whose unit is the owning team, not the
     /// author (`POST /api/v1/skills/share`). A caller that inserts on a miss
-    /// first takes [`Self::lock_content_hash_agent`] with `owner_group` in the
-    /// agent's place.
+    /// first takes [`Self::lock_content_hash_agents`] for `(hash, owner_group)`
+    /// and `(hash, author)`.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -6947,8 +6947,9 @@ impl ClaimRepository {
     /// ([`Self::create_conn`], and [`Self::create`] / [`Self::create_with_tx`],
     /// which delegate to it), [`Self::consolidate_act_conn`]'s "identical
     /// merged claim already exists" probe, the `method_search` maintenance
-    /// binary in `epigraph-cli`, and `POST /api/v1/skills/share`, whose unit is
-    /// the owning team: it passes the TEAM's id in the agent's place.
+    /// binary in `epigraph-cli`, and `POST /api/v1/skills/share`, which locks
+    /// its author's pair and, because its unit is the owning team, also the pair
+    /// with the TEAM's id in the agent's place.
     /// Each takes it BEFORE the find that decides its insert, and before any row
     /// lock of its own. `create_conn` and `method_search` first run an unlocked
     /// find that answers only a hit.

@@ -474,6 +474,11 @@ async fn a_viewer_holding_handlers_edge_is_the_callers(pool: PgPool) {
     let (w, w_g) = seed_agent_with_group(&pool, "http-sharer-w").await;
     let (z, _) = seed_agent_with_group(&pool, "http-bystander-z").await;
     let workflow = seed_public_claim(&pool, author, "w12b http shared workflow").await;
+    sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = $1")
+        .bind(workflow)
+        .execute(&pool)
+        .await
+        .expect("label the workflow");
     let convention = seed_public_claim(&pool, author, "w12b http convention").await;
 
     // share_skill: the copy is the team's, its SHARED_BY edge is W's.
