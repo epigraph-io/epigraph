@@ -22,8 +22,8 @@ A new endpoint reads both with `routes/pagination.rs::PageParams`:
 Some existing endpoints keep their own query structs but take their page size
 from `PageParams::limit` with their own bounds: `routes/claims.rs` (20, max
 100; `/claims/needing-embeddings` 100, max 500), `routes/claims_query.rs` (20,
-max 100) and `routes/graph_layout.rs` (`/graph/links` 50, max 200;
-`/graph/themes/layout` 200, max 200).
+max 100), `routes/graph_layout.rs` (`/graph/links` 50, max 200;
+`/graph/themes/layout` 200, max 200) and `routes/tasks.rs` (50, max 100).
 `crates/epigraph-api/tests/page_limit_adoption_ratchet.rs` fails if one of
 these files bounds a limit locally again with `.clamp(`, `.min(`, `.max(`,
 `cmp::min(` or `cmp::max(` in an expression that mentions `limit`. It does not
@@ -94,6 +94,14 @@ Following the convention (`after`, `next_cursor`):
 - `routes/claim_context.rs::claim_context` (one cursor per list, with `list`).
 - `routes/agent_prompt_history.rs::get_prompt_history`. It also returns
   `truncated`, because a page can stop at a byte budget.
+- `routes/tasks.rs::list_tasks` (`GET /api/v1/tasks`). It answers with
+  `items`, `next_cursor` and `truncated`. Its `limit` defaults to 50 and is
+  clamped to `[1, 100]`. With `workflow_id` it reads oldest first, from a
+  `k1.` position; the state and pending listings read highest priority first,
+  so their position also carries the priority and has its own prefix (`tp1.`).
+  It answered with a bare array of every match until backlog 716288f9: an
+  array has no place for a cursor, and capping it would have cut the list
+  without saying so.
 - `routes/claims.rs::list_by_labels` (`GET /api/v1/claims/by-labels`) takes
   `after`, but it returns the next cursor in the `X-Next-Cursor` response
   header rather than in the body.

@@ -9,10 +9,13 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 #[cfg(feature = "db")]
-use epigraph_db::{TaskRepository, TaskRow};
+use epigraph_db::{TaskPriorityPosition, TaskRepository, TaskRow};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::pagination::PageParams;
+#[cfg(feature = "db")]
+use super::pagination::{Page, MAX_LIMIT};
 use crate::{errors::ApiError, state::AppState};
 
 // =============================================================================
@@ -50,6 +53,35 @@ impl From<TaskRow> for TaskResponse {
     }
 }
 
+/// One page of `GET /api/v1/tasks`.
+#[derive(Serialize, Debug)]
+pub struct TaskListResponse {
+    /// The tasks of this page, in the listing's order.
+    pub items: Vec<TaskResponse>,
+    /// True when more tasks follow this page: pass `next_cursor` back.
+    pub truncated: bool,
+    /// The `?after=` of the next page; `None` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+#[cfg(feature = "db")]
+impl TaskListResponse {
+    /// Cut `rows`, read with one row past `limit`, into a page.
+    fn from_overfetch(
+        rows: Vec<TaskRow>,
+        limit: i64,
+        cursor_of: impl FnOnce(&TaskRow) -> String,
+    ) -> Self {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let page = Page::from_overfetch(rows, limit, cursor_of);
+        Self {
+            truncated: page.next_cursor.is_some(),
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_cursor: page.next_cursor,
+        }
+    }
+}
+
 // =============================================================================
 // REQUEST TYPES
 // =============================================================================
@@ -70,7 +102,9 @@ pub struct CreateTaskRequest {
 pub struct ListTasksQuery {
     pub state: Option<String>,
     pub workflow_id: Option<Uuid>,
-    pub limit: Option<i64>,
+    /// `after` (the previous page's `next_cursor`) and `limit`.
+    #[serde(flatten)]
+    pub paging: PageParams,
 }
 
 /// Request body for assigning a task to an agent
@@ -199,40 +233,44 @@ pub async fn get_task(
 #[cfg(feature = "db")]
 const DEFAULT_TASK_LIMIT: i64 = 50;
 
-/// The page size a `limit` query value resolves to for the state and pending
-/// listings: the default when absent, clamped to the bounds the other list
-/// handlers use. A negative or zero value used to reach SQL `LIMIT` as
-/// written, and a large one was unbounded.
+/// The position `after` names in the priority order of the state and pending
+/// listings, `None` for the first page; a 400 on field `after` for a token
+/// those listings did not issue, a workflow listing's included.
 #[cfg(feature = "db")]
-fn list_limit(requested: Option<i64>) -> i64 {
-    requested
-        .unwrap_or(DEFAULT_TASK_LIMIT)
-        .clamp(super::claims::MIN_PAGE_LIMIT, super::claims::MAX_PAGE_LIMIT)
-}
-
-/// The cap a `limit` query value puts on a `workflow_id` listing: none when
-/// absent (a workflow listing has always returned every task of the
-/// workflow, and defaulting a cap would silently truncate it), otherwise the
-/// same clamp as [`list_limit`]. The value used to be ignored on this branch.
-#[cfg(feature = "db")]
-fn workflow_list_limit(requested: Option<i64>) -> Option<i64> {
-    requested.map(|limit| list_limit(Some(limit)))
+fn priority_position(paging: &PageParams) -> Result<Option<TaskPriorityPosition>, ApiError> {
+    paging
+        .after
+        .as_deref()
+        .map(|token| {
+            TaskPriorityPosition::decode(token).ok_or_else(|| ApiError::ValidationError {
+                field: "after".to_string(),
+                reason: "not a cursor this listing issued: pass back next_cursor unchanged, \
+                         with the same filters"
+                    .to_string(),
+            })
+        })
+        .transpose()
 }
 
 /// List tasks
 ///
 /// GET /api/v1/tasks
 ///
-/// Optional query params: state, workflow_id, limit.
+/// Optional query params: state, workflow_id, limit, after.
 ///
 /// - `state` alone returns tasks in exactly that state; with no `state` and no
-///   `workflow_id` the pending tasks (`created` / `queued`) are returned.
-/// - `limit` (default 50) is clamped to `[MIN_PAGE_LIMIT, MAX_PAGE_LIMIT]` and
-///   applies to those two listings.
+///   `workflow_id` the pending tasks (`created` / `queued`) are returned. Both
+///   list the highest priority first, then the oldest.
 /// - `workflow_id` returns the workflow's tasks oldest first, only those in
-///   `state` when it is also given. A `limit` there is clamped the same way
-///   and applied after the state filter; with no `limit` every matching task
-///   of the workflow is returned, as before.
+///   `state` when it is also given.
+///
+/// Every listing is paged: at most `limit` tasks (default 50, clamped to
+/// `[1, MAX_LIMIT]`), counted after the filters. When more follow, the
+/// response has `truncated: true` and a `next_cursor`; pass it back as
+/// `after`, with the same filters, for the next page. The last page has
+/// `truncated: false` and a null cursor. A cursor is a position, not a
+/// snapshot: a task whose state changes between pages can enter or leave a
+/// listing filtered by state.
 ///
 /// Requires `tasks:read`; a request with no `AuthContext` is refused (401).
 #[cfg(feature = "db")]
@@ -240,7 +278,7 @@ pub async fn list_tasks(
     State(state): State<AppState>,
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Query(params): Query<ListTasksQuery>,
-) -> Result<Json<Vec<TaskResponse>>, ApiError> {
+) -> Result<Json<TaskListResponse>, ApiError> {
     let Some(axum::Extension(ref auth)) = auth_ctx else {
         return Err(ApiError::Unauthorized {
             reason: "authentication required".to_string(),
@@ -248,34 +286,29 @@ pub async fn list_tasks(
     };
     crate::middleware::scopes::check_scopes(auth, &["tasks:read"])?;
 
-    let rows = match (params.state.as_deref(), params.workflow_id) {
-        // Filter by workflow_id (and by state when given), in SQL. `limit`
-        // used to be ignored here, and the state filter ran in memory after
-        // the fetch, so a cap could not have been applied correctly.
-        (state_filter, Some(wf_id)) => {
-            TaskRepository::list_by_workflow(
-                &state.db_pool,
-                wf_id,
-                state_filter,
-                workflow_list_limit(params.limit),
-            )
-            .await?
-        }
-        // Filter by state: exactly the requested state. This arm used to
-        // ignore the value and return the pending list for every state.
-        (Some(state_filter), None) => {
-            TaskRepository::list_by_state(&state.db_pool, state_filter, list_limit(params.limit))
-                .await?
-        }
-        // No filters — return pending tasks up to limit
-        (None, None) => {
-            TaskRepository::list_pending(&state.db_pool, list_limit(params.limit)).await?
-        }
+    let limit = params.paging.limit(DEFAULT_TASK_LIMIT, MAX_LIMIT);
+    // One row past the page says whether another page follows.
+    let fetch = limit + 1;
+    let state_filter = params.state.as_deref();
+
+    if let Some(wf_id) = params.workflow_id {
+        let after = params.paging.position()?;
+        let rows =
+            TaskRepository::list_by_workflow(&state.db_pool, wf_id, state_filter, after, fetch)
+                .await?;
+        return Ok(Json(TaskListResponse::from_overfetch(rows, limit, |row| {
+            row.created_position().encode()
+        })));
+    }
+
+    let after = priority_position(&params.paging)?;
+    let rows = match state_filter {
+        Some(wanted) => TaskRepository::list_by_state(&state.db_pool, wanted, after, fetch).await?,
+        None => TaskRepository::list_pending(&state.db_pool, after, fetch).await?,
     };
-
-    let tasks: Vec<TaskResponse> = rows.into_iter().map(Into::into).collect();
-
-    Ok(Json(tasks))
+    Ok(Json(TaskListResponse::from_overfetch(rows, limit, |row| {
+        TaskPriorityPosition::of(row).encode()
+    })))
 }
 
 /// List tasks (placeholder — no database)
@@ -285,7 +318,7 @@ pub async fn list_tasks(
 pub async fn list_tasks(
     State(_state): State<AppState>,
     Query(_params): Query<ListTasksQuery>,
-) -> Result<Json<Vec<TaskResponse>>, ApiError> {
+) -> Result<Json<TaskListResponse>, ApiError> {
     Err(ApiError::ServiceUnavailable {
         service: "Task listing requires database".to_string(),
     })
@@ -445,30 +478,4 @@ pub async fn fail_task(
     Err(ApiError::ServiceUnavailable {
         service: "Task failure recording requires database".to_string(),
     })
-}
-
-#[cfg(all(test, feature = "db"))]
-mod tests {
-    use super::*;
-    use crate::routes::claims::MAX_PAGE_LIMIT;
-
-    /// `limit` is bounded on both sides before it reaches SQL `LIMIT`.
-    #[test]
-    fn list_limit_defaults_and_clamps() {
-        assert_eq!(list_limit(None), DEFAULT_TASK_LIMIT);
-        assert_eq!(list_limit(Some(10)), 10);
-        assert_eq!(list_limit(Some(1_000_000)), MAX_PAGE_LIMIT);
-        assert_eq!(list_limit(Some(0)), 1);
-        assert_eq!(list_limit(Some(-5)), 1);
-    }
-
-    /// A workflow listing is uncapped without `limit` and clamped with it.
-    #[test]
-    fn workflow_list_limit_is_optional_and_clamped() {
-        assert_eq!(workflow_list_limit(None), None);
-        assert_eq!(workflow_list_limit(Some(10)), Some(10));
-        assert_eq!(workflow_list_limit(Some(1_000_000)), Some(MAX_PAGE_LIMIT));
-        assert_eq!(workflow_list_limit(Some(0)), Some(1));
-        assert_eq!(workflow_list_limit(Some(-5)), Some(1));
-    }
 }
