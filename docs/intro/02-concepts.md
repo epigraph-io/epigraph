@@ -566,7 +566,7 @@ Analyses filed before the `concludes` edge carry an `analysis ──provides_evi
 
 **Tables.** `claims` (the hypothesis), `experiments` and `experiment_results` (migration 023), `analyses`, `edges`, `mass_functions`, and `frames` with `claim_frames`.
 
-**CLIs** in `crates/epigraph-cli/src/bin/`: `hypothesis` (create, status, promote), `experiment` (create, design, search-methods, start, submit, add, analyze), `protocol_gen` (drafts a protocol for a hypothesis with an LLM) and `method_search` (searches the web for evidence about methods). They are operator tools: they connect to the database directly, not through the HTTP API.
+**CLIs** in `crates/epigraph-cli/src/bin/`: `hypothesis` (create, status, promote), `experiment` (create, design, search-methods, start, submit, add, analyze), `protocol_gen` (drafts a protocol for a hypothesis with an LLM) and `method_search` (searches the web for evidence about methods). They are operator tools: they connect to the database directly, not through the HTTP API. `hypothesis` and `experiment` run the same implementation as the routes (`crates/epigraph-engine/src/hypothesis_loop.rs`), so each step writes the rows in the table above; the edges an operator command writes are unsigned.
 
 **MCP.** No tool on the kernel's MCP server creates a hypothesis or an experiment, so an MCP-only client cannot drive the loop. It can read what the loop wrote (the hypothesis claim, its edges and its belief) with the ordinary claim and belief tools.
 

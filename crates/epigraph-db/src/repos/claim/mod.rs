@@ -9647,7 +9647,10 @@ impl ClaimRepository {
     /// between, or because the database refused the write.
     ///
     /// The writable test is `owner_group_id = ANY(viewer.writable_groups())`,
-    /// the rule `claims_tenancy`'s `WITH CHECK` applies to a stamped UPDATE.
+    /// the rule `claims_tenancy`'s `WITH CHECK` applies to a stamped UPDATE. A
+    /// maintenance viewer has no writable set to test and is not limited by
+    /// one ([`Viewer::writable_bind`](crate::visibility::Viewer::writable_bind)
+    /// is `None`), so its answer turns on the status alone.
     /// No row lock is taken: `FOR UPDATE` under row security would hide a row
     /// the viewer may read but not update, turning a 403 into a 404. The
     /// conditional write takes the lock.
@@ -9677,7 +9680,11 @@ impl ClaimRepository {
         }
         Ok(match q.fetch_optional(executor).await? {
             None => PromotionStanding::NotFound,
-            Some((owner_group_id, _)) if !viewer.writable_groups().contains(&owner_group_id) => {
+            Some((owner_group_id, _))
+                if viewer
+                    .writable_bind()
+                    .is_some_and(|w| !w.contains(&owner_group_id)) =>
+            {
                 PromotionStanding::NotWritable { owner_group_id }
             }
             Some((_, true)) => PromotionStanding::AlreadyPromoted,

@@ -34,6 +34,12 @@
 //!   pairs across sources. See
 //!   `docs/superpowers/specs/2026-05-21-cross-source-matching-design.md`.
 //!
+//! - **The hypothesis loop** ([`hypothesis_loop`]): a hypothesis with its prior
+//!   and value-of-information score, the experiments that test it, the analysis
+//!   that turns a result's error budget into evidence ([`error_mass`]), and the
+//!   promotion gate ([`promotion`]). The HTTP routes and the `hypothesis` and
+//!   `experiment` commands both run it.
+//!
 //! Beside these, [`cdst_sheaf`] measures how inconsistent the graph's
 //! beliefs are (sheaf cohomology over the CDST intervals) and
 //! [`reconciliation`] runs interval belief propagation over the clusters of
@@ -118,6 +124,7 @@ pub mod error_mass;
 pub mod errors;
 pub mod evidence;
 pub mod export;
+pub mod hypothesis_loop;
 pub mod interval_bp;
 pub mod label_dedup;
 pub mod lifecycle;

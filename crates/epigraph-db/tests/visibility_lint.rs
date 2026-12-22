@@ -774,6 +774,14 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "hypothesis.rs",
+        "bind_frame_conn",
+        "WRITE: one `claim_frames` INSERT, ON CONFLICT DO NOTHING, for a hypothesis that \
+         `epigraph_engine::hypothesis_loop` just created or passed `promotion_standing_of` for, on \
+         the caller's transaction: the row takes its claim's tenancy and the table's WITH CHECK \
+         admits only a writer of that group. It returns nothing.",
+    ),
+    (
         "candidate_state.rs",
         "arm_candidate_writes",
         "No table read or write: one `set_config` of the transaction-local \
@@ -4086,6 +4094,27 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// [`CONN_WITHOUT_VIEWER`] are, so each entry is a visible diff naming the
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
+    (
+        "hypothesis.rs",
+        "has_explicit_scope",
+        "READ of one boolean: whether an analysis of this hypothesis's own experiments states \
+         `scope_limitations`. `analyses` has no tenancy columns and no row security \
+         (`F-SHARD6-A1`), so there is no predicate to splice on it; `edges` is under forced row \
+         security, so the stamped connection its one caller passes \
+         (`epigraph_engine::hypothesis_loop::hypothesis_status`, after reading the hypothesis \
+         through the viewer) decides which edges it sees. Moved from the route and the \
+         `hypothesis` command (backlog 2e64b8a2).",
+    ),
+    (
+        "analysis.rs",
+        "insert",
+        "INSERT of one `analyses` row. `analyses` has no tenancy columns and no row security \
+         (`F-SHARD6-A1`), so there is no predicate for a viewer to add; the caller gates on the \
+         hypothesis first. Widened from `&PgPool` so \
+         `epigraph_engine::hypothesis_loop::analyze` files the analysis on the transaction that \
+         writes its evidence, edges and BBA (backlog 2e64b8a2). SCOPE: executor only; the SQL is \
+         unchanged.",
+    ),
     // Backlog 57943a39: a verifier holding key BYTES asks whether they are a
     // signature verifier.
     (
@@ -4576,7 +4605,7 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          carries its parent's tenancy under FORCEd row security, and the UPDATE is admitted \
          only for a session that writes the row's owner group, so a `&Viewer` would add nothing \
          the policy does not already apply; the API's callers gate on the hypothesis first. \
-         Widened from `&PgPool` so `bin/experiment.rs::analyze` marks the result and the \
+         Widened from `&PgPool` so `epigraph_engine::hypothesis_loop::analyze` marks the result and the \
          experiment complete on the transaction that files the analysis and its BBA \
          (backlog 2e64b8a2). The SQL is unchanged; every `&PgPool` caller is unchanged.",
     ),
@@ -4589,14 +4618,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          column to attach a predicate to. Since migration 426 (backlog 75d6dd3c) each row \
          carries its hypothesis's tenancy under FORCEd row security, so the session stamp's \
          policy filters the read and a `&Viewer` would repeat it. THE VISIBLE ROW SET WAS \
-         UNCHANGED BY THE CONVERSION, which is the honest statement: its caller `routes/hypothesis.rs::hypothesis_status` reads this beside four \
+         UNCHANGED BY THE CONVERSION, which is the honest statement: its caller `hypothesis_loop::hypothesis_status` reads this beside four \
          tenancy-carrying reads, and the reason it now shares their connection is that the \
          handler's answer should be assembled under ONE tenancy stamp, not that this read was \
          leaking. SCOPE: \
          conversion shard 6 widened the executor only. The SQL, its single bind and the \
          projected row shape are unchanged and were not re-derived here. REACH IS WIDER THAN \
-         MOTIVATION: five other production call sites -- the `method_search`, `experiment`, \
-         `protocol_gen` and `hypothesis` binaries in `epigraph-cli`, and \
+         MOTIVATION: other production call sites -- the `method_search`, `experiment` and \
+         `protocol_gen` binaries in `epigraph-cli`, and \
          `epigraph-api/src/routes/experiment_loop.rs` -- still pass `&PgPool`, which satisfies \
          `E: PgExecutor<'e>`, and none was edited.",
     ),

@@ -307,7 +307,11 @@ const fn site(file: &'static str, func: &'static str, count: usize, status: Stat
 // database function with no key; backlog 2d60f619, merged on staging batch 4).
 // The evidence -> claim edge backfill writes through the signed
 // `EvidenceRepository::link_to_claims_signed_conn`, so it adds no site.
-const UNSIGNED_SITES_HIGH_WATER: usize = 26;
+// 22: the `experiment` command's four sites are gone; it runs the shared loop
+// (`epigraph_engine::hypothesis_loop`, backlog 2e64b8a2), whose five sites take
+// the caller's key. Not changed: the command's own edges, which it writes with
+// no key to pass.
+const UNSIGNED_SITES_HIGH_WATER: usize = 22;
 
 /// A database-side edge writer: the migration holding the function's LIVE
 /// definition, the function, and its `INSERT INTO edges` count.
@@ -437,24 +441,6 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     site(
-        "crates/epigraph-api/src/routes/experiment_loop.rs",
-        "create_experiment",
-        1,
-        Signed,
-    ),
-    site(
-        "crates/epigraph-api/src/routes/experiment_loop.rs",
-        "submit_results",
-        1,
-        Signed,
-    ),
-    site(
-        "crates/epigraph-api/src/routes/experiment_loop.rs",
-        "analyze_result",
-        3,
-        Signed,
-    ),
-    site(
         "crates/epigraph-api/src/routes/perspective.rs",
         "create_perspective",
         1,
@@ -478,6 +464,27 @@ const REGISTER: &[Site] = &[
         4,
         Signed,
     ),
+    // The shared hypothesis and experiment loop (backlog 2e64b8a2) takes its
+    // key from the caller: a route passes its request's, and the `experiment`
+    // command, which holds none, passes `None` (NO_KEY_CLI).
+    site(
+        "crates/epigraph-engine/src/hypothesis_loop.rs",
+        "create_experiment",
+        1,
+        Signed,
+    ),
+    site(
+        "crates/epigraph-engine/src/hypothesis_loop.rs",
+        "submit_results",
+        1,
+        Signed,
+    ),
+    site(
+        "crates/epigraph-engine/src/hypothesis_loop.rs",
+        "analyze",
+        3,
+        Signed,
+    ),
     // The legacy ingest-marker backfill's creation records: written on the
     // maintenance DSN on behalf of a past ingest whose key this operator
     // does not hold, so unsigned (the reader trusts the guarded marker, not
@@ -498,24 +505,6 @@ const REGISTER: &[Site] = &[
         "crates/epigraph-cli/src/bin/dekg.rs",
         "handle_migrate",
         3,
-        Unsigned(NO_KEY_CLI),
-    ),
-    site(
-        "crates/epigraph-cli/src/bin/experiment.rs",
-        "run",
-        1,
-        Unsigned(NO_KEY_CLI),
-    ),
-    site(
-        "crates/epigraph-cli/src/bin/experiment.rs",
-        "submit_results",
-        1,
-        Unsigned(NO_KEY_CLI),
-    ),
-    site(
-        "crates/epigraph-cli/src/bin/experiment.rs",
-        "analyze",
-        2,
         Unsigned(NO_KEY_CLI),
     ),
     site(

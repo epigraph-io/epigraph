@@ -7,8 +7,14 @@
 //! experiment submit <experiment_id> <results.json>
 //! experiment add <result_id> <measurements.json>
 //! experiment analyze <result_id> --direction supports|refutes [--scope "limitation1,limitation2"]
+//!
+//! Every command that writes runs `epigraph_engine::hypothesis_loop`, as the
+//! HTTP routes do (backlog 2e64b8a2), in one transaction on the operator's
+//! maintenance connection. The edges are unsigned: an operator command holds no
+//! edge key.
 
 use clap::{Parser, Subcommand};
+use epigraph_engine::hypothesis_loop;
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -139,20 +145,17 @@ async fn run(
             } else {
                 Some(method_ids)
             };
-            let exp_id = epigraph_db::ExperimentRepository::create(
-                &pool,
+            let mut tx = pool.begin().await?;
+            let exp_id = hypothesis_loop::create_experiment(
+                &mut tx,
+                None,
                 hypothesis_id,
                 agent_id,
                 method_ids_opt.as_deref(),
                 protocol.as_deref(),
-                None,
             )
             .await?;
-
-            // Create tests_hypothesis edge (matches API behavior)
-            sqlx::query(
-                "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties) VALUES ($1, 'experiment', $2, 'claim', 'tests_hypothesis', '{}')",
-            ).bind(exp_id).bind(hypothesis_id).execute(&pool).await.ok();
+            tx.commit().await?;
 
             println!("Experiment created: {exp_id}");
             Ok(())
@@ -303,29 +306,11 @@ async fn submit_results(
         .and_then(|v| v.as_array())
         .ok_or("results.json must contain 'measurements' array")?;
 
-    let result_id = epigraph_db::ExperimentResultRepository::create(
-        pool,
-        experiment_id,
-        data_source,
-        &serde_json::json!(measurements),
-        measurements.len() as i32,
-    )
-    .await?;
-
-    // Create result_of edge (matches API behavior)
-    sqlx::query(
-        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties) VALUES ($1, 'experiment_result', $2, 'experiment', 'result_of', '{}')",
-    )
-    .bind(result_id)
-    .bind(experiment_id)
-    .execute(pool)
-    .await
-    .ok();
-
-    // Update experiment status to collecting
-    epigraph_db::ExperimentRepository::update_status(pool, experiment_id, "collecting")
-        .await
-        .ok();
+    let mut tx = pool.begin().await?;
+    let result_id =
+        hypothesis_loop::submit_results(&mut tx, None, experiment_id, data_source, measurements)
+            .await?;
+    tx.commit().await?;
 
     println!("Result submitted: {result_id}");
     println!("Measurements: {}", measurements.len());
@@ -342,20 +327,9 @@ async fn add_measurements(
     let new_measurements: Vec<serde_json::Value> = serde_json::from_str(&file_content)
         .map_err(|e| format!("Invalid JSON array in {measurements_file}: {e}"))?;
 
-    // Append to existing raw_measurements
-    sqlx::query(
-        r#"
-        UPDATE experiment_results
-        SET raw_measurements = raw_measurements || $2::jsonb,
-            measurement_count = measurement_count + $3
-        WHERE id = $1
-        "#,
-    )
-    .bind(result_id)
-    .bind(serde_json::json!(new_measurements))
-    .bind(new_measurements.len() as i32)
-    .execute(pool)
-    .await?;
+    let mut tx = pool.begin().await?;
+    hypothesis_loop::add_measurements(&mut tx, result_id, &new_measurements).await?;
+    tx.commit().await?;
 
     println!(
         "Added {} measurements to result {result_id}",
@@ -373,242 +347,40 @@ async fn analyze(
     scope_strs: &[String],
     expected_value: Option<f64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use epigraph_engine::{build_error_mass, ErrorBudget, EvidenceDirection, ScopeLimitation};
-
-    // Load result and experiment
-    let result = epigraph_db::ExperimentResultRepository::get(pool, result_id)
+    // One transaction: an analyze that fails part-way leaves nothing.
+    let mut tx = pool.begin().await?;
+    let result = epigraph_db::ExperimentResultRepository::get(&mut *tx, result_id)
         .await?
         .ok_or(format!("Result {result_id} not found"))?;
-    let experiment = epigraph_db::ExperimentRepository::get(pool, result.experiment_id)
+    let experiment = epigraph_db::ExperimentRepository::get(&mut *tx, result.experiment_id)
         .await?
         .ok_or(format!("Experiment {} not found", result.experiment_id))?;
-
-    // Parse measurements
-    let raw_measurements: Vec<serde_json::Value> =
-        serde_json::from_value(result.raw_measurements.clone())?;
-
-    // Circularity guard: check sources are grounded (same logic as API route)
-    for m in &raw_measurements {
-        if let Some(source_id) = m.get("source").and_then(|v| v.as_str()) {
-            if let Ok(src_uuid) = source_id.parse::<Uuid>() {
-                // Reject self-referencing measurement (source == hypothesis)
-                if src_uuid == experiment.hypothesis_id {
-                    return Err(format!(
-                        "Measurement source {src_uuid} is the hypothesis itself — circular"
-                    )
-                    .into());
-                }
-                // Use same grounding check as API: ClaimRepository::has_grounded_evidence
-                let grounded =
-                    epigraph_db::ClaimRepository::has_grounded_evidence(pool, viewer, src_uuid)
-                        .await
-                        .unwrap_or(false);
-                if !grounded {
-                    return Err(format!(
-                        "Measurement source {src_uuid} lacks grounded evidence \
-                         (no paper, experimental data, or analysis provenance). \
-                         Claim-to-claim propagation is not sufficient evidence."
-                    )
-                    .into());
-                }
-            }
-        }
-    }
-
-    // Aggregate errors
-    let expected = expected_value.unwrap_or(0.0);
-    let (random_err, systematic_err, effect_size) = aggregate_errors(&raw_measurements, expected);
-
-    // Parse scope limitations
-    let scope_lims: Vec<ScopeLimitation> = scope_strs
+    let scope_limitations: Vec<serde_json::Value> = scope_strs
         .iter()
-        .map(|s| match s.as_str() {
-            "single_temperature_point" => ScopeLimitation::SingleTemperaturePoint,
-            "single_material_system" => ScopeLimitation::SingleMaterialSystem,
-            "non_standard_environment" => ScopeLimitation::NonStandardEnvironment,
-            "small_sample_size" => ScopeLimitation::SmallSampleSize,
-            "proxy_measurement" => ScopeLimitation::ProxyMeasurement,
-            _ => ScopeLimitation::Custom(0.05),
-        })
+        .map(|s| serde_json::json!({ "type": s }))
         .collect();
-
-    let dir = if direction == "supports" {
-        EvidenceDirection::Supports
-    } else {
-        EvidenceDirection::Refutes
-    };
-
-    let budget = ErrorBudget {
-        random_error: random_err,
-        systematic_error: systematic_err,
-        scope_limitations: scope_lims,
-        effect_size,
-        direction: dir,
-    };
-
-    let mass_result = build_error_mass(&budget)?;
-
-    // Everything from here on is ONE transaction (backlog 2e64b8a2): the
-    // analysis node, its `analyzes` and `provides_evidence` edges, the
-    // error-derived BBA and both status writes commit together or not at
-    // all. Each used to run on the pool by itself, so an analyze that failed
-    // part-way (e.g. at the frame lookup, after the edges) left an analysis
-    // that `provides_evidence` to the hypothesis with no BBA behind it, which
-    // the promotion gate counts as a completed experiment with analysis; and
-    // the status writes' errors were discarded.
-    let mut tx = pool.begin().await?;
-
-    // Create analysis node
-    let analysis_id: (Uuid,) = sqlx::query_as(
-        r#"
-        INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, properties)
-        VALUES ('automated', 'Error-derived mass function from experimental measurements',
-                'novel', $1, $2)
-        RETURNING id
-        "#,
-    )
-    .bind(agent_id)
-    .bind(serde_json::json!({
-        "scope_limitations": scope_strs.iter().map(|s| serde_json::json!({"type": s})).collect::<Vec<_>>(),
-        "error_budget": {
-            "random_contribution": random_err,
-            "systematic_contribution": systematic_err,
-            "m_supported": if direction == "supports" { mass_result.m_evidence } else { 0.0 },
-            "m_unsupported": if direction == "refutes" { mass_result.m_evidence } else { 0.0 },
-            "m_frame_ignorance": mass_result.m_frame_ignorance,
-            "m_open_world": mass_result.m_open_world,
+    let (analysis_id, mass) = hypothesis_loop::analyze(
+        &mut tx,
+        viewer,
+        None,
+        &hypothesis_loop::AnalysisRequest {
+            hypothesis_id: experiment.hypothesis_id,
+            experiment_id: experiment.id,
+            result_id,
+            author: agent_id,
+            supports: direction == "supports",
+            scope_limitations: &scope_limitations,
+            expected_value,
         },
-        "supports_hypothesis": direction == "supports",
-    }))
-    .fetch_one(&mut *tx)
-    .await?;
-
-    // Create edges
-    sqlx::query(
-        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties) VALUES ($1, 'analysis', $2, 'experiment_result', 'analyzes', '{}')",
-    ).bind(analysis_id.0).bind(result_id).execute(&mut *tx).await?;
-
-    sqlx::query(
-        r#"
-        INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties)
-        VALUES ($1, 'analysis', $2, 'claim', 'provides_evidence', $3)
-        "#,
-    )
-    .bind(analysis_id.0)
-    .bind(experiment.hypothesis_id)
-    .bind(serde_json::json!({
-        "direction": direction,
-        "precision_ratio": mass_result.precision_ratio,
-        "evidence_strength": mass_result.evidence_strength,
-    }))
-    .execute(&mut *tx)
-    .await?;
-
-    // Submit the mass function to the frame the hypothesis's readers read:
-    // hypothesis_assessment, or research_validity once it is promoted (writers
-    // follow the readers, operator ruling R-8).
-    let evidence_frame = epigraph_engine::promotion::hypothesis_evidence_frame(
-        &mut tx,
-        viewer,
-        experiment.hypothesis_id,
     )
     .await?;
-    let frame_id: (Uuid,) = sqlx::query_as("SELECT id FROM frames WHERE name = $1")
-        .bind(evidence_frame)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| format!("{evidence_frame} frame not found: {e}"))?;
-
-    let masses_json = mass_result.mass_function.masses_to_json();
-    // Keyed on the analysed RESULT's slot (migration 422, backlog 4146768d),
-    // as the REST `analyze` route is: under the agent's unslotted key an
-    // analysis of a second result by the same agent replaced the first, and
-    // keyed on the fresh `analyses` row a re-analysis of the same result
-    // would add a copy the fold counts twice.
-    epigraph_db::MassFunctionRepository::store_in_slot(
-        &mut *tx,
-        experiment.hypothesis_id,
-        frame_id.0,
-        Some(agent_id),
-        epigraph_db::BbaSlot::Analysis(result_id),
-        &masses_json,
-        None,
-        Some("error_derived"),
-        None, // no source-strength discount
-        // Untyped on purpose (bc06ec6f): the only type source in scope is the
-        // submitter-declared `data_source`, and typing from it would raise the
-        // row above the 0.5 unknown-type weight.
-        None,
-        "unknown", // experiment-derived; no evidence-DOI vs paper comparison (issue #197)
-        None,      // error-derived BBA has no evidence row (issue #197 Phase 3)
-    )
-    .await?;
-
-    // Refold the hypothesis's cache by the owner rule, so get_belief serves the
-    // fold that holds this analysis (the status and the promotion gate fold
-    // the same frame).
-    epigraph_engine::edge_factor::recompute_claim_cached_belief(
-        &mut tx,
-        viewer,
-        experiment.hypothesis_id,
-    )
-    .await
-    .map_err(|e| format!("refold the hypothesis's belief: {e}"))?;
-
-    // Update statuses, on the same transaction; their errors used to be
-    // discarded (`.ok()`).
-    epigraph_db::ExperimentResultRepository::update_status(&mut *tx, result_id, "complete").await?;
-    epigraph_db::ExperimentRepository::update_status(&mut *tx, result.experiment_id, "complete")
-        .await?;
-
     tx.commit().await?;
 
-    println!("Analysis created: {}", analysis_id.0);
+    println!("Analysis created: {analysis_id}");
     println!("Hypothesis: {}", experiment.hypothesis_id);
     println!("Direction: {direction}");
-    println!("Evidence strength: {:.4}", mass_result.evidence_strength);
-    println!("Precision ratio: {:.4}", mass_result.precision_ratio);
+    println!("Evidence strength: {:.4}", mass.evidence_strength);
+    println!("Precision ratio: {:.4}", mass.precision_ratio);
 
     Ok(())
-}
-
-/// Aggregate errors from measurement array (same logic as experiment_loop.rs).
-fn aggregate_errors(measurements: &[serde_json::Value], expected_value: f64) -> (f64, f64, f64) {
-    if measurements.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
-
-    let mut random_sum_sq = 0.0;
-    let mut systematic_sum_sq = 0.0;
-    let mut effect_sum = 0.0;
-    let mut count = 0.0;
-
-    for m in measurements {
-        let random = m
-            .get("random_error")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let systematic = m
-            .get("systematic_error")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let n_avg = m
-            .get("n_averaged")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.0)
-            .max(1.0);
-        let value = m.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-
-        let effective_random = random / n_avg.sqrt();
-        random_sum_sq += effective_random.powi(2);
-        systematic_sum_sq += systematic.powi(2);
-        effect_sum += (value - expected_value).abs();
-        count += 1.0;
-    }
-
-    let random_rms = (random_sum_sq / count).sqrt();
-    let systematic_rms = (systematic_sum_sq / count).sqrt();
-    let effect_size = effect_sum / count;
-
-    (random_rms, systematic_rms, effect_size)
 }
