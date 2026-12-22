@@ -405,7 +405,7 @@ async fn sixty_four_parts_with_the_longest_names_register(pool: PgPool) {
 }
 
 /// A document in neither form is refused 22023 and writes nothing. POSITIVE
-/// CONTROL: the well-formed document they are made from registers.
+/// CONTROLS: the well-formed documents they are made from register.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_mixed_or_malformed_document_is_refused_and_writes_nothing(pool: PgPool) {
     let good = json!({"parts": {"a": blob("x")}, "host_meta": {"v": 1}, "in_prompt": {}});
@@ -417,6 +417,22 @@ async fn a_mixed_or_malformed_document_is_refused_and_writes_nothing(pool: PgPoo
         d[k] = v;
         d
     };
+    let old_with = |k: &str, v: Value| {
+        let mut d = legacy("r", "l");
+        d[k] = v;
+        d
+    };
+    for k in ["runner_version", "host_sha"] {
+        register_raw(
+            &pool,
+            random32(),
+            None,
+            "g",
+            old_with(k, json!("x".repeat(255))),
+        )
+        .await
+        .expect("CONTROL: 255 characters in the document from before 459");
+    }
     let long = "a".repeat(64);
     let many: serde_json::Map<String, Value> =
         (0..65).map(|i| (format!("p{i}"), Value::Null)).collect();
@@ -447,6 +463,14 @@ async fn a_mixed_or_malformed_document_is_refused_and_writes_nothing(pool: PgPoo
         ("65 parts", with("parts", Value::Object(many))),
         ("a part that is a string", with("parts", json!({"a": "x"}))),
         ("an unknown key", with("extra", json!(1))),
+        (
+            "a 256-character legacy build",
+            old_with("host_sha", json!("x".repeat(256))),
+        ),
+        (
+            "a 256-character legacy version",
+            old_with("runner_version", json!("x".repeat(256))),
+        ),
     ] {
         let key = random32();
         let got = register_raw(&pool, key, None, "g", doc).await;

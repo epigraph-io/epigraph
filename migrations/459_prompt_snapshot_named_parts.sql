@@ -519,6 +519,12 @@ BEGIN
         v_host_meta := jsonb_strip_nulls(jsonb_build_object(
                            'runner_version', p_snapshot ->> 'runner_version',
                            'host_sha', p_snapshot ->> 'host_sha'));
+        IF length(p_snapshot ->> 'runner_version') > 255
+           OR length(p_snapshot ->> 'host_sha') > 255 THEN
+            RAISE EXCEPTION 'epigraph_register_agent_identity: snapshot.runner_version and '
+                            'snapshot.host_sha are at most 255 characters'
+                USING ERRCODE = '22023';
+        END IF;
     ELSE
         v_parts := p_snapshot -> 'parts';
         -- As sent; absent or null is no metadata.
