@@ -226,9 +226,13 @@ test('lanes per source: most claims first, unknown sources apart, arcs across la
     [id(1), id(2), id(4)],
   );
   assert.deepEqual(V.laneIdsToAsk(claims, state), [id(3)], 'a claim is not asked for twice');
+  const unsafe = V.sourceLanes(claims, state).lanes.map((l) => [l.key, l.href]);
+  assert.deepEqual(unsafe, [['person:' + id(20), null], ['paper:' + id(21), null], ['unknown', null]], 'no link but a DOI or a local path');
   state = V.mergeLaneSources(state, { claims: [{ id: id(3), source: 'paper:' + id(21) }], sources: [src('paper', 21, null, { doi: '10.1/x' })] }, [id(3)]);
   const { lanes, laneOf } = V.sourceLanes(claims, state);
   assert.deepEqual(lanes.map((l) => [l.label, l.count, l.href]), [['10.1/x', 2, null], ['Hal', 1, null], ['Source not known', 1, null]]);
+  const odd = { claims: [{ id: id(1), source: 'agent:other' }], sources: [Object.assign(src('agent', 22, 'x'), { key: 'agent:other' })] };
+  assert.deepEqual(V.sourceLanes(claims, V.mergeLaneSources(null, odd, [])).lanes.map((l) => l.key), ['unknown'], 'a source whose key is not its own id is not used');
   const lay = V.timelineLayout(claims, [link(1, 'supports', 1, 2)], { width: 600, laneOf });
   assert.deepEqual(lay.dots.map((d) => d.lane), [1, 0, 0, 2]);
   assert.deepEqual([lay.arcs[0].lane1, lay.arcs[0].lane2], [1, 0]);
@@ -244,6 +248,7 @@ test('an answer that stopped early leaves the claims it did not name to ask', ()
 });
 
 test('lanes past the cap share one lane, and no claim is dropped', () => {
+  assert.equal(V.MAX_LANES, 12, 'the README says twelve');
   const n = V.MAX_LANES + 3;
   const claims = [];
   const body = { claims: [], sources: [] };
@@ -276,6 +281,7 @@ test('view deep links hold one full claim id and nothing else', () => {
 test('timeline and lane requests carry only checked parts', () => {
   assert.equal(V.timelineUrl('/b', T, null, '2026-01-01T00:00:00.000Z'), '/b?theme_id=' + T + '&from=2026-01-01T00%3A00%3A00.000Z');
   assert.equal(V.laneSourcesUrl('/b', [id(1), id(2)]), '/b?ids=' + id(1) + '%2C' + id(2));
+  assert.equal(V.LANE_IDS, 25, 'LANE_IDS_CAP in src/bff/atlas_lanes.rs: a longer list is a 400');
   assert.equal(V.laneSourcesUrl('/b', []), null);
   assert.equal(V.laneSourcesUrl('/b', [id(1), 'nope']), null);
   assert.equal(V.laneSourcesUrl('/b', Array.from({ length: V.LANE_IDS + 1 }, (_, i) => id(i))), null);

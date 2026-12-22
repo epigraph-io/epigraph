@@ -1,0 +1,306 @@
+// Behaviour of the Atlas side panel: static/atlas.js itself, run whole over a
+// small stand-in DOM and made-up /bff/atlas answers.
+// Run from services/explorer:  node --test js-tests/atlas_panel.test.cjs
+// Plain node:test, no dependencies. Nothing is laid out or painted: animation
+// frames never run, so this covers what the panel asks for and says, not how
+// it looks.
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const SCRIPTS = ['color', 'interpolate', 'ease', 'hierarchy', 'dispatch', 'timer', 'quadtree', 'force']
+  .map((m) => 'vendor/d3-' + m + '.min.js')
+  .concat(['atlas_nested.js', 'atlas_views.js', 'atlas.js'])
+  .map((f) => new vm.Script(fs.readFileSync(path.join(__dirname, '../static', f), 'utf8'), { filename: f }));
+
+const uid = (n) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
+const simple = (n) => uid(n).replace(/-/g, '');
+const THEME = uid(900000);
+const REGION = uid(900001);
+const RUN = uid(900002);
+const AGENT = uid(900003);
+const DAY = 86400000;
+const filed = (n) => new Date(Date.UTC(2020, 0, 1) + n * DAY).toISOString();
+
+// ---- the stand-in DOM ------------------------------------------------------
+
+class El {
+  constructor(tag) {
+    Object.assign(this, { tagName: String(tag).toUpperCase(), children: [], parent: null, attrs: {}, listeners: {}, own: '', className: '', hidden: false, style: {}, clientWidth: 800, clientHeight: 600 });
+    this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
+  }
+  get firstChild() { return this.children[0] || null; }
+  get textContent() { return this.own + this.children.map((c) => c.textContent).join(''); }
+  set textContent(v) { this.children = []; this.own = String(v); }
+  appendChild(c) { this.children.push(c); c.parent = this; return c; }
+  removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  click() { for (const fn of this.listeners.click || []) fn({ preventDefault() {} }); }
+  focus() {}
+  scrollIntoView() {}
+  getContext() { return new Proxy({}, { get: () => () => ({ width: 0 }), set: () => true }); }
+  all() { return this.children.flatMap((c) => [c].concat(c.all())); }
+  querySelectorAll(sel) { const m = /^\[data-role="(.+)"\]$/.exec(sel); return m ? this.all().filter((e) => e.attrs['data-role'] === m[1]) : []; }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+/** Let every answer that is ready arrive. */
+const settle = async () => {
+  for (let i = 0; i < 60; i++) await new Promise((r) => setImmediate(r));
+};
+
+/**
+ * Open /atlas`hash` with `count` claims in one theme, claim n filed on day n.
+ * `opts.answer(url)` may answer first: a body, {status, body}, or a promise.
+ */
+async function open(hash, opts) {
+  const { count = 100, answer = () => undefined, maps = null } = opts || {};
+  const root = new El('div');
+  for (const role of ['stage', 'canvas', 'notice', 'caption', 'crumbs', 'panel-title', 'panel-status', 'panel-body']) {
+    root.appendChild(new El('div')).setAttribute('data-role', role);
+  }
+  const attrs = { 'atlas-mode': 'signed-in', 'layout-url': '/b/layout', 'theme-claims-prefix': '/b/theme/', 'claim-prefix': '/b/claim/', 'links-url': '/b/links', 'search-url': '/b/search', 'resolve-prefix': '/b/resolve/', 'themes-url': '/b/themes', 'login-url': '/login', 'sources-url': '/b/sources', 'timeline-url': '/b/timeline', 'timeline-sources-url': '/b/lanes' };
+  if (maps) attrs['atlas-maps'] = JSON.stringify(maps);
+  for (const [k, v] of Object.entries(attrs)) root.setAttribute('data-' + k, v);
+
+  const claims = Array.from({ length: count }, (_, i) => ({ id: uid(i + 1), label: 'Claim ' + (i + 1), truth_value: 0.5, created_at: filed(i + 1) }));
+  const region = { id: REGION, label: 'Region', x: 0, y: 0, r: 300, theme_count: 1, member_count: count };
+  const run = { run_id: RUN, stale: false, extent: 1000 };
+  const usual = (u) => {
+    const tail = u.pathname.split('/').pop();
+    if (u.pathname === '/b/layout') {
+      return u.searchParams.get('region')
+        ? { mode: 'layout', run, region, themes: [{ id: THEME, label: 'A theme', region_id: REGION, x: 0, y: 0, member_count: count }], links: [], next: null }
+        : { mode: 'layout', run, regions: [region], links: [], unplaced_theme_count: 0, next: null };
+    }
+    if (u.pathname.startsWith('/b/theme/')) return { claims: [], next: null };
+    if (u.pathname.startsWith('/b/resolve/')) {
+      const h = tail.slice(2);
+      const id = [h.slice(0, 8), h.slice(8, 12), h.slice(12, 16), h.slice(16, 20), h.slice(20)].join('-');
+      return { kind: 'claim', claim_id: id, theme: { id: THEME }, region_id: REGION, run_id: RUN };
+    }
+    if (u.pathname.startsWith('/b/claim/')) {
+      return { claim: { id: tail, content: 'x', is_current: true, theme: { id: THEME } }, provenance: { status: 'ok', data: { source: 'agent', filed_at: filed(Number(tail.slice(-12))), filed_by: { agent: { id: AGENT }, human: null }, corroborated_by: [] } } };
+    }
+    if (u.pathname === '/b/timeline') {
+      const from = u.searchParams.get('from');
+      const list = claims.filter((c) => !from || c.created_at >= from);
+      const at = Number(u.searchParams.get('after') || 0);
+      return { claims: list.slice(at, at + 100), links: [], links_truncated: false, next: at + 100 < list.length ? String(at + 100) : null };
+    }
+    if (u.pathname === '/b/lanes') {
+      const ids = u.searchParams.get('ids').split(',');
+      return { claims: ids.map((id) => ({ id, source: 'agent:' + AGENT })), sources: [{ key: 'agent:' + AGENT, kind: 'agent', id: AGENT, name: 'An agent' }], unavailable: [], stopped: false };
+    }
+    if (u.pathname === '/b/sources') return { sources: [{ kind: 'agent', agent: { id: AGENT, display_name: 'An agent' }, id: AGENT, name: 'An agent', claim_count: 1 }], next: null };
+    return { status: 404, body: { error: 'not_found', message: 'Not found.' } };
+  };
+
+  const asked = [];
+  const location = { origin: 'http://atlas.test', pathname: '/atlas', search: '', hash };
+  const window = {
+    AbortController, URL, console, setTimeout, clearTimeout, performance, location,
+    history: { replaceState: (_s, _t, url) => { location.hash = new URL(url, location.origin).hash; } },
+    document: {
+      documentElement: new El('html'),
+      getElementById: (id) => (id === 'atlas' ? root : null),
+      querySelector: () => null,
+      createElement: (t) => new El(t),
+      createElementNS: (_ns, t) => new El(t),
+      createTextNode: (t) => { const e = new El('#text'); e.textContent = t; return e; },
+      addEventListener() {},
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame() {},
+    addEventListener() {},
+    fetch: (url, init) => new Promise((resolve, reject) => {
+      const signal = init && init.signal;
+      const stop = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      if (signal && signal.aborted) return stop();
+      if (signal) signal.addEventListener('abort', stop);
+      asked.push(url);
+      const u = new URL(url, location.origin);
+      Promise.resolve(answer(u)).then((own) => {
+        const a = own === undefined ? usual(u) : own;
+        const status = a.status >= 400 ? a.status : 200;
+        resolve({ status, ok: status === 200, json: async () => (status === 200 ? a : a.body) });
+      });
+    }),
+  };
+  window.window = window;
+  const context = vm.createContext(window);
+  for (const s of SCRIPTS) s.runInContext(context);
+  await settle();
+  const role = (r) => root.querySelector('[data-role="' + r + '"]');
+  return {
+    hash: () => location.hash,
+    title: () => role('panel-title').textContent,
+    status: () => role('panel-status').textContent,
+    notice: () => role('notice').textContent,
+    text: () => role('panel-body').textContent,
+    dots: () => role('panel-body').all().filter((e) => e.attrs.class === 'atlas__timeline-dot'),
+    asked: (p) => asked.filter((u) => u.startsWith(p)),
+    has: (label) => role('panel-body').all().some((e) => e.tagName === 'BUTTON' && e.textContent === label),
+    press: async (label) => {
+      const b = role('panel-body').all().find((e) => e.tagName === 'BUTTON' && e.textContent === label);
+      assert.ok(b, 'a button "' + label + '" in: ' + role('panel-body').textContent.slice(0, 300));
+      b.click();
+      await settle();
+    },
+  };
+}
+
+/** Holds the answers to URLs under `prefix` until `release()`. */
+function hold(prefix) {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  return { answer: (u) => (u.pathname.startsWith(prefix) ? gate.then(() => undefined) : undefined), release: async () => { release(); await settle(); } };
+}
+
+const selected = (page) => page.dots().filter((d) => d.attrs['aria-pressed'] === 'true').map((d) => d.attrs['aria-label']);
+const BACK = '← A theme';
+const LANES = 'One lane per source';
+const AGAIN = 'Look up the missing sources again';
+
+// ---- leaving a view --------------------------------------------------------
+
+test('leaving the Timeline stops the source lookups', async () => {
+  const slow = hold('/b/lanes');
+  const page = await open('#tc-' + simple(49), { answer: slow.answer });
+  assert.deepEqual(selected(page), ['Claim 49']);
+  await page.press(LANES);
+  assert.equal(page.asked('/b/lanes').length, 1);
+  await page.press(BACK);
+  await slow.release();
+  assert.equal(page.asked('/b/lanes').length, 1, 'no lookup after the viewer left');
+  assert.equal(page.status(), '');
+  assert.equal(page.title(), 'A theme');
+});
+
+test('a Timeline that loads after the viewer left does not write its link', async () => {
+  const slow = hold('/b/timeline');
+  const page = await open('#tc-' + simple(49), { answer: slow.answer });
+  assert.equal(page.title(), 'Timeline · A theme');
+  await page.press(BACK);
+  const left = page.hash();
+  assert.notEqual(left, '#tc-' + simple(49));
+  await slow.release();
+  assert.equal(page.hash(), left);
+  assert.equal(page.title(), 'A theme');
+  assert.equal(page.status(), '');
+});
+
+test('leaving Sources stops the search for the claim’s source', async () => {
+  const slow = hold('/b/claim/');
+  const page = await open('#xc-' + simple(49), { answer: slow.answer });
+  await page.press(BACK);
+  await slow.release();
+  assert.equal(page.asked('/b/sources').length, 0);
+  assert.equal(page.status(), '');
+});
+
+// ---- the lookup of sources -------------------------------------------------
+
+test('the lookup covers every loaded claim, a batch at a time', async () => {
+  const page = await open('#tc-' + simple(49));
+  await page.press(LANES);
+  assert.equal(page.asked('/b/lanes').length, 4);
+  assert.match(page.text(), /An agent · 100 of the claims loaded/);
+  assert.equal(page.status(), '');
+  assert.ok(!page.has(AGAIN));
+});
+
+test('an answer that stopped early ends the lookup across batches and says so', async () => {
+  let overloaded = true;
+  const page = await open('#tc-' + simple(49), {
+    answer: (u) => {
+      if (u.pathname !== '/b/lanes' || !overloaded) return undefined;
+      const ids = u.searchParams.get('ids').split(',');
+      return { claims: ids.slice(0, 3).map((id) => ({ id, source: 'agent:' + AGENT })), sources: [{ key: 'agent:' + AGENT, kind: 'agent', id: AGENT, name: 'An agent' }], unavailable: ids.slice(3), stopped: true };
+    },
+  });
+  await page.press(LANES);
+  assert.equal(page.asked('/b/lanes').length, 1, 'no second batch');
+  assert.match(page.status(), /stopped early/);
+  assert.match(page.text(), /An agent · 3 of the claims loaded/, 'what was answered is kept');
+
+  overloaded = false;
+  await page.press(AGAIN);
+  const next = new URL(page.asked('/b/lanes')[1], 'http://atlas.test').searchParams.get('ids').split(',');
+  assert.equal(next[0], uid(4), 'the retry starts with the claims that were not reached');
+  assert.match(page.text(), /An agent · 100 of the claims loaded/);
+  assert.equal(page.status(), '');
+});
+
+test('claims the viewer cannot read do not stop the lookup; a batch with no answer does', async () => {
+  const some = await open('#tc-' + simple(49), {
+    answer: (u) => {
+      if (u.pathname !== '/b/lanes') return undefined;
+      const ids = u.searchParams.get('ids').split(',');
+      return { claims: ids.slice(0, 1).map((id) => ({ id, source: 'agent:' + AGENT })), sources: [{ key: 'agent:' + AGENT, kind: 'agent', id: AGENT, name: 'An agent' }], unavailable: ids.slice(1), stopped: false };
+    },
+  });
+  await some.press(LANES);
+  assert.equal(some.asked('/b/lanes').length, 4);
+  const none = await open('#tc-' + simple(49), {
+    answer: (u) => (u.pathname === '/b/lanes' ? { claims: [], sources: [], unavailable: u.searchParams.get('ids').split(','), stopped: false } : undefined),
+  });
+  await none.press(LANES);
+  assert.equal(none.asked('/b/lanes').length, 1);
+  assert.match(none.status(), /could not be looked up/);
+});
+
+// ---- finding the followed claim --------------------------------------------
+
+test('a claim beyond the first pages restarts the Timeline at its filing time', async () => {
+  const page = await open('#tc-' + simple(450), { count: 500 });
+  const urls = page.asked('/b/timeline').map((u) => new URL(u, 'http://atlas.test').searchParams);
+  assert.deepEqual(urls.map((p) => [p.get('after'), Boolean(p.get('from'))]), [[null, false], ['100', false], ['200', false], [null, true]]);
+  const back = Date.parse(filed(450)) - Date.parse(urls[3].get('from'));
+  assert.ok(back >= 0 && back <= 1000, 'starts at the claim, never after it: ' + back);
+  assert.deepEqual(selected(page), ['Claim 450']);
+  assert.equal(page.dots().length, 51, 'the earlier pages are gone');
+  assert.equal(page.hash(), '#tc-' + simple(450));
+  await page.press('Show from the start');
+  assert.equal(page.dots().length, 100);
+});
+
+test('a failed read of the followed claim keeps the pages already loaded', async () => {
+  const page = await open('#tc-' + simple(450), {
+    count: 500,
+    answer: (u) => (u.pathname.startsWith('/b/claim/') ? { status: 404, body: { error: 'not_found', message: 'Not found.' } } : undefined),
+  });
+  assert.equal(page.dots().length, 300);
+  assert.match(page.status(), /not among the current claims/);
+});
+
+// ---- the followed claim's source -------------------------------------------
+
+test('Sources marks the followed claim’s source only while the claim is current', async () => {
+  const live = await open('#xc-' + simple(49));
+  assert.match(live.text(), /The claim you followed is counted here/);
+  const retired = await open('#xc-' + simple(49), {
+    answer: (u) => (u.pathname.startsWith('/b/claim/')
+      ? { claim: { id: uid(49), is_current: false }, provenance: { status: 'ok', data: { source: 'agent', filed_at: filed(49), filed_by: { agent: { id: AGENT }, human: null }, corroborated_by: [] } } }
+      : undefined),
+  });
+  assert.doesNotMatch(retired.text(), /counted here/);
+  assert.match(retired.text(), /An agent/, 'the list itself still loads');
+  assert.match(retired.status(), /no longer current/);
+});
+
+test('with a map list a view link says the view is not offered and why the claim did not open', async () => {
+  const maps = { schema_version: 1, maps: [{ key: 'public', scope: 'public', group_id: null, label: 'Public', level_url: '/b/level/', themes: [{ theme_id: THEME, label: 'A theme', claim_count: 5, roots: { meaning: uid(1), links: uid(2) } }] }] };
+  for (const [key, view] of [['tc', 'Timeline'], ['xc', 'Sources']]) {
+    const page = await open('#' + key + '-' + simple(49), { maps });
+    assert.match(page.notice(), new RegExp('^The ' + view + ' view is not offered on this map.* That claim is in this theme'));
+    assert.equal(page.asked('/b/timeline').length + page.asked('/b/sources').length, 0);
+  }
+});

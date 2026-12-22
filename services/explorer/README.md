@@ -111,7 +111,8 @@ Both read the viewer's own claims in the theme, so with a map list they are not
 offered, and a `#tc-…` or `#xc-…` link opens the claim on the map: the picked map, not the viewer's layout, decides what a theme shows,
 and a map-scoped read for them does not exist yet. Their rules are pure
 functions in `static/atlas_views.js`, tested with
-`node --test js-tests/atlas_views.test.cjs`. Links are drawn within each page
+`node --test js-tests/atlas_views.test.cjs`; `js-tests/atlas_panel.test.cjs` runs
+the panel itself (`static/atlas.js`) over a stand-in DOM. Links are drawn within each page
 of up to 100 claims, not between pages.
 
 A claim's panel has a **Provenance** section, from the kernel's `authored_by`
