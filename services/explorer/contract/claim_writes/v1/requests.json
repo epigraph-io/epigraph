@@ -1,0 +1,15 @@
+{
+  "challenge": {
+    "challenge_type": "factual_error",
+    "explanation": "The cited figure contradicts its own source.\nSee table 2."
+  },
+  "label": {
+    "add": ["reviewed"],
+    "remove": ["before"]
+  },
+  "supersede": {
+    "content": "The corrected statement.",
+    "truth_value": 0.25,
+    "reason": "The first version misread the units."
+  }
+}

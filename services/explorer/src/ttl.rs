@@ -111,13 +111,23 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlMap<K, V> {
     /// mostly evicts its own earlier entries, and an evicted sign-in fails
     /// the way an expired one does (the browser can retry).
     pub fn evict_oldest_beyond(&self, max: usize) -> usize {
+        self.evict_oldest_matching(max, |_| true)
+    }
+
+    /// As [`TtlMap::evict_oldest_beyond`], counting and dropping only the
+    /// entries `matches` accepts: a cap per owner, so that one owner's
+    /// entries never push out another's.
+    pub fn evict_oldest_matching(&self, max: usize, matches: impl Fn(&V) -> bool) -> usize {
         let mut map = self.lock();
-        let excess = map.len().saturating_sub(max);
-        if excess == 0 {
+        if map.len() <= max {
             return 0;
         }
-        let mut by_deadline: Vec<(Instant, K)> =
-            map.iter().map(|(k, (d, _))| (*d, k.clone())).collect();
+        let mut by_deadline: Vec<(Instant, K)> = map
+            .iter()
+            .filter(|(_, (_, v))| matches(v))
+            .map(|(k, (d, _))| (*d, k.clone()))
+            .collect();
+        let excess = by_deadline.len().saturating_sub(max);
         by_deadline.sort_unstable_by_key(|(d, _)| *d);
         for (_, key) in by_deadline.into_iter().take(excess) {
             map.remove(&key);

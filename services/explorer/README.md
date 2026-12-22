@@ -78,7 +78,8 @@ generates includes the base path.
 | `GET /agent/{id}` · `/frame/{id}` · `/evidence/{id}` | Entity pages |
 | `GET /rulings?status=open\|ruled\|moot\|all&label=&after=` · `/rulings/item/{id}` · `/rulings/clusters?status=` | The Rulings Docket, read-only (see below) |
 | `GET` · `POST /rulings/item/{id}/rule` | The ruling form (step-up `claims:write`, CSRF-protected; see Rulings Docket) |
-| `GET /auth/step-up?return_to=` | Ask the signed-in viewer to grant `claims:write` for this session (the ruling form's "Rule") |
+| `GET` · `POST /claim/{id}/challenge` · `/claim/{id}/labels` · `/claim/{id}/supersede` | The three claim actions: form, confirmation, result (step-up `claims:write`, CSRF-protected; see Claim actions) |
+| `GET /auth/step-up?return_to=` | Ask the signed-in viewer to grant `claims:write` for this session (the ruling form's "Rule", and the claim actions) |
 | `GET /atlas` | The Atlas: a zoomable map of regions, themes and claims (Topics view). Deep links are `/atlas#c-<32 hex claim id>`, `#tc-<…>` (that claim in its theme's Timeline) and `#xc-<…>` (its source in the theme's Sources) |
 | `GET /bff/claim/{id}` · `/bff/search` · `/bff/graph/ego/{id}?max_degree=` · `/bff/themes` · `/bff/communities` · `/bff/neighborhood/{id}` | JSON for the canvas |
 | `GET /bff/atlas/layout` · `/bff/atlas/theme/{id}/claims` · `/bff/atlas/claim/{id}` · `/bff/atlas/links` · `/bff/atlas/search` · `/bff/atlas/resolve/{key}` | JSON for the Atlas, every response `private, no-store` |
@@ -173,8 +174,8 @@ cannot read exists.
 #### Recording a ruling (step-up)
 
 Browsing stays read-only: every page and BFF call carries the session's
-`claims:read groups:read` token. Recording a ruling is a **step-up**, and the
-only write the Explorer can make:
+`claims:read groups:read` token. Recording a ruling is a **step-up**. It and
+the claim actions (below) are the only writes the Explorer can make:
 
 1. The item page's **Rule** link (`GET /rulings/item/{id}/rule`) sends a
    session that holds no live write grant to `GET /auth/step-up`, which runs
@@ -208,11 +209,58 @@ only write the Explorer can make:
    grant only; the read session is untouched.
 
 The form and its result are sent with `frame-ancestors 'none'` and
-`no-store`. `tests/rulings_write.rs` pins that no other upstream write is
+`no-store`. `tests/rulings_write.rs` pins which upstream writes are
 reachable from the Explorer. Requirements: `EPIGRAPH_EXPLORER_RULINGS_GROUP_ID`
 (below), and the operator's own per-user OAuth client must be granted
 `claims:write` (the Explorer's client row needs no change; see Operator
 setup). Without the variable there is no Rule link and both routes refuse.
+
+### Claim actions: challenge, label, supersede
+
+**Off by default.** `EPIGRAPH_EXPLORER_CLAIM_WRITES=true` turns them on. Off, the
+claim page has no links and the pages below answer 403 to everyone. The switch
+does not affect the ruling form, which has its own setting.
+
+A claim page links three actions for a signed-in session (not for a guest or
+the dev bearer). They use the same step-up grant as a ruling: once granted, a
+session may use it for any of them until it expires.
+
+| Page | Upstream call | Who the API lets do it |
+|---|---|---|
+| `/claim/{id}/challenge` | `POST /api/v1/claims/{id}/challenge` | Anyone, on a public claim; a writer of the owning group on a group claim |
+| `/claim/{id}/labels` | `PATCH /api/v1/claims/{id}/labels` | A writer of the owning group |
+| `/claim/{id}/supersede` | `POST /api/v1/claims/{id}/supersede` | A writer of the owning group |
+
+The **API decides ownership**, on the person's own token. The Explorer does not
+predict it: everyone signed in sees the links, and a person the API refuses
+sees its refusal, with the text they typed.
+
+1. `GET` shows the form (or starts the step-up).
+2. `POST` checks the `Origin`, the session, the live write grant and the CSRF
+   token, then the form, and answers with a page that shows exactly what will
+   be sent, who will see and own it, and the account it is sent as. Nothing is
+   written yet. The checked write is kept in process memory for 10 minutes
+   under a random token, at most 5 per person (then their own oldest goes).
+3. **Confirm** reads the claim again and sends that stored write, once. It
+   sends nothing if the claim has since been retired, encrypted, reworded or
+   hidden from this person, or (supersede) given another truth value. The token
+   works only for the session, claim and action it was shown for, and is used
+   up even by a refusal, so a second click or an edited request sends nothing.
+
+Control characters other than line breaks and tabs are refused. Characters that
+do not show (direction controls, zero-width and tag characters) are allowed, as
+some are ordinary writing; the confirmation page lists them by code point.
+
+If the API does not answer (5xx or a timeout), the page says the outcome is
+unknown and does not retry. A retired claim takes none of the three actions.
+An encrypted claim cannot be superseded from the Explorer.
+
+Every other write stays refused. `upstream::claim_write::ClaimAction` is the
+closed list, and `tests/rulings_write.rs` and `tests/claim_write.rs` pin it. The request
+bodies in `contract/claim_writes/v1/requests.json` are asserted by the
+Explorer's tests and sent to the real API by
+`crates/epigraph-api/tests/explorer_claim_writes_http.rs`, which proves the
+refusals.
 
 ### Atlas nested levels and the fixture preview
 
@@ -342,6 +390,7 @@ code **2**.
 | `EPIGRAPH_EXPLORER_INSECURE_COOKIES` | `false` | Drops `Secure` from the first-party session cookie. **Only for plain-http local development.** Logged as a warning. |
 | `EPIGRAPH_EXPLORER_DEV_BEARER` | unset | **Development only.** A bearer token used for every request that has no session. The process refuses to start with it unless the host of `EPIGRAPH_EXPLORER_PUBLIC_BASE_URL` is exactly `localhost` or `127.0.0.1`, and **each request** must earn it as well: its own `Host` must be a loopback name (`localhost`, an IPv4 loopback address or `[::1]`, any port, or no `Host` at all) and it must carry neither `X-Forwarded-For` nor `Forwarded`. A request that fails either check is simply anonymous — pages and `/health` still answer. Logged as a warning and redacted from logs. It must be a token minted by the **current** `/oauth/token`, because the API rejects a token that carries no `agent_id`; there is no refresh on this path, so it dies at its TTL (see Local development). |
 | `EPIGRAPH_EXPLORER_RULINGS_GROUP_ID` | unset | The UUID of the TEAM group that owns every ruling recorded from the Explorer (the ruling route's required `group_id`; the API keeps no team configuration). Unset: no ruling form. Must be a UUID. |
+| `EPIGRAPH_EXPLORER_CLAIM_WRITES` | `false` | Turns on the claim actions (challenge, label, supersede; see Claim actions). Off: no links on the claim page, and their pages answer 403. |
 | `RUST_LOG` | `info` | A `tracing-subscriber` filter, e.g. `info,epigraph_explorer=debug`. |
 
 Fixed limits, which are not configurable:
@@ -487,8 +536,8 @@ The row has to meet these constraints:
   authorization-code grant never checks a secret.
 - **Empty scopes are correct.** The scopes a token carries come from the
   signing-in user's own per-user client (`google:<sub>`), not from this row.
-  That holds for the ruling form's step-up too: an operator who should record
-  rulings needs `claims:write` in the `granted_scopes` of their OWN per-user
+  That holds for the step-up too: a person who should record rulings or use
+  the claim actions needs `claims:write` in the `granted_scopes` of their OWN per-user
   client; without it the step-up comes back without `claims:write` and the
   Explorer refuses it ("did not grant this account permission").
 - **No `agent_id` column, on purpose.** The token endpoint materialises the
@@ -831,7 +880,8 @@ Then sign in through the browser and open a claim.
   narrowed to whatever the user is still granted; it never adds one. Every
   session's read pair is therefore a read-only credential. A step-up adds a
   separate `claims:write` access token (no refresh token) that only the
-  ruling form's POST sends, for at most its 1 h life. The read pair holds a refresh token
+  ruling form's POST and a confirmed claim action send, for at most its 1 h
+  life. The read pair holds a refresh token
   that rotates on use and lasts 30 days. Sessions live **only in process
   memory**: they are never written to disk and never logged (`Debug` output
   redacts them). Treat core dumps and memory access to this process as

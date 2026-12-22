@@ -74,8 +74,8 @@ impl fmt::Debug for SessionId {
 /// `access_token` / `refresh_token` are the READ pair (`claims:read
 /// groups:read`, [`super::oauth::SCOPE`]) that every page and BFF call
 /// carries. `write` is the optional step-up grant (`claims:write`, backlog
-/// f717ae8c ruling form): held beside the read pair, never in its place, and
-/// used by the ruling POST alone.
+/// f717ae8c ruling form; backlog d1b2a385 claim actions): held beside the
+/// read pair, never in its place, and used by those writes alone.
 #[derive(Clone)]
 pub struct Session {
     pub access_token: String,
@@ -102,7 +102,7 @@ impl fmt::Debug for Session {
 
 impl Session {
     /// The write grant if there is one and its token has not expired.
-    /// Every ruling-form gate asks this, never `write.is_some()`.
+    /// Every write page's gate asks this, never `write.is_some()`.
     pub fn live_write_grant(&self) -> Option<&WriteGrant> {
         self.write.as_ref().filter(|g| g.is_live(Utc::now()))
     }
@@ -116,8 +116,9 @@ impl Session {
 ///   as the code is redeemed, so write authority ends when this access token
 ///   does (1 h upstream) and the viewer steps up again.
 /// - The token is private. [`WriteGrant::write_bearer`] is crate-only and called
-///   from exactly two places, pinned by `tests/rulings_write.rs`: the ruling
-///   POST (`upstream::ruling_write::record_ruling`) and its revocation
+///   from exactly three places, pinned by `tests/rulings_write.rs`: the ruling
+///   POST (`upstream::ruling_write::record_ruling`), the three claim actions
+///   (`upstream::claim_write::send`) and its revocation
 ///   (`auth::oauth::revoke_access_token`).
 #[derive(Clone)]
 pub struct WriteGrant {
@@ -157,7 +158,7 @@ impl WriteGrant {
         self.expires_at
     }
 
-    /// The CSRF token the ruling form carries.
+    /// The CSRF token every write form carries.
     pub fn csrf_token(&self) -> &str {
         &self.csrf_token
     }

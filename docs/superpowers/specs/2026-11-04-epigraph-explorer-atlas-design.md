@@ -41,7 +41,8 @@ item in §12.
 - **Notion-to-EpiGraph ingest.** Notion paragraphs do not become claims (A3).
 - **A global node-link render.** Still never (2026-09-15 §2). The Atlas draws
   containment and aggregates; node-link drawing stays local to one claim.
-- **Writes.** The Atlas is read-only. Writes remain Phase 4 of the Explorer spec.
+- **Writes.** The Atlas is read-only. Writes are Phase 4 of the Explorer spec, on
+  the claim page only.
 - **Data cleanup.** Data is shown as stored (A6, §9).
 
 ---

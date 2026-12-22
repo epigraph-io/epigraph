@@ -1,0 +1,79 @@
+/* Claim actions: /claim/{id}/{challenge,labels,supersede}.
+ * Builds on app.css custom properties; no inline styles (CSP style-src 'self').
+ */
+
+.write-quote,
+.write-form,
+.write-sent {
+  max-width: var(--measure);
+}
+
+.write-quote {
+  max-height: 16rem;
+  overflow-y: auto;
+}
+
+.write-form {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.write-form textarea,
+.write-form input[type="number"] {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: var(--space-3);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.write-form input[type="number"] {
+  max-width: 10rem;
+}
+
+.write-form__options {
+  margin: 0 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.write-form__option {
+  display: block;
+  padding: var(--space-1) 0;
+  overflow-wrap: anywhere;
+}
+
+.write-form__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.write-sent dt {
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+/* Text keeps its own line breaks: this is what will be stored. */
+.write-sent dd {
+  margin: 0 0 var(--space-3);
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--border);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.write-sent .write-hidden {
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.write-reason {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
