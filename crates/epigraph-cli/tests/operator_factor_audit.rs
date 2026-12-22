@@ -901,6 +901,12 @@ async fn factor_audit_rekeys_a_stranded_factor_and_class_d_never_deletes_it(pool
             && r.stdout
                 .contains("MEASURED-AS\tD2_edge_retracted_pair_live\tD_edge_retracted\t2\t")
             && r.stdout.contains("REKEY\tsupports -> refines\t1\t1 with")
+            && line_with(
+                &r.stdout,
+                "WITH-FRAME\tD2_edge_retracted_pair_live\t1\t",
+                &["kept"],
+            )
+            && !r.stdout.contains("before deleting them")
             && r.stdout
                 .contains("REKEY\tcorroborates -> corroborates\t1\t1 with")
             && r.stdout.contains("FREED-SLOT-EDGES\t0\t"),

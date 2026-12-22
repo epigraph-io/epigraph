@@ -137,6 +137,10 @@
 //!    naming the apply manifest's header hash and the reviewed manifest's
 //!    file hash), and commits. Any check that fails rolls everything back.
 //!
+//! What an apply does not guard: `claims` is not locked, so a claim committed
+//! or made current again while it runs can make an edge on a deleted factor's
+//! slot able to couple without a factor. Repeat the dry run afterwards.
+//!
 //! `--lock-timeout` and `--statement-timeout` bound each wait for a lock and
 //! each statement of a dry run and of an apply; past either the run fails and
 //! writes nothing.
@@ -149,7 +153,11 @@
 //! row is recorded as both, so it gets its old key back), and must not
 //! collide with an id or a `(type, pair, frame)` slot held since; the restored
 //! rows are then compared whole with the manifest. Anything else refuses the
-//! whole manifest, and nothing is written. `bp_messages` are not restored (BP
+//! whole manifest, and nothing is written: ONE re-keyed or minted factor
+//! changed or deleted since (its new edge's match retired, a claim
+//! superseded) ends the undo of the entire run. On a graph that is being
+//! written that window is short, so check an apply's result and decide on a
+//! reversal at once, before writers resume. `bp_messages` are not restored (BP
 //! re-derives them). One `security_events` row
 //! (`operator.factors_audit_reversed`); a dry run writes and rolls back.
 
@@ -856,11 +864,13 @@ fn print_selection(
         writeln!(out, "WRITER-SHAPE\t{class}\t{shape}\t{n}")?;
     }
     for (class, n) in &framed {
-        writeln!(
-            out,
-            "WITH-FRAME\t{class}\t{n}\t(framed factors: a framed writer may mint a factor with no \
-             source edge by design; review these before deleting them)"
-        )?;
+        let note = if class == Class::D2.name() {
+            "framed factors: kept, each in its frame, and re-keyed"
+        } else {
+            "framed factors: a framed writer may mint a factor with no source edge by design; \
+             review these before deleting them"
+        };
+        writeln!(out, "WITH-FRAME\t{class}\t{n}\t({note})")?;
     }
     for (kit, n) in &e_from {
         writeln!(
