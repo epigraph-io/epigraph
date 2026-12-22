@@ -666,9 +666,9 @@ impl EventRepository {
     ///   database) has ended. They arrive late, never lost.
     /// * Order is by transaction, then insertion within it. It is neither
     ///   `created_at` order nor commit order.
-    /// * The filters are judged when the page is read. An event passed over
-    ///   because it named a claim the viewer could not read then is not
-    ///   delivered if the claim is shared later.
+    /// * Visibility and the filters are judged when the page is read. An event
+    ///   passed over because the viewer could not then read something it names
+    ///   (a claim, an edge) is not delivered if that becomes readable later.
     /// * Only `caught_up` says whether to ask again at once; a short page does
     ///   not. When it is `true` the cursor is the end of the log, not the
     ///   page's last event, so the next poll does not rescan. That position is

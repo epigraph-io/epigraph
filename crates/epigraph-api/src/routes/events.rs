@@ -362,6 +362,8 @@ const _: () = assert!(EVENTS_SINCE_OVERLAP_SECS == epigraph_db::EventCursor::SIN
 ///   that matches little moves through the log over many such pages. `true`:
 ///   everything released has been read; poll again later. Newer events may
 ///   still be waiting behind an open write transaction (above).
+/// * An event passed over while hidden from the caller is not served later, even
+///   if the claim or edge it names becomes readable.
 /// * `next_cursor` is never `null` here. `total` is the page's size.
 /// * After a database restore that lost commits, start again from `start` and
 ///   drop repeats by event id. A cursor from before the restore is refused

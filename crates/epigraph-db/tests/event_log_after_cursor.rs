@@ -11,29 +11,8 @@ use epigraph_db::{EventAfter, EventPage, EventQuery, EventRepository, Viewer};
 use sqlx::{Executor, PgPool};
 use uuid::Uuid;
 
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 const UP: &str = include_str!("../../../migrations/448_events_written_xact.sql");
 const UNDO: &str = include_str!("../../../docs/runbooks/448-undo.sql");
-
-async fn migrate_below_448(pool: &PgPool) {
-    let migrator = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            MIGRATOR
-                .migrations
-                .iter()
-                .filter(|m| m.version < 448)
-                .cloned()
-                .collect(),
-        ),
-        ignore_missing: false,
-        locking: true,
-        no_tx: false,
-    };
-    let mut conn = pool.acquire().await.expect("acquire");
-    migrator.run(&mut *conn).await.expect("migrate");
-    // 001's pg_dump header leaves session-level SETs behind.
-    conn.execute("RESET ALL").await.expect("RESET ALL");
-}
 
 async fn apply_448(pool: &PgPool) {
     let mut tx = pool.begin().await.expect("begin");
@@ -99,9 +78,13 @@ async fn relfilenode(pool: &PgPool) -> i64 {
 /// Rows written before 448 page in insertion order, ahead of later ones; the
 /// table is not rewritten; the undo removes both objects, twice, and 448
 /// applies again.
-#[sqlx::test(migrations = false)]
+///
+/// The table before 448 is made by the undo on a fully migrated database, not
+/// by stopping the migrations at 447: `list_after` may read what a later
+/// migration adds.
+#[sqlx::test(migrations = "../../migrations")]
 async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
-    migrate_below_448(&pool).await;
+    pool.execute(UNDO).await.expect("448-undo");
     let (agent, _g) = fixture::seed_agent_with_group(&pool, "evlog-upgrade").await;
     // Ids fall as `graph_version` rises, so id order cannot pass for it.
     let mut expected = Vec::new();

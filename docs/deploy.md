@@ -1725,6 +1725,9 @@ events naming that group's readable claims.
   `caught_up` is `false`, page again at once from `next_cursor`. When it is
   `true`, everything released so far has been read; newer events may still be
   waiting behind an open write transaction (next point).
+* **An event passed over while hidden is not served later.** If the claim or
+  edge it names becomes readable to the consumer after the cursor has passed,
+  only a new pass from `after=start` delivers it.
 * **A long write transaction delays the feed.** An event is served only once
   every older write transaction in the database CLUSTER (any database) has
   ended. If the feed stands still while events are written, look for the
