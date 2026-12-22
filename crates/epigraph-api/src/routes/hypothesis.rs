@@ -135,9 +135,27 @@ pub async fn create_hypothesis(
     // admit a row only for an owner group in the session's writable set, so on
     // the unstamped pool, after the claim had committed, they were refused by
     // row security (a 500 after commit, and a retry duplicated the claim).
-    let decl =
-        epigraph_db::ClaimRepository::default_decl_for_author_pool(&state.db_pool, principal)
-            .await?;
+    let mut conn = state
+        .db_pool
+        .acquire()
+        .await
+        .map_err(epigraph_db::DbError::from)?;
+    let decl = epigraph_db::ClaimRepository::default_decl_for_author(&mut conn, principal).await?;
+    // A personal group that call just created is not in the request's viewer,
+    // whose stamp and write predicate decide every write below: resolve it
+    // again, so a caller's first hypothesis is written like its second. An
+    // elevated viewer stays as it is, for `begin_claim_write` to refuse.
+    let viewer = if !viewer.is_elevated()
+        && decl
+            .owner_group_bind()
+            .is_some_and(|g| !viewer.writable_groups().contains(&g))
+    {
+        epigraph_db::Viewer::resolve_conn(&mut conn, principal).await?
+    } else {
+        viewer
+    };
+    // Back to the pool before the write transaction takes its own.
+    drop(conn);
     let mut tx = state
         .begin_claim_write(&viewer, "create_hypothesis")
         .await?;

@@ -1131,15 +1131,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write on a transaction stamped with the caller's viewer (the new claim
-    // and its frame binding); the neighbourhood read is viewer-spliced.
+    // and its frame binding); the neighbourhood read is viewer-spliced. The
+    // raw connection declares the caller's home group, a definer that may create
+    // it, and then resolves that caller's own viewer again (`resolve_conn`).
     (
         "hypothesis.rs",
         "create_hypothesis",
         &[
-            "ClaimRepository::default_decl_for_author_pool",
+            "ClaimRepository::default_decl_for_author",
             "HypothesisRepository::bind_frame_conn",
             "HypothesisRepository::insert_claim_conn",
             "MassFunctionRepository::store_with_perspective",
+            "Viewer::resolve_conn",
+            "db_pool.acquire",
         ],
     ),
     // gated (`content_and_properties`): experiments (row-policy filtered since 426) and an

@@ -16,7 +16,7 @@
 //! handler with no key: the claim is written unsigned (no fail-closed boot).
 //!
 //! Handlers are invoked directly, on the application role as production
-//! serves.
+//! serves; the first-call test also runs on pools that bypass row security.
 
 mod viewer_fixture;
 
@@ -38,7 +38,7 @@ use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_embeddings::{EmbeddingConfig, MockProvider};
 use sqlx::PgPool;
 use uuid::Uuid;
-use viewer_fixture::{database_url_for, downgraded_pool, seed_agent_with_group};
+use viewer_fixture::{database_url_for, downgraded_pool, scoped_pool, seed_agent_with_group};
 
 /// The API key of a test: its public half and the agent it signs for.
 struct Key {
@@ -78,6 +78,12 @@ async fn app_role_state(pool: &PgPool) -> AppState {
             .await
             .expect("app-role ScopedPool");
     state_on(downgraded_pool(pool, "epigraph_app").await, scoped)
+}
+
+/// Both pools on a role that bypasses row security, so only the statements'
+/// own predicates decide.
+async fn bypassing_state(pool: &PgPool) -> AppState {
+    state_on(pool.clone(), scoped_pool(pool).await)
 }
 
 fn auth(agent: Uuid, scope: &str) -> AuthContext {
@@ -216,6 +222,47 @@ async fn create_hypothesis_attests_its_claim(pool: PgPool) {
     let state = app_role_state(&pool).await;
     let unsigned = hypothesis(&pool, state, author, author, "a hypothesis with no key").await;
     assert_signed_by(&pool, unsigned, None, "hypothesis").await;
+}
+
+/// A caller with no personal group yet gets its first hypothesis on the first
+/// call, on the application role and on pools that bypass row security: the
+/// group the call creates is part of the viewer the writes run as.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_callers_first_hypothesis_is_written_on_both_roles(pool: PgPool) {
+    seed_frame(&pool).await;
+    for (role, state) in [
+        ("application role", app_role_state(&pool).await),
+        ("bypassing role", bypassing_state(&pool).await),
+    ] {
+        let caller = Uuid::new_v4();
+        sqlx::query("INSERT INTO agents (id, public_key, agent_type) VALUES ($1, $2, 'system')")
+            .bind(caller)
+            .bind([caller.as_bytes().as_slice(), caller.as_bytes()].concat())
+            .execute(&pool)
+            .await
+            .expect("seed an agent with no group");
+        assert!(
+            viewer(&pool, caller).await.0.writable_groups().is_empty(),
+            "CALIBRATION, {role}: the caller has no group yet"
+        );
+        let id = hypothesis(&pool, state, caller, caller, &format!("first call, {role}")).await;
+        let (score, group): (Option<f64>, Uuid) = sqlx::query_as(
+            "SELECT (properties->>'voi_score')::float8, owner_group_id FROM claims WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("the claim row");
+        assert!(score.is_some(), "{role}: the score is cached");
+        assert!(
+            viewer(&pool, caller)
+                .await
+                .0
+                .writable_groups()
+                .contains(&group),
+            "{role}: the caller's own group owns the claim"
+        );
+    }
 }
 
 /// The frame is found by name whatever its nullable columns hold.
