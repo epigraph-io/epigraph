@@ -7399,6 +7399,19 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **450**: `edge_event_and_declaration_privacy` (no backlog item; both gaps are described in
+  PR #1408).
+  **The event log.** NEW `epigraph_edge_tenancy_by_ids(uuid[])`: the tenancy label (id,
+  visibility, owner, co-owner) of caller-named edges, never content (086's shape for `edges`: a
+  `STABLE` maintenance-owned definer on `pg_catalog, pg_temp`, EXECUTE for `epigraph_app` only).
+  `EventRepository::list_query` (`GET /api/v1/events`, `GET /api/v1/graph/snapshot/:version`, MCP
+  `list_events`) returns an event only to a viewer who may read every edge its payload names, as it
+  already did for claims, and hides an `edge.*` event whose edge no longer exists from everyone but
+  a maintenance reader; the webhook fan-out asks `EdgeRepository::hidden_edge_ids`.
+  Pinned by
+  `epigraph-db/tests/event_edge_visibility_450.rs`, `epigraph-api/tests/edge_event_privacy.rs` and
+  `epigraph-mcp/tests/list_events_cursor.rs`. **Deploy order:** migrate BEFORE the binary, whose
+  event reads fail (42883) without the function. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

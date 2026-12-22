@@ -3292,6 +3292,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // The two maintenance definers meet the table's grants and the audit.
     ("epigraph_register_team_authority_reader", 431),
     ("epigraph_revoke_team_authority_reader", 431),
+    // 450, 086's function for `edges`: what the event list and the webhook
+    // fan-out classify an event's edges by. Under a non-member owner it is
+    // RLS-filtered and returns FEWER rows with no error, so an event naming a
+    // private edge in a field other than an `edge.*` event's own `edge_id` is
+    // delivered: fail OPEN (quiet), which only this entry reports.
+    ("epigraph_edge_tenancy_by_ids", 450),
 ];
 
 /// Registered definers that a LATER migration re-owns from

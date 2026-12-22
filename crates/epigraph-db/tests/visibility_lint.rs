@@ -6082,6 +6082,13 @@ fn last_binding(window: &str, alias: &str) -> Option<String> {
         if tbl.is_empty() {
             continue;
         }
+        // Migration 450's definer returns `edges`' own tenancy columns, the
+        // co-owner included, so its rows take the EDGE predicate too.
+        let tbl = if tbl.starts_with("epigraph_edge_tenancy_by_ids") {
+            "edges"
+        } else {
+            tbl
+        };
         // `FROM edges` with no alias: the marker alias is the table itself.
         if tbl == alias {
             found = Some(tbl.to_string());

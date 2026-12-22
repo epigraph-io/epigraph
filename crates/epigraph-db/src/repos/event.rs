@@ -309,27 +309,39 @@ impl EventRepository {
     /// `server.rs::should_migrate_on_boot` is opt-in, so the ordering is
     /// enforced by running `epigraph-migrate` first.
     ///
-    /// ## Scope limit: the control is keyed to `claims` ONLY
+    /// ## Edges (migration 450)
     ///
-    /// Stated because the section above says "both halves now draw the same
-    /// authority from the same definer", and that is a claim about AUTHORITY,
-    /// not about COVERAGE. `public.epigraph_claim_tenancy_by_ids` classifies
-    /// `public.claims` rows and nothing else, so a payload uuid naming a row in
-    /// any other tenanted table — `edges`, `challenges`, `evidence`,
-    /// `perspectives`, `communities`, `contexts`, `frames` — is not classified:
-    /// the existence arm finds nothing, the outer `NOT EXISTS` is true, and the
-    /// event is delivered. That is the same branch the "names a uuid that
-    /// resolves to no `claims` row" survivor below takes, and it is reached for
-    /// the same reason. Live emitters of that shape today are
-    /// `epigraph-mcp/src/tools/edge_mutation.rs` (`edge.deleted`,
-    /// `edge.retired`). `epigraph-api/src/routes/gaps.rs`'s `gap.surfaced`
-    /// was one until it also carried the challenged claim's `claim_id`, which
-    /// this predicate does classify; an emitter naming a non-claim tenanted
-    /// row should do the same. Recorded as
-    /// `F-PR25-event-suppression-is-claims-keyed-only` in
-    /// `docs/tenancy/progress.json`; widening it is a `node_type`-dispatched
-    /// multi-table gate with its own placement reasoning and is deliberately
-    /// not attempted inline here.
+    /// A payload uuid naming an EDGE is held to the same rule: an event is
+    /// returned only if the viewer may read every edge it names, through
+    /// `public.epigraph_edge_tenancy_by_ids(uuid[])` and the viewer's own edge
+    /// predicate (a co-owned edge is read by a member of BOTH groups). The
+    /// claim rule alone let an event about a private link with no claim end
+    /// (agent to agent, workflow to workflow) reach every reader.
+    ///
+    /// The edge is judged as it is NOW, as a claim is. An event is about the
+    /// link, so it follows the link's present readers both ways.
+    ///
+    /// **An `edge.*` event whose `edge_id` names no edge is hidden** from
+    /// everyone but a `Bypass` viewer, because nothing left says who could read
+    /// that edge. Two shapes reach this. An edge that was hard-deleted (a
+    /// deleted node's cascade; the product's own `delete_edge` RETIRES the row,
+    /// so its `edge.deleted` stays readable to the edge's readers). And a
+    /// caller-published `edge.*` event with no usable `edge_id`. The type is
+    /// compared trimmed and lower-cased, so no spelling of it escapes.
+    ///
+    /// An array argument, so one definer call classifies every id of an event.
+    /// Migrate to 450 before a binary carrying this serves traffic: without the
+    /// function every event read raises `42883`.
+    ///
+    /// ## Scope limit: `claims` and `edges` only
+    ///
+    /// A payload uuid naming a row in any other tenanted table (`challenges`,
+    /// `evidence`, `perspectives`, `communities`, `contexts`, `frames`) is not
+    /// classified, and the event is delivered as one that names a uuid of no
+    /// row is. An emitter naming such a row should also carry the `claim_id`
+    /// it belongs to, as `epigraph-api/src/routes/gaps.rs`'s `gap.surfaced`
+    /// does. What is left of `F-PR25-event-suppression-is-claims-keyed-only`
+    /// in `docs/tenancy/progress.json`.
     ///
     /// ## Actor-private types (backlog 8c4908d6)
     ///
@@ -348,8 +360,9 @@ impl EventRepository {
     /// * **An event naming no claim at all** — most of them. `NOT EXISTS` over
     ///   an empty match set is true (an actor-private type is still subject to
     ///   the filter above).
-    /// * **An event naming a uuid that resolves to no `claims` row** (a
-    ///   hard-deleted claim, an `agent_id`, a malformed or foreign id). There
+    /// * **An event naming a uuid that resolves to no `claims` or `edges` row**
+    ///   (a hard-deleted claim, an `agent_id`, a malformed or foreign id),
+    ///   unless it is an `edge.*` event and the uuid its `edge_id`. There
     ///   is no row to classify, no owner to protect, and dropping it would make
     ///   `graph_snapshot`'s replay depend on referential integrity rather than
     ///   on visibility. The earlier revision dropped these; that was a
@@ -365,7 +378,9 @@ impl EventRepository {
     ///
     /// One regex pass over each event row the `created_at` ordering touches,
     /// plus — since PR-25 — **two definer invocations** per uuid found rather
-    /// than two primary-key probes on `claims`. `SECURITY DEFINER` blocks
+    /// than two primary-key probes on `claims`, and since 450 one more pass and
+    /// one definer call per EVENT for its edges (two on an `edge.*` event).
+    /// `SECURITY DEFINER` blocks
     /// SQL-function inlining, so the planner cannot see through either call and
     /// falls back to its default row estimate for both. That is a real hot-path
     /// change and is accepted as the price of the arms having different
@@ -492,6 +507,21 @@ impl EventRepository {
                              WHERE true /* {VISIBILITY:c} */ \
                            ) \
                    ) \
+               AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM public.epigraph_edge_tenancy_by_ids(ARRAY( \
+                            SELECT me[1]::uuid \
+                            FROM regexp_matches(e.payload::text, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-\
+[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', 'g') AS me)) ed \
+                     WHERE (true /* {EDGE_VISIBILITY:ed} */) IS NOT TRUE \
+                   ) \
+               AND ($7::bool OR lower(btrim(e.event_type)) NOT LIKE 'edge.%' OR EXISTS ( \
+                     SELECT 1 \
+                     FROM public.epigraph_edge_tenancy_by_ids(ARRAY( \
+                            SELECT mi[1]::uuid \
+                            FROM regexp_matches(e.payload->>'edge_id', \
+'^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$') AS mi)) \
+                   )) \
                AND ($9::uuid IS NULL OR EXISTS ( \
                      SELECT 1 \
                      FROM regexp_matches(e.payload::text, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-\

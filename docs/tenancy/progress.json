@@ -2203,7 +2203,8 @@
       "disposition": "ACCEPTED",
       "disposition_note": "NOT the conversion tail. A coverage limit that predates PR-25 and is documented in its own right; its trigger -- whichever change next widens the events read path to more tables -- is correct and cannot be scheduled ahead of that change. Widening it now would mean designing the multi-table classification with no consumer to exercise it.",
       "disposition_date": "2026-09-12",
-      "accepted_because": "a documented coverage limit whose trigger is a future read-path widening"
+      "accepted_because": "a documented coverage limit whose trigger is a future read-path widening",
+      "narrowed_by": "Migration 450 closes the `edges` part: EventRepository::list_query classifies payload uuids against `edges` too (epigraph_edge_tenancy_by_ids, the viewer's own co-owner-aware predicate), hides an `edge.*` event whose edge no longer exists from every viewer but a Bypass one, and the webhook fan-out asks EdgeRepository::hidden_edge_ids beside hidden_claim_ids. gap.surfaced carries its claim's id since an earlier change. The other tenanted tables stay unclassified."
     },
     {
       "id": "F-PR28-claims-list-projection",
