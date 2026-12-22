@@ -970,9 +970,9 @@ async fn a_middle_insert_into_a_public_plan_is_left_unindexed_and_says_so(pool: 
 #[sqlx::test(migrations = "../../migrations")]
 async fn evolve_step_leaves_the_items_and_digest_and_sets_heads_diverged(pool: PgPool) {
     let w = private_workflow(&pool).await;
-    // evolve_step needs workflow authority (#636): the submitter, its operator,
-    // or claims:admin. A plain writer of G is refused, so evolve as the curator
-    // that ingested the workflow, given a writer row in G so it can read the step.
+    // evolve_step needs a live writer of the workflow's owner group (or the
+    // audited claims:admin path); having submitted the workflow grants nothing.
+    // The curator that ingested it holds no row in G, so it is given one here.
     add_member(&pool, w.g, w.curator, "writer").await;
     let step = uuid_of(&vector_plan()[2]["claim_id"]);
     let (status, body) = w
@@ -1006,9 +1006,9 @@ async fn evolve_step_leaves_the_items_and_digest_and_sets_heads_diverged(pool: P
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_revises_evolve_sets_heads_diverged_on_a_step_that_stays_current(pool: PgPool) {
     let w = private_workflow(&pool).await;
-    // evolve_step needs workflow authority (#636): the submitter, its operator,
-    // or claims:admin. A plain writer of G is refused, so evolve as the curator
-    // that ingested the workflow, given a writer row in G so it can read the step.
+    // evolve_step needs a live writer of the workflow's owner group (or the
+    // audited claims:admin path); having submitted the workflow grants nothing.
+    // The curator that ingested it holds no row in G, so it is given one here.
     add_member(&pool, w.g, w.curator, "writer").await;
     let step = uuid_of(&vector_plan()[5]["claim_id"]);
     let (status, body) = w
