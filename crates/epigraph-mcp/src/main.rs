@@ -835,9 +835,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. **The write path cannot work without it.** Migration 077 gives every
     //    claim-derived table a `WITH CHECK` keyed on `epigraph_writable_groups()`,
     //    which is a session GUC. `apply_session_gucs` is private to
-    //    `epigraph-db` with exactly two callers, `ScopedPool::acquire_as` and
-    //    `ScopedPool::begin_as` — so a process holding only a `PgPool` has NO
-    //    way to stamp a connection, and once the DSN moved to `epigraph_app`
+    //    `epigraph-db`; a server's requests reach it only through `ScopedPool`
+    //    (`stamp_transaction_as`, the one other door, serves the operator CLI's
+    //    privileged ingest) — so a server holding only a `PgPool` does not
+    //    stamp a connection, and once the DSN moved to `epigraph_app`
     //    every `reasoning_traces` INSERT on this surface began failing with
     //    `42501` while the claim INSERT ahead of it was still admitted. See
     //    `claim_helper::begin_author_stamped_tx`.
