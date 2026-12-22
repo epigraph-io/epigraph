@@ -124,7 +124,8 @@
 //!    apply ends, so run it in a quiet hour. Then, under an advisory lock, on
 //!    a session that bypasses row security (refused otherwise: `edges` and
 //!    `claims` are row-secured, and a hidden edge would look dangling), locks
-//!    the reviewed ids `FOR UPDATE` and re-classifies;
+//!    the reviewed factors' claims `FOR SHARE`, then the factors `FOR UPDATE`
+//!    (each by id), and re-classifies;
 //! 2. refuses, before writing anything, unless the live selection equals the
 //!    reviewed one exactly, id for id and class for class, and every reviewed
 //!    row is still the whole row the review recorded (`to_jsonb` equality: a
@@ -136,10 +137,6 @@
 //!    `OK`, writes one `security_events` row (`operator.factors_audited`,
 //!    naming the apply manifest's header hash and the reviewed manifest's
 //!    file hash), and commits. Any check that fails rolls everything back.
-//!
-//! What an apply does not guard: `claims` is not locked, so a claim committed
-//! or made current again while it runs can make an edge on a deleted factor's
-//! slot able to couple without a factor. Repeat the dry run afterwards.
 //!
 //! `--lock-timeout` and `--statement-timeout` bound each wait for a lock and
 //! each statement of a dry run and of an apply; past either the run fails and
@@ -469,6 +466,25 @@ async fn take_lock(conn: &mut PgConnection) -> anyhow::Result<()> {
     if !locked {
         bail!("another factor-audit run holds the lock; nothing was written");
     }
+    Ok(())
+}
+
+/// Lock the claims the factors `ids` are over, before those factors: a claim
+/// made current or committed by another transaction can turn an edge that
+/// holds no factor into one that must, while the row about to be deleted
+/// still holds its slot. Such a writer is waited for (and then refused as a
+/// change since the snapshot), and a later one waits for this transaction.
+async fn lock_claims(conn: &mut PgConnection, ids: &[Uuid]) -> anyhow::Result<()> {
+    sqlx::query(
+        "-- VISIBILITY-EXEMPT: maintenance read; the factor audit runs on the privileged connection.
+         SELECT c.id FROM claims c
+          WHERE c.id IN (SELECT unnest(f.variable_ids) FROM factors f WHERE f.id = ANY($1))
+          ORDER BY c.id FOR SHARE",
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("locking the factors' claims; nothing was written")?;
     Ok(())
 }
 
@@ -1063,6 +1079,7 @@ pub async fn run(
     if let Some(r) = &reviewed {
         take_lock(&mut tx).await?;
         let ids: Vec<Uuid> = r.keys().copied().collect();
+        lock_claims(&mut tx, &ids).await?;
         sqlx::query("SELECT id FROM factors WHERE id = ANY($1) ORDER BY id FOR UPDATE")
             .bind(&ids)
             .fetch_all(&mut *tx)

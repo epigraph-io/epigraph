@@ -1454,3 +1454,66 @@ async fn factor_audit_sees_the_writer_it_waited_for(pool: PgPool) {
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;
 }
+
+/// Re-check of #1422, finding A: a class E factor sits on a retired claim. A
+/// writer makes the claim current again and mints for its edge, which finds
+/// the slot held. An apply that did not wait would delete the factor and leave
+/// the edge, able to couple once the writer commits, with none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_waits_for_a_claim_being_made_current(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let a = fixture::seed_public_claim(&pool, author, "a retired claim").await;
+    let b = fixture::seed_public_claim(&pool, author, "its neighbour").await;
+    let live = edge(&pool, b, a, "corroborates", "{}").await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(a)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&dsn, operator, "E", &dry, None);
+    assert!(r.stdout.contains("SELECTED-FACTORS\t1\n"), "{}", r.show());
+
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE claims SET is_current = true WHERE id = $1")
+        .bind(a)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let minted = epigraph_db::ClaimRepository::regenerate_superseded_edge_factors_conn(
+        &mut writer,
+        b,
+        &[live],
+    )
+    .await
+    .unwrap();
+    assert!(minted.is_empty(), "PREMISE: the factor holds the slot");
+    let out = dir.join("apply.jsonl");
+    let bound = ["--lock-timeout", "300ms"];
+    let r = audit_with(&dsn, operator, "E", &out, Some(&dry), &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking the factors' claims") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    writer.commit().await.unwrap();
+    let r = audit(&dsn, operator, "E", &out, Some(&dry));
+    assert!(
+        r.code == 1 && r.stderr.contains("1 missing") && !out.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
