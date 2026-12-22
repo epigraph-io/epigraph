@@ -33,10 +33,10 @@
 //!
 //! # The epochs are not for the browser
 //!
-//! The world row of `atlas_map_epochs` is readable by every session, so its
-//! counters say how often public rows moved. Migration 197 never hands its
-//! epoch out; a route built on this module should return the two flags, not
-//! the numbers.
+//! The world row of `readable_set_epochs` (the kernel table, migration 452) is
+//! readable by every session, so its counters say how often public rows moved.
+//! The layout route never hands its epoch out; a route built on this module
+//! should return the two flags, not the numbers.
 //!
 //! # The payload
 //!
@@ -96,17 +96,18 @@ impl AtlasHierarchy {
 }
 
 /// A map's epoch counters and the public map's, as one build snapshot reads
-/// them (migration 210, section 1). Every counter is 0 before its first bump.
+/// them from `readable_set_epochs` (migrations 210 and 452). Every counter is 0
+/// before its first bump.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MapEpochs {
-    /// `atlas_map_epochs.n` of the map: rows that entered or left its half.
+    /// `readable_set_epochs.n` of the map: rows that entered or left its half.
     pub map: i64,
-    /// `atlas_map_epochs.n` of the public map.
+    /// `readable_set_epochs.n` of the public map.
     pub public: i64,
-    /// `atlas_map_epochs.left_n` of the map: rows that left its half for
+    /// `readable_set_epochs.left_n` of the map: rows that left its half for
     /// somewhere not public.
     pub map_left: i64,
-    /// `atlas_map_epochs.left_n` of the public map.
+    /// `readable_set_epochs.left_n` of the public map.
     pub public_left: i64,
 }
 
@@ -254,9 +255,9 @@ impl AtlasMapRepository {
             "SELECT COALESCE(e.n, 0)::int8, COALESCE(p.n, 0)::int8, \
                     COALESCE(e.left_n, 0)::int8, COALESCE(p.left_n, 0)::int8 \
                FROM (SELECT 1) one \
-               LEFT JOIN atlas_map_epochs e \
+               LEFT JOIN readable_set_epochs e \
                  ON e.owner_group_id = $1 /* {VISIBILITY:e} */ \
-               LEFT JOIN atlas_map_epochs p \
+               LEFT JOIN readable_set_epochs p \
                  ON p.owner_group_id = $2 AND p.visibility = 'public' /* {VISIBILITY:p} */",
             3,
         );
@@ -711,17 +712,17 @@ impl AtlasMapRepository {
              SELECT run.id AS run_id, run.finished_at, l.group_id, l.parent_group_id, \
                     l.theme_id, l.level, l.schema_version, l.payload, \
                     ( run.map_epoch = COALESCE(e.n, 0) \
-                      AND run.public_epoch = COALESCE(p.n, 0) \
+                      AND COALESCE(run.public_epoch = p.n, false) \
                       AND run.level_count = (SELECT COUNT(*)::int4 FROM atlas_map_levels lc \
                                               WHERE lc.run_id = run.id /* {VISIBILITY:lc} */) \
                     ) AS current, \
                     ( run.map_left_epoch = COALESCE(e.left_n, 0) \
-                      AND run.public_left_epoch = COALESCE(p.left_n, 0) \
+                      AND COALESCE(run.public_left_epoch = p.left_n, false) \
                     ) AS nothing_left \
                FROM run \
-               LEFT JOIN atlas_map_epochs e \
+               LEFT JOIN readable_set_epochs e \
                  ON e.owner_group_id = $1 /* {VISIBILITY:e} */ \
-               LEFT JOIN atlas_map_epochs p \
+               LEFT JOIN readable_set_epochs p \
                  ON p.owner_group_id = $5 AND p.visibility = 'public' /* {VISIBILITY:p} */ \
                JOIN atlas_map_levels l \
                  ON l.run_id = run.id AND l.hierarchy = $3 AND l.group_id = $4 \

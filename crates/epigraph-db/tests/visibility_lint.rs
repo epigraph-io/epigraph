@@ -4162,13 +4162,13 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "atlas_layout.rs",
         "run",
-        "Reads one `atlas_layout_runs` row (the named run or the latest) joined to the one-row \
-         `atlas_layout_epoch`, with a staleness probe over `claim_themes.created_at` and the \
-         run's own `atlas_layout_themes` count. None of these tables has a visibility or \
-         owner_group_id column, the row carries no claim content or claim id, and the epoch \
-         number itself is not returned (only whether it still equals the run's). Same reason \
-         class as cluster_run.rs `latest`; the layout routes then read the run's contents \
-         through the caller's viewer.",
+        "Reads one `atlas_layout_runs` row (the named run or the latest) with the public row of \
+         `readable_set_epochs`, a staleness probe over `claim_themes.created_at` and the run's \
+         own `atlas_layout_themes` count. The `atlas_layout_*` tables have no visibility or \
+         owner_group_id column, the public epoch row is readable by every caller, the run row \
+         carries no claim content or claim id, and the epoch number itself is not returned \
+         (only whether it still equals the run's). Same reason class as cluster_run.rs \
+         `latest`; the layout routes then read the run's contents through the caller's viewer.",
     ),
     (
         "atlas_layout.rs",
@@ -6196,16 +6196,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // untenanted: `Self::run` reads the `atlas_layout_runs` row; the placement itself is
     // spliced.
     ("atlas_layout.rs", "placement_layout", &["Self::run"]),
-    // session: the REPEATABLE READ setting; untenanted: the one-row `atlas_layout_epoch`
-    // counter and the latest `graph_cluster_runs` row.
+    // session: the REPEATABLE READ setting; untenanted: the latest `graph_cluster_runs` row.
+    // (The epoch read names the public row of `readable_set_epochs` in its own statement.)
     (
         "atlas_layout.rs",
         "read_public_inputs",
-        &[
-            "ClusterRunRepository::latest",
-            "sqlx::query(SET).execute",
-            "sqlx::query_scalar(SELECT).fetch_one",
-        ],
+        &["ClusterRunRepository::latest", "sqlx::query(SET).execute"],
     ),
     // untenanted: region, link and theme-label rows of `atlas_layout_*` / `claim_themes`, for
     // regions and themes `visible_themes` admitted.

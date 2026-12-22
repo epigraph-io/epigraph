@@ -1472,7 +1472,7 @@ async fn run_batch(
     // Migration 240: the recorded runs of a flat workflow claim this batch
     // re-tenants follow it, and the census accounts for them.
     let runs = tables::RunsFollow::before(conn, &claim_ids).await?;
-    // Migration 210's Atlas map epochs, as they stand before the first write.
+    // The readable-set epochs (migration 452), as they stand before the first write.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
 
     let moved = sqlx::query(
@@ -1605,7 +1605,7 @@ async fn run_batch(
     if edge_updates > 0 {
         expect_counts.entry("edges".into()).or_default().1 += edge_updates;
     }
-    // The Atlas map epochs (migration 210): the claims statement, then each
+    // The readable-set epochs (migration 452): the claims statement, then each
     // row in the steps counted above (an edge through the trigger's meet, then
     // the exact meet written here).
     if let Some(me) = map_epochs.as_mut() {
@@ -2885,7 +2885,7 @@ async fn reverse_batch(
     // Migration 240: the recorded runs of a flat workflow claim this batch
     // re-tenants follow it, and the census accounts for them.
     let runs = tables::RunsFollow::before(conn, &claim_ids).await?;
-    // Migration 210's Atlas map epochs, as they stand before the first write.
+    // The readable-set epochs (migration 452), as they stand before the first write.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
     let claims_prior = fetch_claims(conn, &claim_ids, false).await?;
 
@@ -3038,7 +3038,7 @@ async fn reverse_batch(
         expect_counts.entry(t.clone()).or_default().1 += n;
     }
     expect_counts.retain(|_, d| *d != (0, 0, 0));
-    // The Atlas map epochs (migration 210): the claims statement, then each
+    // The readable-set epochs (migration 452): the claims statement, then each
     // row as the trigger left it and as the restore wrote it.
     if let Some(me) = map_epochs.as_mut() {
         let prior: BTreeMap<Uuid, &ClaimRow> = claims_prior.iter().map(|c| (c.id, c)).collect();

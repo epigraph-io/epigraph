@@ -47,10 +47,6 @@ function | epigraph_agents_reserve_unauthenticated_reader_key() | owner=<migrato
 function | epigraph_allow_author_binding_client(p_client uuid, p_operator uuid, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=ac95b8dafe1f876fb1e342838039316f | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_allowlisted_operator(p_agent uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=43c02504478246dffc7451928f973ab2 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_arm_operator_binding() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=2b8547274de32b618144eb5decb74f0d | config=search_path=public, pg_temp | public_execute=false
-function | epigraph_atlas_layout_narrowed() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=386ab40aea5e92fe04bfa06813183ca8 | config=search_path=pg_catalog, pg_temp | public_execute=false
-function | epigraph_atlas_map_bump(changed_keys uuid[], left_keys uuid[]) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=e3aa54d90c59d96af66b34489b3e053a | config=search_path=pg_catalog, pg_temp | public_execute=false
-function | epigraph_atlas_map_stale() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=6217d749a0019649c4ef27ba459c815a | config=search_path=pg_catalog, pg_temp | public_execute=false
-function | epigraph_atlas_map_stale_row() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=7a23ea7b6a313f8f7c56f9cfc622b396 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_atlas_map_visibility_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=3b23fe2ec864426de3da9fb6a4419a14 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_attach_agent_to_role(p_role text, p_agent uuid, p_valid_from timestamp with time zone, p_valid_to timestamp with time zone, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=bed63883c8e54225b990bd3e4e951a95 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_attach_writer_owner() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=fc77fa399fe6595fbc3f92cabb61af6f | config=search_path=public, pg_temp | public_execute=false
@@ -321,6 +317,11 @@ function | epigraph_prunable_event_types() | owner=<migrator> | security=invoker
 function | epigraph_prune_telemetry_events(p_retention_days integer) | owner=<migrator> | security=definer | lang=plpgsql | leakproof=false | md5=4a3131a8aa48fdd514df6aefe65ece3a | config=search_path=pg_catalog, public, pg_temp | public_execute=false
 function | epigraph_publicize_claims(p_claim_ids uuid[], p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=a6b211023c1fde20494d75aa92f51879 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_purge_mass_functions(p_ids uuid[], p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=5635d8518ae2a27f34e4ba484795749c | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_readable_set_bump(changed_keys uuid[], left_keys uuid[]) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=03c0bada7ca52bbd132cfa237fb44f8d | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_readable_set_epoch_visibility_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=adcd14813ff07f432bf9530b149e038e | config=search_path=public, pg_temp | public_execute=false
+function | epigraph_readable_set_narrowed() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=b1ef453f95c48b6b8d37778c0c2d468b | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_readable_set_shifted() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=e600ab7c37effe4a0106a14c23bf64dd | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_readable_set_shifted_row() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=a587f6ef7a2404863a209d7542c7f13d | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_readable_teams(p_agent uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=cc1c3f1b0a828c9c931eba0a03753fa5 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_reads_group(p_agent uuid, p_group uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=1275e76aa690aef1af7931b86e89cfb2 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_record_admin_scope_would_strip(p_client uuid, p_grant text, p_scopes text[]) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=a6b3933e1c8153c7bd9d419ac5400025 | config=search_path=public, pg_temp | public_execute=false
@@ -469,12 +470,10 @@ table | agent_succession | owner=<migrator> | rls=true | force_rls=true
 table | agents | owner=<migrator> | rls=true | force_rls=true
 table | analyses | owner=<migrator> | rls=false | force_rls=false
 table | analysis_methods | owner=<migrator> | rls=false | force_rls=false
-table | atlas_layout_epoch | owner=<migrator> | rls=false | force_rls=false
 table | atlas_layout_regions | owner=<migrator> | rls=false | force_rls=false
 table | atlas_layout_runs | owner=<migrator> | rls=false | force_rls=false
 table | atlas_layout_theme_links | owner=<migrator> | rls=false | force_rls=false
 table | atlas_layout_themes | owner=<migrator> | rls=false | force_rls=false
-table | atlas_map_epochs | owner=<migrator> | rls=true | force_rls=true
 table | atlas_map_levels | owner=<migrator> | rls=true | force_rls=true
 table | atlas_map_runs | owner=<migrator> | rls=true | force_rls=true
 table | author_binding_clients | owner=<migrator> | rls=false | force_rls=false
@@ -571,6 +570,7 @@ table | privatization_audit | owner=<migrator> | rls=true | force_rls=true
 table | privatization_plan_items | owner=<migrator> | rls=true | force_rls=true
 table | privatization_plans | owner=<migrator> | rls=true | force_rls=true
 table | provenance_log | owner=<migrator> | rls=true | force_rls=true
+table | readable_set_epochs | owner=<migrator> | rls=true | force_rls=true
 table | reasoning_traces | owner=<migrator> | rls=true | force_rls=true
 table | recall_events | owner=<migrator> | rls=true | force_rls=true
 table | refresh_tokens | owner=<migrator> | rls=false | force_rls=false
@@ -620,8 +620,6 @@ policy | agents | agents_identity | PERMISSIVE | SELECT | roles=public | using=(
 policy | agents | agents_provision | PERMISSIVE | INSERT | roles=public | using=- | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((key_kind)::text <> 'derived'::text))
 policy | agents | agents_scoped_row_writable | RESTRICTIVE | INSERT | roles=public | using=- | with_check=((scope_group_id IS NULL) OR ( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (scope_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[])))
 policy | agents | agents_self_update | PERMISSIVE | UPDATE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (id = ( SELECT epigraph_principal_id() AS epigraph_principal_id))) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (id = ( SELECT epigraph_principal_id() AS epigraph_principal_id)))
-policy | atlas_map_epochs | atlas_map_epochs_delete_owner | RESTRICTIVE | DELETE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[]))) | with_check=-
-policy | atlas_map_epochs | atlas_map_epochs_tenancy | PERMISSIVE | ALL | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((visibility)::text = 'public'::text) OR (owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[]))) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[])))
 policy | atlas_map_levels | atlas_map_levels_delete_owner | RESTRICTIVE | DELETE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[]))) | with_check=-
 policy | atlas_map_levels | atlas_map_levels_tenancy | PERMISSIVE | ALL | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((visibility)::text = 'public'::text) OR (owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[]))) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[])))
 policy | atlas_map_runs | atlas_map_runs_delete_owner | RESTRICTIVE | DELETE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[]))) | with_check=-
@@ -888,6 +886,8 @@ policy | provenance_log | provenance_log_elevated_no_update | RESTRICTIVE | UPDA
 policy | provenance_log | provenance_log_insert | PERMISSIVE | INSERT | roles=public | using=- | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((visibility)::text = 'public'::text) OR ((owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[])) AND ((co_owner_group_id IS NULL) OR (co_owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[])))))
 policy | provenance_log | provenance_log_maintenance_update | PERMISSIVE | UPDATE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass)) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass))
 policy | provenance_log | provenance_log_read | PERMISSIVE | SELECT | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((visibility)::text = 'public'::text) OR ((owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[])) AND ((co_owner_group_id IS NULL) OR (co_owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[]))))) | with_check=-
+policy | readable_set_epochs | readable_set_epochs_delete_owner | RESTRICTIVE | DELETE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[]))) | with_check=-
+policy | readable_set_epochs | readable_set_epochs_tenancy | PERMISSIVE | ALL | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((visibility)::text = 'public'::text) OR (owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[]))) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[])))
 policy | reasoning_traces | reasoning_traces_delete_owner | RESTRICTIVE | DELETE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[]))) | with_check=-
 policy | reasoning_traces | reasoning_traces_elevated_no_delete | RESTRICTIVE | DELETE | roles=epigraph_app | using=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated)) | with_check=-
 policy | reasoning_traces | reasoning_traces_elevated_no_insert | RESTRICTIVE | INSERT | roles=epigraph_app | using=- | with_check=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated))
@@ -1076,10 +1076,6 @@ grant | function | epigraph_agents_refuse_registered_system_key() | epigraph_mai
 grant | function | epigraph_allow_author_binding_client(p_client uuid, p_operator uuid, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_allowlisted_operator(p_agent uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_arm_operator_binding() | epigraph_maintenance | EXECUTE
-grant | function | epigraph_atlas_layout_narrowed() | epigraph_maintenance | EXECUTE
-grant | function | epigraph_atlas_map_bump(changed_keys uuid[], left_keys uuid[]) | epigraph_maintenance | EXECUTE
-grant | function | epigraph_atlas_map_stale() | epigraph_maintenance | EXECUTE
-grant | function | epigraph_atlas_map_stale_row() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_attach_agent_to_role(p_role text, p_agent uuid, p_valid_from timestamp with time zone, p_valid_to timestamp with time zone, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_attach_writer_owner() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_author_binding(p_agent uuid) | epigraph_app | EXECUTE
@@ -1391,6 +1387,10 @@ grant | function | epigraph_prune_telemetry_events(p_retention_days integer) | e
 grant | function | epigraph_publicize_claims(p_claim_ids uuid[], p_reason text) | epigraph_app | EXECUTE
 grant | function | epigraph_publicize_claims(p_claim_ids uuid[], p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_purge_mass_functions(p_ids uuid[], p_reason text) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_readable_set_bump(changed_keys uuid[], left_keys uuid[]) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_readable_set_narrowed() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_readable_set_shifted() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_readable_set_shifted_row() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_readable_teams(p_agent uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_readable_teams(p_agent uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_reads_group(p_agent uuid, p_group uuid) | epigraph_maintenance | EXECUTE
@@ -1597,8 +1597,6 @@ grant | table | analyses | epigraph_app | INSERT,SELECT
 grant | table | analyses | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | analysis_methods | epigraph_app | INSERT,SELECT
 grant | table | analysis_methods | epigraph_maintenance | INSERT,SELECT,UPDATE
-grant | table | atlas_layout_epoch | epigraph_app | SELECT
-grant | table | atlas_layout_epoch | epigraph_maintenance | SELECT,UPDATE
 grant | table | atlas_layout_regions | epigraph_app | SELECT
 grant | table | atlas_layout_regions | epigraph_maintenance | DELETE,INSERT,SELECT
 grant | table | atlas_layout_runs | epigraph_app | SELECT
@@ -1607,8 +1605,6 @@ grant | table | atlas_layout_theme_links | epigraph_app | SELECT
 grant | table | atlas_layout_theme_links | epigraph_maintenance | DELETE,INSERT,SELECT
 grant | table | atlas_layout_themes | epigraph_app | SELECT
 grant | table | atlas_layout_themes | epigraph_maintenance | DELETE,INSERT,SELECT
-grant | table | atlas_map_epochs | epigraph_app | SELECT
-grant | table | atlas_map_epochs | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | atlas_map_levels | epigraph_app | SELECT
 grant | table | atlas_map_levels | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | atlas_map_runs | epigraph_app | SELECT
@@ -1792,6 +1788,8 @@ grant | table | privatization_plans | epigraph_app | SELECT
 grant | table | privatization_plans | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | provenance_log | epigraph_app | INSERT,SELECT
 grant | table | provenance_log | epigraph_maintenance | INSERT,SELECT,UPDATE
+grant | table | readable_set_epochs | epigraph_app | SELECT
+grant | table | readable_set_epochs | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | reasoning_traces | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | reasoning_traces | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | recall_events | epigraph_app | DELETE,INSERT,SELECT,UPDATE
@@ -1858,8 +1856,8 @@ member | epigraph_maintenance | epigraph_operator_link_retirer | admin=false
 trigger | claims | claims_agent_scope_claim_door | enabled=O | CREATE TRIGGER claims_agent_scope_claim_door AFTER INSERT ON public.claims FOR EACH ROW EXECUTE FUNCTION epigraph_agent_scope_row_door('claim_write')
 trigger | claims | claims_agent_scope_label_door | enabled=O | CREATE TRIGGER claims_agent_scope_label_door AFTER UPDATE OF labels ON public.claims FOR EACH ROW WHEN ((old.labels IS DISTINCT FROM new.labels)) EXECUTE FUNCTION epigraph_agent_scope_row_door('label_write')
 trigger | claims | claims_agent_scope_reopen_door | enabled=O | CREATE TRIGGER claims_agent_scope_reopen_door AFTER UPDATE OF is_current ON public.claims FOR EACH ROW WHEN (((NOT COALESCE(old.is_current, true)) AND COALESCE(new.is_current, true))) EXECUTE FUNCTION epigraph_agent_scope_row_door('claim_write')
-trigger | claims | claims_atlas_layout_narrowed | enabled=O | CREATE TRIGGER claims_atlas_layout_narrowed AFTER UPDATE ON public.claims FOR EACH ROW WHEN ((((old.visibility)::text = 'public'::text) AND ((new.visibility)::text IS DISTINCT FROM 'public'::text))) EXECUTE FUNCTION epigraph_atlas_layout_narrowed()
-trigger | claims | claims_atlas_map_stale | enabled=O | CREATE TRIGGER claims_atlas_map_stale AFTER UPDATE ON public.claims REFERENCING OLD TABLE AS prev NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION epigraph_atlas_map_stale()
+trigger | claims | claims_audience_narrowed | enabled=O | CREATE TRIGGER claims_audience_narrowed AFTER UPDATE ON public.claims FOR EACH ROW WHEN ((((old.visibility)::text = 'public'::text) AND ((new.visibility)::text IS DISTINCT FROM 'public'::text))) EXECUTE FUNCTION epigraph_readable_set_narrowed()
+trigger | claims | claims_audience_shifted | enabled=O | CREATE TRIGGER claims_audience_shifted AFTER UPDATE ON public.claims REFERENCING OLD TABLE AS prev NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION epigraph_readable_set_shifted()
 trigger | claims | claims_behavioral_executions_inherit_tenancy | enabled=O | CREATE TRIGGER claims_behavioral_executions_inherit_tenancy AFTER UPDATE OF owner_group_id, visibility ON public.claims FOR EACH ROW WHEN (((old.owner_group_id IS DISTINCT FROM new.owner_group_id) OR ((old.visibility)::text IS DISTINCT FROM (new.visibility)::text))) EXECUTE FUNCTION epigraph_claim_behavioral_executions_follow()
 trigger | claims | claims_block_widening | enabled=O | CREATE TRIGGER claims_block_widening BEFORE UPDATE OF visibility ON public.claims FOR EACH ROW EXECUTE FUNCTION epigraph_claims_block_widening()
 trigger | claims | claims_candidate_state_guard | enabled=O | CREATE TRIGGER claims_candidate_state_guard BEFORE INSERT OR UPDATE OF candidate_state, candidate_decided_by, candidate_decided_at, candidate_reason ON public.claims FOR EACH ROW EXECUTE FUNCTION epigraph_candidate_state_guard()
@@ -1889,8 +1887,8 @@ trigger | claims | claims_supersedes_guard | enabled=O | CREATE TRIGGER claims_s
 trigger | claims | claims_updated_at | enabled=O | CREATE TRIGGER claims_updated_at BEFORE UPDATE ON public.claims FOR EACH ROW EXECUTE FUNCTION update_updated_at_column()
 trigger | claims | role_agent_write_check | enabled=O | CREATE TRIGGER role_agent_write_check BEFORE INSERT OR DELETE OR UPDATE OR TRUNCATE ON public.claims FOR EACH STATEMENT EXECUTE FUNCTION epigraph_role_agent_write_check()
 trigger | edges | edges_agent_scope_door | enabled=O | CREATE TRIGGER edges_agent_scope_door AFTER INSERT OR DELETE OR UPDATE ON public.edges FOR EACH ROW EXECUTE FUNCTION epigraph_agent_scope_row_door('edge_write')
-trigger | edges | edges_atlas_layout_narrowed | enabled=O | CREATE TRIGGER edges_atlas_layout_narrowed AFTER UPDATE ON public.edges FOR EACH ROW WHEN ((((old.visibility)::text = 'public'::text) AND ((new.visibility)::text IS DISTINCT FROM 'public'::text))) EXECUTE FUNCTION epigraph_atlas_layout_narrowed()
-trigger | edges | edges_atlas_map_stale | enabled=O | CREATE TRIGGER edges_atlas_map_stale AFTER UPDATE ON public.edges FOR EACH ROW WHEN (((((old.visibility)::text IS DISTINCT FROM (new.visibility)::text) OR (\n        CASE\n            WHEN ((old.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE old.owner_group_id\n        END IS DISTINCT FROM\n        CASE\n            WHEN ((new.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE new.owner_group_id\n        END)) OR (\n        CASE\n            WHEN ((old.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE old.co_owner_group_id\n        END IS DISTINCT FROM\n        CASE\n            WHEN ((new.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE new.co_owner_group_id\n        END))) EXECUTE FUNCTION epigraph_atlas_map_stale_row()
+trigger | edges | edges_audience_narrowed | enabled=O | CREATE TRIGGER edges_audience_narrowed AFTER UPDATE ON public.edges FOR EACH ROW WHEN ((((old.visibility)::text = 'public'::text) AND ((new.visibility)::text IS DISTINCT FROM 'public'::text))) EXECUTE FUNCTION epigraph_readable_set_narrowed()
+trigger | edges | edges_audience_shifted | enabled=O | CREATE TRIGGER edges_audience_shifted AFTER UPDATE ON public.edges FOR EACH ROW WHEN (((((old.visibility)::text IS DISTINCT FROM (new.visibility)::text) OR (\n        CASE\n            WHEN ((old.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE old.owner_group_id\n        END IS DISTINCT FROM\n        CASE\n            WHEN ((new.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE new.owner_group_id\n        END)) OR (\n        CASE\n            WHEN ((old.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE old.co_owner_group_id\n        END IS DISTINCT FROM\n        CASE\n            WHEN ((new.visibility)::text = 'public'::text) THEN NULL::uuid\n            ELSE new.co_owner_group_id\n        END))) EXECUTE FUNCTION epigraph_readable_set_shifted_row()
 trigger | edges | edges_authored_source_guard | enabled=O | CREATE TRIGGER edges_authored_source_guard BEFORE INSERT ON public.edges FOR EACH ROW WHEN ((((new.source_type)::text = 'agent'::text) AND (upper((new.relationship)::text) = 'AUTHORED'::text) AND ((new.relationship)::text <> 'authored'::text))) EXECUTE FUNCTION epigraph_edges_authored_source_guard()
 trigger | edges | edges_authored_source_guard_update | enabled=O | CREATE TRIGGER edges_authored_source_guard_update BEFORE UPDATE OF source_id, source_type, target_id, target_type, relationship, properties ON public.edges FOR EACH ROW WHEN ((((new.source_type)::text = 'agent'::text) AND (upper((new.relationship)::text) = 'AUTHORED'::text) AND ((new.relationship)::text <> 'authored'::text) AND ((new.source_id IS DISTINCT FROM old.source_id) OR ((new.source_type)::text IS DISTINCT FROM (old.source_type)::text) OR (new.target_id IS DISTINCT FROM old.target_id) OR ((new.target_type)::text IS DISTINCT FROM (old.target_type)::text) OR ((new.relationship)::text IS DISTINCT FROM (old.relationship)::text) OR ((new.properties -> 'supersede_act'::text) IS DISTINCT FROM (old.properties -> 'supersede_act'::text))))) EXECUTE FUNCTION epigraph_edges_authored_source_guard()
 trigger | edges | edges_auto_factor | enabled=O | CREATE TRIGGER edges_auto_factor AFTER INSERT ON public.edges FOR EACH ROW EXECUTE FUNCTION auto_create_factor_from_edge()

@@ -840,22 +840,30 @@ pub async fn xact_counters(
         .collect())
 }
 
+/// The kernel table of readable-set epochs (migration 452): every counter a
+/// batch's tenancy changes move is a write to it, so it is one entry of the
+/// batch's census.
+pub const EPOCHS_TABLE: &str = "readable_set_epochs";
+
 /// Whether narrowing a public claim or edge in this transaction would bump
-/// `atlas_layout_epoch`: migration 197's trigger bumps it once per
-/// transaction, on the first public-to-non-public narrowing, guarded by the
-/// transaction-local `epigraph.atlas_layout_bumped_xact`. False on a database
-/// without the table (before migration 197), where nothing is bumped.
+/// the public row's `narrowed_n` in [`EPOCHS_TABLE`]: migration 452's trigger
+/// (197's before it) bumps it once per transaction, on the first
+/// public-to-non-public narrowing, guarded by the transaction-local
+/// `epigraph.readable_set_narrowed_xact`. False on a database without the
+/// table. Below 452 the old counters still move and no expectation names them,
+/// so a mover's census refuses the batch.
 ///
 /// A census that must account for every row its transaction changed reads
-/// this before its first narrowing write and, when it is true, expects that
-/// one update on `atlas_layout_epoch`.
+/// this before its first narrowing write and, when it is true, ADDS one update
+/// to its [`EPOCHS_TABLE`] entry, which [`MapEpochs::expect_into`] also adds
+/// to.
 ///
 /// # Errors
 /// The query fails.
 pub async fn layout_epoch_bump_due(conn: &mut PgConnection) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
-        "SELECT to_regclass('public.atlas_layout_epoch') IS NOT NULL \
-            AND current_setting('epigraph.atlas_layout_bumped_xact', true) \
+        "SELECT to_regclass('public.readable_set_epochs') IS NOT NULL \
+            AND current_setting('epigraph.readable_set_narrowed_xact', true) \
                 IS DISTINCT FROM txid_current()::text",
     )
     .fetch_one(&mut *conn)
@@ -1237,14 +1245,16 @@ fn tally(
     }
 }
 
-/// The world group: the key of the public Atlas map (migration 210).
+/// The world group: the key of the public row's epochs (migration 452).
 const WORLD_GROUP: Uuid = Uuid::from_u128(0);
 
-/// The `atlas_map_epochs` rows a batch's tenancy changes write (migration
-/// 210), accounted as precisely as [`layout_epoch_bump_due`] accounts 197's.
+/// The `n` and `left_n` writes to `readable_set_epochs` a batch's tenancy
+/// changes make (migration 452, 210's rules), accounted as precisely as
+/// [`layout_epoch_bump_due`] accounts `narrowed_n`.
 ///
-/// 210's triggers bump the staleness counters of every Atlas map whose half of
-/// the readable set a claim, edge or evidence row enters or leaves: `n` for
+/// The triggers bump the counters of every group (a "map" below, for the
+/// Atlas maps first built on them) whose readable set a claim, edge or
+/// evidence row enters or leaves: `n` for
 /// every key of the row's old and new SIGNATURE, `left_n` for every key of the
 /// old one unless the row became public. Each counter moves at most once per
 /// map per transaction, and the bump writes `n` and `left_n` in separate
@@ -1271,13 +1281,13 @@ pub struct MapEpochs {
 
 impl MapEpochs {
     /// The epoch rows as this transaction sees them now; `None` on a database
-    /// without migration 210, where nothing is bumped.
+    /// without the table (below migration 452).
     ///
     /// # Errors
     /// The query fails.
     pub async fn before(conn: &mut PgConnection) -> anyhow::Result<Option<Self>> {
         let present: bool =
-            sqlx::query_scalar("SELECT to_regclass('public.atlas_map_epochs') IS NOT NULL")
+            sqlx::query_scalar("SELECT to_regclass('public.readable_set_epochs') IS NOT NULL")
                 .fetch_one(&mut *conn)
                 .await?;
         if !present {
@@ -1287,18 +1297,18 @@ impl MapEpochs {
             "SELECT owner_group_id, \
                     n_xact IS NOT DISTINCT FROM pg_current_xact_id(), \
                     left_xact IS NOT DISTINCT FROM pg_current_xact_id() \
-               FROM atlas_map_epochs",
+               FROM readable_set_epochs",
         )
         .fetch_all(&mut *conn)
         .await
-        .context("reading atlas_map_epochs")?;
+        .context("reading readable_set_epochs")?;
         Ok(Some(Self {
             rows: rows.into_iter().map(|(g, n, l)| (g, (n, l))).collect(),
             ..Self::default()
         }))
     }
 
-    /// A claim's `(visibility, owner)` changed in one statement: 210's
+    /// A claim's `(visibility, owner)` changed in one statement: the
     /// statement trigger keys a claim by world when it is public, else by its
     /// owner, and bumps only when that key changes.
     pub fn claim(&mut self, old: (&str, Uuid), new: (&str, Uuid)) {
@@ -1314,7 +1324,7 @@ impl MapEpochs {
     }
 
     /// One row of `table` went from `old` to `new` in one statement. Only
-    /// `edges` and `evidence` carry 210's row trigger; it compares whole
+    /// `edges` and `evidence` carry the row trigger; it compares whole
     /// signatures (the visibility, and the owner and co-owner when not public).
     pub fn row(&mut self, table: &str, old: &Tenancy, new: &Tenancy) {
         if table != "edges" && table != "evidence" {
@@ -1364,7 +1374,7 @@ impl MapEpochs {
         .bind(&keys)
         .fetch_all(&mut *conn)
         .await
-        .context("reading the kinds of the bumped Atlas maps")?;
+        .context("reading the kinds of the groups whose epochs moved")?;
         let (mut ins, mut upd) = (0i64, 0i64);
         for k in &maps {
             let row = self.rows.get(k);
@@ -1378,7 +1388,7 @@ impl MapEpochs {
             }
         }
         if (ins, upd) != (0, 0) {
-            let e = expect.entry("atlas_map_epochs".into()).or_default();
+            let e = expect.entry(EPOCHS_TABLE.into()).or_default();
             e.0 += ins;
             e.1 += upd;
         }

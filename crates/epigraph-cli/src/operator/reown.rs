@@ -887,7 +887,7 @@ pub async fn run_batch(
     // Migration 240: the recorded runs of a flat workflow claim this batch
     // re-tenants follow it, and the census accounts for them.
     let runs = tables::RunsFollow::before(conn, &claim_ids).await?;
-    // Migration 210's Atlas map epochs, as they stand before the first write.
+    // The readable-set epochs (migration 452), as they stand before the first write.
     // A public-to-public re-own changes no signature, so it expects none.
     let mut map_epochs = tables::MapEpochs::before(conn).await?;
 

@@ -267,7 +267,8 @@ plus `workflows` (183).
 | `privatization_plans`, `privatization_plan_items`, `privatization_audit` | frozen selection, `plan_digest`, four-eyes approval, revert | FORCE, policies 087/088 | the shape section 4.8 reuses |
 | `security_events` | the audit sink for every act | 077 append and read policies; prefix reservations (117 `cascade.`, 123 `platform.`, 207 `bug_report.`) | new acts get a reserved prefix (section 4.7) |
 | `tenancy_backfill_progress`, `tenancy_undeclared_writes`, `tenancy_transcription_log`, `tenancy_exempt` | ledgers | the app role holds no write (118) | `tenancy_exempt` is the registry the ratchet in section 7.2 extends |
-| `atlas_layout_epoch`, `atlas_layout_runs`, `atlas_layout_regions`, `atlas_layout_themes`, `atlas_layout_theme_links` | public-only theme layout (197) | none: aggregates of public rows, served only while `visibility_epoch = atlas_layout_epoch.n` | section 6.1 |
+| `atlas_layout_runs`, `atlas_layout_regions`, `atlas_layout_themes`, `atlas_layout_theme_links` | public-only theme layout (197) | none: aggregates of public rows, served only while `visibility_epoch` equals the public row's `readable_set_epochs.narrowed_n` | section 6.1 |
+| `readable_set_epochs` | how often each group's readable rows changed (452; 197's and 210's Atlas-named counters before it) | ENABLE+FORCE; the app role holds SELECT only, the writes are maintenance-owned definer triggers' | section 6.1 |
 
 
 ### 2.4 Registered exemptions: `tenancy_exempt`, 12 rows seeded by 069
@@ -777,7 +778,7 @@ The roles:
     conversation is irrevocable."
   * Otherwise the undo replays the manifest's before-images, compare-and-swap per row. A
     publicized claim goes back to `('group', owner)`: arm (d) re-meets the incident edges and
-    `claims_atlas_layout_narrowed` bumps the layout epoch (section 6.1). A shared claim goes
+    `claims_audience_narrowed` bumps the narrowing epoch (section 6.1). A shared claim goes
     back to the home group, or to team A.
   * Events and webhooks already delivered during the window cannot be recalled (section 6.4).
     The response says so.
@@ -858,12 +859,13 @@ Past the window, or after an R8 refusal, an undo is maintenance-only (section 5.
 
 ## 6. Interactions
 
-### 6.1 The Atlas layout epoch (197)
+### 6.1 The narrowing epoch the Atlas layout checks (197, 452)
 
 * **How it works.** The layout is built only from public current claims and public in-force
-  edges. `epigraph_atlas_layout_narrowed` bumps `atlas_layout_epoch.n` in the same transaction
-  as any `claims` or `edges` UPDATE that takes a row from `'public'` to non-public, and a run is
-  served only while `visibility_epoch = n`.
+  edges. `epigraph_readable_set_narrowed` bumps `narrowed_n` on the public row of the kernel
+  table `readable_set_epochs` in the same transaction as any `claims` or `edges` UPDATE that
+  takes a row from `'public'` to non-public, and a run is served only while its recorded
+  `visibility_epoch` equals `narrowed_n`.
 * **Share and move** never touch a public row, so there is no effect.
 * **Publicize** only widens. The layout simply lacks the new claims until the next
   `atlas_layout` run. That is stale, but nothing leaks. Open question 15 asks whether apply
@@ -1054,7 +1056,7 @@ wrong implementation. A test that only round-trips a happy path does not count.
      admissible in the team.
    * The test asserts the numbers, not the fact that a recompute ran. Against 206 as built, it
      fails.
-10. **Atlas.** Undoing a publicize bumps `atlas_layout_epoch.n` exactly once per transaction, and
+10. **Atlas.** Undoing a publicize bumps the public row's `readable_set_epochs.narrowed_n` exactly once per transaction, and
    a pre-undo run is no longer served.
 11. **Sealed.** Each sealed class in 4.4 is held. A direct app-role UPDATE is still refused by 074
     and 115.

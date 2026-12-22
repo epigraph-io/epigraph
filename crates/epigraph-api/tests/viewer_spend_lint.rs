@@ -118,8 +118,8 @@ use std::path::Path;
 ///   `behavioral_executions`,
 ///   `match_candidates`, `entities`, `claim_themes`, `graph_cluster_runs`,
 ///   `claim_encryption`, `atlas_layout_runs`, `atlas_layout_regions`,
-///   `atlas_layout_themes`, `atlas_layout_theme_links`, `atlas_layout_epoch`),
-///   or the read is the caller's own membership.
+///   `atlas_layout_themes`, `atlas_layout_theme_links`), or the read is the
+///   public row of `readable_set_epochs`, or the caller's own membership.
 ///   `workflows` left this list with migration 183 (ruling R-74): a row
 ///   carries its plan's tenancy under forced row security, so a `workflows`
 ///   read is **stamped**, never untenanted. `experiments` and

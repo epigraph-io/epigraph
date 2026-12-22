@@ -306,7 +306,7 @@ def team_map(db, seed_agent):
     db.rollback()
     with db.cursor() as cur:
         cur.execute("DELETE FROM atlas_map_runs WHERE id = ANY(%s::uuid[])", (made["runs"],))
-        cur.execute("DELETE FROM atlas_map_epochs WHERE owner_group_id = %s", (gid,))
+        cur.execute("DELETE FROM readable_set_epochs WHERE owner_group_id = %s", (gid,))
         cur.execute("SET LOCAL epigraph.allow_group_delete = 'yes'")
         cur.execute("DELETE FROM groups WHERE id = %s", (gid,))
     db.commit()

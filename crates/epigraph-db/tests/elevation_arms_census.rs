@@ -224,10 +224,9 @@ const EXCLUDED: &[(&str, &str)] = &[
         "bypass-only boot canary: the application reads and writes no row",
     ),
     (
-        "atlas_map_epochs",
-        "Atlas team maps (210): the application role holds SELECT only (the nightly writes on \
-         the maintenance connection, the staleness epochs are written by a maintenance-owned \
-         definer trigger), and no elevated read arm is added, so an elevated session reads only \
+        "readable_set_epochs",
+        "readable-set epochs (452): the application role holds SELECT only (every write is a \
+         maintenance-owned definer trigger's), and no elevated read arm is added, so an elevated session reads only \
          what its tenancy admits",
     ),
     (

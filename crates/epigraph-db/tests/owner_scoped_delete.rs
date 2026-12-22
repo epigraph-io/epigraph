@@ -1926,7 +1926,8 @@ async fn every_public_admitting_table_has_a_restrictive_delete_policy(pool: PgPo
     // 26 -> 27 (ruling R-74): migration 183's `workflows`, with
     // `workflows_delete_owner` and `workflows_owner_immutable`.
     // 27 -> 30 (Atlas W2, backlog 77f4bf09): migration 210's three
-    // `atlas_map_*` tables, each with `<t>_delete_owner` and `<t>_owner_immutable`.
+    // `atlas_map_*` tables, each with `<t>_delete_owner` and `<t>_owner_immutable`. (Migration 452 replaces
+    // `atlas_map_epochs` with `readable_set_epochs`, the same pair.)
     // 30 -> 31 (backlog 88cf603b): migration 240's `behavioral_executions`, with
     // `behavioral_executions_delete_owner` and `behavioral_executions_owner_immutable`.
     // 31 -> 32 (backlog 34864fb5): migration 246's `papers`, with
@@ -1985,6 +1986,7 @@ async fn every_public_admitting_table_has_a_restrictive_delete_policy(pool: PgPo
     .expect("delete policy quals");
     // 26 -> 27 (ruling R-74): migration 183's `workflows_delete_owner`.
     // 27 -> 30 (Atlas W2): migration 210's three `atlas_map_*_delete_owner`.
+    // (452: `readable_set_epochs_delete_owner` for the epochs one.)
     // 30 -> 31 (backlog 88cf603b): migration 240's `behavioral_executions_delete_owner`.
     // 31 -> 32 (backlog 34864fb5): migration 246's `papers_delete_owner`.
     // 32 -> 33 (backlog f214b84e): migration 347's

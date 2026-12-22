@@ -519,7 +519,7 @@ const PROTECTED: &[&str] = &[
     "group_role_bindings",
     "role_agents",
     "workflows",
-    "atlas_map_epochs",
+    "readable_set_epochs",
     "atlas_map_runs",
     "atlas_map_levels",
     "workflow_outcome_reports",

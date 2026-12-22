@@ -7399,6 +7399,36 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **452**: `readable_set_epochs` (backlog f5b980b5). "Has the set of rows a group's readers see
+  changed?" is a kernel question, but its counters sat in two Atlas-named tables moved by five
+  Atlas-named triggers. One kernel table replaces 197's `atlas_layout_epoch` and 210's
+  `atlas_map_epochs`: `readable_set_epochs`, one row per world/team/community group, tier-A in
+  062's shape (ENABLE+FORCE, the application role holds SELECT only), with 210's `n` and `left_n`
+  and, on the public row alone, 197's counter as `narrowed_n` (NULL elsewhere; not foldable into
+  `left_n`, which also counts evidence and started later). The triggers are renamed with the same
+  events, levels and WHENs: `claims_`/`edges_audience_narrowed` and
+  `claims_`/`edges_`/`evidence_audience_shifted`, over the definers `epigraph_readable_set_narrowed`,
+  `_shifted`, `_shifted_row` and `_bump` (`pg_catalog, pg_temp`, owned by `epigraph_maintenance`,
+  EXECUTE revoked from PUBLIC). The counters are copied as they stand, so every stored run keeps the
+  validity it had. **No change is lost**: `groups`, `claims`, `edges`, `evidence`, the two run tables
+  and both old counter tables are locked ACCESS EXCLUSIVE before the first read, each lock waiting at
+  most 3 s (a timeout rolls everything back; run it again); a REPEATABLE READ writer whose snapshot
+  predates 452 is refused with 40001. The foreign keys to `groups` of the epochs, `atlas_map_runs`
+  and `atlas_map_levels` become ON DELETE CASCADE: a deleted group takes its own epoch row, runs and
+  levels, which are derived data, and 060's delete block and every RESTRICT on source data still
+  stand. The Atlas run tables are otherwise unchanged; the serve path compares the epoch a run
+  recorded with this table and withholds the run when the counter is missing or NULL. Pinned by
+  `epigraph-db/tests/readable_set_epochs_migration.rs` (carry-over, the locks, the old snapshot, both
+  schema mismatches, the firing rules, the cascade, the undo) and
+  `epigraph-api/tests/atlas_maps_route_test.rs` (through the routes: a changed row withholds the
+  layout and the maps that counted it, and does not with its trigger disabled). Undo:
+  `docs/runbooks/452-undo.sql` (carries the CURRENT counters back). **Deploy order:** stop the Atlas
+  builders and the operator movers, apply 452, then restart every binary that reads the Atlas tables
+  at once. Neither order serves anything stale: a binary from before 452 on this schema, and one
+  from 452 on an older schema, answer the Atlas routes with an error (42P01) and nothing else is
+  affected; an operator mover from the wrong side refuses its batch when that batch moves an epoch.
+  Reads of `claims` wait while the locks are held, so pick a quiet time. **Applied to throwaway
+  databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

@@ -625,7 +625,7 @@ const SNAPSHOT_TABLES: &[&str] = &[
     "groups",
     "group_memberships",
     "operator_links",
-    "atlas_layout_epoch",
+    "readable_set_epochs",
 ];
 
 async fn snapshot(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
@@ -636,12 +636,18 @@ async fn snapshot(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
         } else {
             ""
         };
-        let rows: Vec<String> = sqlx::query_scalar(&format!(
-            "SELECT (to_jsonb(x){strip})::text FROM {t} x ORDER BY 1"
-        ))
-        .fetch_all(pool)
-        .await
-        .unwrap_or_else(|e| panic!("snapshot {t}: {e}"));
+        // The narrowing counter alone: a shift bumps the other two on the way
+        // back as well, so the whole row never returns to what it was.
+        let sql = if *t == "readable_set_epochs" {
+            "SELECT narrowed_n::text FROM readable_set_epochs WHERE visibility = 'public'"
+                .to_string()
+        } else {
+            format!("SELECT (to_jsonb(x){strip})::text FROM {t} x ORDER BY 1")
+        };
+        let rows: Vec<String> = sqlx::query_scalar(&sql)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|e| panic!("snapshot {t}: {e}"));
         out.insert((*t).to_string(), rows);
     }
     out
@@ -674,10 +680,10 @@ async fn edge_writer(pool: &PgPool, id: Uuid) -> Option<Uuid> {
 }
 
 async fn epoch(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT n FROM atlas_layout_epoch")
+    sqlx::query_scalar("SELECT narrowed_n FROM readable_set_epochs WHERE visibility = 'public'")
         .fetch_one(pool)
         .await
-        .expect("atlas epoch")
+        .expect("narrowing epoch")
 }
 
 /// `(table, id, visibility)` of every row in the snapshot tables that carries
@@ -1003,7 +1009,7 @@ async fn apply_moves_only_the_source_groups_rows_and_keeps_visibility(pool: PgPo
     assert_eq!(
         epoch(&pool).await,
         epoch_before,
-        "a public-to-public move must not bump the atlas epoch (migration 197)"
+        "a public-to-public move must not bump the readable-set epoch (migration 452)"
     );
     assert_eq!(
         security_events(&pool, "operator.workflows_reowned").await,
@@ -1536,7 +1542,7 @@ async fn a_narrowing_reverse_refuses_after_the_team_evolved_a_moved_step(pool: P
 
 async fn snapshot_sans_epoch(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
     let mut s = snapshot(pool).await;
-    s.remove("atlas_layout_epoch");
+    s.remove("readable_set_epochs");
     s
 }
 
@@ -1653,7 +1659,7 @@ async fn group_apply_narrows_every_moved_row_into_the_target_and_bumps_the_epoch
     assert_eq!(
         epoch(&pool).await,
         epoch_before + 1,
-        "a narrowing must bump the atlas epoch (migration 197): {}",
+        "a narrowing must bump the readable-set epoch (migration 452): {}",
         r.show()
     );
     assert_eq!(

@@ -141,7 +141,11 @@ DECLARE t text;
           'workflows',
           -- ---- Atlas team maps (210) -------------------------------------
           -- FORCEd by 210 at creation, same precedent and reason.
-          'atlas_map_epochs','atlas_map_runs','atlas_map_levels',
+          'atlas_map_runs','atlas_map_levels',
+          -- ---- readable-set epochs (452; 210's atlas_map_epochs before) ---
+          -- FORCEd by 452 at creation, same precedent and reason. A table
+          -- this database does not have is skipped.
+          'readable_set_epochs','atlas_map_epochs',
           -- ---- hierarchical outcome reports (221) ------------------------
           -- FORCEd by 221 at creation, same precedent and reason.
           'workflow_outcome_reports',
