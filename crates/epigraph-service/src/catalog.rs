@@ -263,7 +263,8 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("invite_to_group", "groups:write"),
     ("list_my_groups", "groups:read"),
     // Migration 427: a group's live member list (direct and role-derived),
-    // answered only to a live member of that group; the REST twin
+    // answered only to a live member of that group or an agent live-linked to
+    // a live direct member; the REST twin
     // `GET /api/v1/groups/:id/members` takes the same scope.
     ("list_group_members", "groups:read"),
     // Marks through mark_duplicate's act and writes labels through the

@@ -679,10 +679,10 @@ impl GroupMembershipRepository {
     /// roles (migration 427's `epigraph_group_member_roster`), on the caller's
     /// stamped connection.
     ///
-    /// The definer answers only when the connection's principal is a live
-    /// member of the group and its stamp holds the group (or on a maintenance
-    /// or superuser session); otherwise, and for an id that names no group,
-    /// it returns no row. A personal group answers only the caller's rows.
+    /// The definer answers only a session [`Self::reads_group_roster_conn`]
+    /// admits, or an UNSTAMPED maintenance or superuser session; otherwise, and
+    /// for an id that names no group, it returns no row. A personal group
+    /// answers only the caller's rows.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -701,14 +701,39 @@ impl GroupMembershipRepository {
         Ok(rows)
     }
 
-    /// The member list of `group_id` for `caller`, as both surfaces serve it
-    /// (`GET /api/v1/groups/:id/members`, MCP `list_group_members`; backlog
-    /// a73da110), on a connection stamped from `caller`'s own viewer.
+    /// Whether the connection's stamped principal may read the member list of
+    /// `group_id` (migration 427's `epigraph_reads_group_roster`, the decision
+    /// the roster definer itself makes): the stamp holds the group AND the
+    /// principal is a LIVE member of it (a lapsed row is not, a role-derived
+    /// member is), or an agent live-linked to a person who is a live direct
+    /// member (migration 234's operator arm). `false` on an unstamped
+    /// connection, whatever its login.
     ///
-    /// `None` when `caller` is not a LIVE member of the group
-    /// ([`Self::is_member_conn`]: a lapsed row is not, a role-derived member
-    /// is), decided BEFORE anything else is read, so an id that names no group
-    /// and a group the caller is not in answer the same `None`. Otherwise the
+    /// This is NOT membership: [`Self::is_member_conn`] stays the gate of
+    /// every surface that needs a member.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn))]
+    pub async fn reads_group_roster_conn(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let admitted: bool = sqlx::query_scalar("SELECT public.epigraph_reads_group_roster($1)")
+            .bind(group_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(admitted)
+    }
+
+    /// The member list of `group_id` for the caller, as both surfaces serve it
+    /// (`GET /api/v1/groups/:id/members`, MCP `list_group_members`; backlog
+    /// a73da110), on a connection stamped from the caller's own `viewer`.
+    ///
+    /// `None` when the caller is neither a live member of the group nor an
+    /// agent acting for one ([`Self::reads_group_roster_conn`]), decided BEFORE
+    /// anything else is read, so an id that names no group and a group the
+    /// caller may not read answer the same `None`. Otherwise the
     /// [`Self::live_roster_conn`] rows, each with the agent's name and kind
     /// from its card.
     ///
@@ -718,9 +743,8 @@ impl GroupMembershipRepository {
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         group_id: Uuid,
-        caller: Uuid,
     ) -> Result<Option<Vec<GroupMemberEntry>>, DbError> {
-        if !Self::is_member_conn(conn, group_id, caller).await? {
+        if !Self::reads_group_roster_conn(conn, group_id).await? {
             return Ok(None);
         }
         let rows = Self::live_roster_conn(conn, group_id).await?;

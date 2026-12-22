@@ -1602,9 +1602,17 @@ database functions these commands call:
   of instance administration and privatization approval. Since migration
   427, `GET /api/v1/groups/:id/members` and MCP `list_group_members` serve
   one group's live roster, 273's direct rows plus its role-derived members,
-  through `epigraph_group_member_roster`, answered only to a live member of
-  that group whose stamp holds it; 165's unbound role-roster helpers stay
-  maintenance-only;
+  through `epigraph_group_member_roster`. `epigraph_reads_group_roster`
+  decides who is answered: the stamp holds the group, and the caller is a
+  live member of it or an agent with a live operator link to a person who
+  holds a live direct row in it (migration 234's operator arm). A retired
+  link, a person who left the group or whose registration is revoked, a
+  client allowance without a link and a person who is in the group only
+  through a role open nothing, and a person's PERSONAL group is never opened
+  this way. Everyone refused gets the answer an unknown id gets. An operated
+  agent reads it over MCP stdio: no HTTP token brings it there, because a
+  delegated run token cannot carry `groups:read`. 165's unbound role-roster
+  helpers stay maintenance-only;
 * the last-admin rule counts only admins that are still registered humans;
 * each audit row also carries `actor`: the CLI's tool, command, version and
   process identity (real and login uid), since `session_user` is a shared

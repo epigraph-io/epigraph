@@ -1,6 +1,8 @@
 -- 427: `epigraph_group_member_roster(group)`, the LIVE members of ONE group,
 -- direct and role-derived, each with its role, answered only to a session
--- whose principal is itself a live member of that group. Backlog a73da110.
+-- whose principal is itself a live member of that group, or an agent
+-- live-linked to a person who is a live direct member of it
+-- (`epigraph_reads_group_roster(group)` decides). Backlogs a73da110, d90b0956.
 --
 -- ===================================================================
 -- 1. WHY
@@ -42,24 +44,48 @@
 -- ===================================================================
 -- 3. THE GATE
 --
--- It answers ONLY when one of these holds, and otherwise returns no row:
---   * the session principal (`epigraph_principal_id()`) is a LIVE member of
---     `p_group`, decided by 236's bound `epigraph_live_memberships(principal)`
---     (direct or role-derived, lapsed rows excluded: the read every viewer's
---     group set comes from), AND `p_group` is in the session's stamped group
---     set (`epigraph_session_groups()`), so a request viewer narrowed away
---     from the group does not read its roster either;
---   * the session is a maintenance session (`epigraph_bypass()`);
---   * the session user is a superuser.
--- The gate is uncorrelated (a one-time filter): a refused session scans no
--- binding, no assignment and no membership row, and calls no derivation.
--- A refused call and a call for an id that names no group both return no
--- row, so the function is no existence oracle; the routes check membership
--- first and refuse both alike.
+--   public.epigraph_reads_group_roster(p_group uuid) RETURNS boolean
 --
--- An agent that only READS its human's team (234's operator arm of the
--- viewer's group set) is not a member and is refused: the stamp holds the
--- group, the bound membership read does not.
+-- is the one decision; the roster and the binaries' membership check
+-- (`GroupMembershipRepository::list_members_for_caller_conn`) both call it. It
+-- takes no agent argument (077's reasoning: a two-argument form is a
+-- membership oracle) and reads no login fact, so it answers alike on every
+-- role. It is true when `p_group` is in the session's stamped group set
+-- (`epigraph_session_groups()`, so a request viewer narrowed away from the
+-- group does not read its roster) AND one of these holds for the session
+-- principal (`epigraph_principal_id()`):
+--   * MEMBER: it is a LIVE member of `p_group`, decided by 236's bound
+--     `epigraph_live_memberships(principal)` (direct or role-derived, lapsed
+--     rows excluded: the read every viewer's group set comes from);
+--   * ACTING FOR A MEMBER: it has a LIVE, not retired, `operator_links` row
+--     (107), AND 234's `epigraph_readable_teams(principal)` answers `p_group`
+--     through its 'operator' arm: an active team or community the linked
+--     person, a live human operator, holds an unrevoked DIRECT row of.
+--
+-- The acting arm is 234's derivation, called and not copied, so an agent reads
+-- the roster of a team exactly while it reads the team through its person, and
+-- loses it when the link retires, the person leaves the group or the person's
+-- registration is revoked. The stamp is never the proof: any holder of the
+-- application DSN can set it. The arm does NOT admit:
+--   * an agent bound to a person by a client allowance only (149): 234 reads
+--     such an agent's teams through the same helper, so the link row is asked
+--     for by name;
+--   * an agent of a holder whose membership is role-derived: whether a role
+--     reaches the holder's agents is the binding's own rule (179), and an
+--     agent the binding admits is a MEMBER above;
+--   * a PERSONAL group: 234 answers teams and communities only. A linked agent
+--     normally holds its own writer row in its person's personal group; it is
+--     then a member there and, as section 2 says, reads only its own row.
+--
+-- The roster answers a STAMPED session by that decision alone, whatever its
+-- login. An UNSTAMPED session (no principal) reads it only when it is a
+-- maintenance session (`epigraph_bypass()`) or the session user is a
+-- superuser.
+-- The gate is uncorrelated (a one-time filter): a refused session scans no
+-- binding, no assignment and no membership row of the group, and derives no
+-- candidate. A refused call and a call for an id that names no group both
+-- return no row, so the function is no existence oracle; the routes check the
+-- decision first and refuse both alike.
 --
 -- ===================================================================
 -- 4. WHAT THIS DISCLOSES, AND TO WHOM
@@ -70,9 +96,12 @@
 -- The derived rows ARE new to the application role. 165 section 4 kept the
 -- derived roster maintenance-only because 165's helpers answer for ANY
 -- principal and any group ("an unbound roster read is an oracle", 123). This
--- function is bound: it answers one group, only to a live member of it, the
--- bar 236, 273 and 346 hold every application-callable membership read to.
--- What a member learns is who else is a member of its own group and at which
+-- function is bound: it answers one group, only to a live member of it or an
+-- agent live-linked to a live direct member of it. The second audience is
+-- wider than 236's, 273's and 346's, and is the operator's decision (ruling
+-- 8d00cdba): the agent already reads the team's rows (234), and now also reads
+-- who is on it. It reads the same rows its person reads, not more.
+-- What a caller learns is who is a member of that one group and at which
 -- role. It is not told which role, binding or assignment derives a member,
 -- but a derived row's `since` (section 2) is the later of the binding's
 -- creation and the start of the holder's live assignment, so when a holder
@@ -102,6 +131,10 @@
 -- with no live binding (most groups) costs the gate, 273's read and one
 -- empty index scan of `group_role_bindings`.
 --
+-- The gate decides MEMBER first; the acting arm runs only when that fails, and
+-- starts from the caller's OWN `operator_links` row (its primary key), so an
+-- unlinked caller calls no team derivation and no caller walks the link table.
+--
 -- If a later migration widens the derivation to a candidate this enumeration
 -- does not reach, the roster UNDER-lists that member (fail closed), it never
 -- over-lists: every derived row is one the derivation answered.
@@ -113,7 +146,7 @@
 -- ===================================================================
 -- 6. SHAPE
 --
--- 172's form: `SET search_path = pg_catalog, pg_temp` (pg_temp last, 271's
+-- Both functions, in 172's form: `SET search_path = pg_catalog, pg_temp` (pg_temp last, 271's
 -- rule), every public name schema-qualified. Owner `epigraph_maintenance`:
 -- its definer frame reads the FORCEd `group_memberships`, `groups`,
 -- `group_role_bindings` and `role_assignments` through
@@ -127,20 +160,44 @@
 -- ===================================================================
 -- 7. DEPLOY ORDER: MIGRATE FIRST
 --
--- Additive: no existing body changes, nothing calls the function before the
--- binaries that use it. A binary built with this file calls it from MCP
+-- Additive: no existing body changes, nothing calls either function before the
+-- binaries that use them. A binary built with this file calls both from MCP
 -- `list_group_members` and `GET /api/v1/groups/:id/members`, which answer
--- 42883 (a 500) without it. Migrate BEFORE deploying the API and MCP
+-- 42883 (a 500) without them. Migrate BEFORE deploying the API and MCP
 -- binaries (or let `EPIGRAPH_MIGRATE_ON_BOOT` apply it on the first one
 -- restarted).
 --
 -- ===================================================================
--- UNDO: `docs/runbooks/427-undo.sql` (drops the function). Roll the binaries
+-- UNDO: `docs/runbooks/427-undo.sql` (drops both functions). Roll the binaries
 -- back FIRST.
 -- **Applied to throwaway databases only, NOT to any deployed database.**
 -- ===================================================================
 
 SET LOCAL lock_timeout = '3s';
+
+-- Section 3's decision.
+CREATE FUNCTION public.epigraph_reads_group_roster(p_group uuid)
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+    SELECT CASE
+        WHEN public.epigraph_principal_id() IS NULL
+          OR NOT COALESCE(p_group = ANY (public.epigraph_session_groups()), false)
+            THEN false
+        WHEN EXISTS (SELECT 1
+                       FROM public.epigraph_live_memberships(public.epigraph_principal_id()) lm
+                      WHERE lm.group_id = p_group)
+            THEN true
+        ELSE EXISTS (SELECT 1
+                       FROM public.operator_links l
+                      CROSS JOIN LATERAL public.epigraph_readable_teams(l.agent_id) t
+                      WHERE l.agent_id = public.epigraph_principal_id()
+                        AND NOT l.retired
+                        AND t.group_id = p_group
+                        AND t.via = 'operator')
+    END
+$$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_reads_group_roster(uuid) FROM PUBLIC;
 
 CREATE FUNCTION public.epigraph_group_member_roster(p_group uuid)
 RETURNS TABLE (agent_id uuid, role text, source text, since timestamptz)
@@ -149,19 +206,16 @@ ROWS 20 COST 100
 SET search_path = pg_catalog, pg_temp AS $$
     WITH gate AS MATERIALIZED (
         -- Section 3's gate; uncorrelated, evaluated once.
-        SELECT (public.epigraph_bypass()
-                OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
-                            WHERE r.rolname = session_user AND r.rolsuper)) AS privileged,
-               (public.epigraph_principal_id() IS NOT NULL
-                AND p_group = ANY (public.epigraph_session_groups())
-                AND EXISTS (SELECT 1
-                              FROM public.epigraph_live_memberships(public.epigraph_principal_id()) lm
-                             WHERE lm.group_id = p_group)) AS member
+        SELECT (public.epigraph_principal_id() IS NULL
+                AND (public.epigraph_bypass()
+                     OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+                                 WHERE r.rolname = session_user AND r.rolsuper))) AS privileged,
+               public.epigraph_reads_group_roster(p_group) AS admitted
     ),
     grp AS MATERIALIZED (
         SELECT g.id, g.kind, gate.privileged
           FROM public.groups g, gate
-         WHERE g.id = p_group AND (gate.member OR gate.privileged)
+         WHERE g.id = p_group AND (gate.admitted OR gate.privileged)
     ),
     direct AS (
         SELECT r.agent_id, r.role, m.joined_at AS since
@@ -226,12 +280,16 @@ DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
         EXECUTE 'ALTER FUNCTION public.epigraph_group_member_roster(uuid) '
                 'OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_reads_group_roster(uuid) '
+                'OWNER TO epigraph_maintenance';
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; '
-                     'epigraph_group_member_roster stays owned by the migration runner.';
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 427 functions '
+                     'stay owned by the migration runner.';
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_group_member_roster(uuid) '
+                'TO epigraph_app';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_reads_group_roster(uuid) '
                 'TO epigraph_app';
     END IF;
 END $$;

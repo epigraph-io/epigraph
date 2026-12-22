@@ -3268,7 +3268,7 @@ pub struct ListMyGroupsParams {}
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListGroupMembersParams {
     #[schemars(
-        description = "UUID of a group you are a live member of (see list_my_groups). Any other id, a group you are not in or one that does not exist, is reported as not found."
+        description = "UUID of a group you are a live member of (see list_my_groups), or a team the person you are live-linked to is a direct member of. Any other id, a group neither of you is in or one that does not exist, is reported as not found."
     )]
     pub group_id: String,
 }
