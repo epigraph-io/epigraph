@@ -221,8 +221,19 @@ pub struct NarrowOutcome {
     pub outcome: String,
     /// Readers the act removed (migration 396, `readers_losing`).
     pub readers_losing: Option<i64>,
-    /// `no_reader_loses` or `undo_window`: why the app was allowed to narrow.
+    /// Why the app was allowed to narrow: `no_reader_loses`, `undo_window`
+    /// or, for a shared claim no reader loses, `undo_no_reader_loses`.
     pub admitted_by: Option<String>,
+}
+
+impl NarrowOutcome {
+    /// Whether this narrowing took back a share or a publicize (migration
+    /// 455, section 6). Anything but `no_reader_loses` counts, so an answer
+    /// this build does not know is held to the stricter rule.
+    #[must_use]
+    pub fn is_undo(&self) -> bool {
+        self.admitted_by.as_deref() != Some("no_reader_loses")
+    }
 }
 
 /// The refusal the act named `act` (`publicize_claims` /
@@ -382,7 +393,7 @@ fn narrow_outcomes_or_refusal(
         let detail = refused
             .iter()
             .map(|(id, o, losing, _)| match losing {
-                Some(n) if *n > 0 => {
+                Some(n) if *n > 0 && o != "refused_undo_not_human" => {
                     format!("{id}: {} ({n} reader(s) would lose it)", refusal_text(o))
                 }
                 _ => format!("{id}: {}", refusal_text(o)),
@@ -487,6 +498,26 @@ pub fn not_a_persons_request(act: &str) -> DbError {
     }
 }
 
+/// The refusal of a narrowing that takes back a share or a publicize, on a
+/// request that is not the person's own: `None` when no outcome is such an
+/// undo ([`NarrowOutcome::is_undo`]). The same words as the definer's
+/// `refused_undo_not_human`; the caller drops the act's transaction.
+#[must_use]
+pub fn undo_needs_own_sign_in(outcomes: &[NarrowOutcome]) -> Option<DbError> {
+    let undone: Vec<String> = outcomes
+        .iter()
+        .filter(|o| o.is_undo())
+        .map(|o| format!("{}: {}", o.claim_id, refusal_text("refused_undo_not_human")))
+        .collect();
+    (!undone.is_empty()).then(|| DbError::Refused {
+        kind: RefusalKind::Authority,
+        message: format!(
+            "narrow_claims: refused, and nothing was changed ({})",
+            undone.join("; ")
+        ),
+    })
+}
+
 fn refusal_text(outcome: &str) -> &'static str {
     match outcome {
         "refused_not_admin" => {
@@ -555,6 +586,15 @@ fn narrow_refusal_text(outcome: &str) -> &'static str {
         "refused_not_own" => {
             "the claim is not yours: neither you nor an agent you operate wrote it, and its audience \
              does not come from a share or publicize of yours inside the undo window"
+        }
+        // Migration 455, section 6.
+        "refused_undo_not_human" => {
+            "taking back a share or a publicize asks for the same person as the act itself: a \
+             registered person, signed in as themselves, not an agent client's token, a delegated \
+             run or a local stdio session. Sign in as yourself and call narrow_claims again; if \
+             you are not registered, ask an operator to register you (epigraph-operator \
+             register-human-operator) or to narrow the claim (epigraph-operator restrict-claims \
+             or regroup-claims)"
         }
         "refused_no_home" => "you have no home group to take the claim private into",
         "refused_not_narrowable" => {

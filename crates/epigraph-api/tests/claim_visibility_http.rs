@@ -817,3 +817,83 @@ async fn only_a_registered_persons_own_token_shares_or_publicizes(pool: PgPool) 
     }
     assert_eq!(tenancy(&pool, mine).await, ("public".to_string(), t));
 }
+
+/// Taking back a share or a publicize needs the sign-in the act needs: on an
+/// agent client's token naming the registered person who made both, 403 with
+/// the way out and nothing moved, whether or not a reader would lose the
+/// claim; 403 too on the person's own token once their sign-in is suspended,
+/// and for a delegated run token naming them, which the bearer check stops
+/// before the route. A claim no act shared still moves on the agent client's
+/// token, and the person's own token takes both acts back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_registered_persons_own_token_takes_back_an_act(pool: PgPool) {
+    const NARROW: &str = "/api/v1/claims/narrow";
+    let (addr, _stop) = spawn_app(&pool).await;
+    let solo = team(&pool, "http-undo-solo").await;
+    let read = team(&pool, "http-undo-read").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-undo-alice").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "http-undo-bob").await;
+    add_member(&pool, solo, alice, "admin").await;
+    add_member(&pool, read, alice, "admin").await;
+    add_member(&pool, read, bob, "reader").await;
+    let shared = fixture::seed_group_claim(&pool, alice, home, "shared").await;
+    let public = fixture::seed_group_claim(&pool, alice, read, "published").await;
+    let written = fixture::seed_group_claim(&pool, alice, solo, "written into the team").await;
+    let scopes = ["claims:read", "claims:write"];
+    let own = common::mint_person_token(&scopes, alice);
+    let agents = common::mint_token_with_agent(&scopes, alice);
+    let delegated = common::mint_delegated_token(&scopes, alice, bob);
+    for (path, body) in [
+        (
+            "/api/v1/claims/share-with-team",
+            json!({"claim_ids": [shared], "group_id": solo, "reason": "test"}),
+        ),
+        (
+            "/api/v1/claims/publicize",
+            json!({"claim_ids": [public], "reason": "test"}),
+        ),
+    ] {
+        let (status, body) = send_as(addr, reqwest::Method::POST, path, &own, body).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    let undo = |id: Uuid, to: &str| json!({"claim_ids": [id], "to": to, "reason": "test"});
+    let suspend = |status: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE oauth_clients SET status = $1 WHERE agent_id = $2")
+                .bind(status)
+                .bind(alice)
+                .execute(&pool)
+                .await
+                .expect("set the client's status");
+        }
+    };
+    for (who, token, says) in [
+        ("an agent client's token", &agents, "Sign in as yourself"),
+        ("a suspended person", &own, "Sign in as yourself"),
+        ("a delegated run token", &delegated, "delegation"),
+    ] {
+        if who == "a suspended person" {
+            suspend("suspended").await;
+        }
+        for (id, to) in [(shared, "private"), (public, "group")] {
+            let (status, body) =
+                send_as(addr, reqwest::Method::POST, NARROW, token, undo(id, to)).await;
+            assert_eq!(status, 403, "{who}, {to}: {body}");
+            assert!(body.to_string().contains(says), "{who}, {to}: {body}");
+        }
+        suspend("active").await;
+        assert_eq!(tenancy(&pool, shared).await, ("group".to_string(), solo));
+        assert_eq!(tenancy(&pool, public).await, ("public".to_string(), read));
+    }
+    for (token, id, to, by) in [
+        (&agents, written, "private", "no_reader_loses"),
+        (&own, shared, "private", "undo_no_reader_loses"),
+        (&own, public, "group", "undo_window"),
+    ] {
+        let (status, body) =
+            send_as(addr, reqwest::Method::POST, NARROW, token, undo(id, to)).await;
+        assert_eq!(status, 200, "{by}: {body}");
+        assert_eq!(body["results"][0]["admitted_by"], by, "{body}");
+    }
+}

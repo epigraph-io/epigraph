@@ -3620,7 +3620,7 @@ pub struct NarrowClaimsItem {
     pub outcome: String,
     /// The readers the act removed.
     pub readers_losing: Option<i64>,
-    /// `no_reader_loses` or `undo_window`.
+    /// `no_reader_loses`, `undo_window` or `undo_no_reader_loses`.
     pub admitted_by: Option<String>,
 }
 

@@ -68,6 +68,15 @@
 --      claim built on since is refused (`refused_built_on`), whether or not a
 --      reader loses it. Without such a row it stays `refused_not_own`; no
 --      reader losing it admits only the caller's own claims.
+--   6. WHO UNDOES (`narrow_claims`): taking back a share or a publicize asks
+--      for the person section 1 asks for, else `refused_undo_not_human`.
+--      Leaving public is always such an undo; leaving a team is one when any
+--      `claim.shared_with_team` row, of any age and by anyone, moved the
+--      claim into the group that owns it. A claim no act shared (written into
+--      the team) keeps 396's rule: its author takes it private when no reader
+--      loses it (`no_reader_loses`). An undo no reader loses is admitted as
+--      `undo_no_reader_loses`, so a front end, which alone knows how the
+--      caller signed in, can hold every undo to the person's own token.
 --
 -- Unchanged: the classification order around the new arms, all or nothing,
 -- the moves, the edge re-meets, 406's paper widening, the scoped-row
@@ -663,8 +672,8 @@ REVOKE EXECUTE ON FUNCTION public.epigraph_publicize_claims(uuid[], text) FROM P
 
 -- ===================================================================
 -- 4. NARROW: 396's body; deltas = the sealed rows (section 2), the
---    own-personal-group arm (section 3) and the undo of the caller's own act
---    (section 5)
+--    own-personal-group arm (section 3), the undo of the caller's own act
+--    (section 5) and who undoes (section 6)
 -- ===================================================================
 
 CREATE OR REPLACE FUNCTION public.epigraph_narrow_claims(
@@ -678,6 +687,7 @@ DECLARE
     v_readable uuid[] := COALESCE(public.epigraph_session_groups(), ARRAY[]::uuid[]);
     v_human uuid;
     v_person boolean;
+    v_registered boolean;
     v_home uuid;
     v_own_personal uuid;
     v_window interval;
@@ -720,6 +730,8 @@ BEGIN
     v_human := public.epigraph_human_of(v_principal, false);
     v_person := public.epigraph_is_human_principal(v_principal)
                 AND (v_human IS NULL OR v_human = v_principal);
+    -- 455 section 6: who may take back a share or a publicize.
+    v_registered := public.epigraph_is_human_operator(v_principal);
 
     -- The caller's home group, as share computes it.
     SELECT a.operator_group_id INTO v_home FROM public.epigraph_operator_actor(v_principal) a;
@@ -760,12 +772,24 @@ BEGIN
                  AS readable
           FROM unnest(v_ids) AS i(id)
           LEFT JOIN public.claims c ON c.id = i.id
+    ), shares AS MATERIALIZED (
+        -- 455 section 6: every share that named one of these claims.
+        SELECT s.details -> 'claim_ids' AS ids, s.details ->> 'to_group_id' AS tg
+          FROM public.security_events s
+         WHERE p_to = 'private'
+           AND s.event_type = 'claim.shared_with_team'
+           AND s.success
+           AND (s.details -> 'claim_ids') ?| v_ids::text[]
     ), act AS (
         -- The caller's latest act in the window that this narrowing reverses.
         SELECT c0.*, w.id AS ev, w.created_at AS ev_at,
                (c0.author IS NOT DISTINCT FROM v_principal
                 OR public.epigraph_human_of(c0.author, false) IS NOT DISTINCT FROM v_principal)
-                 AS mine
+                 AS mine,
+               (p_to = 'group' OR EXISTS (
+                    SELECT 1 FROM shares s
+                     WHERE s.tg = c0.own::text
+                       AND s.ids @> pg_catalog.jsonb_build_array(c0.id))) AS undo
           FROM c0
           LEFT JOIN LATERAL (
                SELECT e.id, e.created_at FROM public.security_events e
@@ -787,7 +811,7 @@ BEGIN
                 ORDER BY e.created_at DESC, e.id
                 LIMIT 1) w ON true
     ), c1 AS (
-        SELECT c0.id, c0.vis, c0.own, c0.tgt, c0.mine, c0.ev, c0.ev_at,
+        SELECT c0.id, c0.vis, c0.own, c0.tgt, c0.mine, c0.undo, c0.ev, c0.ev_at,
                CASE
                  WHEN NOT c0.readable THEN 'not_found'
                  WHEN NOT v_person THEN 'refused_not_person'
@@ -844,14 +868,17 @@ BEGIN
         SELECT c2.*,
                CASE
                  WHEN c2.o <> 'candidate' THEN c2.o
-                 WHEN c2.free THEN 'narrow'
-                 WHEN c2.ev IS NULL THEN 'refused_readers_losing'
-                 WHEN public.epigraph_narrowing_built_on(c2.id, c2.tgt, c2.ev_at)
+                 WHEN NOT c2.free AND c2.ev IS NULL THEN 'refused_readers_losing'
+                 WHEN NOT c2.free
+                      AND public.epigraph_narrowing_built_on(c2.id, c2.tgt, c2.ev_at)
                    THEN 'refused_built_on'
+                 -- 455 section 6.
+                 WHEN c2.undo AND v_registered IS NOT TRUE THEN 'refused_undo_not_human'
                  ELSE 'narrow'
                END AS fo,
                CASE
                  WHEN c2.o <> 'candidate' THEN NULL
+                 WHEN c2.free AND c2.undo THEN 'undo_no_reader_loses'
                  WHEN c2.free THEN 'no_reader_loses'
                  WHEN c2.ev IS NULL THEN NULL
                  ELSE 'undo_window'
@@ -1002,7 +1029,8 @@ BEGIN
              'readers_losing', (SELECT COALESCE(sum(u.rl), 0)
                                   FROM unnest(v_cls_rl) AS u(rl)),
              'admitted_no_reader_loses', (SELECT count(*) FROM unnest(v_cls_by) AS u(b)
-                                           WHERE u.b = 'no_reader_loses'),
+                                           WHERE u.b IN ('no_reader_loses',
+                                                         'undo_no_reader_loses')),
              'admitted_undo_window', (SELECT count(*) FROM unnest(v_cls_by) AS u(b)
                                        WHERE u.b = 'undo_window'),
              'undo_event_ids', to_jsonb(ARRAY(SELECT DISTINCT u.e FROM unnest(v_cls_ev) AS u(e)

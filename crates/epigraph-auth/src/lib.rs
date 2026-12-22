@@ -978,7 +978,8 @@ impl AuthContext {
     /// person's principal, and neither is a delegated run token.
     ///
     /// The one request-level test of the acts a person makes themselves (the
-    /// rulings docket, `share_claims_with_team`, `publicize_claims`). It says
+    /// rulings docket, `share_claims_with_team`, `publicize_claims`, and a
+    /// `narrow_claims` that takes one of those two back). It says
     /// how the caller signed in, not who they are: each act also asks the
     /// database whether the principal is a REGISTERED human operator
     /// (`epigraph_is_human_operator`), because a self-registered client may

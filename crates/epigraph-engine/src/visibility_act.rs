@@ -220,8 +220,10 @@
 //! when it falls inside the undo window of the caller's own publicize or
 //! share of those claims, and nobody outside the narrower audience has built
 //! on them since (R8). The window alone also admits a claim someone else
-//! wrote, while the caller's act is still the latest (migration 455); every other narrowing is refused with `SHR11` and stays
-//! an operator act (`docs/tenancy/share-with-team.md` section 4.5). The
+//! wrote, while the caller's act is still the latest (migration 455); every
+//! other narrowing is refused with `SHR11` and stays an operator act
+//! (`docs/tenancy/share-with-team.md` section 4.5). Taking back a share or a
+//! publicize asks for the registered person's own sign-in, as the act did. The
 //! claim-derived rows follow the claim through the propagation trigger; the
 //! definer re-meets the edges on the claims' evidence, never widening one.
 //!
@@ -327,13 +329,27 @@ pub async fn share_claims_with_team(
 /// when current readers would lose the claim outside the undo window, `SHR13`
 /// when it was built on inside it, and the act's other refusals. The caller
 /// must drop the transaction on any error.
+///
+/// `own_sign_in` is whether the request is the person's own
+/// (`AuthContext::is_persons_own_token`; no token is not one). The definer
+/// decides which narrowings take back a share or a publicize; without it such
+/// a one is refused here, as the act it reverses would be. The rest pass.
 pub async fn narrow_claims(
     conn: &mut sqlx::PgConnection,
     claim_ids: &[Uuid],
     to: NarrowTo,
     reason: &str,
+    own_sign_in: bool,
 ) -> Result<Vec<NarrowOutcome>, VisibilityActError> {
-    Ok(ClaimRepository::narrow_conn(conn, claim_ids, to, reason).await?)
+    let outcomes = ClaimRepository::narrow_conn(conn, claim_ids, to, reason).await?;
+    if !own_sign_in {
+        if let Some(refused) =
+            epigraph_db::repos::claim_visibility::undo_needs_own_sign_in(&outcomes)
+        {
+            return Err(refused.into());
+        }
+    }
+    Ok(outcomes)
 }
 
 /// The `ds_combined_beliefs` keys of each of `claim_ids` the caller reads,

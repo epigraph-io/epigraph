@@ -300,7 +300,9 @@ async fn a_row_sealed_for_the_team_holds_the_undo_of_the_share(pool: PgPool) {
         ("evidence", "refused_sealed_evidence"),
         ("edge", "refused_sealed_edge"),
     ] {
-        let c = p.draft(&pool, &format!("{what} sealed after the share")).await;
+        let c = p
+            .draft(&pool, &format!("{what} sealed after the share"))
+            .await;
         assert_eq!(share(&pool, p.agent, c, p.team).await, "shared", "{what}");
         seal(&pool, p.agent, c, p.team, what).await;
         assert_eq!(narrow_private(&pool, p.agent, c).await, want);

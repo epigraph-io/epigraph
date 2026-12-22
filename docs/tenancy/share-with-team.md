@@ -490,8 +490,8 @@ The roles:
 | share private → team | a **human** (R1) who is a live writer or admin of the home group, which owns the claim (control follows the owner group; writing the claim confers none), and who writes the target by **own** membership (`via = 'own'`) | since migration 455: a registered person, refused while a home reader would lose the claim (`refused_share_readers_losing`). Since 430: a live writer or admin of the home group, whoever wrote the claim (`refused_not_writer`); the target is taken by `via = 'own'` only (242). Before 430 the arm was author **or** home admin (`refused_not_author`). |
 | move A → B | a **human** (R1) with its own live admin membership of A and writer membership of B; refused when `readers_losing > 0` (R2) | not app-callable |
 | publicize | a **human** (R1) with its own live admin membership of the owning group (D-V2) | D-V2, and only for a registered person since migration 455 (`refused_not_human`) |
-| undo a publicize | inside the window (R3): the **person** who publicized, whoever wrote the claims, with a live membership (any role; admin is not required) of the owning group; refused if anyone outside the owning group has built on it (R8). After the window, or when refused: maintenance only. | `narrow_claims` with `to: group` (migration 396, row below) |
-| undo a share or move | undo a share, inside the window (R7): the **person** who shared, whoever wrote the claims, back to their home group (no admin role of the team is required); refused if anyone outside the home group has built on it (R8). A move is not app-callable, so neither is its undo. After the window, or when refused: maintenance only (`reown-reverse`), which keeps attached claims in the team (R4). | share: `narrow_claims` with `to: private` (migration 396, row below); move: none |
+| undo a publicize | inside the window (R3): the registered **person** who publicized, signed in as themselves, whoever wrote the claims, with a live membership (any role; admin is not required) of the owning group; refused if anyone outside the owning group has built on it (R8). After the window, or when refused: maintenance only. | `narrow_claims` with `to: group` (migration 396, row below) |
+| undo a share or move | undo a share, inside the window (R7): the registered **person** who shared, signed in as themselves, whoever wrote the claims, back to their home group (no admin role of the team is required); refused if anyone outside the home group has built on it (R8). A move is not app-callable, so neither is its undo. After the window, or when refused: maintenance only (`reown-reverse`), which keeps attached claims in the team (R4). | share: `narrow_claims` with `to: private` (migration 396, row below); move: none |
 | narrow own claims (`narrow_claims`, migration 396) | a **person** (a human principal, not an operated agent) on a claim it wrote or an agent it operates wrote, or (since 455) one its own share or publicize moved; `group` (public → its owning group) needs a live membership of that group, `private` (team → home) goes to the caller's home group; admitted when `readers_losing = 0` (claims of its own only), or inside the undo window of the caller's own act naming the claim, unless built on (R8) | claims only, one call of up to 500 ids, all or nothing |
 
 * **Operated agents (verified at `55b524f37`).** 206's classification together with
@@ -591,13 +591,22 @@ The roles:
     it. The act must still be what gives the claim its audience: a later publicize, share or
     narrowing of the same kind, by anyone, spends it. The claim's author has no window for
     someone else's act, so past it, or once built on, only an operator takes it back.
+  * **Who takes an act back** (455): the caller R1 asks for, a registered person signed in as
+    themselves. The definer refuses anyone else (`refused_undo_not_human`); it cannot see how the
+    caller signed in, so both front ends refuse an agent client's token naming the person, a
+    delegated run token and a stdio session, after the definer has said which narrowings are
+    undos. `to: group` always is one; `to: private` is one when a `claim.shared_with_team` row,
+    of any age and by anyone, names the claim and its current group. A claim written into a team
+    and never shared keeps the rule before 455: any sign-in of its author's narrows it when no
+    reader loses it.
   * **`readers_losing`**, computed in the definer: group S → group T counts the candidate
     readers of S (its unrevoked members and the agents they operate) that read S and do not
     read T by the resolved viewer's rule (live memberships with their lapse and role-derived
     arms, and the operated-agent team arm), plus one per live role binding on S with no binding
     of the same role on T (role-derived readers are not enumerated). Leaving public counts the
     guest audience and every agent that does not read T, so it is never 0.
-  * **Admitted** when `readers_losing = 0` (`admitted_by: no_reader_loses`), or when a
+  * **Admitted** when `readers_losing = 0` (`admitted_by: no_reader_loses`, or
+    `undo_no_reader_loses` when the claim had been shared), or when a
     `claim.publicized` (for `group`) or `claim.shared_with_team` (for `private`) audit row by the
     caller names the claim and its current groups and is younger than
     `share_settings.undo_window` (default 48 h, maintenance-written; no row, no window), and
