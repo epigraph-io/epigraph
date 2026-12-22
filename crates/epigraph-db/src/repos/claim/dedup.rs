@@ -37,7 +37,7 @@ impl ClaimRepository {
     ) -> Result<MarkedDuplicates, DbError> {
         if cap < 0 {
             return Err(DbError::InvalidData {
-                reason: format!("an index-view read needs a non-negative cap, got {cap}"),
+                reason: format!("a marked-duplicates read needs a non-negative cap, got {cap}"),
             });
         }
         if canonicals.is_empty() {
