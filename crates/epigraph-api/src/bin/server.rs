@@ -158,7 +158,8 @@ async fn main() {
     // window beside a signing key), and with an unset/dev secret when it is
     // the only key; dev/CI opt out with EPIGRAPH_ALLOW_INSECURE_SECRET=1. A
     // malformed signing key refuses boot even under the opt-out. This gate runs
-    // in EVERY environment. AppState::default_jwt_config applies the same
+    // in EVERY environment, and the state serves with the config it built
+    // (`with_jwt_config` below). AppState::default_jwt_config applies the same
     // predicate, flag parse and message whenever EPIGRAPH_ENV is set to
     // anything but a known non-production name
     // (state::jwt_config_from_env_values), so a library embedder in production
@@ -749,6 +750,13 @@ async fn main() {
     let state = AppState::new(config)
         .with_embedding_service(embedding_service)
         .with_embedding_provider(provider_kind);
+
+    // The token keys the gates admitted, read once there: the state serves
+    // with exactly the config that passed, and its search cursors are MACed
+    // under the key derived from the same secret.
+    let state = state
+        .with_jwt_config(env.jwt_config)
+        .with_search_cursor_key(env.search_cursor_key);
 
     // Load external identity providers from providers.toml.
     // EPIGRAPH_PROVIDERS_CONFIG overrides the default path. Missing config is

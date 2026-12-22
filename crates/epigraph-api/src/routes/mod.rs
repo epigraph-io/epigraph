@@ -507,6 +507,10 @@ pub fn create_router(state: AppState) -> Router {
 ///    resource-metadata setting that does not parse. `AppState`'s default JWT
 ///    config applies the JWT key gate only when `EPIGRAPH_ENV` is set to
 ///    anything but a known non-production name; the binary applies it always.
+///    Install what it returns: [`AppState::with_jwt_config`] and
+///    [`AppState::with_search_cursor_key`]. A state not given the second
+///    draws a random key, so a search cursor is refused by every other
+///    process and after a restart.
 /// 2. **The session-GUC probe**, on the `ScopedPool` the state is built from
 ///    (`epigraph_db::ScopedPool::probe_session_gucs`, unless the pool runs in
 ///    transaction GUC mode).

@@ -82,7 +82,9 @@
 //!     forces the exact kNN retry (`epigraph_db`'s `vector_scan` module)
 //!     aimed at a distance band of the caller's choice. The server key is derived from
 //!     `EPIGRAPH_JWT_SECRET` (domain-separated, never the secret itself), or
-//!     drawn at random per process when that is unset; rotating the secret,
+//!     drawn at random per process when that is unset. The server derives it
+//!     once at boot ([`SearchCursorKey`], `boot::check_env_gates`); an
+//!     `AppState` not given one draws its own at random. Rotating the secret,
 //!     or restarting without one, turns every in-flight key into a 400, and
 //!     the walk restarts from `o:0`.
 //!   - The key carries the id and distance of a row the viewer was just
@@ -532,39 +534,57 @@ fn walk_query_hash(query_vec: &str) -> String {
     hex::encode(&Sha256::digest(query_vec.as_bytes())[..8])
 }
 
-/// The key cursor's MAC key: HMAC-SHA256(`EPIGRAPH_JWT_SECRET`,
-/// [`KEY_CURSOR_MAC_LABEL`]) when the secret is set, so every process that
-/// shares the secret accepts the others' keys and a restart keeps walks
-/// alive; otherwise 32 random bytes for this process's lifetime. Read once.
-fn key_cursor_mac_key() -> &'static [u8; 32] {
-    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    KEY.get_or_init(|| match std::env::var("EPIGRAPH_JWT_SECRET") {
-        Ok(secret) if !secret.is_empty() => {
-            use hmac::{Hmac, Mac};
-            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes())
-                .expect("HMAC accepts any key length");
-            mac.update(KEY_CURSOR_MAC_LABEL);
-            mac.finalize().into_bytes().into()
-        }
-        _ => rand::random(),
-    })
+/// The key cursor's MAC key, held by [`AppState`]
+/// ([`AppState::with_search_cursor_key`]). Its `Debug` prints no key byte.
+#[derive(Clone)]
+pub struct SearchCursorKey([u8; 32]);
+
+impl SearchCursorKey {
+    /// HMAC-SHA256(`secret`, `KEY_CURSOR_MAC_LABEL`) when the JWT secret is
+    /// set, so every process that shares the secret accepts the others' keys
+    /// and a restart keeps walks alive; [`Self::random`] when it is unset or
+    /// empty.
+    #[must_use]
+    pub fn from_jwt_secret(secret: Option<&str>) -> Self {
+        use hmac::{Hmac, Mac};
+        let Some(secret) = secret.filter(|s| !s.is_empty()) else {
+            return Self::random();
+        };
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes())
+            .expect("HMAC accepts any key length");
+        mac.update(KEY_CURSOR_MAC_LABEL);
+        Self(mac.finalize().into_bytes().into())
+    }
+
+    /// 32 random bytes: only the state holding this key, and its clones,
+    /// accept the cursors it signs.
+    #[must_use]
+    pub fn random() -> Self {
+        Self(rand::random())
+    }
 }
 
-/// A fresh HMAC-SHA256 under [`key_cursor_mac_key`] over a key cursor's body
+impl std::fmt::Debug for SearchCursorKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SearchCursorKey(<redacted>)")
+    }
+}
+
+/// A fresh HMAC-SHA256 under `key` over a key cursor's body
 /// (the text between `k:` and the MAC).
-fn key_cursor_mac(body: &str) -> hmac::Hmac<sha2::Sha256> {
+fn key_cursor_mac(key: &SearchCursorKey, body: &str) -> hmac::Hmac<sha2::Sha256> {
     use hmac::Mac;
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key_cursor_mac_key())
-        .expect("HMAC accepts any key length");
+    let mut mac =
+        hmac::Hmac::<sha2::Sha256>::new_from_slice(&key.0).expect("HMAC accepts any key length");
     mac.update(body.as_bytes());
     mac
 }
 
 /// `k:<body>.<mac>` for a key cursor body.
 #[cfg_attr(not(feature = "db"), allow(dead_code))]
-fn sign_key_cursor_body(body: &str) -> String {
+fn sign_key_cursor_body(key: &SearchCursorKey, body: &str) -> String {
     use hmac::Mac;
-    let tag = key_cursor_mac(body).finalize().into_bytes();
+    let tag = key_cursor_mac(key, body).finalize().into_bytes();
     format!(
         "{SEARCH_KEY_CURSOR_PREFIX}{body}.{}",
         hex::encode(&tag[..KEY_CURSOR_MAC_HEX / 2])
@@ -572,15 +592,16 @@ fn sign_key_cursor_body(body: &str) -> String {
 }
 
 #[cfg_attr(not(feature = "db"), allow(dead_code))]
-fn encode_key_cursor(k: &WalkKey) -> String {
-    sign_key_cursor_body(&format!(
+fn encode_key_cursor(key: &SearchCursorKey, k: &WalkKey) -> String {
+    let body = format!(
         "{}.{}.{}.{:016x}.{}",
         k.position,
         k.limit,
         k.query,
         k.distance.to_bits(),
         k.claim_id
-    ))
+    );
+    sign_key_cursor_body(key, &body)
 }
 
 // ============================================================================
@@ -641,7 +662,10 @@ fn parse_rank_by(raw: Option<&str>) -> Result<RankBy, ApiError> {
 /// well formed, its position below the window too. Whether the kind fits the
 /// request (pinned or not, same `limit`, same query vector) is the handler's
 /// check.
-fn parse_search_cursor(raw: Option<&str>) -> Result<Option<SearchCursor>, ApiError> {
+fn parse_search_cursor(
+    mac_key: &SearchCursorKey,
+    raw: Option<&str>,
+) -> Result<Option<SearchCursor>, ApiError> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -662,7 +686,7 @@ fn parse_search_cursor(raw: Option<&str>) -> Result<Option<SearchCursor>, ApiErr
         let tag = hex::decode(tag).map_err(|_| malformed())?;
         {
             use hmac::Mac;
-            key_cursor_mac(key)
+            key_cursor_mac(mac_key, key)
                 .verify_truncated_left(&tag)
                 .map_err(|_| malformed())?;
         }
@@ -1066,7 +1090,7 @@ pub async fn semantic_search(
     #[allow(unused_variables)]
     let theme_filter = parse_theme_filter(request.theme_id.as_deref())?;
     let rank_by = parse_rank_by(request.rank_by.as_deref())?;
-    let cursor = parse_search_cursor(request.cursor.as_deref())?;
+    let cursor = parse_search_cursor(&state.search_cursor_key, request.cursor.as_deref())?;
     let offset = cursor.as_ref().map_or(0, SearchCursor::position);
     // `next_cursor` is emitted only to a caller that pinned a theme or sent a
     // cursor, so an unpinned, unpaged response keeps its old shape.
@@ -1813,13 +1837,16 @@ pub async fn semantic_search(
                 &walk_hash,
             ) {
                 (Some(&(distance, claim_id)), Some(query)) if cut || more => {
-                    Some(encode_key_cursor(&WalkKey {
-                        position: offset + kept,
-                        limit: page_limit,
-                        query: query.clone(),
-                        distance,
-                        claim_id,
-                    }))
+                    Some(encode_key_cursor(
+                        &state.search_cursor_key,
+                        &WalkKey {
+                            position: offset + kept,
+                            limit: page_limit,
+                            query: query.clone(),
+                            distance,
+                            claim_id,
+                        },
+                    ))
                 }
                 _ => None,
             }
@@ -2117,20 +2144,25 @@ mod tests {
 
     #[test]
     fn parse_search_cursor_absent_and_blank_are_none() {
-        assert_eq!(parse_search_cursor(None).unwrap(), None);
-        assert_eq!(parse_search_cursor(Some("")).unwrap(), None);
-        assert_eq!(parse_search_cursor(Some("   ")).unwrap(), None);
+        assert_eq!(parse_search_cursor(&test_key(), None).unwrap(), None);
+        assert_eq!(parse_search_cursor(&test_key(), Some("")).unwrap(), None);
+        assert_eq!(parse_search_cursor(&test_key(), Some("   ")).unwrap(), None);
     }
 
     #[test]
     fn parse_search_cursor_round_trips() {
         for n in [0_i64, 1, 50, 999] {
             assert_eq!(
-                parse_search_cursor(Some(&encode_search_cursor(n))).unwrap(),
+                parse_search_cursor(&test_key(), Some(&encode_search_cursor(n))).unwrap(),
                 Some(SearchCursor::Offset(n))
             );
         }
         assert_eq!(encode_search_cursor(100), "o:100");
+    }
+
+    /// Deterministic: every call is the same key.
+    fn test_key() -> SearchCursorKey {
+        SearchCursorKey::from_jwt_secret(Some("a-test-secret"))
     }
 
     fn a_key() -> WalkKey {
@@ -2147,16 +2179,50 @@ mod tests {
     #[test]
     fn key_cursor_round_trips_bit_exact() {
         let k = a_key();
-        let text = encode_key_cursor(&k);
+        let text = encode_key_cursor(&test_key(), &k);
         assert!(text.starts_with("k:20.10."), "{text}");
         assert_eq!(
-            parse_search_cursor(Some(&text)).unwrap(),
+            parse_search_cursor(&test_key(), Some(&text)).unwrap(),
             Some(SearchCursor::Key(k.clone()))
         );
-        let Some(SearchCursor::Key(back)) = parse_search_cursor(Some(&text)).unwrap() else {
+        let Some(SearchCursor::Key(back)) = parse_search_cursor(&test_key(), Some(&text)).unwrap()
+        else {
             unreachable!()
         };
         assert_eq!(back.distance.to_bits(), k.distance.to_bits());
+    }
+
+    /// Processes that share the JWT secret accept each other's keys; a
+    /// process with another secret, or with none, does not.
+    #[test]
+    fn a_key_cursor_is_accepted_only_under_the_key_that_signed_it() {
+        let text = encode_key_cursor(&SearchCursorKey::from_jwt_secret(Some("shared")), &a_key());
+        let read_by = |secret| {
+            parse_search_cursor(&SearchCursorKey::from_jwt_secret(secret), Some(&text)).is_ok()
+        };
+        assert!(read_by(Some("shared")));
+        assert!(!read_by(Some("another")));
+        // Unset and empty are random keys, not a key derived from "".
+        assert!(!read_by(None));
+        let of_empty = encode_key_cursor(&SearchCursorKey::from_jwt_secret(Some("")), &a_key());
+        assert!(
+            parse_search_cursor(&SearchCursorKey::from_jwt_secret(Some("")), Some(&of_empty))
+                .is_err(),
+            "an empty secret must not derive a guessable key"
+        );
+    }
+
+    /// The derivation is a wire contract: a change turns every in-flight
+    /// cursor into a 400 at the next deploy.
+    #[test]
+    fn the_derived_key_is_the_labelled_hmac_of_the_secret() {
+        use hmac::Mac;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"shared").unwrap();
+        mac.update(b"epigraph-api search key cursor mac v1");
+        let want: [u8; 32] = mac.finalize().into_bytes().into();
+        let key = SearchCursorKey::from_jwt_secret(Some("shared"));
+        assert_eq!(key.0, want);
+        assert_eq!(format!("{key:?}"), "SearchCursorKey(<redacted>)");
     }
 
     #[test]
@@ -2178,7 +2244,11 @@ mod tests {
         let nan = format!("{:016x}", f64::NAN.to_bits());
         let good_body = format!("20.10.{q}.{bits}.{id}");
         assert!(
-            parse_search_cursor(Some(&sign_key_cursor_body(&good_body))).is_ok(),
+            parse_search_cursor(
+                &test_key(),
+                Some(&sign_key_cursor_body(&test_key(), &good_body))
+            )
+            .is_ok(),
             "calibration: the well-formed body signed the same way parses"
         );
         for body in [
@@ -2194,15 +2264,15 @@ mod tests {
             format!("{good_body}.extra"),
             String::new(),
         ] {
-            let bad = sign_key_cursor_body(&body);
+            let bad = sign_key_cursor_body(&test_key(), &body);
             assert_eq!(
-                field_of(parse_search_cursor(Some(&bad)).unwrap_err()),
+                field_of(parse_search_cursor(&test_key(), Some(&bad)).unwrap_err()),
                 "cursor",
                 "{bad:?} must be rejected"
             );
         }
         assert_eq!(
-            field_of(parse_search_cursor(Some("k:")).unwrap_err()),
+            field_of(parse_search_cursor(&test_key(), Some("k:")).unwrap_err()),
             "cursor"
         );
     }
@@ -2213,16 +2283,19 @@ mod tests {
     #[test]
     fn parse_search_cursor_rejects_keys_the_server_did_not_sign() {
         let k = a_key();
-        let good = encode_key_cursor(&k);
+        let good = encode_key_cursor(&test_key(), &k);
         let (body, tag) = good
             .strip_prefix("k:")
             .and_then(|b| b.rsplit_once('.'))
             .expect("k:<body>.<mac>");
         assert_eq!(tag.len(), KEY_CURSOR_MAC_HEX);
-        let other = encode_key_cursor(&WalkKey {
-            position: 30,
-            ..k.clone()
-        });
+        let other = encode_key_cursor(
+            &test_key(),
+            &WalkKey {
+                position: 30,
+                ..k.clone()
+            },
+        );
         let other_tag = other.rsplit_once('.').unwrap().1;
         let id = k.claim_id;
         let q = &k.query;
@@ -2246,20 +2319,20 @@ mod tests {
         ] {
             assert_ne!(bad, good);
             assert_eq!(
-                field_of(parse_search_cursor(Some(&bad)).unwrap_err()),
+                field_of(parse_search_cursor(&test_key(), Some(&bad)).unwrap_err()),
                 "cursor",
                 "{bad:?} must be rejected"
             );
         }
-        assert!(parse_search_cursor(Some(&good)).is_ok());
-        assert!(parse_search_cursor(Some(&other)).is_ok());
+        assert!(parse_search_cursor(&test_key(), Some(&good)).is_ok());
+        assert!(parse_search_cursor(&test_key(), Some(&other)).is_ok());
     }
 
     #[test]
     fn parse_search_cursor_rejects_negative_prefixless_and_garbage() {
         for bad in ["o:-1", "x:1", "1", "o:", "o:abc", "o:1.5", "o:+3", "O:1"] {
             assert_eq!(
-                field_of(parse_search_cursor(Some(bad)).unwrap_err()),
+                field_of(parse_search_cursor(&test_key(), Some(bad)).unwrap_err()),
                 "cursor",
                 "{bad:?} must be rejected"
             );
@@ -2270,7 +2343,7 @@ mod tests {
     fn parse_search_cursor_rejects_beyond_the_window() {
         for bad in ["o:1000", "o:5000", "o:99999999999999999999999"] {
             assert_eq!(
-                field_of(parse_search_cursor(Some(bad)).unwrap_err()),
+                field_of(parse_search_cursor(&test_key(), Some(bad)).unwrap_err()),
                 "cursor",
                 "{bad:?} must be rejected"
             );

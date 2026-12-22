@@ -24,7 +24,10 @@ or all zeros) and reports per commit. ERRORS fail the run (exit 1):
 WARNINGS never change the exit status: W2 a subject outside
 `<type>(<scope>)?: <text>`, W3 none of the Evidence/Reasoning/Verification
 sections (not reported for a `style` commit: formatting only, whose body is
-one line; E4 and E5 still apply to it). Offending values are NEVER printed (public CI logs): each finding is
+one line; E4 and E5 still apply to it), W5 a `fix` or `security` commit with no
+`Refs:` line that names what it addresses: a backlog claim or ruling id (a UUID
+or its first 8 hex characters), a numbered ruling (`R-25`) or an issue or pull
+request (`#12`, `owner/repo#12`). Offending values are NEVER printed (public CI logs): each finding is
 redacted, and a subject that itself holds an error is withheld. Run from the
 repository root.
 
@@ -87,6 +90,15 @@ SUBJECT_EXEMPT = ("Merge ", "Revert ", "merge(")
 NO_SECTION_TYPES = {"style"}
 # The three protocol sections, as they appear in a message body.
 SECTIONS = ("**Evidence:**", "**Reasoning:**", "**Verification:**")
+# Types expected to name the backlog claim, ruling or issue they address (W5).
+REFS_TYPES = {"fix", "security"}
+# A `Refs:` line, case-insensitive like any git trailer key; group 1 is its value.
+REFS_RE = re.compile(r"^Refs:[ \t]*(.*)$", re.I | re.M)
+# One reference inside a `Refs:` value: a UUID, its 8-hex prefix, a numbered
+# ruling, or an issue/PR number (bare or `owner/repo#n`).
+REF_ID_RE = re.compile(
+    r"(?<![0-9A-Za-z_-])(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8}|R-[0-9]+"
+    r"|(?:[\w.-]+/[\w.-]+)?#[0-9]+)(?![0-9A-Za-z_-])", re.I)
 # Phrases that say a verification was not actually performed.
 NOT_RUN_RE = re.compile(r"Not run|not run|CI to confirm|to be run")
 # Marker a commit carries when its Verification records something not run: a
@@ -243,6 +255,11 @@ def scan_line(line):
     return found
 
 
+def names_a_ref(message):
+    """True when a `Refs:` line of the message holds at least one reference (W5)."""
+    return any(REF_ID_RE.search(value) for value in REFS_RE.findall(message))
+
+
 def lint(subject, message):
     """Return (errors, warnings) as lists of (class, redacted description)."""
     non_trailer = [l for l in message.split("\n") if not TRAILER_RE.match(l)]
@@ -257,6 +274,9 @@ def lint(subject, message):
     sectionless = subject_m is not None and subject_m.group(1) in NO_SECTION_TYPES
     if not sectionless and not any(s in message for s in SECTIONS):
         warnings.append(("W3", "none of the Evidence/Reasoning/Verification sections"))
+    if subject_m is not None and subject_m.group(1) in REFS_TYPES and not names_a_ref(message):
+        warnings.append(("W5", f"a {subject_m.group(1)} commit with no Refs: line naming a backlog claim, "
+                         "ruling or issue"))
     return errors, warnings
 
 
