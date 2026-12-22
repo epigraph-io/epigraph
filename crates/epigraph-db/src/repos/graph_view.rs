@@ -176,6 +176,16 @@ pub struct ClusterEdgeRow {
     pub weight: i32,
 }
 
+/// An edge between two nodes of a cluster expansion.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ClusterNodeEdgeRow {
+    pub source_id: Uuid,
+    pub target_id: Uuid,
+    pub relationship: String,
+    /// Whether `relationship` is in the caller's allowlist.
+    pub is_allowed: bool,
+}
+
 /// A node of an atomic (claim-level) neighborhood expansion.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AtomicNodeRow {
@@ -664,7 +674,9 @@ impl GraphViewRepository {
                    COALESCE(c.content, c.id::text) AS label,
                    'claim'::text AS entity_type,
                    c.pignistic_prob,
-                   (SELECT cf.frame_id FROM claim_frames cf WHERE cf.claim_id = c.id LIMIT 1) AS frame_id,
+                   (SELECT cf.frame_id FROM claim_frames cf
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    ORDER BY cf.frame_id LIMIT 1) AS frame_id,
                    $1::uuid AS cluster_id,
                    NULL::float8 AS conflict_k
             FROM degree d
@@ -679,6 +691,40 @@ impl GraphViewRepository {
             .bind(run_id)
             .bind(degree_relationships)
             .bind(budget);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+
+    /// Every edge the viewer can read between two of `node_ids`, each tagged
+    /// with whether its relationship is in `allowlist` (`None` allows all).
+    ///
+    /// The edge carries its own marker: an edge between two readable claims
+    /// can itself be private, and then neither the edge nor its count may be
+    /// served. Pass the ids [`Self::expand_cluster_nodes`] returned; the
+    /// endpoints are not checked here.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, node_ids, allowlist))]
+    pub async fn cluster_node_edges<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        node_ids: &[Uuid],
+        allowlist: Option<&[String]>,
+    ) -> Result<Vec<ClusterNodeEdgeRow>, DbError> {
+        let sql = viewer.splice(
+            "SELECT e.source_id, e.target_id, e.relationship,
+                    ($2::text[] IS NULL OR e.relationship = ANY($2::text[])) AS is_allowed
+             FROM edges e
+             WHERE e.source_id = ANY($1) AND e.target_id = ANY($1)
+               /* {EDGE_VISIBILITY:e} */",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, ClusterNodeEdgeRow>(&sql)
+            .bind(node_ids)
+            .bind(allowlist);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

@@ -1023,14 +1023,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "GapRepository::get_gap_analysis",
         ],
     ),
-    // stamped: the latest cluster run (untenanted; `ClusterRunRepository::latest`,
-    // the lookup `/claims/:id/placement` shares) and the edges among nodes the viewer already read (F-edges-unfiltered owns
-    // their predicate).
-    (
-        "graph.rs",
-        "expand",
-        &["ClusterRunRepository::latest", "fetch_subgraph_edges"],
-    ),
+    // untenanted: the latest cluster run (`ClusterRunRepository::latest`, the
+    // lookup `/claims/:id/placement` shares); the members and the edges among
+    // them are read through the viewer.
+    ("graph.rs", "expand", &["ClusterRunRepository::latest"]),
     // untenanted: the latest cluster run, as `expand`; the clusters and the
     // edges between them are recomputed through the viewer (backlog 82d84fc9).
     ("graph.rs", "overview", &["ClusterRunRepository::latest"]),

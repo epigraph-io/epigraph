@@ -18,22 +18,11 @@
 //! (one partition is computed for the whole corpus) and the run's id, time and
 //! `degraded` flag.
 //!
-//! `expand` came first (conversion shard 7): the run probe, the viewer-spliced
-//! `GraphViewRepository::expand_cluster_nodes`, and the private helper
-//! `fetch_subgraph_edges`.
-//!
-//! **`fetch_subgraph_edges` changed signature in place rather than gaining a
-//! `_conn` primitive beside a pool-shaped wrapper.** Shard 6 needed the wrapper
-//! for `graph_query_utils::load_subgraph` because that spelling had other
-//! callers; this one has exactly one caller workspace-wide, so a wrapper would
-//! have zero call sites, and a new route-layer primitive that no register
-//! watches is a worse thing to create than a signature to change.
-//!
-//! `fetch_subgraph_edges` carries no viewer predicate OF ITS OWN: it runs
-//! `WHERE source_id = ANY($1) AND target_id = ANY($1)` over `node_ids` produced
-//! by the viewer-spliced `GraphViewRepository::expand_cluster_nodes`, so both
-//! endpoints are readable, but an edge between them may not be. That is
-//! `F-edges-unfiltered` in `docs/tenancy/progress.json`.
+//! `expand`'s nodes and the edges among them come from
+//! `GraphViewRepository::{expand_cluster_nodes, cluster_node_edges}`. The
+//! edges carry a predicate of their own: an edge between two readable claims
+//! can be private, and then it is neither served nor counted in
+//! `filtered_edge_count`.
 //!
 //! `themes_overview` (backlog 57917c13) runs on a [`AppState::read_as`]
 //! connection too, and is viewer-scoped by the spliced `claims` predicate in
@@ -263,7 +252,7 @@ pub struct ExpandResponse {
     pub total_size: i64,
     pub nodes: Vec<NodeOut>,
     pub edges: Vec<EdgeOut>,
-    /// Count of edges between the returned `nodes` whose `relationship` is
+    /// Count of edges the caller can read between the returned `nodes` whose `relationship` is
     /// not in `GRAPH_VIEW_RELATIONSHIPS` (e.g. `produced`, `same_source`,
     /// `CONTAINS`). Lets the GUI render "this node has N relationships not
     /// shown in the readability tier" instead of an ambiguous empty payload.
@@ -545,8 +534,26 @@ pub async fn expand(
     .collect();
 
     let node_ids: Vec<Uuid> = nodes.iter().map(|n| n.id).collect();
-    let (edges, filtered_edge_count) =
-        fetch_subgraph_edges(&mut read, &node_ids, allowlist.as_deref()).await?;
+    let (shown, hidden_by_type): (Vec<_>, Vec<_>) =
+        epigraph_db::GraphViewRepository::cluster_node_edges(
+            &mut *read,
+            &viewer,
+            &node_ids,
+            allowlist.as_deref(),
+        )
+        .await
+        .map_err(internal_db)?
+        .into_iter()
+        .partition(|e| e.is_allowed);
+    let edges = shown
+        .into_iter()
+        .map(|e| EdgeOut {
+            source: e.source_id,
+            target: e.target_id,
+            relationship: e.relationship,
+        })
+        .collect();
+    let filtered_edge_count = i64::try_from(hidden_by_type.len()).unwrap_or(i64::MAX);
 
     // PR-07: `truncated` means "the budget cut this response short", so it is
     // derived from the budget. Both it and `total_size` are viewer-scoped, so
@@ -569,69 +576,6 @@ pub async fn neighborhood(
         axum::http::StatusCode::GONE,
         "GET /api/v1/graph/neighborhood is deprecated; use /graph/themes/{theme_id}/expand and /graph/neighborhoods/{neighborhood_id}/expand".into(),
     ))
-}
-
-/// Fetch edges *between* the given node ids, partitioned into:
-/// - edges whose `relationship` is in `rel_list` (returned as `edges`)
-/// - edges whose `relationship` is *not* in `rel_list` (returned as count)
-///
-/// Single round-trip: tags each row with an `is_allowed` flag computed in
-/// the SELECT list, then partitions in Rust.
-///
-/// Takes a `&mut PgConnection` rather than a `&PgPool` so that its statement
-/// runs on the same viewer-stamped connection as the rest of [`expand`], its
-/// ONLY caller workspace-wide. Changed in place rather than split into a
-/// `_conn` primitive beside a pool-shaped wrapper: with one caller a wrapper
-/// would have zero call sites, and a route-layer helper that no register
-/// watches is a worse thing to create than a signature to change.
-async fn fetch_subgraph_edges(
-    conn: &mut sqlx::PgConnection,
-    node_ids: &[Uuid],
-    rel_list: Option<&[String]>,
-) -> Result<(Vec<EdgeOut>, i64), (axum::http::StatusCode, String)> {
-    if node_ids.is_empty() {
-        return Ok((Vec::new(), 0));
-    }
-    let rows: Vec<(Uuid, Uuid, String, bool)> = match rel_list {
-        Some(allowlist) => {
-            sqlx::query_as(
-                "SELECT source_id, target_id, relationship, \
-                    (relationship = ANY($2)) AS is_allowed \
-             FROM edges \
-             WHERE source_id = ANY($1) AND target_id = ANY($1)",
-            )
-            .bind(node_ids)
-            .bind(allowlist)
-            .fetch_all(&mut *conn)
-            .await
-        }
-        None => {
-            sqlx::query_as(
-                "SELECT source_id, target_id, relationship, true AS is_allowed \
-             FROM edges \
-             WHERE source_id = ANY($1) AND target_id = ANY($1)",
-            )
-            .bind(node_ids)
-            .fetch_all(&mut *conn)
-            .await
-        }
-    }
-    .map_err(internal)?;
-
-    let mut edges = Vec::new();
-    let mut filtered: i64 = 0;
-    for (source, target, relationship, is_allowed) in rows {
-        if is_allowed {
-            edges.push(EdgeOut {
-                source,
-                target,
-                relationship,
-            });
-        } else {
-            filtered += 1;
-        }
-    }
-    Ok((edges, filtered))
 }
 
 #[derive(Debug, Serialize)]
@@ -875,16 +819,6 @@ fn synthesize_pre_run_response(
 /// A 500 for a failed statement. The driver's error is LOGGED, never sent:
 /// the body is [`crate::errors::INTERNAL_ERROR_BODY`], as for every
 /// `ApiError::InternalError` (F-route-error-text-remainder).
-fn internal(e: sqlx::Error) -> (axum::http::StatusCode, String) {
-    tracing::error!(target: "api.internal_error", route = "graph", detail = %e, "internal error");
-    (
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        crate::errors::INTERNAL_ERROR_BODY.to_string(),
-    )
-}
-
-/// `internal` for the repo layer, which surfaces `DbError` rather than a raw
-/// `sqlx::Error`.
 fn internal_db(e: epigraph_db::DbError) -> (axum::http::StatusCode, String) {
     tracing::error!(target: "api.internal_error", route = "graph", detail = %e, "internal error");
     (
@@ -897,23 +831,19 @@ fn internal_db(e: epigraph_db::DbError) -> (axum::http::StatusCode, String) {
 mod tests {
     use super::*;
 
-    /// Every failed statement in this file answers through `internal` /
-    /// `internal_db`; neither may hand the driver's error text to the caller
+    /// Every failed statement in this file answers through `internal_db`,
+    /// which may not hand the driver's error text to the caller
     /// (F-route-error-text-remainder).
     #[test]
     fn internal_answers_never_carry_the_driver_error() {
         let driver = "relation \"graph_runs\" does not exist";
-        for (status, body) in [
-            internal(sqlx::Error::Protocol(driver.to_string())),
-            internal_db(epigraph_db::DbError::QueryFailed {
-                source: sqlx::Error::Protocol(driver.to_string()),
-            }),
-        ] {
-            assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
-            assert!(!body.contains("graph_runs"), "{body}");
-            assert!(!body.contains("does not exist"), "{body}");
-            assert_eq!(body, crate::errors::INTERNAL_ERROR_BODY);
-        }
+        let (status, body) = internal_db(epigraph_db::DbError::QueryFailed {
+            source: sqlx::Error::Protocol(driver.to_string()),
+        });
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body.contains("graph_runs"), "{body}");
+        assert!(!body.contains("does not exist"), "{body}");
+        assert_eq!(body, crate::errors::INTERNAL_ERROR_BODY);
     }
 
     /// Relationship types we expect the graph view to traverse.

@@ -530,3 +530,60 @@ async fn edges_are_counted_per_pair_heaviest_first_and_restricted_to_among(pool:
     assert_eq!(get(Some(vec![x, y]), None).await, vec![(x, y, 1)]);
     assert_eq!(get(Some(vec![]), None).await, vec![]);
 }
+
+/// Of the edges between two PUBLIC members, only the readable ones come back,
+/// whether or not the allowlist shows them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn node_edges_drop_a_private_edge_between_public_members(pool: PgPool) {
+    let c = cast(&pool).await;
+    let source = c.claim(&pool, Who::Public, None).await;
+    let target = c.claim(&pool, Who::Public, None).await;
+    for relationship in ["supports", "same_source"] {
+        for who in [Who::Public, Who::Mine, Who::Theirs] {
+            let id = edge(&pool, source, target, relationship).await;
+            c.force(&pool, "edges", "id", id, who).await;
+        }
+    }
+    // An edge that leaves the node set.
+    let outside = c.claim(&pool, Who::Public, None).await;
+    edge(&pool, source, outside, "supports").await;
+
+    let allowlist = ["supports".to_string()];
+    for (allowlist, allowed) in [(Some(&allowlist[..]), 2), (None, 4)] {
+        let rows = GraphViewRepository::cluster_node_edges(
+            &pool,
+            &c.outsider,
+            &[source, target],
+            allowlist,
+        )
+        .await
+        .expect("cluster_node_edges");
+        assert_eq!(rows.len(), 4, "the public and own edges only: {rows:?}");
+        assert!(rows
+            .iter()
+            .all(|e| (e.source_id, e.target_id) == (source, target)));
+        assert_eq!(rows.iter().filter(|e| e.is_allowed).count(), allowed);
+    }
+}
+
+/// A node's `frame_id` is the lowest frame the VIEWER can read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_node_does_not_carry_a_frame_from_a_private_frame_row(pool: PgPool) {
+    let c = cast(&pool).await;
+    let (f1, f2) = frames(&pool).await;
+    let r = run(&pool).await;
+    for (who, want) in [(Who::Mine, f1), (Who::Theirs, f2)] {
+        let only = cluster(&pool, r).await;
+        let id = c.claim(&pool, Who::Public, None).await;
+        in_frame(&pool, id, f1).await;
+        in_frame(&pool, id, f2).await;
+        // After both inserts: an insert re-stamps the claim's other rows.
+        c.force(&pool, "claim_frames", "frame_id", f1, who).await;
+        join(&pool, r, only, id).await;
+        let nodes = GraphViewRepository::expand_cluster_nodes(&pool, &c.outsider, only, r, &[], 10)
+            .await
+            .expect("expand_cluster_nodes");
+        let got: Vec<_> = nodes.iter().map(|n| (n.id, n.frame_id)).collect();
+        assert_eq!(got, vec![(id, Some(want))]);
+    }
+}

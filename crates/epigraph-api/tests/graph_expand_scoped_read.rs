@@ -374,6 +374,43 @@ async fn communities_expand_omits_a_stranger_claim_and_serves_the_viewers_own(po
     );
 }
 
+/// An edge private to a stranger's group between two members the viewer can
+/// read is neither in `edges` nor counted in `filtered_edge_count`, which
+/// would tell the viewer that it exists (backlog 82d84fc9). The same edges
+/// private to the viewer's own group are.
+#[sqlx::test(migrations = "../../migrations")]
+async fn communities_expand_neither_serves_nor_counts_a_private_edge(pool: PgPool) {
+    let (viewer_agent, viewer_group) = seed_agent_with_group(&pool, "gx-edge-mine").await;
+    let (_, stranger_group) = seed_agent_with_group(&pool, "gx-edge-theirs").await;
+    let x = seed_public_claim(&pool, viewer_agent, "gx edge: x").await;
+    let y = seed_public_claim(&pool, viewer_agent, "gx edge: y").await;
+    let run = seed_run(&pool, 2).await;
+    join_cluster(&pool, &run, x).await;
+    join_cluster(&pool, &run, y).await;
+    // `supports` is in the default allowlist; `same_source` is only counted.
+    for relationship in ["supports", "same_source"] {
+        edge_owned(&pool, x, y, relationship, "group", viewer_group).await;
+        edge_owned(&pool, y, x, relationship, "group", stranger_group).await;
+    }
+
+    let out = communities_expand(
+        ViewerExtractor(viewer_for(&pool, viewer_agent).await),
+        State(split_state(&pool).await),
+        Path(run.cluster_id),
+        Query(ExpandParams {
+            budget: 200,
+            relationships: None,
+        }),
+    )
+    .await
+    .expect("both members are public")
+    .0;
+    assert_eq!(out.nodes.len(), 2);
+    let edges: Vec<_> = out.edges.iter().map(|e| (e.source, e.target)).collect();
+    assert_eq!(edges, vec![(x, y)]);
+    assert_eq!(out.filtered_edge_count, 1);
+}
+
 // ── arm 2: GET /api/v1/graph/neighborhoods/:id/expand, both modes ──
 
 /// `graph_neighborhood::expand` in BOTH modes off one fixture.
