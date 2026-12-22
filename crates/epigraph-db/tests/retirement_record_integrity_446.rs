@@ -455,7 +455,8 @@ async fn a_later_write_does_not_change_a_retired_claims_record(pool: PgPool) {
 }
 
 /// The two-statement revision the acts write is admitted once, in its own
-/// transaction: a second re-point in the same transaction is `SR02`.
+/// transaction, by the retirer: a second pointer, one on a withdrawal and one
+/// by another principal are `SR02` even in that transaction.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_revision_is_pointed_once_in_its_own_transaction(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "rri-rev").await;
@@ -463,7 +464,9 @@ async fn a_revision_is_pointed_once_in_its_own_transaction(pool: PgPool) {
     let y = fixture::seed_group_claim(&pool, agent, group, "rri-rev: y").await;
     let z = fixture::seed_group_claim(&pool, agent, group, "rri-rev: z").await;
     let w = fixture::seed_group_claim(&pool, agent, group, "rri-rev: w").await;
-    let (again, other_kind) = as_app(&pool, agent, group, |mut conn| async move {
+    let v = fixture::seed_group_claim(&pool, agent, group, "rri-rev: v").await;
+    let (cowriter, _) = fixture::seed_agent_with_group(&pool, "rri-rev-co").await;
+    let (again, other_kind, other_retirer) = as_app(&pool, agent, group, |mut conn| async move {
         let point = |into: Uuid| {
             format!("UPDATE claims SET retired_into = '{into}' WHERE id = $1 AND NOT is_current")
         };
@@ -484,12 +487,26 @@ async fn a_revision_is_pointed_once_in_its_own_transaction(pool: PgPool) {
             let mut sp = tx.begin().await.expect("savepoint");
             run(&mut sp, &point(z), w).await
         };
+        // Nor by another principal, though in the same transaction.
+        let other_retirer = {
+            let mut sp = tx.begin().await.expect("savepoint");
+            retire(&mut sp, v, "revision", None, agent)
+                .await
+                .expect("retire v as a revision");
+            sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+                .bind(cowriter.to_string())
+                .execute(&mut *sp)
+                .await
+                .expect("re-stamp");
+            run(&mut sp, &point(z), v).await
+        };
         tx.commit().await.expect("commit");
-        (conn, (again, other_kind))
+        (conn, (again, other_kind, other_retirer))
     })
     .await;
     assert_refused(again, "42501", "SR02: ", "a second pointer");
     assert_refused(other_kind, "42501", "SR02: ", "a pointer on a withdrawal");
+    assert_refused(other_retirer, "42501", "SR02: ", "a pointer by a co-writer");
     assert_eq!(
         record(&pool, x).await,
         (Some("revision".into()), Some(y), Some(agent), true, false)
@@ -595,6 +612,29 @@ async fn it_refuses_a_dangling_pointer_and_its_undo_restores_the_state_below(poo
         .execute(&pool)
         .await
         .expect("the operator decides the row");
+
+    // Another index under 446's name is refused; the operator's own early build
+    // of the right one is kept.
+    let mut conn = pool.acquire().await.expect("acquire");
+    conn.execute("CREATE INDEX claims_retired_into_idx ON claims (retired_into)")
+        .await
+        .expect("an index without the predicate");
+    assert_refused(
+        apply_446(&pool).await,
+        "55000",
+        "claims_retired_into_idx",
+        "446 over another index of its name",
+    );
+    conn.execute("DROP INDEX claims_retired_into_idx")
+        .await
+        .expect("drop it");
+    conn.execute(
+        "CREATE INDEX CONCURRENTLY claims_retired_into_idx ON public.claims \
+             USING btree (retired_into) WHERE retired_into IS NOT NULL",
+    )
+    .await
+    .expect("the header's early build");
+    drop(conn);
 
     migrate_to(&pool, 446).await;
     let through = state(&pool).await;

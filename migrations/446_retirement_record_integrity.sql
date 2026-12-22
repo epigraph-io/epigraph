@@ -23,7 +23,7 @@
 -- ===================================================================
 --
 --   (0) PRECONDITION (55000, nothing changed): no `retired_into` names a
---       missing claim, and no INVALID index already has this file's name.
+--       missing claim, and no index that is INVALID or differs has (1)'s name.
 --   (1) THE INDEX `claims_retired_into_idx`, partial on `retired_into IS NOT
 --       NULL`: the reverse lookup, and what the foreign key's delete check
 --       and its validation read.
@@ -108,9 +108,13 @@ BEGIN
     END IF;
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_index i
                 WHERE i.indexrelid = to_regclass('public.claims_retired_into_idx')
-                  AND NOT i.indisvalid) THEN
+                  AND NOT (i.indisvalid
+                           AND i.indrelid = 'public.claims'::regclass
+                           AND pg_catalog.pg_get_indexdef(i.indexrelid)
+                               LIKE '% USING btree (retired_into) WHERE (retired_into IS NOT NULL)'))
+    THEN
         RAISE EXCEPTION '446: claims_retired_into_idx exists but is INVALID (a failed CREATE '
-                        'INDEX CONCURRENTLY); nothing was changed'
+                        'INDEX CONCURRENTLY) or is another index; nothing was changed'
             USING ERRCODE = '55000',
                   HINT = 'DROP INDEX CONCURRENTLY public.claims_retired_into_idx, then re-run.';
     END IF;
