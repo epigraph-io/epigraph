@@ -3501,7 +3501,12 @@ pub struct ListEventsParams {
     pub group_id: Option<String>,
 
     #[schemars(
-        description = "Cursor (RFC 3339 timestamp): return the OLDEST events at or after it, oldest first, instead of the newest. To resume, pass back the response's next_cursor (since and after_id). The cursor is not commit-ordered: a consumer that must not miss events re-reads an overlap window (5 minutes) behind since and dedupes by event id."
+        description = "Resumable cursor that serves each event you may read exactly once, oldest first, even while others are writing. Pass 'start' (from the oldest event) or 'now' (no events, only a cursor for what comes next), then each response's next_cursor (an opaque string) unchanged; it survives a restart. A page shorter than limit has caught up: poll again later. Events wait until every older write transaction on the database has ended. Order is by writing transaction, not created_at. Cannot be combined with since or after_id."
+    )]
+    pub after: Option<String>,
+
+    #[schemars(
+        description = "Time cursor (RFC 3339 timestamp): return the OLDEST events at or after it, oldest first, instead of the newest. To resume, pass back the response's next_cursor (since and after_id). It is not commit-ordered and can miss an event that commits late: use after to follow the log, or re-read an overlap window (5 minutes) behind since and dedupe by event id."
     )]
     pub since: Option<String>,
 
