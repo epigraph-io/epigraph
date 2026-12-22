@@ -58,7 +58,6 @@ use Gate::{Exempt, Scope, Via};
 const READ_ONLY_POST: &str =
     "a read shaped as POST: the body is a query, the handler writes nothing and its reads are \
      viewer-filtered";
-const PURE_COMPUTE: &str = "pure computation over the request body: no database read or write";
 const OAUTH: &str =
     "OAuth protocol endpoint: authenticated by the protocol's own client or user credential, \
      before any bearer exists";
@@ -276,13 +275,6 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("sketch_search::sketch_search", Exempt(READ_ONLY_POST)),
     ("spans::close_span", Scope("claims:write")),
     ("spans::create_span", Scope("claims:write")),
-    ("staging::analyze_rejection", Exempt(PURE_COMPUTE)),
-    ("staging::ingest_git", Exempt(PURE_COMPUTE)),
-    ("staging::ingest_json", Exempt(PURE_COMPUTE)),
-    (
-        "staging::merge_staging",
-        Exempt("a stub: counts what a merge would write and writes nothing"),
-    ),
     ("submit::submit_packet", Scope("claims:write")),
     ("tasks::assign_task", Scope("tasks:write")),
     ("tasks::complete_task", Scope("tasks:write")),

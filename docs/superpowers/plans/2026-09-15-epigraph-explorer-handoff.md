@@ -81,7 +81,7 @@ claims into Notion. Re-measure before quoting them as current.
 | `ingest_document` / `_inline` `tokio::spawn` a **detached** task and return `"queued"`. No completion signal; callers must poll `check_already_ingested` | `tools/ingestion.rs:153,195` |
 | `query_paper` returns paper **plus claims** plus an asserted-vs-labelled discrepancy probe that catches partial ingests | `tools/paper_queries.rs:52-77` |
 | `GET /api/v1/papers?doi=` returns **metadata only** — no claims, no probe | `routes/papers.rs:50,185` |
-| `stage_claims` (MCP) is a pure **validator** — no DB write. Real staging is `POST /api/v1/staging/*` | `tools/batch.rs:78` |
+| `stage_claims` (MCP) is a pure **validator** — no DB write. The `POST /api/v1/staging/*` stubs, which persisted nothing either, were removed (backlog 3dab66de) | `tools/batch.rs:78` |
 | MCP `recall` params: `min_truth`, `tags`, `agent_id`, `frame_id`+`perspective_id` | `crates/epigraph-mcp/src/types.rs:444` |
 | API `/search/semantic` params: `min_similarity`, `claim_type`, date range, `diverse`, `max_themes`, `diversity_weight`, `candidate_pool`, `centroid_dim` | `routes/search.rs:430` |
 | Raw-SQL leakage: 12/38 files in `epigraph-mcp/src/tools/`, 33/64 in `epigraph-api/src/routes/` | `grep -rl "sqlx::query"` |

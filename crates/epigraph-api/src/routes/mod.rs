@@ -155,7 +155,6 @@ pub mod search;
 pub mod sketch_search;
 pub mod sources;
 pub mod spans;
-pub mod staging;
 #[cfg(feature = "db")]
 pub mod stats;
 pub mod structural;
@@ -662,13 +661,6 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/claims/:id/provenance",
             post(provenance::set_provenance),
-        )
-        .route("/api/v1/staging/ingest/json", post(staging::ingest_json))
-        .route("/api/v1/staging/ingest/git", post(staging::ingest_git))
-        .route("/api/v1/staging/merge", post(staging::merge_staging))
-        .route(
-            "/api/v1/staging/analyze-rejection",
-            post(staging::analyze_rejection),
         )
         .route("/api/v1/events", post(events::create_event))
         .route("/api/v1/spans", post(spans::create_span))
@@ -1816,13 +1808,6 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/analyze/unconstrained",
             post(analyze::unconstrained_analysis),
-        )
-        .route("/api/v1/staging/ingest/json", post(staging::ingest_json))
-        .route("/api/v1/staging/ingest/git", post(staging::ingest_git))
-        .route("/api/v1/staging/merge", post(staging::merge_staging))
-        .route(
-            "/api/v1/staging/analyze-rejection",
-            post(staging::analyze_rejection),
         )
         .route("/api/v1/events", post(events::create_event))
         .route("/api/v1/spans", post(spans::create_span))
