@@ -2082,6 +2082,12 @@ enum Command {
         /// Write the proposed works file here (a new file).
         #[arg(long)]
         works_out: Option<PathBuf>,
+        /// The tenancy of each work's new row: the merged row's (`--apply`
+        /// then refuses a work holding a claim narrower than it), or the
+        /// narrowest its claims need, never wider than the merged row
+        /// (backlog 4ab3dd6b).
+        #[arg(long, value_enum, default_value_t)]
+        work_visibility: split_paper::WorkVisibility,
         /// Split. Without it, the plan only (read-only).
         #[arg(long)]
         apply: bool,
@@ -3452,6 +3458,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         paper,
         works,
         works_out,
+        work_visibility,
         apply,
         confirm_count,
         manifest_out,
@@ -3463,6 +3470,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             paper: *paper,
             works: works.clone(),
             works_out: works_out.clone(),
+            work_visibility: *work_visibility,
             apply: *apply,
             confirm_count: *confirm_count,
             manifest_out: manifest_out.clone(),

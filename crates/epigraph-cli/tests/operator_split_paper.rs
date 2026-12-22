@@ -490,3 +490,292 @@ async fn a_work_narrower_than_the_merged_row_is_refused(pool: PgPool) {
     .unwrap();
     assert_eq!(on_merged, 2, "nothing moved");
 }
+
+/// Every paper edge of `claims`, with its whole tenancy: the tuple, the
+/// writer's group and the declaration record.
+async fn edge_tenancies(pool: &PgPool, claims: &[Uuid]) -> Vec<(Uuid, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT id, jsonb_build_array(source_id, visibility, owner_group_id, co_owner_group_id, \
+                                      writer_group_id, declared_owner_group_id, \
+                                      declared_co_owner_group_id, properties) \
+           FROM edges WHERE source_type = 'paper' AND target_id = ANY($1) ORDER BY id",
+    )
+    .bind(claims)
+    .fetch_all(pool)
+    .await
+    .expect("edge tenancies")
+}
+
+/// What a session of `agent`, in `group`, on the application role can see: whether the
+/// paper row, and how many of its outgoing edges. Row security is what is
+/// under test, so the reads carry no predicate of their own.
+async fn seen_by(pool: &PgPool, (agent, group): (Uuid, Uuid), paper: Uuid) -> (i64, i64) {
+    let scoped = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let mut tx = scoped.begin().await.unwrap();
+    for (name, value) in [
+        ("epigraph.group_ids", group.to_string()),
+        ("epigraph.principal_id", agent.to_string()),
+    ] {
+        sqlx::query("SELECT set_config($1, $2, true)")
+            .bind(name)
+            .bind(value)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM papers WHERE id = $1), \
+                (SELECT count(*) FROM edges WHERE source_id = $1)",
+    )
+    .bind(paper)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("read as the application role")
+}
+
+/// `--work-visibility narrowest` over mixed works out of a PUBLIC merged row:
+/// a wholly public work keeps a public row; a work with a public thesis and a
+/// group-private atom gets that group's row, which an outsider can neither
+/// read nor reach through an edge, and a member can. The reversal restores
+/// every edge's whole tenancy, the narrowed public claim's edge included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn narrowest_gives_each_work_the_row_its_claims_need_and_reverses(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "split-paper-member").await;
+    let outsider = fixture::seed_agent_with_group(&pool, "split-paper-outsider").await;
+    let merged = paper(&pool, "unknown").await;
+    let open = fixture::seed_public_claim(&pool, agent, "split thesis, open work").await;
+    let t = fixture::seed_public_claim(&pool, agent, "split thesis, mixed work").await;
+    let x = fixture::seed_group_claim(&pool, agent, group, "split atom, mixed work").await;
+    decomposes(&pool, t, x).await;
+    let all = [open, t, x];
+    for claim in all {
+        ingest_edges(&pool, merged, claim, agent).await;
+    }
+    let before = edge_tenancies(&pool, &all).await;
+    assert_eq!(before.len(), 6);
+    let works = scratch("works.tsv");
+    std::fs::write(
+        &works,
+        format!("{open}\topen\tOpen\n{t}\tmixed\tHidden Title\n"),
+    )
+    .unwrap();
+    let merged_arg = merged.to_string();
+    let base = [
+        "split-paper",
+        "--paper",
+        &merged_arg,
+        "--works",
+        p(&works),
+        "--work-visibility",
+        "narrowest",
+    ];
+    let dry = run_op(&pool, &base).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        dry.stdout
+            .contains("narrower than the merged row: 0 claim(s) in the works"),
+        "{}",
+        dry.show()
+    );
+    assert!(
+        dry.stdout.contains(&format!(
+            "new row: group {group}; 2 public edge(s) become that group's"
+        )),
+        "{}",
+        dry.show()
+    );
+    assert_eq!(
+        edge_tenancies(&pool, &all).await,
+        before,
+        "a dry run writes nothing"
+    );
+
+    let manifest = scratch("split.jsonl");
+    let mut args = base.to_vec();
+    args.extend([
+        "--apply",
+        "--confirm-count",
+        "6",
+        "--manifest-out",
+        p(&manifest),
+        "--reason",
+        "test",
+    ]);
+    let apply = run_op(&pool, &args).await;
+    assert_eq!(apply.code, 0, "{}", apply.show());
+    let open_row = paper_by_key(&pool, &work_key(merged, "open", Some("Open")))
+        .await
+        .expect("the open work's row");
+    let mixed_row = paper_by_key(&pool, &work_key(merged, "mixed", Some("Hidden Title")))
+        .await
+        .expect("the mixed work's row");
+    let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT id, visibility::text, owner_group_id FROM papers WHERE id = ANY($1) \
+          ORDER BY visibility::text",
+    )
+    .bind(vec![open_row, mixed_row])
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (mixed_row, "group".to_string(), group),
+            (open_row, "public".to_string(), Uuid::nil()),
+        ]
+    );
+    assert_eq!(seen_by(&pool, outsider, open_row).await, (1, 2));
+    assert_eq!(
+        seen_by(&pool, outsider, mixed_row).await,
+        (0, 0),
+        "an outsider reads neither the narrowed row nor an edge naming it"
+    );
+    assert_eq!(
+        seen_by(&pool, (agent, group), mixed_row).await,
+        (1, 4),
+        "a member does"
+    );
+    let audit: serde_json::Value =
+        sqlx::query_scalar("SELECT details FROM security_events WHERE event_type = 'paper.split'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!audit.to_string().contains("hidden-title"), "{audit}");
+
+    let rev_args = ["reverse-split-paper", "--manifest", p(&manifest), "--apply"];
+    let rev = run_op(&pool, &rev_args).await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert!(
+        rev.stdout
+            .contains("0 edge(s) moved back whose tenancy is not the recorded one"),
+        "{}",
+        rev.show()
+    );
+    assert_eq!(
+        edge_tenancies(&pool, &all).await,
+        before,
+        "every edge is back on the merged row with the tenancy it had"
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM papers WHERE id = ANY($1)")
+        .bind(vec![open_row, mixed_row])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the work rows are gone");
+}
+
+/// A claim made private between the split and its reversal keeps its edges
+/// private: the reversal restores no public tuple over it, and says so.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_never_widens_the_edge_of_a_claim_made_private_since(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "split-paper-later").await;
+    let merged = paper(&pool, "unknown").await;
+    let t = fixture::seed_public_claim(&pool, agent, "split thesis, private later").await;
+    let x = fixture::seed_group_claim(&pool, agent, group, "split atom, private").await;
+    decomposes(&pool, t, x).await;
+    for claim in [t, x] {
+        ingest_edges(&pool, merged, claim, agent).await;
+    }
+    let works = scratch("works.tsv");
+    std::fs::write(&works, format!("{t}\tmixed\n")).unwrap();
+    let manifest = scratch("split.jsonl");
+    let apply = run_op(
+        &pool,
+        &[
+            "split-paper",
+            "--paper",
+            &merged.to_string(),
+            "--works",
+            p(&works),
+            "--work-visibility",
+            "narrowest",
+            "--apply",
+            "--confirm-count",
+            "4",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    assert_eq!(apply.code, 0, "{}", apply.show());
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(t)
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("narrow the thesis");
+    let rev = run_op(
+        &pool,
+        &["reverse-split-paper", "--manifest", p(&manifest), "--apply"],
+    )
+    .await;
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert!(
+        rev.stdout
+            .contains("2 edge(s) moved back whose tenancy is not the recorded one"),
+        "{}",
+        rev.show()
+    );
+    let public: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND visibility = 'public'",
+    )
+    .bind(merged)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(public, 0);
+}
+
+/// Two groups' claims in one work: no paper row has two owner groups, so
+/// `narrowest` still refuses, names the work and writes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_work_of_two_groups_fits_no_row_and_is_refused(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "split-paper-g1").await;
+    let (other, group2) = fixture::seed_agent_with_group(&pool, "split-paper-g2").await;
+    let merged = paper(&pool, "unknown").await;
+    let t = fixture::seed_public_claim(&pool, agent, "split thesis, two groups").await;
+    let x = fixture::seed_group_claim(&pool, agent, group, "split atom of one").await;
+    let y = fixture::seed_group_claim(&pool, other, group2, "split atom of two").await;
+    for (child, by) in [(x, agent), (y, other)] {
+        decomposes(&pool, t, child).await;
+        ingest_edges(&pool, merged, child, by).await;
+    }
+    ingest_edges(&pool, merged, t, agent).await;
+    let before = edge_tenancies(&pool, &[t, x, y]).await;
+    let works = scratch("works.tsv");
+    std::fs::write(&works, format!("{t}\ttwo-groups\n")).unwrap();
+    let manifest = scratch("split.jsonl");
+    let r = run_op(
+        &pool,
+        &[
+            "split-paper",
+            "--paper",
+            &merged.to_string(),
+            "--works",
+            p(&works),
+            "--work-visibility",
+            "narrowest",
+            "--apply",
+            "--confirm-count",
+            "6",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{}", r.show());
+    assert!(r.stdout.contains("new row: NONE FITS"), "{}", r.show());
+    assert!(
+        r.stdout
+            .contains("narrower than the merged row: 2 claim(s) in the works"),
+        "{}",
+        r.show()
+    );
+    assert!(r.stderr.contains("two-groups"), "{}", r.show());
+    assert!(!manifest.exists());
+    assert_eq!(edge_tenancies(&pool, &[t, x, y]).await, before);
+}
