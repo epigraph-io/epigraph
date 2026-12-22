@@ -598,6 +598,14 @@ either hold no authority, and no token scope stands in for the membership
 (operator ruling 99bf36ee): a retirement has no admin path on any transport.
 Every refusal writes nothing.
 
+**Cascade.** All-or-nothing, for a flat lineage as for a hierarchical one and
+as over `DELETE /api/v1/workflows/:id`: every target is checked before anything
+is written, and one descendant the caller can read but does not administer
+refuses the whole call. A flat refusal is coded `not_claim_admin` and its
+`claim_id` is the descendant that blocks (the group that owns it, or the live
+`workflows` row sharing its id, has to agree first). A flat descendant the
+caller cannot read is neither retired nor named.
+
 **Over stdio.** Over stdio (no token) this server's own agent is checked against the target workflow: it must read
 the workflow on its own stamp (a workflow it cannot read is refused without
 being named) and, for a group workflow, write that group; then the

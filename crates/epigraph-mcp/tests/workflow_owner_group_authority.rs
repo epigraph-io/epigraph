@@ -20,6 +20,7 @@
 //!   through the audited arm;
 //! * (d) flat `deprecate_workflow` refuses a claim with no `workflow` label,
 //!   and refuses a writer (not admin) of a flat workflow claim's owner group;
+//!   its cascade is all-or-nothing;
 //! * (e) `link_hierarchical`'s `executes` adoption takes a teammate's step in
 //!   the plan's owner group, and refuses a step the caller WROTE in a group it
 //!   does not write;
@@ -1053,6 +1054,156 @@ async fn flat_deprecate_needs_a_workflow_claim_and_an_owner_group_admin_app_role
 #[sqlx::test(migrations = "../../migrations")]
 async fn flat_deprecate_needs_a_workflow_claim_and_an_owner_group_admin_superuser(pool: PgPool) {
     flat_deprecate_needs_an_admin(pool, Harness::Superuser).await;
+}
+
+/// `variant` descends from `parent` (`relationship`), as the flat cascade walks.
+async fn descends(pool: &PgPool, variant: Uuid, parent: Uuid, relationship: &str) {
+    common::insert_claim_edge(pool, variant, parent, relationship).await;
+}
+
+fn cascade(id: Uuid) -> DeprecateWorkflowParams {
+    DeprecateWorkflowParams {
+        cascade: Some(true),
+        ..deprecate(id)
+    }
+}
+
+/// The FLAT cascade is all-or-nothing, as over REST (ruling 18bc6ffd): a
+/// readable descendant the caller does not administer refuses the whole call
+/// with a coded refusal naming THAT descendant, nothing written, whether the
+/// claim or the live hierarchical row sharing its id is the other group's. A
+/// descendant the caller cannot read refuses nothing and is not named.
+async fn flat_cascade_is_all_or_nothing(pool: PgPool, harness: Harness) {
+    let server = server_on(&pool, harness).await;
+    let t = team(&pool, "wog-casc").await;
+    let av = t.adm.viewer(&pool).await;
+    let other = member(&pool, "wog-casc-other").await;
+    let second = fixture::verb_team_group(&pool, "Synthetic second team", other.agent).await;
+    fixture::verb_team_group_add(&pool, second, t.adm.agent, "writer").await;
+    let wf: &[&str] = &["workflow"];
+
+    // root <- near (the team's) <- blocker (`second`'s) <- far (the team's)
+    let root = flat_claim(&pool, t.w.agent, t.team, wf, None).await;
+    let near = flat_claim(&pool, t.w.agent, t.team, wf, None).await;
+    let blocker = flat_claim(&pool, other.agent, second, wf, None).await;
+    let far = flat_claim(&pool, t.w.agent, t.team, wf, None).await;
+    descends(&pool, near, root, "variant_of").await;
+    descends(&pool, blocker, near, "supersedes").await;
+    descends(&pool, far, blocker, "variant_of").await;
+    let lineage = [root, near, blocker, far];
+    let av2 = t.adm.viewer(&pool).await;
+    let err = tools::workflows::deprecate_workflow(&server, &av2, cascade(root), Some(&t.adm.auth))
+        .await
+        .expect_err("a descendant the caller only writes refuses the whole cascade");
+    let data = err
+        .data
+        .clone()
+        .unwrap_or_else(|| panic!("a coded refusal: {err:?}"));
+    assert_eq!(data["rule"], "not_claim_admin", "{harness:?}: {err:?}");
+    assert_eq!(
+        data["claim_id"],
+        json!(blocker.to_string()),
+        "{harness:?}: the refusal names the descendant that blocks: {err:?}"
+    );
+    assert!(err.message.contains(&blocker.to_string()), "{err:?}");
+    assert_offers_no_admin_path(&format!("{} {data}", err.message));
+    for id in lineage {
+        assert!(
+            is_current(&pool, id).await,
+            "{harness:?}: nothing was written ({id})"
+        );
+    }
+
+    // The same caller, made an admin of the second team: the whole lineage.
+    let promote = |group: Uuid| {
+        sqlx::query(
+            "UPDATE group_memberships SET role = 'admin' \
+              WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(group)
+        .bind(t.adm.agent)
+        .execute(&pool)
+    };
+    promote(second).await.expect("promote");
+    let av2 = t.adm.viewer(&pool).await;
+    let body = common::first_text(&admitted(
+        tools::workflows::deprecate_workflow(&server, &av2, cascade(root), Some(&t.adm.auth)).await,
+        "an admin of every owner group cascades",
+    ))
+    .to_string();
+    for id in lineage {
+        assert!(!is_current(&pool, id).await, "{harness:?}: deprecated");
+        assert!(body.contains(&id.to_string()), "{harness:?}: {body}");
+    }
+
+    // A descendant whose claim is the team's and whose live row is a third
+    // group's: the row's group has not agreed.
+    let third = fixture::verb_team_group(&pool, "Synthetic third team", other.agent).await;
+    fixture::verb_team_group_add(&pool, third, t.adm.agent, "writer").await;
+    let root = flat_claim(&pool, t.w.agent, t.team, wf, None).await;
+    let split = flat_claim(&pool, t.w.agent, t.team, wf, None).await;
+    descends(&pool, split, root, "variant_of").await;
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id) \
+         VALUES ($1, $2, 'a goal', 'public', $3)",
+    )
+    .bind(split)
+    .bind(format!("wog-casc-split-{split}"))
+    .bind(third)
+    .execute(&pool)
+    .await
+    .expect("the row sharing its id");
+    let av2 = t.adm.viewer(&pool).await;
+    let err = tools::workflows::deprecate_workflow(&server, &av2, cascade(root), Some(&t.adm.auth))
+        .await
+        .expect_err("a descendant's row in a group the caller only writes refuses the cascade");
+    assert_eq!(
+        err.data.as_ref().map(|d| &d["claim_id"]),
+        Some(&json!(split.to_string())),
+        "{harness:?}: {err:?}"
+    );
+    assert!(is_current(&pool, root).await && is_current(&pool, split).await);
+
+    // A descendant the caller cannot read, over an edge it can: the cascade
+    // goes on without it and says nothing of it.
+    let root = flat_claim(&pool, t.w.agent, t.team, wf, None).await;
+    let seen = flat_claim(&pool, t.w.agent, t.team, wf, None).await;
+    let (stranger, strangers) = fixture::seed_human_operator(&pool, "wog-casc-stranger").await;
+    let hidden = flat_claim(&pool, stranger, strangers, wf, None).await;
+    descends(&pool, seen, root, "variant_of").await;
+    descends(&pool, hidden, root, "variant_of").await;
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("no triggers: the edge stays public");
+    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+        .bind(hidden)
+        .execute(&mut *tx)
+        .await
+        .expect("hide the descendant");
+    tx.commit().await.expect("commit");
+    let body = common::first_text(&admitted(
+        tools::workflows::deprecate_workflow(&server, &av, cascade(root), Some(&t.adm.auth)).await,
+        "an unreadable descendant blocks nothing",
+    ))
+    .to_string();
+    assert!(!is_current(&pool, root).await && !is_current(&pool, seen).await);
+    assert!(is_current(&pool, hidden).await, "{harness:?}: untouched");
+    assert!(
+        body.contains(&seen.to_string()) && !body.contains(&hidden.to_string()),
+        "{harness:?}: the hidden descendant is not named: {body}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_flat_cascade_is_all_or_nothing_app_role(pool: PgPool) {
+    flat_cascade_is_all_or_nothing(pool, Harness::AppRole).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_flat_cascade_is_all_or_nothing_superuser(pool: PgPool) {
+    flat_cascade_is_all_or_nothing(pool, Harness::Superuser).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

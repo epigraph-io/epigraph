@@ -2084,47 +2084,9 @@ pub async fn deprecate_workflow(
         .await;
     }
 
-    // A retirement: a live ADMIN of the claim's owner group (ownership P1).
-    // Checked before any write, on this transaction.
-    flat_workflow_admin(&mut tx, viewer, caller, workflow_id).await?;
-
-    // Deprecate the target workflow (A4: also set is_current = false).
-    // `deprecate_claim_if_current` ALSO nulls both embedding columns in the
-    // same statement — required by CLAUDE.md "Embedding policy → Cleanup
-    // paths" so the deprecated workflow drops out of semantic recall and does
-    // not inflate the `stale_present` audit count — and matches only a row
-    // that is still current, so a re-run reports nothing.
-    let root_rows = ClaimRepository::deprecate_claim_if_current(
-        &mut *tx,
-        epigraph_core::ClaimId::from_uuid(workflow_id),
-    )
-    .await
-    .map_err(deprecate_write_error)?;
-    // Cascade onto the hierarchical `workflows` row (no-op when this
-    // workflow has only a flat-claim representation). Without this,
-    // `find_workflow_hierarchical` keeps returning the deprecated row.
-    // `workflows` has row security since migration 183, and since 237 its
-    // UPDATE reaches only a row whose owner group this stamp WRITES; any other
-    // row matches nothing here, without an error. It is in the transaction so
-    // the two halves of one deprecation cannot land apart: a row this caller
-    // READS that matched nothing and is not already deprecated refuses the
-    // whole call (`refuse_a_live_row_left_behind`) instead of committing the
-    // claim's half alone. A row it cannot read was never written on this
-    // stamp, before 237 either, and reads here as a flat-only id.
-    // The row's lifecycle is `retired_at` (migration 364, backlog 99f6dd92);
-    // its `truth_value` is belief and is not written.
-    let row_rows = epigraph_db::WorkflowRepository::retire_if_live(&mut *tx, workflow_id)
-        .await
-        .map_err(deprecate_write_error)?;
-    if row_rows == 0 {
-        refuse_a_live_row_left_behind(&mut tx, workflow_id, None).await?;
-    }
-    // REPORT ONLY WHAT CHANGED (U017). The id used to be listed whether or not
-    // anything was written.
-    if root_rows > 0 || row_rows > 0 {
-        deprecated_ids.push(workflow_id.to_string());
-    }
-
+    // WHAT IS RETIRED: the target and, with `cascade`, every descendant the
+    // caller can read. The whole set is collected before any write.
+    let mut targets = vec![workflow_id];
     if cascade {
         // A5: Walk both 'supersedes' and 'variant_of' edges, but only
         // deprecate workflow-labeled claims to avoid corrupting regular
@@ -2173,47 +2135,65 @@ pub async fn deprecate_workflow(
                     continue;
                 }
                 let child_id = edge.source_id;
-                // Filter to workflow-labeled claims only.
+                // Workflow-labelled claims only. A child the caller cannot
+                // read answers false here too, so it is neither retired nor
+                // named: hidden reads as missing.
                 if !is_workflow_claim(&mut tx, viewer, child_id).await? {
                     continue;
                 }
-
-                if !visited.insert(child_id) {
-                    continue;
-                }
-                // A child is retired only for an ADMIN of ITS owner group; one
-                // the caller does not administer is not written (and not
-                // reported), and the walk still descends through it.
-                if !caller_admins_claim_group(&mut tx, viewer, caller, child_id).await? {
+                if visited.insert(child_id) {
+                    targets.push(child_id);
                     queue.push(child_id);
-                    continue;
                 }
-
-                let child_rows = ClaimRepository::deprecate_claim_if_current(
-                    &mut *tx,
-                    epigraph_core::ClaimId::from_uuid(child_id),
-                )
-                .await
-                .map_err(deprecate_write_error)?;
-                // Mirror onto the hierarchical row, if any: retire it.
-                epigraph_db::WorkflowRepository::retire_if_live(&mut *tx, child_id)
-                    .await
-                    .map_err(deprecate_write_error)?;
-                // REPORT ONLY WHAT ACTUALLY FLIPPED. `deprecate_claim` returns
-                // `rows_affected`, and a cascade child can legitimately yield 0:
-                // `claims_tenancy`'s USING side filters the UPDATE's target, so a
-                // row this session may not write is silently not written rather
-                // than refused. Pushing the id regardless made the response assert
-                // a deprecation that did not happen — and unlike a `42501`, a
-                // USING-filtered miss raises nothing for the caller to notice.
-                // The traversal still descends: `is_workflow` above proved this is
-                // a workflow claim, and a child that was skipped here may still
-                // have descendants that are not.
-                if child_rows > 0 {
-                    deprecated_ids.push(child_id.to_string());
-                }
-                queue.push(child_id);
             }
+        }
+    }
+
+    // A retirement: a live ADMIN of the owner group of EVERY claim it retires
+    // (ownership P1), and of the live row sharing its id, checked over the whole
+    // set on this transaction before any write. One descendant the caller does
+    // not administer refuses the whole call and names itself, as over REST
+    // (operator ruling 18bc6ffd): a lineage is never retired in part.
+    for id in &targets {
+        flat_workflow_admin(&mut tx, viewer, caller, *id).await?;
+    }
+
+    for id in &targets {
+        // Deprecate the claim (A4: also set is_current = false).
+        // `deprecate_claim_if_current` ALSO nulls both embedding columns in the
+        // same statement — required by CLAUDE.md "Embedding policy → Cleanup
+        // paths" so the deprecated workflow drops out of semantic recall and does
+        // not inflate the `stale_present` audit count — and matches only a row
+        // that is still current, so a re-run reports nothing.
+        let claim_rows = ClaimRepository::deprecate_claim_if_current(
+            &mut *tx,
+            epigraph_core::ClaimId::from_uuid(*id),
+        )
+        .await
+        .map_err(deprecate_write_error)?;
+        // Mirror onto the hierarchical `workflows` row (no-op when this
+        // workflow has only a flat-claim representation). Without this,
+        // `find_workflow_hierarchical` keeps returning the deprecated row.
+        // `workflows` has row security since migration 183, and since 237 its
+        // UPDATE reaches only a row whose owner group this stamp WRITES; any other
+        // row matches nothing here, without an error. It is in the transaction so
+        // the two halves of one deprecation cannot land apart: a row this caller
+        // READS that matched nothing and is not already deprecated refuses the
+        // whole call (`refuse_a_live_row_left_behind`) instead of committing the
+        // claim's half alone. A row it cannot read was never written on this
+        // stamp, before 237 either, and reads here as a flat-only id.
+        // The row's lifecycle is `retired_at` (migration 364, backlog 99f6dd92);
+        // its `truth_value` is belief and is not written.
+        let row_rows = epigraph_db::WorkflowRepository::retire_if_live(&mut *tx, *id)
+            .await
+            .map_err(deprecate_write_error)?;
+        if row_rows == 0 {
+            refuse_a_live_row_left_behind(&mut tx, *id, None).await?;
+        }
+        // REPORT ONLY WHAT CHANGED (U017). The id used to be listed whether or
+        // not anything was written.
+        if claim_rows > 0 || row_rows > 0 {
+            deprecated_ids.push(id.to_string());
         }
     }
 
@@ -2231,8 +2211,8 @@ pub async fn deprecate_workflow(
 /// `tx` (false for a claim it cannot read).
 ///
 /// PR-09: a label-membership oracle over an id. Filtered rather than exempted:
-/// a claim the viewer cannot read must not be deprecated or cascaded into, and
-/// `unwrap_or(false)` already means "not a workflow, skip".
+/// a claim the viewer cannot read must not be deprecated, cascaded into or
+/// named, and `unwrap_or(false)` already means "not a workflow, skip".
 async fn is_workflow_claim(
     tx: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -2251,33 +2231,6 @@ async fn is_workflow_claim(
         .await
         .map_err(internal_error)?
         .unwrap_or(false))
-}
-
-/// Whether `caller` is a live ADMIN of claim `id`'s owner group on `tx`
-/// (`owner_group_control_conn` at `ControlVerb::Content`), and of the owner
-/// group of the live hierarchical row sharing its id when that is another
-/// group; false for a claim `viewer` cannot read.
-async fn caller_admins_claim_group(
-    tx: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    caller: crate::write_identity::WriteIdentity,
-    id: uuid::Uuid,
-) -> Result<bool, McpError> {
-    let Some((_, _, group)) = ClaimRepository::tenancy_of_conn(&mut *tx, viewer, &[id])
-        .await
-        .map_err(internal_error)?
-        .into_iter()
-        .next()
-    else {
-        return Ok(false);
-    };
-    if !admins_group(tx, caller, group).await? {
-        return Ok(false);
-    }
-    match live_row_group_other_than(tx, id, group).await? {
-        Some(row_group) => admins_group(tx, caller, row_group).await,
-        None => Ok(true),
-    }
 }
 
 /// Whether `caller` is a live ADMIN of `group` on `tx`
@@ -2326,8 +2279,8 @@ async fn live_row_group_other_than(
     Ok(live.then_some(row_group))
 }
 
-/// The flat path's authority over the workflow claim `id` (ownership P1):
-/// deprecation is a retirement, so a live ADMIN of the claim's owner group,
+/// The flat path's authority over the workflow claim `id`, the target or a
+/// cascaded descendant (ownership P1): deprecation is a retirement, so a live ADMIN of the claim's owner group,
 /// and of the owner group of the live hierarchical row sharing its id when
 /// that row is another group's (`live_row_group_other_than`). There is no
 /// other arm: a `claims:admin` token is not consulted and the refusal offers

@@ -38,6 +38,16 @@ fn deprecate_workflow_says_a_hidden_fork_under_another_name_is_left_alone() {
     }
 }
 
+/// A cascade is all-or-nothing over a flat lineage too (operator ruling
+/// 18bc6ffd), and the description says who blocks it and how it is told.
+#[test]
+fn deprecate_workflow_says_one_descendant_blocks_the_whole_cascade() {
+    let d = description();
+    let needle = "a lineage, flat or hierarchical, with a descendant you can read but do not \
+                  administer (a flat refusal names that descendant)";
+    assert!(d.contains(needle), "must say {needle:?}; got: {d}");
+}
+
 /// No retirement text offers `claims:admin` (operator ruling 99bf36ee): neither
 /// the served description nor the reference section of `deprecate_workflow` and
 /// `delete_step` names the scope, and each names the owner group's admin.
