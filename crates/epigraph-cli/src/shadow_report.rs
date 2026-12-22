@@ -37,11 +37,13 @@
 //!   refuting edge of its own. Strict serves the derivation (a profile for a
 //!   spine); progressive serves it only when the compound is ready (no
 //!   visible leaf served `Legacy`) and today's value otherwise.
-//! * A spine compound's profile Bel is a Fréchet floor, not a conjunction
-//!   (at the top of a document's claim tree a conjunction has Bel ≈ 0 by
-//!   construction and says nothing), so every compound tally (role counts and
-//!   |Δ| quantiles, vacates, the `confirmed` set, the strict-entry replay, top
-//!   movers) keeps spines (`compound_spine`) apart from conjunctions.
+//! * A spine compound is one at the top of a document's claim tree (level 0
+//!   or 1, where a conjunction has Bel ≈ 0 by construction and says nothing)
+//!   or one with more than 16 visible leaves (past the exact conjunction). Its
+//!   profile Bel is a Fréchet floor, not a conjunction, so every compound
+//!   tally (role counts and |Δ| quantiles, vacates, the `confirmed` set, the
+//!   strict-entry replay, top movers) keeps spines (`compound_spine`) apart
+//!   from conjunctions.
 //!
 //! # Where the SQL lives
 //!
@@ -1024,8 +1026,9 @@ async fn eval_atoms(
     Ok(out)
 }
 
-/// Evaluate compounds: derived from the visible leaves and met by the
-/// compound's own `not_all` valuation; progressive serves that only when no
+/// Evaluate compounds: a conjunction compound is derived from its visible
+/// leaves and met by its own `not_all` valuation; a spine is served its visible
+/// leaves' profile, without `not_all`. Progressive serves either only when no
 /// visible leaf is served `Legacy` (P2).
 async fn eval_compounds(
     conn: &mut sqlx::PgConnection,
