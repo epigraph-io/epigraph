@@ -1342,7 +1342,8 @@ pub struct ReverseReport {
     /// Factors of a restored edge deleted since the run: inserted again.
     pub factors_reinserted: u64,
     /// Factors of a restored edge deleted since the run and not inserted
-    /// again: their slot is held, or the edge couples nothing now.
+    /// again: their slot is held, their frame is deleted, or the edge couples
+    /// nothing now.
     pub factors_gone: u64,
     /// Factors of a restored edge whose row changed since the run: left.
     pub factors_changed: u64,
@@ -1477,7 +1478,8 @@ async fn reverse_locked(
     writeln!(
         out,
         "factors put back on their restored edge: {}; deleted since the run and inserted again: \
-         {}; deleted since the run, not inserted (slot held, or an endpoint no longer couples): \
+         {}; deleted since the run, not inserted (slot held, frame deleted, or an endpoint no longer \
+         couples): \
          {}; changed since the run (left alone): {}",
         r.factors_restored, r.factors_reinserted, r.factors_gone, r.factors_changed
     )?;

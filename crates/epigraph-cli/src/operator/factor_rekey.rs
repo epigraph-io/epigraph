@@ -306,7 +306,8 @@ pub(super) struct PutBack {
     /// Deleted since the run: its old row was inserted again.
     pub reinserted: u64,
     /// Deleted since the run and not inserted again: another factor holds the
-    /// slot, or the edge couples nothing now (an endpoint was retired).
+    /// slot, its frame was deleted too, or the edge couples nothing now (an
+    /// endpoint was retired).
     pub gone: u64,
     /// Another row under the same id: left alone.
     pub changed: u64,
@@ -348,6 +349,7 @@ pub(super) async fn put_back(
                           JOIN claims ls ON ls.id = l.source_id
                           JOIN claims lt ON lt.id = l.target_id
                          WHERE l.id = $2 AND {COUPLES_SQL})
+            AND (r.frame_id IS NULL OR EXISTS (SELECT 1 FROM frames fr WHERE fr.id = r.frame_id))
          ON CONFLICT DO NOTHING"
     ))
     .bind(&missing)

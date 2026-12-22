@@ -993,7 +993,8 @@ async fn a_reversal_reinserts_a_factor_deleted_with_the_retired_kept_edge(pool: 
             && rev.stdout.contains("3 recorded edge(s); 3 restored")
             && rev.stdout.contains(
                 "on their restored edge: 0; deleted since the run and inserted again: 1; deleted \
-                 since the run, not inserted (slot held, or an endpoint no longer couples): 2; \
+                 since the run, not inserted (slot held, frame deleted, or an endpoint no longer \
+                 couples): 2; \
                  changed since the run (left alone): 0"
             ),
         "{}",
@@ -1087,4 +1088,82 @@ async fn as_candidate(pool: &PgPool, edge: Uuid) {
         .await
         .expect("candidate edge");
     tx.commit().await.unwrap();
+}
+
+/// Re-check of #1422, finding C: a re-keyed factor and its frame were both
+/// deleted since the run. That factor cannot come back, but its edge does, and
+/// so does every other edge of the manifest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_survives_a_factor_whose_frame_is_gone(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "reciprocal-frame").await;
+    let mut pairs = Vec::new();
+    for name in ["framed", "healthy"] {
+        let (old, new) = aged_pair(&pool, agent, name).await;
+        let retract = edge(&pool, old, new, "corroborates").await;
+        edge(&pool, new, old, "corroborates").await;
+        pairs.push((old, new, retract));
+    }
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ('short-lived', ARRAY['a', 'b']) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE factors SET frame_id = $1 WHERE properties->>'source_edge_id' = $2::text")
+        .bind(frame)
+        .bind(pairs[0].2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let healthy = pair_factor(&pool, pairs[1].0, pairs[1].1).await;
+    let manifest = scratch("frame.jsonl");
+    let apply = run_op(
+        &pool,
+        &[
+            "retract-reciprocal-edges",
+            "--relationship",
+            "corroborates",
+            "--apply",
+            "--confirm-count",
+            "2",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    assert_eq!(apply.code, 0, "{}", apply.show());
+    for sql in [
+        "DELETE FROM factors WHERE frame_id = $1",
+        "DELETE FROM frames WHERE id = $1",
+    ] {
+        let gone = sqlx::query(sql).bind(frame).execute(&pool).await.unwrap();
+        assert_eq!(gone.rows_affected(), 1, "PREMISE: {sql}");
+    }
+
+    let rev = run_op(
+        &pool,
+        &[
+            "reverse-reciprocal-edges",
+            "--manifest",
+            p(&manifest),
+            "--apply",
+        ],
+    )
+    .await;
+    assert!(
+        rev.code == 0
+            && rev.stdout.contains("2 recorded edge(s); 2 restored")
+            && rev.stdout.contains("on their restored edge: 1;")
+            && rev.stdout.contains("inserted again: 0;")
+            && rev.stdout.contains("no longer couples): 1;"),
+        "{}",
+        rev.show()
+    );
+    for (_, _, retract) in &pairs {
+        assert!(in_force(&pool, *retract).await);
+    }
+    assert_eq!(pair_factors(&pool, pairs[0].0, pairs[0].1).await, 0);
+    assert_eq!(pair_factor(&pool, pairs[1].0, pairs[1].1).await, healthy);
 }
