@@ -516,7 +516,7 @@ pub async fn get_agent(
 }
 
 /// A viewer-stamped connection for `handler`, or the 500 every scoped read in
-/// this file (and the conflict reads) answers when
+/// this file (and the activity and conflict reads) answers when
 /// none can be had.
 #[cfg(feature = "db")]
 pub(crate) async fn scoped_read<'s>(

@@ -4086,7 +4086,28 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// [`CONN_WITHOUT_VIEWER`] are, so each entry is a visible diff naming the
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
-    // Backlog 30c84267: the conflict routes moved off the raw pool.
+    // Backlog 30c84267: the activity and conflict routes moved off the raw pool.
+    (
+        "activity.rs",
+        "create",
+        "INSERT INTO `activities` (no visibility or owner_group_id column, no row security), so \
+         there is no predicate to splice. Widened so routes/activities.rs runs it on the \
+         caller's stamped connection (backlog 30c84267).",
+    ),
+    (
+        "activity.rs",
+        "get_by_id",
+        "READ by id of `activities` (no visibility or owner_group_id column, no row security), \
+         so there is no predicate to splice. Widened so routes/activities.rs runs it on the \
+         caller's stamped connection (backlog 30c84267).",
+    ),
+    (
+        "activity.rs",
+        "complete",
+        "UPDATE by id of `activities` (no visibility or owner_group_id column, no row \
+         security), so there is no predicate to splice. Widened so routes/activities.rs runs it \
+         on the caller's stamped connection (backlog 30c84267).",
+    ),
     (
         "counterfactual.rs",
         "store",

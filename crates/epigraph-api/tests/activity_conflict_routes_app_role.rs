@@ -1,7 +1,7 @@
-//! The conflict routes run on the caller's stamped connection, on
+//! The activity and conflict routes run on the caller's stamped connection, on
 //! the APPLICATION ROLE (backlog 30c84267).
 //!
-//! `learning_events` and `counterfactual_scenarios` have no
+//! `activities`, `learning_events` and `counterfactual_scenarios` have no
 //! tenancy columns, so a row count cannot show which connection a statement
 //! used. Every test here therefore runs on a state whose `db_pool` is CLOSED: a
 //! statement still on the raw pool fails, whatever table it touches.
@@ -21,7 +21,7 @@ use axum::{Extension, Json};
 use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::{AuthContext, RequireScopeWrite, ViewerExtractor};
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::conflicts;
+use epigraph_api::routes::{activities, conflicts};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
@@ -105,6 +105,46 @@ async fn count(pool: &PgPool, sql: &str, id: Uuid) -> i64 {
         .fetch_one(pool)
         .await
         .expect("count")
+}
+
+// -- activities --
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_activity_runs_its_lifecycle_without_the_raw_pool(pool: PgPool) {
+    let state = state_without_a_raw_pool(&pool).await;
+    let (agent, _) = seed_agent_with_group(&pool, "activity-agent").await;
+
+    let (_, Json(created)) = activities::create_activity(
+        write_scope(agent),
+        viewer(&pool, agent).await,
+        State(state.clone()),
+        body(json!({"activity_type": "ingestion", "agent_id": agent, "properties": {}})),
+    )
+    .await
+    .expect("create");
+    let _ = activities::complete_activity(
+        write_scope(agent),
+        viewer(&pool, agent).await,
+        State(state.clone()),
+        Path(created.id),
+        body(json!({"properties": {"n": 1}})),
+    )
+    .await
+    .expect("complete");
+    let Json(got) =
+        activities::get_activity(viewer(&pool, agent).await, State(state), Path(created.id))
+            .await
+            .expect("get");
+    assert!(got.ended_at.is_some(), "the completion committed");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM activities WHERE id = $1 AND ended_at IS NOT NULL",
+            created.id
+        )
+        .await,
+        1
+    );
 }
 
 // -- conflicts --

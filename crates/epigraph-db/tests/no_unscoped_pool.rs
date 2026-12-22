@@ -957,7 +957,11 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// `Viewer` and run on the caller's stamped connection
 /// (`routes/conflicts.rs` 8 -> 0, key DELETED: `HIGH_WATER_FILES` falls by one
 /// with it).
-const HIGH_WATER: usize = 78;
+/// 78 -> 75 (backlog 30c84267): the three activity handlers hold a `Viewer`;
+/// the writes run on `AppState::write_as` and the read on the caller's stamped
+/// connection (`routes/activities.rs` 3 -> 0, key DELETED: `HIGH_WATER_FILES`
+/// falls by one with it).
+const HIGH_WATER: usize = 75;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1039,14 +1043,14 @@ const HIGH_WATER: usize = 78;
 /// 28 -> 26 when `routes/edges.rs` and `routes/versioning.rs` reached zero
 /// (backlog 95c3f4fc).
 /// 26 -> 25 when `routes/conflicts.rs` reached zero (backlog 30c84267).
-const HIGH_WATER_FILES: usize = 25;
+/// 25 -> 24 when `routes/activities.rs` reached zero (backlog 30c84267).
+const HIGH_WATER_FILES: usize = 24;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
 /// 293 sites across 44 files as of this commit. Lower an entry when a shard
 /// converts sites; delete the key when it reaches zero.
 const UNCONVERTED: &[(&str, usize)] = &[
-    ("routes/activities.rs", 3),
     ("routes/admin.rs", 4),
     ("routes/agent_keys.rs", 1),
     // 9 -> 5 (backlog 34864fb5, migration 405): `list_agents`' label and

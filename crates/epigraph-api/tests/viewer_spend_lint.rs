@@ -144,6 +144,23 @@ use std::path::Path;
 /// Do not add an entry to make the build pass. Read the call; if it reads
 /// something the caller may not read, give it the viewer.
 const REVIEWED: &[(&str, &str, &[&str])] = &[
+    // untenanted: `activities`, each on the caller's stamped connection (backlog
+    // 30c84267).
+    (
+        "activities.rs",
+        "complete_activity",
+        &["ActivityRepository::complete"],
+    ),
+    (
+        "activities.rs",
+        "create_activity",
+        &["ActivityRepository::create"],
+    ),
+    (
+        "activities.rs",
+        "get_activity",
+        &["ActivityRepository::get_by_id"],
+    ),
     // stamped: the caller's own pending acts.
     (
         "admin_acts.rs",
