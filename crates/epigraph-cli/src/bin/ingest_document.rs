@@ -147,7 +147,7 @@ async fn run(
     // that this bin's whole ingest deliberately runs on the maintenance pool
     // because under FORCE it is the pool that filters, not the viewer. That role
     // holds BYPASSRLS, so `epigraph_bypass()` is true, the tier-A `WITH CHECK`
-    // admits the embedding UPDATE, and there is no tenancy context to stamp. The
+    // admits the embedding UPDATE, and a stamp would change nothing for it. The
     // declaration is required rather than defaulted so that a future bin built on
     // an ORDINARY pool cannot acquire an unstamped embedding writer by omission —
     // it would get `StorePath::Undeclared` and a loud refusal instead.
@@ -157,8 +157,11 @@ async fn run(
     // Declared on the SERVER too, for the same reason: `do_ingest_document` now
     // runs its walk in one transaction stamped from the ingesting agent, and a
     // server with neither a `ScopedPool` nor this declaration refuses rather
-    // than write on an unstamped connection. On `MaintenancePool` there is
-    // nothing to stamp, and the declaration selects a plain transaction.
+    // than write on an unstamped connection. The declaration selects a
+    // transaction on `MaintenancePool` itself, stamped with this signer as its
+    // principal: that widens and narrows no row, and lets owner-group control
+    // decide whether the document's `labels` merge onto a claim it converges
+    // onto (`epigraph_service::ingest_walk::stamp_privileged_ingest`).
     let server = EpiGraphMcpFull::new(pool, signer, embedder, false).on_a_privileged_pool(
         "epigraph-cli ingest_document runs entirely on MaintenancePool, whose role bypasses RLS",
     );

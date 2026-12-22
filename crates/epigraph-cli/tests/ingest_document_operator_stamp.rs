@@ -1,0 +1,478 @@
+//! The operator `ingest-document` CLI's write transaction carries its acting
+//! agent (the signer) as the session principal, so the owner-group control
+//! rule decides whether the document's caller `labels` merge onto a claim the
+//! ingest converges onto (backlog b5061e27; ownership P1, 2e2c3ec3: teams own,
+//! writers get credit).
+//!
+//! Before, the transaction carried no principal: the control read answered no
+//! one and the caller's labels were withheld on every converged claim,
+//! whatever the operator controls.
+//!
+//! Driven as the real binary, on both logins a maintenance DSN takes: the
+//! `#[sqlx::test]` superuser, and a NOSUPERUSER member of
+//! `epigraph_maintenance` (the documented production shape). Both bypass row
+//! security, so nothing but the control rule stands between a caller's label
+//! and the row, and an answer that read the login would merge everywhere.
+//!
+//! Pinned:
+//! * the signer writes the claim's group: the labels merge, whoever wrote it;
+//! * the signer writes nothing, its human operator writes the group: they
+//!   merge (a label write reaches the operator's teams, migration 392);
+//! * the signer WROTE the claim but no longer writes its group: withheld and
+//!   counted in the answer, while the rest of the ingest still lands on that
+//!   claim (its `doi:` label, the paper's `asserts` edge, the paragraph's
+//!   `decomposes_to` edge above it, its BBA);
+//! * the signer cannot be resolved to a viewer: no stamp, withheld, counted,
+//!   and said on stderr;
+//! * the stamp narrows nothing: a signer that writes NO group still ingests
+//!   into its own personal group, and one that reaches a team only through its
+//!   human still ingests into that team;
+//! * the recorded writer of the ingest's edges is the signer's home group, and
+//!   its claims are credited to the signer.
+
+mod viewer_fixture;
+
+use std::process::Command;
+
+use epigraph_crypto::{AgentSigner, ContentHasher};
+use sqlx::PgPool;
+use uuid::Uuid;
+use viewer_fixture as fixture;
+
+const BIN: &str = env!("CARGO_BIN_EXE_ingest-document");
+const ATOM: &str = "An existing team claim, restated verbatim as an atom.";
+const DOI: &str = "10.9999/operator-stamp";
+const CALLER_LABELS: [&str; 2] = ["resolved", "stage:operator"];
+
+/// The login the CLI's maintenance DSN names.
+#[derive(Clone, Copy, Debug)]
+enum Login {
+    Superuser,
+    MaintenanceMember,
+}
+
+struct Run {
+    json: serde_json::Value,
+    stderr: String,
+}
+
+/// The CLI's signer, registered before the run; its key is `[0x51; 32]`.
+struct Signer {
+    agent: Uuid,
+    home: Uuid,
+    key_hex: String,
+}
+
+async fn signer(pool: &PgPool) -> Signer {
+    let key = [0x51; 32];
+    let pk = AgentSigner::from_bytes(&key).expect("signer").public_key();
+    let agent: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, agent_type) \
+         VALUES ($1, 'operator-stamp', 'software_agent') RETURNING id",
+    )
+    .bind(pk.as_slice())
+    .fetch_one(pool)
+    .await
+    .expect("register the signer");
+    let mut conn = pool.acquire().await.expect("acquire");
+    let home = epigraph_db::AgentRepository::ensure_personal_group(&mut conn, agent)
+        .await
+        .expect("the signer's personal group");
+    Signer {
+        agent,
+        home,
+        key_hex: hex::encode(key),
+    }
+}
+
+async fn team(pool: &PgPool) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, 'stamp team', 'did:epigraph:test-team:' || $1::text, \
+                 decode(repeat('ab', 32), 'hex'), 'team')",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("seed team");
+    id
+}
+
+async fn member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+/// A public claim owned by `group`, holding the atom's content.
+async fn team_claim(pool: &PgPool, author: Uuid, group: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, labels) \
+         VALUES ($1, $2, 0.5, $3, true, 'public', $4, ARRAY['backlog']) RETURNING id",
+    )
+    .bind(ATOM)
+    .bind(ContentHasher::hash(ATOM.as_bytes()).as_slice())
+    .bind(author)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("seed the team's claim")
+}
+
+async fn operated_by_human(pool: &PgPool, agent: Uuid) -> Uuid {
+    let (human, _) = fixture::seed_human_operator(pool, "operator-stamp-human").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let link = epigraph_db::AgentRepository::link_operator(&mut conn, agent, human)
+        .await
+        .expect("operator link");
+    assert!(link.link_live, "PREMISE: the operator link is live");
+    human
+}
+
+/// Run the binary over a paper whose one atom is [`ATOM`], carrying
+/// [`CALLER_LABELS`]; it must succeed.
+async fn ingest(pool: &PgPool, login: Login, signer: &Signer, extra: &[&str]) -> Run {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    fixture::papers_default_to_an_open_licence(pool).await;
+    let url = fixture::database_url_for(pool).await;
+    let role = format!("stamp_maint_{}", Uuid::new_v4().simple());
+    let dsn = match login {
+        Login::Superuser => url.clone(),
+        Login::MaintenanceMember => {
+            sqlx::query(&format!(
+                "CREATE ROLE {role} LOGIN PASSWORD 'probe-only' NOSUPERUSER \
+                 IN ROLE epigraph_maintenance"
+            ))
+            .execute(pool)
+            .await
+            .expect("create the maintenance login");
+            let (scheme, rest) = url.split_once("://").expect("scheme");
+            let (_, host) = rest.split_once('@').expect("credentials");
+            format!("{scheme}://{role}:probe-only@{host}")
+        }
+    };
+    let doc = serde_json::json!({
+        "source": {"title": "Operator stamp paper", "doi": DOI, "source_type": "Paper",
+                   "authors": []},
+        "thesis": "The operator's own control decides.",
+        "thesis_derivation": "TopDown",
+        "sections": [{"title": "One", "paragraphs": [{
+            "text": "A paragraph restating the team's claim.",
+            "atoms": [ATOM],
+            "generality": [3], "confidence": 0.8
+        }]}],
+        "relationships": [],
+        "labels": CALLER_LABELS
+    });
+    let file = std::env::temp_dir().join(format!("operator-stamp-{}.json", Uuid::new_v4()));
+    std::fs::write(&file, doc.to_string()).expect("write the extraction");
+    let out = Command::new(BIN)
+        .arg("--file")
+        .arg(&file)
+        .args(extra)
+        .env("EPIGRAPH_INGEST_AGENT_KEY", &signer.key_hex)
+        .env("DATABASE_URL", &dsn)
+        .env("MAINTENANCE_DATABASE_URL", &dsn)
+        .env("RUST_LOG", "warn")
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .expect("spawn ingest-document");
+    let _ = std::fs::remove_file(&file);
+    // The role is cluster-global: dropped BEFORE any assertion.
+    if matches!(login, Login::MaintenanceMember) {
+        sqlx::query(&format!("DROP ROLE {role}"))
+            .execute(pool)
+            .await
+            .expect("drop the maintenance login");
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{login:?}: the ingest must succeed\n--- stdout\n{stdout}\n--- stderr\n{stderr}"
+    );
+    Run {
+        json: serde_json::from_str(&stdout).expect("stdout is the ingest's JSON"),
+        stderr,
+    }
+}
+
+async fn labels_of(pool: &PgPool, claim: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT COALESCE(labels, ARRAY[]::text[]) FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("read labels")
+}
+
+/// The document converged onto `claim`: no second row holds the atom.
+async fn assert_converged(pool: &PgPool, claim: Uuid) {
+    let rows: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM claims WHERE content = $1")
+        .bind(ATOM)
+        .fetch_all(pool)
+        .await
+        .expect("rows with the atom's content");
+    assert_eq!(rows, vec![claim], "PREMISE: the atom converges");
+}
+
+async fn assert_merged(pool: &PgPool, login: Login, claim: Uuid, run: &Run) {
+    assert_converged(pool, claim).await;
+    let labels = labels_of(pool, claim).await;
+    for want in CALLER_LABELS {
+        assert!(
+            labels.iter().any(|l| l == want),
+            "{login:?}: {want:?} must merge onto a claim the operator controls: {labels:?}\n{}",
+            run.stderr
+        );
+    }
+    assert_eq!(
+        run.json["converged_claims_caller_labels_withheld"], 0,
+        "{login:?}: nothing was withheld: {}",
+        run.json
+    );
+}
+
+/// The caller's labels stayed off `claim` and the answer says so; the
+/// document's own `doi:` label landed, so the converged branch ran.
+async fn assert_withheld(pool: &PgPool, login: Login, claim: Uuid, run: &Run) {
+    assert_converged(pool, claim).await;
+    let labels = labels_of(pool, claim).await;
+    for refused in CALLER_LABELS {
+        assert!(
+            !labels.iter().any(|l| l == refused),
+            "{login:?}: {refused:?} reached a claim the operator does not control: {labels:?}"
+        );
+    }
+    assert!(
+        labels.contains(&format!("doi:{DOI}")),
+        "{login:?}: the document's doi: label lands: {labels:?}"
+    );
+    assert_eq!(
+        run.json["converged_claims_caller_labels_withheld"], 1,
+        "{login:?}: the withheld labels must be reported: {}",
+        run.json
+    );
+}
+
+/// `(relationship, source_type, writer_group_id)` of every edge ending on
+/// `claim`.
+async fn edges_onto(pool: &PgPool, claim: Uuid) -> Vec<(String, String, Option<Uuid>)> {
+    sqlx::query_as(
+        "SELECT relationship::text, source_type::text, writer_group_id FROM edges \
+          WHERE target_id = $1 AND target_type = 'claim' ORDER BY 1, 2",
+    )
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("edges onto the claim")
+}
+
+/// The signer writes the team; a colleague wrote the claim.
+async fn labels_merge_onto_a_claim_the_signer_controls(pool: PgPool, login: Login) {
+    let s = signer(&pool).await;
+    let (colleague, _) = fixture::seed_agent_with_group(&pool, "stamp-colleague").await;
+    let team = team(&pool).await;
+    member(&pool, team, s.agent, "writer").await;
+    let claim = team_claim(&pool, colleague, team).await;
+
+    let run = ingest(&pool, login, &s, &["--visibility", "public"]).await;
+    assert_merged(&pool, login, claim, &run).await;
+
+    // The audit half: every edge the walk wrote onto the claim records the
+    // signer's home group as its writer, and the claim keeps its author.
+    let edges = edges_onto(&pool, claim).await;
+    assert!(
+        edges.iter().any(|(r, _, _)| r == "asserts"),
+        "{login:?}: {edges:?}"
+    );
+    for (relationship, source, writer) in &edges {
+        assert_eq!(
+            *writer,
+            Some(s.home),
+            "{login:?}: {source} -{relationship}-> claim records the operator as writer: {edges:?}"
+        );
+    }
+    let author: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("author");
+    assert_eq!(author, colleague, "{login:?}: the claim keeps its author");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn labels_merge_onto_a_claim_the_signer_controls_as_a_superuser(pool: PgPool) {
+    labels_merge_onto_a_claim_the_signer_controls(pool, Login::Superuser).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn labels_merge_onto_a_claim_the_signer_controls_as_a_maintenance_member(pool: PgPool) {
+    labels_merge_onto_a_claim_the_signer_controls(pool, Login::MaintenanceMember).await;
+}
+
+/// The signer holds no row in the team; its live human operator writes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn labels_merge_onto_a_claim_the_signers_human_controls(pool: PgPool) {
+    let login = Login::MaintenanceMember;
+    let s = signer(&pool).await;
+    let human = operated_by_human(&pool, s.agent).await;
+    let team = team(&pool).await;
+    member(&pool, team, human, "writer").await;
+    assert!(
+        !fixture::has_unrevoked_row(&pool, team, s.agent).await,
+        "PREMISE: the signer holds no team row"
+    );
+    let claim = team_claim(&pool, human, team).await;
+
+    let run = ingest(&pool, login, &s, &["--visibility", "public"]).await;
+    assert_merged(&pool, login, claim, &run).await;
+}
+
+/// The signer WROTE the claim and only reads its group now. The login could
+/// write any row, so only the control rule withholds the labels, and the rest
+/// of the ingest must be as wide as it was.
+async fn labels_are_withheld_from_a_claim_the_signer_does_not_control(pool: PgPool, login: Login) {
+    let s = signer(&pool).await;
+    let team = team(&pool).await;
+    member(&pool, team, s.agent, "reader").await;
+    let claim = team_claim(&pool, s.agent, team).await;
+
+    let run = ingest(&pool, login, &s, &["--visibility", "public"]).await;
+    assert_withheld(&pool, login, claim, &run).await;
+
+    assert_eq!(run.json["converged_claims_unlabelled"], 0, "{}", run.json);
+    assert_eq!(
+        run.json["refused_root_attach"]
+            .as_array()
+            .map_or(0, Vec::len),
+        0,
+        "{login:?}: a privileged walk attaches above any root: {}",
+        run.json
+    );
+    assert_eq!(run.json["claims_missing_bba"], 0, "{login:?}: {}", run.json);
+    let edges = edges_onto(&pool, claim).await;
+    for (want, source) in [("asserts", "paper"), ("decomposes_to", "claim")] {
+        assert!(
+            edges.iter().any(|(r, st, _)| r == want && st == source),
+            "{login:?}: the {source} -{want}-> edge still lands on the claim: {edges:?}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn labels_are_withheld_from_a_claim_the_signer_does_not_control_as_a_superuser(pool: PgPool) {
+    labels_are_withheld_from_a_claim_the_signer_does_not_control(pool, Login::Superuser).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn labels_are_withheld_from_a_claim_the_signer_does_not_control_as_a_maintenance_member(
+    pool: PgPool,
+) {
+    labels_are_withheld_from_a_claim_the_signer_does_not_control(pool, Login::MaintenanceMember)
+        .await;
+}
+
+/// The signer writes the team, but its viewer cannot be resolved (the
+/// operator-readable-teams read fails; the control read does not use it). The
+/// ingest runs unstamped, as before: labels withheld, counted, and the reason
+/// on stderr. Red if this arm stamped the agent with groups read some other way,
+/// or refused the ingest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unresolved_principal_withholds_the_labels_and_says_so(pool: PgPool) {
+    let login = Login::MaintenanceMember;
+    let s = signer(&pool).await;
+    let team = team(&pool).await;
+    member(&pool, team, s.agent, "writer").await;
+    let claim = team_claim(&pool, s.agent, team).await;
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION public.epigraph_readable_teams(p_agent uuid) \
+         RETURNS TABLE (group_id uuid, via text) LANGUAGE plpgsql STABLE SECURITY DEFINER \
+         SET search_path = pg_catalog, pg_temp AS $$ \
+         BEGIN RAISE EXCEPTION 'injected: the principal cannot be resolved'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("inject the resolution fault");
+
+    let run = ingest(&pool, login, &s, &["--visibility", "public"]).await;
+    assert_withheld(&pool, login, claim, &run).await;
+    assert!(
+        run.stderr.contains("carries NO principal"),
+        "the unstamped run is disclosed on stderr:\n{}",
+        run.stderr
+    );
+    let edges = edges_onto(&pool, claim).await;
+    assert!(!edges.is_empty(), "the ingest still landed");
+    assert!(
+        edges.iter().all(|(_, _, writer)| writer.is_none()),
+        "no writer is invented for an unresolved principal: {edges:?}"
+    );
+}
+
+/// A signer whose only membership is `reader` of its own personal group
+/// writes NO group, so a row check would refuse every row of this ingest. The
+/// privileged ingest writes them, credited to the signer, as it did unstamped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_signer_that_writes_no_group_still_ingests(pool: PgPool) {
+    let s = signer(&pool).await;
+    sqlx::query("UPDATE group_memberships SET role = 'reader' WHERE agent_id = $1")
+        .bind(s.agent)
+        .execute(&pool)
+        .await
+        .expect("demote the signer in its own group");
+
+    let run = ingest(
+        &pool,
+        Login::MaintenanceMember,
+        &s,
+        &["--visibility", "private"],
+    )
+    .await;
+    let rows: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT agent_id, owner_group_id FROM claims ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("claims");
+    assert_eq!(rows.len(), 4, "thesis, section, paragraph, atom: {rows:?}");
+    assert!(
+        rows.iter().all(|r| *r == (s.agent, s.home)),
+        "credited to the signer, owned by its home group: {rows:?}"
+    );
+    assert_eq!(run.json["claims_missing_bba"], 0, "{}", run.json);
+}
+
+/// `--group-id` names a team the signer holds no membership of; its human
+/// writes it, which is what admits the ingest. The stamp must not take that
+/// away, and the claims are the team's, credited to the signer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_into_a_team_only_the_signers_human_writes_still_lands(pool: PgPool) {
+    let s = signer(&pool).await;
+    let human = operated_by_human(&pool, s.agent).await;
+    let team = team(&pool).await;
+    member(&pool, team, human, "writer").await;
+
+    let team_arg = team.to_string();
+    let extra = ["--visibility", "team", "--group-id", team_arg.as_str()];
+    let run = ingest(&pool, Login::MaintenanceMember, &s, &extra).await;
+    let rows: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT agent_id, owner_group_id FROM claims ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("claims");
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(
+        rows.iter().all(|r| *r == (s.agent, team)),
+        "credited to the signer, owned by the team: {rows:?}"
+    );
+    assert_eq!(run.json["claims_missing_bba"], 0, "{}", run.json);
+}

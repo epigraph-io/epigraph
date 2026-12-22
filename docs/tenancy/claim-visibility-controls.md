@@ -130,6 +130,13 @@ Added to:
   not public). As above, that covers the claims, not the paper's own record. The CLI prints
   where the claims landed on stderr: the visibility, the owner group and, when the default fell
   back to private, D-V1's note.
+  Its transaction runs on the maintenance login, stamped with the acting agent and the groups that
+  agent writes. The stamp grants and refuses no row. It decides two things: whether the document's
+  `labels` merge onto a claim it converges onto (that claim's owner group, as for `update_labels`;
+  withheld ones are counted in `converged_claims_caller_labels_withheld`), and the edges' recorded
+  writer, so an edge between two public claims belongs to the agent's home group, not the world
+  (docs/tenancy.md, "Edges between public claims are their writer's (120)"). An agent whose groups
+  cannot be read is not stamped: labels are withheld and stderr says so.
   `do_ingest_document` / `do_ingest_document_spine`, the core the tools and the CLI share, take the
   choice as a required argument and have no defaulted wrapper. A test harness that needs a public
   paper passes `VisibilityChoice::Public` explicitly.
