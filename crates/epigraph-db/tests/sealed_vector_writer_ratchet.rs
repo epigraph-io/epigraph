@@ -1,5 +1,5 @@
 //! Every statement under `crates/*/src` that writes a non-NULL vector into
-//! `embedding` / `embedding_3072` must (a) carry the not-sealed predicate in
+//! `embedding` / `embedding_3072`, or a row into `claim_embeddings`, must (a) carry the not-sealed predicate in
 //! the statement and (b) lock the row in an EARLIER statement of the same
 //! function, inside the same transaction as the write (backlog f9807254).
 //!
@@ -55,7 +55,8 @@
 //!
 //! Only writes into `claims` or `evidence` count (the tables 212 guards): the
 //! nearest `UPDATE <t>` / `INSERT INTO <t>` above the assignment names the
-//! target, and a spliced `{table}` (reembed) or no visible target at all counts
+//! target (a write into `claim_embeddings`, whose guard is 420's, is found by its table
+//! name instead), and a spliced `{table}` (reembed) or no visible target at all counts
 //! conservatively. `entities.embedding` (never sealed) is therefore out.
 //!
 //! The enclosing function is the nearest preceding `fn` declaration; it ends
@@ -165,6 +166,20 @@ fn writes_vector(line: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `line` inserts into or updates the per-space store (migration 420),
+/// whose column is `vector`, so [`writes_vector`] does not see it.
+fn writes_space_vector(line: &str) -> bool {
+    !is_comment(line)
+        && ["INSERT INTO ", "UPDATE "].iter().any(|kw| {
+            line.match_indices(kw).any(|(at, _)| {
+                let rest = &line[at + kw.len()..];
+                let rest = rest.strip_prefix("public.").unwrap_or(rest);
+                rest.strip_prefix("claim_embeddings")
+                    .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+            })
+        })
 }
 
 /// A Rust assignment statement (`embedding = other.field;`), not SQL text: it
@@ -295,7 +310,7 @@ fn scan_source(label: &str, text: &str) -> Vec<Writer> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        if !writes_vector(line) {
+        if !writes_vector(line) && !writes_space_vector(line) {
             continue;
         }
         let start = (0..=i).rev().find(|&j| fn_name(lines[j]).is_some());
@@ -305,7 +320,7 @@ fn scan_source(label: &str, text: &str) -> Vec<Writer> {
         let start = start.unwrap_or(0);
         let table = target_table(&lines, start, i);
         let key = match table.as_deref() {
-            Some("claims") => Some("claim_encryption"),
+            Some("claims" | "claim_embeddings") => Some("claim_encryption"),
             Some("evidence") => Some("evidence_encryption"),
             // Spliced (`{table}`) or not visible: count it, key either way.
             Some(t) if t.starts_with('{') => None,
@@ -384,6 +399,7 @@ fn every_vector_writer_filters_sealed_rows_and_locks_the_row_first() {
         "epigraph-db/src/repos/claim.rs::store_embedding",
         "epigraph-db/src/repos/claim.rs::store_embedding_if_unsealed",
         "epigraph-db/src/repos/claim.rs::store_embedding_if_unsealed_and_missing",
+        "epigraph-db/src/repos/claim_embedding.rs::store_if_missing",
         "epigraph-db/src/repos/evidence.rs::store_embedding_as",
         "epigraph-cli/src/reembed.rs::update_embedding_3072",
     ] {
@@ -503,6 +519,22 @@ async fn evidence_upsert(pool: &PgPool) {
                  ON CONFLICT (id) DO UPDATE SET \
                      embedding = EXCLUDED.embedding");
 }
+async fn space_store_bare(pool: &PgPool) {
+    sqlx::query("INSERT INTO claim_embeddings (claim_id, space_id, vector) VALUES ($1, $2, $3::vector)");
+}
+async fn space_store_guarded(pool: &PgPool) {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .fetch_optional(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO claim_embeddings (claim_id, space_id, vector) SELECT $1, $2, $3::vector \
+                 WHERE NOT EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = $1)")
+        .execute(&mut *tx)
+        .await?;
+}
+async fn space_store_delete(pool: &PgPool) {
+    sqlx::query("DELETE FROM claim_embeddings WHERE claim_id = $1");
+}
 async fn entity_upsert(pool: &PgPool) {
     sqlx::query("INSERT INTO entities (canonical_name, embedding) VALUES ($1, $2::vector) \
                  ON CONFLICT DO UPDATE SET \
@@ -526,9 +558,12 @@ async fn not_writers(pool: &PgPool) {
     };
     assert_eq!(
         found.len(),
-        11,
-        "exactly the eleven claims/evidence writer fns are vector writes: {found:#?}"
+        13,
+        "exactly the thirteen claims/evidence/claim_embeddings writer fns are vector writes: \
+         {found:#?}"
     );
+    assert!(!get("space_store_bare").has_predicate && !get("space_store_bare").locks_first);
+    assert!(get("space_store_guarded").has_predicate && get("space_store_guarded").locks_first);
     assert!(!get("bare").has_predicate && !get("bare").locks_first);
     assert!(get("predicate_only").has_predicate && !get("predicate_only").locks_first);
     assert!(
