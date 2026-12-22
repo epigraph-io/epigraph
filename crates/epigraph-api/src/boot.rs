@@ -20,10 +20,12 @@
 //! (`ScopedPool::probe_session_gucs`).
 
 use std::fmt;
+use std::sync::Arc;
 
 use epigraph_db::PgPool;
 
 use crate::migrate::PgvectorVersionError;
+use crate::routes::search::SearchCursorKey;
 use crate::security::rate_limit::RateLimitSettings;
 use crate::serving::{RequestPoolSettings, ServeSettings};
 use crate::state::{ApiConfig, AppState};
@@ -137,6 +139,13 @@ impl BootRefusal {
 /// (each variable is read once, by the gate).
 #[non_exhaustive]
 pub struct EnvPosture {
+    /// The token-signing config, built from the keys the JWT gate admitted
+    /// ([`AppState::with_jwt_config`] installs it).
+    pub jwt_config: Arc<crate::oauth::JwtConfig>,
+    /// The search key cursors' MAC key, derived from `EPIGRAPH_JWT_SECRET`,
+    /// or random when that is unset
+    /// ([`AppState::with_search_cursor_key`] installs it).
+    pub search_cursor_key: SearchCursorKey,
     /// The rate-limit and trusted-proxy settings.
     pub rate_limit: RateLimitSettings,
     /// The bind address, request timeout, shutdown grace and body limit.
@@ -162,6 +171,9 @@ pub struct EnvPosture {
 impl fmt::Debug for EnvPosture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnvPosture")
+            // The algorithm only: the config holds the signing key.
+            .field("jwt_config", &self.jwt_config.signing_algorithm())
+            .field("search_cursor_key", &self.search_cursor_key)
             .field("rate_limit", &self.rate_limit)
             .field("serve", &self.serve)
             .field("request_pool", &self.request_pool)
@@ -214,12 +226,18 @@ pub fn check_env_gates_from(
 
     let allow_insecure =
         crate::state::allow_insecure_secret(get("EPIGRAPH_ALLOW_INSECURE_SECRET").as_deref());
+    let signing_key = get(epigraph_auth::JWT_SIGNING_KEY_VAR);
+    let jwt_secret = get("EPIGRAPH_JWT_SECRET");
     epigraph_auth::check_kernel_jwt_keys(
-        get(epigraph_auth::JWT_SIGNING_KEY_VAR).as_deref(),
-        get("EPIGRAPH_JWT_SECRET").as_deref(),
+        signing_key.as_deref(),
+        jwt_secret.as_deref(),
         allow_insecure,
     )
     .map_err(BootRefusal::JwtKeys)?;
+    let jwt_config =
+        crate::oauth::JwtConfig::from_kernel_env(signing_key.as_deref(), jwt_secret.as_deref())
+            .map_err(BootRefusal::JwtKeys)?;
+    let search_cursor_key = SearchCursorKey::from_jwt_secret(jwt_secret.as_deref());
 
     let rate_limit = RateLimitSettings::from_lookup(&get).map_err(BootRefusal::RateLimit)?;
     let serve = ServeSettings::from_lookup(&get).map_err(BootRefusal::Serving)?;
@@ -252,6 +270,8 @@ pub fn check_env_gates_from(
     }
 
     Ok(EnvPosture {
+        jwt_config: Arc::new(jwt_config),
+        search_cursor_key,
         rate_limit,
         serve,
         request_pool,
@@ -562,6 +582,54 @@ mod env_gate_tests {
             .expect("passkeys configured");
         assert!(config.allows_software_attestation());
         assert!(posture.passkeys.is_some());
+    }
+
+    /// The posture carries the config built from the keys the gate checked: a
+    /// signing key signs EdDSA with the secret as the accept window, a secret
+    /// alone signs HS256, and neither (opted out) is the dev secret.
+    #[test]
+    fn the_posture_carries_the_jwt_config_of_the_checked_keys() {
+        use jsonwebtoken::Algorithm;
+        const SEED: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+        const SECRET: &str = "a-real-production-secret-of-48-bytes-0123456789ab";
+        let token_of = |cfg: &crate::oauth::JwtConfig| {
+            cfg.issue_access_token(
+                uuid::Uuid::new_v4(),
+                vec!["claims:read".to_string()],
+                "agent",
+                None,
+                Some(uuid::Uuid::new_v4()),
+                chrono::Duration::minutes(5),
+                epigraph_auth::AccessTokenBinding::NONE,
+            )
+            .expect("mints")
+            .0
+        };
+        let by_secret = token_of(&crate::oauth::JwtConfig::from_secret(SECRET.as_bytes()));
+        let by_dev = token_of(&crate::oauth::JwtConfig::from_secret(
+            epigraph_auth::DEV_JWT_SECRET,
+        ));
+
+        let both = gates(&[
+            ("EPIGRAPH_JWT_SIGNING_KEY", SEED),
+            ("EPIGRAPH_JWT_SECRET", SECRET),
+        ])
+        .expect("passes");
+        assert_eq!(both.jwt_config.signing_algorithm(), Some(Algorithm::EdDSA));
+        assert!(both.jwt_config.validate_token(&by_secret).is_ok());
+        let shown = format!("{both:?}");
+        assert!(!shown.contains(SEED) && !shown.contains(SECRET), "{shown}");
+
+        let secret_only = gates(&[("EPIGRAPH_JWT_SECRET", SECRET)]).expect("passes");
+        assert_eq!(
+            secret_only.jwt_config.signing_algorithm(),
+            Some(Algorithm::HS256)
+        );
+        assert!(secret_only.jwt_config.validate_token(&by_secret).is_ok());
+        assert!(secret_only.jwt_config.validate_token(&by_dev).is_err());
+
+        let opted_out = gates(&[INSECURE]).expect("passes");
+        assert!(opted_out.jwt_config.validate_token(&by_dev).is_ok());
     }
 
     #[test]
