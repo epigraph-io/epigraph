@@ -263,7 +263,9 @@ created), never another agent that shares the name. When this document, in the
 same scope, already credits a name-derived author of the same name under
 another key, that author is reused instead of a second node being created
 (`reused_document_author`). The "same name" ignores case, accents,
-apostrophes, hyphens and periods. An agent that signs in with an OAuth client
+apostrophes, hyphens and periods, and a node counts only while its name is the
+one its key was derived from: a node registered or renamed under another name,
+or keyed on an ORCID, is not reused. An agent that signs in with an OAuth client
 is never reused this way, and neither is one of several same-named authors
 unless it sits at the entry's position. A copy of the document in another
 scope keeps its own authors. And when THIS ingester

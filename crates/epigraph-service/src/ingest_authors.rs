@@ -277,7 +277,9 @@ async fn paper_name_node(
 /// Only an in-force edge the document walk itself wrote by name counts
 /// (ingest-written marker, neither explicit nor pending): an explicit
 /// attachment is the word of the ingester that made it (module doc), and an
-/// unmarked edge says nothing trustworthy. `elsewhere` names agents another
+/// unmarked edge says nothing trustworthy. And only a node whose name is the
+/// one its key derives from, so neither a chosen nor a changed
+/// `display_name` makes a node somebody's author here. `elsewhere` names agents another
 /// entry of this call already is; they are never a second entry's author.
 async fn document_name_authors(
     conn: &mut sqlx::PgConnection,

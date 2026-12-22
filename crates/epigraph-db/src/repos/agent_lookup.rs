@@ -1222,9 +1222,13 @@ impl AgentLookupRepository {
     /// For the document ingest's name path, which passes the author nodes the
     /// document ALREADY credits by name (backlog def105f5). Left out: role
     /// nodes, system identities, an agent the stamped session may not name
-    /// (migration 309), and an agent some OAuth client signs in as. The last
-    /// can rename itself, so its present name says nothing about which author
-    /// of the document it is; an ingest author node cannot.
+    /// (migration 309), and an agent some OAuth client signs in as.
+    ///
+    /// A `display_name` can be chosen at registration and changed later; a
+    /// key cannot. So a node matches only while its name is the one its own
+    /// key derives from (`public_key`, or a group node's `scoped_name_key`):
+    /// a node registered or renamed under another name matches nothing. A
+    /// node under any other key (an ORCID's, say) is not matched either.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails.
@@ -1243,7 +1247,9 @@ impl AgentLookupRepository {
                  SELECT u.ord, {fold_q} AS f \
                    FROM unnest($1::text[]) WITH ORDINALITY AS u(name, ord) \
              ), c AS MATERIALIZED ( \
-                 SELECT a.id, a.public_key, {fold_name} AS f \
+                 SELECT a.id, a.public_key, a.display_name, \
+                        COALESCE(a.scoped_name_key, a.public_key) AS name_key, \
+                        {fold_name} AS f \
                    FROM agents a \
                   WHERE a.id = ANY($2::uuid[]) AND a.agent_type <> 'role' \
                     AND (a.scope_group_id IS NULL OR a.scope_group_id = $3::uuid) \
@@ -1251,18 +1257,23 @@ impl AgentLookupRepository {
                     AND NOT EXISTS (SELECT 1 FROM oauth_clients o WHERE o.agent_id = a.id) \
                     AND public.epigraph_human_named_to_viewer(a.id) \
              ) \
-             SELECT q.ord, c.id, c.public_key FROM q JOIN c ON c.f = q.f \
+             SELECT q.ord, c.id, c.public_key, c.name_key, c.display_name \
+               FROM q JOIN c ON c.f = q.f \
               WHERE q.f <> '' ORDER BY q.ord, c.id",
             fold_q = fold_sql("u.name"),
             fold_name = fold_sql("a.display_name"),
         );
-        let rows: Vec<(i64, Uuid, Vec<u8>)> = sqlx::query_as(&sql)
+        type Row = (i64, Uuid, Vec<u8>, Vec<u8>, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as(&sql)
             .bind(names)
             .bind(among)
             .bind(scope)
             .fetch_all(&mut *conn)
             .await?;
-        for (ord, id, public_key) in rows {
+        for (ord, id, public_key, name_key, display_name) in rows {
+            if !derived_key_evidence(&name_key, display_name.as_deref(), None).0 {
+                continue;
+            }
             let reserved = <[u8; 32]>::try_from(public_key.as_slice())
                 .is_ok_and(|k| crate::is_reserved_author_key(&k));
             if let (Some(slot), false) = (

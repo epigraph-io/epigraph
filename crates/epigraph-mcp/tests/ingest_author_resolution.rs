@@ -3207,3 +3207,207 @@ async fn an_agent_id_on_a_respelled_entry_replaces_the_reused_author(pool: PgPoo
     }
     assert_eq!(name_key_node(&pool, RESPELLED).await, None);
 }
+
+/// Rename `node` on an `epigraph_app` transaction stamped as `by`; the rows
+/// row security let it change.
+async fn rename_as(pool: &PgPool, by: Uuid, node: Uuid, name: &str) -> u64 {
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let viewer = epigraph_db::visibility::Viewer::resolve(pool, by)
+        .await
+        .expect("viewer");
+    let mut tx = scoped.begin_as(&viewer).await.expect("stamped tx");
+    let n = sqlx::query("UPDATE agents SET display_name = $2 WHERE id = $1")
+        .bind(node)
+        .bind(name)
+        .execute(&mut *tx)
+        .await
+        .expect("rename")
+        .rows_affected();
+    tx.commit().await.expect("commit");
+    n
+}
+
+/// The reuse follows a node's KEY, not the name it currently shows: a node
+/// the document credits that was registered with another name than its key's
+/// is not a later ingester's author of the shown name. That author is its own
+/// key's node, as if the document had credited nobody of the name.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_node_registered_under_a_name_its_key_does_not_derive_is_never_reused(pool: PgPool) {
+    let first = app_role_server(&pool).await;
+    let second = app_role_server(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+
+    // Registered (as `POST /api/v1/agents` does, on the application role)
+    // under one name's key and shown under another name.
+    let key = epigraph_crypto::did_key::did_key_for_author(None, "Pell Harrowgate").1;
+    let app = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let (registered, created) = epigraph_db::AgentRepository::create_or_get_declaring(
+        &app,
+        &epigraph_core::Agent::new(key, Some(SPELLED.to_string())),
+        false,
+    )
+    .await
+    .expect("register");
+    assert!(created, "CALIBRATION");
+    let registered = Uuid::from(registered.id);
+    let d = "10.9999/author-reuse-registered-name";
+    core_ingest(
+        &first,
+        &public,
+        doc(d, json!([{"name": "Pell Harrowgate"}])),
+    )
+    .await;
+    assert_eq!(
+        authored_in_force(&pool, registered, d).await,
+        1,
+        "CALIBRATION: the document credits the registered node"
+    );
+    let json = core_ingest(&second, &public, doc(d, json!([{"name": SPELLED}]))).await;
+    assert_ne!(
+        json["authors"][0]["agent_id"],
+        registered.to_string(),
+        "{json}"
+    );
+    assert_eq!(json["authors"][0]["action"], "created_name_key", "{json}");
+}
+
+/// Likewise a node renamed after its authorship of the document was written.
+/// Row security admits the rename to the node's own principal only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_node_renamed_after_its_authorship_is_never_reused_for_the_new_name(pool: PgPool) {
+    let first = app_role_server(&pool).await;
+    let second = app_role_server(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "author-reuse-stranger").await;
+    let d = "10.9999/author-reuse-renamed";
+    core_ingest(&first, &public, doc(d, json!([{"name": "Corin Vashti"}]))).await;
+    let node = name_key_node(&pool, "Corin Vashti")
+        .await
+        .expect("the node");
+    assert_eq!(rename_as(&pool, stranger, node, RESPELLED).await, 0);
+    assert_eq!(rename_as(&pool, node, node, RESPELLED).await, 1);
+    let json = core_ingest(&second, &public, doc(d, json!([{"name": SPELLED}]))).await;
+    assert_ne!(json["authors"][0]["agent_id"], node.to_string(), "{json}");
+    assert_eq!(json["authors"][0]["action"], "created_name_key", "{json}");
+}
+
+/// Only an edge the document walk wrote makes a node reusable. An
+/// application session cannot write the walk's marker on an authorship of
+/// its own, nor on or over an existing one, and an unmarked authorship of
+/// the paper is not reused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_authorship_the_walk_did_not_write_is_never_reused(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "author-reuse-writer").await;
+    let d = "10.9999/author-reuse-unmarked";
+    core_ingest(&server, &public, doc(d, json!([{"name": "First Listed"}]))).await;
+    let paper: Uuid = sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1")
+        .bind(d)
+        .fetch_one(&pool)
+        .await
+        .expect("paper");
+    // A node of the name, from another document.
+    core_ingest(
+        &server,
+        &public,
+        doc(
+            "10.9999/author-reuse-unmarked-2",
+            json!([{"name": RESPELLED}]),
+        ),
+    )
+    .await;
+    let node = name_key_node(&pool, RESPELLED).await.expect("the node");
+
+    let url = fixture::database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let viewer = epigraph_db::visibility::Viewer::resolve(&pool, stranger)
+        .await
+        .expect("viewer");
+    let insert = |props: Value| {
+        let (scoped, viewer) = (&scoped, &viewer);
+        async move {
+            let mut tx = scoped.begin_as(viewer).await.expect("stamped tx");
+            sqlx::query(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, properties) \
+                 VALUES ($1, 'agent', $2, 'paper', 'authored', $3)",
+            )
+            .bind(node)
+            .bind(paper)
+            .bind(props)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
+        }
+    };
+    let marker = json!({"tool": "ingest_document", "by": stranger.to_string()});
+    let refused = insert(json!({"position": 0, "ingest_written": marker}))
+        .await
+        .expect_err("the marker is the walk's own");
+    assert!(refused.to_string().contains("IWE01"), "{refused}");
+    insert(json!({"position": 0}))
+        .await
+        .expect("CALIBRATION: an unmarked row is writable");
+    let mut tx = scoped.begin_as(&viewer).await.expect("stamped tx");
+    let marked = sqlx::query(
+        "UPDATE edges SET properties = properties || jsonb_build_object('ingest_written', $2) \
+          WHERE target_id = $1 AND relationship = 'authored'",
+    )
+    .bind(paper)
+    .bind(&marker)
+    .execute(&mut *tx)
+    .await;
+    assert!(
+        marked.as_ref().map_or(true, |r| r.rows_affected() == 0),
+        "the marker was written over an authorship: {marked:?}"
+    );
+    drop(tx);
+
+    let json = core_ingest(&server, &public, doc(d, json!([{"name": SPELLED}]))).await;
+    assert_ne!(json["authors"][0]["agent_id"], node.to_string(), "{json}");
+    assert_eq!(json["authors"][0]["action"], "created_name_key", "{json}");
+}
+
+/// When the entry's own node exists from another document, the author THIS
+/// document already credits under the same name still wins (backlog
+/// def105f5: one author per document, not two), and the report names the
+/// entry's own node among the `candidates`, so the ingester sees the choice.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_documents_author_wins_over_the_entrys_own_node_and_the_report_names_both(
+    pool: PgPool,
+) {
+    let first = app_role_server(&pool).await;
+    let second = app_role_server(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    core_ingest(
+        &second,
+        &public,
+        doc("10.9999/author-reuse-own-1", json!([{"name": SPELLED}])),
+    )
+    .await;
+    let own = name_key_node(&pool, SPELLED).await.expect("own node");
+    let d = "10.9999/author-reuse-own-2";
+    core_ingest(&first, &public, doc(d, json!([{"name": RESPELLED}]))).await;
+    let credited = name_key_node(&pool, RESPELLED).await.expect("its node");
+
+    let json = core_ingest(&second, &public, doc(d, json!([{"name": SPELLED}]))).await;
+    let report = &json["authors"][0];
+    assert_eq!(report["agent_id"], credited.to_string(), "{json}");
+    assert_eq!(report["action"], "reused_document_author", "{json}");
+    assert_eq!(report["status"], "ambiguous", "{json}");
+    assert!(
+        report["candidates"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x["agent_id"] == own.to_string())),
+        "{json}"
+    );
+    assert_eq!(authored_edges(&pool, own, d).await, 0, "{json}");
+}
