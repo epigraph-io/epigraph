@@ -13,6 +13,9 @@ Reports, per file and line, and exits 1 on any finding:
      one of the allowed names (`/home/user/`).
      Also D1: the same path as an agent session directory spells it, one
      component with dashes for slashes (`/-home-<name>-...`, `/-Users-<name>-...`).
+     Known limits: a Windows path (`C:\\Users\\<name>`) and a dashed name that ends
+     the word are missed; a URL or route with a `/home/<x>/` or `/Users/<x>/`
+     segment is reported although it is no home directory.
   D2 a citation of an assistant's private memory file: the words "user-memory"
      or "auto-memory", or a memory-note filename (`feedback_<x>.md`,
      `project_<x>.md`, `reference_<x>.md`, `user_<x>.md`). The note is on one
