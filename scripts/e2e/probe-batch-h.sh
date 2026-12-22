@@ -128,6 +128,9 @@ export OPENAI_API_KEY="${OPENAI_API_KEY:-}"
 q() { PGPASSWORD="$E2E_SU_PW" psql -h "$E2E_SU_HOST" -p "$E2E_SU_PORT" -U "$E2E_SU_USER" -d "$E2E_DB" -X -tA -c "$1"; }
 want() { case " $ARMS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
+# shellcheck source=probe-lib.sh
+. "$E2E/probe-lib.sh"
+
 echo "### binary: $BIN"
 echo "### arms: $ARMS"
 # Serialized for the same reason as every other script here: TRUNCATE + count.
@@ -303,7 +306,7 @@ if want edges; then
 
   echo
   echo "=== patch_edge / delete_edge on an OWN-GROUP edge and a FOREIGN-GROUP edge (seeded by SU) ==="
-  echo "    expect A: own edge patched=1 then in_force=0; foreign edge ERR (not found) and untouched"
+  echo "    expect A: own edge patched=1; foreign edge ERR (not found) and untouched; delete_edge needs claims:admin, which this bearer lacks, so both stay in_force=1"
   E_OWN=$(q "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties) VALUES ('$C_OWN_PRIV1','claim','$C_OWN_PRIV2','claim','bh_probe','{}'::jsonb) RETURNING id" | head -1)
   E_FOR=$(q "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties) VALUES ('$C_FOR_PRIV1','claim','$C_FOR_PRIV2','claim','bh_probe','{}'::jsonb) RETURNING id" | head -1)
   echo "   seeded: own=$E_OWN ($(q "SELECT owner_group_id||'/'||visibility FROM edges WHERE id='$E_OWN'")) foreign=$E_FOR ($(q "SELECT owner_group_id||'/'||visibility FROM edges WHERE id='$E_FOR'"))"
@@ -614,6 +617,8 @@ if want op_http; then
   echo "=== op_http: the operator's bearer on its linked agent's claims (expect A and B: OK, written) ==="
   OP=$(new_agent operator); OPG=$(personal_group "$OP")
   LA=$(new_agent linked)
+  # Migration 122: an operator is a registered human, or the link is refused.
+  e2e_register_human "$OP" >/dev/null || { echo "FAIL: the operator was not registered"; exit 1; }
   q "SELECT public.epigraph_link_operator('$LA', '$OP')" >/dev/null
   echo "### operator=$OP ($OPG) linked=$LA link=$(q "SELECT count(*) FROM operator_links WHERE agent_id='$LA' AND operator_id='$OP'")"
   L1=$(seed "Batch H-b operated claim one $LABEL" public "$OPG" "$LA" "ARRAY['backlog']::text[]")
@@ -629,6 +634,8 @@ if want op_http; then
   R=$(tool resolve_backlog_item "{\"original_id\":\"$L3\",\"resolution_content\":\"retired by the operator over HTTP\"}")
   RES=$(field "$R" resolution_claim_id)
   echo "   resolve_backlog_item: $(verdict "$R") | labelled=$(q "SELECT count(*) FROM claims WHERE id='$L3' AND 'resolved'=ANY(labels)") resolution_author=$(q "SELECT CASE agent_id WHEN '$OP' THEN 'OPERATOR' WHEN '$SA' THEN 'SERVER' ELSE agent_id::text END FROM claims WHERE id='${RES:-00000000-0000-0000-0000-000000000000}'")"
+  e2e_check "the operator is linked, and its three writes on the agent's claims landed" "1 1 1 1 $OP" \
+    "$(q "SELECT count(*) FROM operator_links WHERE agent_id='$LA' AND operator_id='$OP'") $(q "SELECT count(*) FROM claims WHERE id='$L1' AND properties ? 'bhb_op'") $(q "SELECT count(*) FROM claims WHERE id='$L2' AND 'resolved'=ANY(labels)") $(q "SELECT count(*) FROM claims WHERE id='$L3' AND 'resolved'=ANY(labels)") $(q "SELECT agent_id FROM claims WHERE id='${RES:-00000000-0000-0000-0000-000000000000}'")"
   stop_server
   BEARER="$E2E_WRITER_BEARER"
 fi
@@ -674,14 +681,21 @@ if want review_http; then
   echo "### victim=$V attacker=$ATK teammate=$TM wfadmin=$WA (client $WAC) team=$TG"
 
   as_bearer "$(q "SELECT gen_random_uuid()")" "$V" claims:read,claims:write
-  R=$(tool ingest_workflow "{\"extraction\":$(wf_json "$WF" 0 "victim gen0 $LABEL" "victim step one $LABEL")}")
+  # Declared PUBLIC: a new workflow is private by default, and a private one
+  # answers the attacker and the admin alike with "not found", which would
+  # measure reading it and not the authority to change it.
+  VG=$(personal_group "$V")
+  R=$(tool ingest_workflow "{\"extraction\":$(wf_json "$WF" 0 "victim gen0 $LABEL" "victim step one $LABEL"),\"tenancy\":{\"visibility\":\"public\",\"owner_group_id\":\"$VG\"}}")
   echo "   H3 victim ingest gen0: $(verdict "$R") | rows=$(wf_rows "$WF")"
+  e2e_check "H3: the victim's workflow is public and its own" "0:VICTIM public" "$(wf_rows "$WF") $(q "SELECT visibility FROM workflows WHERE canonical_name='$WF'")"
 
+  STEPS0=$(wf_steps "$WF")
   as_bearer "$(q "SELECT gen_random_uuid()")" "$ATK" claims:read,claims:write
   R=$(tool ingest_workflow "{\"extraction\":$(wf_json "$WF" 1 "attacker gen1 $LABEL" "attacker step $LABEL")}")
   echo "   H3 attacker ingest gen1, no parent (expect ERR): $(verdict "$R") | rows=$(wf_rows "$WF")"
   R=$(tool add_step "{\"canonical_name\":\"$WF\",\"step_text\":\"attacker add_step $LABEL\"}")
   echo "   H3 attacker add_step (expect ERR): $(verdict "$R") | steps=$(wf_steps "$WF")"
+  e2e_check "H3: the attacker added no generation and no step" "0:VICTIM $STEPS0" "$(wf_rows "$WF") $(wf_steps "$WF")"
 
   as_bearer "$(q "SELECT gen_random_uuid()")" "$V" claims:read,claims:write
   R=$(tool add_step "{\"canonical_name\":\"$WF\",\"step_text\":\"victim add_step $LABEL\"}")
@@ -691,9 +705,12 @@ if want review_http; then
   BEFORE=$(wf_steps "$WF")
   R=$(tool add_step "{\"canonical_name\":\"$WF\",\"step_text\":\"grantless admin step $LABEL\"}")
   echo "   H3 admin, NO client grant (expect ERR ADM02): $(verdict "$R") | steps $BEFORE->$(wf_steps "$WF") audits=$(wf_audits "$WA")"
+  e2e_check "H3: an admin token without a client grant wrote nothing" "$BEFORE 0" "$(wf_steps "$WF") $(wf_audits "$WA")"
+  e2e_check_like "H3: and was refused for that reason" 'ADM02' "$(printf '%s' "$R" | jq -r '.error.message // empty')"
   as_bearer "$WAC" "$WA" claims:read,claims:write,claims:admin
   R=$(tool add_step "{\"canonical_name\":\"$WF\",\"step_text\":\"granted admin step $LABEL\"}")
   echo "   H3 admin, live client grant (expect OK + 1 audit): $(verdict "$R") | steps=$(wf_steps "$WF") audits=$(wf_audits "$WA")"
+  e2e_check "H3: a granted admin added one step, audited once" "OK $((BEFORE + 1)) 1" "$(verdict "$R") $(wf_steps "$WF") $(wf_audits "$WA")"
 
   VC=$(seed "Review victim team claim $LABEL" public "$TG" "$V" "ARRAY['backlog']::text[]")
   as_bearer "$(q "SELECT gen_random_uuid()")" "$TM" claims:read,claims:write
@@ -762,8 +779,13 @@ fi
 # ── cascade: supersede an OWN supporter of an own target O and a FOREIGN public
 # target T whose edge BBA (public, foreign group) is seeded by the SU DSN. The
 # review measured, first H-b tip, config A: T's edge BBA deleted (1 -> 0) while
-# its belief stayed 0.7 (stale). Expect A: T keeps its BBA (1 -> 1) and belief,
-# named in belief_cascade.errors; O repaired. B: both repaired, as before.
+# its belief stayed 0.7 (stale). Under operator decision D9 a request server
+# holds no administrative connection, so the act commits, the whole cascade is
+# DEFERRED to the maintenance replay with an event to replay from, and neither
+# target's BBA or belief moves here. (The replay itself is not this probe's.)
+# Edge BBAs are keyed on mass_functions.slot_kind / slot_id since migration 267.
+edge_bbas() { q "SELECT count(*) FROM mass_functions WHERE slot_kind='edge' AND slot_id='$1' AND retracted_at IS NULL"; }
+belief_of() { q "SELECT COALESCE(round(belief::numeric,2)::text,'NULL') FROM claims WHERE id='$1'"; }
 if want cascade; then
   echo
   echo "=== cascade: a supersede whose downstream includes a claim the caller cannot write ==="
@@ -777,17 +799,24 @@ if want cascade; then
   R=$(tool link_epistemic "{\"source_claim_id\":\"$S\",\"target_claim_id\":\"$O\",\"relationship\":\"supports\"}")
   EO=$(q "SELECT id FROM edges WHERE source_id='$S' AND target_id='$O' AND relationship='supports'")
   ET=$(q "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties) VALUES ('$S','claim','$T','claim','supports','{}'::jsonb) RETURNING id" | head -1)
-  q "INSERT INTO perspectives (id, name, description, owner_agent_id, properties, perspective_type, frame_ids, extraction_method, confidence_calibration, owner_group_id, visibility) SELECT '$ET', name||' T', description, owner_agent_id, properties, perspective_type, frame_ids, extraction_method, confidence_calibration, '$FG', 'public' FROM perspectives WHERE id='$EO'" >/dev/null
-  q "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses, perspective_id, owner_group_id, visibility, combination_method, source_strength, evidence_type, locality_tag)
-     SELECT '$T', frame_id, source_agent_id, masses, '$ET', '$FG', 'public', combination_method, source_strength, evidence_type, locality_tag FROM mass_functions WHERE perspective_id='$EO' LIMIT 1" >/dev/null
-  q "INSERT INTO claim_frames (claim_id, frame_id) SELECT '$T', frame_id FROM mass_functions WHERE perspective_id='$EO' LIMIT 1 ON CONFLICT DO NOTHING" >/dev/null 2>&1
-  echo "   before: O edge BBAs=$(q "SELECT count(*) FROM mass_functions WHERE perspective_id='$EO'") O belief=$(q "SELECT COALESCE(round(belief::numeric,2)::text,'NULL') FROM claims WHERE id='$O'") | T edge BBAs=$(q "SELECT count(*) FROM mass_functions WHERE perspective_id='$ET'") T belief=$(q "SELECT belief FROM claims WHERE id='$T'")"
+  q "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses, slot_kind, slot_id, owner_group_id, visibility, combination_method, source_strength, evidence_type, locality_tag)
+     SELECT '$T', frame_id, source_agent_id, masses, 'edge', '$ET', '$FG', 'public', combination_method, source_strength, evidence_type, locality_tag FROM mass_functions WHERE slot_kind='edge' AND slot_id='$EO' LIMIT 1" >/dev/null
+  q "INSERT INTO claim_frames (claim_id, frame_id) SELECT '$T', frame_id FROM mass_functions WHERE slot_kind='edge' AND slot_id='$EO' LIMIT 1 ON CONFLICT DO NOTHING" >/dev/null
+  O_BELIEF="$(belief_of "$O")"
+  echo "   before: O edge BBAs=$(edge_bbas "$EO") O belief=$O_BELIEF | T edge BBAs=$(edge_bbas "$ET") T belief=$(belief_of "$T")"
+  # The precondition every later line depends on: with 0 here nothing is measured.
+  e2e_check "both targets hold one edge BBA before the supersede" "1 1" "$(edge_bbas "$EO") $(edge_bbas "$ET")"
   R=$(tool supersede_claim "{\"claim_id\":\"$S\",\"content\":\"cascade replacement for S $LABEL\",\"truth_value\":0.5,\"reason\":\"probe\"}")
-  echo "   supersede: $(verdict "$R") | errors=$(printf '%s' "$R" | jq -c '.result.content[0].text | fromjson | .belief_cascade.errors | map(.[0:90])' 2>/dev/null) invalidated=$(field "$R" belief_cascade.invalidated_bbas)"
-  echo "   after:  S current=$(q "SELECT is_current FROM claims WHERE id='$S'") O edge BBAs=$(q "SELECT count(*) FROM mass_functions WHERE perspective_id='$EO'") O belief=$(q "SELECT COALESCE(round(belief::numeric,2)::text,'NULL') FROM claims WHERE id='$O'") | T edge BBAs=$(q "SELECT count(*) FROM mass_functions WHERE perspective_id='$ET'") T belief=$(q "SELECT COALESCE(belief::text,'NULL') FROM claims WHERE id='$T'")"
+  echo "   supersede: $(verdict "$R") | cascade=$(field "$R" cascade.status)"
+  echo "   after:  S current=$(q "SELECT is_current FROM claims WHERE id='$S'") O edge BBAs=$(edge_bbas "$EO") O belief=$(belief_of "$O") | T edge BBAs=$(edge_bbas "$ET") T belief=$(belief_of "$T")"
+  e2e_check "S is retired and the cascade is deferred with an event to replay" "f deferred 1" \
+    "$(q "SELECT is_current FROM claims WHERE id='$S'") $(field "$R" cascade.status) $(q "SELECT count(*) FROM security_events WHERE id::text='$(field "$R" cascade.audit_event_id)'")"
+  e2e_check "neither target's BBA or belief moved" "1 $O_BELIEF 1 0.70" "$(edge_bbas "$EO") $(belief_of "$O") $(edge_bbas "$ET") $(belief_of "$T")"
   stop_server
 fi
 
 echo
 echo "=== totals ==="
 q "SELECT 'claims='||(SELECT count(*) FROM claims)||' edges='||(SELECT count(*) FROM edges)||' mass_functions='||(SELECT count(*) FROM mass_functions)||' events='||(SELECT count(*) FROM events)"
+
+e2e_finish

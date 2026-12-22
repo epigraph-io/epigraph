@@ -205,7 +205,16 @@ anything added in 0.8.1–0.8.6 without confirming prod's patch version.
   giving them tenancy columns now would grant coverage that migrations
   070/074/077 do not extend to — worse than a stated exemption. Each carries
   real claim-derived plaintext: `experiments.protocol` /
-  `protocol_source`, `counterfactual_scenarios.scenario_a` / `scenario_b`,
+  `protocol_source` (closed by migration 426, backlog 75d6dd3c: each
+  experiment carries its hypothesis claim's tenancy, and each
+  `experiment_results` row its experiment's, under FORCEd row security; its
+  exemption row is gone. OPEN residuals: no trigger re-meets an edge between
+  an experiment or result and a non-claim endpoint (`result_of`, `analyzes`)
+  when the hypothesis is later re-tenanted (`regroup-claims` re-meets them
+  itself; a restriction, publicize or share does not), and
+  `experiment_entities` is
+  unclassified, an instance-wide registry with no derivable owner, pending a
+  ruling with `entities`), `counterfactual_scenarios.scenario_a` / `scenario_b`,
   `learning_events.lesson` / `resolution`, `match_candidates.verifier_rationale`
   (whose `(claim_a, claim_b)` pair is itself a near-duplicate oracle over the
   private corpus), and `behavioral_executions.goal_text` / `goal_embedding`
@@ -220,7 +229,8 @@ anything added in 0.8.1–0.8.6 without confirming prod's patch version.
   This is exactly the failure class the plan's §12 summary names — *"a derived
   table nobody listed keeps the plaintext public after privatization"*. The
   registry CATCHES it; it does not CLOSE it. All twelve `tenancy_exempt` rows
-  (eleven since migration 240 covered `behavioral_executions`)
+  (eleven since migration 240 covered `behavioral_executions`, ten since
+  migration 426 covered `experiments`)
   carry `reviewed_by = 'PENDING'`, which is honest — nothing in PR-05 could
   cause a review — but it means the registry's "named reviewer" property is
   currently unmet for every row. `tenancy_coverage.rs::

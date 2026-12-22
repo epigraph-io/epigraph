@@ -233,6 +233,13 @@ const REDACTED: &[(&[&str], &str)] = &[
     ),
     (&["EVP01"], "the evidence passage licence guard"),
     (
+        &["EXP03", "EXP04"],
+        "426's experiments / experiment_results row guard (42501): a row re-pointed to \
+         another parent, or a visibility change outside a privileged writer; no API or MCP \
+         writer updates either column (EXP01/EXP02 are the migration's own preflight DO \
+         blocks, not functions)",
+    ),
+    (
         &["FA01", "FA02", "FA03", "FA04", "FA05", "FA06", "FA07", "FA08", "FA09"],
         "the foreign aggregate, belief cache, claim frame and dedup BBA-move guards \
          (FA06 is a DETAIL), and the belief cache's open-world mass range check (FA09, \
