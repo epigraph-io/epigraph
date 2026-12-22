@@ -39,8 +39,9 @@ use epigraph_api::routes::crud::{
     assign_unthemed, reassign_claim, AssignUnthemedRequest, ReassignClaimRequest,
 };
 use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_core::{AgentId, Claim, TenancyDecl, TruthValue};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_db::{ClaimRepository, ScopedPool, SessionGucMode};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -190,11 +191,20 @@ async fn reassign(
 }
 
 async fn assign(pool: &PgPool, state: &AppState, who: Uuid) -> Result<Value, ApiError> {
+    assign_in_batches(pool, state, who, None).await
+}
+
+async fn assign_in_batches(
+    pool: &PgPool,
+    state: &AppState,
+    who: Uuid,
+    batch_size: Option<i64>,
+) -> Result<Value, ApiError> {
     assign_unthemed(
         viewer(pool, who).await,
         State(state.clone()),
         Some(Extension(auth(who))),
-        Json(AssignUnthemedRequest { batch_size: None }),
+        Json(AssignUnthemedRequest { batch_size }),
     )
     .await
     .map(|Json(v)| v)
@@ -348,7 +358,7 @@ async fn a_role_gap_agents_batch_assignment_is_refused_rol01(pool: PgPool) {
 }
 
 /// A writer's own claims, public and group-private, are assigned on a clean
-/// migrate, and each batch is COMMITTED. Verified to fail before: the
+/// migrate, and the write is committed. Verified to fail before: the
 /// unstamped batch was refused `42501` on the caller's own public claim.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_writers_own_unthemed_claims_are_assigned(pool: PgPool) {
@@ -365,6 +375,38 @@ async fn a_writers_own_unthemed_claims_are_assigned(pool: PgPool) {
     for claim in [public, private] {
         assert_eq!(theme_of(&pool, claim).await, Some(near));
     }
+}
+
+/// Each batch commits by itself: a batch the database refuses leaves the
+/// batches before it assigned, as the 403's text promises. Mutation caught:
+/// one transaction for the whole loop, which rolls the first batch back while
+/// the answer still says it stays assigned.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_batch_keeps_the_batches_before_it(pool: PgPool) {
+    let (w, g) = fixture::seed_agent_with_group(&pool, "own16-writer").await;
+    let (author, ag) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    // The batch reads with a LIMIT and no ORDER BY. The caller's claim is
+    // written in full before the foreign one exists, so the scan meets it
+    // first; the count asserted below fails loudly if that ever changes.
+    let own = public_claim(&pool, w, g, "own16 own first batch").await;
+    let foreign = public_claim(&pool, author, ag, "own16 foreign second batch").await;
+    let near = theme(&pool, "own16 near", 3).await;
+
+    let e = assign_in_batches(&pool, &app_state(&pool).await, w, Some(1))
+        .await
+        .expect_err("the batch holding the foreign claim is refused");
+    let (status, body) = rendered(e).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body.contains("1 claims were assigned by earlier batches"),
+        "PREMISE: the caller's claim was its own, earlier batch: {body}"
+    );
+    assert_eq!(
+        theme_of(&pool, own).await,
+        Some(near),
+        "the earlier batch is committed, as the answer says"
+    );
+    assert_eq!(theme_of(&pool, foreign).await, None, "the refused batch");
 }
 
 // ────────────────────── DELETE /api/v1/conventions/:id ──────────────────────
@@ -452,8 +494,11 @@ async fn a_non_writers_forget_leaves_a_public_conventions_truth(pool: PgPool) {
 
 /// KNOWN REMAINING, pinned so a change is visible: `share_skill` still inserts
 /// its copy on the unstamped pool, as the system agent, into that agent's
-/// group. On the application role the database refuses it and no claim is
-/// written, so this path is broken there but cannot rewrite anyone's claim.
+/// group. On the application role the database refuses the claim INSERT
+/// (`42501`) and no claim is written, so this path is broken there but cannot
+/// rewrite anyone's claim. The refused call is not free of writes: the system
+/// agent and its personal group, minted by earlier autocommitted statements,
+/// stay behind.
 /// (`writer_owned_edges_http.rs` is the control: the same call succeeds where
 /// the raw pool is privileged.)
 /// Which principal authors a shared copy, and which group owns it, is not
@@ -469,10 +514,11 @@ async fn share_skill_is_refused_on_the_application_role(pool: PgPool) {
             .expect("count")
     };
     let before = claims().await;
+    let state = app_state(&pool).await;
     let e = share_skill(
         RequireScopeWrite(auth(w)),
         viewer(&pool, w).await,
-        State(app_state(&pool).await),
+        State(state.clone()),
         Json(ShareSkillRequest {
             workflow_id: workflow,
         }),
@@ -485,4 +531,32 @@ async fn share_skill_is_refused_on_the_application_role(pool: PgPool) {
     let (status, body) = rendered(e).await;
     assert_eq!(status, 500, "the database's refusal, not a gate's: {body}");
     assert_eq!(claims().await, before, "no claim is written");
+
+    // The cause. The handler got past the agent lookup and the group mint...
+    let key = [0u8; 32];
+    let (system, group): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT a.id, g.id FROM agents a \
+           JOIN groups g ON g.did_key = 'did:epigraph:personal:' || a.id::text \
+          WHERE a.public_key = $1",
+    )
+    .bind(key.as_slice())
+    .fetch_one(&pool)
+    .await
+    .expect("the refused call left the system agent and its personal group");
+    // ...and its next statement, the same claim INSERT, is what row security
+    // refuses.
+    let copy = Claim::new(
+        "own16 shared workflow".to_string(),
+        AgentId::from_uuid(system),
+        key,
+        TruthValue::clamped(0.8),
+    );
+    let refused = ClaimRepository::create(&state.db_pool, &copy, TenancyDecl::public(group))
+        .await
+        .expect_err("an unstamped claim INSERT is refused on the application role");
+    assert!(
+        epigraph_api::errors::db_is_insufficient_privilege(&refused)
+            && format!("{refused:?}").contains("table \\\"claims\\\""),
+        "row security on claims, not something earlier: {refused:?}"
+    );
 }
