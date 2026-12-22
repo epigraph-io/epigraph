@@ -9,8 +9,12 @@
 //!   page that shows exactly what will be sent. Nothing is written. The
 //!   checked write is kept here ([`PendingWrites`]) under a random token.
 //! - `POST step=confirm` takes that entry (once, and only for the session,
-//!   claim and action it was made for) and sends it as stored: the browser
+//!   claim and action it was made for), reads the claim again and applies the
+//!   preview's checks to it, then sends the entry as stored: the browser
 //!   cannot change what was confirmed. `step=edit` goes back to the form.
+//!
+//! Taking the entry uses it up, whatever follows: a refused confirmation is
+//! started again from the form, so one preview can never send twice.
 //!
 //! Every POST checks, in order: same Origin, a real session (not the dev
 //! bearer), a live write grant, the grant's CSRF token. Ownership is the
@@ -29,6 +33,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, MethodRouter};
 use axum::Router;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::auth::session::random_token;
@@ -107,6 +112,8 @@ const NOT_PENDING: &str = "This confirmation has expired or was already used. If
      Confirm before, check the claim first: the change may already be made.";
 const UNKNOWN: &str = "EpiGraph did not answer, so we cannot tell whether the change was made. \
      Check the claim before you try again.";
+const CONTENT_CHANGED: &str = "The claim's text has changed since you reviewed this. Nothing \
+     was sent. Start again from the current text.";
 const NOT_OWNER: &str = "Only people who can write for the group that owns this claim can \
      do this.";
 
@@ -145,7 +152,13 @@ const MAX_PENDING: usize = 200;
 struct Pending {
     session: SessionId,
     claim: Uuid,
+    /// [`content_hash`] of the claim as the preview showed it.
+    previewed: [u8; 32],
     write: ClaimWrite,
+}
+
+fn content_hash(claim: &ClaimResponse) -> [u8; 32] {
+    Sha256::digest(claim.content.as_bytes()).into()
 }
 
 /// Checked writes that have been previewed but not confirmed, by token.
@@ -177,14 +190,14 @@ impl PendingWrites {
         session: &SessionId,
         claim: Uuid,
         action: ClaimAction,
-    ) -> Option<ClaimWrite> {
+    ) -> Option<Pending> {
         let key = token.to_string();
         let held = self.0.get(&key)?;
         if held.session != *session || held.claim != claim || held.write.action() != action {
             return None;
         }
         // `take`, not the clone above: two confirms race for one entry.
-        self.0.take(&key).map(|p| p.write)
+        self.0.take(&key)
     }
 }
 
@@ -468,7 +481,7 @@ struct Refused {
 enum Outcome {
     Done { new_claim_url: Option<String> },
     Refused(Refused),
-    Notice(&'static str),
+    Notice(String),
 }
 
 #[derive(Template)]
@@ -558,18 +571,33 @@ fn form_page(
     Ok(unframeable(render(&page)?, status))
 }
 
-/// The claim, read with the READ token: what this person can see.
+/// The claim, read with the READ token: what this person can see. Refused
+/// unless the action can be taken on it as it stands now, so the form, the
+/// preview and the confirmation apply the same checks.
 async fn read_claim(
     state: &AppState,
     user: &SignedIn,
     id: Uuid,
     action: ClaimAction,
 ) -> Result<ClaimResponse, AppError> {
-    let claim = user
-        .api(state)
-        .claim(id)
+    let api = user.api(state);
+    // Only the history says whether this version is the current one.
+    let history = api
+        .claim_versions(id)
         .await
         .map_err(not_found_as("claim"))?;
+    if !history
+        .versions
+        .iter()
+        .any(|v| v.claim_id == id && v.is_current)
+    {
+        return Err(AppError::BadRequest(
+            "This claim has been retired or replaced, so it can no longer be changed. \
+             Its version history shows what came after it."
+                .into(),
+        ));
+    }
+    let claim = api.claim(id).await.map_err(not_found_as("claim"))?;
     // The successor would hold in clear what the original keeps encrypted.
     if action == ClaimAction::Supersede && claim.encrypted_content.is_some() {
         return Err(AppError::BadRequest(
@@ -626,7 +654,7 @@ async fn submit(
         return result(
             "Permission needed",
             StatusCode::FORBIDDEN,
-            Outcome::Notice(GRANT_GONE),
+            Outcome::Notice(GRANT_GONE.into()),
             Vec::new(),
         );
     };
@@ -655,6 +683,7 @@ async fn submit(
             pending: state.claim_writes.hold(Pending {
                 session: session.clone(),
                 claim: id,
+                previewed: content_hash(&claim),
                 write,
             }),
             confirm_label: confirm_label(action),
@@ -663,23 +692,46 @@ async fn submit(
         return Ok(unframeable(render(&page)?, StatusCode::OK));
     }
     // 5. The write this session previewed for this claim and action, once.
-    let Some(write) = state.claim_writes.take(&form.pending, session, id, action) else {
+    let Some(held) = state.claim_writes.take(&form.pending, session, id, action) else {
         return result(
             "Nothing was sent",
             StatusCode::CONFLICT,
-            Outcome::Notice(NOT_PENDING),
+            Outcome::Notice(NOT_PENDING.into()),
             Vec::new(),
         );
     };
     if form.step == Step::Edit {
         let claim = read_claim(state, &user, id, action).await?;
         let subject = Subject::new(state, id, action);
-        let input = Input::from_write(write);
+        let input = Input::from_write(held.write);
         return form_page(user.ctx, subject, &grant, &claim, input, None);
     }
-    // 6. The one write, with the person's own write grant.
-    let sent = sent_view(&write);
-    match send(state, &grant, id, &write).await {
+    // 6. The claim as it is now, under the preview's checks. The entry is
+    //    already used up, so a refusal here means starting again.
+    let sent = sent_view(&held.write);
+    let now = match read_claim(state, &user, id, action).await {
+        Ok(claim) => claim,
+        Err(e @ (AppError::Unauthorized | AppError::SessionExpired)) => return Err(e),
+        Err(e) => {
+            tracing::info!(
+                action = action.slug(),
+                kind = e.kind(),
+                "claim action refused at confirmation"
+            );
+            let why = format!("{} Nothing was sent.", e.public_message());
+            return result("Nothing was sent", e.status(), Outcome::Notice(why), sent);
+        }
+    };
+    if action == ClaimAction::Supersede && content_hash(&now) != held.previewed {
+        return result(
+            "Nothing was sent",
+            StatusCode::CONFLICT,
+            Outcome::Notice(CONTENT_CHANGED.into()),
+            sent,
+        );
+    }
+    // 7. The one write, with the person's own write grant.
+    match send(state, &grant, id, &held.write).await {
         Ok(ClaimWriteOutcome::Done(w)) => {
             tracing::info!(action = action.slug(), "claim action done");
             let (heading, new_claim_url) = match action {
@@ -720,7 +772,7 @@ async fn submit(
             result(
                 "Permission needed",
                 StatusCode::FORBIDDEN,
-                Outcome::Notice(GRANT_GONE),
+                Outcome::Notice(GRANT_GONE.into()),
                 sent,
             )
         }
@@ -729,7 +781,7 @@ async fn submit(
             result(
                 "Outcome unknown",
                 StatusCode::BAD_GATEWAY,
-                Outcome::Notice(UNKNOWN),
+                Outcome::Notice(UNKNOWN.into()),
                 sent,
             )
         }
@@ -834,6 +886,7 @@ mod tests {
             p.hold(Pending {
                 session: session.clone(),
                 claim: Uuid::nil(),
+                previewed: [0; 32],
                 write: ClaimWrite::Label {
                     add: vec!["a".into()],
                     remove: vec![],

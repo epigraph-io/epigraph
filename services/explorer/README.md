@@ -227,12 +227,15 @@ sees its refusal, with the text they typed.
    token, then the form, and answers with a page that shows exactly what will
    be sent. Nothing is written yet. The checked write is kept in process
    memory for 10 minutes under a random token.
-3. **Confirm** sends that stored write, once. The token works only for the
-   session, claim and action it was shown for, so a second click or an edited
-   request sends nothing.
+3. **Confirm** reads the claim again and sends that stored write, once. It
+   sends nothing if the claim has since been retired, encrypted (supersede) or
+   hidden from this person, or if its text changed (supersede). The token works
+   only for the session, claim and action it was shown for, and is used up
+   even by a refusal, so a second click or an edited request sends nothing.
 
 If the API does not answer (5xx or a timeout), the page says the outcome is
-unknown and does not retry. An encrypted claim cannot be superseded here,
+unknown and does not retry. A retired claim takes none of the three actions.
+An encrypted claim cannot be superseded here,
 because its successor would hold the text in clear.
 
 Every other write stays refused. `upstream::claim_write::ClaimAction` is the

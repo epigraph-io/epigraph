@@ -70,7 +70,33 @@ fn claim_json(content: &str, labels: &[&str]) -> Value {
     json!({"id": CLAIM, "content": content, "truth_value": 0.5, "labels": labels})
 }
 
+fn history_json(is_current: bool) -> Value {
+    json!({"claim_id": CLAIM, "total_versions": 1, "current_version": 1,
+           "versions": [{"claim_id": CLAIM, "version": 1, "is_current": is_current}]})
+}
+
+async fn mount_history(app: &TestApp, template: ResponseTemplate, priority: u8) {
+    Mock::given(method("GET"))
+        .and(path(api("history")))
+        .respond_with(template)
+        .with_priority(priority)
+        .mount(&app.upstream)
+        .await;
+}
+
+/// From now on the claim reads as `template` instead.
+async fn claim_becomes(app: &TestApp, template: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/claims/{CLAIM}")))
+        .respond_with(template)
+        .with_priority(1)
+        .mount(&app.upstream)
+        .await;
+}
+
 async fn mount_claim(app: &TestApp, body: Value) {
+    let current = ResponseTemplate::new(200).set_body_json(history_json(true));
+    mount_history(app, current, 5).await;
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/claims/{CLAIM}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
@@ -467,6 +493,96 @@ async fn an_encrypted_claim_is_not_superseded() {
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
     assert!(res.body.contains("encrypted"));
     assert!(writes(&app).await.is_empty());
+}
+
+// ---- the claim changed between the preview and the confirmation ----------------------------
+
+/// Confirm a previewed `action`: refused, nothing sent, the text kept, and
+/// the confirmation used up even once the claim could be written again.
+async fn assert_confirmation_refused(
+    app: &TestApp,
+    sid: &SessionId,
+    action: &str,
+    token: &str,
+    status: StatusCode,
+    why: &str,
+) {
+    let res = confirm(app, sid, action, token).await;
+    assert_eq!(res.status, status, "{action}: {}", res.body);
+    assert!(res.body.contains("Nothing was sent"), "{action}");
+    assert!(res.body.contains(why), "{action} {why}: {}", res.body);
+    assert!(res.body.contains("What you entered"), "{action}");
+    assert_guarded(&res);
+    let res = confirm(app, sid, action, token).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{action}: used up");
+    assert!(res.body.contains("already used"), "{}", res.body);
+    assert!(writes(app).await.is_empty(), "{action}: nothing is written");
+}
+
+#[tokio::test]
+async fn a_claim_encrypted_after_the_preview_is_not_superseded() {
+    let app = app().await;
+    answer(&app, "supersede", ResponseTemplate::new(201)).await;
+    let sid = writer(&app);
+    let token = preview(&app, &sid, "supersede").await;
+    // The text reads the same, so only the encryption check can refuse.
+    let mut claim = claim_json("The current statement.", &["before", "kept"]);
+    claim["encrypted_content"] = json!("b3BhcXVl");
+    claim_becomes(&app, ResponseTemplate::new(200).set_body_json(claim)).await;
+    let bad = StatusCode::BAD_REQUEST;
+    assert_confirmation_refused(&app, &sid, "supersede", &token, bad, "is encrypted").await;
+}
+
+#[tokio::test]
+async fn a_claim_whose_text_changed_after_the_preview_is_not_superseded() {
+    let app = app().await;
+    answer(&app, "supersede", ResponseTemplate::new(201)).await;
+    let sid = writer(&app);
+    let token = preview(&app, &sid, "supersede").await;
+    let claim = claim_json("Another statement.", &["before", "kept"]);
+    claim_becomes(&app, ResponseTemplate::new(200).set_body_json(claim)).await;
+    let conflict = StatusCode::CONFLICT;
+    assert_confirmation_refused(&app, &sid, "supersede", &token, conflict, "Start again").await;
+}
+
+/// Retired, no longer readable, or not checkable: no action is sent.
+#[tokio::test]
+async fn no_action_is_confirmed_on_a_claim_retired_or_hidden_after_the_preview() {
+    for action in ACTIONS {
+        for (name, status, why) in [
+            ("retired", StatusCode::BAD_REQUEST, "retired or replaced"),
+            ("hidden", StatusCode::NOT_FOUND, "could not find that claim"),
+            ("unreachable", StatusCode::BAD_GATEWAY, "Nothing was sent."),
+        ] {
+            let app = app().await;
+            answer(&app, action, ResponseTemplate::new(201)).await;
+            let sid = writer(&app);
+            let token = preview(&app, &sid, action).await;
+            match name {
+                "retired" => {
+                    let t = ResponseTemplate::new(200).set_body_json(history_json(false));
+                    mount_history(&app, t, 1).await;
+                }
+                "hidden" => claim_becomes(&app, ResponseTemplate::new(404)).await,
+                _ => claim_becomes(&app, ResponseTemplate::new(503)).await,
+            }
+            assert_confirmation_refused(&app, &sid, action, &token, status, why).await;
+        }
+    }
+}
+
+/// A retired claim has no form either.
+#[tokio::test]
+async fn a_retired_claim_has_no_form() {
+    let app = app().await;
+    let t = ResponseTemplate::new(200).set_body_json(history_json(false));
+    mount_history(&app, t, 1).await;
+    let sid = writer(&app);
+    for action in ACTIONS {
+        let res = app.get_as(&page(action), &sid).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{action}");
+        assert!(res.body.contains("retired or replaced"), "{}", res.body);
+    }
 }
 
 // ---- a non-member --------------------------------------------------------------------------
