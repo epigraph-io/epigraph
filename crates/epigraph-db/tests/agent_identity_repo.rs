@@ -159,7 +159,7 @@ async fn every_file_round_trips_byte_for_byte_under_its_raw_hash(pool: PgPool) {
     let snap = me.snapshot.as_ref().expect("a readable snapshot");
     assert_eq!(snap.id, out.snapshot_id);
     assert!(
-        snap.parts.get("identity_md").is_none(),
+        !snap.parts.contains_key("identity_md"),
         "an absent file stays absent"
     );
     assert!(snap.blob_refused.is_empty());
@@ -271,7 +271,7 @@ async fn a_blob_that_no_longer_matches_its_hash_is_withheld_not_fatal(pool: PgPo
             .and_then(|e| e.snapshot.as_ref())
             .expect("self snapshot");
         assert!(
-            snap.parts.get("group_claude_md").is_none(),
+            !snap.parts.contains_key("group_claude_md"),
             "a blob that does not hash to its key must not be returned"
         );
         assert_eq!(snap.withheld_files, vec!["group_claude_md".to_string()]);
@@ -304,8 +304,8 @@ async fn a_refused_file_is_named_and_an_absent_file_is_not(pool: PgPool) {
         .and_then(|e| e.snapshot.as_ref())
         .expect("self snapshot");
     assert_eq!(snap.blob_refused, vec!["learned_md".to_string()]);
-    assert!(snap.parts.get("learned_md").is_none());
-    assert!(snap.parts.get("identity_md").is_none());
+    assert!(!snap.parts.contains_key("learned_md"));
+    assert!(!snap.parts.contains_key("identity_md"));
     assert!(!snap.blob_refused.contains(&"identity_md".to_string()));
-    assert!(snap.parts.get("group_claude_md").is_some());
+    assert!(snap.parts.contains_key("group_claude_md"));
 }
