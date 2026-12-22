@@ -120,7 +120,7 @@ async fn landing(State(state): State<AppState>, user: SignedIn) -> Result<Html<S
     // a failure no call below is made.
     let communities = async {
         let budget = landing_communities_budget(state.upstream.timeout());
-        tokio::time::timeout(budget, api.landing_communities())
+        tokio::time::timeout(budget, api.landing_communities(budget))
             .await
             .unwrap_or(Err(UpstreamError::Timeout))
     };

@@ -12,6 +12,8 @@
 //! Method names carry a `claim_` / `search_` / `landing_` prefix so they
 //! cannot collide with the other areas' `impl Api<'_>` blocks.
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -496,18 +498,25 @@ impl Api<'_> {
         self.get("/api/v1/graph/themes/overview").await
     }
 
-    /// `GET /api/v1/graph/communities/overview?limit=&include_edges=false`
+    /// `GET /api/v1/graph/communities/overview?limit=&include_edges=false&timeout_ms=`
     /// (needs a bearer): the largest [`LANDING_COMMUNITIES_LIMIT`]
-    /// supernodes, without the edge read the landing page does not use.
-    pub async fn landing_communities(&self) -> Result<CommunitiesOverview, UpstreamError> {
+    /// supernodes, without the edge read the landing page does not use. The
+    /// caller stops waiting after `budget`; `timeout_ms` tells the API, which
+    /// then cancels the query. An API that predates it ignores it.
+    pub async fn landing_communities(
+        &self,
+        budget: Duration,
+    ) -> Result<CommunitiesOverview, UpstreamError> {
         #[derive(Serialize)]
         struct Q {
             limit: u32,
             include_edges: bool,
+            timeout_ms: u64,
         }
         let q = Q {
             limit: LANDING_COMMUNITIES_LIMIT,
             include_edges: false,
+            timeout_ms: u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
         };
         self.get_query("/api/v1/graph/communities/overview", &q)
             .await

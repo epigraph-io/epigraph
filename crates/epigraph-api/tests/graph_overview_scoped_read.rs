@@ -87,6 +87,7 @@ const NO_BOUND: OverviewParams = OverviewParams {
     min_size: None,
     include_edges: None,
     edge_limit: None,
+    timeout_ms: None,
 };
 
 async fn get_overview(state: &AppState, viewer: Caller<'_>, params: OverviewParams) -> Value {
@@ -420,4 +421,80 @@ async fn a_viewer_who_reads_everything_gets_what_the_job_stored(pool: PgPool) {
     }
     assert_eq!(body["supernodes"], stored);
     assert_eq!(body["cluster_edges"], stored_edges);
+}
+
+/// Statements of other sessions on this database that wait for a lock.
+async fn waiting(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_stat_activity \
+         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read pg_stat_activity")
+}
+
+/// `timeout_ms` stops the query in the database: for a caller that waits, who
+/// gets a 503, and for one that hung up, whose dropped request leaves no query
+/// behind and no bound on the pooled connection. A lock wait stands in for a
+/// slow aggregation: `statement_timeout` covers both.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_overview_past_its_timeout_stops_its_query(pool: PgPool) {
+    use std::time::Duration;
+    let (agent, _) = seed_agent_with_group(&pool, "gos-timeout").await;
+    let claim = seed_public_claim(&pool, agent, "gos timed").await;
+    let run = seed_run(&pool, false).await;
+    seed_cluster(&pool, run, &[(claim, 0.5)]).await;
+    let state = split_state(&pool).await;
+    let caller = Caller(&pool, agent);
+    let request = |timeout_ms: i64, viewer: Viewer| {
+        overview(
+            ViewerExtractor(viewer),
+            State(state.clone()),
+            Query(OverviewParams {
+                timeout_ms: Some(timeout_ms),
+                ..NO_BOUND
+            }),
+        )
+    };
+
+    let (waits, hangs_up) = (caller.resolve().await, caller.resolve().await);
+    let mut locker = pool.begin().await.expect("locker");
+    sqlx::query("LOCK TABLE claims IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locker)
+        .await
+        .expect("hold claims");
+
+    let refused = tokio::time::timeout(Duration::from_secs(10), request(300, waits))
+        .await
+        .expect("the overview outlived its timeout_ms")
+        .expect_err("claims are locked");
+    assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE, "{refused:?}");
+
+    let gave_up = tokio::time::timeout(Duration::from_millis(500), request(2_000, hangs_up)).await;
+    assert!(gave_up.is_err(), "CALIBRATION: the caller hung up first");
+    assert_eq!(
+        waiting(&pool).await,
+        1,
+        "CALIBRATION: its query is still running"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(waiting(&pool).await, 0, "the query outlived its timeout_ms");
+    locker.rollback().await.expect("release claims");
+
+    // Every connection the pool hands out is back to its own bound.
+    let viewer = caller.resolve().await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut read = state.read_as(&viewer).await.expect("read_as");
+        let bound: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(&mut *read)
+            .await
+            .expect("SHOW");
+        assert_eq!(bound, "0");
+        held.push(read);
+    }
+    drop(held);
+    let body = get_overview(&state, caller, NO_BOUND).await;
+    assert_eq!(body["supernodes"][0]["size"], 1);
 }

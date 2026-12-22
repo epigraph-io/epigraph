@@ -581,6 +581,30 @@ pub async fn apply_statement_timeout(
     Ok(())
 }
 
+/// Bound every later statement of the transaction `conn` is in.
+///
+/// `SET LOCAL`: the bound ends with the transaction, on commit, rollback or
+/// drop. Prefer it to [`apply_statement_timeout`] where the caller's future can
+/// be dropped mid-statement (a handler whose client hung up): the rollback
+/// queued by the dropped transaction then clears the bound, while a session
+/// `SET` would stay on the pooled connection. Outside a transaction it has no
+/// effect.
+///
+/// # Errors
+/// Returns the driver error if the statement fails.
+pub async fn set_local_statement_timeout(
+    conn: &mut PgConnection,
+    statement_timeout: Duration,
+) -> Result<(), sqlx::Error> {
+    // `0` would switch the timeout OFF.
+    let ms = statement_timeout.as_millis().max(1);
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(format!("{ms}ms"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Read this connection's current `statement_timeout`.
 ///
 /// # WHY THIS EXISTS AT ALL

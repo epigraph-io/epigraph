@@ -1029,7 +1029,17 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ("graph.rs", "expand", &["ClusterRunRepository::latest"]),
     // untenanted: the latest cluster run, as `expand`; the clusters and the
     // edges between them are recomputed through the viewer (backlog 82d84fc9).
-    ("graph.rs", "overview", &["ClusterRunRepository::latest"]),
+    // `begin` and the timeout read no table: they put the request's
+    // `timeout_ms` on a transaction of the already stamped connection.
+    (
+        "graph.rs",
+        "overview",
+        &[
+            "Acquire::begin",
+            "ClusterRunRepository::latest",
+            "epigraph_db::set_local_statement_timeout",
+        ],
+    ),
     // untenanted: the latest cluster run (`ClusterRunRepository::latest`, shared
     // with `/claims/:id/placement` and `graph_neighborhood.rs::expand`); the
     // theme, its neighbourhoods and their edges are read through the viewer

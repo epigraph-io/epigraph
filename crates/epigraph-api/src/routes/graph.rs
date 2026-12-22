@@ -225,7 +225,17 @@ pub struct OverviewParams {
     /// `1..=OVERVIEW_BOUND_MAX`.
     #[serde(default)]
     pub edge_limit: Option<i64>,
+    /// How long the caller waits, in milliseconds, clamped to
+    /// `1..=OVERVIEW_TIMEOUT_MAX_MS`. A statement of this request that runs
+    /// longer is cancelled in the database and the answer is a 503, so a
+    /// caller that has given up leaves no query running. Absent, only the
+    /// connection's own `statement_timeout` applies.
+    #[serde(default)]
+    pub timeout_ms: Option<i64>,
 }
+
+/// Ceiling for `timeout_ms`.
+pub const OVERVIEW_TIMEOUT_MAX_MS: i64 = 60_000;
 
 /// Ceiling for `limit` and `edge_limit`, so a client cannot ask for a negative
 /// or absurd `LIMIT`.
@@ -233,7 +243,8 @@ pub const OVERVIEW_BOUND_MAX: i64 = 10_000;
 
 impl OverviewParams {
     /// Whether the request opted into the bounded response. `color_by` does
-    /// not count: it never changed the body and must not start to.
+    /// not count: it never changed the body and must not start to. Neither does
+    /// `timeout_ms`, which bounds the wait and not the response.
     #[must_use]
     pub const fn is_bounded(&self) -> bool {
         self.limit.is_some()
@@ -328,6 +339,7 @@ const fn default_hops() -> i64 {
 /// * `include_edges=false` skips the edge read entirely.
 ///
 /// A bounded response also carries `total_supernodes` and `truncated`.
+/// `timeout_ms` bounds the time instead: see [`OverviewParams::timeout_ms`].
 pub async fn overview(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
@@ -347,13 +359,25 @@ pub async fn overview(
             "failed to acquire a scoped connection".to_string(),
         )
     })?;
+    // A transaction, so that a `timeout_ms` bound is local to it: when the
+    // client hangs up and this future is dropped, the bound goes with it and
+    // never reaches the pooled connection's next user.
+    let mut tx = sqlx::Acquire::begin(&mut *read)
+        .await
+        .map_err(|e| internal_db(e.into()))?;
+    if let Some(ms) = params.timeout_ms {
+        let ms = ms.clamp(1, OVERVIEW_TIMEOUT_MAX_MS).unsigned_abs();
+        epigraph_db::set_local_statement_timeout(&mut tx, std::time::Duration::from_millis(ms))
+            .await
+            .map_err(|e| internal_db(e.into()))?;
+    }
     // The latest-run lookup lives in `ClusterRunRepository::latest`, not here:
     // the day it changes, an inlined copy would make
     // `GET /claims/:id/placement` hand out an id this route no longer
     // recognises.
-    let latest = epigraph_db::ClusterRunRepository::latest(&mut *read)
+    let latest = epigraph_db::ClusterRunRepository::latest(&mut *tx)
         .await
-        .map_err(internal_db)?;
+        .map_err(overview_failed)?;
     let Some(epigraph_db::ClusterRunRow {
         run_id,
         completed_at: generated_at,
@@ -374,7 +398,7 @@ pub async fn overview(
 
     let clamp = |n: i64| n.clamp(1, OVERVIEW_BOUND_MAX);
     let page = GraphViewRepository::cluster_overview(
-        &mut *read,
+        &mut *tx,
         &viewer,
         run_id,
         degraded,
@@ -382,7 +406,7 @@ pub async fn overview(
         params.limit.map(clamp),
     )
     .await
-    .map_err(internal_db)?;
+    .map_err(overview_failed)?;
     let total = page.total;
     let supernodes: Vec<Supernode> = page
         .clusters
@@ -409,7 +433,7 @@ pub async fn overview(
             .then(|| supernodes.iter().map(|s| s.cluster_id).collect());
         let edge_limit = params.edge_limit.map(clamp);
         let mut edges = GraphViewRepository::cluster_overview_edges(
-            &mut *read,
+            &mut *tx,
             &viewer,
             run_id,
             epigraph_jobs::cluster_graph::runner::EPISTEMIC_RELATIONSHIPS,
@@ -418,7 +442,7 @@ pub async fn overview(
             edge_limit.map(|n| n + 1),
         )
         .await
-        .map_err(internal_db)?;
+        .map_err(overview_failed)?;
         if let Some(cap) = edge_limit.and_then(|n| usize::try_from(n).ok()) {
             if edges.len() > cap {
                 edges.truncate(cap);
@@ -437,6 +461,9 @@ pub async fn overview(
         vec![]
     };
 
+    // Read-only: nothing to keep.
+    tx.rollback().await.map_err(|e| internal_db(e.into()))?;
+
     let bounded = params.is_bounded();
     Ok(Json(OverviewResponse {
         run_id: Some(run_id),
@@ -448,6 +475,28 @@ pub async fn overview(
         total_supernodes: bounded.then_some(total),
         truncated: bounded.then_some(nodes_cut || edges_cut),
     }))
+}
+
+/// The answer to a failed overview read: a 503 when a statement ran past its
+/// `statement_timeout` (`57014 query_canceled`), else the opaque 500.
+fn overview_failed(e: epigraph_db::DbError) -> (axum::http::StatusCode, String) {
+    let canceled = matches!(
+        &e,
+        epigraph_db::DbError::QueryFailed { source }
+            if source
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref()
+                == Some("57014")
+    );
+    if canceled {
+        tracing::warn!(target: "api.overview_timeout", "communities overview ran past its time bound");
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "the communities overview ran past its time bound".to_string(),
+        );
+    }
+    internal_db(e)
 }
 
 /// Expand one cluster into its member claims.

@@ -1383,6 +1383,8 @@ async fn landing_shows_stats_themes_and_communities() {
         .and(path("/api/v1/graph/communities/overview"))
         .and(query_param("limit", "500"))
         .and(query_param("include_edges", "false"))
+        // A third of the tests' 2 s upstream timeout: the landing budget.
+        .and(query_param("timeout_ms", "666"))
         .and(header("authorization", "Bearer tok"))
         .respond_with(ResponseTemplate::new(200).set_body_json(communities))
         .expect(1)
