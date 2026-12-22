@@ -446,12 +446,14 @@ impl GraphViewRepository {
     /// counts, as it is still a node of [`Self::expand_cluster_nodes`].
     /// `degraded` is the run's flag; it only picks the frameless label.
     ///
-    /// One pass over the run's membership: it is grouped by `(cluster, frame)`
-    /// first and the clusters are folded from that, so no member row is read
-    /// twice and there is no per-cluster subquery (an overview covers every
-    /// cluster of the run, and Louvain leaves each unlinked claim in a cluster
-    /// of its own). The LEFT JOIN from a one-row relation keeps `total` when
-    /// `min_size` selects nothing.
+    /// With a `limit`, counting the readable members chooses the page, and only
+    /// the page's members are then read for `mean_betp` and
+    /// `dominant_frame_id`; without one, a single pass aggregates everything.
+    /// Both give the same rows. The stored `graph_clusters.size` does not
+    /// preselect candidates: `total` needs the count over every readable
+    /// member anyway, and a stored size below the readable one would drop a
+    /// cluster that belongs on the page. The LEFT JOIN from a one-row relation
+    /// keeps `total` when `min_size` selects nothing.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -464,57 +466,118 @@ impl GraphViewRepository {
         min_size: Option<i32>,
         limit: Option<i64>,
     ) -> Result<ClusterOverviewPage, DbError> {
-        // `LIMIT NULL` is `LIMIT ALL` in Postgres.
-        let sql = viewer.splice(
-            "WITH by_frame AS (
-                SELECT m.cluster_id, f.frame_id,
-                       COUNT(*) AS members,
-                       SUM(c.pignistic_prob) AS betp_sum,
-                       COUNT(c.pignistic_prob) AS betp_count
-                FROM claim_cluster_membership m
-                JOIN claims c ON c.id = m.claim_id
-                LEFT JOIN (
-                    SELECT DISTINCT ON (cf.claim_id) cf.claim_id, cf.frame_id
-                    FROM claim_frames cf
-                    WHERE true /* {VISIBILITY:cf} */
-                    ORDER BY cf.claim_id, cf.frame_id
-                ) f ON f.claim_id = c.id
-                WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
-                GROUP BY m.cluster_id, f.frame_id
-            ),
-            agg AS (
-                SELECT cluster_id,
-                       SUM(members)::int4 AS size,
-                       (SUM(betp_sum) / NULLIF(SUM(betp_count), 0)::float8)::float8 AS mean_betp,
-                       (array_agg(frame_id ORDER BY members DESC, frame_id)
-                            FILTER (WHERE frame_id IS NOT NULL))[1] AS dominant_frame_id
-                FROM by_frame
-                GROUP BY cluster_id
-            ),
-            ranked AS (
-                SELECT cluster_id, size, mean_betp, dominant_frame_id,
-                       row_number() OVER (ORDER BY size DESC, cluster_id) AS pos
-                FROM agg
-            ),
-            page AS (
-                SELECT * FROM ranked
-                WHERE $3::int4 IS NULL OR size >= $3::int4
-                ORDER BY pos
-                LIMIT $4::int8
+        let sql = if limit.is_some() {
+            viewer.splice(
+                "WITH sizes AS MATERIALIZED (
+                    SELECT m.cluster_id, COUNT(*)::int4 AS size
+                    FROM claim_cluster_membership m
+                    JOIN claims c ON c.id = m.claim_id
+                    WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+                    GROUP BY m.cluster_id
+                ),
+                page AS MATERIALIZED (
+                    SELECT cluster_id, size,
+                           row_number() OVER (ORDER BY size DESC, cluster_id) AS pos
+                    FROM (
+                        SELECT cluster_id, size FROM sizes
+                        WHERE $3::int4 IS NULL OR size >= $3::int4
+                        ORDER BY size DESC, cluster_id
+                        LIMIT $4::int8
+                    ) top
+                ),
+                by_frame AS (
+                    SELECT p.cluster_id, p.size, p.pos, f.frame_id,
+                           COUNT(*) AS members,
+                           SUM(c.pignistic_prob) AS betp_sum,
+                           COUNT(c.pignistic_prob) AS betp_count
+                    FROM page p
+                    JOIN claim_cluster_membership m ON m.cluster_id = p.cluster_id
+                    JOIN claims c ON c.id = m.claim_id
+                    LEFT JOIN LATERAL (
+                        SELECT cf.frame_id
+                        FROM claim_frames cf
+                        WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                        ORDER BY cf.frame_id
+                        LIMIT 1
+                    ) f ON true
+                    WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+                    GROUP BY p.cluster_id, p.size, p.pos, f.frame_id
+                ),
+                agg AS (
+                    SELECT cluster_id, size, pos,
+                           (SUM(betp_sum) / NULLIF(SUM(betp_count), 0)::float8)::float8 AS mean_betp,
+                           (array_agg(frame_id ORDER BY members DESC, frame_id)
+                                FILTER (WHERE frame_id IS NOT NULL))[1] AS dominant_frame_id
+                    FROM by_frame
+                    GROUP BY cluster_id, size, pos
+                )
+                SELECT (SELECT COUNT(*) FROM sizes)::int8 AS total,
+                       a.cluster_id,
+                       CASE WHEN a.cluster_id IS NULL THEN NULL
+                            WHEN a.dominant_frame_id IS NOT NULL THEN a.dominant_frame_id::text
+                            WHEN $2::bool THEN 'unframed'
+                            ELSE 'cluster-' || a.pos
+                       END AS label,
+                       a.size, a.mean_betp, a.dominant_frame_id
+                FROM (SELECT 1) AS one
+                LEFT JOIN agg a ON true
+                ORDER BY a.pos",
+                5,
             )
-            SELECT (SELECT COUNT(*) FROM ranked)::int8 AS total,
-                   p.cluster_id,
-                   CASE WHEN p.cluster_id IS NULL THEN NULL
-                        WHEN p.dominant_frame_id IS NOT NULL THEN p.dominant_frame_id::text
-                        WHEN $2::bool THEN 'unframed'
-                        ELSE 'cluster-' || p.pos
-                   END AS label,
-                   p.size, p.mean_betp, p.dominant_frame_id
-            FROM (SELECT 1) AS one
-            LEFT JOIN page p ON true
-            ORDER BY p.pos",
-            5,
-        );
+        } else {
+            // Every cluster is on the page, so choosing it first only adds a
+            // second read of the members. `LIMIT NULL` is `LIMIT ALL`.
+            viewer.splice(
+                "WITH by_frame AS (
+                    SELECT m.cluster_id, f.frame_id,
+                           COUNT(*) AS members,
+                           SUM(c.pignistic_prob) AS betp_sum,
+                           COUNT(c.pignistic_prob) AS betp_count
+                    FROM claim_cluster_membership m
+                    JOIN claims c ON c.id = m.claim_id
+                    LEFT JOIN (
+                        SELECT DISTINCT ON (cf.claim_id) cf.claim_id, cf.frame_id
+                        FROM claim_frames cf
+                        WHERE true /* {VISIBILITY:cf} */
+                        ORDER BY cf.claim_id, cf.frame_id
+                    ) f ON f.claim_id = c.id
+                    WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+                    GROUP BY m.cluster_id, f.frame_id
+                ),
+                agg AS (
+                    SELECT cluster_id,
+                           SUM(members)::int4 AS size,
+                           (SUM(betp_sum) / NULLIF(SUM(betp_count), 0)::float8)::float8 AS mean_betp,
+                           (array_agg(frame_id ORDER BY members DESC, frame_id)
+                                FILTER (WHERE frame_id IS NOT NULL))[1] AS dominant_frame_id
+                    FROM by_frame
+                    GROUP BY cluster_id
+                ),
+                ranked AS (
+                    SELECT cluster_id, size, mean_betp, dominant_frame_id,
+                           row_number() OVER (ORDER BY size DESC, cluster_id) AS pos
+                    FROM agg
+                ),
+                page AS (
+                    SELECT * FROM ranked
+                    WHERE $3::int4 IS NULL OR size >= $3::int4
+                    ORDER BY pos
+                    LIMIT $4::int8
+                )
+                SELECT (SELECT COUNT(*) FROM ranked)::int8 AS total,
+                       p.cluster_id,
+                       CASE WHEN p.cluster_id IS NULL THEN NULL
+                            WHEN p.dominant_frame_id IS NOT NULL THEN p.dominant_frame_id::text
+                            WHEN $2::bool THEN 'unframed'
+                            ELSE 'cluster-' || p.pos
+                       END AS label,
+                       p.size, p.mean_betp, p.dominant_frame_id
+                FROM (SELECT 1) AS one
+                LEFT JOIN page p ON true
+                ORDER BY p.pos",
+                5,
+            )
+        };
         let mut q = sqlx::query_as::<_, ClusterOverviewSqlRow>(&sql)
             .bind(run_id)
             .bind(degraded)

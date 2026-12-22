@@ -202,9 +202,20 @@ async fn overview(
     min_size: Option<i32>,
     limit: Option<i64>,
 ) -> ClusterOverviewPage {
-    GraphViewRepository::cluster_overview(pool, viewer, run, false, min_size, limit)
+    let page = GraphViewRepository::cluster_overview(pool, viewer, run, false, min_size, limit)
         .await
-        .expect("cluster_overview")
+        .expect("cluster_overview");
+    if limit.is_none() {
+        // A limit selects another statement. One that cuts nothing must give
+        // the same answer, so every arm below holds for both statements.
+        let paged =
+            GraphViewRepository::cluster_overview(pool, viewer, run, false, min_size, Some(10_000))
+                .await
+                .expect("cluster_overview with a limit");
+        assert_eq!(paged.clusters, page.clusters, "with and without a limit");
+        assert_eq!(paged.total, page.total, "with and without a limit");
+    }
+    page
 }
 
 fn row(
@@ -668,4 +679,208 @@ async fn a_node_does_not_carry_a_frame_from_a_private_frame_row(pool: PgPool) {
         let got: Vec<_> = nodes.iter().map(|n| (n.id, n.frame_id)).collect();
         assert_eq!(got, vec![(id, Some(want))]);
     }
+}
+
+/// The overview as one statement that aggregates EVERY readable member, frames
+/// included, and only then ranks and cuts. `cluster_overview` chooses its page
+/// from the sizes first; this is the reference it must agree with.
+const AGGREGATE_THEN_CUT: &str = "WITH by_frame AS (
+    SELECT m.cluster_id, f.frame_id,
+           COUNT(*) AS members,
+           SUM(c.pignistic_prob) AS betp_sum,
+           COUNT(c.pignistic_prob) AS betp_count
+    FROM claim_cluster_membership m
+    JOIN claims c ON c.id = m.claim_id
+    LEFT JOIN (
+        SELECT DISTINCT ON (cf.claim_id) cf.claim_id, cf.frame_id
+        FROM claim_frames cf
+        WHERE true /* {VISIBILITY:cf} */
+        ORDER BY cf.claim_id, cf.frame_id
+    ) f ON f.claim_id = c.id
+    WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+    GROUP BY m.cluster_id, f.frame_id
+),
+agg AS (
+    SELECT cluster_id,
+           SUM(members)::int4 AS size,
+           (SUM(betp_sum) / NULLIF(SUM(betp_count), 0)::float8)::float8 AS mean_betp,
+           (array_agg(frame_id ORDER BY members DESC, frame_id)
+    FILTER (WHERE frame_id IS NOT NULL))[1] AS dominant_frame_id
+    FROM by_frame
+    GROUP BY cluster_id
+),
+ranked AS (
+    SELECT cluster_id, size, mean_betp, dominant_frame_id,
+           row_number() OVER (ORDER BY size DESC, cluster_id) AS pos
+    FROM agg
+),
+page AS (
+    SELECT * FROM ranked
+    WHERE $3::int4 IS NULL OR size >= $3::int4
+    ORDER BY pos
+    LIMIT $4::int8
+)
+SELECT (SELECT COUNT(*) FROM ranked)::int8 AS total,
+       p.cluster_id,
+       CASE WHEN p.cluster_id IS NULL THEN NULL
+WHEN p.dominant_frame_id IS NOT NULL THEN p.dominant_frame_id::text
+WHEN $2::bool THEN 'unframed'
+ELSE 'cluster-' || p.pos
+       END AS label,
+       p.size, p.mean_betp, p.dominant_frame_id
+FROM (SELECT 1) AS one
+LEFT JOIN page p ON true
+ORDER BY p.pos";
+
+/// Choosing the page before computing its means and frames changes no answer:
+/// same rows, order, labels, sizes, means, frames and total as
+/// [`AGGREGATE_THEN_CUT`], for viewers who read much and little, at every cut
+/// (ties at the cut included), and whatever `graph_clusters.size` says.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_page_equals_aggregating_everything_first(pool: PgPool) {
+    type Row = (
+        i64,
+        Option<Uuid>,
+        Option<String>,
+        Option<i32>,
+        Option<f64>,
+        Option<Uuid>,
+    );
+    let c = cast(&pool).await;
+    let (low, high) = frames(&pool).await;
+    let r = run(&pool).await;
+    let elsewhere = run(&pool).await;
+    // A fixed pseudo-random corpus: small clusters, so sizes tie often. Most
+    // claims are the owner's; few are public.
+    let mut state = 7_u64;
+    let mut next = |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    let mut previous = cluster(&pool, elsewhere).await;
+    for _ in 0..30 {
+        let k = cluster(&pool, r).await;
+        for _ in 0..=next(6) {
+            let who = match next(10) {
+                0 => Who::Public,
+                1..=3 => Who::Mine,
+                _ => Who::Theirs,
+            };
+            // Sixty-fourths add up exactly, so a mean does not depend on the
+            // order the rows are summed in.
+            #[allow(clippy::cast_precision_loss)]
+            let betp = (next(5) > 0).then(|| next(65) as f64 / 64.0);
+            let id = c.claim(&pool, who, betp).await;
+            join(&pool, r, k, id).await;
+            // Another run's rows on this run's clusters must not count.
+            join(&pool, elsewhere, previous, id).await;
+            for frame in [low, high] {
+                if next(3) == 0 {
+                    in_frame(&pool, id, frame).await;
+                }
+            }
+            if who == Who::Public && next(2) == 0 {
+                sqlx::query(
+                    "UPDATE claim_frames SET visibility = 'group', owner_group_id = $2 \
+                     WHERE claim_id = $1",
+                )
+                .bind(id)
+                .bind(c.theirs.1)
+                .execute(&pool)
+                .await
+                .expect("hide the frame rows");
+            }
+        }
+        previous = k;
+    }
+
+    let public = public_viewer(&pool).await;
+    let viewers = [
+        ("outsider", &c.outsider),
+        ("owner", &c.owner),
+        ("public", &public),
+    ];
+    let mut ties = 0;
+    let mut stale = 0;
+    // What the job stored; a size too small; a size that reverses the order.
+    for stored in [
+        "(SELECT COUNT(*) FROM claim_cluster_membership m WHERE m.cluster_id = k.id AND m.run_id = k.run_id)",
+        "1",
+        "1000 - (SELECT COUNT(*) FROM claim_cluster_membership m WHERE m.cluster_id = k.id AND m.run_id = k.run_id)",
+    ] {
+        sqlx::query(&format!("UPDATE graph_clusters k SET size = {stored}"))
+            .execute(&pool)
+            .await
+            .expect("set the stored sizes");
+        let stored: std::collections::HashMap<Uuid, i32> =
+            sqlx::query_as("SELECT id, size FROM graph_clusters WHERE run_id = $1")
+                .bind(r)
+                .fetch_all(&pool)
+                .await
+                .expect("stored sizes")
+                .into_iter()
+                .collect();
+        for (name, viewer) in viewers {
+            let every = overview(&pool, viewer, r, None, None).await.clusters;
+            assert!(every.len() > 5, "CALIBRATION: {name} reads {}", every.len());
+            for limit in [
+                None,
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(5),
+                Some(8),
+                Some(13),
+                Some(500),
+            ] {
+                if let Some(n) = limit.and_then(|n: i64| usize::try_from(n).ok()) {
+                    if n < every.len() {
+                        let (page, rest) = every.split_at(n);
+                        ties += usize::from(page[n - 1].size == rest[0].size);
+                        stale += usize::from(page.iter().any(|k| {
+                            stored[&k.cluster_id] < k.size
+                                || rest
+                                    .iter()
+                                    .any(|x| stored[&x.cluster_id] > stored[&k.cluster_id])
+                        }));
+                    }
+                }
+                for min_size in [None, Some(1), Some(2), Some(3), Some(99)] {
+                    for degraded in [false, true] {
+                        let sql = viewer.splice(AGGREGATE_THEN_CUT, 5);
+                        let mut q = sqlx::query_as::<_, Row>(&sql)
+                            .bind(r)
+                            .bind(degraded)
+                            .bind(min_size)
+                            .bind(limit);
+                        if let Some(g) = viewer.group_bind() {
+                            q = q.bind(g);
+                        }
+                        let expected = q.fetch_all(&pool).await.expect("reference");
+                        let page = GraphViewRepository::cluster_overview(
+                            &pool, viewer, r, degraded, min_size, limit,
+                        )
+                        .await
+                        .expect("cluster_overview");
+                        let what = format!("{name}, limit {limit:?}, min_size {min_size:?}");
+                        assert_eq!(page.total, expected[0].0, "{what}");
+                        let expected: Vec<ClusterSummaryRow> = expected
+                            .into_iter()
+                            .filter_map(|(_, id, label, size, mean, frame)| {
+                                Some(row(id?, label?, size?, mean, frame))
+                            })
+                            .collect();
+                        assert_eq!(page.clusters, expected, "{what}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(ties > 10, "CALIBRATION: sizes tie at the cut; {ties}");
+    assert!(
+        stale > 10,
+        "CALIBRATION: the stored sizes would pick another page; {stale}"
+    );
 }
