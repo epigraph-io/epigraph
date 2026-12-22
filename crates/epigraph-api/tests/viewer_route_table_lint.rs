@@ -643,7 +643,7 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
     // 2 -> 0, key removed (backlog 04ab6607): `create_hypothesis`'s VOI cache
     // and `promote_hypothesis`'s status flip became
     // `HypothesisRepository::{set_voi_score_conn, mark_promoted_conn}`
-    // (spliced `{WRITABLE:c}`) on the same stamped transactions.
+    // (spliced `{WRITABLE:claims}`) on the same stamped transactions.
     // 4 -> 0, key removed (backlog ec968070): the admin `record_outcome`,
     // `resolve_challenge` (two) and `decay_sweep` `UPDATE claims` were deleted
     // with their handlers.

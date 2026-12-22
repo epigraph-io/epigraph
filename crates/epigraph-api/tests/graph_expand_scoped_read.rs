@@ -396,6 +396,13 @@ async fn communities_expand_neither_serves_nor_counts_a_hidden_edge(pool: PgPool
     edge_owned(&pool, x, y, "refines", "group", viewer_group).await;
     edge_owned(&pool, y, x, "supports", "group", stranger_group).await;
     edge_owned(&pool, y, x, "refines", "group", stranger_group).await;
+    // A readable edge that leaves, or enters, the cluster is not among its
+    // members: neither served nor counted.
+    let outside = seed_public_claim(&pool, viewer_agent, "gx ce: outside").await;
+    for relationship in ["supports", "refines"] {
+        edge_owned(&pool, x, outside, relationship, "group", viewer_group).await;
+        edge_owned(&pool, outside, x, relationship, "group", viewer_group).await;
+    }
     let run = seed_run(&pool, 2).await;
     join_cluster(&pool, &run, x).await;
     join_cluster(&pool, &run, y).await;
