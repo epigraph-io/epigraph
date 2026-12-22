@@ -186,6 +186,17 @@ pub fn refuse_lineage_relationships(extraction: &DocumentExtraction) -> Result<(
         .map_err(invalid_params)
 }
 
+/// Refuse a document whose `relationships` name `CORROBORATED` in any
+/// spelling (ownership spec P4): the re-assertion record is the re-assertion
+/// acts' alone. A caller payload error, before any write, on every document
+/// entry point.
+pub fn refuse_corroborated_relationships(
+    extraction: &DocumentExtraction,
+) -> Result<(), ServiceError> {
+    epigraph_ingest::common::schema::refuse_corroborated_relationships(&extraction.relationships)
+        .map_err(invalid_params)
+}
+
 /// Refuse a document whose `relationships` name a path that resolves to no
 /// node of it (a section, paragraph or atom index past the last one): the
 /// plan builder would skip that relationship and the caller would never learn
@@ -1321,6 +1332,7 @@ async fn walk_document(
     epigraph_ingest::document::axis::validate_axes(extraction)
         .map_err(|e| invalid_params(format!("axis declaration invalid: {e}")))?;
     refuse_lineage_relationships(extraction)?;
+    refuse_corroborated_relationships(extraction)?;
     refuse_unresolved_relationship_paths(extraction, levels)?;
     refuse_bad_author_ids(extraction)?;
     refuse_out_of_range_confidences(extraction)?;

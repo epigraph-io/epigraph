@@ -59,6 +59,7 @@
 
 pub mod authored_act;
 pub mod bba_write_outcome;
+pub mod corroborated_act;
 pub mod errors;
 pub mod label_validation;
 pub mod operator_binding;
@@ -80,6 +81,10 @@ pub mod visibility;
 pub use authored_act::{
     authored_act_only_refusal, is_act_only_authored, AUTHORED_ACT_ONLY_CODE,
     AUTHORED_ACT_ONLY_REFUSAL, AUTHORED_RELATIONSHIP,
+};
+pub use corroborated_act::{
+    corroborated_act_only_refusal, is_act_only_corroborated, CORROBORATED_ACT_ONLY_CODE,
+    CORROBORATED_ACT_ONLY_REFUSAL, CORROBORATED_RELATIONSHIP,
 };
 pub use errors::{
     DbError, RefusalKind, OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED,

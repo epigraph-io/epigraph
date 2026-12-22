@@ -6,8 +6,9 @@
 //! novelty-gate hit writes "nothing from this call". Both are stale: HTTP
 //! `POST /api/v1/claims` is the raw write surface by decision (backlog
 //! 9cd904df), so the gate is MCP policy, and a hit now CORROBORATES the
-//! existing claim (an evidence row, its BBA and an AUTHORED edge) instead of
-//! dropping the submission.
+//! existing claim (an evidence row, its BBA and, since ownership spec P4, a
+//! CORROBORATED edge rather than an AUTHORED one) instead of dropping the
+//! submission.
 //!
 //! No database: the module doc is read from source, the descriptions from the
 //! router metadata.
@@ -74,4 +75,45 @@ fn submit_claim_and_memorize_state_the_corroboration_contract() {
             );
         }
     }
+}
+
+/// Ownership spec P4: a re-assertion (a novelty-gate attach, a content-hash
+/// resubmit) is recorded as `CORROBORATED`, never as a second `AUTHORED`, and
+/// every surface that describes it says so.
+#[test]
+fn the_corroboration_surfaces_name_the_corroborated_edge() {
+    let src = include_str!("../src/tools/novelty_gate.rs");
+    let doc: String = src
+        .lines()
+        .take_while(|l| l.starts_with("//!") || l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        doc.contains("`CORROBORATED` edge"),
+        "the module doc must name the CORROBORATED edge a corroboration writes"
+    );
+    assert!(
+        !doc.contains(concat!(
+            "an `AUTHORED` edge marked",
+            "\n//!   `corroboration: true`"
+        )),
+        "the module doc still says a corroboration writes AUTHORED"
+    );
+    for tool in ["submit_claim", "memorize", "batch_submit_claims"] {
+        let d = description(tool);
+        assert!(
+            d.contains("CORROBORATED edge"),
+            "{tool}'s description must name the CORROBORATED edge a repeat writes; got: {d}"
+        );
+        assert!(
+            !d.contains(concat!("its BBA and an AUTHORED", " edge")),
+            "{tool}'s description still says a corroboration writes AUTHORED: {d}"
+        );
+    }
+    let d = description("memory_health_stats");
+    assert!(
+        d.contains("CORROBORATED for a corroboration or exact resubmit")
+            && d.contains("AUTHORED before that verb existed"),
+        "memory_health_stats must say it counts both the new and the legacy edge; got: {d}"
+    );
 }

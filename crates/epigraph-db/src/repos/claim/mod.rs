@@ -1800,15 +1800,19 @@ async fn non_public_frozen_relationships(
 /// supersession, step lineage or not ([`migrate_superseded_edges`]), a dedup
 /// ([`repair_marked_duplicate`]) and a merge ([`migrate_consolidated_edges`]).
 ///
-/// An agent's `asserts` / `AUTHORED` edge records that THAT agent stated THAT
-/// content. Carried onto a successor (which `evolve_step` writes under the
-/// caller's `agent_id`), a canonical or a merged claim, it would record the
-/// agent asserting content it never saw, and strip the retired claim of the
-/// record of who stated it. Ruling R-133 generalised this from step lineages
+/// An agent's `asserts` / `AUTHORED` / `CORROBORATED` edge records that THAT
+/// agent stated (or re-asserted, `CORROBORATED`) THAT content. Carried onto a
+/// successor (which `evolve_step` writes under the caller's `agent_id`), a
+/// canonical or a merged claim, it would record the agent asserting content
+/// it never saw, and strip the retired claim of the record of who stated it. Ruling R-133 generalised this from step lineages
 /// (U047 sub-decision A) to every replacement (supersede SPEC §5.1, K1).
 /// Edges from other sources (a paper's `asserts`, a workflow's `AUTHORED`)
 /// keep the relationship's ordinary rule.
-pub(crate) const STEP_LINEAGE_AGENT_AUTHORSHIP_RELATIONSHIPS: &[&str] = &["asserts", "AUTHORED"];
+pub(crate) const STEP_LINEAGE_AGENT_AUTHORSHIP_RELATIONSHIPS: &[&str] = &[
+    "asserts",
+    crate::AUTHORED_RELATIONSHIP,
+    crate::CORROBORATED_RELATIONSHIP,
+];
 
 /// Every replacement ([`migrate_superseded_edges`],
 /// [`repair_marked_duplicate`], [`migrate_consolidated_edges`]) leaves an

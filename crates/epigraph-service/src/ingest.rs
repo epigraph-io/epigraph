@@ -34,11 +34,11 @@ pub use walk::{
     do_ingest_document, do_ingest_document_in_workflow, do_ingest_document_reporting,
     do_ingest_document_spine, ingest_claim_labels, ingest_document_walk, is_synthetic_key,
     literature_evidence_body, preflight_write_authority, refuse_bad_author_ids,
-    refuse_lineage_relationships, refuse_out_of_range_confidences,
-    refuse_unresolved_relationship_paths, resolve_doi, spine_walk, unreadable_workflow,
-    AuthorCandidate, IngestAuthorReport, IngestDocumentResponse, IngestDocumentSpineResponse,
-    IngestHost, IngestLevels, IngestTenancy, RefusedRootAttach, ReplacedAuthor,
-    SourceDigestMismatch,
+    refuse_corroborated_relationships, refuse_lineage_relationships,
+    refuse_out_of_range_confidences, refuse_unresolved_relationship_paths, resolve_doi, spine_walk,
+    unreadable_workflow, AuthorCandidate, IngestAuthorReport, IngestDocumentResponse,
+    IngestDocumentSpineResponse, IngestHost, IngestLevels, IngestTenancy, RefusedRootAttach,
+    ReplacedAuthor, SourceDigestMismatch,
 };
 
 // ────────────────────────────────────────────────────────────────────────────

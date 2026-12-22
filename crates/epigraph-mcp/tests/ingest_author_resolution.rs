@@ -2771,3 +2771,61 @@ async fn a_name_only_reingest_cannot_find_an_unnamed_person_by_spelling(pool: Pg
         "CALIBRATION: a named person is reported by spelling: {also}"
     );
 }
+
+/// Ownership spec P4 re-verbs only a claim re-assertion (`CORROBORATED`).
+/// Paper authorship is not one: the ingest's `agent -authored-> paper` edge
+/// keeps its lower-case spelling, its ingest-written shape and its writer
+/// (`ingest_walk`'s `create_ingest_written_edge_if_absent_conn`), and a
+/// re-ingest of the same document converges on it instead of adding a
+/// `CORROBORATED` (or an upper-case `AUTHORED`) edge onto the paper.
+#[sqlx::test(migrations = "../../migrations")]
+async fn paper_authorship_stays_the_lower_case_authored_edge_on_a_re_ingest(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let name = "Orlaith Pennywhistle";
+    let doi = "10.9999/p4-paper-authorship-pin";
+
+    // `(relationship, ingest marker present)` of every agent -> paper edge.
+    let agent_paper_edges = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, bool)>(
+                "SELECT e.relationship, e.properties ? 'ingest_written' \
+                   FROM edges e JOIN papers p ON p.id = e.target_id \
+                  WHERE e.source_type = 'agent' AND e.target_type = 'paper' AND p.doi = $1 \
+                  ORDER BY e.relationship, e.created_at",
+            )
+            .bind(doi)
+            .fetch_all(&pool)
+            .await
+            .expect("agent -> paper edges")
+        }
+    };
+
+    ingest_wait(&server, &pool, doc(doi, json!([{"name": name}]))).await;
+    let author = name_key_node(&pool, name).await.expect("name-key node");
+    let first = agent_paper_edges().await;
+    assert_eq!(
+        first.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(),
+        vec!["authored"],
+        "the paper's authorship edge is the lower-case `authored`: {first:?}"
+    );
+    assert!(
+        first.iter().all(|e| e.1),
+        "written by the ingest's own writer (ingest-marked): {first:?}"
+    );
+    assert_eq!(authored_edges(&pool, author, doi).await, 1);
+
+    ingest_wait(&server, &pool, doc(doi, json!([{"name": name}]))).await;
+    let again = agent_paper_edges().await;
+    assert_eq!(
+        again, first,
+        "a re-ingest converges on the paper's `authored` edge: no CORROBORATED, no AUTHORED, \
+         no second `authored`"
+    );
+    assert!(
+        again
+            .iter()
+            .all(|(r, _)| !r.eq_ignore_ascii_case(epigraph_db::CORROBORATED_RELATIONSHIP)),
+        "{again:?}"
+    );
+}

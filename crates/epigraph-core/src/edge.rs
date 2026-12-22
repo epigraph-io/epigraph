@@ -116,6 +116,40 @@ pub mod relationships {
         relationship.eq_ignore_ascii_case(SUPERSEDES)
     }
 
+    /// `agent -CORROBORATED-> claim`: the agent said again what the claim
+    /// already says, without writing or restating it (ownership spec P4).
+    /// The re-assertion acts write it: an MCP content-hash dedup hit, a
+    /// novelty-gate attach and an author's REST re-submit. `AUTHORED` keeps
+    /// only "wrote or restated". It carries no belief mass: no factor type,
+    /// no recompute, no sheaf restriction (the evidence row a corroboration
+    /// writes is what counts).
+    ///
+    /// Not the claim -> claim `corroborates` ([`CASE_FOLDED_RELATIONSHIPS`]),
+    /// which is independent evidence and moves belief. Relationships are
+    /// never case-folded beyond that closed list, so the two names stay
+    /// distinct; this one must never join a folded or `lower()`-keyed list.
+    pub const CORROBORATED: &str = "CORROBORATED";
+
+    /// The code [`CORROBORATED_ACT_ONLY`] opens with.
+    pub const CORROBORATED_ACT_ONLY_CODE: &str = "COR01";
+
+    /// The refusal every generic edge writer (and every ingest) answers a
+    /// [`CORROBORATED`] edge with, in any spelling.
+    pub const CORROBORATED_ACT_ONLY: &str =
+        "COR01: a CORROBORATED edge records that an agent re-asserted a claim it did not write \
+         (a submit_claim or memorize dedup hit, a novelty-gate attach, an author's POST \
+         /api/v1/claims re-submit), so only that act writes it; a generic edge write or an \
+         ingest never does, in any spelling (the claim -> claim evidence relationship is \
+         'corroborates'). Nothing was written";
+
+    /// Whether `relationship` is [`CORROBORATED`] in any ASCII case, the
+    /// lower-case `corroborated` included. An exact match, never a prefix:
+    /// `corroborates` is not it.
+    #[must_use]
+    pub fn is_act_only_corroborated(relationship: &str) -> bool {
+        relationship.eq_ignore_ascii_case(CORROBORATED)
+    }
+
     /// EVIDENCE OF EQUIVALENCE between two claims (lower case): the
     /// `edges_auto_factor` trigger maps it to a 0.95 `evidential_support`
     /// belief-propagation factor, so it moves belief. Written over HTTP
@@ -295,6 +329,48 @@ mod tests {
             vec![SAME_MEANING_AS.to_string()]
         );
         assert!(!is_symmetric_claim_relationship(SAME_MEANING_AS));
+    }
+
+    /// P4: `CORROBORATED` is refused in every spelling, is an exact match
+    /// (the evidence relationship `corroborates` is not it, in any case), and
+    /// never folds: it is outside the closed case-folded list, so it is stored
+    /// and matched byte for byte.
+    #[test]
+    fn corroborated_is_exact_and_never_folded() {
+        use relationships::{
+            canonical_relationship, is_act_only_corroborated, relationship_spellings,
+            CASE_FOLDED_RELATIONSHIPS, CORROBORATED, CORROBORATED_ACT_ONLY,
+            CORROBORATED_ACT_ONLY_CODE,
+        };
+        for r in [
+            "CORROBORATED",
+            "Corroborated",
+            "corroborated",
+            "cOrRoBoRaTeD",
+        ] {
+            assert!(is_act_only_corroborated(r), "{r}");
+        }
+        for r in [
+            "corroborates",
+            "CORROBORATES",
+            "corroborate",
+            "corroborated_by",
+            "CORROBORATED ",
+            "authored",
+            "AUTHORED",
+            "",
+        ] {
+            assert!(!is_act_only_corroborated(r), "{r}");
+        }
+        assert!(!CASE_FOLDED_RELATIONSHIPS
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(CORROBORATED)));
+        assert_eq!(canonical_relationship(CORROBORATED), CORROBORATED);
+        assert_eq!(
+            relationship_spellings(CORROBORATED),
+            vec![CORROBORATED.to_string()]
+        );
+        assert!(CORROBORATED_ACT_ONLY.starts_with(&format!("{CORROBORATED_ACT_ONLY_CODE}: ")));
     }
 
     #[test]
