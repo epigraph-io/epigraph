@@ -45,10 +45,11 @@ pub enum RotateOutcome {
     /// carries a `wrapped_key`, or the group carries a
     /// `properties->>'kms_key_ref'`.
     RetiringKeyUnrecoverable,
-    /// The submitted shares do not cover exactly the live roster the
-    /// transaction locked. `missing` are live members with no submitted share;
-    /// `unknown` are submitted shares naming an agent who is not a live member,
-    /// which includes one whose unrevoked row has LAPSED.
+    /// The submitted shares do not cover exactly the live roster.
+    /// `missing` are live members with no submitted share; `unknown` are
+    /// submitted shares naming an agent with no live membership row: not a
+    /// member, a lapsed one, or a live member through a role only, who has no
+    /// row to carry a share.
     RosterMismatch {
         missing: Vec<Uuid>,
         unknown: Vec<Uuid>,
@@ -259,19 +260,18 @@ impl GroupKeyEpochRepository {
     ///
     /// # The roster contract
     ///
-    /// `shares` must cover EXACTLY the live roster this transaction locked:
-    /// every live member gets a new share, and no share may name a non-member.
+    /// `shares` must cover EXACTLY the live roster, read once the locks are
+    /// held: every member on it gets a new share, and no share may name anyone
+    /// else.
     ///
     /// LIVE is migration 273's `epigraph_group_live_roster(group)`, not
     /// `revoked_at IS NULL` alone (backlog f712db53): a row can LAPSE without
     /// being revoked (migrations 164 and 235), its holder no longer reads the
     /// group, and a rotation that demanded a share for it would hand the new
     /// epoch's key to somebody who is not a member. A lapsed row is therefore
-    /// neither required nor accepted, and it is left exactly as it was: at the
-    /// retired epoch, with the share it already had. If the lapse is later
-    /// undone, that member holds no share for the current epoch until the next
-    /// rotation. A member DERIVED from a role binding (migration 165) holds no
-    /// row to carry a share, so it is not on this roster either.
+    /// neither required nor accepted, and it is left exactly as it was. A
+    /// member DERIVED from a role binding (migration 165) holds no row to carry
+    /// a share, so it is not on this roster either.
     ///
     /// This is what discharges the enforceable half of the deferred obligation
     /// `D-PR20-A` — an epoch advance is accompanied by a re-wrapped share for
@@ -284,13 +284,12 @@ impl GroupKeyEpochRepository {
     /// AAD's epoch component binds the wrap message; it is not a substitute.
     ///
     /// The rows are locked `FOR UPDATE`, which closes the concurrent-revocation
-    /// race. Liveness is read by a LATER statement, after both locks are held,
-    /// so a lapse that committed while this transaction waited is seen. A lapse
-    /// writes no `group_memberships` row, so one that commits after that read is
-    /// not serialised against the rotation and counts from the next one.
+    /// race. The live roster is read by a LATER statement, after both locks are
+    /// held, so what committed while this transaction waited is seen: a lapsed
+    /// member's share is refused, and a member added meanwhile is `missing`.
     ///
     /// The row lock does NOT close a concurrent `add_member`: row locks do not
-    /// prevent an INSERT, so a member added after this snapshot lands at epoch
+    /// prevent an INSERT, so a member added after that read lands at epoch
     /// N and is not re-wrapped here. That is the pre-existing check-then-act in
     /// `add_member`, not one this function introduces, and the guarantee is
     /// therefore stated over the roster the transaction saw.
@@ -332,8 +331,9 @@ impl GroupKeyEpochRepository {
         //
         // Every unrevoked row, lapsed ones INCLUDED: the removal path locks the
         // same rows in the same order. Do not narrow this statement to live
-        // members; which of these rows still count is decided further down.
-        let locked: Vec<(Uuid,)> = sqlx::query_as(
+        // members; the live roster is read further down. Only the LOCK is
+        // wanted here, not the rows.
+        sqlx::query(
             r#"
             SELECT agent_id
             FROM group_memberships
@@ -343,7 +343,7 @@ impl GroupKeyEpochRepository {
             "#,
         )
         .bind(group_id)
-        .fetch_all(&mut *conn)
+        .execute(&mut *conn)
         .await?;
 
         // The epoch being retired, locked for the life of the transaction.
@@ -387,23 +387,19 @@ impl GroupKeyEpochRepository {
                     .to_string(),
             })?;
 
-        // WHICH LOCKED ROWS STILL COUNT. A statement of its own, after both
-        // locks: inside the lock statement it would narrow the lock set and be
-        // answered from the snapshot taken before the wait. Intersected with
-        // the locked rows, because a member added since then is not locked.
-        // Migration 273 answers only a session that reads this group's roster;
-        // any other gets no row, and the rotation is refused.
-        let counted: Vec<(Uuid,)> =
+        // THE LIVE ROSTER. A statement of its own, after both locks: inside the
+        // lock statement it would narrow the lock set and be answered from the
+        // snapshot taken before the wait. It is NOT intersected with the locked
+        // rows: a member added during the wait is live, and belongs in
+        // `missing` when the submission has no share for it. Migration 273
+        // answers only a session that reads this group's roster; any other gets
+        // no row, and the rotation is refused.
+        let live: Vec<(Uuid,)> =
             sqlx::query_as("SELECT agent_id FROM public.epigraph_group_live_roster($1)")
                 .bind(group_id)
                 .fetch_all(&mut *conn)
                 .await?;
-        let counted: BTreeSet<Uuid> = counted.into_iter().map(|r| r.0).collect();
-        let live_set: BTreeSet<Uuid> = locked
-            .into_iter()
-            .map(|r| r.0)
-            .filter(|agent_id| counted.contains(agent_id))
-            .collect();
+        let live_set: BTreeSet<Uuid> = live.into_iter().map(|r| r.0).collect();
         let offered: BTreeSet<Uuid> = shares.iter().map(|(agent_id, _)| *agent_id).collect();
 
         // Two empty sets are equal, so the comparison below would accept them.

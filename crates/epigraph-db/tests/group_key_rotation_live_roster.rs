@@ -356,6 +356,45 @@ async fn a_member_who_lapses_during_the_lock_wait_gets_no_share(pool: PgPool) {
     assert_eq!(epochs(&pool, group).await, [(0, "active".to_string())]);
 }
 
+/// A member added while the rotation waits for its locks is on the live roster
+/// by the time the rotation reads it: a submission without a share for them is
+/// refused as incomplete, and one that covers them succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_member_added_during_the_lock_wait_is_required(pool: PgPool) {
+    let (admin, _) = fixture::seed_agent_with_group(&pool, "rotation-add-admin").await;
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "rotation-add-writer").await;
+    let (added, _) = fixture::seed_agent_with_group(&pool, "rotation-add-new").await;
+    let group = keyed_team(&pool, admin, writer).await;
+
+    let mut own = own_connection(&pool).await;
+    let mut blocker = own.begin().await.expect("blocker");
+    hold_row(&mut blocker, group, admin).await;
+    let rotation = tokio::spawn({
+        let pool = pool.clone();
+        async move { rotate_as(&pool, admin, group, shares(&[admin, writer])).await }
+    });
+    wait_until_blocked(&pool, &rotation).await;
+    GroupMembershipRepository::add_member(&pool, group, added, b"old-share", 0, "writer")
+        .await
+        .expect("add a member during the wait");
+    blocker.rollback().await.expect("release");
+
+    assert_eq!(
+        finish(rotation).await,
+        RotateOutcome::RosterMismatch {
+            missing: vec![added],
+            unknown: vec![],
+        }
+    );
+    assert_eq!(epochs(&pool, group).await, [(0, "active".to_string())]);
+
+    let outcome = rotate_as(&pool, admin, group, shares(&[admin, writer, added]))
+        .await
+        .expect("rotate_conn");
+    assert_eq!(outcome, rotated(3));
+    assert_eq!(held(&pool, group, added).await, (1, new_share(added)));
+}
+
 /// A rotation that starts while a removal is uncommitted waits for it, and
 /// then refuses a share for the removed member. Holds on the old code too.
 #[sqlx::test(migrations = "../../migrations")]
