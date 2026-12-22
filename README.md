@@ -15,6 +15,7 @@ each agent asserted, with what evidence, attested by which signer, and how
 those assertions combine into a defensible belief*. The rest of the
 epigraph-io stack is built on it.
 
+
 Who signs: the MCP server signs the claims its submission tools write with
 its own key, and the HTTP API signs the claims `POST /api/v1/claims` writes
 with the API's own key once `EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no
@@ -30,8 +31,9 @@ row carries a signature, not whether it verifies. See
 
 ## Who this is for
 
-- **Developers** who build EpiGraph into an application. You can use the Rust
-  crates directly, call the HTTP API, or drive it through the MCP server.
+- **Developers** who build an application on EpiGraph. Call the HTTP API or
+  drive it through the MCP server; a plugin links no kernel crates (see
+  [plugin integration](docs/architecture/plugin-integration.md)).
 - **Researchers and analysts** who query the graph from an MCP client such as
   Claude Code. The MCP tools cover recall, neighbourhood traversal,
   challenge and verify, and backlog management.
@@ -178,6 +180,9 @@ Everything else under `docs/` is listed, one line per area, in
 
 Newest first. Each line gives the commit that changed this file. Where a
 commit reached `main` through a merge, the PR is given as "via #N".
+
+- 2026-12-22 (backlog 6c4a5a5b): developers are pointed at the HTTP API and the
+  MCP server, not at the Rust crates.
 
 - 2026-11-27 (backlog 953d5707): the opening no longer says each agent signs
   what it asserts. The server attests: MCP with its key, the HTTP claim
