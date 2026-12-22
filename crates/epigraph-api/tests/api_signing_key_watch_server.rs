@@ -304,3 +304,61 @@ async fn the_server_stops_when_its_signing_key_is_revoked_under_it(pool: PgPool)
         "the stopped server's port {addr} still answers"
     );
 }
+
+/// Backlog d03c7e78, end to end: `bin/server.rs` reads
+/// `EPIGRAPH_API_SIGNER_AGENT_ID` and passes it on. A key of another agent
+/// than the one it names exits 1 before serving, naming both; the same key
+/// boots when the variable names its own agent.
+///
+/// Verified to fail: `bin/server.rs` passing `None` for the named signer ->
+/// the server serves on the other agent's key.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_server_refuses_a_key_of_another_agent_than_the_named_signer(pool: PgPool) {
+    let db_url = fixture::database_url_for(&pool).await;
+    let key = AgentSigner::generate();
+    let signer_id = epigraph_api::edge_signer::resolve_signer_agent(&pool, &key)
+        .await
+        .expect("a signer agent for the key");
+    let other = Uuid::new_v4();
+    let key_file = std::env::temp_dir().join(format!("api-named-signer-{}.hex", Uuid::new_v4()));
+    std::fs::write(&key_file, hex::encode(key.secret_key())).expect("key file");
+    let key_path = key_file.to_str().expect("utf-8 path").to_string();
+
+    let (code, refused, served) = tokio::task::spawn_blocking(move || {
+        let run = |named: Uuid| {
+            spawn_server(
+                &db_url,
+                &[
+                    ("EPIGRAPH_API_SIGNING_KEY_FILE", key_path.as_str()),
+                    ("EPIGRAPH_API_SIGNER_AGENT_ID", named.to_string().as_str()),
+                ],
+            )
+        };
+        let (mut server, rx) = run(other);
+        let mut refused = String::new();
+        let code = wait_exit(&mut server, &rx, &mut refused, Duration::from_secs(90));
+        drop(server);
+        let (mut server, rx) = run(signer_id);
+        let mut served = String::new();
+        wait_for_line(&mut server, &rx, &mut served, SERVING);
+        (code, refused, served)
+    })
+    .await
+    .expect("join");
+    std::fs::remove_file(&key_file).ok();
+
+    let refused = strip_ansi(&refused);
+    assert_eq!(code, Some(Some(1)), "a borrowed key exits 1:\n{refused}");
+    assert!(
+        !refused.contains(SERVING)
+            && refused.contains("is not the agent EPIGRAPH_API_SIGNER_AGENT_ID names")
+            && refused.contains(&signer_id.to_string())
+            && refused.contains(&other.to_string()),
+        "the refusal names both agents, before serving:\n{refused}"
+    );
+    let served = strip_ansi(&served);
+    assert!(
+        served.contains(SIGNING) && served.contains(&signer_id.to_string()),
+        "the named agent's own key boots:\n{served}"
+    );
+}

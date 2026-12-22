@@ -767,6 +767,20 @@ async fn the_boot_decision_says_what_it_logs() {
         unset.warnings,
         vec![edge_signer::UNSIGNED_AT_BOOT.to_string()]
     );
+    // A named signer with no key checks nothing, and the log says so.
+    for blank in [None, Some("  ")] {
+        let ignored = edge_signer::decide(&pool, blank, Some(Uuid::new_v4()), Refuse)
+            .await
+            .expect("no key still boots");
+        assert!(ignored.signer.is_none());
+        assert_eq!(
+            ignored.warnings,
+            vec![
+                edge_signer::UNSIGNED_AT_BOOT.to_string(),
+                edge_signer::SIGNER_NAME_IGNORED.to_string()
+            ]
+        );
+    }
 
     let dir = std::env::temp_dir().join(format!("r50-boot-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -892,12 +906,28 @@ async fn the_named_signer_agent_decides_whose_signing_row_boots() {
     let (api, api_key) = provision("our-api").await;
     let (rotated, rotated_key) = provision(edge_signer::SIGNER_DISPLAY_NAME).await;
 
-    for (other, key) in [(mcp, &mcp_key), (rotated, &rotated_key)] {
+    // Step 2's shape too: a key that is an agent's `agents.public_key`, of an
+    // agent registered under the API signer's own name.
+    let registered = AgentSigner::generate();
+    let registered_key = key_file(&dir, "registered.key", &registered);
+    let registered = edge_signer::resolve_signer_agent(&pool, &registered)
+        .await
+        .expect("registers a dedicated signer");
+
+    for (other, key) in [
+        (mcp, &mcp_key),
+        (rotated, &rotated_key),
+        (registered, &registered_key),
+    ] {
         let refused = edge_signer::decide(&pool, Some(key), Some(api), Refuse)
             .await
-            .expect_err("another agent's signing row is a borrowed key");
+            .expect_err("another agent's key is a borrowed key");
+        assert!(
+            !refused.contains(edge_signer::NOT_A_DEDICATED_SIGNER),
+            "says a dedicated signer is not one: {refused}"
+        );
         for part in [
-            edge_signer::NOT_A_DEDICATED_SIGNER,
+            edge_signer::NOT_THE_NAMED_SIGNER,
             edge_signer::ENV_SIGNER_AGENT_ID,
             edge_signer::ENV_ALLOW_BORROWED_SIGNER,
             &other.to_string(),

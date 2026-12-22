@@ -312,7 +312,8 @@ fn is_dedicated(agent: &epigraph_core::Agent) -> bool {
     agent.display_name.as_deref() == Some(SIGNER_DISPLAY_NAME)
 }
 
-/// The value of [`ENV_SIGNER_AGENT_ID`]: unset or blank names no agent.
+/// The value of [`ENV_SIGNER_AGENT_ID`]: unset or blank names no agent, so a
+/// blank value turns the check off.
 ///
 /// # Errors
 /// When it is set and not a UUID: an operator who named the signer believes
@@ -336,9 +337,21 @@ pub struct BootDecision {
     pub warnings: Vec<String>,
 }
 
-/// The refusal when the key resolves to an agent that is not a dedicated API
-/// signer (step 2 with `dedicated: false`, or any agent but the one
-/// [`ENV_SIGNER_AGENT_ID`] names): a BORROWED key (backlog d03c7e78). With
+/// Logged beside [`UNSIGNED_AT_BOOT`] when [`ENV_SIGNER_AGENT_ID`] names a
+/// signer but no key is configured: the name checks nothing.
+pub const SIGNER_NAME_IGNORED: &str = "EPIGRAPH_API_SIGNER_AGENT_ID is set but IGNORED: with no \
+     EPIGRAPH_API_SIGNING_KEY_FILE there is no key to check against the agent it names";
+
+/// The refusal when the key signs for an agent other than the one
+/// [`ENV_SIGNER_AGENT_ID`] names, whatever that agent is called: a BORROWED
+/// key, handled as [`NOT_A_DEDICATED_SIGNER`] is.
+pub const NOT_THE_NAMED_SIGNER: &str = "is not the agent EPIGRAPH_API_SIGNER_AGENT_ID names: the \
+     API would sign its HTTP edges AS that agent. Ruling R-50 gives the API a SEPARATE signer \
+     agent; configure that agent's key, or correct the id";
+
+/// The refusal when no signer is named and the key resolves to an agent that
+/// is not a dedicated API signer (step 2 with `dedicated: false`): a BORROWED
+/// key (backlog d03c7e78). With
 /// [`ENV_ALLOW_BORROWED_SIGNER`] set to `1` it is a warning
 /// instead, and [`BORROWED_SIGNER_ALLOWED`] follows it.
 pub const NOT_A_DEDICATED_SIGNER: &str = "is not a dedicated API signer agent: the API signs its \
@@ -407,7 +420,7 @@ pub const KEY_NOT_REGISTERED: &str = "no agent has the configured key, so it is 
 /// The boot decision for `key_file` (the value of [`ENV_KEY_FILE`]; unset or
 /// empty means no key). `expected` is the agent [`ENV_SIGNER_AGENT_ID`] names;
 /// `borrowed` says what to do with a borrowed key
-/// ([`NOT_A_DEDICATED_SIGNER`]).
+/// ([`NOT_A_DEDICATED_SIGNER`], [`NOT_THE_NAMED_SIGNER`]).
 ///
 /// # Errors
 /// When a key is configured and cannot be used (see the module docs),
@@ -419,9 +432,13 @@ pub async fn decide(
     borrowed: BorrowedSigner,
 ) -> Result<BootDecision, String> {
     let Some(path) = key_file.map(str::trim).filter(|p| !p.is_empty()) else {
+        let mut warnings = vec![UNSIGNED_AT_BOOT.to_string()];
+        if expected.is_some() {
+            warnings.push(SIGNER_NAME_IGNORED.to_string());
+        }
         return Ok(BootDecision {
             signer: None,
-            warnings: vec![UNSIGNED_AT_BOOT.to_string()],
+            warnings,
         });
     };
     let mut text = std::fs::read_to_string(path)
@@ -456,11 +473,10 @@ pub async fn decide(
     // the signer decides alone; without one, the agent's does.
     let borrowed_from = match (expected, how) {
         (Some(named), _) if named != signer_id => Some(format!(
-            "the key signs for agent {signer_id}, not for {named}, the agent \
-             {ENV_SIGNER_AGENT_ID} names; {signer_id}"
+            "the key signs for agent {signer_id}, which {NOT_THE_NAMED_SIGNER} (it names {named})"
         )),
         (None, SignerResolution::AgentPublicKey { dedicated: false }) => Some(format!(
-            "the key is the public key of agent {signer_id}, which"
+            "the key is the public key of agent {signer_id}, which {NOT_A_DEDICATED_SIGNER}"
         )),
         _ => None,
     };
@@ -469,12 +485,12 @@ pub async fn decide(
         match borrowed {
             BorrowedSigner::Refuse => {
                 return Err(format!(
-                    "{ENV_KEY_FILE}: {whose} {NOT_A_DEDICATED_SIGNER}. Set \
+                    "{ENV_KEY_FILE}: {whose}. Set \
                      {ENV_ALLOW_BORROWED_SIGNER}=1 to start anyway"
                 ))
             }
             BorrowedSigner::Allow => warnings.push(format!(
-                "{ENV_KEY_FILE}: {whose} {NOT_A_DEDICATED_SIGNER}. {BORROWED_SIGNER_ALLOWED}"
+                "{ENV_KEY_FILE}: {whose}. {BORROWED_SIGNER_ALLOWED}"
             )),
         }
     } else if how == SignerResolution::Created {
