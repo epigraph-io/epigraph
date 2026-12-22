@@ -20,7 +20,9 @@ use epigraph_api::middleware::bearer::AuthContext;
 use epigraph_api::middleware::bearer::RequireScopeWrite;
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::versioning::{retract_claim, RetractRequest};
+use epigraph_api::routes::versioning::{
+    mark_duplicate, retract_claim, DedupRequest, RetractRequest,
+};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
@@ -369,6 +371,47 @@ async fn the_author_retracts_its_claim_and_the_replay_makes_it_inert(pool: PgPoo
         Some(0.5),
         "Z, backed by nothing else, is vacated to the explicit vacuous cache"
     );
+}
+
+/// `POST /claims/:id/dedup` on a retracted claim is a 409 that says why, and
+/// the retraction stands: same record, `supersedes` still NULL, no identity
+/// edge. Red before (backlog 5f0c974a): 200, and the retracted claim was also
+/// a duplicate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retracted_claim_cannot_be_marked_a_duplicate(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (h, hg) = seed_agent_with_group(&pool, "retract-http-human").await;
+    let x = claim_of(&pool, h, hg, "public", "the retracted finding").await;
+    let y = claim_of(&pool, h, hg, "public", "the retraction notice").await;
+    let canonical = claim_of(&pool, h, hg, "public", "the finding, restated").await;
+    let _ = retract_claim(
+        ViewerExtractor(viewer(&pool, h).await),
+        State(state.clone()),
+        human(h, &["claims:write"]),
+        Path(x),
+        body(y),
+    )
+    .await
+    .expect("retract");
+    let (before, edges) = (record(&pool, x).await, edges_of(&pool, x).await);
+
+    let err = mark_duplicate(
+        ViewerExtractor(viewer(&pool, h).await),
+        State(state.clone()),
+        Some(axum::Extension(human(h, &["claims:write"]).0)),
+        Path(x),
+        Json(DedupRequest {
+            canonical_id: canonical,
+            reason: None,
+        }),
+    )
+    .await
+    .expect_err("a retracted claim is not a duplicate");
+    let (status, b) = rendered(err).await;
+    assert_eq!(status, 409, "{b}");
+    assert!(b.to_string().contains("already retired"), "says why: {b}");
+    assert_eq!(record(&pool, x).await, before, "the retraction stands");
+    assert_eq!(edges_of(&pool, x).await, edges, "no identity edge");
 }
 
 /// A `reader` of the owning group can read X but may not retire it:

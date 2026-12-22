@@ -1187,6 +1187,12 @@ moved by a non-owner.
 
 ## mark_duplicate
 
+**An already-retired duplicate is refused** (backlog 5f0c974a). The act marks
+a CURRENT claim only. A claim that another act already retired (a supersede, a
+retraction, a deprecation, a withdrawal) is refused with nothing written, also
+when its own `supersedes` is empty: the claim keeps the retirement record it
+has, and an un-mark cannot make a retracted claim current again.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.

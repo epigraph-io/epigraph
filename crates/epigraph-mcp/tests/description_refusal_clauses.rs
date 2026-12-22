@@ -102,6 +102,11 @@ const CLAUSES: &[(&str, &str, &str)] = &[
         "the refusal's machine-readable rule",
     ),
     (
+        "mark_duplicate",
+        "already retired (superseded, retracted or deprecated) is refused",
+        "a claim another act retired is not marked a duplicate",
+    ),
+    (
         "supersede_claim",
         "(authorship is not enough)",
         "authoring the claim does not admit the supersede",
