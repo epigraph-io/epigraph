@@ -387,6 +387,15 @@ nothing is changed and the classification is returned as it stands. The repo wra
 (`ClaimRepository::publicize_conn`) answers `not_found` as a missing claim and any refusal as a
 designed refusal, so a caller never sees a partial act.
 
+**The claim's provenance history turns public only in part** (migration 441). Its `provenance_log`
+rows that carry no payload (create, update) become public with it. A row that carries a
+`patch_payload` written while the claim was a group's (a patch's before and after values, a
+`mark_duplicate` reason) keeps its tenancy: that group still reads it, and nobody else does. A patch
+made after the publish is public. So a reader outside the group cannot tell from the ledger that
+earlier patches exist, and must not read it as complete. Narrowing the claim again re-stamps every
+row, and publishing it a second time leaves every payload row then on it with the group. The rows
+about the claim's edges, evidence and traces follow their own record, patches included.
+
 ### 4.3 `epigraph_share_claims_with_team(p_claim_ids uuid[], p_group_id uuid, p_reason text)`
 
 This handles `private → team`. Each claim must be `('group', H)`, where `H` is the caller's home

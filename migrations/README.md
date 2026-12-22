@@ -7399,6 +7399,24 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **441**: `provenance_patch_rows_keep_tenancy` (backlog 4e88eb1c, the open question of 95c3f4fc).
+  421 re-stamps a `provenance_log` row whenever its record's pair changes, in both directions, so
+  publishing a group claim also published its earlier patches, whose `patch_payload` holds the
+  values the patch replaced. Re-states 421's `epigraph_provenance_log_follow()` (md5 precondition
+  on 421's body, 55000 otherwise; owner and ACL unchanged) with one more condition: a claim's
+  group-visible row that carries a payload is never re-stamped public. Its payload-free rows
+  (create, update) still go public, a patch made after the publish is public, and narrowing or
+  moving a claim still re-stamps every row. Keyed on the payload, not on `action = 'patch'` (a
+  `mark_duplicate` row carries a free-text reason). Fails closed: a row written while the claim was
+  public, narrowed and widened again stays the group's. Evidence, trace, frame, edge and agent rows
+  are unchanged. Pinned by `epigraph-db/tests/provenance_log_tenancy.rs` and, for the operator
+  CLI's follow check, `epigraph-cli/tests/operator_restrict.rs`. **Predeploy check** (not
+  retroactive: a payload row already public stays public): `SELECT count(*) FROM provenance_log
+  WHERE record_type = 'claim' AND visibility = 'public' AND patch_payload IS NOT NULL`. Undo:
+  `docs/runbooks/441-undo.sql` (publishes nothing by itself). **Deploy order:** either order for
+  the servers; install the operator CLI built with this change alongside it (an older one refuses,
+  and rolls back, a reversal that widens a claim with a payload row).
+  **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

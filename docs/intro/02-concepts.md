@@ -92,6 +92,11 @@ Three rules fall out of this pattern:
    was true or false. The noun/verb split affects what *writers
    create*, not what the audit log records.
 
+   Who may *read* a row follows its record, with one exception: when a
+   claim is published, patches recorded while it was private stay
+   readable only by the group that wrote them. The history a public
+   reader sees can therefore be partial.
+
 A useful mental check when modelling new data: ask "does this thing
 have stable identity, or is it an event?" Stable identity → noun-claim,
 keyed by `(content_hash, agent_id)`. Event → verb-edge, with `created_at`

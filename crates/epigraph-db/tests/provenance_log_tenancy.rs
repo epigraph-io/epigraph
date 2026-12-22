@@ -19,6 +19,9 @@
 //!   about its evidence, edges and reasoning traces (which the claim's
 //!   propagation re-stamps); narrowing a frame or scoping an agent hides
 //!   theirs.
+//! * Except that a claim's patch row is never WIDENED (migration 441, backlog
+//!   4e88eb1c): publishing a claim leaves its earlier patch rows with the group
+//!   that wrote them.
 //! * A row whose record does not exist is an ORPHAN: no application session
 //!   reads it, and the backfill classifies existing rows the same way.
 //! * A session records provenance only about a record it reads, and no
@@ -32,6 +35,11 @@
 //! adds, so they run on a pre-421 schema: with
 //! `migrations/421_provenance_log_tenancy.sql` moved out of the directory both
 //! fail on the stranger's first read (it reads the private patch).
+//!
+//! With 421's follow body in force (what `docs/runbooks/441-undo.sql`
+//! restores), `publishing_a_claim_leaves_its_earlier_patch_rows_with_the_group`
+//! and `an_owner_change_of_a_public_claim_does_not_widen_a_kept_patch_row` fail
+//! on the stranger's read of the pre-publish patch.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -933,4 +941,305 @@ async fn a_live_patch_and_the_migration_do_not_deadlock(pool: PgPool) {
         ),
         "the backfill stamps the patch's row"
     );
+}
+
+/// One claim row written as `ProvenanceRepository::append` writes it, with
+/// `action` and no payload; its id.
+async fn payload_free_row(pool: &PgPool, client: Uuid, claim: Uuid, action: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO provenance_log \
+           (record_type, record_id, action, submitted_by, principal_id, authorization_chain, \
+            authorization_type, content_hash, provenance_sig, token_jti, scopes_used) \
+         VALUES ('claim', $1, $2, $3, $3, ARRAY[$3], 'auto_policy', '\\x00', '\\x', \
+                 gen_random_uuid(), ARRAY['claims:write']) RETURNING id",
+    )
+    .bind(claim)
+    .bind(action)
+    .bind(client)
+    .fetch_one(pool)
+    .await
+    .expect("a payload-free row")
+}
+
+/// `action`, plus the marker when there is a payload, of every row about
+/// `record` that `viewer`'s stamped application session reads.
+async fn history_as(w: &World, viewer: &Viewer, record: Uuid) -> Vec<String> {
+    let mut read = w.scoped.read_as(viewer).await.expect("stamped read");
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT action || COALESCE(':' || (patch_payload->>'marker'), '') \
+           FROM provenance_log WHERE record_id = $1 ORDER BY 1",
+    )
+    .bind(record)
+    .fetch_all(&mut *read)
+    .await
+    .expect("stamped read of a claim's history");
+    read.commit().await.expect("close read");
+    rows
+}
+
+/// The shipped publish act, as the application role stamped from `viewer`.
+async fn publish(w: &World, viewer: &Viewer, claim: Uuid) {
+    let mut tx = w.scoped.begin_as(viewer).await.expect("stamped tx");
+    let outcome: String = sqlx::query_scalar(
+        "SELECT outcome FROM public.epigraph_publicize_claims(ARRAY[$1]::uuid[], 'publish it')",
+    )
+    .bind(claim)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("publish");
+    tx.commit().await.expect("commit the publish");
+    assert_eq!(outcome, "publicized", "PREMISE: the act widened the claim");
+}
+
+/// A world whose group claim is owned by a person who may publish it, that
+/// person's viewer, and the claim.
+async fn publishable(pool: &PgPool) -> (World, Viewer, Uuid, Uuid) {
+    let w = world(pool).await;
+    let (person, home) = fixture::seed_human_operator(pool, "prov-publisher").await;
+    let claim = fixture::seed_group_claim(pool, person, home, "prov publishable claim").await;
+    let viewer = Viewer::resolve(pool, person)
+        .await
+        .expect("publisher viewer");
+    (w, viewer, home, claim)
+}
+
+/// Migration 441 (backlog 4e88eb1c). Publishing publishes what the claim says
+/// now: a stranger reads the claim's payload-free rows and any LATER patch, and
+/// no row whose payload was written while the claim was the group's, whatever
+/// its action. A member reads all of them, and narrowing hides all of them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publishing_a_claim_leaves_its_earlier_patch_rows_with_the_group(pool: PgPool) {
+    let (w, member, home, claim) = publishable(&pool).await;
+    payload_free_row(&pool, w.client, claim, "create").await;
+    seeded_row(&pool, w.client, "claim", claim, "before-publish").await;
+    // The other claim row the API writes with a payload (a free-text reason).
+    sqlx::query(APPEND_SQL)
+        .bind("claim")
+        .bind(claim)
+        .bind("mark_duplicate")
+        .bind(w.client)
+        .bind("dup-reason")
+        .execute(&pool)
+        .await
+        .expect("a mark_duplicate row");
+    assert!(
+        history_as(&w, &w.stranger, claim).await.is_empty(),
+        "calibration: the claim starts private"
+    );
+
+    publish(&w, &member, claim).await;
+    seeded_row(&pool, w.client, "claim", claim, "after-publish").await;
+
+    let public_history = strings(&["create", "patch:after-publish"]);
+    assert_eq!(
+        history_as(&w, &w.stranger, claim).await,
+        public_history,
+        "a stranger reads the payload-free rows and the later patch, and no earlier payload"
+    );
+    let unstamped: Vec<String> = sqlx::query_scalar(
+        "SELECT patch_payload->>'marker' FROM provenance_log WHERE patch_payload IS NOT NULL",
+    )
+    .fetch_all(&w.plain)
+    .await
+    .expect("unstamped read of provenance_log");
+    assert_eq!(
+        unstamped,
+        strings(&["after-publish"]),
+        "an unstamped application session read a payload from before the publish"
+    );
+    let all = strings(&[
+        "create",
+        "mark_duplicate:dup-reason",
+        "patch:after-publish",
+        "patch:before-publish",
+    ]);
+    assert_eq!(
+        history_as(&w, &member, claim).await,
+        all,
+        "the group that wrote the patches still reads them"
+    );
+    assert_eq!(
+        pair_of(&pool, "before-publish").await,
+        ("group".to_string(), home, None, "record".to_string()),
+        "the row keeps the pair it was written with"
+    );
+
+    // Narrowing still re-stamps every row, a kept one included: here to a
+    // different group than the one that wrote it.
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(w.group)
+        .execute(&pool)
+        .await
+        .expect("narrow the claim");
+    assert!(
+        history_as(&w, &w.stranger, claim).await.is_empty(),
+        "narrowing hides every row"
+    );
+    assert_eq!(
+        history_as(&w, &w.member, claim).await,
+        all,
+        "every row follows the claim to the group it narrowed to"
+    );
+
+    // Widened again, the row written while public stays with the group too:
+    // the ledger does not record that it was once public, and it fails closed.
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SELECT set_config('epigraph.allow_declassify', 'yes', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("arm the widening");
+    sqlx::query("UPDATE claims SET visibility = 'public' WHERE id = $1")
+        .bind(claim)
+        .execute(&mut *tx)
+        .await
+        .expect("widen again");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        history_as(&w, &w.stranger, claim).await,
+        strings(&["create"]),
+        "after a second widening no payload row is public"
+    );
+}
+
+/// 441's condition reads where the claim now is, not where it was: an owner
+/// change of a claim that is ALREADY public fires the follow arm too, and must
+/// not widen the row the publish kept.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_owner_change_of_a_public_claim_does_not_widen_a_kept_patch_row(pool: PgPool) {
+    let (w, member, home, claim) = publishable(&pool).await;
+    let create = payload_free_row(&pool, w.client, claim, "create").await;
+    seeded_row(&pool, w.client, "claim", claim, "before-publish").await;
+    publish(&w, &member, claim).await;
+
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(w.group)
+        .execute(&pool)
+        .await
+        .expect("a maintenance re-own of the public claim");
+
+    let moved: (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM provenance_log WHERE id = $1")
+            .bind(create)
+            .fetch_one(&pool)
+            .await
+            .expect("create row");
+    assert_eq!(
+        moved,
+        ("public".to_string(), w.group),
+        "CALIBRATION: the follow arm ran and moved the public row"
+    );
+    assert_eq!(
+        history_as(&w, &w.stranger, claim).await,
+        strings(&["create"]),
+        "the re-own published the kept patch"
+    );
+    assert_eq!(
+        pair_of(&pool, "before-publish").await.1,
+        home,
+        "the kept row stays with the group that wrote it"
+    );
+}
+
+/// 441 touches a claim's rows only: evidence, trace and edge rows follow their
+/// record in both directions, as 421 left them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publishing_a_claim_still_widens_the_rows_of_its_derived_records(pool: PgPool) {
+    let (w, member, _, claim) = publishable(&pool).await;
+    let evidence = fixture::seed_evidence(&pool, claim, "document").await;
+    let other = fixture::seed_public_claim(&pool, w.member_agent, "prov other end").await;
+    let edge = fixture::seed_edge(&pool, claim, other).await;
+    seeded_row(&pool, w.client, "evidence", evidence, "evidence-row").await;
+    seeded_row(&pool, w.client, "edge", edge, "edge-row").await;
+    assert!(
+        markers_as(&w, &w.stranger).await.is_empty(),
+        "calibration: both records start private"
+    );
+    publish(&w, &member, claim).await;
+    assert_eq!(
+        markers_as(&w, &w.stranger).await,
+        strings(&["edge-row", "evidence-row"]),
+    );
+}
+
+/// `docs/runbooks/441-undo.sql` returns the catalog to the one below 441, twice,
+/// widens no row by itself, and both files refuse a body they do not know.
+#[sqlx::test(migrations = false)]
+async fn the_441_undo_restores_421s_body_and_publishes_nothing(pool: PgPool) {
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/441-undo.sql"),
+    )
+    .expect("441-undo.sql");
+    let migrate_to = |version: i64| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.expect("acquire");
+            let done = migrator_through(&MIGRATOR, version).run(&mut *conn).await;
+            sqlx::query("RESET ALL")
+                .execute(&mut *conn)
+                .await
+                .expect("RESET ALL");
+            done
+        }
+    };
+    migrate_to(440).await.expect("migrate below 441");
+    let before = catalog(&pool).await;
+    migrate_to(441).await.expect("migrate to 441");
+    assert_eq!(
+        catalog(&pool).await.symmetric_difference(&before).count(),
+        2,
+        "441 changes one function's body and nothing else"
+    );
+
+    let (w, member, home, claim) = publishable(&pool).await;
+    seeded_row(&pool, w.client, "claim", claim, "kept").await;
+    publish(&w, &member, claim).await;
+    let kept = ("group".to_string(), home, None, "record".to_string());
+    assert_eq!(pair_of(&pool, "kept").await, kept);
+
+    for run in ["first", "second"] {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
+        assert_eq!(
+            catalog(&pool)
+                .await
+                .symmetric_difference(&before)
+                .collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "after the {run} run the catalog is exactly the one below 441"
+        );
+        assert_eq!(pair_of(&pool, "kept").await, kept, "the undo widened a row");
+    }
+
+    // A later re-statement (one comment line is enough) is never reverted.
+    sqlx::raw_sql(
+        "DO $x$ DECLARE d text := pg_get_functiondef(\
+           'public.epigraph_provenance_log_follow()'::regprocedure); \
+         BEGIN EXECUTE replace(d, 'RETURN NULL;', 'RETURN NULL; -- later'); END $x$",
+    )
+    .execute(&pool)
+    .await
+    .expect("a later re-statement");
+    let migration = MIGRATOR
+        .iter()
+        .find(|m| m.version == 441)
+        .expect("441 is embedded")
+        .sql
+        .to_string();
+    for (what, sql) in [("441", &migration), ("441-undo", &undo)] {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let err = sqlx::raw_sql(sql)
+            .execute(&mut *conn)
+            .await
+            .expect_err("a body neither file knows is refused");
+        let code = err
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.to_string());
+        assert_eq!(code.as_deref(), Some("55000"), "{what}: {err}");
+        sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.ok();
+    }
 }
