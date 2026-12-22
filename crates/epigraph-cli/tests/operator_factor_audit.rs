@@ -1073,3 +1073,62 @@ async fn factor_audit_unframed_only_leaves_framed_rows(pool: PgPool) {
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &fx.role).await;
 }
+
+/// Make a committed row a candidate. The state machine only goes the other
+/// way (417), so its trigger is off for this one statement.
+async fn as_candidate(pool: &PgPool, table: &str, id: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "UPDATE {table} SET candidate_state = 'candidate' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .expect("candidate row");
+    tx.commit().await.unwrap();
+}
+
+/// Review of #1422, finding 5: an edge the mint would not couple is no re-key
+/// target. Three pairs, each with one other in-force edge, uncommitted in a
+/// different way (the edge itself, its source claim, its target claim), so
+/// each condition alone decides one pair; the fourth pair is the control.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_never_rekeys_to_an_uncommitted_edge_or_endpoint(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let mut rows = Vec::new();
+    for case in ["edge", "source", "target", "committed"] {
+        let a = fixture::seed_public_claim(&pool, author, &format!("{case} a")).await;
+        let b = fixture::seed_public_claim(&pool, author, &format!("{case} b")).await;
+        let old = edge(&pool, a, b, "corroborates", "{}").await;
+        let other = edge(&pool, b, a, "corroborates", "{}").await;
+        let factor = factor_of(&pool, old).await.0;
+        retract(&pool, old).await;
+        match case {
+            "edge" => as_candidate(&pool, "edges", other).await,
+            "source" => as_candidate(&pool, "claims", b).await,
+            "target" => as_candidate(&pool, "claims", a).await,
+            _ => {}
+        }
+        rows.push((case, factor));
+    }
+    let dir = scratch_dir();
+    let dry = dir.join("candidates.jsonl");
+    let r = audit(&dsn, operator, "D,D2", &dry, None);
+    assert_eq!(r.code, 0, "{}", r.show());
+    for (case, factor) in rows {
+        let want = if case == "committed" {
+            "D2_edge_retracted_pair_live"
+        } else {
+            "D_edge_retracted"
+        };
+        assert_eq!(manifest_line(&dry, factor)["class"], want, "{case}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
