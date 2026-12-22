@@ -2981,11 +2981,19 @@
       do await load();
       while (claimId && !has() && next && pages < FIND_PAGES);
       if (!claimId || has() || !next) return;
-      const body = await getJSON(cfg.claim + encodeURIComponent(claimId), signal);
+      let body;
+      try {
+        body = await getJSON(cfg.claim + encodeURIComponent(claimId), signal);
+      } catch (e) {
+        // The pages already read are still worth showing.
+        if (isAbort(e)) throw e;
+        return;
+      }
       const prov = body.provenance;
       const at = prov && prov.status === 'ok' ? Date.parse(prov.data.filed_at) : NaN;
       if (!Number.isFinite(at)) return;
-      // The filter is exclusive and claims are filed to the microsecond.
+      // `from` is inclusive. The step back only guards against rounding: a
+      // Date holds milliseconds, and claims are filed to the microsecond.
       from = new Date(at - 1).toISOString();
       tl.page = { claims: [], links: [] };
       next = null;
