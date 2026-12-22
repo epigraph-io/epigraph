@@ -7399,6 +7399,21 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **451**: `idx_tasks_workflow_created_id` (backlog 716288f9). `GET /api/v1/tasks?workflow_id=..`
+  returned every task of the workflow when sent without `limit`, and read and sorted all of them
+  even with one, since the only index was `idx_tasks_workflow (workflow_id)`. The listing now pages
+  by keyset (default 50, `truncated` and `next_cursor`), and this btree on `tasks (workflow_id,
+  created_at, id)` makes the workflow and the position index conditions in the order served. One
+  `CREATE INDEX CONCURRENTLY` in a `-- no-transaction` file: it blocks no writer; a failed build
+  leaves an INVALID index to drop first (see "Recovery" below). `tasks` has no row security, so no
+  leakproof condition applies. `idx_tasks_workflow` stays; its lookups are now covered by the new
+  index's leading column, and dropping it is a separate change. Pinned by
+  `epigraph-db/src/repos/task.rs`'s `a_workflow_page_is_read_off_its_index_until_the_451_undo` (the
+  generic plan before and after the undo) and `tenancy_migration_shape.rs` (applied and valid).
+  **Measure first:** `SELECT count(*), pg_size_pretty(pg_relation_size('tasks')) FROM tasks` (the
+  build's cost). Undo: `docs/runbooks/451-undo.sql`, outside a transaction. **Deploy order:** either
+  order with the binary, which never names the index; before 451 a page is correct but sorts the
+  workflow's tasks. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

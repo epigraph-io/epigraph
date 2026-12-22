@@ -1,0 +1,17 @@
+-- ===================================================================
+-- 451-undo.sql: take migration 451 (`idx_tasks_workflow_created_id`; backlog
+-- 716288f9) back out, on the migration (superuser) DSN.
+--
+-- ORDER: either order with the binary, which never names the index. Without
+-- it a workflow's task listing serves the same pages, but reads and sorts all
+-- the workflow's tasks for each one (`idx_tasks_workflow` still finds them).
+--
+-- RUN IT OUTSIDE A TRANSACTION (no BEGIN, no `psql -1`): DROP INDEX
+-- CONCURRENTLY refuses a transaction block (25001). It waits for the
+-- transactions using `tasks` and blocks no reader or writer.
+--
+-- WHAT IT LEAVES: every `tasks` row; `idx_tasks_workflow`; 451's
+-- `_sqlx_migrations` row, so re-introducing the index is a NEW migration.
+-- Idempotent.
+-- ===================================================================
+DROP INDEX CONCURRENTLY IF EXISTS public.idx_tasks_workflow_created_id;

@@ -1,0 +1,22 @@
+-- no-transaction
+--
+-- 451 (backlog 716288f9): the keyset index of a workflow's task listing.
+-- `TaskRepository::list_by_workflow` (GET /api/v1/tasks?workflow_id=..) reads
+-- one page of a workflow's tasks in `(created_at, id)` order from a position.
+-- The only index on the workflow was `idx_tasks_workflow (workflow_id)`, so
+-- every page, however small, read and sorted all the workflow's tasks. Here
+-- the workflow and the position are both index conditions and the order is
+-- the index's, so a page reads the rows it serves (plus, with a `state`
+-- filter, the rows of other states it steps over).
+--
+-- `idx_tasks_workflow` is left in place: this index's leading column covers
+-- its lookups, but dropping it is a separate change.
+--
+-- INVALID-INDEX TRAP: a cancelled or failed CONCURRENTLY build leaves an
+-- INVALID index of this name, and IF NOT EXISTS then skips it on a re-run.
+-- Recovery: DROP INDEX CONCURRENTLY idx_tasks_workflow_created_id, re-apply.
+--
+-- Exactly one statement (see migrations/README.md, "`-- no-transaction`
+-- migrations"). Undo: docs/runbooks/451-undo.sql.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_tasks_workflow_created_id
+    ON public.tasks (workflow_id, created_at, id);

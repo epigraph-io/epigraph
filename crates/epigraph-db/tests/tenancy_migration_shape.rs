@@ -89,6 +89,11 @@ const INDEX_MIGRATIONS: &[(&str, &str)] = &[
     ),
     // Backlog d639d492: the anti-symmetric pair key for `shifted_to`.
     ("358_shifted_to_edge_type.sql", "edges_shifted_to_pair_uniq"),
+    // Backlog 716288f9: the keyset index of a workflow's task listing.
+    (
+        "451_idx_tasks_workflow_created_id.sql",
+        "idx_tasks_workflow_created_id",
+    ),
 ];
 
 /// `-- no-transaction` index files whose index no longer exists at head: 312 and
