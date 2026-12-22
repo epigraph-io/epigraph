@@ -25,7 +25,7 @@ mod viewer_fixture;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
-use epigraph_api::middleware::bearer::{AuthContext, ViewerExtractor};
+use epigraph_api::middleware::bearer::{AuthContext, RequireScopeWrite, ViewerExtractor};
 use epigraph_api::middleware::ClientType;
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
@@ -122,7 +122,7 @@ async fn http_supersede_embeds_the_replacement_on_the_app_role(pool: PgPool) {
     let resp = epigraph_api::routes::versioning::supersede_claim(
         ViewerExtractor(viewer),
         State(state),
-        Some(Extension(writer_token(agent))),
+        RequireScopeWrite(writer_token(agent)),
         Path(old),
         Json(req),
     )

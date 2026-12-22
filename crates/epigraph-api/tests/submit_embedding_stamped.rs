@@ -40,7 +40,7 @@ use axum::extract::State;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::{Extension, Json};
 use epigraph_api::create_router;
-use epigraph_api::middleware::bearer::{AuthContext, ViewerExtractor};
+use epigraph_api::middleware::bearer::{AuthContext, RequireScopeWrite, ViewerExtractor};
 use epigraph_api::middleware::ClientType;
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
@@ -493,7 +493,7 @@ async fn supersede_embeds_the_replacement_on_the_callers_stamp(pool: PgPool) {
     let (status, Json(body)) = epigraph_api::routes::versioning::supersede_claim(
         ViewerExtractor(Viewer::resolve(&pool, h).await.expect("viewer")),
         State(state),
-        Some(human_token(h)),
+        RequireScopeWrite(human_token(h).0),
         axum::extract::Path(old),
         Json(epigraph_api::routes::versioning::SupersedeRequest {
             content: restated.clone(),

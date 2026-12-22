@@ -17,9 +17,9 @@
 mod viewer_fixture;
 
 use axum::extract::{Path, State};
-use axum::Extension;
 use axum::Json;
 use epigraph_api::middleware::bearer::AuthContext;
+use epigraph_api::middleware::bearer::RequireScopeWrite;
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::middleware::ClientType;
 use epigraph_api::routes::versioning::{supersede_claim, SupersedeRequest};
@@ -46,8 +46,8 @@ async fn app_role_state(pool: &PgPool) -> AppState {
     state
 }
 
-fn auth(agent: Uuid, scopes: &[&str]) -> Option<Extension<AuthContext>> {
-    Some(Extension(AuthContext {
+fn auth(agent: Uuid, scopes: &[&str]) -> RequireScopeWrite {
+    RequireScopeWrite(AuthContext {
         client_id: Uuid::new_v4(),
         agent_id: Some(agent),
         owner_id: Some(Uuid::new_v4()),
@@ -59,7 +59,7 @@ fn auth(agent: Uuid, scopes: &[&str]) -> Option<Extension<AuthContext>> {
         elevation: None,
         admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
         delegated_by: None,
-    }))
+    })
 }
 
 async fn supersede_as(

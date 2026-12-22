@@ -272,17 +272,10 @@ pub struct VersionHistoryResponse {
 pub async fn supersede_claim(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
     Path(claim_id): Path<Uuid>,
     Json(request): Json<SupersedeRequest>,
 ) -> Result<(StatusCode, Json<SupersessionResponse>), ApiError> {
-    let auth = auth_ctx
-        .ok_or(ApiError::Unauthorized {
-            reason: "supersede requires authentication".into(),
-        })?
-        .0;
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
-
     // 1. Validate content is not empty
     if request.content.trim().is_empty() {
         return Err(ApiError::ValidationError {
@@ -818,22 +811,15 @@ pub async fn supersede_claim(
 pub async fn mark_duplicate(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
-    Path(dup_id): Path<Uuid>,
-    Json(req): Json<DedupRequest>,
-) -> Result<Json<DedupResponse>, ApiError> {
-    let auth = auth_ctx
-        .ok_or(ApiError::Unauthorized {
-            reason: "dedup requires authentication".into(),
-        })?
-        .0;
     // `claims:write`, not `claims:admin` (batch OA1, operator decision D1):
     // marking a claim a duplicate is the caller's own write to that claim; the
     // cascade that re-points OTHER writers' edges is administrative, runs on the
     // maintenance connection and is deferred to the replay timer. Who may ask is
     // the per-claim rule below.
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
-
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
+    Path(dup_id): Path<Uuid>,
+    Json(req): Json<DedupRequest>,
+) -> Result<Json<DedupResponse>, ApiError> {
     let principal = auth.owner_id.unwrap_or(auth.client_id);
     tracing::info!(
         principal = %principal,
@@ -1357,16 +1343,9 @@ pub fn unmark_refusal(e: epigraph_engine::admin_cascade::UnmarkRefusal) -> ApiEr
 pub async fn unmark_duplicate(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
     Path(dup_id): Path<Uuid>,
 ) -> Result<Json<UndedupResponse>, ApiError> {
-    let auth = auth_ctx
-        .ok_or(ApiError::Unauthorized {
-            reason: "undedup requires authentication".into(),
-        })?
-        .0;
-    crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
-
     let db = |e: epigraph_db::DbError| ApiError::InternalError {
         message: format!("DB error: {e}"),
     };
