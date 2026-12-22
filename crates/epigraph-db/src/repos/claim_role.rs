@@ -10,7 +10,7 @@
 //! |---|---|
 //! | [`ClaimRole::Procedural`] | the claim, or an ancestor at most [`ROLE_MAX_DEPTH`] `decomposes_to` hops above it, is a ROOT (no in-force `decomposes_to` in-edge from a current claim), reached over in-force edges from current parents, and stamped as a workflow tree (`properties.source_type = 'workflow'` on a root AUTHORED by the registered `workflow-ingest` system agent; the property alone is caller-set); and no root the walk reaches is unstamped. A git-history tree is not procedural while its marker is pending |
 //! | [`ClaimRole::Rule`] | labelled `rule` AND an in-force `rule_conclusion` out-edge to a current claim |
-//! | [`ClaimRole::Compound`] | an in-force `decomposes_to` out-edge to a current claim |
+//! | [`ClaimRole::Compound`] | an in-force `decomposes_to` out-edge to a current claim, where the edge is owned or co-owned by the claim's own group or is a public (world-group) decomposition (a PRIVATE decomposition another group added is ignored) |
 //! | [`ClaimRole::Atom`] | an in-force `decomposes_to` in-edge from a current claim, and none out |
 //! | [`ClaimRole::Standalone`] | no in-force `decomposes_to` in either direction |
 //!
@@ -103,7 +103,15 @@ macro_rules! role_max_depth {
     };
 }
 
-/// An in-force `decomposes_to` OUT-edge from `$alias` to a current claim.
+/// An in-force `decomposes_to` OUT-edge from `$alias` to a current claim,
+/// whose edge is owned or co-owned by `$alias`'s own group, or is a public
+/// (world-group) decomposition, or `$alias` has no owner group. A PRIVATE
+/// decomposition owned by another group is ignored, so an outsider cannot flip
+/// a claim to compound and thereby freeze its cached belief (the claim's own
+/// evidence would otherwise stop driving its score). A world-owned edge is a
+/// public decomposition: its target is public too (the edge owner is the MEET
+/// of its endpoints, so a private child forces a private edge), so it reaches
+/// no hidden child and cannot freeze a belief — it counts.
 macro_rules! has_decomposition {
     () => {
         "EXISTS (SELECT 1 FROM edges role_out \
@@ -113,7 +121,11 @@ macro_rules! has_decomposition {
             AND role_out.target_type = 'claim' \
             AND role_out.relationship = 'decomposes_to' \
             AND (role_out.valid_to IS NULL OR role_out.valid_to > now()) \
-            AND COALESCE(role_child.is_current, true))"
+            AND COALESCE(role_child.is_current, true) \
+            AND ($alias.owner_group_id IS NULL \
+                 OR role_out.owner_group_id = $alias.owner_group_id \
+                 OR role_out.co_owner_group_id = $alias.owner_group_id \
+                 OR role_out.owner_group_id = '00000000-0000-0000-0000-000000000000'))"
     };
 }
 
