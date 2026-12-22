@@ -113,6 +113,8 @@ async fn refresh_sets_then_clears_promotable(pool: PgPool) {
     let parent = insert_claim(&pool, agent, "rwp-parent").await;
     let variant = insert_claim(&pool, agent, "rwp-variant").await;
     link_variant(&pool, variant, parent).await;
+    // The refresh edits the variant claim, so its caller writes its group.
+    let owner = fixture::adopt_claim(&pool, variant).await;
 
     // Phase 1: variant 12/12 over a 0.5 parent → promotable. Flag written true.
     seed_runs(&pool, parent, 5, 5).await;
@@ -120,7 +122,7 @@ async fn refresh_sets_then_clears_promotable(pool: PgPool) {
     let j1 = result_json(
         tools::workflows::refresh_workflow_promotion(
             &server,
-            &viewer,
+            &owner,
             EvaluateWorkflowPromotionParams {
                 workflow_id: variant.to_string(),
                 window: Some(50),
@@ -147,7 +149,7 @@ async fn refresh_sets_then_clears_promotable(pool: PgPool) {
     let j2 = result_json(
         tools::workflows::refresh_workflow_promotion(
             &server,
-            &viewer,
+            &owner,
             EvaluateWorkflowPromotionParams {
                 workflow_id: variant.to_string(),
                 window: Some(50),

@@ -11,10 +11,10 @@
 //! # `plan_index` is a mutable edge property
 //!
 //! The ingest executor records `{"level", "plan_index"}` on each `executes`
-//! edge. Any writer of the plan's group can rewrite those properties with
-//! `patch_edge`, or retract the edge, and nothing in the edge mutation paths
-//! looks at `relationship` (measured; see the read-contract tests). So this
-//! module never REPAIRS an order:
+//! edge. A live admin of a group-private plan's group can rewrite those
+//! properties with `patch_edge`, or retract the edge (anyone else is refused
+//! `WEX02`; see the read-contract tests). So this module never REPAIRS an
+//! order:
 //!
 //! * an index or level that is not a JSON integer `>= 0` fitting `u32` makes
 //!   the edge UNINDEXED: counted, not an item, never given a synthetic index;
@@ -35,6 +35,14 @@
 //! order the other plan-order readers use (ruling R-81). It is passed through
 //! as read, never an input of [`wfd1`], never used to order `items`, and never
 //! attested: a resolver that pins a plan reads `items` alone.
+//!
+//! # `owner_group_id` is not digested
+//!
+//! [`FrozenPlan::owner_group_id`] is the `workflows` row's owner group (the
+//! team that owns this generation), passed through as read. It is never an
+//! input of [`wfd1`], so a digest pinned before the field existed still
+//! equals the echo. A resolver that checks the owning team reads it from the
+//! plan body; a body without it (an older server) carries no owner to check.
 
 use std::collections::BTreeSet;
 
@@ -166,6 +174,9 @@ pub struct FrozenPlanInput {
     /// The `workflows` row is retired (`retired_at` set).
     pub retired: bool,
     pub submitter: Option<Uuid>,
+    /// The `workflows` row's `owner_group_id`. Copied to
+    /// [`FrozenPlan::owner_group_id`]; never digested.
+    pub owner_group_id: Uuid,
     pub edges: Vec<ExecutesEdge>,
     /// The level-2 steps in `step_follows` chain order, as read. Copied to
     /// [`FrozenPlan::chain_order`]; nothing here reads it.
@@ -207,6 +218,12 @@ pub struct FrozenPlan {
     #[serde(default)]
     pub retired: bool,
     pub submitter: Option<Uuid>,
+    /// The `workflows` row's owner group: the team that owns this generation,
+    /// as distinct from each item's own `owner_group_id`. OUTSIDE the
+    /// [`wfd1`] digest (not digested, not attested), so it changes no echo
+    /// and no pinned digest. Required: no default stands in for a missing
+    /// owner.
+    pub owner_group_id: Uuid,
     /// Live, indexed, readable targets in `plan_index` order.
     pub items: Vec<FrozenPlanItem>,
     /// Live edges the caller can see whose target it cannot read. A count,
@@ -364,6 +381,7 @@ pub fn assemble(input: FrozenPlanInput) -> FrozenPlan {
         truth_value: input.truth_value,
         retired: input.retired,
         submitter: input.submitter,
+        owner_group_id: input.owner_group_id,
         items,
         hidden_count,
         unindexed_edges,

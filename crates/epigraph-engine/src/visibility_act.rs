@@ -798,9 +798,10 @@ pub struct PlanBoundary {
     pub claim_id: Uuid,
     /// Edges from the root.
     pub depth: u32,
-    /// The definer's refusal (`refused_not_author`, `refused_not_private`,
+    /// The definer's refusal (`refused_not_writer`, `refused_not_private`,
     /// `refused_sealed`, `refused_not_admin`, `refused_not_team_writer`,
-    /// `refused_not_human`), `not_found` (no longer readable), or
+    /// `refused_not_human`; `refused_not_author` on a database below
+    /// migration 430), `not_found` (no longer readable), or
     /// `not_current` (a superseded claim, not walked into).
     pub reason: String,
     /// The reason in words.

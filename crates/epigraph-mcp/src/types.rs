@@ -18,7 +18,7 @@ macro_rules! novelty_threshold_doc {
              dedup). Default 0.05: a nearer match returns the EXISTING claim id instead of \
              inserting a new claim, and ",
             $corroborates,
-            " (an evidence row, its BBA combined into the claim's belief, an AUTHORED edge \
+            " (an evidence row, its BBA combined into the claim's belief, a CORROBORATED edge \
              from you; the claim's truth_value, labels and content stay its owner's): the \
              response carries deduplicated.by='novelty_gate' and corroboration.evidence_id. \
              If you cannot write that claim, or it has a different visibility than this \
@@ -1063,6 +1063,12 @@ pub struct FindWorkflowParams {
 
     #[schemars(description = "Maximum number of workflows to return (default 5)")]
     pub limit: Option<i64>,
+
+    #[schemars(
+        description = "Portability filter: \"portable\" (only workflows their owning team marked portable), \"host:<name>\" (marked as needing that host) or \"host-bound\" (every workflow NOT marked portable). Unmarked hierarchical workflows and every flat workflow claim count as host-bound. Omit for no filter."
+    )]
+    #[serde(default)]
+    pub portability: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1291,6 +1297,12 @@ pub struct ListWorkflowsParams {
         description = "When true, also list deprecated workflows: a hierarchical lineage every generation of which that you can read was retired by deprecate_workflow (its `retired_at` is set; each entry reports `retired_at` and `head_deprecated`) and a flat workflow claim that is no longer current. A lineage whose head is deprecated but which still has a live generation is listed either way. Defaults to false."
     )]
     pub include_deprecated: Option<bool>,
+
+    #[schemars(
+        description = "Portability filter, as find_workflow's: \"portable\", \"host:<name>\" or \"host-bound\" (unmarked counts as host-bound). A lineage is tested on its live generation (live_workflow_id; the head when none is live). \"portable\" and \"host:<name>\" list no flat workflow claims. Omit for no filter."
+    )]
+    #[serde(default)]
+    pub portability: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1312,6 +1324,12 @@ pub struct FindWorkflowHierarchicalParams {
         description = "Minimum truth value (belief) to surface; defaults to 0.3. Rows deprecate_workflow retired (`retired_at` set) are hidden unless min_truth is at or below 0.05: pass 0.0 to include deprecated workflows. Exception: with resolve_to_latest=true the lineage head of each matched canonical_name is always returned, flagged `lineage_head_deprecated` when it is retired, whatever min_truth is."
     )]
     pub min_truth: Option<f64>,
+
+    #[schemars(
+        description = "Portability filter, as find_workflow's: \"portable\", \"host:<name>\" or \"host-bound\" (unmarked counts as host-bound). Every returned row passes it; with resolve_to_latest a lineage head that does not pass is left out, and the rows that do still say whether they are the head. Omit for no filter."
+    )]
+    #[serde(default)]
+    pub portability: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1352,7 +1370,7 @@ pub struct ReportHierarchicalOutcomeParams {
     pub step_executions: Vec<HierarchicalStepExecution>,
 
     #[schemars(
-        description = "Summary of what happened (e.g. 'Completed in 45s, all checks passed'). Stored on the report's row (at most 65536 bytes): readable by whoever reads the workflow when you have authority over it (its submitter, the submitter's operator, an agent acting for either, a writer of its owner group, or an admin), otherwise only by your own group."
+        description = "Summary of what happened (e.g. 'Completed in 45s, all checks passed'). Stored on the report's row (at most 65536 bytes): readable by whoever reads the workflow when you have authority over it (a live writer of its owner group, or an admin), otherwise only by your own group."
     )]
     pub outcome_details: String,
 
@@ -1404,6 +1422,26 @@ pub struct StartWorkflowRunParams {
     )]
     #[serde(default)]
     pub canonical_name: Option<String>,
+
+    #[schemars(
+        description = "Refuse to start, writing nothing, unless the generation to lock passes this portability filter (\"portable\", \"host:<name>\" or \"host-bound\"; unmarked counts as host-bound). With canonical_name the live head is tested; an older generation is never substituted. A marker counts only while this plan has the wfd1 it was set on; a plan edited since is unmarked."
+    )]
+    #[serde(default)]
+    pub portability: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetWorkflowPortabilityParams {
+    #[schemars(
+        description = "The `workflows`-table id of the generation to mark (one generation; a later generation starts unmarked)."
+    )]
+    pub workflow_id: String,
+
+    #[schemars(
+        description = "\"portable\" (runs in any agent harness: its steps name no host container path, chat tool or host-only tool) or \"host:<name>\" (needs that host), or null to clear the marker (unmarked is host-bound). A marker is bound to the plan's current wfd1."
+    )]
+    #[serde(default)]
+    pub portability: Option<String>,
 }
 
 // ── Graph ──
@@ -1749,8 +1787,10 @@ pub struct SubmitClaimResponse {
 /// and the independent corroboration a Dempster-Shafer belief is built to
 /// count was lost. Now the submission's evidence is attached to the existing
 /// claim instead (`novelty_gate::corroborate`): an evidence row, its BBA
-/// combined into the claim's belief, and an `AUTHORED` edge from the caller
-/// marked `corroboration: true`. No claim row is written, and the existing
+/// combined into the claim's belief, and a `CORROBORATED` edge from the
+/// caller marked `corroboration: true` (not `AUTHORED`: the caller re-asserted
+/// the claim, it did not write it; ownership spec P4). No claim row is
+/// written, and the existing
 /// claim's `truth_value`, labels and content are its owner's and unchanged.
 ///
 /// When the caller may not attach to that claim, or attaching would move its
@@ -2233,7 +2273,7 @@ pub struct LinkHierarchicalParams {
     pub relationship: String,
 
     #[schemars(
-        description = "Entity type of the source, validated against the entity_types registry. Default \"claim\". executes, invokes, depends_on and related_to take \"workflow\" here (invokes also \"claim\", for a step claim); asserts takes \"agent\". A workflow source requires authority over that workflow, as add_step does (its submitter, the submitter's operator or delegate, or a writer of its owner group), and a step-claim source of invokes requires it over every workflow executing that step; a refusal writes nothing."
+        description = "Entity type of the source, validated against the entity_types registry. Default \"claim\". executes, invokes, depends_on and related_to take \"workflow\" here (invokes also \"claim\", for a step claim); asserts takes \"agent\". A workflow source requires authority over that workflow, as add_step does (a live writer of its owner group), and a step-claim source of invokes requires it over every workflow executing that step; a refusal writes nothing."
     )]
     #[serde(default)]
     pub source_type: Option<String>,
@@ -2384,7 +2424,7 @@ pub struct LinkAlternativeParams {
     pub claim_b: String,
 
     #[schemars(
-        description = "Entity type of claim_a: \"claim\" (default) or \"workflow\". It must equal target_type: two rival claims, or two rival workflows reaching the same goal (backlog 41d7b27a). A workflow pair needs both workflows readable, any group-private one in a group your agent can write (the edge takes that group's tenancy), and authority over claim_a's workflow, as add_step needs (its submitter, the submitter's operator or delegate, or a writer of its owner group); a refusal writes nothing."
+        description = "Entity type of claim_a: \"claim\" (default) or \"workflow\". It must equal target_type: two rival claims, or two rival workflows reaching the same goal (backlog 41d7b27a). A workflow pair needs both workflows readable, any group-private one in a group your agent can write (the edge takes that group's tenancy), and authority over claim_a's workflow, as add_step needs (a live writer of its owner group); a refusal writes nothing."
     )]
     #[serde(default)]
     pub source_type: Option<String>,
@@ -2828,6 +2868,10 @@ pub struct FindWorkflowResult {
     /// workflow that the caller can read (backlog 41d7b27a), `[]` when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<WorkflowReference>>,
+    /// The portability marker (backlog 893cb6d6): `"portable"` or
+    /// `"host:<name>"`, null when unmarked (host-bound). A flat workflow claim
+    /// has no marker: null.
+    pub portability: Option<String>,
 }
 
 /// The promotion gate's verdict on a workflow variant as discovery shows it.
@@ -3518,13 +3562,13 @@ pub struct PublicizeClaimsParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ShareClaimsWithTeamParams {
     #[schemars(
-        description = "UUIDs of PRIVATE claims (owned by your home group) to move into a team (1 to 500). You must have written each claim, or be an admin of your home group. All or nothing. Visibility stays group-only: the team's members can read them afterwards. Public and team claims are refused; publicize_claims publishes. Give claim_ids or selection, not both."
+        description = "UUIDs of PRIVATE claims (owned by your home group) to move into a team (1 to 500). You need your own live writer or admin membership of your home group, whoever wrote each claim (writing a claim alone does not let you move it). All or nothing. Visibility stays group-only: the team's members can read them afterwards. Public and team claims are refused; publicize_claims publishes. Give claim_ids or selection, not both."
     )]
     #[serde(default)]
     pub claim_ids: Vec<String>,
 
     #[schemars(
-        description = "Instead of claim_ids: a root claim and the closure to walk from it (by default what it decomposes_to and supports, outgoing, 3 edges deep). Every claim reached that you may share moves with the root; a claim you may not (public, already a team's, written by someone else, sealed, superseded) is a boundary: listed with its reason, left untouched, and not walked through. A claim you cannot read is never followed or named. All or nothing, at most 500 claims."
+        description = "Instead of claim_ids: a root claim and the closure to walk from it (by default what it decomposes_to and supports, outgoing, 3 edges deep). Every claim reached that you may share moves with the root; a claim you may not (public, already a team's, private to a home group you do not write, sealed, superseded) is a boundary: listed with its reason, left untouched, and not walked through. A claim you cannot read is never followed or named. All or nothing, at most 500 claims."
     )]
     #[serde(default)]
     pub selection: Option<SelectionParams>,

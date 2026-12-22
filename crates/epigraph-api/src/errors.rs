@@ -296,6 +296,18 @@ pub enum ApiError {
         message: String,
     },
 
+    /// `403`, `not_owner` with `rule = "not_claim_admin"` (ownership P1): the
+    /// act RETIRES the claim (`POST /api/v1/claims/:id/retract`), which needs
+    /// an ADMIN of the group that owns it, and the caller writes that group
+    /// but is not an admin there (and lacks `claims:admin`). Nothing was
+    /// written. A caller holding no write membership at all is
+    /// [`ApiError::ClaimNotWritable`] instead.
+    #[error("{message}")]
+    ClaimNotAdmin {
+        claim_id: uuid::Uuid,
+        message: String,
+    },
+
     /// `400` with an RFC 6749 §5.2 token-endpoint error body,
     /// `{"error": <code>, "error_description": <text>}`, for a client that
     /// must act on the code: the elevate grant's device-flow-style polling
@@ -610,6 +622,19 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if let ApiError::ClaimNotAdmin { claim_id, message } = &self {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "not_owner",
+                    "message": message,
+                    "claim_id": claim_id,
+                    "rule": epigraph_auth::claim_act::NOT_CLAIM_ADMIN_RULE,
+                    "retryable": false,
+                })),
+            )
+                .into_response();
+        }
         // The compound write guard's refusal (backlog 7435772c): the shared
         // machine-keyed body, with the message beside it.
         if let ApiError::CompoundTarget { message, data } = &self {
@@ -725,9 +750,9 @@ impl IntoResponse for ApiError {
                 "maintenance_surface_not_served",
                 None,
             ),
-            ApiError::EdgeNotOwned { .. } | ApiError::ClaimNotWritable { .. } => {
-                (StatusCode::FORBIDDEN, "not_owner", None)
-            }
+            ApiError::EdgeNotOwned { .. }
+            | ApiError::ClaimNotWritable { .. }
+            | ApiError::ClaimNotAdmin { .. } => (StatusCode::FORBIDDEN, "not_owner", None),
             // Answered above with its own body; kept here so the match stays
             // exhaustive.
             ApiError::OAuthGrantError { error, .. } => (StatusCode::BAD_REQUEST, *error, None),

@@ -518,6 +518,9 @@ async fn a_flat_rerun_reports_nothing(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let viewer = fixture::public_viewer(&pool).await;
     let id = common::seed_workflow_claim(&pool, "u017-flat", &["s1"]).await;
+    // Ownership P1: a flat deprecation needs a live ADMIN of each claim's owner
+    // group; the stdio agent administers its personal group, which now owns them.
+    common::own_by_stdio_agent(&pool, &server, id).await;
     let first = tools::workflows::deprecate_workflow(&server, &viewer, params(id, false), None)
         .await
         .expect("first");
@@ -553,8 +556,8 @@ async fn an_unknown_id_is_an_error(pool: PgPool) {
 
 /// Over the authenticated transport a stranger may not deprecate a workflow
 /// another agent submitted: refused by the workflow authority rule, nothing
-/// written. The submitter may; so may the audited admin arm, which records
-/// exactly one `workflows.admin_write` row.
+/// written. The submitter (an admin of the owner group here) may; a live
+/// `claims:admin` grant may not, and leaves no `workflows.admin_write` row.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stranger_cannot_deprecate_a_submitted_workflow(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -579,7 +582,7 @@ async fn a_stranger_cannot_deprecate_a_submitted_workflow(pool: PgPool) {
     .await
     .expect_err("a stranger must not deprecate another agent's workflow");
     assert!(
-        err.message.contains("was submitted by agent"),
+        err.message.contains("of the workflow's owner group"),
         "refused by the workflow authority rule: {}",
         err.message
     );
@@ -599,8 +602,8 @@ async fn a_stranger_cannot_deprecate_a_submitted_workflow(pool: PgPool) {
     .expect("the submitter deprecates its own workflow");
     assert!(!is_current(&pool, owned[0]).await);
 
-    // CALIBRATION: the audited admin arm may, on another submitted workflow,
-    // and the write is audited exactly once.
+    // A live claims:admin grant is no arm of a retirement (ruling 99bf36ee):
+    // refused as the stranger was, nothing written, nothing audited.
     let other = ingest(
         &pool,
         &server,
@@ -609,35 +612,44 @@ async fn a_stranger_cannot_deprecate_a_submitted_workflow(pool: PgPool) {
         "u017-owned-admin",
     )
     .await;
+    let other_claims = executed(&pool, other, &["0", "1", "2"]).await;
     let (admin_token, admin_viewer) = common::server_admin(&server).await;
     seed_admin_grant(&pool, &admin_token).await;
     let admin = admin_token.agent_id.expect("admin agent");
-    tools::workflows::deprecate_workflow(
-        &server,
-        &admin_viewer,
-        params(other, false),
-        Some(&admin_token),
-    )
-    .await
-    .expect("a live claims:admin grant deprecates another agent's workflow");
-    assert!(retired(&pool, other).await);
-    assert_eq!(workflow_admin_audits(&pool, admin).await, 1, "audited once");
-    let audited: Option<String> = sqlx::query_scalar(
-        "SELECT details->>'workflow_id' FROM security_events \
-          WHERE event_type = 'workflows.admin_write' AND agent_id = $1",
-    )
-    .bind(admin)
-    .fetch_one(&pool)
-    .await
-    .expect("audit row");
-    assert_eq!(audited, Some(other.to_string()));
+    refused_to_an_admin_token(&server, &admin_viewer, &admin_token, params(other, false)).await;
+    assert!(!retired(&pool, other).await, "row untouched");
+    for c in &other_claims {
+        assert!(is_current(&pool, *c).await, "claim {c} untouched");
+    }
+    assert_eq!(workflow_admin_audits(&pool, admin).await, 0, "no audit row");
+}
+
+/// `deprecate_workflow` by a live `claims:admin` grant that administers no
+/// owner group: refused by the owner-group gate, offering no admin path.
+async fn refused_to_an_admin_token(
+    server: &epigraph_mcp::EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    token: &epigraph_auth::AuthContext,
+    params: DeprecateWorkflowParams,
+) {
+    let err = tools::workflows::deprecate_workflow(server, viewer, params, Some(token))
+        .await
+        .expect_err("claims:admin retires no workflow");
+    assert!(
+        err.message
+            .contains("is not a live admin of the workflow's owner group")
+            && !err.message.contains("claims:admin"),
+        "refused by the owner-group gate: {}",
+        err.message
+    );
 }
 
 /// A workflow with no recorded submitter is platform corpus (U005, default
 /// decision A): over the authenticated transport even its original ingester
-/// is refused, and only the audited admin arm admits.
+/// is refused unless it administers the row's owner group, and `claims:admin`
+/// admits nobody to a retirement (ruling 99bf36ee).
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_legacy_workflow_is_deprecated_only_through_the_audited_admin_arm(pool: PgPool) {
+async fn a_legacy_workflow_is_deprecated_only_by_an_admin_of_its_owner_group(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let (_owner, owner_token, owner_viewer) = seed_caller(&pool, &["claims:write"]).await;
     let wf = ingest(
@@ -666,7 +678,7 @@ async fn a_legacy_workflow_is_deprecated_only_through_the_audited_admin_arm(pool
     .await
     .expect_err("claims:write alone may not deprecate a legacy workflow");
     assert!(
-        err.message.contains("no recorded submitter"),
+        err.message.contains("of the workflow's owner group"),
         "refused by the legacy rule: {}",
         err.message
     );
@@ -678,33 +690,15 @@ async fn a_legacy_workflow_is_deprecated_only_through_the_audited_admin_arm(pool
     let (admin_token, admin_viewer) = common::server_admin(&server).await;
     seed_admin_grant(&pool, &admin_token).await;
     let admin = admin_token.agent_id.expect("admin agent");
-    tools::workflows::deprecate_workflow(
-        &server,
-        &admin_viewer,
-        params(wf, false),
-        Some(&admin_token),
-    )
-    .await
-    .expect("the audited admin arm deprecates a legacy workflow");
+    refused_to_an_admin_token(&server, &admin_viewer, &admin_token, params(wf, false)).await;
+    assert!(!retired(&pool, wf).await, "row untouched");
     for c in &owned {
-        assert!(
-            !is_current(&pool, *c).await,
-            "claim {c} retired by the admin"
-        );
+        assert!(is_current(&pool, *c).await, "claim {c} untouched");
     }
-    assert_eq!(workflow_admin_audits(&pool, admin).await, 1);
-    let submitter_kind: Option<String> = sqlx::query_scalar(
-        "SELECT jsonb_typeof(details->'submitter') FROM security_events \
-          WHERE event_type = 'workflows.admin_write' AND agent_id = $1",
-    )
-    .bind(admin)
-    .fetch_one(&pool)
-    .await
-    .expect("audit row");
-    assert_eq!(submitter_kind.as_deref(), Some("null"));
+    assert_eq!(workflow_admin_audits(&pool, admin).await, 0, "no audit row");
 
-    // A writer of the row's owner group (here the agent that ingested it) is
-    // admitted on a legacy row through the owner-group writer arm.
+    // An admin of the row's owner group (here the agent that ingested it) is
+    // admitted on a legacy row through the owner-group arm.
     let own = ingest(
         &pool,
         &server,
@@ -760,7 +754,7 @@ async fn stdio_deprecation_needs_the_submitter(pool: PgPool) {
         .await
         .expect_err("a stdio caller that did not submit the workflow is refused");
     assert!(
-        err.message.contains("submitted by agent"),
+        err.message.contains("of the workflow's owner group"),
         "{}",
         err.message
     );
@@ -845,9 +839,9 @@ async fn cascade_refuses_when_any_descendant_is_anothers(pool: PgPool) {
     .await
     .expect_err("the owner of gen0 must not retire gen1, which another agent submitted");
     assert!(
-        err.message.contains("was submitted by agent")
-            && err.message.contains(&stranger.to_string()),
-        "refused over gen1's submitter: {}",
+        err.message.contains("of the workflow's owner group")
+            && err.message.contains(&stranger_group.to_string()),
+        "refused over gen1's owner group: {}",
         err.message
     );
     // ALL OR NOTHING: gen0, which the caller may deprecate, is untouched too.
@@ -869,10 +863,11 @@ async fn cascade_refuses_when_any_descendant_is_anothers(pool: PgPool) {
     assert!(retired(&pool, gen1).await);
 }
 
-/// The audited admin arm records one `workflows.admin_write` row PER target
-/// of a cascade, each naming its own workflow.
+/// A cascade by a live `claims:admin` grant that administers no target's
+/// owner group is refused whole (ruling 99bf36ee): every target stays live and
+/// no `workflows.admin_write` row is written.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_admin_cascade_audits_every_target(pool: PgPool) {
+async fn an_admin_token_cascades_over_nobodys_lineage(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let (_owner, owner_token, owner_viewer) = seed_caller(&pool, &["claims:write"]).await;
     let gen0 = ingest(
@@ -900,34 +895,11 @@ async fn an_admin_cascade_audits_every_target(pool: PgPool) {
         "calibration: no audit yet"
     );
 
-    tools::workflows::deprecate_workflow(
-        &server,
-        &admin_viewer,
-        params(gen0, true),
-        Some(&admin_token),
-    )
-    .await
-    .expect("the audited admin arm cascades over another agent's lineage");
+    refused_to_an_admin_token(&server, &admin_viewer, &admin_token, params(gen0, true)).await;
     for wf in [gen0, gen1] {
-        assert!(retired(&pool, wf).await, "{wf} deprecated");
+        assert!(!retired(&pool, wf).await, "{wf} untouched");
     }
-    assert_eq!(
-        workflow_admin_audits(&pool, admin).await,
-        2,
-        "one audit row per target"
-    );
-    let mut audited: Vec<String> = sqlx::query_scalar(
-        "SELECT details->>'workflow_id' FROM security_events \
-          WHERE event_type = 'workflows.admin_write' AND agent_id = $1",
-    )
-    .bind(admin)
-    .fetch_all(&pool)
-    .await
-    .expect("audit rows");
-    audited.sort();
-    let mut want = vec![gen0.to_string(), gen1.to_string()];
-    want.sort();
-    assert_eq!(audited, want, "each audit row names its own target");
+    assert_eq!(workflow_admin_audits(&pool, admin).await, 0, "no audit row");
 }
 
 /// The cascade follows the lineage TRANSITIVELY and only DOWNWARD: from gen0
@@ -1014,6 +986,10 @@ async fn a_flat_cascade_rerun_reports_nothing(pool: PgPool) {
     let parent = common::seed_workflow_claim(&pool, "u017-flat-parent", &["s1"]).await;
     let child = common::seed_workflow_claim(&pool, "u017-flat-child", &["s1"]).await;
     common::insert_claim_edge(&pool, child, parent, "variant_of").await;
+    // Ownership P1: a flat deprecation needs a live ADMIN of each claim's owner
+    // group; the stdio agent administers its personal group, which now owns them.
+    common::own_by_stdio_agent(&pool, &server, parent).await;
+    common::own_by_stdio_agent(&pool, &server, child).await;
 
     let first = tools::workflows::deprecate_workflow(&server, &viewer, params(parent, true), None)
         .await
@@ -1200,7 +1176,7 @@ async fn an_unauthorized_deprecation_takes_no_lineage_lock(pool: PgPool) {
     let ((res, stranger_took), ()) = tokio::join!(stranger_call, release);
     let err = res.expect_err("a stranger must not deprecate another agent's workflow");
     assert!(
-        err.message.contains("was submitted by agent"),
+        err.message.contains("of the workflow's owner group"),
         "refused by the workflow authority rule: {}",
         err.message
     );
@@ -1245,8 +1221,9 @@ async fn an_unauthorized_deprecation_takes_no_lineage_lock(pool: PgPool) {
 /// The owner's call passes the pre-lock check, then waits on the target row,
 /// which another transaction holds while it re-records the submitter as a
 /// stranger and moves the row into the stranger's group. When that commits,
-/// the owner no longer has authority (neither the submitter nor a writer of
-/// the owner group), and the call must refuse with nothing written. A fix that
+/// the owner no longer has authority (it administers no longer the owner
+/// group; the re-recorded submitter grants nothing either way), and the call
+/// must refuse with nothing written. A fix that
 /// checks only before the lock deprecates on a stale grant.
 #[sqlx::test(migrations = "../../migrations")]
 async fn authority_is_rechecked_under_the_lineage_lock(pool: PgPool) {
@@ -1300,8 +1277,8 @@ async fn authority_is_rechecked_under_the_lineage_lock(pool: PgPool) {
     );
     assert!(
         err.message
-            .contains(&format!("was submitted by agent {stranger}")),
-        "refused by the re-check, naming the NEW submitter: {}",
+            .contains(&format!("(owner group {stranger_group}): caller agent")),
+        "refused by the re-check, naming the NEW owner group: {}",
         err.message
     );
     assert!(!retired(&pool, wf).await, "row untouched");

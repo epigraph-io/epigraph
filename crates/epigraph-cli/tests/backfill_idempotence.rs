@@ -1621,15 +1621,17 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// publicize and share (the paper step); 413 re-states publicize again (the
 /// source-owned edge rule); 420 re-states 405's propagation (the vector store).
 /// 421 re-states none of them, but its `agents` follow trigger names 405's
-/// `scope_group_id`, which 405's undo drops, so 421's runbook goes first.
-/// 426 re-states 405's oracle (the experiment arms), so its runbook goes
-/// before 421's.
+/// `scope_group_id`, which 405's undo drops, so 421's runbook goes before
+/// 405's. 426 re-states 405's oracle (the experiment arms), so its runbook
+/// goes before 421's; 430 re-states 406's share (whose body 406's undo
+/// checks), so its runbook goes first of all.
 ///
 /// Each runbook is named by its full literal path: the CI shard planner maps
 /// a literal path to the file it names, and a bare directory literal would
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
+        "../../docs/runbooks/430-undo.sql",
         "../../docs/runbooks/426-undo.sql",
         "../../docs/runbooks/421-undo.sql",
         "../../docs/runbooks/420-undo.sql",

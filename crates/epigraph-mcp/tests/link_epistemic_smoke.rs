@@ -24,9 +24,12 @@ mod fixture;
 
 mod common;
 
-use common::{build_scoped_test_server, seed_claim, seed_claim_with_belief};
+use common::{build_scoped_test_server, first_text, seed_claim, seed_claim_with_belief};
+use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools::batch_link_epistemic::batch_link_epistemic;
 use epigraph_mcp::tools::link_epistemic::do_link_epistemic;
-use epigraph_mcp::types::LinkEpistemicParams;
+use epigraph_mcp::types::{BatchLinkEpistemicEdge, BatchLinkEpistemicParams, LinkEpistemicParams};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -1292,6 +1295,150 @@ async fn authored_is_refused_by_name_and_code(pool: PgPool) {
             "{relationship}: nothing written"
         );
     }
+}
+
+// ── validation: CORROBORATED is the re-assertion acts' alone (P4) ───────────
+
+/// Ownership spec P4: `link_epistemic` refuses `CORROBORATED` by name and
+/// code (COR01) in EVERY spelling, the lower-case one included, rather than
+/// with the allow-list's generic "invalid relationship", and writes nothing.
+/// `link_epistemic` and `batch_link_epistemic` refuse the act-only
+/// `CORROBORATED` in every ASCII spelling with the coded text, and write
+/// nothing. CONTROL: `corroborates`, in either spelling, passes the shared
+/// check and is written. Run on the superuser harness and on the application
+/// role (both pools `epigraph_app`), so the refusal cannot depend on the login.
+async fn assert_corroborated_refused_by_both_link_tools(pool: &PgPool, server: &EpiGraphMcpFull) {
+    let viewer = fixture::public_viewer(pool).await;
+    let source = seed_claim(pool, "a corroborated source", 0.5).await;
+    let target = seed_claim(pool, "a corroborated target", 0.5).await;
+
+    for relationship in [
+        "CORROBORATED",
+        "Corroborated",
+        "corroborated",
+        "cOrRoBoRaTeD",
+    ] {
+        let err = do_link_epistemic(
+            server,
+            &viewer,
+            LinkEpistemicParams {
+                source_claim_id: source.to_string(),
+                target_claim_id: target.to_string(),
+                relationship: relationship.to_string(),
+                properties: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("CORROBORATED is written only by the re-assertion acts");
+        assert_eq!(
+            err.message,
+            epigraph_db::CORROBORATED_ACT_ONLY_REFUSAL,
+            "{relationship}: link_epistemic answers the coded act-only refusal"
+        );
+
+        let resp = first_text(
+            &batch_link_epistemic(
+                server,
+                &viewer,
+                BatchLinkEpistemicParams {
+                    edges: vec![BatchLinkEpistemicEdge {
+                        source_claim_id: source.to_string(),
+                        target_claim_id: target.to_string(),
+                        relationship: relationship.to_string(),
+                        properties: None,
+                    }],
+                    mode: None,
+                    dry_run: None,
+                },
+                None,
+            )
+            .await
+            .expect("a per_edge batch reports a rejected row, it does not fail the call"),
+        );
+        let row = &resp["results"][0];
+        assert_eq!(row["status"], "rejected", "{relationship}: {resp}");
+        assert_eq!(
+            row["error"].as_str(),
+            Some(epigraph_db::CORROBORATED_ACT_ONLY_REFUSAL),
+            "{relationship}: batch_link_epistemic answers the coded refusal: {resp}"
+        );
+        assert_eq!(
+            edge_count(pool, source, target, relationship).await,
+            0,
+            "{relationship}: nothing written"
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2"
+        )
+        .bind(source)
+        .bind(target)
+        .fetch_one(pool)
+        .await
+        .expect("count edges"),
+        0,
+        "no edge of any spelling between the pair"
+    );
+
+    for relationship in ["corroborates", "CORROBORATES"] {
+        epigraph_mcp::tools::link_epistemic::check_link_request(
+            &source.to_string(),
+            &target.to_string(),
+            relationship,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("CONTROL: {relationship} passes the check: {}", e.message));
+    }
+    do_link_epistemic(
+        server,
+        &viewer,
+        LinkEpistemicParams {
+            source_claim_id: source.to_string(),
+            target_claim_id: target.to_string(),
+            relationship: "corroborates".to_string(),
+            properties: None,
+        },
+        None,
+    )
+    .await
+    .expect("CONTROL: corroborates is written");
+    // A symmetric relationship may be stored in either orientation.
+    assert_eq!(
+        edge_count(pool, source, target, "corroborates").await
+            + edge_count(pool, target, source, "corroborates").await,
+        1,
+        "CONTROL: one corroborates edge"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn corroborated_is_refused_by_name_and_code(pool: PgPool) {
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    assert_corroborated_refused_by_both_link_tools(&pool, &server).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn corroborated_is_refused_by_name_and_code_on_the_app_role(pool: PgPool) {
+    let url = fixture::database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let (role, bypass): (String, bool) = sqlx::query_as(
+        "SELECT current_user::text, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(&plain)
+    .await
+    .expect("read the role");
+    assert!(
+        role == "epigraph_app" && !bypass,
+        "PREMISE: the server runs on the application role without bypass ({role}, {bypass})"
+    );
+    let server = build_scoped_test_server(plain, scoped);
+    assert_corroborated_refused_by_both_link_tools(&pool, &server).await;
 }
 
 // ── validation: self-loop ───────────────────────────────────────────────────

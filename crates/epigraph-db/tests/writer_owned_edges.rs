@@ -1335,8 +1335,10 @@ async fn the_legacy_reown_follows_an_attributable_signer_only(pool: PgPool) {
 ///   * `api_keyed`: an API key provisioned as an attested `signing` row of an
 ///     agent under another name (`edge_signer` step 1), whose HTTP edges all
 ///     recorded a NULL writer, so neither its name nor a foreign writer group
-///     gives it away: recognised because it holds a signing row, signs, and
-///     authors no claim. Its row is ROTATED: a rotated key's edges remain.
+///     gives it away: recognised because it holds a signing row and signs
+///     (since migration 430 whatever it is credited with;
+///     `owner_group_control_guards.rs` pins a holder credited with a claim).
+///     Its row is ROTATED: a rotated key's edges remain.
 ///
 /// Both identifying rows are the caller's PRIVATE rows, as an agent's writes
 /// are by default: the lookup reads every row, not the public ones only.
@@ -1481,7 +1483,7 @@ async fn the_legacy_reown_never_follows_a_server_signer_whatever_the_list(pool: 
             "api_signer_name": [api_named],
             "signed_anothers_claim": [mcp],
             "signed_anothers_edge": [api_unnamed],
-            "signing_key_no_claim": [api_keyed],
+            "signing_key_holder": [api_keyed],
         }),
         "the event names each excluded signer under the arm that excluded it"
     );
@@ -1489,6 +1491,8 @@ async fn the_legacy_reown_never_follows_a_server_signer_whatever_the_list(pool: 
 
 /// `docs/runbooks/253-undo.sql` puts 120's body back, byte for byte, on the
 /// path 190 gave it, keeping owner and grant; at head the body is not 120's.
+/// 430 re-states 253's body and 253's undo has no guard, so
+/// `docs/runbooks/430-undo.sql` runs first (its runbook's ORDER note).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
     const BODY_120: &str = "7dc872eea3f514c5bedd2cc656ac5df7";
@@ -1505,9 +1509,18 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
     };
     let path = vec!["search_path=pg_catalog, public, pg_temp".to_string()];
     let head = read(pool.clone()).await;
-    assert_ne!(head.0, BODY_120, "at head the body is 253's, not 120's");
+    assert_ne!(head.0, BODY_120, "at head the body is 430's, not 120's");
     assert_eq!((head.1.as_str(), &head.2), ("epigraph_maintenance", &path));
 
+    let undo_430 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/430-undo.sql"
+    ))
+    .expect("read 430's undo");
+    sqlx::raw_sql(&undo_430)
+        .execute(&pool)
+        .await
+        .expect("430's undo applies first");
     let undo = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/253-undo.sql"
@@ -1857,11 +1870,26 @@ async fn the_trigger_and_the_reown_carry_the_writer_rule_and_the_one_scope(pool:
         "c.signer_id <> c.agent_id",
         "x.writer_group_id IS DISTINCT FROM COALESCE(",
         "lower(btrim(k.key_type)) = 'signing'",
-        "NOT EXISTS (SELECT 1 FROM public.claims c WHERE c.agent_id = k.agent_id)",
+        // 430: arm (d) excludes every attested signing-key holder that signed
+        // an edge, whatever claims it is credited with; the statement ends at
+        // the edge clause.
+        "AND EXISTS (SELECT 1 FROM public.edges e WHERE e.signer_id = k.agent_id);",
+        "'signing_key_holder', to_jsonb(v_key)",
     ] {
         assert!(
             reown.contains(needle),
             "the legacy re-own lost `{needle}`:\n{reown}"
+        );
+    }
+    // 430 removed 253's no-claim clause, which stopped excluding a signer once
+    // it was credited with one claim (R9); it must not come back.
+    for gone in [
+        "NOT EXISTS (SELECT 1 FROM public.claims c WHERE c.agent_id = k.agent_id)",
+        "signing_key_no_claim",
+    ] {
+        assert!(
+            !reown.contains(gone),
+            "the legacy re-own regained `{gone}`:\n{reown}"
         );
     }
     // Migration 206's publicize re-meets the edges incident to the claims it

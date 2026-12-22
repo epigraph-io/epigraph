@@ -464,6 +464,12 @@ fn refusal_text(outcome: &str) -> &'static str {
         "refused_not_private" => {
             "the claim is not private to your home group (it is public, or already a team's)"
         }
+        // Migration 430: control of a private claim follows its owner group.
+        "refused_not_writer" => {
+            "you are not a live writer or admin of the group this claim is private to (writing \
+             the claim does not count: its owner group's writers control it)"
+        }
+        // The same arm's answer on a database below migration 430.
         "refused_not_author" => {
             "you did not write this claim and are not an admin of the group it is private to"
         }
@@ -1181,6 +1187,23 @@ mod tests {
 
     fn g(n: u8) -> Uuid {
         Uuid::from_bytes([n; 16])
+    }
+
+    /// Migration 430's share outcome has its own words and is an authority
+    /// refusal; the pre-430 name keeps its words for a database below 430.
+    #[test]
+    fn the_owner_group_writer_refusal_is_worded_and_an_authority_refusal() {
+        let text = refusal_text("refused_not_writer");
+        assert!(text.contains("live writer or admin"), "{text}");
+        assert_ne!(refusal_text("refused_not_author"), "refused");
+        let rows = vec![(g(1), "refused_not_writer".to_string())];
+        match outcomes_or_refusal("share_claims_with_team", rows, &["shared"]) {
+            Err(DbError::Refused {
+                kind: RefusalKind::Authority,
+                message,
+            }) => assert!(message.contains("live writer or admin"), "{message}"),
+            other => panic!("expected an authority refusal, got {other:?}"),
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use epigraph_core::TruthValue;
+use epigraph_db::repos::workflow_portability::{PORTABILITY_DIGEST_KEY, PORTABILITY_KEY};
 use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::{AgentRepository, ClaimRepository, EdgeRepository, WorkflowRepository};
 use epigraph_ingest::common::plan::IngestPlan;
@@ -113,18 +114,31 @@ mod label_derivation_tests {
 }
 
 /// The `workflows.metadata` an ingest writes: the caller's `source.metadata`
-/// with `source.tags` recorded under `"tags"`.
+/// with `source.tags` recorded under `"tags"`, and without a portability
+/// marker.
+///
+/// `"portability"` and `"portability_wfd1"` are dropped, silently, whatever
+/// their value (backlog 893cb6d6): the marker is the owning team's, written
+/// only by `set_workflow_portability` behind its authority gate, bound to the
+/// plan's digest and audited. The digest is computable from the extraction, so
+/// a marker taken from the caller could count for a run without any of that.
+/// This is the one place every ingest builds the row's metadata (MCP
+/// `ingest_workflow`, `store_workflow` and `improve_workflow_hierarchy`, and
+/// the REST ingest and store routes), so it is dropped here and not per entry
+/// point. A new generation therefore always starts unmarked, even when its
+/// extraction carries its parent's stored metadata: the parent's marker was set
+/// on the parent's plan.
 ///
 /// `WorkflowSource.tags` is the only place `store_workflow`, `ingest_workflow`
 /// and their REST twins put a caller's tags, and nothing else in the ingest
 /// reads it, so without this the tags were lost (backlog 055f7114). They are
 /// trimmed, empties dropped, and de-duplicated in first-seen order.
 ///
-/// Merge policy, so no caller value is lost:
-/// - no usable tags: the metadata is returned unchanged (a tagless workflow
-///   reads exactly as before);
+/// Merge policy, so no other caller value is lost:
+/// - no usable tags: the metadata is otherwise returned unchanged (a tagless
+///   workflow gets no `"tags"` key);
 /// - `Null` metadata (the caller sent none) becomes `{"tags": [...]}`;
-/// - an object keeps every key; a caller `"tags"` ARRAY is extended with the
+/// - an object keeps every other key; a caller `"tags"` ARRAY is extended with the
 ///   tags it lacks (its own entries first), and a caller `"tags"` that is not
 ///   an array is left as the caller wrote it;
 /// - any other JSON value (a string, number or array) is left unchanged, since
@@ -132,6 +146,11 @@ mod label_derivation_tests {
 ///
 /// The wfd1 plan digest does not read metadata, so this changes no digest.
 fn workflow_row_metadata(metadata: &serde_json::Value, tags: &[String]) -> serde_json::Value {
+    let mut metadata = metadata.clone();
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.remove(PORTABILITY_KEY);
+        obj.remove(PORTABILITY_DIGEST_KEY);
+    }
     let mut wanted: Vec<String> = Vec::new();
     for t in tags.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
         if !wanted.iter().any(|w| w == t) {
@@ -139,12 +158,12 @@ fn workflow_row_metadata(metadata: &serde_json::Value, tags: &[String]) -> serde
         }
     }
     if wanted.is_empty() {
-        return metadata.clone();
+        return metadata;
     }
     let mut obj = match metadata {
         serde_json::Value::Null => serde_json::Map::new(),
-        serde_json::Value::Object(o) => o.clone(),
-        _ => return metadata.clone(),
+        serde_json::Value::Object(o) => o,
+        other => return other,
     };
     match obj.get_mut("tags") {
         None => {
@@ -213,6 +232,27 @@ mod row_metadata_tests {
             got,
             json!({ "owner_team": "infra", "tags": ["legacy", 7, "rust"] })
         );
+    }
+
+    #[test]
+    fn a_supplied_portability_marker_is_dropped_tagged_or_not() {
+        for supplied in [
+            json!({ "portability": "portable", "portability_wfd1": "wfd1:00", "k": 1 }),
+            json!({ "portability": "host:x", "k": 1 }),
+            json!({ "portability_wfd1": "wfd1:00", "k": 1 }),
+            json!({ "portability": { "nested": true }, "portability_wfd1": null, "k": 1 }),
+        ] {
+            assert_eq!(
+                workflow_row_metadata(&supplied, &[]),
+                json!({ "k": 1 }),
+                "untagged: {supplied}"
+            );
+            assert_eq!(
+                workflow_row_metadata(&supplied, &tags(&["rust"])),
+                json!({ "k": 1, "tags": ["rust"] }),
+                "tagged: {supplied}"
+            );
+        }
     }
 
     #[test]

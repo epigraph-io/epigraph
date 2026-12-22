@@ -21,9 +21,10 @@
 //! The one write path for a claim the platform owns (the world-owned legacy
 //! corpus, whose authors are retired or unbound identities by construction):
 //! on the maintenance DSN, in ONE transaction, the supersede act
-//! (`ClaimRepository::supersede_act_conn`: retire, restate under the inherited
-//! author and owner, the `supersedes` edge, and the actor's `AUTHORED` edge on
-//! the successor), a `supersede` deferral of the administrative cascade
+//! (`ClaimRepository::supersede_act_conn`: retire, restate in the inherited
+//! owner group with the custodian as the successor's author (ownership P3:
+//! the writer is the author), the `supersedes` edge, and the actor's
+//! `AUTHORED` edge on the successor), a `supersede` deferral of the administrative cascade
 //! (`epigraph_engine::admin_cascade::record_deferral`, migration 120's
 //! `epigraph_record_cascade_deferral`, naming the actor), and
 //! `epigraph_record_custodial_act` against a NAMED live custodian assignment
@@ -331,7 +332,10 @@ pub struct SupersedeRequest {
 pub struct SupersedeReport {
     pub old: Uuid,
     pub new: Uuid,
+    /// The successor's author: the custodian who wrote it (ownership P3).
     pub author: Uuid,
+    /// The retired claim's author, which the predecessor keeps.
+    pub predecessor_author: Uuid,
     pub owner: Uuid,
     /// The `cascade.deferred` row the act's transaction wrote: the replay runs
     /// the edge migration and the belief cascade from it.
@@ -451,8 +455,9 @@ pub async fn custodial_supersede(
     }
 
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    // The successor keeps the inherited author; the custodian who restated it
-    // is recorded as its `AUTHORED` edge (backlog 73085534, ruling R-23).
+    // The successor is credited to the custodian who wrote it (ownership P3)
+    // and stays in the retired claim's owner group; the act's `AUTHORED` edge
+    // names the same custodian (backlog 73085534).
     // Unsigned (`None`): an operator CLI on the maintenance DSN holds no entity
     // signer to attest the act's `supersedes` and `AUTHORED` edges with
     // (backlog dae795f8; whether operator CLIs get one is an open ruling).
@@ -476,7 +481,7 @@ pub async fn custodial_supersede(
     .fetch_one(&mut *tx)
     .await?;
     let (s_author, s_owner, s_sup, s_current, old_still_current, new_hash) = successor;
-    if s_author != author
+    if s_author != req.actor
         || s_owner != owner
         || s_sup != Some(old_id)
         || !s_current
@@ -485,8 +490,9 @@ pub async fn custodial_supersede(
         tx.rollback().await?;
         return Ok(SupersedeOutcome::Invariant(format!(
             "the successor {new} does not restate {old_id} as the act must (author {s_author} \
-             vs {author}, owner {s_owner} vs {owner}, supersedes {s_sup:?}, current {s_current}, \
-             predecessor still current {old_still_current}); rolled back"
+             vs the custodian {}, owner {s_owner} vs {owner}, supersedes {s_sup:?}, current {s_current}, \
+             predecessor still current {old_still_current}); rolled back",
+            req.actor
         )));
     }
 
@@ -520,7 +526,10 @@ pub async fn custodial_supersede(
             // OQ-8 (a): the override that admitted a claim the world group
             // does not own is part of the record, not only of the check.
             "allow_owned": req.allow_owned,
-            "author": author,
+            // Ownership P3: the successor's author is its writer, the
+            // custodian; the retired claim keeps its own author.
+            "writer": req.actor,
+            "predecessor_author": author,
             "reason": req.reason,
             "cascade_deferral_event_id": cascade_deferral,
     });
@@ -563,7 +572,8 @@ pub async fn custodial_supersede(
     Ok(SupersedeOutcome::Done(SupersedeReport {
         old: old_id,
         new,
-        author,
+        author: req.actor,
+        predecessor_author: author,
         owner,
         cascade_deferral,
         act_event,

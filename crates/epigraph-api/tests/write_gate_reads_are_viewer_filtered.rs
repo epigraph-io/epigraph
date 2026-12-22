@@ -118,11 +118,21 @@ async fn a_principal_cannot_act_on_a_claim_it_cannot_read() {
     let (addr, _shutdown) = common::spawn_app(&url).await;
     // An ADMIN caller: the ownership gate would admit it for any claim, so only
     // the read's filter can refuse it.
-    let (token, _) = common::test_bearer_token_with_seeded_client(
+    let (token, client) = common::test_bearer_token_with_seeded_client(
         &pool,
         &["claims:read", "claims:write", "claims:admin"],
     )
     .await;
+    // The token's agent. `claims:admin` is no arm of `DELETE /workflows/:id`
+    // (deprecation is a retirement: a live admin of the claim's owner group,
+    // ownership P1), so the deprecate arm's PUBLIC calibration is owned by
+    // this agent's personal group, which it administers.
+    let caller: Uuid = sqlx::query_scalar("SELECT agent_id FROM oauth_clients WHERE id = $1")
+        .bind(client)
+        .fetch_one(&pool)
+        .await
+        .expect("the seeded client's agent");
+    let caller_group = common::personal_group_of(&pool, caller).await;
     let http = reqwest::Client::new();
 
     for (visibility, expect_ok) in [("public", true), ("private", false)] {
@@ -223,6 +233,14 @@ async fn a_principal_cannot_act_on_a_claim_it_cannot_read() {
 
         // ── deprecate_workflow ──
         let c = seed("wgr workflow target", &["workflow"]).await;
+        if expect_ok {
+            sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+                .bind(c)
+                .bind(caller_group)
+                .execute(&pool)
+                .await
+                .expect("own the calibration workflow in the caller's group");
+        }
         let before = state_of(&pool, c).await;
         let resp = http
             .delete(format!("http://{addr}/api/v1/workflows/{c}?reason=wgr"))

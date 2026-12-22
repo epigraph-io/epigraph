@@ -21,6 +21,7 @@
 //! tenancy backfill, run ONE instance at a time: two concurrent runs would each
 //! plan the same claims and one would hold them as changed under the lock.
 
+use super::tables::origin_author_of;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -39,6 +40,13 @@ pub enum LegacyOwner {
 /// created by the author) whose author has an `operator_links` row naming
 /// `operator` (under `platform`: a LIVE row), in id order.
 ///
+/// "Author" is the ORIGIN author, the author of the claim's supersede chain's
+/// root (`tables::origin_author_of`; ownership P3, backlog 3d02368f): a
+/// successor another agent wrote into a linked author's personal group is
+/// still that author's legacy claim, and a successor a linked agent wrote
+/// into someone else's personal group is not its claim. So credit never
+/// selects a claim, and the selection is the one made before P3.
+///
 /// # Errors
 /// The read fails.
 pub async fn candidates(
@@ -46,16 +54,21 @@ pub async fn candidates(
     operator: Uuid,
     mode: LegacyOwner,
 ) -> anyhow::Result<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "SELECT c.id FROM claims c \
-           JOIN operator_links l ON l.agent_id = c.agent_id AND l.operator_id = $1 \
-           JOIN groups g ON g.id = c.owner_group_id \
-          WHERE g.kind = 'personal' \
-            AND g.created_by_agent_id = c.agent_id \
-            AND g.did_key = 'did:epigraph:personal:' || c.agent_id::text \
+    // From the linked authors' personal groups to the claims they own, so
+    // the chain walk runs only for claims those groups own.
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT c.id FROM operator_links l \
+           JOIN groups g ON g.kind = 'personal' \
+                        AND g.created_by_agent_id = l.agent_id \
+                        AND g.did_key = 'did:epigraph:personal:' || l.agent_id::text \
+           JOIN claims c ON c.owner_group_id = g.id \
+          WHERE l.operator_id = $1 \
             AND ($2 OR NOT l.retired) \
-          ORDER BY c.id",
-    )
+            AND ",
+        origin_author_of!("c.id"),
+        " = l.agent_id \
+          ORDER BY c.id"
+    ))
     .bind(operator)
     .bind(mode == LegacyOwner::Operator)
     .fetch_all(&mut *conn)
@@ -68,14 +81,17 @@ pub async fn candidates(
 /// # Errors
 /// The read fails.
 pub async fn retired_left_behind(conn: &mut PgConnection, operator: Uuid) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM claims c \
-           JOIN operator_links l ON l.agent_id = c.agent_id AND l.operator_id = $1 AND l.retired \
-           JOIN groups g ON g.id = c.owner_group_id \
-          WHERE g.kind = 'personal' \
-            AND g.created_by_agent_id = c.agent_id \
-            AND g.did_key = 'did:epigraph:personal:' || c.agent_id::text",
-    )
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT count(*) FROM operator_links l \
+           JOIN groups g ON g.kind = 'personal' \
+                        AND g.created_by_agent_id = l.agent_id \
+                        AND g.did_key = 'did:epigraph:personal:' || l.agent_id::text \
+           JOIN claims c ON c.owner_group_id = g.id \
+          WHERE l.operator_id = $1 AND l.retired \
+            AND ",
+        origin_author_of!("c.id"),
+        " = l.agent_id"
+    ))
     .bind(operator)
     .fetch_one(&mut *conn)
     .await?)

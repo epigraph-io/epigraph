@@ -193,6 +193,9 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("report_workflow_outcome", "claims:write"),
     ("resolve_backlog_item", "claims:write"),
     ("set_source_reliability", "claims:write"),
+    // The owning team's portability marker in one `workflows` row's metadata
+    // (backlog 893cb6d6), behind the workflow authority gate.
+    ("set_workflow_portability", "claims:write"),
     // Records one run row, the caller's own (migration 425); the outcome it is
     // reported with is a `report_hierarchical_outcome` write.
     ("start_workflow_run", "claims:write"),
@@ -237,9 +240,10 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("update_labels", "claims:write"),
     // The visibility controls (migration 206, docs/tenancy/claim-visibility-
     // controls.md). The per-claim rule is the definer's own: a live ADMIN of
-    // the owning group to publish (owner decision D-V2); the author, or an admin
-    // of the home group, to share a private claim with a team the caller
-    // writes. Every act is audited in its own transaction.
+    // the owning group to publish (owner decision D-V2); a live writer or admin
+    // of the home group (migration 430; writing the claim alone admits
+    // nothing), to share a private claim with a team the caller writes. Every
+    // act is audited in its own transaction.
     ("publicize_claims", "claims:write"),
     ("share_claims_with_team", "claims:write"),
     // Narrowing (migration 396): a person takes their OWN claims back from

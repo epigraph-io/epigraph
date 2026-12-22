@@ -114,7 +114,10 @@ const INLINE_HAS_SCOPE: &[(&str, usize)] = &[
     ("agent_keys.rs", 1),
     ("agents.rs", 3),
     ("bba_retract.rs", 2),
-    ("claims.rs", 2),
+    // 2 -> 0, key removed (ownership P1): `patch_claim` and `update_labels`
+    // decide the audited admin path from the owner-group grant
+    // (`scopes::ClaimControlGrant::takes_admin_path`), so the `claims:admin`
+    // check lives in `middleware/scopes.rs`.
     ("crud.rs", 4),
     ("webhooks.rs", 1),
     ("workflows.rs", 1),

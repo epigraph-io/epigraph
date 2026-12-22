@@ -412,12 +412,6 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         REGISTERED_WRITE,
     ),
     (
-        "epigraph-mcp/src/tools/workflows.rs",
-        "refresh_workflow_promotion",
-        1,
-        REGISTERED_WRITE,
-    ),
-    (
         "epigraph-mcp/src/tools/workflow_ingest.rs",
         "store_ingest_embedding",
         1,
@@ -494,7 +488,9 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
 /// NO_SCOPED_POOL_FALLBACK class: 63 -> 59.
 /// Backlog c54590e7 deleted recall's 3072 auto-detect and with it the
 /// `__test_only::detect_centroid_dim` pool wrapper: 59 -> 58.
-const HIGH_WATER: usize = 58;
+/// Backlog d7368e01: `refresh_workflow_promotion` writes the verdict on its
+/// caller's stamped transaction: 58 -> 57.
+const HIGH_WATER: usize = 57;
 
 // ===========================================================================
 // The scanner.

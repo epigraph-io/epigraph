@@ -571,18 +571,21 @@ async fn caller_labels_reach_spine_nodes_a_rerun_resolves_to(pool: PgPool) {
     }
 }
 
-/// The document-scoped half of the author rule. A spine node is resolved by its
-/// (title, path, text) id, so a SECOND agent spining the same document reaches
-/// the first agent's nodes; nothing on that conflict path returns the existing
-/// row's author, so the walk reads it (`labels_for_resolved_claim`). That agent
-/// must add the document's `doi:` label but not its own caller labels.
+/// The document-scoped half of the owner-group label rule. A spine node is
+/// resolved by its (title, path, text) id, so a SECOND agent spining the same
+/// document reaches the first agent's nodes; nothing on that conflict path
+/// answers who controls the existing row, so the walk asks
+/// (`labels_for_resolved_claim`: a live writer of the claim's owning group, on
+/// the walk's own transaction). The second agent writes no group that owns
+/// those nodes, so it must add the document's `doi:` label but not its own
+/// caller labels.
 ///
 /// Two servers with generated signers are two agents. This file's pool is the
-/// `#[sqlx::test]` superuser, so RLS admits the cross-agent write, as the
-/// operator CLI's privileged pool does; that is the arm where only the author
-/// check stands between caller vocabulary and another agent's node
-/// (`ingest_caller_labels_foreign_claim.rs` covers the RLS-admitted team arm
-/// for atoms on `epigraph_app`).
+/// `#[sqlx::test]` superuser, so RLS admits the cross-agent write; that is the
+/// arm where only the owner-group check stands between caller vocabulary and
+/// another group's node (`ingest_caller_labels_foreign_claim.rs` covers the
+/// team-writer and ex-writer arms on both the application role and this
+/// harness).
 #[sqlx::test(migrations = "../../migrations")]
 async fn caller_labels_stay_off_spine_nodes_another_agent_wrote(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;

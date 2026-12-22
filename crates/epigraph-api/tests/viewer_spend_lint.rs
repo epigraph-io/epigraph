@@ -609,17 +609,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // (backlog 2d60f619) and the labels read are ONE
     // transaction stamped with the caller's viewer (`state.write_as(&viewer,
     // ..)`, passed as `&mut *tx`): the evidence and edge triggers and WITH
-    // CHECK decide the write. The truth update joins it on a private
-    // convention, and stays on the raw pool after the commit on a public one.
+    // CHECK decide the write. The truth update is on it too (backlog d7368e01),
+    // and only for a writer of the convention's owner group.
     (
         "conventions.rs",
         "forget_convention",
         &[
             "AgentRepository::create_conn",
             "AgentRepository::get_by_public_key",
-            // Twice: on the stamped transaction (private), on the raw pool
-            // after the commit (public).
-            "ClaimRepository::update_truth_value",
             "ClaimRepository::update_truth_value",
             "EvidenceRepository::create",
             "sqlx::query_scalar(SELECT).fetch_optional",
@@ -744,14 +741,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // gated (the claim's embedding is read through the viewer, and an
-    // unreadable claim is skipped) then theme reads and writes.
+    // unreadable claim is skipped) then theme reads on the caller's `read_as`
+    // connection. Both writes receive the viewer and run on its `write_as`
+    // transaction (backlog d7368e01), so they are not listed.
     (
         "crud.rs",
         "reassign_claim",
         &[
-            "ClaimThemeRepository::assign_claim",
-            "ClaimThemeRepository::find_similar_themes",
-            "ClaimThemeRepository::unassign_claim",
+            "ClaimThemeRepository::find_similar_themes_at_dim",
             "sqlx::query(SELECT).fetch_optional",
         ],
     ),
@@ -1110,6 +1107,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "GroupRepository::get_by_id_conn",
         ],
     ),
+    // get_group_authority (migration 431): one definer call on the caller's
+    // write_as transaction; the definer's gate is the stamped principal (a
+    // registered reader or a live admin of the group), and it audits the call.
+    (
+        "groups.rs",
+        "get_group_authority",
+        &["GroupMembershipRepository::team_authority_conn"],
+    ),
     (
         "groups.rs",
         "remove_member",
@@ -1370,11 +1375,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // write on a transaction stamped with the caller's viewer: the claim is
     // read through the viewer; the rest is identity data every session reads
-    // (the agent a name or ORCID derives, the system-agent registry) and the
-    // authority check `AgentRepository::speaks_for` (is the caller the claim's
-    // filer, each author and the ingestion agent, or its human through a live
-    // binding), then the four edge writes and the organization agent, which
-    // the edge trigger and WITH CHECK decide.
+    // (the agent a name or ORCID derives, the system-agent registry), the
+    // control check `GroupMembershipRepository::owner_group_control_conn`
+    // (does the viewer's principal live-write the claim's owning group, asked
+    // on this stamped transaction; ownership P1) and the credit check
+    // `AgentRepository::speaks_for` (is the caller each author and the
+    // ingestion agent, or its human through a live binding), then the four
+    // edge writes and the organization agent, which the edge trigger and WITH
+    // CHECK decide.
     (
         "provenance.rs",
         "set_provenance",
@@ -1385,6 +1393,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_signed_conn",
+            "GroupMembershipRepository::owner_group_control_conn",
             "SystemAgentRepository::registered_agent_ids",
             "find_or_create_org_agent",
         ],
@@ -1520,7 +1529,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "supersede_claim",
         &[
             "ClaimRepository::supersede_act_conn",
-            "ClaimVersionRepository::create",
             "EventRepository::publish_or_log_conn",
             "supersede_session_or_deferral",
         ],
@@ -1536,6 +1544,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // UPDATE policy filters a non-writer's write silently), so a filtered
     // write refuses the request instead of committing the claim's half alone;
     // `workflows` row security (183) bounds that read like the write.
+    // `caller_admins` is the retirement's ADMIN check (ownership P1) on the
+    // same stamped transaction: it reads the caller's own live membership of
+    // a group (`owner_group_control_conn`), which is the caller's to know and
+    // is no read of another row. It runs for each claim's owner group (from
+    // the viewed `tenancy_of_conn` read) and for the owner group of the live
+    // hierarchical row sharing the id, which `tenancy_of` and `retired_at_of`
+    // read on that same transaction: deliberately the reach `retire_if_live`
+    // has, not the viewer's, so the gate covers exactly the row the mirror
+    // would retire (on a privileged session, one the viewer could not read
+    // too); the refusal names only the id the caller already gave.
     (
         "workflows.rs",
         "deprecate_workflow",
@@ -1544,6 +1562,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EventRepository::insert",
             "WorkflowRepository::retire_if_live",
             "WorkflowRepository::retired_at_of",
+            "WorkflowRepository::retired_at_of",
+            "WorkflowRepository::tenancy_of",
+            "caller_admins",
+            "caller_admins",
         ],
     ),
     // the existence check is the caller's viewed read (backlog 08061583);
@@ -1910,7 +1932,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "workflows.rs",
         "delete_step",
         &[
-            "audit_api_admin_workflow_write",
             "epigraph_ingest_executor::delete_step",
             "record_api_caller_workflow_write",
         ],
@@ -1939,12 +1960,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "workflows.rs",
         "workflow_authority",
         &[
-            "AgentRepository::operator_actor_for_act",
-            "AgentRepository::operator_of_author",
             "WorkflowRepository::submitter_of",
             "api_admin_arm",
-            "api_admin_arm",
-            "api_owner_group_arm",
             "api_owner_group_arm",
         ],
     ),

@@ -2,9 +2,13 @@
 //! armed, the claims trigger checks the ACTOR of a supersession, not the author
 //! the successor inherits.
 //!
-//! The supersede act (`ClaimRepository::supersede_act_conn`) restates the
-//! retired claim under its author (ruling R-23 keeps that contract) and
-//! records the acting agent as the successor's `AUTHORED` act edge. The
+//! The supersede act (`ClaimRepository::supersede_act_conn`) restated the
+//! retired claim under its author before P3, and records the acting agent
+//! as the successor's `AUTHORED` act edge. Since ownership P3 (backlog
+//! 3d02368f) the successor is credited to the actor itself, so the trigger's
+//! writer branch (author == writer) decides every act, and the refusals below
+//! cannot recur by construction; the tests now pin that the act lands
+//! credited to its actor while the predecessor keeps its author. The
 //! trigger already bound the writer (the stamped principal: bound, and a
 //! writer of the owner group), but it also ran the attribution check on the
 //! inherited author: an inherited author that belongs to no human was refused
@@ -216,8 +220,9 @@ async fn two_humans_sharing_a_group(pool: &PgPool) -> (Uuid, Uuid, Uuid, Uuid, U
 }
 
 /// `actor` supersedes `old` (authored by `author`) in `group`: the act lands,
-/// the successor keeps the inherited author, the act edge names the actor and
-/// the predecessor is retired.
+/// the successor is credited to the actor (ownership P3), the predecessor
+/// keeps `author`, the act edge names the actor and the predecessor is
+/// retired.
 async fn assert_actor_supersedes(
     pool: &PgPool,
     actor: Uuid,
@@ -231,8 +236,13 @@ async fn assert_actor_supersedes(
         .unwrap_or_else(|e| panic!("{what}: the actor is bound and writes the group: {e:?}"));
     assert_eq!(
         author_of(pool, new).await,
+        actor,
+        "{what}: the successor is credited to the actor that wrote it"
+    );
+    assert_eq!(
+        author_of(pool, old).await,
         author,
-        "{what}: the successor inherits the predecessor's author"
+        "{what}: the predecessor keeps its own author"
     );
     assert_eq!(
         act_edge_sources(pool, new).await,
@@ -247,8 +257,8 @@ async fn assert_actor_supersedes(
 
 /// THE RULING, first refusal the inherited author caused: human A's live
 /// agent X, bound and a writer of A's group, restates a claim there by L, a
-/// legacy identity bound to no human. It lands, the successor keeps L as its
-/// author, and the act edge names X.
+/// legacy identity bound to no human. It lands, credited to X (L keeps its
+/// own claim), and the act edge names X.
 ///
 /// Red at the pre-R-85 trigger (153's body): `OperatorLinkRequired` (OPL01),
 /// because the inherited author L is unbound.
@@ -268,7 +278,7 @@ async fn an_inherited_supersede_of_an_unbound_legacy_author_is_bound_on_the_acto
 
 /// THE RULING, second refusal: human B's live agent Y, a writer of A's group
 /// whose human B writes it too, restates a claim there by A's agent X. It
-/// lands, the successor keeps X as its author, and the act edge names Y.
+/// lands, credited to Y (X keeps its own claim), and the act edge names Y.
 ///
 /// Red at the pre-R-85 trigger (153's body): `OperatorScopeRefused` (OPL02),
 /// because the inherited author X belongs to A, not to Y's human.
@@ -289,8 +299,8 @@ async fn an_inherited_supersede_of_another_humans_agent_is_bound_on_the_actor(po
 /// THE RULING, third refusal: the inherited author R is a RETIRED identity of
 /// human A (its operator link is retired, so it can never write again, but it
 /// still belongs to A). Human B's live agent Y, a writer of A's group whose
-/// human B writes it too, restates R's claim there. It lands, the successor
-/// keeps R as its author, and the act edge names Y.
+/// human B writes it too, restates R's claim there. It lands, credited to Y
+/// (R keeps its own claim), and the act edge names Y.
 ///
 /// Red at the pre-R-85 trigger (153's body): `OperatorScopeRefused` (OPL02),
 /// because 166's attribution reads a retired identity's human for an
@@ -388,12 +398,12 @@ async fn the_actor_is_still_bound_and_scoped_and_a_fresh_claim_still_attributed(
     );
 }
 
-/// A RE-OPEN is not the act: it writes no act edge, so the inherited author of
-/// a re-opened successor is still attributed to the writer. Human A's agent X
-/// authored P; a privileged (maintenance) session restates it as S (S inherits
-/// X). B's agent Y, a writer of A's group, may retire S, but re-opening S is
-/// refused `OPL02`: X belongs to A, not to Y's human. CONTROL: X re-opens S
-/// itself.
+/// A RE-OPEN is not the act: it writes no act edge, so the author of a
+/// re-opened successor is still attributed to the writer. Human A's agent X
+/// authored P; a privileged (maintenance) session restates it as S with human
+/// A as the custodian (since ownership P3, S is credited to A). B's agent Y, a
+/// writer of A's group, may retire S, but re-opening S is refused `OPL02`: A
+/// is not Y's human. CONTROL: A's own agent X re-opens S.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_reopen_of_an_inherited_successor_is_still_attributed_to_its_writer(pool: PgPool) {
     let (a, a_group) = fixture::seed_human_operator(&pool, "human-a").await;
@@ -424,7 +434,11 @@ async fn a_reopen_of_an_inherited_successor_is_still_attributed_to_its_writer(po
         (conn, s)
     })
     .await;
-    assert_eq!(author_of(&pool, s).await, x, "S inherits X");
+    assert_eq!(
+        author_of(&pool, s).await,
+        a,
+        "S is credited to its custodian A"
+    );
 
     let set_current = |who: Uuid, current: bool| {
         let pool = pool.clone();
@@ -450,7 +464,7 @@ async fn a_reopen_of_an_inherited_successor_is_still_attributed_to_its_writer(po
     assert_eq!(
         reopen.as_ref().err().and_then(sqlstate).as_deref(),
         Some("OPL02"),
-        "B's agent re-opens a successor inherited by A's agent: {reopen:?}"
+        "B's agent re-opens a successor credited to human A: {reopen:?}"
     );
     assert!(
         !is_current(&pool, s).await,
@@ -459,7 +473,7 @@ async fn a_reopen_of_an_inherited_successor_is_still_attributed_to_its_writer(po
     assert_eq!(
         set_current(x, true).await.expect("CONTROL: X re-opens S"),
         1,
-        "CONTROL: X re-opens its own inherited successor"
+        "CONTROL: A's agent X re-opens A's successor"
     );
 }
 

@@ -325,9 +325,10 @@ Every claim an MCP server writes is authored by its signing agent. Without
 `--agent-key` (or `EPIGRAPH_MCP_AGENT_KEY`, or the host-registered
 separate-signing-key pair), each launch creates
 a fresh random agent. It prints `Generated new agent keypair` and its
-secret key to stderr. It also warns that the ownership-gated tools
-(`supersede_claim`, `mark_duplicate`, `resolve_backlog_item`) do not enforce
-owner-equality on stdio. Every Claude Code session would then author as a
+secret key to stderr. It also warns that the claim-control tools
+(`supersede_claim`, `mark_duplicate`, `resolve_backlog_item`, `update_labels`)
+refuse on stdio, since that agent belongs to no group that owns an existing
+claim. Every Claude Code session would then author as a
 different agent. Create one key and keep it:
 
 ```bash

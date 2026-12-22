@@ -39,6 +39,8 @@ async fn closure_basis_is_recorded_as_justifies_edges(pool: PgPool) {
     let server_agent = bootstrap_server_agent(&server, &pool).await;
 
     let original = seed_backlog_claim(&pool, server_agent).await;
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    common::own_by_stdio_agent(&pool, &server, original.as_uuid()).await;
     let basis_a =
         fixture::seed_public_claim(&pool, server_agent, "the measurement that closed it").await;
     let basis_b =
@@ -140,6 +142,8 @@ async fn a_basis_the_caller_cannot_see_is_refused_not_skipped(pool: PgPool) {
     let server_agent = bootstrap_server_agent(&server, &pool).await;
 
     let original = seed_backlog_claim(&pool, server_agent).await;
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    common::own_by_stdio_agent(&pool, &server, original.as_uuid()).await;
     let visible = fixture::seed_public_claim(&pool, server_agent, "a basis anyone may read").await;
 
     // A group-private claim belonging to somebody else's group: it exists, so
@@ -206,6 +210,8 @@ async fn an_item_cannot_be_its_own_closure_basis(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let server_agent = bootstrap_server_agent(&server, &pool).await;
     let original = seed_backlog_claim(&pool, server_agent).await;
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    common::own_by_stdio_agent(&pool, &server, original.as_uuid()).await;
 
     let err = resolve_backlog_item(
         &server,
@@ -233,6 +239,8 @@ async fn omitting_the_basis_stays_wire_compatible(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let server_agent = bootstrap_server_agent(&server, &pool).await;
     let original = seed_backlog_claim(&pool, server_agent).await;
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    common::own_by_stdio_agent(&pool, &server, original.as_uuid()).await;
 
     // `basis_claim_ids` is `#[serde(default)]`, so a caller that predates it
     // still deserializes. Prove it at the wire level, not by constructing the

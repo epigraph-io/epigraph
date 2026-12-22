@@ -130,6 +130,14 @@ Added to:
   not public). As above, that covers the claims, not the paper's own record. The CLI prints
   where the claims landed on stderr: the visibility, the owner group and, when the default fell
   back to private, D-V1's note.
+  Its transaction runs on the maintenance login, stamped with the acting agent and the groups that
+  agent writes. The stamp grants and refuses no row. It decides two things: whether the document's
+  `labels` merge onto a claim it converges onto (that claim's owner group, as for `update_labels`;
+  withheld ones are counted in `converged_claims_caller_labels_withheld`), and the edges' recorded
+  writer, so an edge between two public claims belongs to the agent's home group, not the world
+  (docs/tenancy.md, "Edges between public claims are their writer's (120)"). An agent whose groups
+  cannot be read is not stamped: labels are withheld and stderr says so (a `tenancy` warning, which
+  the default log filter shows).
   `do_ingest_document` / `do_ingest_document_spine`, the core the tools and the CLI share, take the
   choice as a required argument and have no defaulted wrapper. A test harness that needs a public
   paper passes `VisibilityChoice::Public` explicitly.
@@ -382,10 +390,11 @@ designed refusal, so a caller never sees a partial act.
 ### 4.3 `epigraph_share_claims_with_team(p_claim_ids uuid[], p_group_id uuid, p_reason text)`
 
 This handles `private → team`. Each claim must be `('group', H)`, where `H` is the caller's home
-group (its own personal group, or its operator's for an operated caller). The caller must be the
-claim's author (`claims.agent_id`), **or** a live admin of `H`. The second arm lets the human
-whose personal group it is share what its agents wrote there; it is the share-side counterpart
-of D-V2's note that the human is admin of its own personal group. `p_group_id` must be a team
+group (its own personal group, or its operator's for an operated caller). The caller must be a
+live writer or admin of `H`, the group that owns the claim, whoever wrote it (migration 430:
+control follows the owner group, and the credit in `claims.agent_id` confers none, so an author
+with no write membership of `H` is refused and a writer of `H` shares what another member wrote
+there). Below 430 the arm was "the claim's author, or a live admin of `H`". `p_group_id` must be a team
 the caller writes by its **own** live membership (`epigraph_writable_teams(caller)` rows with
 `via = 'own'`, migration 242) and must not be `H`. An operated caller (an agent whose
 `epigraph_human_of(caller, false)` is another agent) is refused outright (242, share-with-team
@@ -399,7 +408,7 @@ Every id is classified first, in this order, all or nothing as in §4.2:
 | `not_found` | no such claim, or the session cannot read it |
 | `refused_not_human` | the caller is an operated agent (242); every readable id gets it |
 | `refused_not_private` | the claim is public, or owned by a group other than `H` |
-| `refused_not_author` | the caller neither wrote it nor is a live admin of `H` |
+| `refused_not_writer` | the caller is not a live writer or admin of `H` (430; `refused_not_author`, "neither wrote it nor is a live admin of `H`", below 430) |
 | `refused_sealed` | it has a `claim_encryption` row (its key material is bound to its group) |
 | `refused_not_team_writer` | the caller has no own writer or admin membership of the target, or it is `H` |
 | `share` | to be moved; returned as `shared` once moved |
@@ -451,7 +460,7 @@ The walk (`epigraph_engine::visibility_act::plan`) adds no authority:
   runs inside a savepoint that is always rolled back.
 * A claim the definer would move joins the plan, and the walk continues from it (for publicize,
   an `already_public` claim too). Any other claim is a **boundary**: it is reported with the
-  definer's reason (`refused_not_private`, `refused_not_author`, `refused_not_admin`,
+  definer's reason (`refused_not_private`, `refused_not_writer`, `refused_not_admin`,
   `refused_sealed`, `refused_not_team_writer`, `refused_not_human`), or as `not_current` for a
   superseded claim, the root included (a superseded root refuses the act as a state refusal:
   409 over REST, `INVALID_REQUEST` over MCP). A boundary is left untouched and the walk does not pass through it.

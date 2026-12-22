@@ -32,7 +32,7 @@ const EXECUTOR: Surface = Surface {
     state_types: &[],
     pool_fields: &[],
     state_db_methods: &[],
-    viewer_ctors: &["Viewer::resolve("],
+    viewer_ctors: &["Viewer::resolve(", "Viewer::resolve_conn("],
     conn_ctors: &[],
     conn_closure_macros: &[],
     marker_spend: call_spends_viewer,

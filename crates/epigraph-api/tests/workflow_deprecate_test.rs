@@ -16,7 +16,9 @@ use uuid::Uuid;
 mod common;
 
 /// DELETE /api/v1/workflows/:id should set both `truth_value = 0.05`
-/// AND `is_current = false` on the underlying claim row.
+/// AND `is_current = false` on the underlying claim row. Deprecation is a
+/// retirement (ownership P1), so the caller is an admin of the claim's owner
+/// group: its own personal group.
 #[tokio::test(flavor = "multi_thread")]
 async fn deprecate_workflow_sets_is_current_false_and_lowers_truth() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
@@ -60,22 +62,26 @@ async fn deprecate_workflow_sets_is_current_false_and_lowers_truth() {
     .await
     .expect("seed agent");
 
+    // The caller administers the claim's owner group (its personal group).
+    let group = common::personal_group_of(&pool, agent_id).await;
     sqlx::query(
         "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, \
-                             is_current, labels) \
-         VALUES ($1, 'workflow under test', $2, $3, 0.9, true, ARRAY['workflow'])",
+                             is_current, labels, owner_group_id) \
+         VALUES ($1, 'workflow under test', $2, $3, 0.9, true, ARRAY['workflow'], $4)",
     )
     .bind(workflow_id)
     .bind(&hash_bytes)
     .bind(agent_id)
+    .bind(group)
     .execute(&pool)
     .await
     .expect("seed workflow claim");
 
     // ── Act: DELETE /api/v1/workflows/:id?reason=test ──
     let (addr, _shutdown) = common::spawn_app(&url).await;
-    // The route requires `claims:write` (backlog 05eb8b4a).
-    let token = common::test_bearer_token_with_scopes(&["claims:write"]);
+    // The route requires `claims:write` (backlog 05eb8b4a); the token is the
+    // seeded agent's, the admin of the claim's owner group.
+    let token = common::mint_token_with_agent(&["claims:write"], agent_id);
     let resp = reqwest::Client::new()
         .delete(format!(
             "http://{addr}/api/v1/workflows/{workflow_id}?reason=test-deprecate"

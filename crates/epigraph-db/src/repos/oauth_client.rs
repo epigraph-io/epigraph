@@ -269,8 +269,8 @@ impl OAuthClientRepository {
     /// of the caller's transaction, so a scope change computed from it cannot
     /// race another writer of the same row.
     ///
-    /// Used by `epigraph-operator grant-client-scope` / `revoke-client-scope`
-    /// (batch OA1), on the maintenance connection. `oauth_clients` carries no
+    /// Used by `epigraph-operator`'s client verbs (`grant-client-scope`,
+    /// `grant-authority-scope`, ...), on the maintenance connection. `oauth_clients` carries no
     /// row-security policy (migration 077 leaves it out on purpose).
     ///
     /// # Errors

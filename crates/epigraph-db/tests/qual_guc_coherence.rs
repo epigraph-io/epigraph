@@ -12,8 +12,10 @@
 //! stranger CANNOT read".
 //!
 //! The mechanism that makes the property hold is structural, not procedural:
-//! `apply_session_gucs` is private, takes the `&Viewer` itself, and has exactly
-//! two callers (`acquire_as`, `begin_as`). These tests pin the observable half.
+//! `apply_session_gucs` is private, takes the `&Viewer` itself, and is reached
+//! only through `ScopedPool` (`acquire_as`, `begin_as`, `begin_read_as`) and
+//! `stamp_transaction_as`, each stamping the viewer it was handed. These tests
+//! pin the observable half.
 //!
 //! # Why every test takes `(PgPoolOptions, PgConnectOptions)`
 //!
@@ -528,6 +530,76 @@ async fn acquire_as_refuses_a_bypass_viewer(pool_opts: PgPoolOptions, conn_opts:
         ),
         other => panic!("expected DbError::InvalidData, got {other:?}"),
     }
+}
+
+/// The stamp for a privileged pool's own transaction: the viewer's principal,
+/// session groups and WRITABLE groups (a `reader` row is not one), on that
+/// transaction only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn stamp_transaction_as_stamps_this_viewer_and_ends_with_the_transaction(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let writes = seed_group(&pool).await;
+    let reads = seed_group(&pool).await;
+    seed_membership(&pool, writes, agent, "writer").await;
+    seed_membership(&pool, reads, agent, "reader").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    const STAMP: &str =
+        "SELECT epigraph_principal_id(), epigraph_session_groups(), epigraph_writable_groups()";
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+    epigraph_db::stamp_transaction_as(&mut tx, &viewer)
+        .await
+        .expect("stamp");
+    let (principal, groups, writable): (Option<Uuid>, Vec<Uuid>, Vec<Uuid>) = sqlx::query_as(STAMP)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the stamp");
+    assert_eq!(principal, Some(agent));
+    assert_eq!(sorted(groups), sorted(vec![writes, reads]));
+    assert_eq!(writable, vec![writes], "a reader's group is not writable");
+
+    tx.commit().await.expect("commit");
+    let (principal, groups, writable): (Option<Uuid>, Vec<Uuid>, Vec<Uuid>) = sqlx::query_as(STAMP)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("after COMMIT");
+    assert_eq!(
+        (principal, groups, writable),
+        (None, vec![], vec![]),
+        "the pooled connection carries nothing on"
+    );
+}
+
+/// Outside a transaction the transaction-local setting is silently gone, so
+/// the writes after it would name no principal: an error instead.
+#[sqlx::test(migrations = "../../migrations")]
+async fn stamp_transaction_as_refuses_outside_a_transaction(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    let mut conn = pool.acquire().await.expect("acquire");
+    let err = epigraph_db::stamp_transaction_as(&mut conn, &viewer)
+        .await
+        .expect_err("not in a transaction");
+    assert!(err.to_string().contains("not in a transaction"), "{err}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn stamp_transaction_as_refuses_a_bypass_viewer(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let Env { pool, scoped } = env(pool_opts, conn_opts, SessionGucMode::Session).await;
+    let (_conn, lease) = scoped
+        .unscoped_for_maintenance(SystemReason::SchemaContractTest)
+        .await
+        .expect("unscoped_for_maintenance");
+    let bypass = Viewer::system(&lease, SystemReason::SchemaContractTest);
+    let mut tx = pool.begin().await.expect("begin");
+    let err = epigraph_db::stamp_transaction_as(&mut tx, &bypass)
+        .await
+        .expect_err("a bypass viewer names no principal");
+    assert!(matches!(err, DbError::InvalidData { .. }), "{err:?}");
 }
 
 #[sqlx::test(migrations = "../../migrations")]

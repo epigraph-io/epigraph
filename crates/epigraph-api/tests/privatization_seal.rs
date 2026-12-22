@@ -1331,6 +1331,9 @@ async fn a_row_added_after_the_manifest_makes_the_commit_stale(pool: PgPool) {
         .expect("seal manifest");
     let body = seal_body(&manifest).await;
 
+    // On the superuser pool: since migration 433 `claim_versions` is frozen
+    // history and only a privileged session (or a maintenance-owned definer)
+    // can add a row, which is the late writer this staleness check still covers.
     sqlx::query(
         "INSERT INTO claim_versions (claim_id, version_number, content, truth_value, \
                                      created_by, visibility, owner_group_id) \

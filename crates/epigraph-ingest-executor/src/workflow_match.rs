@@ -164,6 +164,7 @@ pub async fn matching_workflow_conn(
         &epigraph_db::pgvector_literal(qvec),
         0.3,
         10,
+        None,
     )
     .await?;
 

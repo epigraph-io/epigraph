@@ -14,6 +14,8 @@ async fn update_labels_adds_and_removes(pool: PgPool) {
     // the unstamped pool, where the tier-A `WITH CHECK` refuses the `claims`
     // UPDATE with 42501.
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    own_by_stdio_agent(&pool, &server, id).await;
 
     epigraph_mcp::tools::claims::update_labels(
         &server,

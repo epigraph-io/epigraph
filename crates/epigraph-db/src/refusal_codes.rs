@@ -153,6 +153,21 @@ pub const AGENT_SCOPE_REFUSED: &str = "AGS01";
 /// authority refusal ([`Answer::Guard`]).
 pub const AUTHORED_SOURCE_REFUSED: &str = "AUT02";
 
+/// `CVF01: ` as `42501` (migration 433): `claim_versions` is frozen history,
+/// and an application session inserted a row (possible only once a later
+/// grant restores the INSERT privilege 433 revokes; until then the privilege
+/// check refuses first). Raised by a trigger, so it is answered for every
+/// caller as an authority refusal ([`Answer::Guard`]).
+pub const CLAIM_VERSIONS_FROZEN: &str = "CVF01";
+
+/// `COR02: ` as `42501` (migration 438): a session inserted, re-labelled or
+/// re-pointed a `CORROBORATED` edge that is not its own principal ->
+/// claim in that spelling (or, unstamped, is not privileged). Raised by a
+/// trigger any edge write can reach, so it is answered for every caller as an
+/// authority refusal ([`Answer::Guard`]). `COR01` is the application's own
+/// refusal of the name on the generic writers.
+pub const CORROBORATED_SOURCE_REFUSED: &str = "COR02";
+
 /// `AGS02: ` (migrations 356 and 370, SQLSTATE `55000`): the agent-scope
 /// guard and maintenance verbs refuse a scope row (a human or role node as
 /// the agent, a back-dated `valid_from`, a role attachment that is not live).
@@ -172,6 +187,16 @@ pub const AGENT_SCOPE_GUARD_REFUSED: &str = "AGS02";
 /// call) build it as `DbError::Refused` of kind authority: HTTP 403, MCP a
 /// coded `INVALID_REQUEST` (`data.code` = `WEX01`). Nothing is written.
 pub const PUBLIC_PLAN_EXECUTES_REFUSED: &str = "WEX01";
+
+/// `WEX02: ` (no SQLSTATE; raised by the repo layer, not by a migration):
+/// `patch_edge` / `delete_edge` (HTTP and MCP) on an `executes` edge of a
+/// workflow that `WEX01` does not refuse outright (a group-private plan, or a
+/// public plan whose step was restricted into a group), by a caller that is
+/// not a live ADMIN of the WORKFLOW row's owner group (ruling a0d4b610): the
+/// edge's own group decides nothing. Built where `WEX01` is, as
+/// `DbError::Refused` of kind authority: HTTP 403, MCP a coded
+/// `INVALID_REQUEST` (`data.code` = `WEX02`). Nothing is written.
+pub const PLAN_EXECUTES_NEEDS_ADMIN: &str = "WEX02";
 
 /// `WSE01: ` (no SQLSTATE; raised by the repo layer, not by a migration): the
 /// generic `POST /api/v1/edges` asked to write an edge whose SOURCE is a
@@ -380,6 +405,11 @@ pub const REGISTRY: &[RefusalCode] = &[
     // Migration 391: an AUTHORED edge from an agent the session does not
     // write as, by any statement. Only as 42501.
     in_42501(AUTHORED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
+    // Migration 433: an INSERT into the frozen `claim_versions`, by any
+    // statement. Only as 42501.
+    in_42501(CLAIM_VERSIONS_FROZEN, Answer::Guard(RefusalKind::Authority)),
+    // Migration 438: the same for a CORROBORATED edge. Only as 42501.
+    in_42501(CORROBORATED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
     // Migrations 356 and 370: the agent-scope guard's refusal, answered by
     // the operator CLI that calls the maintenance verbs (`agent-scopes`).
     prefix(AGENT_SCOPE_GUARD_REFUSED, Answer::Route),

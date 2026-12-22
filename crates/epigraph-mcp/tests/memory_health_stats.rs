@@ -1,6 +1,8 @@
 //! `memory_health_stats` (backlog c9e81bb0): write-path operation-classification
-//! telemetry, counted from the AUTHORED edge every `submit_claim` / `memorize`
-//! submission writes.
+//! telemetry, counted from the one verb-edge every `submit_claim` / `memorize`
+//! submission writes: `AUTHORED` for an insertion, `CORROBORATED` for a
+//! corroboration or an exact resubmit (ownership spec P4), and `AUTHORED` for
+//! all of them on rows written before P4, which are counted alike.
 //!
 //! # How the gate is made to land in each band
 //!
@@ -123,18 +125,25 @@ async fn stats(server: &EpiGraphMcpFull, viewer: &Viewer, agent: Uuid) -> serde_
     first_text(&r)
 }
 
-/// The AUTHORED edge's `novelty_band` for the submission that wrote `claim`.
-async fn bands_on(pool: &PgPool, agent: Uuid, claim: Uuid) -> Vec<Option<String>> {
-    sqlx::query_scalar(
-        "SELECT properties->>'novelty_band' FROM edges \
-         WHERE source_id = $1 AND target_id = $2 AND relationship = 'AUTHORED' \
+/// `(relationship, novelty_band)` of every verb-edge `agent -> claim`, in
+/// write order: what each submission naming `claim` recorded.
+async fn bands_on(pool: &PgPool, agent: Uuid, claim: Uuid) -> Vec<(String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT relationship, properties->>'novelty_band' FROM edges \
+         WHERE source_id = $1 AND target_id = $2 \
+           AND relationship IN ('AUTHORED', 'CORROBORATED') \
          ORDER BY created_at, id",
     )
     .bind(agent)
     .bind(claim)
     .fetch_all(pool)
     .await
-    .expect("AUTHORED bands")
+    .expect("verb-edge bands")
+}
+
+/// One insertion's verb-edge: `AUTHORED` carrying `band`.
+fn authored(band: &str) -> Vec<(String, Option<String>)> {
+    vec![("AUTHORED".to_string(), Some(band.to_string()))]
 }
 
 fn claim_id(json: &serde_json::Value) -> Uuid {
@@ -212,30 +221,50 @@ async fn every_write_path_band_is_recorded_and_counted(pool: PgPool) {
     );
     let k1 = claim_id(&k1);
 
-    // What each AUTHORED edge records.
+    // What each verb-edge records: the creation is AUTHORED, and the two
+    // re-assertions of S1 (S3's attach, S4's exact resubmit) are CORROBORATED,
+    // never a second AUTHORED (ownership spec P4).
     assert_eq!(
         bands_on(&pool, agent, s1).await,
         vec![
-            Some("fresh".to_string()),
-            Some("corroborated".to_string()),
-            Some("exact_resubmit".to_string()),
+            ("AUTHORED".to_string(), Some("fresh".to_string())),
+            ("CORROBORATED".to_string(), Some("corroborated".to_string())),
+            (
+                "CORROBORATED".to_string(),
+                Some("exact_resubmit".to_string())
+            ),
         ]
     );
-    assert_eq!(
-        bands_on(&pool, agent, s2).await,
-        vec![Some("near_duplicate".into())]
-    );
-    assert_eq!(bands_on(&pool, agent, s5).await, vec![Some("fresh".into())]);
-    assert_eq!(bands_on(&pool, agent, s6).await, vec![Some("fresh".into())]);
+    assert_eq!(bands_on(&pool, agent, s2).await, authored("near_duplicate"));
+    assert_eq!(bands_on(&pool, agent, s5).await, authored("fresh"));
+    assert_eq!(bands_on(&pool, agent, s6).await, authored("fresh"));
     assert_eq!(
         bands_on(&pool, agent, s7).await,
-        vec![Some("duplicate_inserted".into())]
+        authored("duplicate_inserted")
     );
-    assert_eq!(bands_on(&pool, agent, m1).await, vec![Some("fresh".into())]);
-    assert_eq!(
-        bands_on(&pool, agent, k1).await,
-        vec![Some("skipped".into())]
-    );
+    assert_eq!(bands_on(&pool, agent, m1).await, authored("fresh"));
+    assert_eq!(bands_on(&pool, agent, k1).await, authored("skipped"));
+
+    // Pre-P4 re-assertions, which were written as AUTHORED: a corroboration
+    // and an exact resubmit. They count exactly as their CORROBORATED
+    // successors do (the classification reads the properties, not the verb).
+    for props in [
+        r#"{"tool": "submit_claim", "was_created": false, "corroboration": true,
+            "distance": 0.0, "novelty_band": "corroborated", "nearest_distance": 0.0}"#,
+        r#"{"tool": "memorize", "was_created": false, "novelty_band": "exact_resubmit"}"#,
+    ] {
+        sqlx::query(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship, properties) \
+             VALUES (gen_random_uuid(), $1, 'agent', $2, 'claim', 'AUTHORED', $3::jsonb)",
+        )
+        .bind(agent)
+        .bind(s6)
+        .bind(props)
+        .execute(&pool)
+        .await
+        .expect("legacy AUTHORED re-assertion");
+    }
 
     // A pre-telemetry submission: an AUTHORED edge without a band.
     sqlx::query(
@@ -259,20 +288,24 @@ async fn every_write_path_band_is_recorded_and_counted(pool: PgPool) {
         v.as_i64()
             .unwrap_or_else(|| panic!("{path:?} must be an integer; got {got}"))
     };
-    assert_eq!(n(&["submissions"]), 10, "{got}");
+    assert_eq!(n(&["submissions"]), 12, "{got}");
     assert_eq!(n(&["insertions"]), 7, "{got}");
     assert_eq!(
         n(&["deduplicated", "content_hash"]),
-        2,
-        "S4 + the legacy edge; {got}"
+        3,
+        "S4 (CORROBORATED), the legacy AUTHORED exact resubmit and the unbanded legacy edge; {got}"
     );
-    assert_eq!(n(&["deduplicated", "corroborated"]), 1, "{got}");
+    assert_eq!(
+        n(&["deduplicated", "corroborated"]),
+        2,
+        "S3 (CORROBORATED) and the legacy AUTHORED corroboration; {got}"
+    );
     let dist = |k: &str| n(&["operation_distribution", k]);
     assert_eq!(dist("fresh"), 4, "S1, S5, S6, M1; {got}");
     assert_eq!(dist("near_duplicate"), 1, "{got}");
     assert_eq!(dist("duplicate_inserted"), 1, "{got}");
-    assert_eq!(dist("corroborated"), 1, "{got}");
-    assert_eq!(dist("exact_resubmit"), 1, "{got}");
+    assert_eq!(dist("corroborated"), 2, "{got}");
+    assert_eq!(dist("exact_resubmit"), 2, "{got}");
     assert_eq!(dist("skipped"), 1, "{got}");
     assert_eq!(dist("unrecorded"), 1, "{got}");
     assert_eq!(n(&["gated_insertions"]), 6, "{got}");
@@ -287,7 +320,7 @@ async fn every_write_path_band_is_recorded_and_counted(pool: PgPool) {
         (rate("near_duplicate_rate") - 1.0 / 6.0).abs() < 1e-9,
         "{got}"
     );
-    assert!((rate("dedup_rate") - 3.0 / 10.0).abs() < 1e-9, "{got}");
+    assert!((rate("dedup_rate") - 5.0 / 12.0).abs() < 1e-9, "{got}");
 
     // A STRANGER counts only what it can read. S7 is private to the agent;
     // its AUTHORED edge is forced public, so only the claim predicate keeps

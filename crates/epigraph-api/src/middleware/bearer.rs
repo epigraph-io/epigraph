@@ -424,6 +424,12 @@ require_scope_extractor!(RequireScopeWebhooksWrite, "webhooks:write");
 // body parsing, so a scope failure is 403 rather than 422 (issue #128).
 require_scope_extractor!(RequireScopeGroupsWrite, "groups:write");
 require_scope_extractor!(RequireScopeGroupsAdmin, "groups:admin");
+// The team-scoped authority read (migration 431). The scope only opens the
+// route; the database admits a registered reader or a live admin of the group.
+require_scope_extractor!(
+    RequireScopeGroupsAuthority,
+    epigraph_auth::GROUPS_AUTHORITY_SCOPE
+);
 
 /// An authenticated caller whose token names an `agents.id`. **No scope check.**
 ///

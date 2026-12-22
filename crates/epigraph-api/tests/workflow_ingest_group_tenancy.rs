@@ -1824,12 +1824,24 @@ async fn reused_step_generations_into(
     name: &str,
     group: Uuid,
 ) -> (Uuid, Uuid) {
+    reused_step_generations_between(w, pool, name, w.g, group).await
+}
+
+/// [`reused_step_generations_into`] with the public W1 owned by `w1_group`
+/// (a group `h` writes) instead of the team group `g`.
+async fn reused_step_generations_between(
+    w: &World,
+    pool: &PgPool,
+    name: &str,
+    w1_group: Uuid,
+    group: Uuid,
+) -> (Uuid, Uuid) {
     let h = token(w.h, WRITE_SCOPES);
     let gen0 = w
         .api
         .ingest_ok(
             &h,
-            &public_decl(extraction(name, 0, &[&["acme reused-step op"]]), w.g),
+            &public_decl(extraction(name, 0, &[&["acme reused-step op"]]), w1_group),
         )
         .await;
     let w1 = uuid_of(&gen0["workflow_id"]);
@@ -2071,11 +2083,12 @@ async fn set_role(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
 
 /// R-98 Q5(a) review addendum (backlog 630af617 (1)): the step a GROUP plan
 /// gains lands in the plan's group on the system agent's stamp, which writes
-/// that group whoever called, so the CALLER itself must write the group. A
-/// caller with workflow authority (the recorded submitter) that holds only a
-/// READER membership, or none, is refused with nothing written, over REST,
-/// MCP over HTTP and MCP over stdio. A writer is admitted (calibration) and
-/// its step lands in the group.
+/// that group whoever called, so the CALLER itself must write the group. The
+/// recorded submitter holding only a READER membership, or none, is refused
+/// with nothing written, over REST, MCP over HTTP and MCP over stdio (since
+/// ownership P1 by the workflow gate itself, which asks the same question of
+/// the owner group). A writer is admitted (calibration) and its step lands
+/// in the group.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_non_writer_cannot_add_a_step_to_a_group_plan(pool: PgPool) {
     let w = world(&pool).await;
@@ -2119,7 +2132,7 @@ async fn a_non_writer_cannot_add_a_step_to_a_group_plan(pool: PgPool) {
     )
     .await
     .expect_err("MCP over HTTP: a reader is refused");
-    assert!(err.contains("does not write"), "{err}");
+    assert!(err.contains("of the workflow's owner group"), "{err}");
 
     // A NON-member recorded as the submitter.
     set_role(&pool, w.g, w.h, "admin").await;
@@ -2355,8 +2368,9 @@ async fn a_declared_generations_workflow_row_is_hidden_from_a_non_member(pool: P
 /// Guard: a non-member cannot extend a lineage whose head is a generation
 /// declared into a group it does not read, by ingesting the next generation or
 /// by `add_step` on the lineage's name. The caller holds workflow authority
-/// over the older, public W1 (it is recorded as W1's submitter), so a check
-/// that decided on W1 would admit it. Workflow writes run on the caller's own
+/// over the older, public W1 (it writes W1's owner group, the team `g`; it is
+/// also recorded as W1's submitter), so a check that decided on W1 would admit
+/// it. Workflow writes run on the caller's own
 /// stamp, where the private head is invisible, so the refusal is migration
 /// 202's: a lineage with generations the caller cannot read is not written
 /// (the ingest 409, the step edit answered as an unknown name, 404), naming
@@ -2367,6 +2381,9 @@ async fn a_non_member_cannot_extend_a_lineage_whose_head_is_private(pool: PgPool
     let name = "acme-private-head";
     let (w1, w2) = reused_step_generations(&w, &pool, name).await;
     set_submitter(&pool, w1, w.h2).await;
+    // A writer of W1's owner group, so the workflow gate admits it over W1
+    // and the refusal below is the hidden-lineage guard's.
+    add_member(&pool, w.g, w.h2, "writer").await;
     let stranger = token(w.h2, WRITE_SCOPES);
     let before = row_counts(&pool).await;
 
@@ -2429,6 +2446,7 @@ async fn over_mcp_a_declared_generation_is_found_only_by_its_group(pool: PgPool)
                 server,
                 &viewer,
                 epigraph_mcp::types::FindWorkflowHierarchicalParams {
+                    portability: None,
                     query: name.to_string(),
                     limit: Some(50),
                     resolve_to_latest: None,
@@ -3193,6 +3211,7 @@ async fn over_mcp_the_hierarchical_embedding_path_finds_a_declared_generation_on
                 server,
                 &viewer,
                 epigraph_mcp::types::FindWorkflowHierarchicalParams {
+                    portability: None,
                     query: name.to_string(),
                     limit: Some(50),
                     resolve_to_latest: Some(resolve_to_latest),
@@ -3513,20 +3532,34 @@ async fn over_mcp_deprecating_a_declared_generation_is_its_groups_alone(pool: Pg
 /// operator reaches the walk (any other is refused OPL02 first, writing
 /// nothing), and each descendant then needs the caller's workflow authority.
 /// Since backlog 222289f3 the stdio transport checks workflow authority too,
-/// against every target of the cascade. A fleet agent LIVE-linked to W1's
-/// submitter (its human) is admitted on W1 as that human's delegate (operator
-/// ruling R-183; it used to be refused there), so the cascade reaches the
-/// hidden-lineage guard and is refused for W2, a descendant it cannot read,
-/// without W2 being named; and so it is as W1's recorded submitter.
-/// All-or-nothing: neither row moves.
+/// against every target of the cascade. A fleet agent that is a live ADMIN of
+/// W1's owner group (the human's operator group `og`, where its link seats it)
+/// is admitted on W1 (a deprecation is a retirement), so the cascade reaches
+/// the hidden-lineage guard and is refused for W2, a descendant in the team
+/// group it cannot read, without W2 being named; and so it is as W1's
+/// recorded submitter. All-or-nothing: neither row moves.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stdio_cascade_into_a_descendant_the_agent_cannot_read_is_refused(pool: PgPool) {
     let w = world(&pool).await;
-    let (w1, w2) = reused_step_generations_into(&w, &pool, "acme-hidden-cascade", w.g).await;
+    let (w1, w2) =
+        reused_step_generations_between(&w, &pool, "acme-hidden-cascade", w.og, w.g).await;
+    // The fleet agent administers W1's owner group: its link's row in `og` is
+    // promoted to admin.
+    let promoted = sqlx::query(
+        "UPDATE group_memberships SET role = 'admin' \
+          WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(w.og)
+    .bind(w.f)
+    .execute(&pool)
+    .await
+    .expect("promote f in og")
+    .rows_affected();
+    assert_eq!(promoted, 1, "premise: f holds one live row in og");
     // Since migration 234 an operated agent reads its live human's teams, so f
     // (h's delegate) would read W2 through h, g's admin. For "a descendant it
     // cannot read" h leaves g after writing W2: then neither f nor its human
-    // reads W2's group, while f stays h's live delegate for W1's gate.
+    // reads W2's group.
     sqlx::query(
         "UPDATE group_memberships SET revoked_at = now() \
           WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
@@ -3566,11 +3599,11 @@ async fn a_stdio_cascade_into_a_descendant_the_agent_cannot_read_is_refused(pool
     let err =
         epigraph_mcp::tools::workflows::deprecate_workflow(&w.f_server, &viewer, params(), None)
             .await
-            .expect_err("W2 is a descendant the delegate cannot read");
+            .expect_err("W2 is a descendant the fleet agent cannot read");
     assert!(
         err.message
             .contains("has generations this caller cannot read"),
-        "the delegate passes W1's gate and the hidden-lineage guard refuses: {}",
+        "the admin of W1's group passes W1's gate and the hidden-lineage guard refuses: {}",
         err.message
     );
     assert!(!err.message.contains(&w2.to_string()), "{}", err.message);
@@ -3632,16 +3665,19 @@ async fn characterization_rest_deprecation_serves_no_hierarchical_row(pool: PgPo
 
 /// R-98 Q6(a) review (backlog 630af617 (2)): a NEW generation inherits its
 /// lineage's group, and lands in it on the system agent's stamp, so the
-/// CALLER must write that group. A caller with authority over the lineage
-/// (its submitter) that is only a READER of the group is refused with the
-/// coded `InheritedGroupNotWritable` text, nothing written: over REST (an
-/// undeclared next generation, and a variant inheriting through its linked
-/// parent) and over MCP on the authenticated transport
-/// (`improve_workflow_hierarchy`). On stdio the authority gate refuses the
-/// same reader before the executor runs (its group-write check).
-/// CALIBRATIONS: an explicit declaration into another group the caller writes
-/// still wins; as a writer again the variant is admitted and lands in the
-/// inherited group.
+/// CALLER must write that group. The lineage's submitter that is only a
+/// READER of the group is refused, nothing written: over REST (an undeclared
+/// next generation, and a variant inheriting through its linked parent) and
+/// over MCP on the authenticated transport (`improve_workflow_hierarchy`).
+/// Since ownership P1 the workflow gate refuses it first on every anchor (the
+/// lineage head and the linked parent), because the inherited group IS the
+/// lineage's owner group, which the reader does not write; the executor's
+/// coded `InheritedGroupNotWritable` text is then reached only by a caller
+/// admitted without writing that group. On stdio the authority gate refuses
+/// the same reader (its group-write check).
+/// CALIBRATIONS: as a writer again the variant is admitted and lands in the
+/// inherited group; an explicit declaration into another group the caller
+/// writes still wins over the inheritance.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_caller_that_does_not_write_the_inherited_group_cannot_add_a_generation(pool: PgPool) {
     let w = world(&pool).await;
@@ -3653,9 +3689,9 @@ async fn a_caller_that_does_not_write_the_inherited_group_cannot_add_a_generatio
             &declared(extraction(name, 0, &[&["acme inherit op"]]), w.g, None),
         )
         .await;
+    // The workflow gate's refusal over a lineage anchor the caller reads.
     let coded = |text: &str| {
-        text.contains(&format!("inherits group {}", w.g))
-            && text.contains("holds no live writer or admin membership")
+        text.contains("of the workflow's owner group") && text.contains("Nothing was written")
     };
     set_role(&pool, w.g, w.h, "reader").await;
     let before = row_counts(&pool).await;
@@ -3665,7 +3701,7 @@ async fn a_caller_that_does_not_write_the_inherited_group_cannot_add_a_generatio
     gen1["source"]["parent_canonical_name"] = json!(name);
     let (s, b) = w.api.ingest(&h, &gen1).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "REST next generation: {b}");
-    assert!(coded(&b.to_string()), "REST: the coded refusal: {b}");
+    assert!(coded(&b.to_string()), "REST: the gate's refusal: {b}");
 
     // REST: a variant (another canonical name) linked to the group parent.
     // Generation 1, so it links `(name, 0)` (`resolve_ingest_parent` looks
@@ -3677,7 +3713,7 @@ async fn a_caller_that_does_not_write_the_inherited_group_cannot_add_a_generatio
     assert_eq!(s, StatusCode::FORBIDDEN, "REST linked variant: {b}");
     assert!(
         coded(&b.to_string()),
-        "REST variant: the coded refusal: {b}"
+        "REST variant: the gate's refusal: {b}"
     );
 
     // MCP over HTTP: improve_workflow_hierarchy with the submitter's token.
@@ -3700,7 +3736,7 @@ async fn a_caller_that_does_not_write_the_inherited_group_cannot_add_a_generatio
     .expect_err("MCP over HTTP: a reader cannot add a generation");
     assert!(
         coded(&err.message),
-        "MCP-HTTP: the coded refusal: {}",
+        "MCP-HTTP: the gate's refusal: {}",
         err.message
     );
     assert_eq!(row_counts(&pool).await, before, "nothing was written");
@@ -3741,8 +3777,8 @@ async fn a_caller_that_does_not_write_the_inherited_group_cannot_add_a_generatio
     .await
     .expect_err("stdio: a reader cannot add a generation");
     assert!(
-        err.message.contains("does not write"),
-        "stdio: the gate's group-write refusal: {}",
+        err.message.contains("of the workflow's owner group"),
+        "stdio: the gate's owner-group refusal: {}",
         err.message
     );
     assert_eq!(row_counts(&pool).await, before, "stdio wrote nothing");
@@ -3763,12 +3799,11 @@ async fn a_caller_that_does_not_write_the_inherited_group_cannot_add_a_generatio
     );
 
     // CALIBRATION: an explicit declaration into the caller's own operator
-    // group still wins over the inherited one, for a reader of the inherited
-    // group too.
-    // Fresh texts (no claim of the group's generation 0 is reused: linking
-    // one would be refused on its own, as private to a group h does not
-    // write).
-    set_role(&pool, w.g, w.h, "reader").await;
+    // group still wins over the inherited one. The caller writes the
+    // lineage's owner group (the workflow gate needs that for any new
+    // generation since ownership P1); the declaration, not the inheritance,
+    // decides where the generation lands.
+    // Fresh texts (no claim of the group's generation 0 is reused).
     let mut own = extraction("acme-inherit-own-texts", 1, &[&["acme inherit own op"]]);
     own["source"]["canonical_name"] = json!(name);
     own["source"]["parent_canonical_name"] = json!(name);
@@ -3939,4 +3974,142 @@ async fn over_mcp_a_private_generations_edges_are_hidden_from_a_non_member(pool:
         BTreeSet::from([w1, w2]),
         "the member sees both plans"
     );
+}
+
+/// The REST ingest stores no caller-supplied portability marker (the MCP twin
+/// is `epigraph-mcp/tests/workflow_portability.rs`): neither the marker alone
+/// nor one beside the plan's own `wfd1`, computed ahead of the ingest, is
+/// stored, listed by the MCP portability filter or runnable as portable. The
+/// same row marked with `set_workflow_portability` is all three.
+///
+/// It also pins what the REST reads promise about the marker: the search takes
+/// no portability filter (a `portability` query parameter changes nothing),
+/// and `metadata.portability` there and `properties.portability` on
+/// `GET /api/v1/workflows/{id}` are the stored text.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rest_ingest_stores_no_caller_supplied_portability_marker(pool: PgPool) {
+    use epigraph_ingest::workflow::{builder, frozen_plan, WorkflowExtraction};
+
+    let w = world(&pool).await;
+    // Every search below takes the text path, whatever `world` embedded.
+    sqlx::query("UPDATE workflows SET goal_embedding = NULL")
+        .execute(&pool)
+        .await
+        .expect("clear goal embeddings");
+    let tok = token(w.h, WRITE_SCOPES);
+    let viewer = epigraph_db::Viewer::resolve(&pool, w.h)
+        .await
+        .expect("viewer");
+    let start = |wf: Uuid, portability: Option<&str>| {
+        let params = epigraph_mcp::types::StartWorkflowRunParams {
+            workflow_id: Some(wf.to_string()),
+            canonical_name: None,
+            portability: portability.map(str::to_string),
+        };
+        epigraph_mcp::tools::workflow_run::start_workflow_run(&w.c_server, &viewer, params)
+    };
+
+    for (name, digested) in [("acme-rest-digested", true), ("acme-rest-marked", false)] {
+        let mut body = declared(extraction(name, 0, &[&[]]), w.g, Some(false));
+        let typed: WorkflowExtraction =
+            serde_json::from_value(extraction(name, 0, &[&[]])).expect("the extraction");
+        let plan = builder::build_ingest_plan(&typed);
+        let ahead = frozen_plan::wfd1(
+            name,
+            0,
+            plan.claims.iter().map(|c| frozen_plan::DigestItem {
+                level: u32::from(c.level),
+                claim_id: c.id,
+                content: &c.content,
+            }),
+        );
+        body["source"]["metadata"] = json!({"portability": "portable", "owner_team": "infra"});
+        if digested {
+            body["source"]["metadata"]["portability_wfd1"] = json!(ahead);
+        }
+        let wf = uuid_of(&w.api.ingest_ok(&tok, &body).await["workflow_id"]);
+
+        // (REST marker by id, REST search's marker, stored digest, listed as
+        // portable over MCP, runs as portable over MCP).
+        let observed = || async {
+            let (status, by_id) = w.api.get(&format!("/api/v1/workflows/{wf}"), &tok).await;
+            assert_eq!(status, StatusCode::OK, "{by_id}");
+            assert_eq!(by_id["properties"]["owner_team"], "infra", "{by_id}");
+            let (status, found) = w
+                .api
+                .get(
+                    &format!(
+                        "/api/v1/workflows/hierarchical/search?q={name}&portability=host-bound"
+                    ),
+                    &tok,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            let row = found["workflows"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|r| uuid_of(&r["workflow_id"]) == wf))
+                .unwrap_or_else(|| panic!("REST search is unfiltered: {found}"))
+                .clone();
+            let listed = epigraph_mcp::tools::workflow_hierarchical::find_workflow_hierarchical(
+                &w.c_server,
+                &viewer,
+                epigraph_mcp::types::FindWorkflowHierarchicalParams {
+                    portability: Some("portable".to_string()),
+                    query: name.to_string(),
+                    limit: Some(50),
+                    resolve_to_latest: None,
+                    min_truth: Some(0.0),
+                },
+            )
+            .await
+            .expect("the search runs");
+            let listed = tool_json(&listed)["workflows"]
+                .as_array()
+                .expect("workflows")
+                .iter()
+                .any(|r| uuid_of(&r["workflow_id"]) == wf);
+            (
+                by_id["properties"]["portability"].clone(),
+                row["metadata"]["portability"].clone(),
+                by_id["properties"]["portability_wfd1"].clone(),
+                listed,
+                start(wf, Some("portable")).await.is_ok(),
+            )
+        };
+
+        let run = tool_json(&start(wf, None).await.expect("runs with no filter"));
+        assert_eq!(
+            run["wfd1"], ahead,
+            "CALIBRATION: the digest computed ahead is the stored plan's"
+        );
+        assert_eq!(
+            observed().await,
+            (Value::Null, Value::Null, Value::Null, false, false),
+            "{name}: (by id, search, digest, listed, runs) as portable"
+        );
+
+        // POSITIVE CONTROL: only the marker kept it out.
+        epigraph_mcp::tools::workflow_hierarchical::set_workflow_portability(
+            &w.c_server,
+            &viewer,
+            epigraph_mcp::types::SetWorkflowPortabilityParams {
+                workflow_id: wf.to_string(),
+                portability: Some("portable".to_string()),
+            },
+            Some(&http_auth(w.h)),
+        )
+        .await
+        .expect("a writer of the owning team marks it");
+        assert_eq!(
+            observed().await,
+            (
+                json!("portable"),
+                json!("portable"),
+                json!(ahead),
+                true,
+                true
+            ),
+            "{name}: marked by its owning team"
+        );
+    }
 }

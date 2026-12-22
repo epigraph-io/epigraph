@@ -627,8 +627,8 @@ async fn evolve_of_a_step_a_hidden_workflow_executes_answers_as_a_missing_parent
     assert_eq!(s, StatusCode::FORBIDDEN, "{out}");
     let text = out.to_string();
     assert!(
-        text.contains("no recorded submitter") && text.contains("a group workflow"),
-        "the member is told the group row has no submitter: {text}"
+        text.contains("is not a live writer (or admin) of the workflow's owner group"),
+        "the member is told it does not write the owner group: {text}"
     );
     assert!(
         !text.contains("platform"),
@@ -637,8 +637,9 @@ async fn evolve_of_a_step_a_hidden_workflow_executes_answers_as_a_missing_parent
     let m = mcp_evolve(&w, w.member, step, "a member MCP revision").await;
     let text = text_of(&m);
     assert!(
-        m.is_err() && text.contains("no recorded submitter") && text.contains("a group workflow"),
-        "MCP: the member is told the group row has no submitter: {text}"
+        m.is_err()
+            && text.contains("is not a live writer (or admin) of the workflow's owner group"),
+        "MCP: the member is told it does not write the owner group: {text}"
     );
     assert!(
         !text.contains("platform"),
@@ -868,14 +869,13 @@ async fn delete_admin_rows(pool: &PgPool) -> Vec<(Option<Uuid>, Value)> {
 /// `delete_step` over a hidden group workflow, REST and MCP.
 ///
 /// * A non-member, and a `claims:admin` token whose client record grants
-///   nothing (ADM02), are refused exactly as for an unknown name, naming
+///   nothing, are refused exactly as for an unknown name, naming
 ///   nothing hidden, with the step untouched.
-/// * A live `claims:admin` holder OUTSIDE the group is now refused the same
-///   way, with nothing written and no `workflows.admin_write` row: workflow
-///   writes run on the caller's own stamp, and no caller writes a group it
-///   does not write through any path, the audited admin arm included. (It was
-///   admitted through the shared system agent's stamp before.) The masking
-///   still changes no arm: an admin who writes the group is admitted by it.
+/// * A live `claims:admin` holder OUTSIDE the group is refused the same way,
+///   with nothing written and no `workflows.admin_write` row. It cannot read
+///   the workflow, so this pins the masking, not the absence of an admin arm
+///   (operator ruling 99bf36ee), which `workflow_deprecate_owner_group_admin`
+///   pins over workflows the admin can read.
 /// * The member (the submitter) is admitted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_step_over_a_hidden_workflow_is_masked_and_admits_only_writers_of_its_group(

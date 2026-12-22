@@ -447,3 +447,58 @@ async fn measure_intra_source_walk_cost(pool: PgPool) {
         eprintln!("N={n}: anchored head {anchored:?}, unanchored tail {unanchored:?}");
     }
 }
+
+/// Ownership P3 pin (backlog 3d02368f): a supersede successor's source key
+/// is its WRITER's. `derive_source_key` reads `claims.agent_id`, and the act
+/// now credits the successor to the agent that wrote it, so a writer's
+/// restatement of another agent's (non-paper) claim groups with the writer's
+/// own non-paper claims and no longer with the predecessor author's.
+///
+/// Red at the pre-P3 contract: the successor kept the predecessor's author, so
+/// it was same-source with the author's other claim and independent of the
+/// writer's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_supersede_successor_groups_with_its_writer(pool: PgPool) {
+    use epigraph_engine::matching::source_key::{is_same_source, SourceFilterConfig};
+
+    let author = insert_agent(&pool).await;
+    let writer = insert_agent(&pool).await;
+    let restated = insert_claim(&pool, author).await;
+    let authors_other = insert_claim(&pool, author).await;
+    let writers_own = insert_claim(&pool, writer).await;
+
+    let mut tx = pool.begin().await.expect("begin");
+    let (successor, _) = epigraph_db::ClaimRepository::supersede_act_conn(
+        &mut tx,
+        None,
+        epigraph_core::ClaimId::from_uuid(restated),
+        "a restatement by another agent",
+        epigraph_core::TruthValue::clamped(0.6),
+        "source-key pin",
+        epigraph_db::SupersedeActor::new(writer, epigraph_db::SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("the writer's supersession lands");
+    tx.commit().await.expect("commit");
+
+    let s = derive_source_key(&pool, successor).await.expect("derive s");
+    let w = derive_source_key(&pool, writers_own)
+        .await
+        .expect("derive w");
+    let a = derive_source_key(&pool, authors_other)
+        .await
+        .expect("derive a");
+    assert_eq!(
+        s.agent_id, writer,
+        "the successor's source agent is its writer"
+    );
+    let cfg = SourceFilterConfig::default();
+    assert!(
+        is_same_source(&s, &w, cfg),
+        "the successor is a restatement of its writer: {s:?} vs {w:?}"
+    );
+    assert!(
+        !is_same_source(&s, &a, cfg),
+        "the successor no longer counts as the predecessor author's restatement: {s:?} vs {a:?}"
+    );
+}

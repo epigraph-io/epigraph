@@ -17,8 +17,9 @@
 //! 2. the claim's owning group is NOT in the caller's own writable set, so the
 //!    caller's own stamp (D1) could not write the row.
 //!
-//! Every other write — an author, an operator, an admin writing into a group it
-//! IS a writer of — stays on the caller's own stamp. The admin path never lends
+//! Every other write — a writer or admin of the owning group, a label writer
+//! through the operator-team grant, an admin token holder writing into a group
+//! it IS a writer of — stays on the caller's own stamp. The admin path never lends
 //! anyone's stamp: the transaction it runs on is stamped from the ADMIN's own
 //! viewer (`epigraph.principal_id` = the admin), and the SECURITY DEFINER it
 //! calls is what carries the write across the group boundary, writing the
@@ -42,15 +43,15 @@ use epigraph_db::{AdminClaimAction, AdminClaimWrite, AdminToken, ClaimRepository
 use crate::errors::{internal_error, invalid_params, McpError};
 
 /// Whether this write must take the audited admin path; see the module doc.
-/// `grant` is what the ownership gate returned for THIS write (`None` when no
-/// gate ran, e.g. a stdio free-label write), never the token's scope.
+/// `grant` is what the ownership gate returned for THIS write, never the
+/// token's scope.
 #[must_use]
 pub(crate) fn takes_admin_path(
-    grant: Option<crate::tools::claims::OwnershipGrant>,
+    grant: crate::tools::claims::OwnershipGrant,
     caller_viewer: &epigraph_db::visibility::Viewer,
     owner_group: uuid::Uuid,
 ) -> bool {
-    grant == Some(crate::tools::claims::OwnershipGrant::Admin)
+    grant == crate::tools::claims::OwnershipGrant::ClaimsAdmin
         && !caller_viewer.writable_groups().contains(&owner_group)
 }
 

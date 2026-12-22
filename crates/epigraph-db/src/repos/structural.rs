@@ -120,6 +120,13 @@
 //! version of a superseded lineage is a node. An author with deep lineages
 //! therefore reports more nodes than before.
 //!
+//! The `:owner_id` key is the AUTHOR (`claims.agent_id`, the credit), not the
+//! owning group. Since ownership P3 (backlog 3d02368f) a supersede successor
+//! is credited to the agent that wrote it, so a writer's restatement of
+//! another agent's claim counts in the WRITER's subgraph, and the retired
+//! predecessor stays in its author's. Successors written before P3 kept their
+//! predecessor's author and keep counting there (no backfill).
+//!
 //! No filter is added, deliberately. `edges.source_id` / `target_id` name a
 //! specific claim VERSION, so counting rows is what keeps [`degrees`],
 //! [`edge_counts`] and [`clustering_coefficients`] internally consistent with
