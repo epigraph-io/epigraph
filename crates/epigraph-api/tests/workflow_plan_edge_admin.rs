@@ -17,6 +17,8 @@
 //!   plan's group who writes the edge's is admitted;
 //! * a plan row the caller cannot read: the answer an unknown edge gets, and
 //!   no word of the plan;
+//! * a RETRACTED executes edge is guarded too (a new `valid_to` would put its
+//!   step back in the plan), and so is one stored as `EXECUTES`;
 //! * a public edge of a public plan stays refused `WEX01`, for an admin too;
 //! * no other relationship of a workflow is gated: a writer still patches and
 //!   retracts a private plan's `variant_of` edge.
@@ -66,10 +68,17 @@ enum Refusal {
 #[derive(Clone, Copy, Debug)]
 enum Act {
     Patch,
+    /// A patch of `valid_to` to a future instant: schedules a retirement of an
+    /// edge in force, puts a retracted one back in force.
+    Window,
     Retract,
 }
 
+/// What an admitted caller does, in order.
 const ACTS: [Act; 2] = [Act::Patch, Act::Retract];
+/// What a refused caller tries.
+const REFUSED_ACTS: [Act; 3] = [Act::Patch, Act::Window, Act::Retract];
+const FUTURE: &str = "2999-01-01T00:00:00Z";
 
 async fn scoped(pool: &PgPool, harness: Harness) -> ScopedPool {
     match harness {
@@ -117,6 +126,10 @@ impl Doors {
             Act::Patch => (
                 Method::PATCH,
                 Body::from(json!({"properties": {"plan_index": 7}}).to_string()),
+            ),
+            Act::Window => (
+                Method::PATCH,
+                Body::from(json!({"valid_to": FUTURE}).to_string()),
             ),
             Act::Retract => (Method::DELETE, Body::empty()),
         };
@@ -166,14 +179,15 @@ impl Doors {
             .expect("the caller's viewer");
         let edge_id = edge.to_string();
         let out = match act {
-            Act::Patch => {
+            Act::Patch | Act::Window => {
+                let window = matches!(act, Act::Window);
                 epigraph_mcp::tools::edge_mutation::do_patch_edge(
                     &self.mcp,
                     &viewer,
                     epigraph_mcp::types::PatchEdgeParams {
                         edge_id,
-                        valid_to: None,
-                        properties: Some(json!({"plan_index": 7})),
+                        valid_to: window.then(|| FUTURE.to_string()),
+                        properties: (!window).then(|| json!({"plan_index": 7})),
                     },
                     Some(&auth),
                 )
@@ -208,7 +222,7 @@ impl Doors {
         }
     }
 
-    /// Every door and both acts refuse `agent` on `edge` as `kind` with
+    /// Every door and every act of `REFUSED_ACTS` refuse `agent` on `edge` as `kind` with
     /// `needle`, and the edge is left as it was. Returns the texts.
     async fn refuse(
         &self,
@@ -221,7 +235,7 @@ impl Doors {
     ) -> Vec<String> {
         let before = state_of(pool, edge).await;
         let mut texts = Vec::new();
-        for act in ACTS {
+        for act in REFUSED_ACTS {
             for (door, answer) in [
                 ("REST", self.rest(act, edge, agent, scopes).await),
                 ("MCP", self.mcp(act, edge, agent, scopes).await),
@@ -248,24 +262,24 @@ impl Doors {
                 .unwrap_or_else(|e| panic!("{what}: MCP {act:?}: {e:?}"));
         }
         for e in edges {
-            assert_eq!(
-                state_of(pool, e).await,
-                (Some(7), false),
-                "{what}: patched, then retracted"
-            );
+            let (index, valid_to) = state_of(pool, e).await;
+            assert_eq!(index, Some(7), "{what}: patched");
+            assert!(valid_to.is_some(), "{what}: then retracted");
         }
     }
 }
 
-/// An edge's `plan_index` and whether it is in force (harness read).
-async fn state_of(pool: &PgPool, edge: Uuid) -> (Option<i64>, bool) {
-    sqlx::query_as(
-        "SELECT (properties->>'plan_index')::bigint, valid_to IS NULL FROM edges WHERE id = $1",
-    )
-    .bind(edge)
-    .fetch_one(pool)
-    .await
-    .expect("edge state")
+/// An edge's `plan_index` and its `valid_to` (harness read): the instant, not
+/// whether it is set, so a reopened edge does not read as an untouched one.
+async fn state_of(
+    pool: &PgPool,
+    edge: Uuid,
+) -> (Option<i64>, Option<chrono::DateTime<chrono::Utc>>) {
+    sqlx::query_as("SELECT (properties->>'plan_index')::bigint, valid_to FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(pool)
+        .await
+        .expect("edge state")
 }
 
 async fn plan(pool: &PgPool, visibility: &str, group: Uuid) -> Uuid {
@@ -397,6 +411,40 @@ async fn a_plans_executes_edge_needs_the_plans_admin(pool: PgPool, harness: Harn
     doors
         .admit(&pool, &format!("{who}, admin"), [e1, e2], adm)
         .await;
+    // Retracted by the admin: a writer does not put the step back.
+    doors
+        .refuse(
+            &pool,
+            &format!("{who}, writer over a retracted edge"),
+            e1,
+            writer,
+            SCOPES,
+            WEX02,
+        )
+        .await;
+    // Stored in another letter case (a legacy shape), it is the same edge.
+    let shouted = step(&pool, private, adm, own, own).await;
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("no triggers");
+    sqlx::query("UPDATE edges SET relationship = 'EXECUTES' WHERE id = $1")
+        .bind(shouted)
+        .execute(&mut *tx)
+        .await
+        .expect("a legacy spelling");
+    tx.commit().await.expect("commit");
+    doors
+        .refuse(
+            &pool,
+            &format!("{who}, writer over an `EXECUTES` edge"),
+            shouted,
+            writer,
+            SCOPES,
+            WEX02,
+        )
+        .await;
 
     // ── no other relationship of the plan is gated ──
     let sibling = plan(&pool, "group", team).await;
@@ -498,7 +546,7 @@ async fn an_unreadable_plan_is_not_disclosed(pool: PgPool, harness: Harness) {
     let texts = doors.refuse(&pool, &what, e, adm, SCOPES, HIDDEN).await;
     let ghost = Uuid::new_v4();
     let mut unknown = Vec::new();
-    for act in ACTS {
+    for act in REFUSED_ACTS {
         for a in [
             doors.rest(act, ghost, adm, SCOPES).await,
             doors.mcp(act, ghost, adm, SCOPES).await,
