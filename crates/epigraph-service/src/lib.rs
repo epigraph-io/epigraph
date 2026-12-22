@@ -36,6 +36,8 @@
 //! * [`write_identity`]: [`WriteIdentity`](write_identity::WriteIdentity), the
 //!   agent a write authors and stamps as, constructible only by `Ctx`.
 //! * [`background`]: the detached tasks a `Ctx` tracks.
+//! * [`resolutions`]: resolving a challenge or a conflict, which writes a
+//!   claim (backlog 915dc064); both transports' resolve routes run it.
 //! * [`claims`]: the claim write path's best-effort verb-edge emit and its
 //!   post-commit, author-stamped embedding store (backlog 371bd58a). The
 //!   claim INSERT and `submit_claim`'s write core are still in `epigraph-mcp`.
@@ -120,6 +122,7 @@ pub mod llm;
 pub mod operator_link;
 pub mod recall;
 pub mod recall_context;
+pub mod resolutions;
 pub mod rulings_docket;
 pub mod themes;
 pub mod workflow_outcome;
