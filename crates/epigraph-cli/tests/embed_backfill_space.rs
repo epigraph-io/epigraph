@@ -191,6 +191,27 @@ async fn retire(pool: &PgPool, claim: Uuid) {
     assert_eq!(retired.expect("retire"), 1);
 }
 
+async fn set(pool: &PgPool, claim: Uuid, assignment: &str) {
+    let done = sqlx::query(&format!("UPDATE claims SET {assignment} WHERE id = $1"))
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("update claim");
+    assert_eq!(done.rows_affected(), 1);
+}
+
+async fn executes(pool: &PgPool, workflow: Uuid, claim: Uuid) {
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship) \
+         VALUES (gen_random_uuid(), $1, 'workflow', $2, 'claim', 'executes')",
+    )
+    .bind(workflow)
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("seed executes edge");
+}
+
 async fn seed_claim(pool: &PgPool) -> Uuid {
     let (agent, group) = viewer_fixture::seed_agent_with_group(pool, "local-space").await;
     viewer_fixture::seed_group_claim(pool, agent, group, "text that stays on this host").await
@@ -285,6 +306,69 @@ async fn an_unknown_an_external_and_a_retired_space_are_refused(pool: PgPool) {
         .expect("retire the space");
     let out = world.run(&["--space", SPACE]).await;
     world.assert_refused(&out, "is retired").await;
+}
+
+/// The text of a claim outside the embeddable population is never sent, not
+/// even to the local server. One claim per clause of the selection.
+#[sqlx::test(migrations = "../../migrations")]
+async fn text_outside_the_embeddable_population_is_never_sent(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-population").await;
+    let seed = |text: &'static str| viewer_fixture::seed_group_claim(&pool, agent, group, text);
+
+    let owed = seed("owed").await;
+    retire(&pool, seed("retired").await).await;
+    seal(&pool, seed("sealed").await, group).await;
+    set(
+        &pool,
+        seed("telemetry").await,
+        "labels = ARRAY['telemetry']",
+    )
+    .await;
+    set(
+        &pool,
+        seed("event").await,
+        "properties = '{\"event\": \"x\"}'::jsonb",
+    )
+    .await;
+
+    // A step of an opted-out plan, and the step's evolved head, which shares
+    // its lineage and is executed by nothing.
+    let workflow = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, metadata, embed_opt_out) \
+         VALUES ($1, 'local-population', 0, 'goal', '{}'::jsonb, true)",
+    )
+    .bind(workflow)
+    .execute(&pool)
+    .await
+    .expect("seed workflow");
+    let step = seed("opted out step").await;
+    executes(&pool, workflow, step).await;
+    let lineage = format!("step_lineage_id = '{}'", Uuid::new_v4());
+    set(&pool, step, &lineage).await;
+    set(&pool, seed("opted out head").await, &lineage).await;
+    // A plan claim with no lineage: only its own edge excludes it.
+    executes(&pool, workflow, seed("opted out thesis").await).await;
+
+    let out = world.run(&["--space", SPACE]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+
+    let requests = world.server.received_requests().await.expect("on");
+    let sent: Vec<String> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/embed")
+        .flat_map(|r| {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).expect("json");
+            serde_json::from_value::<Vec<String>>(body["inputs"].clone()).expect("inputs")
+        })
+        .collect();
+    // The connect probe, then the one claim that is owed a vector.
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1], "owed", "{sent:?}");
+    let stored: Vec<Uuid> = world.stored().await.into_iter().map(|r| r.0).collect();
+    assert_eq!(stored, [owed]);
 }
 
 /// A claim retired or sealed after the selection is skipped, not failed; a
