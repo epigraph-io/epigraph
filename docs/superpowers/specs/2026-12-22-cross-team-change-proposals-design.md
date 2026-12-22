@@ -27,7 +27,8 @@ The recommended shape:
 * Approving takes **the same authority as making the change directly**: a writer of the owning
   group for an edit, an admin for a retirement.
 * Merging runs **the existing write paths, as the approver**, in one transaction, after
-  checking that the target has not changed since the proposal was made.
+  checking that the target has not changed since the proposal was made. Those paths need a refactor
+  first (section 5.1).
 * The team owns the result. The proposer is credited, which needs one narrow change to an
   existing database rule (section 5.2).
 
@@ -50,7 +51,11 @@ The recommended shape:
 | 26a16b6a, 99bf36ee | Removing a workflow step counts as a retirement, and no token scope stands in for the admin membership. |
 | 7f5b905a | An edge with a workflow end belongs to the group that owns its source end. In the tree since migration 413. |
 | 88a74b48 | An edge between two public claims belongs to the group that owns its **source claim**. **Not built.** |
-| 99796fb2 | Design this flow after the five ownership questions were ruled, on the match-candidate pattern: a pending row, a person decides, the change is applied on approval, and a team-owned record claim keeps the audit trail. |
+| 99796fb2 | Design this flow after the five ownership questions are ruled, "on the same pattern". It settles no detail of the design. |
+
+The pattern is described in the decision brief behind 99796fb2, not in the ruling: a pending
+row, a person decides, the change is applied on approval, and a team-owned record claim keeps
+the audit trail. Where an option below departs from that, section 10 says so (Q1, Q10).
 
 The five ownership questions are ruled: 88a74b48 (edges between public claims), a4bd1bf1
 (public workflows go to a team by lineage), f42e66d9 (legacy seed rows go to a team), 2fdd301f
@@ -84,7 +89,7 @@ Two consequences:
   nothing for the other team to approve. This design does not change that. Whether public
   claims should work that way is a question for the public edits policy (section 9).
 
-### 1.3 Existing pieces to reuse
+### 1.3 Existing pieces to reuse (question 5)
 
 | Piece | Reuse | Why it is not enough alone |
 |---|---|---|
@@ -116,23 +121,42 @@ looks like a ready-made proposal. It does not work across teams **[tree]**:
 So a proposal stores the change as data, outside `claims` and `edges` **[recommended]**.
 Candidate rows keep their own purpose: work staged inside the group that will own it.
 
-### 2.2 Shape
+### 2.2 Tables or a graph node
+
+ec700291 describes a proposal **node** in the proposer's group. That could be a labelled claim
+carrying the diff in its properties, as docket records are claims. This document departs from
+it **[recommended, open Q13]**:
+
+| | Labelled claim | Own tables |
+|---|---|---|
+| Visible to both groups | no: a claim has one owner group, so it is private to the proposer's group or public | yes, with its own policy |
+| Search and belief | must be excluded from every claim reader | never appears there |
+| State and revisions | kept in properties, or one superseding claim per revision | columns and constraints |
+| Cost | no new tables; graph tools work on it | a migration and new read paths |
+
+### 2.3 Shape
 
 Three new tables, each with tenancy from its first migration **[recommended]**. Names are
 placeholders.
 
-* **`change_proposals`**: id, title, reason, proposer (agent), proposer group, target group as
-  last resolved, state, current revision number, and who decided, when and why.
+* **`change_proposals`**: id, title, reason, proposer (agent), proposer group, target ids, state,
+  current revision number, and who decided, when and why. The **proposer's group owns the row**,
+  as ec700291 asks; the target's group gets access through the policy in section 3.
 * **`change_proposal_revisions`**: append-only. Each holds the ordered operations, the base
   snapshot (section 6) and a digest over both. A review names the digest it looked at, so an
   approval never carries over to text the reviewer did not see.
 * **`change_proposal_reviews`**: append-only comments, change requests, approvals and
   rejections, each with its author and the revision digest.
 
+**The database stamps who acted.** The proposer, the proposer's group, and the author of each
+revision and review come from the session's bound principal, never from the request, and cannot
+be changed afterwards. Without this, a writer of the target group could open a proposal in
+someone else's name, merge it, and credit them with words they never wrote (section 5.2).
+
 The target is named by a column, not by a graph edge. An edge would be visible in the target's
 neighbourhood and would itself need an owner.
 
-### 2.3 Operations
+### 2.4 Operations
 
 | Operation | Applied through [tree] | Approver needs |
 |---|---|---|
@@ -169,8 +193,12 @@ neighbourhood and would itself need an owner.
   choice can be widened later; the wider one cannot be taken back.
 * **Merging publishes the proposed text** at the target's visibility. The form must say so when
   the proposal is opened.
-* If the target changes owner while a proposal is open, the new owner group gains access. The
-  old one loses it unless it is also the proposer's group.
+* **If the target changes owner while a proposal is open, access follows the new owner**
+  **[recommended]**. The policy must therefore look up the target's current owner rather than
+  read a stored group, which would keep showing the proposal to the old team and hide it from
+  the new one. The lookup costs one read per row; measure it on the queue query.
+* If the targets of one proposal end up in different groups, the merge is refused and the
+  proposer must split it. Until then only the proposer's group can read it.
 
 ## 4. Review (question 2)
 
@@ -184,6 +212,7 @@ open | changes_requested  ->  merged | rejected | withdrawn     (final)
 * Only the proposer adds a revision or withdraws. A new revision clears earlier approvals.
 * Rejecting requires a reason, as rejecting a candidate row does (`CND05`).
 * "Stale" is computed when the proposal is read or merged. It is not a stored state.
+* A proposal nobody answers stays open. Whether it ever expires is **[open Q7]**.
 * A rejected proposal stays readable to both groups. The proposer may open another that cites
   it. Limits on repeats are **[open Q9]**.
 
@@ -213,13 +242,32 @@ Still undecided:
 ### 5.1 One transaction, as the approver
 
 ec700291 sketches a database definer that applies the diff as the owning team. This document
-recommends a different mechanism: run the existing acts of section 2.3 on **one transaction
+recommends a different mechanism: run the existing acts of section 2.4 on **one transaction
 stamped with the approver's own authority** **[recommended, open Q4]**.
 
 * The approver already holds the rights each act checks, so every existing guard still runs:
   row security, operator binding, role checks, workflow authority, signing and belief wiring.
 * A definer runs with row security off and would have to repeat each of those checks. Any guard
   added later would have to be added twice.
+
+**The acts cannot be called as they stand** **[tree]**. Each MCP handler opens and commits its
+own transaction, so a merge cannot call the handlers in sequence and stay atomic. Below them:
+
+| Act | What a merge can call today | What it must still get from the handler |
+|---|---|---|
+| Supersede, retract claim | `supersede_act_conn`, `retract_act_conn`, on the caller's connection | the authority check |
+| Labels | `ClaimRepository::update_labels_conn` | the authority check |
+| Retract or patch an edge | `EdgeRepository::update_valid_to_and_properties`, on the caller's connection | the visibility check, the event |
+| Add an edge | helpers in the MCP crate that take a transaction | the endpoint checks, the event |
+| Add or delete a step | `epigraph_ingest_executor::add_step`, `delete_step`, on the caller's connection | the workflow authority check and its audit row |
+| Evolve a step | `ClaimRepository::evolve_step_conn` | the authority check over the whole lineage |
+| Deprecate a workflow | row-level functions only; the descendant walk is inside the handler | most of the act |
+
+So the recommendation costs a refactor: move each act's checks and write into a shared function
+that takes a transaction, with the handler and the merge as its two callers. Deprecation needs
+the most work. Some work already runs **outside** the transaction for direct writes: embedding
+always, and parts of the edge move and belief refresh after a supersede, retraction or step
+evolution. A merge has the same gap between the change and its follow-on effects.
 
 The steps:
 
@@ -231,9 +279,6 @@ The steps:
 6. Commit. Any refusal rolls back everything and leaves the proposal open, with the refusal
    shown to the approver.
 
-Follow-on work that is already deferred after a direct supersede, such as moving other writers'
-edges, is deferred here in the same way.
-
 ### 5.2 Ownership and credit
 
 **Ownership is settled.** The team owns every row the merge writes: a successor stays in its
@@ -241,22 +286,24 @@ predecessor's group, and an edge follows its source end (7f5b905a, and 88a74b48 
 
 **Credit is not settled, and it conflicts with a rule in the tree.** ec700291 asks for the
 proposer as author. Today a claim may name only an author who belongs to the writer's own human
-operator. A successor written in the approver's session but attributed to an outsider is refused
+operator. A successor or a new step written in the approver's session but attributed to an outsider is refused
 with `OPL02` (`epigraph_require_attributable`, called from
 `epigraph_claims_require_operator_binding`, migration 389). Running inside a definer does not
 avoid this: the check is relieved only for a maintenance login.
 
-| Option | Successor's author | Cost |
+| Option | Author of the new claim | Cost |
 |---|---|---|
 | (a) | the proposer; the approver is recorded as the one who merged | one new arm in the attribution check, admitted only for a row that a proposal being merged in this transaction produced |
 | (b) | the approver; the proposer is named only on the proposal and its record claim | no database change, but the person who wrote the text is not its author of record |
 
-**Option (a) is recommended [open Q4].** The proposer wrote the words, and "the writer is the
-author" (e434cc31) was ruled for a person restating a claim, not for one accepting another's
-text. Git makes the same split: a commit records its author and its committer separately. There
-is a precedent for the mechanism too: eeef48e0 ruled that the attribution check be amended for
-one recorded administrative case. The new arm must be driven by the locked proposal row, never
-by a session setting, because any database session can set those.
+**Option (a) is recommended [open Q4].** The proposer wrote the words. Ruling e434cc31 says a
+successor records its actual writer as author, and does not say who that is when one person
+accepts another's text. Reading it as the proposer is this document's interpretation; a literal
+reading, the session that wrote the row, gives option (b). Git makes the same split: a commit
+records its author and its committer separately. There is a precedent for the mechanism too:
+eeef48e0 ruled that the attribution check be amended for one recorded administrative case. The
+new arm must be driven by the locked proposal row, never by a session setting, because any
+database session can set those.
 
 For edges and labels, the proposer is recorded on the proposal and its record claim. An edge's
 `writer_group_id` will name the approver's group, because the database stamps it from the
@@ -264,10 +311,10 @@ session.
 
 ### 5.3 The record
 
-Following 99796fb2, a decision writes one record claim owned by the target's team, linked to the
-claim or workflow it concerns, carrying the proposal id, the digest, the proposer, the approver
-and the resulting ids. It should carry a label that default searches can leave out. Whether a
-label-only change deserves a claim of its own is **[open Q10]**.
+Following the pattern in section 1.1, a decision writes one record claim owned by the target's
+team, linked to the claim or workflow it concerns, carrying the proposal id, the digest, the
+proposer, the approver and the resulting ids. It should carry a label that default searches can
+leave out. Whether a label-only change deserves a claim of its own is **[open Q10]**.
 
 **Undo.** There is no "unmerge". The team reverses a merge as it reverses any other edit: another
 supersede, a retraction, a step evolution. The record lists the ids to act on.
@@ -378,6 +425,7 @@ Each has a recommendation. None is decided.
 1. **Q1. May an agent approve?** (a) Any live writer, agent or person, as for direct edits.
    (b) Only a registered person. (c) A team setting, starting at (b). *Recommended: (c).* A
    merge accepts an outsider's words in the team's name, but teams run by agents may want (a).
+   Letting an agent approve departs from the pattern in section 1.1, where a person decides.
 2. **Q2. May you approve your own proposal?** (a) Yes, if you write the target's group.
    (b) No, and neither may an agent bound to the same person. *Recommended: (b).* Someone who
    writes the group can make the change directly, so nothing is blocked.
@@ -386,7 +434,8 @@ Each has a recommendation. None is decided.
    *Recommended: (a) first,* then revisit with the public edits policy.
 4. **Q4. How is a merge applied and credited?** Mechanism: (a) existing acts as the approver, or
    (b) a new definer. Author of a merged claim: (a) the proposer, or (b) the approver.
-   *Recommended: (a) and (a)* (section 5).
+   *Recommended: (a) and (a)* (section 5). The mechanism costs the refactor in section 5.1;
+   the credit needs a ruled change to the attribution check.
 5. **Q5. Who approves changes to world-owned claims?** (a) Nobody: such proposals are refused.
    (b) A platform custodian, through the maintenance path. (c) A named curator team.
    *Recommended: (a) for the first version.* Tenancy gives custodians no write authority on an
@@ -403,7 +452,8 @@ Each has a recommendation. None is decided.
    group. (b) A team may block a proposer. (c) Both. *Recommended: (a) in the first version,* so
    that one agent cannot fill a team's queue.
 10. **Q10. Does every decision write a record claim?** (a) Yes. (b) Only when a claim's text, an
-    edge or a workflow changes; label changes stay on the proposal. *Recommended: (b).*
+    edge or a workflow changes; label changes stay on the proposal. *Recommended: (b).* This
+    departs from the pattern in section 1.1, which records every decision.
 11. **Q11. Do existing flows move onto this?** (a) No: match candidates and workflow proposals
     keep their own tables. (b) They become kinds of proposal. *Recommended: (a) for match
     candidates,* which a machine produces in bulk and which have no proposer to answer. For the
@@ -411,6 +461,8 @@ Each has a recommendation. None is decided.
 12. **Q12. May an outsider propose a brand-new claim for a team to own?** (a) Not at first.
     (b) Yes, as a `claim.create` operation. *Recommended: (a).* The outsider can publish it and
     link it.
+13. **Q13. What is a proposal stored as?** (a) Its own tables. (b) A labelled claim in the
+    proposer's group, as ec700291 describes. *Recommended: (a)* (section 2.2).
 
 ## 11. Build order, once ruled
 
@@ -418,16 +470,19 @@ Not filed as backlog items yet: ec700291 asks for a ruling on this document firs
 
 1. Schema: the three tables, tenancy, the state guard, an undo runbook, and the authority
    documentation that a new table or guard requires.
-2. Core and merge for `claim.supersede` and `claim.labels`, with the credit arm of section 5.2
+2. The refactor of section 5.1, one act at a time, with no change in behaviour. Each act is
+   needed only by the step that ships it.
+3. Core and merge for `claim.supersede` and `claim.labels`, with the credit arm of section 5.2
    if Q4 is ruled that way.
-3. REST and MCP surfaces, the queue, and event redaction for proposals.
-4. Explorer pages with step-up.
-5. Retirements and workflow steps.
-6. Edges, after the migration and backfill for 88a74b48.
+4. REST and MCP surfaces, the queue, and event redaction for proposals.
+5. Explorer pages with step-up.
+6. Retirements and workflow steps.
+7. Edges, after the migration and backfill for 88a74b48.
 
 Tests that must exist before the first release:
 
 * A proposal, open, rejected or withdrawn, changes no claim, edge or belief value.
+* A proposal, revision or review that names someone else as its author is refused.
 * An outsider cannot merge, and neither can a team member removed after the proposal opened.
 * A writer cannot merge a retirement.
 * An approval of revision 1 does not merge revision 2.
