@@ -148,11 +148,11 @@ use uuid::Uuid;
 // NEITHER WRAPPER IS DELETED, but they are no longer symmetrical and saying
 // otherwise would be a false claim about what this diff leaves behind:
 //
-// - `find_similar_themes_at_dim` KEEPS callers — `run_diverse_pipeline` (which
+// - `find_similar_themes_at_dim` KEEPS callers — `run_diverse_pipeline_conn` (which
 //   is how MCP `recall_with_context` reaches it; MCP does not call the wrapper
 //   directly) and `epigraph-engine/tests/diverse_retrieval_integration.rs`.
 // - `candidates_in_themes_at_dim` is left with NO caller anywhere in the
-//   workspace, tests included, by this change. `run_diverse_pipeline` calls the
+//   workspace, tests included, by this change. `run_diverse_pipeline_conn` calls the
 //   `_since` sibling, and the only remaining mentions of the name are comments.
 //   It is retained rather than removed because deleting a `pub` engine API is
 //   not a conversion shard's call; recorded here so the next shard finds it
@@ -1449,7 +1449,7 @@ pub async fn semantic_search(
                 // the shared pipeline.
                 //
                 // Theme-coverage guard (same rule and verdict function as
-                // `epigraph_engine::diverse_retrieval::run_diverse_pipeline`, which
+                // `epigraph_engine::diverse_retrieval::run_diverse_pipeline_conn`, which
                 // this route does not call — see the import note at the top of
                 // this file). The theme lookup above is nearest-first with no
                 // relevance floor, so any non-empty theme set wins the shortlist;

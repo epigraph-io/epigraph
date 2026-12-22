@@ -35,7 +35,7 @@
 //! will fail that test loudly.
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
 use epigraph_db::repos::claim_theme::ClaimThemeRepository;
@@ -182,11 +182,8 @@ pub fn theme_coverage_allows_diverse<E: std::fmt::Display>(
 /// keep their pre-refactor error-mapping codepath.
 ///
 /// REST `search.rs` is NO LONGER one of them. PR-29 moved
-/// `/api/v1/search/semantic` onto a viewer-stamped connection, and this wrapper
-/// takes a `&PgPool`; widening it here rather than calling the repo directly
-/// would have authored a connection-taking form that neither connection-shape
-/// lint in `epigraph-db/tests/visibility_lint.rs` can see, because their
-/// `repos_dir()` is a non-recursive `read_dir` over `epigraph-db/src/repos`.
+/// `/api/v1/search/semantic` onto a viewer-stamped connection, calling the repo
+/// directly.
 /// The remaining caller, enumerated rather than gestured at:
 /// `epigraph-engine/tests/diverse_retrieval_integration.rs`.
 /// [`run_diverse_pipeline_conn`] (and so MCP `recall.rs`) does not call it:
@@ -194,15 +191,20 @@ pub fn theme_coverage_allows_diverse<E: std::fmt::Display>(
 /// on its stamped connection, which shortlists only the themes whose
 /// centroid the viewer may be served (backlog 408e1f7a). This wrapper ranks
 /// every theme row and takes no viewer, so it is not for a request path.
-pub async fn find_similar_themes_at_dim(
-    pool: &PgPool,
+pub async fn find_similar_themes_at_dim<'e, E: PgExecutor<'e>>(
+    executor: E,
     query_pgvec: &str,
     max_themes: i32,
     centroid_dim: u32,
 ) -> Result<Vec<(Uuid, String, f64)>, sqlx::Error> {
-    ClaimThemeRepository::find_similar_themes_at_dim(pool, query_pgvec, max_themes, centroid_dim)
-        .await
-        .map_err(db_error_to_sqlx)
+    ClaimThemeRepository::find_similar_themes_at_dim(
+        executor,
+        query_pgvec,
+        max_themes,
+        centroid_dim,
+    )
+    .await
+    .map_err(db_error_to_sqlx)
 }
 
 /// Pull up to `limit` candidate claims from the given themes, ranked by
@@ -226,7 +228,7 @@ pub async fn find_similar_themes_at_dim(
 /// Retained rather than removed: deleting a `pub` engine API is a decision for
 /// a shard that owns this crate's surface, not for a route conversion.
 pub async fn candidates_in_themes_at_dim(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     theme_ids: &[Uuid],
     query_pgvec: &str,
@@ -235,7 +237,7 @@ pub async fn candidates_in_themes_at_dim(
     paragraph_only: bool,
 ) -> Result<Vec<(Uuid, String, f64)>, sqlx::Error> {
     candidates_in_themes_at_dim_since(
-        pool,
+        conn,
         viewer,
         theme_ids,
         query_pgvec,
@@ -261,7 +263,7 @@ pub async fn candidates_in_themes_at_dim(
 /// route bypasses these wrappers rather than widening them.
 #[allow(clippy::too_many_arguments)]
 pub async fn candidates_in_themes_at_dim_since(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     theme_ids: &[Uuid],
     query_pgvec: &str,
@@ -270,9 +272,8 @@ pub async fn candidates_in_themes_at_dim_since(
     paragraph_only: bool,
     since: Option<DateTime<Utc>>,
 ) -> Result<Vec<(Uuid, String, f64)>, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
     ClaimThemeRepository::claims_in_themes_at_dim_since(
-        &mut conn,
+        conn,
         viewer,
         theme_ids,
         query_pgvec,
@@ -332,7 +333,7 @@ pub fn build_similarity_neighbors(candidates: &[(Uuid, String, f64)], k: usize) 
     neighbors
 }
 
-/// Configuration for [`run_diverse_pipeline`].
+/// Configuration for [`run_diverse_pipeline_conn`].
 #[derive(Debug, Clone, Copy)]
 pub struct DiverseRetrievalConfig {
     pub centroid_dim: u32,
@@ -360,7 +361,7 @@ pub struct DiverseRetrievalConfig {
     /// *within the themes that were chosen*.
     ///
     /// **Known limitation — theme selection is NOT windowed.**
-    /// [`run_diverse_pipeline`] picks its `max_themes` themes by centroid
+    /// [`run_diverse_pipeline_conn`] picks its `max_themes` themes by centroid
     /// similarity alone, before `since` is consulted, so a theme whose claims
     /// are all pre-window still consumes one of the slots and the windowed
     /// page comes back SHORT. This is a shortfall, never a leak: no
@@ -379,7 +380,13 @@ pub struct DiverseRetrievalConfig {
     pub since: Option<DateTime<Utc>>,
 }
 
-/// Run the diverse-retrieval pipeline against the corpus.
+/// Run the diverse-retrieval pipeline against the corpus, on a connection the
+/// caller supplies: the form a request reaches through `ScopedPool::read_as`, so
+/// the theme lookup, the coverage probe and the candidate pull run under the
+/// viewer's own session and row security agrees with the in-query predicates.
+/// There is deliberately no form that takes a pool beside the viewer: an
+/// unstamped application connection admits public rows only, whatever the viewer
+/// says (backlog 4cbd4192).
 ///
 /// Returns the selected `(claim_id, content, similarity)` tuples in
 /// `diverse_select` selection order. Returns `Ok(vec![])` when no themes
@@ -390,30 +397,6 @@ pub struct DiverseRetrievalConfig {
 /// candidate pool is empty — callers should fall back to flat ANN in every
 /// case (the helper does not distinguish them).
 ///
-/// # Errors
-///
-/// Returns `sqlx::Error` if the theme lookup or candidate retrieval
-/// query fails, and `sqlx::Error::Protocol` before any read when
-/// `config.centroid_dim` is not 1536 (the 3072-d columns are offline-only,
-/// backlog c54590e7). A failure of the theme-coverage probe is NOT an error: it
-/// fails open to `Ok(vec![])` (flat fallback), see
-/// [`theme_coverage_allows_diverse`].
-pub async fn run_diverse_pipeline(
-    pool: &PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
-    query_pgvec: &str,
-    config: DiverseRetrievalConfig,
-) -> Result<Vec<(Uuid, String, f64)>, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    run_diverse_pipeline_conn(&mut conn, viewer, query_pgvec, config).await
-}
-
-/// [`run_diverse_pipeline`] on a caller-supplied connection: the form a
-/// request reaches through `ScopedPool::read_as`, so the theme lookup, the
-/// coverage probe and the candidate pull run under the viewer's own session
-/// and row security agrees with the in-query predicates. The pool form
-/// delegates here.
-///
 /// The coverage probe fails OPEN (see [`theme_coverage_allows_diverse`]), so
 /// it runs in a nested transaction (a savepoint when `conn` is already in one,
 /// which it is under `SessionGucMode::Transaction`): a failed probe is rolled
@@ -421,10 +404,15 @@ pub async fn run_diverse_pipeline(
 /// is the flat fallback.
 ///
 /// # Errors
-/// As [`run_diverse_pipeline`], plus a failure to open or close the probe's
-/// bracket.
+///
+/// Returns `sqlx::Error` if the theme lookup or candidate retrieval
+/// query fails, if the probe's bracket cannot be opened or closed, and
+/// `sqlx::Error::Protocol` before any read when `config.centroid_dim` is not
+/// 1536 (the 3072-d columns are offline-only, backlog c54590e7). A failure of
+/// the theme-coverage probe is NOT an error: it fails open to `Ok(vec![])`
+/// (flat fallback), see [`theme_coverage_allows_diverse`].
 pub async fn run_diverse_pipeline_conn(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     query_pgvec: &str,
     config: DiverseRetrievalConfig,

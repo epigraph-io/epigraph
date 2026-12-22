@@ -907,7 +907,7 @@ pub async fn recall_with_context_core(
     //    (theme lookup → candidate pool → similarity-neighbour graph →
     //    `diverse_select`). Falls back to flat ANN when the corpus has
     //    no themes yet, when the themes do not cover the query's nearest
-    //    neighbourhood (the theme-coverage guard in `run_diverse_pipeline`,
+    //    neighbourhood (the theme-coverage guard in `run_diverse_pipeline_conn`,
     //    which REST `/api/v1/search/semantic?diverse=true` applies too), OR
     //    when no candidates were found in the selected themes.
     //

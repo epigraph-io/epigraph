@@ -212,24 +212,6 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         ENGINE_POOL_PARAM,
     ),
     (
-        "epigraph-engine/src/diverse_retrieval.rs",
-        "candidates_in_themes_at_dim",
-        1,
-        ENGINE_POOL_PARAM,
-    ),
-    (
-        "epigraph-engine/src/diverse_retrieval.rs",
-        "candidates_in_themes_at_dim_since",
-        1,
-        ENGINE_POOL_PARAM,
-    ),
-    (
-        "epigraph-engine/src/diverse_retrieval.rs",
-        "run_diverse_pipeline",
-        1,
-        ENGINE_POOL_PARAM,
-    ),
-    (
         "epigraph-engine/src/matching/policy.rs",
         "write_edge",
         1,
@@ -490,7 +472,10 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
 /// `__test_only::detect_centroid_dim` pool wrapper: 59 -> 58.
 /// Backlog d7368e01: `refresh_workflow_promotion` writes the verdict on its
 /// caller's stamped transaction: 58 -> 57.
-const HIGH_WATER: usize = 57;
+/// Backlog 4cbd4192 (partial): `diverse_retrieval.rs` takes a connection
+/// everywhere it takes a viewer; its three `&PgPool` signatures are gone:
+/// 57 -> 54.
+const HIGH_WATER: usize = 54;
 
 // ===========================================================================
 // The scanner.
