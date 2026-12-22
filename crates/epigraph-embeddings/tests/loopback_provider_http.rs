@@ -112,6 +112,8 @@ async fn an_endpoint_that_is_not_a_loopback_ip_is_refused() {
     for url in [
         "http://192.0.2.1:8080",
         "http://0.0.0.0:8080",
+        "http://[2001:db8::1]:8080",
+        "http://[::ffff:127.0.0.1]:8080",
         "http://localhost:8080",
         "http://127.0.0.1.example.com:8080",
         "https://127.0.0.1:8080",
@@ -129,6 +131,26 @@ async fn an_endpoint_that_is_not_a_loopback_ip_is_refused() {
         assert!(message.contains("endpoint"), "{url}: {message}");
         assert!(!message.contains("pw"), "no credential echoed: {message}");
     }
+}
+
+#[tokio::test]
+async fn a_server_on_the_ipv6_loopback_address_is_accepted() {
+    let listener = std::net::TcpListener::bind("[::1]:0").expect("bind [::1]");
+    let server = MockServer::builder().listener(listener).start().await;
+    mount_info(&server, MODEL, 8).await;
+    Mock::given(method("POST"))
+        .and(path("/embed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json([[3.0, 4.0, 0.0, 0.0]]))
+        .mount(&server)
+        .await;
+    let url = format!("http://[::1]:{}", server.address().port());
+    let provider = LoopbackProvider::connect(space(), &settings(&url, "ipv6"))
+        .await
+        .expect("connect");
+    assert_eq!(
+        provider.generate("a").await.expect("embed"),
+        [0.6, 0.8, 0.0, 0.0]
+    );
 }
 
 /// Weights that do not hash to the space's value are refused before the server
