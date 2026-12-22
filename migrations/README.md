@@ -6225,7 +6225,7 @@ the commit that closes it. No block is open.
   `claims:admin` borrow (`supersede_claim` on a claim whose owning group the caller does not write)
   runs the act on a transaction stamped as the server's own agent, so 185's claims trigger bound
   the SERVER agent's operator binding and scope, never the caller's. The borrowed transaction now
-  names its caller in the transaction-local setting `epigraph.borrow_actor_id`
+  names its caller (until 440, which reads 439's record instead) in the transaction-local setting `epigraph.borrow_actor_id`
   (`epigraph_db::stamp_borrow_actor`, called only on that path, and failing closed outside a
   transaction), and the trigger binds that agent in place of the principal when it is set on a
   stamped session: bound (`OPL01`), a writer of the owner group through its own human (`OPL02`),
@@ -6281,7 +6281,7 @@ the commit that closes it. No block is open.
   can, by raw SQL in that transaction, write the act edge from any agent; a recorded,
   definer-written borrow actor is the follow-up that replaces (e) (5fb527c4 stays open; 432
   binds (e)'s source to the predecessor's recorded retirer and sends every act edge to (e), and
-  the borrow setting it trusts is still open). Arm (d)'s header gives the successor exclusion's
+  440 replaces the borrow setting it trusted with 439's record). Arm (d)'s header gives the successor exclusion's
   reason as "since 185 its author is INHERITED"; since ownership P3 (backlog 3d02368f, no
   migration) the supersede act credits a successor to its writer, so that reason holds only for
   pre-P3 successors, and the exclusion is kept because the act edge (arm (e); before 432 also arm
@@ -7260,8 +7260,9 @@ the commit that closes it. No block is open.
   supersession's act edge: besides 391's conditions, the predecessor's
   typed retirement record must have been written in THIS transaction (`p.retired_at = now()`)
   and name the edge's source as its retirer (`p.retired_by = NEW.source_id`). 398's guard stamps
-  both on an application session from the borrow's caller (`epigraph.borrow_actor_id`, set by
-  `epigraph_db::stamp_borrow_actor`) or else the principal, and the supersede act writes the
+  both on an application session from the borrow's caller (since 440 the one 439's record names;
+  before it, the transaction-local setting 389 introduced) or else the principal, and the
+  supersede act writes the
   record (`retired_kind = 'revision'`) in its retiring statement, so every application act path
   (the caller's own stamp, and the MCP `claims:admin` borrow, which names its caller) writes its
   act edge from the recorded retirer. What it guarantees: on an application session a supersede
@@ -7271,15 +7272,15 @@ the commit that closes it. No block is open.
   agent's successor in a later transaction, and one onto a second successor of a claim retired
   earlier. A predecessor retired with no typed record (`retired_by` NULL) admits no act edge.
   Every other arm, AUT02 (42501) and the function's shape are 391's; arm (a) still admits the
-  custodial supersede on the maintenance session. **Known limit (open, 29e5a7dc stays open):** the
+  custodial supersede on the maintenance session. **Known limit (closed by 440):** the
   recorded retirer is only as trustworthy as the borrow setting 398 reads, a custom setting any
   holder of the application DSN can set. A session that sets it to some agent around its retiring
   UPDATE of a claim it writes and clears it before inserting the successor has that agent recorded
   as the retirer, is never bound to it by 389 (the successor is inserted as itself, and the agent
   needs no membership), and then writes the act edge from it, which arm (e) admits. So an
   application-DSN holder can still credit an arbitrary agent with a supersession; closing that
-  needs 398's `retired_by` and arm (e) to read a definer-recorded borrow actor, which is later
-  work. A later re-body of this function gates on 432's `prosrc` md5
+  needs 398's `retired_by` and arm (e) to read a definer-recorded borrow actor, which is what
+  440 does. A later re-body of this function gates on 432's `prosrc` md5
   `411aa3196f72ea6ba991de0db94ea8c2`.
   Existing rows are untouched; to measure act edges written before 432 that it would have
   refused: `SELECT count(*) FROM edges e JOIN claims s ON s.id = e.target_id JOIN claims p ON
@@ -7399,6 +7400,85 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **439**: `admin_borrow_recorded_arm` (backlog 96c04e99 part and 09c2f9d0 part 1, under the
+  ownership umbrella 2e2c3ec3: teams own, writers get credit). The MCP server's `claims:admin`
+  borrow (a supersede, retract or dedup act on a transaction stamped as the server's own agent)
+  is RECORDED, and the recorded borrow credits the calling admin across humans; nothing
+  unrecorded does. (a) `system_agents_role_known` gains 'mcp-server' (148's registry, unchanged
+  otherwise). (b) `admin_borrow_acts (txid, claim, caller, server_agent, client_id,
+  recorded_at)`, keyed (txid, claim), FORCEd with privileged policies only (356's posture); the
+  application role holds no privilege on it. (c) `epigraph_record_admin_borrow(p_caller,
+  p_client_id, p_claim)`, maintenance-owned SECURITY DEFINER, EXECUTE to `epigraph_app`:
+  refuses ABR01 (22004) a NULL argument, ABR02 (42501) unless the session principal is the
+  registered 'mcp-server' agent (no bypass or superuser arm), ADM02 (42501) unless the client
+  is an active `oauth_clients` row bound to the caller granting `claims:admin`; then writes one
+  `security_events` row 'claims.admin_borrow' and the record, on `txid_current()`. A
+  RESTRICTIVE insert policy reserves that event type to the definer and a privileged session.
+  (d) 389's `epigraph_claims_require_operator_binding()` re-stated: a record for
+  (txid_current(), NEW.supersedes) whose server agent is the session principal makes its
+  caller the writer, and a successor credited to that caller keeps the bound-author check
+  (OPL01), the caller's declared claim_write scope (AGS01) and, armed, its role-holder rule
+  (ROL01), and is relieved only of the membership test of the caller's writer scope (OPL02); and 185's inherited-successor relief is
+  REMOVED (a writer that is not the author always meets `epigraph_require_attributable`; a
+  privileged session's custodial revision is unchanged). 389's `epigraph.borrow_actor_id`
+  setting stays (440 retires it). (e) 398's `epigraph_record_cascade_deferral`
+  re-stated: a non-privileged supersede, dedup or retraction deferral may name the caller of a
+  borrow recorded for its own subject, on its own transaction, under its own session principal,
+  as well as the session principal; anyone else is still CX02, so the deferred cascade and its
+  replay name the calling admin and not the lending server agent. GUARD: runs only over 389's
+  body (md5 of `prosrc` 9c575e0cd939487c9d866b234c962868), 398's deferral definer (md5
+  7199c3168a4bcd884ac9edaeecb3fc82) and 208's CHECK, and fails 55000 otherwise.
+  Pinned by `epigraph-db/tests/admin_borrow_recorded_arm.rs` (the cross-human recorded borrow
+  lands with one audit row; a setting-only borrow, a record of another claim or of an earlier
+  transaction, and a record of another caller are refused OPL02; an unbound admin OPL01; the
+  inherited successor of another human's writer OPL02; the author and a custodial revision
+  land; the application role cannot touch the record or forge its audit row; the recorder's
+  refusals on the application role AND the superuser harness; the deferral that names only its
+  own transaction's recorded caller; the md5 preconditions, the undo and its refusal over a
+  later body of either function). The binary records
+  every borrow in `begin_claim_act`, and the further sources of a batch in `mark_duplicates_onto`
+  (`crates/epigraph-mcp/src/tools/supersede.rs`). Undo: `docs/runbooks/439-undo.sql` (roll
+  the binary back FIRST; restores 389's and 398's bodies, drops the recorder, the table and the policy, and
+  narrows the CHECK only while no 'mcp-server' row exists; refuses 55000 over a later body of either function; run it before `398-undo.sql` and `389-undo.sql`). **Deploy order:** (1) the ownership
+  P3 binary is live; (2) measure the inherited-shape successors a non-author wrote in the last
+  30 days (must be 0); (3) migrate; (4) an OPERATOR registers the HTTP MCP server's own agent
+  on the maintenance DSN: `epigraph-operator register-system-agent --role mcp-server --agent
+  <id> --key-not-legacy-ok --reason TEXT --apply` (no migration names an agent); (5) deploy
+  the binary. Until step 4 every borrow is refused ABR02 and writes nothing. A build that also
+  holds 440 applies both at step 3: see `docs/deploy.md`, "Releasing 439 and 440".
+- **440**: `borrow_caller_is_only_the_record` (backlog 96c04e99, 5fb527c4 and the borrow half of
+  29e5a7dc). No value a session can set for itself names the caller of a `claims:admin` borrow:
+  389's `epigraph.borrow_actor_id` has no reader left, and 439's `admin_borrow_acts` record is
+  the only source. (a) `epigraph_admin_borrow_caller(p_claim) RETURNS uuid`, maintenance-owned
+  SECURITY DEFINER, EXECUTE to `epigraph_app`, revoked from PUBLIC: the caller recorded for this
+  claim, in this transaction, under this session principal, or NULL (439's trigger predicate; the
+  application role holds no privilege on the table, and the two guards below are SECURITY
+  INVOKER). (b) 439's `epigraph_claims_require_operator_binding()` loses the block that read the
+  setting: the writer is the session principal or the recorded caller. (c) 398's
+  `epigraph_claims_retirement_record_guard()` stamps `retired_by` with the recorded caller for the
+  retired claim, else the principal. (d) 432's `epigraph_edges_authored_source_guard()`, arm (e):
+  the act edge is from the recorded retirer AND from the recorded caller of the borrow the session
+  is in, else its principal, which closes 432's KNOWN LIMIT (the setting toggled around the
+  retiring statement). Not keyed on the login: on a privileged session, which 398 and 391 do not
+  judge, the application's retiring statements read the same reader. GUARD: runs only over the
+  three bodies named (md5 of `prosrc` fd2cf2d66fc80c82bad7c9e881c67c65,
+  649d78efd1aab31af59f2369e75f753a, 411aa3196f72ea6ba991de0db94ea8c2), and fails 55000 otherwise.
+  NOT CLAIMED: the principal is itself a stamp the application DSN's holder sets; the recorder's
+  live-grant check and audit row are the boundary there, as at 439. Pinned by
+  `epigraph-db/tests/borrow_is_only_the_record.rs` (the setting set by hand on the application
+  role, the maintenance role and the superuser changes nothing; the toggle forge is AUT02; the
+  record names the retirer on every retiring act; no function in the database and no source file
+  names the setting; the md5 preconditions and the undo). Undo: `docs/runbooks/440-undo.sql`
+  (roll the binaries back FIRST, but an HTTP MCP server that does not record its borrows starts
+  only after it has run; run it before `439-undo.sql`, `432-undo.sql`, `398-undo.sql` and
+  `389-undo.sql`; it refuses over a later body of any of the three). **Deploy order:** (1) 439 is
+  applied, the server agent registered, and the binary that records every borrow live, or, when
+  one build holds both migrations (the migrator applies both in one run), every HTTP MCP server
+  stopped until step 4 and the agent registered after migrating (`docs/deploy.md`, "Releasing 439
+  and 440"); (2) migrate; (3) check the reader's owner (`epigraph-tenancy-backfill verify`): under another owner
+  a borrowed supersede is refused AUT02 but a borrowed retraction or dedup silently records the
+  server agent; (4) deploy the binary built with 440, whose every retirement fails 42883 before
+  step 2. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

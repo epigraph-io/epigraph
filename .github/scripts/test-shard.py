@@ -228,6 +228,8 @@ WALKERS = {
     "crates/epigraph-crypto/tests/entity_signing_sites.rs": ("crates/*/src/*",),
     # Every read of agent identity columns in every crate's src.
     "crates/epigraph-db/tests/agent_name_disclosure_lint.rs": ("crates/*/src/*",),
+    # No crate's src may name the session setting migration 440 retired.
+    "crates/epigraph-db/tests/borrow_is_only_the_record.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/belief_lint/mod.rs": ("crates/*/src/*", "scripts/*"),
     "crates/epigraph-db/tests/custodian_role.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/edge_writer_signing_ratchet.rs": ("crates/*/src/*",),

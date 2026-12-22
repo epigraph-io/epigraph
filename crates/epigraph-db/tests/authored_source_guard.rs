@@ -42,7 +42,9 @@
 mod fixture;
 
 use epigraph_core::{ClaimId, TruthValue};
-use epigraph_db::{AgentRepository, ClaimRepository, SupersedeActor, SupersedeTool};
+use epigraph_db::{
+    AgentRepository, ClaimRepository, SecurityEventRepository, SupersedeActor, SupersedeTool,
+};
 use sqlx::{Acquire, Executor, PgPool};
 use uuid::Uuid;
 
@@ -188,6 +190,38 @@ async fn retire(pool: &PgPool, agent: Uuid) {
     assert_eq!(outcome, "retired", "PREMISE: the link was live");
 }
 
+/// Set up the MCP `claims:admin` borrow: `server` registered as the
+/// 'mcp-server' system agent, and `admin` holding an active `claims:admin`
+/// client, whose id is returned. [`SecurityEventRepository::record_admin_borrow`]
+/// refuses a borrow without either.
+async fn borrowable(pool: &PgPool, server: Uuid, admin: Uuid) -> Uuid {
+    fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query("SELECT registered_now FROM public.epigraph_register_system_agent($1, $2, $3)")
+            .bind("mcp-server")
+            .bind(server)
+            .bind("test fixture")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("register the server agent");
+        (conn, ())
+    })
+    .await;
+    let client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, agent_id) \
+         VALUES ($1, $2, 'admin client', 'human', '{claims:admin}', '{claims:admin}', 'active', \
+                 $3)",
+    )
+    .bind(client)
+    .bind(format!("admin-{client}"))
+    .bind(admin)
+    .execute(pool)
+    .await
+    .expect("seed the admin's client");
+    client
+}
+
 /// (c) on the application role: a principal names an agent it neither is nor
 /// operates as an `AUTHORED` source, and is refused AUT02 with nothing
 /// written, in every spelling the guard covers and with the act marker on a
@@ -315,7 +349,7 @@ async fn without_a_principal_only_the_claims_own_author_is_admitted(pool: PgPool
 /// (e) the supersede act's own edge still lands on the application role when
 /// the transaction is stamped with ANOTHER agent than the actor (the MCP
 /// `claims:admin` borrow: the server agent's stamp, the calling admin as the
-/// actor, named to the database by `stamp_borrow_actor` as the borrow does),
+/// actor, whose borrow is recorded on the transaction as the borrow does it),
 /// and inside a savepoint. The predecessor's recorded retirer is the admin,
 /// and the act edge is from it. CONTROL: the same act-marked edge onto that
 /// successor from a LATER transaction is refused: the arm admits only the act
@@ -326,13 +360,14 @@ async fn a_supersede_act_lands_on_a_borrowed_stamp_inside_a_savepoint(pool: PgPo
     let (author, _) = fixture::seed_agent_with_group(&pool, "aut-act-author").await;
     let (admin, _) = fixture::seed_agent_with_group(&pool, "aut-borrowing-admin").await;
     let old = fixture::seed_group_claim(&pool, author, g, "the claim the admin restates").await;
+    let client = borrowable(&pool, server, admin).await;
 
     let mut app = session(&pool, "epigraph_app", Some(server), &[g]).await;
     let new_id = {
         let mut tx = app.begin().await.expect("begin");
-        epigraph_db::stamp_borrow_actor(&mut tx, admin)
+        SecurityEventRepository::record_admin_borrow(&mut tx, admin, client, old)
             .await
-            .expect("the borrow names its caller");
+            .expect("the borrow is recorded");
         let mut sp = tx.begin().await.expect("savepoint");
         let (new_id, retired) = ClaimRepository::supersede_act_conn(
             &mut sp,
@@ -449,7 +484,7 @@ async fn declare_act(conn: &mut sqlx::PgConnection) {
 /// act naming another agent as its actor is refused AUT02 and nothing lands,
 /// because the database recorded the stamp as the predecessor's retirer and
 /// the act edge is from someone else. This is the borrow test's shape minus
-/// `stamp_borrow_actor`: the database never saw the claimed caller.
+/// the record: the database never saw the claimed caller.
 ///
 /// Red on 391's body (arm e never compared the source): the act landed with
 /// the act edge from the unnamed agent.
@@ -495,8 +530,8 @@ async fn an_act_edge_from_an_agent_the_retire_did_not_record_is_refused(pool: Pg
     assert!(current, "nothing landed: the predecessor is still current");
 }
 
-/// On the `claims:admin` borrow (the server's stamp, the admin named by
-/// `stamp_borrow_actor` and recorded as the retirer), a SECOND act-marked
+/// On the `claims:admin` borrow (the server's stamp, the admin's borrow
+/// recorded, so the admin is the recorded retirer), a SECOND act-marked
 /// `AUTHORED` edge onto the successor from the stamped server itself, in the
 /// act's own transaction, is refused AUT02: the server is the principal but
 /// not the recorded retirer, so it restated nothing.
@@ -509,13 +544,14 @@ async fn the_stamped_principals_act_edge_on_a_borrow_is_refused(pool: PgPool) {
     let (author, _) = fixture::seed_agent_with_group(&pool, "aut-b-author").await;
     let (admin, _) = fixture::seed_agent_with_group(&pool, "aut-b-admin").await;
     let old = fixture::seed_group_claim(&pool, author, g, "a claim the admin restates").await;
+    let client = borrowable(&pool, server, admin).await;
 
     let mut app = session(&pool, "epigraph_app", Some(server), &[g]).await;
     let (forged, recorded, own) = {
         let mut tx = app.begin().await.expect("begin");
-        epigraph_db::stamp_borrow_actor(&mut tx, admin)
+        SecurityEventRepository::record_admin_borrow(&mut tx, admin, client, old)
             .await
-            .expect("the borrow names its caller");
+            .expect("the borrow is recorded");
         let (new_id, _) = ClaimRepository::supersede_act_conn(
             &mut tx,
             None,
@@ -1171,15 +1207,26 @@ const MD5_432: &str = "411aa3196f72ea6ba991de0db94ea8c2";
 const MIGRATION_432: &str =
     include_str!("../../../migrations/432_supersede_act_source_is_the_retirer.sql");
 const UNDO_432: &str = include_str!("../../../docs/runbooks/432-undo.sql");
+const UNDO_440: &str = include_str!("../../../docs/runbooks/440-undo.sql");
+
+/// Take the migrated head back below 440, which re-bodied the guard over
+/// 432's: 440's undo runs before 432's.
+async fn undo_440(pool: &PgPool) {
+    sqlx::raw_sql(UNDO_440)
+        .execute(pool)
+        .await
+        .expect("440's undo");
+}
 
 /// Migration 432's precondition: applied over any body but 391's (432's own on
 /// a re-run, or a foreign re-body) it refuses 55000 with the body left as it
-/// was; over 391's body (restored by the 432 undo) it applies. PREMISE: the migrated head is 432's
-/// body (`MD5_432`).
+/// was; over 391's body (restored by the 432 undo) it applies. PREMISE: with 440 undone the guard is
+/// 432's body (`MD5_432`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_432_refuses_to_run_over_a_body_other_than_391s(pool: PgPool) {
+    undo_440(&pool).await;
     let head = guard_md5(&pool).await.expect("the guard exists");
-    assert_eq!(head, MD5_432, "PREMISE: 432's body is the guard at head");
+    assert_eq!(head, MD5_432, "PREMISE: 432's body, with 440 undone");
 
     // Over its own body (a re-run): refused, unchanged.
     let r = sqlx::raw_sql(MIGRATION_432).execute(&pool).await;
@@ -1231,7 +1278,20 @@ async fn migration_432_refuses_to_run_over_a_body_other_than_391s(pool: PgPool) 
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_432_undo_restores_391s_body_and_is_idempotent(pool: PgPool) {
     let (forged, _) = third_agent_act_edge(&pool, "undo432-before").await;
-    assert_aut02(&forged, "PREMISE: 432 refuses the third agent's edge");
+    assert_aut02(&forged, "PREMISE: the head refuses the third agent's edge");
+    undo_440(&pool).await;
+    // The current binary's supersede act calls 440's reader, which its undo
+    // drops (the binary goes back first in a real rollback). This stands in
+    // for it: nobody borrows in this test.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.epigraph_admin_borrow_caller(p_claim uuid) RETURNS uuid \
+         LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("stand in for 440's reader");
+    let (forged, _) = third_agent_act_edge(&pool, "undo440").await;
+    assert_aut02(&forged, "PREMISE: 432's own body refuses it");
 
     for _ in 0..2 {
         sqlx::raw_sql(UNDO_432).execute(&pool).await.expect("undo");

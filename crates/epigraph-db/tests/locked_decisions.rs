@@ -2489,6 +2489,10 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // creates them; no tenancy columns, so reached through
     // WORKFLOW_RUN_TABLES below.
     "workflow_runs",
+    // Recorded claims:admin borrows (439, backlog 96c04e99): FORCEd by the
+    // migration that creates them; no tenancy columns, so reached through
+    // ADMIN_BORROW_TABLES below.
+    "admin_borrow_acts",
 ];
 
 /// The ten non-`tier_a` members 079 FORCEs, named so the arithmetic below is
@@ -2619,6 +2623,10 @@ const SUBMIT_IDEMPOTENCY_TABLES: &[&str] = &["submit_idempotency_records"];
 /// the earlier kinds, and carrying no `visibility` / `owner_group_id` columns,
 /// so they do not join `tier_a`.
 const WORKFLOW_RUN_TABLES: &[&str] = &["workflow_runs"];
+/// The recorded claims:admin borrows (439), FORCEd by the migration that
+/// creates them, none of the earlier kinds, and carrying no `visibility` /
+/// `owner_group_id` columns, so they do not join `tier_a`.
+const ADMIN_BORROW_TABLES: &[&str] = &["admin_borrow_acts"];
 
 /// The external-identity crosswalk (423), FORCEd by the migration that creates
 /// it, none of the earlier kinds, and carrying no `visibility` /
@@ -2718,6 +2726,7 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
         .chain(SUBMIT_IDEMPOTENCY_TABLES.iter().map(|s| (*s).to_string()))
         .chain(EXTERNAL_IDENTIFIER_TABLES.iter().map(|s| (*s).to_string()))
         .chain(WORKFLOW_RUN_TABLES.iter().map(|s| (*s).to_string()))
+        .chain(ADMIN_BORROW_TABLES.iter().map(|s| (*s).to_string()))
         .collect();
     let declared: BTreeSet<String> = FORCE_PROTECTED_SET
         .iter()

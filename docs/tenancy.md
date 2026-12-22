@@ -558,23 +558,21 @@ no other current successor; and, on an application session, that predecessor
 has never been restated by that author before, current or retired (migration
 123: before it, "no other CURRENT successor" alone re-admitted a predecessor
 whose successor had been retired, so retire-and-restate doubled the current
-claims under the identity each round). Since migration 185 (ruling R-85) the
-act's INSERT of such a successor is checked on its WRITER alone (bound, and a
-writer of the owner group): the author it inherits is not attributed to the
-writer's human, so a bound writer of the group may restate a claim whose
-author is bound to no human, a retired identity, or another human's agent,
-once per claim, ever, and in the claim's own group. The act records that
-writer as the successor's `AUTHORED` act edge. Since ownership P3 (backlog
-3d02368f) the supersede act no longer writes an inherited-author successor at
-all: `ClaimRepository::supersede_act_conn` credits the successor to its
-writer (the stamped actor, or on a claims:admin borrow the calling admin), so
-the act meets the writer branch of this rule with author == writer, and the
-predecessor keeps its author. The inherited-author rule above still governs
-any other INSERT that names a predecessor's author (a raw or pre-P3 shape);
-successors written before P3 keep the author they inherited (no backfill). A
-live role-attached inherited
-author is still checked for `ROL01`; a RE-OPEN of such a successor is not the
-act and is still attributed. A fresh claim never names a retired identity,
+claims under the identity each round). The supersede act
+(`ClaimRepository::supersede_act_conn`, since ownership P3, backlog 3d02368f)
+credits the successor to its writer (the stamped actor, or on a claims:admin
+borrow the calling admin) and records that writer as the successor's
+`AUTHORED` act edge, so the act meets the writer branch of this rule with
+author == writer, and the predecessor keeps its author; successors written
+before P3 keep the author they inherited (no backfill). Since migration 439
+(backlog 09c2f9d0) an application INSERT of the inherited shape gets no
+relief: a writer that is not the successor's author is checked like any other
+writer (bound, a writer of the owner group) and the author is attributed to
+the writer's human, so another human's agent is refused `OPL02` (migration
+185, ruling R-85, had checked such an INSERT on its writer alone). A retired
+inherited author is still relieved of `ROL01` inside
+`epigraph_require_attributable`; a RE-OPEN of such a successor is attributed
+the same way. A fresh claim never names a retired identity,
 however `supersedes` is posed (at a current claim, at a claim in another
 group, as a second successor, at an already-restated claim, or at the claim
 itself). A privileged session keeps
@@ -622,11 +620,41 @@ decide before arming: a write whose principal is an identity that can never be
 bound (a non-human OAuth client authoring on another agent's behalf, such as a
 decomposition tool posting atoms under the parent claim's author) is refused
 once armed. The MCP `claims:admin` borrow is bound on its CALLER, not on the
-server agent whose stamp it borrows: the borrowed transaction names the caller
-in `epigraph.borrow_actor_id` (transaction-local) and the trigger binds that
-agent in place of the principal (migration 389), so an admin bound to no human
-(`OPL01`), or whose human does not write the claim's group (`OPL02`), is
-refused there however the server agent is bound.
+server agent whose stamp it borrows (migration 389), so an admin bound to no
+human is refused there (`OPL01`) however the server agent is bound. The borrow
+is RECORDED (migration 439): `begin_claim_act` calls the definer
+`epigraph_record_admin_borrow` on the borrowed transaction, which refuses
+unless the session principal is the registered 'mcp-server' system agent
+(`ABR02`) and the caller's client is a live `claims:admin` grant (`ADM02`),
+writes a `claims.admin_borrow` audit row, and records (transaction,
+predecessor, caller). A successor of that predecessor written on that
+transaction by that server agent is credited to the recorded caller, which
+must still be bound (`OPL01`), hold its own declared `claim_write` scope in
+the group (`AGS01`) and meet the role-holder rule (`ROL01`), but is not held to
+its own human's membership of the group (`OPL02`): the audited admin grant is
+that authority, and row security still holds the act to the server agent's
+writable groups. The record is the only thing that names the caller (migration
+440; the transaction setting 389 used, which any session could set, has no
+reader): the claims trigger, `claims.retired_by` (398's guard and the retiring
+statements) and the supersession act edge (432's guard) all read it, the last
+two through `epigraph_admin_borrow_caller(claim)`, which answers only for the
+recorded claim, in the recording transaction, under the recording principal.
+Without a record the act is the server agent's own, and the record is not
+keyed on the login. Every borrowed claim has its own record
+and audit row: a batch dedup records each source on its one transaction. The
+act names the calling admin in what it writes about itself (a mark's
+`marked_by`, the cascade deferral and the applied row its replay writes),
+never the lending agent: the deferral definer admits the caller of a borrow
+recorded for its own subject on its own transaction beside the session
+principal, and refuses anyone else (`CX02`). An un-mark is the one borrow whose
+act commits on another connection: its gate records the borrow through the
+recorder and rolls back, and the maintenance transaction that carries the
+un-mark re-checks the registration and the grant and writes the
+`claims.admin_borrow` row itself (`details.act = 'unmark_duplicate'`, no
+`admin_borrow_acts` record), so the row stands exactly when the un-mark does.
+The server agent's registration is an
+operator step (`epigraph-operator register-system-agent --role mcp-server`);
+until it is made every borrow is refused `ABR02`.
 
 **A linked agent writes only where its own operator writes (`OPL02`).** A claim
 written by a live-linked agent must be owned by a group its operator holds a
@@ -2381,7 +2409,8 @@ The replay acts on `security_events` rows, so 117 makes those rows the
 server's: a non-privileged session cannot write any `cascade.*` row itself (a
 RESTRICTIVE INSERT policy), and a request path records its deferral through the
 definer `epigraph_record_cascade_deferral`, which attributes the row to the
-session principal and admits it only for an act that session made (write
+session principal (or, on a recorded `claims:admin` borrow, to its recorded
+caller: migration 439) and admits it only for an act that session made (write
 authority over the retired claim and its successor for a supersede; over the
 duplicate, onto a canonical that is public or written by the session, for a
 dedup; over every source for a consolidation; an existing candidate for a

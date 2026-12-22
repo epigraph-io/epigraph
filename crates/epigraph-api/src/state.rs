@@ -915,6 +915,11 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // creates them, on the same precedent; each principal reads and writes
     // only its own runs. Inert on a database below 425.
     "workflow_runs",
+    // Recorded claims:admin borrows (439, backlog 96c04e99), FORCEd by the
+    // migration that creates them, on the same precedent; privileged policies
+    // only, written by its definer and read by the claims trigger. Inert on a
+    // database below 439.
+    "admin_borrow_acts",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.
