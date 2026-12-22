@@ -1578,7 +1578,8 @@ enum Command {
     /// only), --reason, --signing-key-file and --signer. A bare `Page <n>` body is taken only from a --bare-signer.
     /// Pause ingest and licence work first: a batch stops the run (exit 2)
     /// while another session has an open write on papers or edges.
-    /// NOT REVERSIBLE from the graph: the text is read from the source again.
+    /// NOT REVERSIBLE: ingesting the source again does not restore a stripped
+    /// passage on a claim that already exists, only on claims it creates.
     /// Claims and figure rows are never touched.
     StripEvidencePassages {
         /// Perform the writes. Without it, the census only (read-only).

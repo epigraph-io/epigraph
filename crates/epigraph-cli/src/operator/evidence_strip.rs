@@ -112,11 +112,10 @@
 //!
 //! # There is no reverse verb
 //!
-//! The passage is gone from the graph; its text is recovered by reading the
-//! source again (a re-ingest under a licence that permits it). A re-ingest
-//! writes evidence for the claims it CREATES, not for one it converges onto,
-//! so it does not rewrite a stripped row. The manifest's hashes identify the
-//! exact passage and body each row held.
+//! The passage is gone from the graph, and a re-ingest does NOT restore it on
+//! a claim that already exists: it writes evidence for the claims it CREATES,
+//! not for one it converges onto. Only a backup holds a stripped row's text;
+//! the manifest's hashes identify the exact passage and body each row held.
 
 use anyhow::{anyhow, bail, Context};
 use epigraph_crypto::{
