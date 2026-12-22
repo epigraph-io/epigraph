@@ -142,7 +142,7 @@ use crate::errors::DbError;
 use crate::pool::ScopedPool;
 use crate::repos::{ElevationCeremony, GroupMembershipRepository};
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// The one spelling of the in-SQL visibility marker.
@@ -440,7 +440,32 @@ impl Viewer {
     /// Returns `DbError::QueryFailed` if the membership query fails.
     #[allow(clippy::missing_panics_doc)]
     pub async fn resolve(pool: &PgPool, principal: Uuid) -> Result<Self, DbError> {
-        let memberships = GroupMembershipRepository::list_live_for_agent(pool, principal).await?;
+        let mut conn = pool.acquire().await?;
+        Self::resolve_conn(&mut conn, principal).await
+    }
+
+    /// [`Self::resolve`] over a borrowed connection; `resolve` is this on a
+    /// connection of its pool. For a caller that must read the principal's
+    /// groups on the transaction it is about to stamp
+    /// ([`crate::stamp_transaction_as`]).
+    ///
+    /// # Inside a transaction, run it in a savepoint and roll that back
+    ///
+    /// Whatever this returns. Outside a transaction each read is its own, and
+    /// leaves nothing behind. Inside one, both reads leave traces the caller
+    /// must not keep:
+    ///
+    /// * each stamps `principal` as the session principal, transaction-locally,
+    ///   to be answered by its definer (migrations 236, 346). Kept, that names
+    ///   the principal for every later write, even where this failed;
+    /// * a database without migration 234 answers `Ok` with the principal's own
+    ///   groups, after an error that aborted the transaction.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the membership query fails.
+    pub async fn resolve_conn(conn: &mut PgConnection, principal: Uuid) -> Result<Self, DbError> {
+        let memberships =
+            GroupMembershipRepository::list_live_for_agent(&mut *conn, principal).await?;
 
         let mut group_ids: Vec<Uuid> = Vec::with_capacity(memberships.len());
         let mut writable: Vec<Uuid> = Vec::new();
@@ -459,7 +484,7 @@ impl Viewer {
         // READ set only: a team write still goes through
         // `epigraph_writable_teams` and `with_team_write_grant`.
         group_ids.extend(
-            GroupMembershipRepository::list_operator_readable_teams(pool, principal).await?,
+            GroupMembershipRepository::list_operator_readable_teams(&mut *conn, principal).await?,
         );
         group_ids.sort_unstable();
         group_ids.dedup();

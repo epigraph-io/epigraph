@@ -23,7 +23,9 @@
 //!   claim (its `doi:` label, the paper's `asserts` edge, the paragraph's
 //!   `decomposes_to` edge above it, its BBA);
 //! * the signer cannot be resolved to a viewer: no stamp, withheld, counted,
-//!   and said on stderr;
+//!   and said on stderr, whether the read failed in the database or after it
+//!   answered (the read's own principal must not stay on the transaction);
+//! * a read that answers after a statement error still stamps;
 //! * the stamp narrows nothing: a signer that writes NO group still ingests
 //!   into its own personal group, and one that reaches a team only through its
 //!   human still ingests into that team;
@@ -406,24 +408,28 @@ async fn labels_are_withheld_from_a_claim_the_signer_does_not_control_as_a_maint
         .await;
 }
 
-/// The signer writes the team, but its viewer cannot be resolved (the
-/// operator-readable-teams read fails; the control read does not use it). The
-/// ingest runs unstamped, as before: labels withheld, counted, and the reason
-/// on stderr. Red if this arm stamped the agent with groups read some other way,
-/// or refused the ingest.
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_unresolved_principal_withholds_the_labels_and_says_so(pool: PgPool) {
+/// The signer writes the team and so does its human, but its viewer cannot be
+/// resolved: the operator-readable-teams read runs `body` and fails (the control
+/// read does not use it). The ingest runs unstamped, as before: labels withheld,
+/// counted, and the reason on stderr. Red if this arm stamped the agent with
+/// groups read some other way, or refused the ingest.
+///
+/// The human is what makes a bare principal show: the signer's own membership
+/// controls nothing without the stamped write set, but the `Label` rule reaches
+/// the human's teams from the principal alone (migration 392).
+async fn an_unresolved_principal_leaves_no_stamp(pool: PgPool, body: &str) {
     let login = Login::MaintenanceMember;
     let s = signer(&pool).await;
     let team = team(&pool).await;
     member(&pool, team, s.agent, "writer").await;
+    let human = operated_by_human(&pool, s.agent).await;
+    member(&pool, team, human, "writer").await;
     let claim = team_claim(&pool, s.agent, team).await;
-    sqlx::query(
+    sqlx::query(&format!(
         "CREATE OR REPLACE FUNCTION public.epigraph_readable_teams(p_agent uuid) \
          RETURNS TABLE (group_id uuid, via text) LANGUAGE plpgsql STABLE SECURITY DEFINER \
-         SET search_path = pg_catalog, pg_temp AS $$ \
-         BEGIN RAISE EXCEPTION 'injected: the principal cannot be resolved'; END $$",
-    )
+         SET search_path = pg_catalog, pg_temp AS $$ BEGIN {body} END $$"
+    ))
     .execute(&pool)
     .await
     .expect("inject the resolution fault");
@@ -442,6 +448,64 @@ async fn an_unresolved_principal_withholds_the_labels_and_says_so(pool: PgPool) 
         "no writer is invented for an unresolved principal: {edges:?}"
     );
     assert_eq!(edge_owner(&edges, "claim", "decomposes_to"), Uuid::nil());
+}
+
+/// The statement fails in the database, which aborts the transaction it runs
+/// on: red if the read is not undone before the ingest goes on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unresolved_principal_withholds_the_labels_and_says_so(pool: PgPool) {
+    an_unresolved_principal_leaves_no_stamp(
+        pool,
+        "RAISE EXCEPTION 'injected: the principal cannot be resolved';",
+    )
+    .await;
+}
+
+/// The statement SUCCEEDS and its answer cannot be decoded (a NULL group id), so
+/// the transaction is healthy and carries the principal the read stamped to be
+/// answered. Red if that principal outlives the read: the labels would merge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unresolved_principals_own_read_leaves_no_principal_behind(pool: PgPool) {
+    an_unresolved_principal_leaves_no_stamp(
+        pool,
+        "RETURN QUERY SELECT NULL::uuid, 'operator'::text;",
+    )
+    .await;
+}
+
+/// A database without `epigraph_readable_teams` (before migration 234): the
+/// signer resolves to its own groups, after a statement error. The ingest is
+/// stamped and lands. Red if the read is undone only when it fails.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_signer_resolved_after_a_statement_error_is_still_stamped(pool: PgPool) {
+    let login = Login::MaintenanceMember;
+    let s = signer(&pool).await;
+    let (colleague, _) = fixture::seed_agent_with_group(&pool, "stamp-colleague").await;
+    let team = team(&pool).await;
+    member(&pool, team, s.agent, "writer").await;
+    let claim = team_claim(&pool, colleague, team).await;
+    sqlx::query(
+        "ALTER FUNCTION public.epigraph_readable_teams(uuid) RENAME TO readable_teams_gone",
+    )
+    .execute(&pool)
+    .await
+    .expect("take the function away");
+
+    let run = ingest(&pool, login, &s, &["--visibility", "public"]).await;
+    assert_merged(&pool, login, claim, &run).await;
+    assert!(
+        !run.stderr.contains("carries NO principal"),
+        "the signer resolved:\n{}",
+        run.stderr
+    );
+    let edges = edges_onto(&pool, claim).await;
+    assert!(!edges.is_empty(), "the ingest landed on the claim");
+    assert!(
+        edges
+            .iter()
+            .all(|(_, _, writer, _)| *writer == Some(s.home)),
+        "every edge records the signer's home group: {edges:?}"
+    );
 }
 
 /// A signer whose only membership is `reader` of its own personal group

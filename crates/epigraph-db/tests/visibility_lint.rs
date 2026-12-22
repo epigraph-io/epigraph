@@ -4115,6 +4115,28 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          privileged session, the key's own agent (the stamped principal) or an admin (AK03, \
          42501). `agent_keys` has no tenancy columns and no row security; the gate is the stamped principal, not a viewer filter.",
     ),
+    // OWN-19: the two reads `Viewer::resolve` is built from take a generic
+    // executor, so `Viewer::resolve_conn` can run them on the transaction the
+    // resolved viewer is about to stamp.
+    (
+        "group_membership.rs",
+        "list_live_for_agent",
+        "READ of NO table directly: the live `(group_id, role)` rows of ONE named principal, \
+         through migration 077's `epigraph_live_memberships` definer. It is what a Viewer is \
+         built FROM, so it runs before one exists and cannot take one. The filter is the \
+         definer's: since migration 236 it answers only for the session principal, which the \
+         statement itself stamps as `agent_id`, so it can return no other agent's rows and no \
+         tenanted content.",
+    ),
+    (
+        "group_membership.rs",
+        "list_operator_readable_teams",
+        "READ of NO table directly: the team ids ONE named principal reads through its live \
+         human, from migration 234's `epigraph_readable_teams` definer (`via = 'operator'`). As \
+         `list_live_for_agent`, it is half of the read a Viewer is built FROM, so none exists \
+         yet; since migration 346 the definer answers only for the session principal, which the \
+         statement itself stamps as `agent_id`. It returns group ids, never tenanted content.",
+    ),
     // Atlas P3a (migration 197): untenanted layout reads. Each is ONE statement
     // over `atlas_layout_*` (no claim_id, no FK to claims, no visibility or
     // owner_group_id) and `claim_themes` (no visibility or owner_group_id
@@ -6060,7 +6082,7 @@ const REPOS: Surface = Surface {
     state_types: &[],
     pool_fields: &[],
     state_db_methods: &[],
-    viewer_ctors: &["Viewer::resolve("],
+    viewer_ctors: &["Viewer::resolve(", "Viewer::resolve_conn("],
     conn_ctors: &[],
     conn_closure_macros: &[],
     marker_spend: call_spends_viewer,

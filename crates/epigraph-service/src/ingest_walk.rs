@@ -838,6 +838,15 @@ fn spawn_ingest_embeds<H: IngestHost>(
 /// writes NO group is stamped too, where `begin_author_stamped_tx` refuses it:
 /// refusing here would take away an ingest the operator can run.
 ///
+/// # Read on this transaction, in a savepoint that never commits
+///
+/// The groups are read on `tx` itself (`Viewer::resolve_conn`), so the ingest
+/// takes no second connection. The read stamps the agent as principal to be
+/// answered at all, and on a database without migration 234 it answers after a
+/// statement error; so it runs in a savepoint rolled back whatever it answers.
+/// What the transaction carries afterwards is [`epigraph_db::stamp_transaction_as`]'s
+/// stamp or nothing.
+///
 /// # An agent that cannot be resolved
 ///
 /// No stamp, and a warning: the ingest runs as it did before, its converged
@@ -845,14 +854,25 @@ fn spawn_ingest_embeds<H: IngestHost>(
 /// writer.
 ///
 /// # Errors
-/// `Internal` for a failed stamp.
+/// `Internal` for a failed stamp, or a savepoint that cannot be opened or
+/// rolled back (the transaction's state is then unknown).
 async fn stamp_privileged_ingest(
-    pool: &sqlx::PgPool,
     tx: &mut sqlx::PgConnection,
     agent_id: Uuid,
     tool_name: &'static str,
 ) -> Result<(), ServiceError> {
-    let viewer = match epigraph_db::visibility::Viewer::resolve(pool, agent_id).await {
+    use sqlx::Acquire;
+    let savepoint_failed = |e: sqlx::Error| {
+        crate::errors::internal_error_logged(
+            format!("{tool_name}: the savepoint around the agent's group read failed"),
+            e,
+        )
+    };
+    let mut sp = tx.begin().await.map_err(savepoint_failed)?;
+    let viewer = epigraph_db::visibility::Viewer::resolve_conn(&mut sp, agent_id).await;
+    // Before the answer is looked at: an `Err` and an `Ok` both need it.
+    sp.rollback().await.map_err(savepoint_failed)?;
+    let viewer = match viewer {
         Ok(viewer) => viewer,
         Err(e) => {
             tracing::warn!(
@@ -896,7 +916,7 @@ async fn begin_ingest_tx<'p>(
                     e,
                 )
             })?;
-            stamp_privileged_ingest(&server.pool, &mut tx, author.agent_id(), tool_name).await?;
+            stamp_privileged_ingest(&mut tx, author.agent_id(), tool_name).await?;
             return Ok(IngestTx::Privileged(tx));
         }
     }
