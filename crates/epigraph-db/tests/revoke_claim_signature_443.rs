@@ -10,7 +10,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 const CALL: &str = "SELECT public.epigraph_revoke_claim_signature($1, gen_random_uuid(), $2, \
-                    'drifted', NULL, NULL) ->> 'status'";
+                    'drifted', $3, $4) ->> 'status'";
 
 /// A public signed claim of another agent, and a revoker with a live grant.
 async fn seed(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
@@ -56,6 +56,17 @@ async fn outcome(pool: &PgPool, claim: Uuid) -> (bool, i64) {
 
 /// Revoke as `principal` on the application role; the status or the refusal.
 async fn revoke(pool: PgPool, principal: Option<Uuid>, client: Uuid, claim: Uuid) -> String {
+    revoke_with(pool, principal, client, claim, None, None).await
+}
+
+async fn revoke_with(
+    pool: PgPool,
+    principal: Option<Uuid>,
+    client: Uuid,
+    claim: Uuid,
+    superseded_by: Option<Uuid>,
+    expected_prefix: Option<Vec<u8>>,
+) -> String {
     let mut tx = pool.begin().await.expect("begin");
     sqlx::query("SET LOCAL ROLE epigraph_app")
         .execute(&mut *tx)
@@ -69,6 +80,8 @@ async fn revoke(pool: PgPool, principal: Option<Uuid>, client: Uuid, claim: Uuid
     match sqlx::query_scalar::<_, String>(CALL)
         .bind(client)
         .bind(claim)
+        .bind(superseded_by)
+        .bind(expected_prefix)
         .fetch_one(&mut *tx)
         .await
     {
@@ -85,6 +98,27 @@ async fn revoke(pool: PgPool, principal: Option<Uuid>, client: Uuid, claim: Uuid
             )
         }
     }
+}
+
+/// Wait until `n` revocations wait on a lock. Read on the pool: inside an open
+/// transaction the activity view is cached at first read.
+async fn await_waiters(pool: &PgPool, n: i64) {
+    let mut waiting = 0_i64;
+    for _ in 0..200 {
+        waiting = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND query LIKE '%epigraph_revoke_claim_signature%'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("waiters");
+        if waiting == n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("CALIBRATION: {waiting} revocations wait on a lock, not {n}");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -112,23 +146,7 @@ async fn two_concurrent_revocations_write_one_audit_row(pool: PgPool) {
     let calls: Vec<_> = (0..2)
         .map(|_| tokio::spawn(revoke(pool.clone(), Some(revoker), client, claim)))
         .collect();
-    // Read on the pool: inside `hold` the activity view is cached at first read.
-    let mut waiting = 0_i64;
-    for _ in 0..200 {
-        waiting = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity \
-              WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                AND query LIKE '%epigraph_revoke_claim_signature%'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("waiters");
-        if waiting == 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert_eq!(waiting, 2, "CALIBRATION: both callers wait on the row");
+    await_waiters(&pool, 2).await;
     hold.commit().await.expect("release");
 
     let mut statuses = Vec::new();
@@ -138,6 +156,43 @@ async fn two_concurrent_revocations_write_one_audit_row(pool: PgPool) {
     statuses.sort();
     assert_eq!(statuses, ["not_signed", "revoked"]);
     assert_eq!(outcome(&pool, claim).await, (false, 1));
+}
+
+/// Two revocations that each name the other's claim as `superseded_by` both
+/// land: a revocation's lock does not block the other's foreign-key check.
+/// Under `FOR UPDATE` this interleaving is a deadlock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn crossed_revocations_do_not_deadlock(pool: PgPool) {
+    let (revoker, client, a) = seed(&pool).await;
+    let (_, _, b) = seed(&pool).await;
+    // Holding the audit table stops each call after it has locked its own
+    // claim and before its insert checks the other's.
+    let mut hold = pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE claim_signature_revocations IN SHARE MODE")
+        .execute(&mut *hold)
+        .await
+        .expect("hold the audit table");
+    let calls: Vec<_> = [(a, b), (b, a)]
+        .into_iter()
+        .map(|(claim, by)| {
+            tokio::spawn(revoke_with(
+                pool.clone(),
+                Some(revoker),
+                client,
+                claim,
+                Some(by),
+                None,
+            ))
+        })
+        .collect();
+    await_waiters(&pool, 2).await;
+    hold.commit().await.expect("release");
+    for call in calls {
+        assert_eq!(call.await.expect("join"), "revoked");
+    }
+    for claim in [a, b] {
+        assert_eq!(outcome(&pool, claim).await, (false, 1));
+    }
 }
 
 /// The undo, run twice, drops the function and keeps the records; 443

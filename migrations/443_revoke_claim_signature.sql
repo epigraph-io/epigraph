@@ -46,7 +46,10 @@
 -- It returns a `status`: `revoked`, or `not_found`, `not_signed` (with the
 -- last revocation, if any), `prefix_mismatch` or `superseded_by_not_found`,
 -- each with nothing written. The claim row is locked before it is judged, so
--- two concurrent revocations write one audit row.
+-- two concurrent revocations write one audit row. The lock is FOR NO KEY
+-- UPDATE, which excludes another revocation and every signature write but not
+-- the foreign-key check of a row that references the claim: under FOR UPDATE
+-- two revocations that name each other's claim as `superseded_by` deadlock.
 --
 -- WHAT REMAINS FORGEABLE. `epigraph.principal_id` is a session setting, for
 -- this as for every rule keyed on the principal (docs/tenancy.md). This
@@ -108,7 +111,7 @@ BEGIN
       FROM public.claims c
      WHERE c.id = p_claim_id
        AND (c.visibility::text = 'public' OR c.owner_group_id = ANY (v_groups))
-       FOR UPDATE;
+       FOR NO KEY UPDATE;
     IF NOT FOUND THEN
         RETURN jsonb_build_object('status', 'not_found');
     END IF;

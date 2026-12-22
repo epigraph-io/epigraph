@@ -7407,7 +7407,8 @@ the commit that closes it. No block is open.
   `epigraph_app`, none to PUBLIC). The revoker is the session principal (`SGR01`, 42501, when absent
   or elevated); the `claims:revoke-signature` grant is re-checked on the token's client record
   (`SGR02`, 42501); a claim, or a `superseded_by`, the session does not read is answered as a missing
-  id. It locks the claim, writes the `claim_signature_revocations` row, nulls `signature` and
+  id. It locks the claim (`FOR NO KEY UPDATE`, so two revocations that name each other's claim do not
+  deadlock), writes the `claim_signature_revocations` row, nulls `signature` and
   `signer_id`, and appends a `claims.revoke_signature` security event, all or nothing. The act stays
   a scope act: it does not ask for write authority over the claim's owning group. **Residual:** the
   principal is a session setting, as for every rule keyed on it. No table, policy or existing
