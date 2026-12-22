@@ -525,7 +525,10 @@ impl LlmProvider for AnthropicClient {
         let json_str = extract_json_from_text(text);
 
         serde_json::from_str(&json_str).map_err(|e| LlmError::MalformedResponse {
-            message: format!("Failed to parse JSON from LLM response: {e}. Raw text: {json_str}"),
+            message: format!(
+                "Failed to parse JSON from LLM response (stop_reason {}): {e}. Raw text: {json_str}",
+                resp_json["stop_reason"]
+            ),
         })
     }
 }
@@ -1045,7 +1048,8 @@ mod tests {
 
         /// Boundary: only `"refusal"` is terminal. A truncated answer
         /// (`max_tokens`) whose text does not parse stays a `MalformedResponse`,
-        /// so a check widened to "anything but `end_turn`" is caught.
+        /// so a check widened to "anything but `end_turn`" is caught. The message
+        /// names the stop reason, so a truncated answer does not read as bad JSON.
         #[tokio::test]
         async fn max_tokens_with_unparseable_text_is_malformed_not_refusal() {
             let err = complete_against(messages_response(
@@ -1054,10 +1058,13 @@ mod tests {
             ))
             .await
             .unwrap_err();
-            assert!(
-                matches!(err, LlmError::MalformedResponse { .. }),
-                "expected MalformedResponse for a truncated answer, got {err:?}"
-            );
+            match err {
+                LlmError::MalformedResponse { message } => assert!(
+                    message.contains("max_tokens"),
+                    "a truncated answer should name its stop reason, got {message:?}"
+                ),
+                other => panic!("expected MalformedResponse for a truncated answer, got {other:?}"),
+            }
         }
 
         /// Boundary: a response with no `stop_reason` at all is not a refusal;
