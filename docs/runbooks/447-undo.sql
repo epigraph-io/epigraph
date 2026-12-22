@@ -15,7 +15,13 @@
 -- later migration re-stated it and chose its path), with a NOTICE; and one
 -- whose path is not 447's (already undone). Idempotent.
 --
--- ORDER: independent of the older undos. They compare bodies (`prosrc`), which
+-- ORDER: run 447-undo before 271-undo. 271-undo unpins
+-- `trigger_validate_edge_refs`, and then any definer on `pg_catalog, pg_temp`
+-- that writes an edge fails with 42883, including ones 447 did not move. It
+-- also unpins `cascade_delete_edges`, so `epigraph_prune_telemetry_events` on
+-- 447's path fails with 42P01. If 271-undo already ran, run this file now: the
+-- functions 447 moved work again.
+-- Any order with the other older undos: they compare bodies (`prosrc`), which
 -- neither 447 nor this file changes; one that re-states a function writes its
 -- own path, and this file then leaves that function alone.
 --

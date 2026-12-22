@@ -9,6 +9,13 @@
 --
 -- Expect no row. A row means a body or path the repository's migrations do
 -- not produce, or a lower-numbered migration that is not applied yet.
+--
+-- NOT SHOWN HERE: ownership. No row does not mean the migrating login may
+-- ALTER these functions. It must be a superuser, or a member of
+-- `epigraph_maintenance` (which owns all but one of them) that also owns, or
+-- is a member of the owner of, `epigraph_prune_telemetry_events(integer)`.
+-- Otherwise 447 fails with 42501 (`must be owner of function ..`) and changes
+-- nothing.
 -- ===================================================================
 SELECT t.sig, t.md5 AS expected_md5, t.old_path AS expected_path,
        pg_catalog.md5(p.prosrc) AS found_md5, c.path AS found_path, p.prosecdef

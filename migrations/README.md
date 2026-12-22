@@ -7424,7 +7424,9 @@ the commit that closes it. No block is open.
   `every_sql_definer_off_public_validates_on_its_pinned_path`). **Measure first:**
   `docs/runbooks/447-precheck.sql` (read-only) returns one row per function 447 would refuse;
   expect none. Undo: `docs/runbooks/447-undo.sql` (each function on its own old path; md5-guarded,
-  idempotent, any order with the older undos). No binary depends on it; no deploy order.
+  idempotent). Run 447-undo before 271-undo: 271-undo unpins `trigger_validate_edge_refs`, and
+  then any definer on `pg_catalog, pg_temp` that writes an edge fails with 42883, including ones
+  447 did not move. No binary depends on it; no deploy order.
 
 ## `-- no-transaction` migrations
 
