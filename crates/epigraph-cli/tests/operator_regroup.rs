@@ -30,8 +30,12 @@
 //! comparisons that span an apply (migration 001's trigger stamps it, and no
 //! tool can put it back). `security_events` is compared on its own.
 
+mod follower_fixture;
 mod viewer_fixture;
 
+use follower_fixture::{
+    assert_every_follower_carries_its_parent, attach_to_every_parent, Follower,
+};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -3264,4 +3268,58 @@ async fn every_batch_reports_how_long_it_held_the_instance_wide_locks(pool: PgPo
     );
     assert_eq!(transactions, 2, "{}", dry.show());
     assert!(dry.stdout.contains("at --batch-size 1"), "{}", dry.show());
+}
+
+/// The followers of every row a regroup and its reversal move, some of them
+/// twice (an edge the trigger re-met and the batch then put on its exact meet).
+async fn followers_survive_regroup_and_reverse(pool: PgPool, kind: Follower) {
+    let fx = seed(&pool).await;
+    // An edge to a SOURCE-owned node: the trigger counts the node as public,
+    // so the batch corrects the edge it has just re-met.
+    let node = seed_node(&pool, "workflow", fx.src, "group").await;
+    typed_edge(&pool, fx.a, "claim", node, "workflow").await;
+    attach_to_every_parent(&pool, kind).await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a, fx.b]);
+    let mf = dir.join("m.jsonl");
+    let before = snapshot(&pool, true).await;
+    let r = regroup(
+        &pool,
+        Regroup {
+            ids: &ids,
+            src: fx.src,
+            dst: fx.dst,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(2),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_ne!(
+        snapshot(&pool, true).await["evidence"],
+        before["evidence"],
+        "nothing moved"
+    );
+    assert_every_follower_carries_its_parent(&pool, "after the regroup").await;
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_same(
+        &before,
+        &snapshot(&pool, true).await,
+        "regroup then reverse",
+    );
+    assert_every_follower_carries_its_parent(&pool, "after the reversal").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn regroup_and_its_reversal_account_for_every_evidence_vector(pool: PgPool) {
+    followers_survive_regroup_and_reverse(pool, Follower::Vector).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn regroup_and_its_reversal_account_for_every_provenance_row(pool: PgPool) {
+    followers_survive_regroup_and_reverse(pool, Follower::Provenance).await;
 }

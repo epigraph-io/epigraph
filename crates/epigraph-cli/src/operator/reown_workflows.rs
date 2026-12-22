@@ -3453,7 +3453,7 @@ pub async fn run_batch(
     // Migration 240: the recorded runs of every generation and plan claim
     // this batch may re-tenant follow it, and the census accounts for them.
     let parents: Vec<Uuid> = wf_ids.iter().chain(claim_ids.iter()).copied().collect();
-    let runs = tables::RunsFollow::before(conn, &parents).await?;
+    let mut runs = tables::RunsFollow::before(conn, &parents).await?;
 
     // Each row compare-and-swapped on the prior the plan read (the FROM state,
     // or under --catch-up the source's private state).
@@ -3479,6 +3479,7 @@ pub async fn run_batch(
     .await
     .context("UPDATE workflows")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
     caller_remeets_workflow_edges(conn, false).await?;
     let claim_payload: Vec<Value> = comps
         .iter()
@@ -3497,6 +3498,7 @@ pub async fn run_batch(
     .await
     .context("UPDATE claims")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
     // The edges this tool writes itself, compare-and-swapped on their prior.
     let payload: Vec<Value> = explicit
         .iter()
@@ -5317,7 +5319,7 @@ async fn reverse_tx(
     // Migration 240: the recorded runs of every generation and plan claim
     // this batch may re-tenant follow it, and the census accounts for them.
     let parents: Vec<Uuid> = wf_ids.iter().chain(claim_ids.iter()).copied().collect();
-    let runs = tables::RunsFollow::before(conn, &parents).await?;
+    let mut runs = tables::RunsFollow::before(conn, &parents).await?;
     let claims_prior = fetch_claims(conn, &claim_ids, false).await?;
 
     let to_vis = act.to_vis();
@@ -5351,6 +5353,7 @@ async fn reverse_tx(
     .await
     .context("restoring workflows")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
     caller_remeets_workflow_edges(conn, false).await?;
     // The one widening statement on claims (074's guard), armed around it only.
     // A private move's reversal moves claims group to group: it widens no
@@ -5373,6 +5376,7 @@ async fn reverse_tx(
     .await
     .context("restoring claims")?
     .rows_affected();
+    tables::RunsFollow::step(&mut runs, conn).await?;
     if widens {
         sqlx::query("SELECT set_config('epigraph.allow_declassify', '', true)")
             .execute(&mut *conn)
@@ -5421,6 +5425,7 @@ async fn reverse_tx(
             .await
             .map_err(BatchError::Db)?;
         restored_writes.insert(t.clone(), i64::try_from(n).unwrap_or(i64::MAX));
+        tables::RunsFollow::step(&mut runs, conn).await?;
     }
     // Recorded edges back on their recorded tuple.
     let edges_mid: BTreeMap<Uuid, Tenancy> = fetch_edges_by_id(conn, &edge_ids)

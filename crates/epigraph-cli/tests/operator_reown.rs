@@ -32,8 +32,12 @@
 //! UPDATE, which neither the re-own nor its reversal can prevent. Every other
 //! column of every row is compared byte for byte.
 
+mod follower_fixture;
 mod viewer_fixture;
 
+use follower_fixture::{
+    assert_every_follower_carries_its_parent, attach_to_every_parent, Follower,
+};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -3786,4 +3790,53 @@ async fn an_edge_from_a_writer_credited_successor_is_attributed_to_the_chain_roo
         r.show()
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A row the batch moves twice moves its followers twice
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The claims UPDATE moves every evidence row with its claim, and `keep-writer`
+/// (or a reversal) then puts some back, so a follower of such a row is
+/// re-stamped twice while it may end where it began. The batch must account for
+/// both writes, in the apply, in a dry reversal and in the real one.
+async fn followers_survive_apply_and_reverse(pool: PgPool, derived: &str, kind: Follower) {
+    let fx = seed(&pool).await;
+    attach_to_every_parent(&pool, kind).await;
+    let dir = scratch_dir();
+    let before = snapshot(&pool, true).await;
+    let r = reown(&pool, &dir, &fx, derived, "m.jsonl", true).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let moved = snapshot(&pool, true).await;
+    assert_ne!(moved["claims"], before["claims"], "the apply moved nothing");
+    assert_every_follower_carries_its_parent(&pool, "after the apply").await;
+
+    let dry = reverse(&pool, &dir.join("m.jsonl"), false).await;
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert_same(&moved, &snapshot(&pool, true).await, "dry reverse");
+
+    let rv = reverse(&pool, &dir.join("m.jsonl"), true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_same(&before, &snapshot(&pool, true).await, "apply then reverse");
+    assert_every_follower_carries_its_parent(&pool, "after the reversal").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn keep_writer_accounts_for_every_evidence_vector(pool: PgPool) {
+    followers_survive_apply_and_reverse(pool, "keep-writer", Follower::Vector).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn keep_writer_accounts_for_every_provenance_row(pool: PgPool) {
+    followers_survive_apply_and_reverse(pool, "keep-writer", Follower::Provenance).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn follow_claim_accounts_for_every_evidence_vector(pool: PgPool) {
+    followers_survive_apply_and_reverse(pool, "follow-claim", Follower::Vector).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn follow_claim_accounts_for_every_provenance_row(pool: PgPool) {
+    followers_survive_apply_and_reverse(pool, "follow-claim", Follower::Provenance).await;
 }
