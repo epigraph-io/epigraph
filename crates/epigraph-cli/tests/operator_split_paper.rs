@@ -1054,3 +1054,46 @@ async fn an_apply_waits_for_a_claim_being_narrowed(pool: PgPool) {
     assert_eq!(run.code, 1, "{}", run.show());
     assert_eq!(asserted_rows(&pool, merged).await, 1, "nothing moved");
 }
+
+/// A narrowing the apply waited for, and which leaves every row's readers as
+/// confirmed, is in the manifest's "before" of the edges: they were the
+/// group's when they moved.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_manifest_records_the_edges_as_the_locks_left_them(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "split-paper-stale").await;
+    let merged = paper(&pool, "unknown").await;
+    let t = fixture::seed_public_claim(&pool, agent, "split thesis, stale").await;
+    let x = fixture::seed_group_claim(&pool, agent, group, "split atom, stale").await;
+    decomposes(&pool, t, x).await;
+    for claim in [t, x] {
+        ingest_edges(&pool, merged, claim, agent).await;
+    }
+    let works = scratch("works.tsv");
+    std::fs::write(&works, format!("{t}\tmixed\n")).unwrap();
+    let manifest = scratch("split.jsonl");
+    let merged_arg = merged.to_string();
+    let mut args = vec!["split-paper", "--paper", &merged_arg, "--works", p(&works)];
+    args.extend(["--work-visibility", "narrowest"]);
+    let digest = confirmed(&run_op(&pool, &args).await);
+    args.extend([
+        "--apply",
+        "--confirm-count",
+        "4",
+        "--confirm-tenancy",
+        &digest,
+    ]);
+    args.extend(["--manifest-out", p(&manifest), "--reason", "test"]);
+    let (run, waited) = run_while_narrowing(&pool, &args, NARROW_CLAIM, t, group).await;
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert!(waited, "{}", run.show());
+    let recorded: Vec<serde_json::Value> = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|l: &serde_json::Value| l.get("edge_id").is_some())
+        .collect();
+    assert_eq!(recorded.len(), 4);
+    for line in recorded {
+        assert_eq!(line["tenancy"]["visibility"], "group", "{line}");
+    }
+}

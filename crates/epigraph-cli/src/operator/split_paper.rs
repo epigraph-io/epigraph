@@ -429,21 +429,9 @@ pub struct Shape {
     pub claim_tenancy: HashMap<Uuid, Tenancy>,
 }
 
-/// Read the merged row's decomposition. With `lock`, the merged row and its
-/// asserted claims are locked `FOR SHARE`, so their tenancy cannot change
-/// before the transaction ends.
-async fn read_shape(conn: &mut PgConnection, paper: Uuid, lock: bool) -> anyhow::Result<Shape> {
-    let share = if lock { " FOR SHARE" } else { "" };
-    let source: Option<(String, String, Uuid)> = sqlx::query_as(&format!(
-        "SELECT doi, visibility::text, owner_group_id FROM public.papers WHERE id = $1{share}"
-    ))
-    .bind(paper)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((doi, visibility, owner_group_id)) = source else {
-        bail!("no papers row {paper}");
-    };
-    let edges: Vec<PaperEdge> = sqlx::query(
+/// The merged row's in-force `asserts` / `ingested_claim` edges, in id order.
+async fn read_edges(conn: &mut PgConnection, paper: Uuid) -> anyhow::Result<Vec<PaperEdge>> {
+    Ok(sqlx::query(
         "SELECT e.id, e.target_id, e.relationship::text, e.visibility::text, \
                 e.owner_group_id, e.co_owner_group_id FROM public.edges e \
           WHERE e.source_type = 'paper' AND e.source_id = $1 AND e.target_type = 'claim' \
@@ -466,7 +454,24 @@ async fn read_shape(conn: &mut PgConnection, paper: Uuid, lock: bool) -> anyhow:
             co_owner_group_id: r.get(5),
         },
     })
-    .collect();
+    .collect())
+}
+
+/// Read the merged row's decomposition. With `lock`, the merged row and its
+/// asserted claims are locked `FOR SHARE`, so their tenancy cannot change
+/// before the transaction ends.
+async fn read_shape(conn: &mut PgConnection, paper: Uuid, lock: bool) -> anyhow::Result<Shape> {
+    let share = if lock { " FOR SHARE" } else { "" };
+    let source: Option<(String, String, Uuid)> = sqlx::query_as(&format!(
+        "SELECT doi, visibility::text, owner_group_id FROM public.papers WHERE id = $1{share}"
+    ))
+    .bind(paper)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((doi, visibility, owner_group_id)) = source else {
+        bail!("no papers row {paper}");
+    };
+    let mut edges = read_edges(conn, paper).await?;
     let asserted: Vec<Uuid> = edges
         .iter()
         .filter(|e| e.relationship == "asserts")
@@ -474,6 +479,27 @@ async fn read_shape(conn: &mut PgConnection, paper: Uuid, lock: bool) -> anyhow:
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    if lock {
+        // The claims are found through the edges, so an act on a claim may
+        // have changed its edges while this waited for the claim: read them
+        // again for the tenancy the manifest records. Different EDGES are
+        // another plan than the one these locks cover.
+        sqlx::query("SELECT 1 FROM public.claims WHERE id = ANY($1) ORDER BY id FOR SHARE")
+            .bind(&asserted)
+            .execute(&mut *conn)
+            .await?;
+        let which = |edges: &[PaperEdge]| -> Vec<(Uuid, Uuid, String)> {
+            edges
+                .iter()
+                .map(|e| (e.id, e.claim, e.relationship.clone()))
+                .collect()
+        };
+        let now = read_edges(conn, paper).await?;
+        if which(&now) != which(&edges) {
+            bail!("the merged row's edges changed while the run waited; re-run the dry run");
+        }
+        edges = now;
+    }
     let decomposes: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT e.source_id, e.target_id FROM public.edges e \
           WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
@@ -532,25 +558,24 @@ async fn read_shape(conn: &mut PgConnection, paper: Uuid, lock: bool) -> anyhow:
             (id, label)
         })
         .collect();
-    let claim_tenancy: HashMap<Uuid, Tenancy> =
-        sqlx::query_as::<_, (Uuid, String, Uuid)>(&format!(
-            "SELECT c.id, c.visibility::text, c.owner_group_id FROM public.claims c \
-              WHERE c.id = ANY($1) ORDER BY c.id{share}"
-        ))
-        .bind(&asserted)
-        .fetch_all(&mut *conn)
-        .await?
-        .into_iter()
-        .map(|(id, visibility, owner_group_id)| {
-            (
-                id,
-                Tenancy {
-                    visibility,
-                    owner_group_id,
-                },
-            )
-        })
-        .collect();
+    let claim_tenancy: HashMap<Uuid, Tenancy> = sqlx::query_as::<_, (Uuid, String, Uuid)>(
+        "SELECT c.id, c.visibility::text, c.owner_group_id FROM public.claims c \
+              WHERE c.id = ANY($1)",
+    )
+    .bind(&asserted)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(id, visibility, owner_group_id)| {
+        (
+            id,
+            Tenancy {
+                visibility,
+                owner_group_id,
+            },
+        )
+    })
+    .collect();
     let authorships: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.edges e \
           WHERE e.target_type = 'paper' AND e.target_id = $1 AND e.relationship = 'authored' \
@@ -1074,6 +1099,10 @@ async fn apply(
     out: &mut impl Write,
 ) -> anyhow::Result<Report> {
     let mut tx = conn.begin().await?;
+    // Each read after the locks must see what the locks waited for.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(&o.lock_timeout)
         .execute(&mut *tx)
