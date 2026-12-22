@@ -19,7 +19,7 @@ use epigraph_crypto::ContentHasher;
 use epigraph_db::{
     ClaimRepository, EdgeRepository, EvidenceRepository, PaperRepository, ReasoningTraceRepository,
 };
-use epigraph_ingest::common::licence::passage_retention_permitted;
+use epigraph_ingest::common::licence::{passage_retention_permitted, withheld_passage_body};
 use epigraph_ingest::common::plan::{IngestPlan, PlannedClaim};
 use epigraph_ingest::document::builder::{
     adopt_recorded_ids, build_ingest_plan, build_ingest_plan_scoped,
@@ -296,19 +296,13 @@ pub fn literature_evidence_body(
         .supporting_locator
         .clone()
         .unwrap_or_else(|| format!("level_{}", planned.level));
-    let mut body = format!(
-        "Source: {paper_title} (DOI: {doi}). Locator: {locator}. Passage BLAKE3: {passage_hash}."
-    );
     match licence {
-        Some(licence) if passage_retention_permitted(Some(licence)) => {
-            body.push_str(&format!(" Licence: {licence}. Passage: '{passage}'"));
-        }
-        Some(licence) => {
-            body.push_str(&format!(" Passage not retained (licence: {licence})."));
-        }
-        None => body.push_str(" Passage not retained (licence unknown)."),
+        Some(licence) if passage_retention_permitted(Some(licence)) => format!(
+            "Source: {paper_title} (DOI: {doi}). Locator: {locator}. Passage BLAKE3: \
+             {passage_hash}. Licence: {licence}. Passage: '{passage}'"
+        ),
+        _ => withheld_passage_body(paper_title, doi, &locator, &passage_hash, licence),
     }
-    body
 }
 
 /// Resolve an ingest's visibility for its author: whose the claims are, and
