@@ -282,7 +282,8 @@ blocks the Notion ingest half from being driven over HTTP.
 own core (an `epigraph-mcp` function returning the tool's response type) on the
 caller's viewer-stamped read, under the tool's `scope_map` scope; see
 `crates/epigraph-api/src/routes/mcp_twins.rs` and its parity test
-`crates/epigraph-api/tests/mcp_twin_read_routes.rs`.
+`crates/epigraph-api/tests/mcp_twin_read_routes.rs`. The write twins are in
+`routes/mcp_write_twins.rs`, tested by `mcp_twin_write_routes.rs`.
 
 | MCP tool | Status |
 |---|---|
@@ -295,9 +296,11 @@ caller's viewer-stamped read, under the tool's `scope_map` scope; see
 | `recall` | Routed: `POST /api/v1/recall` (backlog 371a91aa), on the core the tool calls (`epigraph_service::recall`, backlog 6c79d2df): the tool's parameters in, the tool's envelope out. It is the agent-parity surface and is NOT `/search/semantic` (section 8.3). As with `structure_source`, a token carrying an elevation claim is refused 403 by the elevated-access layer; recall reads, so the route is not on the write allowlist. The query embedding is the API's embedding service; with none (or on its failure) the route runs the lexical leg only, as the tool does without its embedder |
 | `recall_with_context` | Routed: `POST /api/v1/recall/context` (backlog e4437f4d), on the core the tool calls (`epigraph_service::recall_context`): the tool's parameters in, the tool's response out, under `claims:read`. Non-GET, so an elevated token is refused 403 as for `recall`. The query embedding is the API's embedding service (1536 dimensions); the tool has no lexical leg, so with no such service, or on its failure, the route answers the tool's "could not embed the query" 500 rather than ranking by a mock vector. `claim_context` shares the core but is not routed |
 | `get_recall_events` | Routed: `GET /api/v1/recall-events`, the caller's own rows only, no agent parameter (section 10) |
-| `memorize`, `update_with_evidence`, `consolidate_claims`, `ingest_document_inline`, `ingest_document_spine`, `resolve_backlog_item` | Open. These WRITE: the MCP tools sign with the MCP server's `AgentSigner` and resolve the author through `write_identity`, while `AppState` holds only the edge signer. Which key signs a claim authored over HTTP is a decision to take before they are routed |
-| `ingest_document` | Proposed: do not expose. It reads `file_path` from the serving process's own filesystem (under its working directory); over HTTP that is a read of the server's disk. `ingest_document_inline` is the HTTP-shaped form |
-| `sweep_semantic_duplicates` | Proposed: do not expose. It runs on a privileged maintenance session as the server's own agent, with no viewer; the request servers serve no maintenance surface |
+| `ingest_document_inline` | Routed (2026-12-22): `POST /api/v1/ingest/document`, `claims:write`. The caller is the author and the API's own key signs. A 200 with the tool's report, or a 202 with its `queued` body for `wait: false`; a 503 with nothing written when the API has no signing key |
+| `ingest_document_spine` | Routed (2026-12-22): `POST /api/v1/ingest/document/spine`, on the same terms; always waited for |
+| `memorize`, `update_with_evidence`, `consolidate_claims`, `resolve_backlog_item` | Open. The signing question is decided: the API signs with its own key and the caller is the author, as the ingest twins do (`epigraph-api`'s `mcp_write_host`). What is left is moving each tool's body from `epigraph-mcp` to `epigraph-service`, so that the route shares it |
+| `ingest_document` | Decided (2026-12-22): no route. It reads `file_path` from the serving process's own filesystem (under its working directory); over HTTP that is a read of the server's disk. `ingest_document_inline` is the HTTP-shaped form |
+| `sweep_semantic_duplicates` | Decided (2026-12-22): no route. It runs on a privileged maintenance session as the server's own agent, with no viewer; the request servers serve no maintenance surface |
 | `update_partition` | Obsolete: the tool was deleted (PR-14); nothing to route |
 
 ### 8.3 The drift is already real — `recall` vs `/search/semantic`
