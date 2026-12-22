@@ -27,6 +27,7 @@
 //!   `{WRITABLE}` predicate) are proven on both. `ROL01` exempts a bypassing
 //!   login by design, so it is measured on the application role only.
 
+mod common;
 mod viewer_fixture;
 
 use axum::extract::{Path, State};
@@ -804,4 +805,85 @@ async fn an_operated_agent_shares_into_its_humans_team_only_while_its_role_is_he
         .expect("the role is held now");
     let copy = copy_row(&pool, shared.shared_claim_id).await;
     assert_eq!((copy.0, copy.1), (gap.agent, t));
+}
+
+/// One JSON request through the whole router (bearer middleware included), as
+/// `agent`.
+async fn send(state: &AppState, method: &str, uri: &str, agent: Uuid, body: Value) -> (u16, Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("request");
+    let resp = epigraph_api::routes::create_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("response");
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::from(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, json)
+}
+
+/// The server attests the copy with the API's key, over HTTP on the
+/// application role: `GET /claims/:id/verify` reports it signed and valid, the
+/// signer is the API's agent and the author stays the sharer. With no key
+/// configured the same share stores an unsigned copy.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_shared_copy_is_attested_by_the_api_key_and_verifies(pool: PgPool) {
+    use epigraph_api::edge_signer::{resolve_signer_agent, ApiEdgeSigner};
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let original = workflow(&pool, author, author_group).await;
+    let (sharer, _) = fixture::seed_agent_with_group(&pool, "own16-sharer").await;
+    let signer = epigraph_crypto::AgentSigner::generate();
+    let api = resolve_signer_agent(&pool, &signer)
+        .await
+        .expect("the API's signer agent");
+    assert_ne!(api, sharer, "PREMISE: the signer is not the author");
+    let unsigned = app_state(&pool).await;
+    let signed = unsigned
+        .clone()
+        .with_edge_signer(Some(std::sync::Arc::new(ApiEdgeSigner::new(signer, api))));
+
+    for (kind, state, signer_id) in [("key", &signed, Some(api)), ("no key", &unsigned, None)] {
+        let t = team(&pool, &format!("own16 {kind}"), &[(sharer, "writer")]).await;
+        let (status, shared) = send(
+            state,
+            "POST",
+            "/api/v1/skills/share",
+            sharer,
+            serde_json::json!({"workflow_id": original, "group_id": t}),
+        )
+        .await;
+        assert_eq!(status, 201, "{kind}: {shared}");
+        let copy: Uuid = shared["shared_claim_id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("{kind}: a claim id: {shared}"));
+        let stored: (Uuid, Uuid, Option<Uuid>) =
+            sqlx::query_as("SELECT agent_id, owner_group_id, signer_id FROM claims WHERE id = $1")
+                .bind(copy)
+                .fetch_one(&pool)
+                .await
+                .expect("the copy");
+        assert_eq!(stored, (sharer, t, signer_id), "{kind}");
+
+        let uri = format!("/api/v1/claims/{copy}/verify");
+        let (status, report) = send(state, "GET", &uri, sharer, Value::Null).await;
+        assert_eq!(status, 200, "{kind}: {report}");
+        let is_signed = signer_id.is_some();
+        assert_eq!(report["signed"], is_signed, "{kind}: {report}");
+        assert_eq!(report["signature_valid"], is_signed, "{kind}: {report}");
+        assert_eq!(report["hash_matches"], true, "{kind}: {report}");
+        assert_eq!(
+            report["key_bound"], false,
+            "{kind}: the server's key is not the author's: {report}"
+        );
+    }
 }

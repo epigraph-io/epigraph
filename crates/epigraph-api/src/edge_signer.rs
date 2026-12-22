@@ -159,6 +159,30 @@ impl ApiEdgeSigner {
     }
 }
 
+/// Attest `claim` with the API's key before a writer INSERTs it (backlog
+/// 953d5707), and return the `signer_id` its `ClaimRepository::*_signed*`
+/// create takes. With no key the claim is left as it is and stored unsigned.
+///
+/// The claim carries the SIGNER's public key, because the repo's store gate
+/// verifies the signature under it; `claims` has no public-key column, and
+/// `claims.agent_id` stays the author. The signature says "this server
+/// recorded this row", not "the author signed this content". Call it last,
+/// after the content is final: the digest is taken here.
+pub fn attest_claim(
+    key: Option<EdgeSigningKey<'_>>,
+    claim: &mut epigraph_core::Claim,
+) -> Option<Uuid> {
+    let key = key?;
+    let digest = epigraph_crypto::ContentHasher::hash(claim.content.as_bytes());
+    claim.public_key = key.signer.public_key();
+    claim.content_hash = digest;
+    claim.signature = Some(
+        key.signer
+            .sign_entity(epigraph_crypto::SignedEntity::Claim, &digest),
+    );
+    Some(key.signer_id)
+}
+
 /// Parse a key file's text: 64 hex characters, surrounding whitespace ignored.
 /// The error names the problem, never the content.
 ///

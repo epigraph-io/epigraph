@@ -582,9 +582,12 @@ pub async fn list_skills(
 /// which row security refuses on the application role (a 500).
 ///
 /// The copy has the original's exact content, so it is inserted with
-/// `create_strict`: the deduplicating create answers with the original itself.
-/// In its place, a team that already owns a current claim with this content is
-/// answered 409, serialized per (content, team).
+/// `create_strict_signed`: the deduplicating create answers with the original
+/// itself. In its place, a team that already owns a current claim with this
+/// content is answered 409, serialized per (content, team).
+///
+/// With the API's signing key configured the copy is attested by the server,
+/// as `POST /api/v1/claims` attests its row; without one it is unsigned.
 ///
 /// # Errors
 ///
@@ -688,11 +691,14 @@ pub async fn share_skill(
         original.truth_value,
     );
     shared_claim.content_hash = content_hash;
+    // The server attests the copy it inserts (backlog 953d5707).
+    let signer_id = crate::edge_signer::attest_claim(state.edge_signing_key(), &mut shared_claim);
     let shared_id = shared_claim.id.as_uuid();
-    epigraph_db::ClaimRepository::create_strict(
+    epigraph_db::ClaimRepository::create_strict_signed(
         &mut tx,
         &shared_claim,
         epigraph_core::TenancyDecl::public(team),
+        signer_id,
     )
     .await
     .map_err(|e| {

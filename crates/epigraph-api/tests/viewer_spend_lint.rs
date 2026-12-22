@@ -654,7 +654,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "share_skill",
         &[
             "AgentRepository::get_by_id",
-            "ClaimRepository::create_strict",
+            "ClaimRepository::create_strict_signed",
             "ClaimRepository::lock_content_hash_agent",
             "ClaimRepository::resolve_visibility_choice",
             "ClaimRepository::tenancy_on_session_conn",
