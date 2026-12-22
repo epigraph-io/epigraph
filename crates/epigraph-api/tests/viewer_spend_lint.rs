@@ -648,7 +648,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // shared copy this request just created. It cannot take the caller's
     // viewer: the copy is authored by the system agent and owned by that
     // agent's group, which the sharer does not write, so it is stored where
-    // `ClaimRepository::create` above wrote the row (the raw pool), through
+    // `ClaimRepository::create_signed_conn` above wrote the row (a connection
+    // of the raw pool, `db_pool.acquire`), through
     // `ClaimRepository::store_embedding` and its "not sealed" predicate.
     (
         "conventions.rs",
@@ -656,9 +657,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "AgentRepository::create",
             "AgentRepository::get_by_public_key",
-            "ClaimRepository::create",
+            "ClaimRepository::create_signed_conn",
             "ClaimRepository::default_decl_for_author_pool",
             "EdgeRepository::create_signed_conn",
+            "db_pool.acquire",
             "embed_created_claim",
             "sqlx::query(UPDATE).execute",
         ],

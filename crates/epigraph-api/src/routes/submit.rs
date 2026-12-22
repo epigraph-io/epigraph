@@ -1371,18 +1371,21 @@ async fn persist_packet(
     let content_hash = ContentHasher::hash(packet.claim.content.as_bytes());
     let now = chrono::Utc::now();
 
-    let claim = Claim::with_id(
+    let mut claim = Claim::with_id(
         claim_id,
         packet.claim.content.clone(),
         agent_id,
-        [0u8; 32],    // placeholder public key (verification done in middleware)
+        [0u8; 32],    // placeholder; `attest_claim` sets the signer's
         content_hash, // ignored by create_strict, which recomputes the hash
         None,         // trace_id = None: link after the trace exists (FK)
-        None,         // signature verified in middleware
+        None,         // the packet's own signature is not a claim signature
         truth,
         now,
         now,
     );
+    // The server attests the row it inserts (backlog 953d5707). A duplicate
+    // submit returns the existing row and signs nothing onto it.
+    let signer_id = crate::edge_signer::attest_claim(state.edge_signing_key(), &mut claim);
 
     // Tenancy declaration (PR-16), resolved from the packet's author inside
     // the same transaction as the insert. `SubmitPacket` carries no visibility
@@ -1393,19 +1396,20 @@ async fn persist_packet(
     // `default_decl_for_author` first: its refusals are unchanged.
     let decl = resolved.decl;
 
-    let (persisted, was_created) =
-        epigraph_db::ClaimRepository::create_or_get(&mut tx, viewer, &claim, decl)
-            .await
-            .map_err(|e| {
-                // The claims trigger's refusals (OPL01 / OPL02) are denials of
-                // the writer's authority, not server faults.
-                if e.is_write_authority_refusal() {
-                    return author_tenancy_error(e);
-                }
-                ApiError::DatabaseError {
-                    message: format!("submit/packet: Failed to insert claim: {}", e),
-                }
-            })?;
+    let (persisted, was_created) = epigraph_db::ClaimRepository::create_or_get_signed(
+        &mut tx, viewer, &claim, decl, signer_id,
+    )
+    .await
+    .map_err(|e| {
+        // The claims trigger's refusals (OPL01 / OPL02) are denials of
+        // the writer's authority, not server faults.
+        if e.is_write_authority_refusal() {
+            return author_tenancy_error(e);
+        }
+        ApiError::DatabaseError {
+            message: format!("submit/packet: Failed to insert claim: {}", e),
+        }
+    })?;
     let canonical_id = persisted.id;
     // All dependent rows hang off the canonical claim id, not the
     // pre-generated one (which differs on a duplicate submit).

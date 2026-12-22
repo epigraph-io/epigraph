@@ -8,11 +8,14 @@
 //! viewer-stamped `begin_claim_write` transaction and `promote_hypothesis`
 //! its own on `write_as`, and row security decides each write there.
 
+use epigraph_crypto::SignedEntity;
 use sqlx::PgConnection;
 use tracing::instrument;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::claim::v1_claim_signature_to_store;
+use crate::repos::EdgeSigningKey;
 use crate::visibility::Viewer;
 use epigraph_core::TenancyDecl;
 
@@ -38,6 +41,10 @@ impl HypothesisRepository {
     /// Insert the claim of a new, active hypothesis (truth value 0.5, label
     /// `hypothesis`) with the tenancy `decl` names, and return its id.
     ///
+    /// With `key` the row is attested (backlog 953d5707): a v1 claim signature
+    /// over `blake3(statement)` and the key's agent as `signer_id`, which is
+    /// not the author. `None` stores it unsigned.
+    ///
     /// Always a new row: unlike `ClaimRepository::create_or_get`, an equal
     /// statement is not deduplicated, because two hypotheses with one wording
     /// each carry their own prior, experiments and promotion.
@@ -45,17 +52,28 @@ impl HypothesisRepository {
     /// # Errors
     /// Returns `DbError` if the insert fails, a write-authority refusal
     /// included.
-    #[instrument(skip(conn, new, decl))]
+    #[instrument(skip(conn, new, decl, key))]
     pub async fn insert_claim_conn(
         conn: &mut PgConnection,
         new: &NewHypothesis<'_>,
         decl: TenancyDecl,
+        key: Option<EdgeSigningKey<'_>>,
     ) -> Result<Uuid, DbError> {
         let digest = epigraph_crypto::ContentHasher::hash(new.statement.as_bytes());
+        // Through the store gate every claim INSERT applies (ruling R-34).
+        let (signature, signer_id) = match key {
+            Some(k) => v1_claim_signature_to_store(
+                &k.signer.public_key(),
+                &digest,
+                Some(k.signer.sign_entity(SignedEntity::Claim, &digest)),
+                Some(k.signer_id),
+            ),
+            None => (None, None),
+        };
         let (id,): (Uuid,) = sqlx::query_as(
             r#"
-            INSERT INTO claims (content, content_hash, agent_id, truth_value, labels, properties, embedding, visibility, owner_group_id)
-            VALUES ($1, $2, $3, 0.5, ARRAY['hypothesis'], $4, $5::vector, $6, $7)
+            INSERT INTO claims (content, content_hash, agent_id, truth_value, labels, properties, embedding, visibility, owner_group_id, signature, signer_id)
+            VALUES ($1, $2, $3, 0.5, ARRAY['hypothesis'], $4, $5::vector, $6, $7, $8, $9)
             RETURNING id
             "#,
         )
@@ -70,6 +88,8 @@ impl HypothesisRepository {
         .bind(new.embedding)
         .bind(decl.visibility_bind())
         .bind(decl.owner_group_bind())
+        .bind(signature)
+        .bind(signer_id)
         .fetch_one(&mut *conn)
         .await?;
         Ok(id)

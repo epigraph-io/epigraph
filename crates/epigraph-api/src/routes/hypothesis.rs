@@ -158,6 +158,7 @@ pub async fn create_hypothesis(
             embedding: stored_embedding.as_deref(),
         },
         decl,
+        state.edge_signing_key(),
     )
     .await
     .map_err(|e| {

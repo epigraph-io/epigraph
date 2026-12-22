@@ -2026,7 +2026,7 @@ pub struct PatchClaimDiff {
 /// [`ClaimRepository::create_with_id_if_absent_signed_conn`]). The caller
 /// vouches that `signer_id` is the agent whose registered key is
 /// `public_key`; `verify_claim` re-checks that pairing on every read.
-fn v1_claim_signature_to_store(
+pub(super) fn v1_claim_signature_to_store(
     public_key: &[u8; 32],
     digest: &[u8; 32],
     signature: Option<[u8; 64]>,
