@@ -18,7 +18,11 @@ from __future__ import annotations
 import sys, json, math, itertools, subprocess, time, random, os
 # The directory holding triple_extractor.py and llm_extractor.py, which are not in
 # this repository.
-sys.path.insert(0, os.environ["TRIPLE_EXTRACTOR_LIB"])
+_LIB = os.environ.get("TRIPLE_EXTRACTOR_LIB")
+if not _LIB:
+    sys.exit("discriminate.py: set TRIPLE_EXTRACTOR_LIB to the directory holding "
+             "triple_extractor.py and llm_extractor.py (they are not in this repository)")
+sys.path.insert(0, _LIB)
 import psycopg2, psycopg2.extras
 from triple_extractor import ClaimText
 from llm_extractor import LLMExtractor

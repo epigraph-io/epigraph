@@ -18,43 +18,48 @@ llm_extractor.py, which are not in this repository):
   python3 spike_triple_premise.py                        # full twin (111 claims)
 """
 from __future__ import annotations
-import sys, json, math, argparse, itertools, os, re
-# The directory holding triple_extractor.py and llm_extractor.py, which are not in
-# this repository.
-sys.path.insert(0, os.environ["TRIPLE_EXTRACTOR_LIB"])
-import psycopg2, psycopg2.extras
-from triple_extractor import ClaimText, validate_result
-from llm_extractor import LLMExtractor
-import time
+import sys, json, math, argparse, itertools, os, re, subprocess, random, time
 
 
-import subprocess, random
+def load_extractor():
+    """`(ClaimText, RobustLLMExtractor)` from the directory TRIPLE_EXTRACTOR_LIB
+    names. Called after the arguments are parsed, so `--help` needs neither the
+    variable nor the two modules, which are not in this repository."""
+    lib = os.environ.get("TRIPLE_EXTRACTOR_LIB")
+    if not lib:
+        sys.exit("spike_triple_premise.py: set TRIPLE_EXTRACTOR_LIB to the directory holding "
+                 "triple_extractor.py and llm_extractor.py (they are not in this repository)")
+    sys.path.insert(0, lib)
+    from triple_extractor import ClaimText
+    from llm_extractor import LLMExtractor
 
+    class RobustLLMExtractor(LLMExtractor):
+        """Retries a batch that comes back fully empty (the failure signature when a
+        concurrent `claude -p` collides / rate-limits). Also raises the per-call timeout
+        from the parent's hardcoded 120s to 300s (this box runs concurrent EpiClaw
+        `claude -p` automation, so OAuth calls queue and are slow under contention)."""
 
-class RobustLLMExtractor(LLMExtractor):
-    """Retries a batch that comes back fully empty (the failure signature when a
-    concurrent `claude -p` collides / rate-limits). Also raises the per-call timeout
-    from the parent's hardcoded 120s to 300s (this box runs concurrent EpiClaw
-    `claude -p` automation, so OAuth calls queue and are slow under contention)."""
+        def _extract_batch(self, claims):
+            orig_run = subprocess.run
 
-    def _extract_batch(self, claims):
-        orig_run = subprocess.run
+            def patched_run(*a, **k):
+                k["timeout"] = 300  # generous under concurrent claude load
+                return orig_run(*a, **k)
 
-        def patched_run(*a, **k):
-            k["timeout"] = 300  # generous under concurrent claude load
-            return orig_run(*a, **k)
+            subprocess.run = patched_run
+            try:
+                last = None
+                for attempt in range(4):
+                    last = super()._extract_batch(claims)
+                    if any(r.entities for r in last):
+                        return last
+                    time.sleep(3 * (attempt + 1) + random.random() * 2)  # backoff + jitter
+                return last
+            finally:
+                subprocess.run = orig_run
 
-        subprocess.run = patched_run
-        try:
-            last = None
-            for attempt in range(4):
-                last = super()._extract_batch(claims)
-                if any(r.entities for r in last):
-                    return last
-                time.sleep(3 * (attempt + 1) + random.random() * 2)  # backoff + jitter
-            return last
-        finally:
-            subprocess.run = orig_run
+    return ClaimText, RobustLLMExtractor
+
 
 SOURCES = {
     "natcomm": "journal/NatComm_2025_Mechanical_Frustration_DNA_Origami",
@@ -97,8 +102,12 @@ def canon_norm(name, type_top):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit-per-source", type=int, default=0)
-    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "spike_results.json"))
+    ap.add_argument("--out", default="spike_results.local.json",
+                    help="output file (default: %(default)s in the current directory; the "
+                         "committed spike_results.json is the data PHASE0_FINDINGS.md cites)")
     args = ap.parse_args()
+    ClaimText, RobustLLMExtractor = load_extractor()
+    import psycopg2, psycopg2.extras
 
     conn = psycopg2.connect(DB)
     cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
