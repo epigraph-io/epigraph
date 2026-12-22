@@ -747,8 +747,10 @@ BEGIN
     END IF;
     -- The replacement's tenancy is the one a fresh agent -> claim INSERT
     -- derives (413's meet for a structural edge; the declaration when the
-    -- moved row carried one and both endpoints are public), and it records no
-    -- declaration the moved row did not carry. This restates the trigger's
+    -- moved row carried one; since 450 it is recorded on a private endpoint
+    -- too, where the tuple is the meet with a declared group it does not name
+    -- added as the co-owner), and it records no declaration the moved row did
+    -- not carry. This restates the trigger's
     -- rule for this one edge shape: if the trigger's rule ever changes, the
     -- check raises and the batch rolls back (fail closed).
     SELECT count(*) INTO v_bad
@@ -762,9 +764,21 @@ BEGIN
                  (k.edge_row ->> 'declared_co_owner_group_id')::uuid AS dco
       ) d
       CROSS JOIN LATERAL (
+          SELECT CASE WHEN sn.v = 'public' THEN tn.g ELSE sn.g END AS g,
+                 CASE WHEN sn.v <> 'public' AND tn.v <> 'public' AND sn.g <> tn.g
+                      THEN tn.g END AS co
+      ) m
+      CROSS JOIN LATERAL (
           SELECT CASE
                      WHEN d.dg IS NOT NULL AND sn.v = 'public' AND tn.v = 'public'
                           THEN ROW('group', d.dg, d.dco, d.dg, d.dco)
+                     -- 450. The agent end is public or the agent's own scope;
+                     -- a declaration with no room beside the meet refused the
+                     -- INSERT (TEN07) before this check.
+                     WHEN d.dg IS NOT NULL
+                          THEN ROW('group', m.g,
+                                   COALESCE(m.co, NULLIF(d.dg, m.g), NULLIF(d.dco, m.g)),
+                                   d.dg, d.dco)
                      WHEN sn.v = 'public' AND tn.v = 'public'
                           THEN ROW('public', '00000000-0000-0000-0000-000000000000'::uuid,
                                    NULL::uuid, NULL::uuid, NULL::uuid)

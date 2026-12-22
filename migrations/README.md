@@ -7408,10 +7408,21 @@ the commit that closes it. No block is open.
   `list_events`) returns an event only to a viewer who may read every edge its payload names, as it
   already did for claims, and hides an `edge.*` event whose edge no longer exists from everyone but
   a maintenance reader; the webhook fan-out asks `EdgeRepository::hidden_edge_ids`.
-  Pinned by
+  **The declaration.** 260 recorded an edge's declared private tuple only between two public
+  endpoints; declared on a private endpoint it had no record, and widening the endpoint made the
+  edge public. NEW trigger `edges_declaration_capture` (BEFORE INSERT, ahead of `edges_tenancy`)
+  takes the tuple the INSERT bound; `epigraph_edges_record_declaration()` (260's, re-stated under an
+  md5 guard) keeps it and adds a declared group the endpoints' meet does not name as the CO-OWNER
+  (the endpoints' group stays the owner, so 077's write rule admits no one new), or refuses a
+  declaration that needs a third owner (`TEN07`, 23514). NEW `edges_tenancy_declared_guard` refuses
+  an UPDATE that would make a declared edge readable beyond its declaration (`TEN08`, 42501). An
+  edge nobody declared follows its endpoints as before. **No backfill:** an older row does not say
+  whether its tuple was declared. Pinned by `epigraph-db/tests/edge_declaration_recorded_450.rs`;
+  the event half by
   `epigraph-db/tests/event_edge_visibility_450.rs`, `epigraph-api/tests/edge_event_privacy.rs` and
   `epigraph-mcp/tests/list_events_cursor.rs`. **Deploy order:** migrate BEFORE the binary, whose
-  event reads fail (42883) without the function. **Applied to throwaway databases only, NOT to any deployed database.**
+  event reads fail (42883) without the function. Undo: `docs/runbooks/450-undo.sql`, after the
+  binary is rolled back. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

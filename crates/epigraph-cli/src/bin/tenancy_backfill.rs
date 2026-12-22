@@ -3298,6 +3298,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // private edge in a field other than an `edge.*` event's own `edge_id` is
     // delivered: fail OPEN (quiet), which only this entry reports.
     ("epigraph_edge_tenancy_by_ids", 450),
+    // 450, the declared-edge guard. It calls `epigraph_edge_declared_meet`,
+    // revoked from PUBLIC: under a non-member owner every UPDATE that changes
+    // a declared edge's tenancy is refused 42501 (loud, fail CLOSED).
+    ("epigraph_edges_declared_guard", 450),
 ];
 
 /// Registered definers that a LATER migration re-owns from
