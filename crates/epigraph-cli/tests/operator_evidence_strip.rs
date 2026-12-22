@@ -13,7 +13,7 @@ use epigraph_crypto::{AgentSigner, SignatureVerifier, SignedEntity};
 use serde_json::json;
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use uuid::Uuid;
 use viewer_fixture as fixture;
 
@@ -822,4 +822,170 @@ async fn a_bare_body_is_stripped_only_from_a_signer_the_operator_names(pool: PgP
     )
     .await;
     assert_eq!(verify.code, 4, "{}", verify.show());
+}
+
+/// Start an applied run, wait until it is blocked by `holder`'s session, run
+/// `meanwhile`, let go, and return the run.
+async fn run_op_blocked_by(
+    pool: &PgPool,
+    args: &[&str],
+    mut holder: sqlx::Transaction<'_, sqlx::Postgres>,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> Run {
+    let url = fixture::database_url_for(pool).await;
+    let mut child = Command::new(BIN)
+        .args(args)
+        .env("RUST_LOG", "warn")
+        .env_remove("DATABASE_URL")
+        .env_remove("MAINTENANCE_DATABASE_URL")
+        .env(DSN_ENV, &url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn epigraph-operator");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let mut blocked = false;
+    for _ in 0..600 {
+        blocked = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE $1 = ANY (pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    meanwhile.await;
+    holder.commit().await.unwrap();
+    let out = child.wait_with_output().unwrap();
+    let run = Run {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    assert!(blocked, "the run never waited: {}", run.show());
+    run
+}
+
+async fn licence(db: impl sqlx::PgExecutor<'_>, doi: &str, licence: &str) {
+    sqlx::query("UPDATE papers SET licence = $2 WHERE doi = $1")
+        .bind(doi)
+        .bind(licence)
+        .execute(db)
+        .await
+        .expect("set the licence");
+}
+
+/// Two marker rows, the first (in id order) of CLOSED and the second of OPEN,
+/// and the arguments of an applied run of `count` rows, one row to a batch.
+async fn two_rows(pool: &PgPool, dir: &Path, seed: u8) -> (Uuid, Uuid, Vec<String>) {
+    let (server, _, key_file) = signer(pool, dir, seed).await;
+    let (cli, cli_key, _) = signer(pool, dir, seed + 1).await;
+    let (agent, _) = fixture::seed_agent_with_group(pool, "strip-race").await;
+    let claim = fixture::seed_public_claim(pool, agent, "strip: race").await;
+    paper(pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    paper(pool, OPEN, "Open", Some("CC-BY-4.0"), None).await;
+    guard(pool, "DISABLE").await;
+    let mut ids = Vec::new();
+    for (n, doi) in [(1u128, CLOSED), (2, OPEN)] {
+        let body = marker("T", doi);
+        let id = old_row(pool, claim, (cli, &cli_key), doi, "level_3", &body).await;
+        let ordered = Uuid::from_u128(n);
+        sqlx::query("UPDATE evidence SET id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(ordered)
+            .execute(pool)
+            .await
+            .expect("an id in order");
+        ids.push(ordered);
+    }
+    guard(pool, "ENABLE").await;
+    let args = [
+        "strip-evidence-passages",
+        "--apply",
+        "--expect-count",
+        "1",
+        "--manifest-out",
+        s(&dir.join("race.jsonl")),
+        "--reason",
+        "test",
+        "--signing-key-file",
+        s(&key_file),
+        "--signer",
+        &server.to_string(),
+        "--batch-size",
+        "1",
+        "--lock-timeout",
+        "60s",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    (ids[0], ids[1], args)
+}
+
+/// A licence recorded while a batch waits for its rows keeps the passage: so
+/// does one still uncommitted when the batch comes to rely on its paper.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_licence_recorded_while_a_run_waits_is_honoured(pool: PgPool) {
+    let dir = scratch();
+    let (closed, _, args) = two_rows(&pool, &dir, 50).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let before = whole(&pool, closed).await;
+
+    // Committed while the batch waits for the evidence row.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM evidence WHERE id = $1 FOR UPDATE")
+        .bind(closed)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let done = run_op_blocked_by(&pool, &args, holder, licence(&pool, CLOSED, "CC-BY-4.0")).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert!(done.stdout.contains("APPLIED: 0 row(s)"), "{}", done.show());
+    assert_eq!(whole(&pool, closed).await, before);
+
+    // Written but not committed when the batch reads the papers.
+    licence(&pool, CLOSED, "CC-BY-NC-4.0").await;
+    std::fs::remove_file(dir.join("race.jsonl")).unwrap();
+    let mut holder = pool.begin().await.unwrap();
+    licence(&mut *holder, CLOSED, "CC0").await;
+    let done = run_op_blocked_by(&pool, &args, holder, async {}).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert!(done.stdout.contains("APPLIED: 0 row(s)"), "{}", done.show());
+    assert_eq!(whole(&pool, closed).await, before);
+}
+
+/// The confirmed count is of the census's rows: one that becomes strippable
+/// while the run is going is left for the next run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_that_becomes_strippable_mid_run_waits_for_the_next(pool: PgPool) {
+    let dir = scratch();
+    let (closed, open, args) = two_rows(&pool, &dir, 52).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let open_before = whole(&pool, open).await;
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM evidence WHERE id = $1 FOR UPDATE")
+        .bind(closed)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    // The first batch waits; the second batch's row loses its licence.
+    let done = run_op_blocked_by(&pool, &args, holder, licence(&pool, OPEN, "CC-BY-NC-4.0")).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert!(done.stdout.contains("APPLIED: 1 row(s)"), "{}", done.show());
+    assert!(
+        done.stdout.contains("1 row(s) became strippable"),
+        "{}",
+        done.show()
+    );
+    assert_eq!(whole(&pool, open).await, open_before, "beyond the count");
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
 }

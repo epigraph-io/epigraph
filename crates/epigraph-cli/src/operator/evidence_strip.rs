@@ -68,6 +68,14 @@
 //! early, and a re-run (new count, new manifest) takes the rest. A run holds
 //! the advisory lock [`LOCK_NAME`]. One `security_events` row per run.
 //!
+//! The confirmed count binds the whole run: `--apply` takes its own census,
+//! refuses unless `to_strip` is the count, and then strips only rows of THAT
+//! census. A row that becomes strippable meanwhile (its licence withdrawn, or
+//! written since) is counted and left for the next run. In the other direction,
+//! each batch locks its rows, then the paper rows whose licence it relies on,
+//! and only then reads the licences it acts on: one recorded before that is
+//! honoured, and one being recorded is waited for.
+//!
 //! The manifest holds ids, hashes and signatures only, never a title or a
 //! passage.
 //!
@@ -91,7 +99,7 @@ use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
 use regex::Regex;
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, PgPool};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -301,6 +309,7 @@ pub fn classify<'a>(body: &'a str, doi: &str, target: &str) -> Shape<'a> {
 
 #[derive(Debug, Clone)]
 struct Paper {
+    id: Uuid,
     title: Option<String>,
     licence: Option<String>,
     visibility: String,
@@ -309,6 +318,7 @@ struct Paper {
 
 impl Paper {
     fn new(
+        id: Uuid,
         title: Option<String>,
         licence: Option<String>,
         visibility: String,
@@ -316,6 +326,7 @@ impl Paper {
     ) -> Self {
         let filled = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
         Self {
+            id,
             title: filled(title),
             licence: filled(licence),
             visibility,
@@ -343,18 +354,18 @@ fn readable(visibility: &str, owner: Uuid, row: &EvidenceRow) -> bool {
 type Papers = HashMap<String, Vec<Paper>>;
 
 async fn read_papers(conn: &mut PgConnection) -> anyhow::Result<Papers> {
-    type Row = (String, Option<String>, Option<String>, String, Uuid);
+    type Row = (String, Uuid, Option<String>, Option<String>, String, Uuid);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT doi, title, licence, visibility::text, owner_group_id FROM public.papers \
+        "SELECT doi, id, title, licence, visibility::text, owner_group_id FROM public.papers \
           ORDER BY id",
     )
     .fetch_all(&mut *conn)
     .await?;
     let mut out = Papers::new();
-    for (doi, title, licence, visibility, owner) in rows {
+    for (doi, id, title, licence, visibility, owner) in rows {
         out.entry(canonical_document_key(&doi))
             .or_default()
-            .push(Paper::new(title, licence, visibility, owner));
+            .push(Paper::new(id, title, licence, visibility, owner));
     }
     Ok(out)
 }
@@ -424,6 +435,8 @@ struct Strip {
     body: String,
     had_vector: bool,
     untitled: bool,
+    /// The paper rows whose licence this verdict rests on.
+    papers: Vec<Uuid>,
 }
 
 impl Strip {
@@ -471,6 +484,7 @@ async fn read_asserters(
 ) -> anyhow::Result<HashMap<Uuid, Vec<Asserter>>> {
     type Row = (
         Uuid,
+        Uuid,
         String,
         Option<String>,
         Option<String>,
@@ -484,7 +498,7 @@ async fn read_asserters(
         return Ok(out);
     }
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT e.target_id, p.doi, p.title, p.licence, p.visibility::text, p.owner_group_id, \
+        "SELECT e.target_id, p.id, p.doi, p.title, p.licence, p.visibility::text, p.owner_group_id, \
                 e.visibility::text, e.owner_group_id \
            FROM public.edges e JOIN public.papers p ON p.id = e.source_id \
           WHERE e.source_type = 'paper' AND e.target_type = 'claim' \
@@ -494,9 +508,9 @@ async fn read_asserters(
     .bind(claims)
     .fetch_all(&mut *conn)
     .await?;
-    for (claim, doi, title, licence, visibility, owner, edge_visibility, edge_owner) in rows {
+    for (claim, id, doi, title, licence, visibility, owner, edge_visibility, edge_owner) in rows {
         out.entry(claim).or_default().push(Asserter {
-            paper: Paper::new(title, licence, visibility, owner),
+            paper: Paper::new(id, title, licence, visibility, owner),
             keyed: !is_placeholder_document_key(&doi),
             edge_visibility,
             edge_owner,
@@ -631,6 +645,11 @@ fn judge_row(
         body: new_body,
         had_vector: r.has_vector,
         untitled: title.is_none(),
+        papers: papers
+            .iter()
+            .chain(asserting.iter().map(|a| &a.paper))
+            .map(|p| p.id)
+            .collect(),
         old_content_hash: r.content_hash,
         old_signature: r.signature,
         old_signer: r.signer_id,
@@ -671,6 +690,8 @@ impl Tally {
 pub struct Census {
     /// Rows `--apply` strips.
     pub to_strip: u64,
+    /// Those rows: an applied run strips no other.
+    ids: HashSet<Uuid>,
     pub by_kind: BTreeMap<&'static str, u64>,
     /// Of [`Self::to_strip`], by the agent whose signature is replaced.
     pub by_signer: BTreeMap<String, u64>,
@@ -752,6 +773,7 @@ pub async fn census(
                         c.add_bare(true, &s);
                     }
                     c.to_strip += 1;
+                    c.ids.insert(s.id);
                     *c.by_kind.entry(s.kind).or_default() += 1;
                     *c.by_signer.entry(s.signer()).or_default() += 1;
                     c.vectors += u64::from(s.had_vector);
@@ -854,6 +876,9 @@ pub struct Report {
     pub census: Census,
     pub batches_committed: usize,
     pub stripped: u64,
+    /// Rows left for another run: not in the opening census, or resting on a
+    /// paper row that appeared while their batch waited for its locks.
+    pub late: u64,
     /// A batch that failed (the run stops there; earlier batches stand).
     pub batch_failure: Option<String>,
 }
@@ -964,19 +989,22 @@ async fn apply(
     };
     let mut after = Uuid::nil();
     while o.max_batches.is_none_or(|m| report.batches_committed < m) {
-        let batch = report.batches_committed + 1;
-        let audit = (batch == 1).then_some(session_user);
-        match batch_from(conn, o, key, agent, after, audit, &mut manifest).await {
+        let number = report.batches_committed + 1;
+        let audit = (number == 1).then_some(session_user);
+        let confirmed = &report.census.ids;
+        match batch_from(conn, o, key, agent, after, confirmed, audit, &mut manifest).await {
             Ok(None) => break,
-            Ok(Some((last, 0))) => after = last,
-            Ok(Some((last, n))) => {
-                manifest.append(&[json!({ "committed_batch": batch })])?;
-                after = last;
-                report.batches_committed = batch;
-                report.stripped += n;
+            Ok(Some(b)) => {
+                after = b.last;
+                report.late += b.late;
+                if b.stripped > 0 {
+                    manifest.append(&[json!({ "committed_batch": number })])?;
+                    report.batches_committed = number;
+                    report.stripped += b.stripped;
+                }
             }
             Err(e) => {
-                report.batch_failure = Some(format!("batch {batch}: {e:#}"));
+                report.batch_failure = Some(format!("batch {number}: {e:#}"));
                 break;
             }
         }
@@ -989,6 +1017,14 @@ async fn apply(
         report.batches_committed,
         path.display()
     )?;
+    if report.late > 0 {
+        writeln!(
+            out,
+            "{} row(s) became strippable after the census --expect-count confirmed: left for \
+             another run",
+            report.late
+        )?;
+    }
     if let Some(f) = &report.batch_failure {
         writeln!(
             out,
@@ -998,18 +1034,31 @@ async fn apply(
     Ok(report)
 }
 
-/// Strip what the next page of literature rows holds. `None` past the last
-/// page; else the page's last id and how many rows were committed.
+/// What one page came to.
+struct Batch {
+    last: Uuid,
+    stripped: u64,
+    late: u64,
+}
+
+/// Strip what the next page of literature rows holds of `confirmed`. `None`
+/// past the last page.
+#[allow(clippy::too_many_arguments)]
 async fn batch_from(
     conn: &mut PgConnection,
     o: &Options,
     key: &AgentSigner,
     agent: Uuid,
     after: Uuid,
+    confirmed: &HashSet<Uuid>,
     audit: Option<&str>,
     manifest: &mut Manifest,
-) -> anyhow::Result<Option<(Uuid, u64)>> {
+) -> anyhow::Result<Option<Batch>> {
     let mut tx = conn.begin().await?;
+    // Each read after the locks must see what the locks waited for.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)",
     )
@@ -1022,28 +1071,51 @@ async fn batch_from(
     let Some(last) = rows.last().map(|r| r.id) else {
         return Ok(None);
     };
-    let ids: Vec<Uuid> = strips(judge(&mut tx, &papers, &o.bare_signers, rows).await?)
-        .iter()
-        .map(|s| s.id)
-        .collect();
-    if ids.is_empty() {
-        return Ok(Some((last, 0)));
+    let (found, late) = strips(judge(&mut tx, &papers, &o.bare_signers, rows).await?)
+        .into_iter()
+        .partition::<Vec<_>, _>(|s| confirmed.contains(&s.id));
+    let mut done = Batch {
+        last,
+        stripped: 0,
+        late: late.len() as u64,
+    };
+    if found.is_empty() {
+        return Ok(Some(done));
     }
-    // Lock, then judge again in a LATER statement: a seal that committed
-    // while this waited is invisible to the locking statement's snapshot.
-    sqlx::query("SELECT 1 FROM public.evidence WHERE id = ANY($1) ORDER BY id FOR UPDATE")
-        .bind(&ids)
-        .execute(&mut *tx)
-        .await?;
+    // Lock the rows, then the paper rows their verdicts rest on, then judge
+    // again in LATER statements: a seal or a licence that committed while this
+    // waited is invisible to the locking statement's snapshot, and one still
+    // being written holds its row until it commits.
+    let ids: Vec<Uuid> = found.iter().map(|s| s.id).collect();
+    let relied_on: BTreeSet<Uuid> = found
+        .iter()
+        .flat_map(|s| s.papers.iter().copied())
+        .collect();
+    for (sql, ids) in [
+        (
+            "SELECT 1 FROM public.evidence WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+            &ids,
+        ),
+        (
+            "SELECT 1 FROM public.papers WHERE id = ANY($1) ORDER BY id FOR SHARE",
+            &relied_on.iter().copied().collect(),
+        ),
+    ] {
+        sqlx::query(sql).bind(ids).execute(&mut *tx).await?;
+    }
+    let papers = read_papers(&mut tx).await?;
     let locked: Vec<EvidenceRow> = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM public.evidence ev WHERE ev.id = ANY($1) ORDER BY ev.id"
     ))
     .bind(&ids)
     .fetch_all(&mut *tx)
     .await?;
-    let todo = strips(judge(&mut tx, &papers, &o.bare_signers, locked).await?);
+    let (todo, unlocked) = strips(judge(&mut tx, &papers, &o.bare_signers, locked).await?)
+        .into_iter()
+        .partition::<Vec<_>, _>(|s| s.papers.iter().all(|p| relied_on.contains(p)));
+    done.late += unlocked.len() as u64;
     if todo.is_empty() {
-        return Ok(Some((last, 0)));
+        return Ok(Some(done));
     }
     let mut lines = Vec::with_capacity(todo.len());
     let (mut ids, mut bodies, mut hashes, mut signatures) = (vec![], vec![], vec![], vec![]);
@@ -1102,7 +1174,8 @@ async fn batch_from(
     }
     manifest.append(&lines)?;
     tx.commit().await?;
-    Ok(Some((last, n)))
+    done.stripped = n;
+    Ok(Some(done))
 }
 
 fn strips(verdicts: Vec<Verdict>) -> Vec<Strip> {
