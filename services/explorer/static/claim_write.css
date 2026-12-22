@@ -68,6 +68,11 @@
   overflow-wrap: anywhere;
 }
 
+.write-sent .write-hidden {
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
 .write-reason {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

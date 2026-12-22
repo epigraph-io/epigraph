@@ -2,5 +2,8 @@
   {%- for r in sent %}
   <dt>{{ r.label }}</dt>
   <dd>{{ r.value }}</dd>
+  {%- if let Some(h) = r.hidden %}
+  <dd class="write-hidden">Contains characters that do not show: <span class="mono">{{ h }}</span></dd>
+  {%- endif %}
   {%- endfor %}
 </dl>

@@ -7,8 +7,9 @@
 //!   session without a live write grant is first sent to `GET /auth/step-up`,
 //!   which asks for `claims:write` for this session and comes back.
 //! - `POST` without a `step` checks the form and answers with a confirmation
-//!   page that shows exactly what will be sent. Nothing is written. The
-//!   checked write is kept here ([`PendingWrites`]) under a random token.
+//!   page that shows exactly what will be sent, by which account, and who
+//!   will see and own it. Nothing is written. The checked write is kept here
+//!   ([`PendingWrites`]) under a random token.
 //! - `POST step=confirm` takes that entry (once, and only for the session,
 //!   claim and action it was made for), reads the claim again and applies the
 //!   preview's checks to it, then sends the entry as stored: the browser
@@ -26,7 +27,7 @@
 //! Every page sends `frame-ancestors 'none'` and `no-store`. Logs carry the
 //! action and the status, never the text.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use askama::Template;
@@ -143,6 +144,8 @@ const ENCRYPTED_SINCE: &str = "The claim has been encrypted since you reviewed t
      was sent. Start again if you still want to do this.";
 const TRUTH_CHANGED: &str = "The claim's truth value has changed since you reviewed this. \
      Nothing was sent. Start again from the current value.";
+const SAME_CHALLENGE: &str = "You already have an open challenge on this claim with the same \
+     type and explanation. Check it before you confirm this one.";
 const NOT_OWNER: &str = "Only people who can write for the group that owns this claim can \
      do this.";
 
@@ -160,6 +163,18 @@ const fn effect(action: ClaimAction) -> &'static str {
         ClaimAction::Challenge => "Files a challenge against this claim, as you. The claim's text does not change.",
         ClaimAction::Label => "Changes this claim's labels, as you. Its text does not change.",
         ClaimAction::Supersede => "Creates a new claim, written by you and owned by the same group, and retires this one in its favour. The Explorer cannot undo this.",
+    }
+}
+
+/// Who will see the write and who will own it, on the confirmation page. The
+/// API does not return a claim's visibility or owner, so this states its rule
+/// for each case (`ChallengeAdmission` in epigraph-db for a challenge) and not
+/// which case applies.
+const fn reach(action: ClaimAction) -> &'static str {
+    match action {
+        ClaimAction::Challenge => "On a public claim, anyone can read this challenge. If you cannot write for the claim's team, your own group will own it. Otherwise the challenge has the same visibility and team as the claim.",
+        ClaimAction::Label => "Anyone who can read the claim can see its labels. Its visibility and team do not change.",
+        ClaimAction::Supersede => "The new claim has the same visibility and team as the current claim.",
     }
 }
 
@@ -368,7 +383,10 @@ impl Input {
         }
     }
 
+    /// Labels to remove are not checked for control characters: they must be
+    /// on the claim already, and removing one is how to get rid of it.
     fn check_labels(&self, claim: &ClaimResponse) -> Result<ClaimWrite, String> {
+        no_control_characters("list of labels to add", &self.add)?;
         let wanted: BTreeSet<&str> = self
             .add
             .lines()
@@ -417,7 +435,61 @@ fn text(what: &str, value: &str, max: usize) -> Result<(), String> {
             value.len()
         ));
     }
+    no_control_characters(what, value)
+}
+
+/// Line breaks and tabs only: no other control character shows on the
+/// confirmation page. Runs after [`lf`], so a carriage return
+/// here is one that no browser form produced.
+fn no_control_characters(what: &str, value: &str) -> Result<(), String> {
+    for (i, line) in value.split('\n').enumerate() {
+        if let Some(c) = line.chars().find(|c| c.is_control() && *c != '\t') {
+            return Err(format!(
+                "Line {} of the {what} contains a control character ({}). Retype that line \
+                 without it.",
+                i + 1,
+                code_point(c)
+            ));
+        }
+    }
     Ok(())
+}
+
+fn code_point(c: char) -> String {
+    format!("U+{:04X}", u32::from(c))
+}
+
+/// Characters a reader cannot see: invisible, or changing the direction or
+/// the grouping of what is around them. Many are legitimate (a zero-width
+/// joiner inside an emoji or a word), so they are listed, not refused.
+const fn is_hidden(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+        // Variation selectors, less the two that every emoji keyboard types.
+        | '\u{fe00}'..='\u{fe0d}' | '\u{e0100}'..='\u{e01ef}'
+        // Tags.
+        | '\u{e0000}'..='\u{e007f}')
+}
+
+/// The hidden characters of `value` by code point, with how often each
+/// occurs; `None` when there are none.
+fn hidden(value: &str) -> Option<String> {
+    let mut found: BTreeMap<char, usize> = BTreeMap::new();
+    for c in value.chars() {
+        if is_hidden(c) || (c.is_control() && !matches!(c, '\n' | '\t')) {
+            *found.entry(c).or_default() += 1;
+        }
+    }
+    let list: Vec<String> = found
+        .into_iter()
+        .map(|(c, n)| match n {
+            1 => code_point(c),
+            _ => format!("{} ({n} times)", code_point(c)),
+        })
+        .collect();
+    (!list.is_empty()).then(|| list.join(", "))
 }
 
 /// Browsers send a textarea's line breaks as CRLF; claims are stored with LF.
@@ -517,7 +589,7 @@ impl Subject {
 struct FormPage {
     ctx: PageCtx,
     s: Subject,
-    quote: String,
+    quote: Quote,
     error: Option<String>,
     csrf_token: String,
     grant_until: String,
@@ -528,10 +600,37 @@ struct FormPage {
     max_reason: usize,
 }
 
+/// The claim's text above a form or a confirmation.
+struct Quote {
+    text: String,
+    /// Set when `text` is only the beginning.
+    first: Option<usize>,
+    hidden: Option<String>,
+}
+
+impl Quote {
+    fn of(claim: &ClaimResponse) -> Self {
+        let all = claim.content.trim();
+        Self {
+            text: truncate_chars(all, QUOTE_CHARS),
+            first: (all.chars().count() > QUOTE_CHARS).then_some(QUOTE_CHARS),
+            hidden: hidden(&lf(all)),
+        }
+    }
+}
+
+/// The signed-in account, which the write will be made as.
+struct Account {
+    id: Uuid,
+    name: Option<String>,
+}
+
 /// One value of a write, as sent.
 struct Sent {
     label: &'static str,
     value: String,
+    /// [`hidden`] characters in `value`.
+    hidden: Option<String>,
 }
 
 #[derive(Template)]
@@ -539,8 +638,11 @@ struct Sent {
 struct ConfirmPage {
     ctx: PageCtx,
     s: Subject,
-    quote: String,
+    quote: Quote,
     sent: Vec<Sent>,
+    reach: &'static str,
+    account: Option<Account>,
+    warning: Option<&'static str>,
     csrf_token: String,
     pending: String,
     confirm_label: &'static str,
@@ -576,6 +678,7 @@ fn row(label: &'static str, value: &str) -> Sent {
     Sent {
         label,
         value: value.to_string(),
+        hidden: hidden(value),
     }
 }
 
@@ -651,7 +754,7 @@ fn form_page(
     let page = FormPage {
         ctx,
         s,
-        quote: truncate_chars(claim.content.trim(), QUOTE_CHARS),
+        quote: Quote::of(claim),
         error,
         csrf_token: grant.csrf_token().to_string(),
         grant_until: fmt_time(Some(&grant.expires_at().to_rfc3339())),
@@ -712,6 +815,54 @@ async fn read_claim(
         ));
     }
     Ok(claim)
+}
+
+/// The account behind a session's token, named as well as the API allows: a
+/// name it does not give leaves the id, and a token without one leaves nothing.
+async fn account(state: &AppState, user: &SignedIn, me: Option<Uuid>) -> Option<Account> {
+    let id = me?;
+    let name = match user.api(state).agent_detail(id).await {
+        Ok(a) => a.display_name.filter(|n| !n.trim().is_empty()),
+        Err(e) => {
+            tracing::debug!(error = %e, "the signed-in account's name is unavailable");
+            None
+        }
+    };
+    Some(Account { id, name })
+}
+
+/// Whether this person already has an open challenge on this claim that says
+/// the same thing, as after an unanswered Confirm. A warning only, so an
+/// unreadable list reads as "no".
+async fn already_challenged(
+    state: &AppState,
+    user: &SignedIn,
+    me: Option<Uuid>,
+    claim: Uuid,
+    write: &ClaimWrite,
+) -> bool {
+    let (
+        Some(me),
+        ClaimWrite::Challenge {
+            challenge_type,
+            explanation,
+        },
+    ) = (me, write)
+    else {
+        return false;
+    };
+    match user.api(state).claim_challenges(claim).await {
+        Ok(list) => list.challenges.iter().any(|c| {
+            c.challenger_id == Some(me)
+                && matches!(c.state.as_str(), "pending" | "under_review")
+                && c.challenge_type == *challenge_type
+                && c.explanation == *explanation
+        }),
+        Err(e) => {
+            tracing::debug!(error = %e, "the claim's challenges are unavailable");
+            false
+        }
+    }
 }
 
 // ---- handlers ----------------------------------------------------------------------------
@@ -798,11 +949,20 @@ async fn submit(
             Ok(write) => write,
             Err(why) => return form_page(user.ctx, subject, &grant, &claim, form.input, Some(why)),
         };
+        // The step-up only accepts a grant for the session's own account, so
+        // the read token names who the write will be made as.
         let me = user.auth.bearer().and_then(token_agent_id);
+        let (account, repeated) = tokio::join!(
+            account(state, &user, me),
+            already_challenged(state, &user, me, id, &write)
+        );
         let page = ConfirmPage {
             s: subject,
-            quote: truncate_chars(claim.content.trim(), QUOTE_CHARS),
+            quote: Quote::of(&claim),
             sent: sent_view(&write),
+            reach: reach(action),
+            account,
+            warning: repeated.then_some(SAME_CHALLENGE),
             csrf_token: grant.csrf_token().to_string(),
             pending: state.claim_writes.hold(Pending {
                 owner: me.map_or_else(|| Owner::Session(session.clone()), Owner::Person),

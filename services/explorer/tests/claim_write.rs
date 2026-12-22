@@ -703,6 +703,238 @@ async fn a_retired_claim_takes_no_action() {
     }
 }
 
+// ---- what the confirmation page says --------------------------------------------------------
+
+/// The `(label, value)` rows of a page, unescaped by nothing: the values used
+/// here hold no markup.
+fn rows(res: &TestResponse) -> Vec<(String, String)> {
+    let between = |s: &str, tag: &str| {
+        let (_, rest) = s.split_once(&format!("<{tag}>")).unwrap();
+        rest.split_once(&format!("</{tag}>")).unwrap().0.to_string()
+    };
+    let (_, list) = res.body.split_once("<dl class=\"write-sent\">").unwrap();
+    let list = list.split_once("</dl>").unwrap().0;
+    list.split("<dt>")
+        .skip(1)
+        .map(|r| (between(&format!("<dt>{r}"), "dt"), between(r, "dd")))
+        .collect()
+}
+
+/// Every value that is sent is on the page in full, under its name.
+#[tokio::test]
+async fn the_confirmation_shows_every_value_in_full() {
+    let long = |word: &str| format!("{word} {}end of {word}", "0123456789 ".repeat(120));
+    let (explanation, content, reason) = (long("explanation"), long("content"), long("reason"));
+    let labels: Vec<String> = (0..12)
+        .map(|i| format!("l{i:02}{}", "x".repeat(190)))
+        .collect();
+    let (gone, new) = labels.split_at(6);
+    let on: Vec<&str> = gone.iter().map(String::as_str).collect();
+    let app = app_with(claim_json("The current statement.", &on)).await;
+    let sid = writer(&app);
+
+    let types = [
+        ("insufficient_evidence", "Insufficient evidence"),
+        ("outdated_evidence", "Outdated evidence"),
+        ("flawed_methodology", "Flawed methodology"),
+        ("contradicting_evidence", "Contradicting evidence"),
+        ("factual_error", "Factual error"),
+    ];
+    for (value, label) in types {
+        let pairs = [("challenge_type", value), ("explanation", &explanation)];
+        let res = submit(&app, &sid, "challenge", &pairs).await;
+        let want = [("Challenge", label), ("Explanation", &explanation)];
+        assert_eq!(rows(&res), want.map(|(k, v)| (k.into(), v.into())));
+    }
+
+    let added = new.join("\r\n");
+    let mut pairs = vec![("add", added.as_str())];
+    pairs.extend(on.iter().map(|l| ("remove", *l)));
+    let res = submit(&app, &sid, "labels", &pairs).await;
+    let want: Vec<(String, String)> = (new.iter().map(|l| ("Add label".into(), l.clone())))
+        .chain(gone.iter().map(|l| ("Remove label".into(), l.clone())))
+        .collect();
+    assert_eq!(rows(&res), want);
+
+    let pairs = [
+        ("content", content.as_str()),
+        ("truth_value", "0.125"),
+        ("reason", &reason),
+    ];
+    let res = submit(&app, &sid, "supersede", &pairs).await;
+    let want = [
+        ("New text", content.as_str()),
+        ("Truth value", "0.125"),
+        ("Reason", &reason),
+    ];
+    assert_eq!(rows(&res), want.map(|(k, v)| (k.into(), v.into())));
+}
+
+/// Who will see the write, who will own it, and as whom it is made.
+#[tokio::test]
+async fn the_confirmation_says_who_sees_owns_and_makes_the_write() {
+    let app = app().await;
+    let nameless = writer(&app);
+    let sid = writer_as(&app, ME);
+    for (action, reach) in [
+        ("challenge", "On a public claim, anyone can read this challenge. If you cannot write for the claim&#39;s team, your own group will own it."),
+        ("labels", "Anyone who can read the claim can see its labels."),
+        ("supersede", "The new claim has the same visibility and team as the current claim."),
+    ] {
+        let res = submit(&app, &sid, action, &fields(action)).await;
+        assert!(res.body.contains(reach), "{action}: {}", res.body);
+        // The account could not be read: its id still names it.
+        assert!(res.body.contains("Signed in as account"), "{}", res.body);
+        assert!(res.body.contains(ME));
+        let res = submit(&app, &nameless, action, &fields(action)).await;
+        assert!(res.body.contains("could not tell which account"));
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/agents/{ME}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": ME, "display_name": format!("Example Person {HOSTILE}"),
+            "public_key": "ab".repeat(32), "created_at": "2026-01-01T00:00:00Z"
+        })))
+        .mount(&app.upstream)
+        .await;
+    for action in ACTIONS {
+        let res = submit(&app, &sid, action, &fields(action)).await;
+        assert!(res.body.contains("<bdi>Example Person "), "{}", res.body);
+        assert!(res.body.contains(ME));
+        assert!(!res.body.contains("<script>alert"));
+    }
+}
+
+/// An open challenge of one's own with the same type and text is pointed out;
+/// what to do about it is up to the person.
+#[tokio::test]
+async fn a_repeated_challenge_is_pointed_out_before_it_is_sent() {
+    let same = contract("challenge");
+    let on_file = |who: &str, state: &str, text: &str| {
+        json!({"challenges": [{"id": NEW_CLAIM, "claim_id": CLAIM, "challenger_id": who,
+            "challenge_type": same["challenge_type"], "explanation": text, "state": state}],
+            "total": 1})
+    };
+    let text = same["explanation"].as_str().unwrap();
+    for (list, warned) in [
+        (on_file(ME, "pending", text), true),
+        (on_file(ME, "under_review", text), true),
+        (on_file(ME, "withdrawn", text), false),
+        (on_file(ME, "pending", "Something else."), false),
+        (on_file(SOMEONE, "pending", text), false),
+    ] {
+        let app = app().await;
+        answer(&app, "challenge", ResponseTemplate::new(201)).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/claims/{CLAIM}/challenges")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(list.clone()))
+            .mount(&app.upstream)
+            .await;
+        let sid = writer_as(&app, ME);
+        let res = submit(&app, &sid, "challenge", &fields("challenge")).await;
+        assert_eq!(res.status, StatusCode::OK);
+        let said = res.body.contains("already have an open challenge");
+        assert_eq!(said, warned, "{list}");
+        let res = confirm(&app, &sid, "challenge", &pending(&res)).await;
+        assert_eq!(res.status, StatusCode::OK);
+    }
+}
+
+/// A long claim is quoted in part, and the page says so.
+#[tokio::test]
+async fn a_shortened_quote_says_it_is_shortened() {
+    for (length, shortened) in [(4_000, false), (4_001, true)] {
+        let app = app_with(claim_json(&"q".repeat(length), &["before", "kept"])).await;
+        let sid = writer(&app);
+        let form = app.get_as(&page("challenge"), &sid).await;
+        let review = submit(&app, &sid, "challenge", &fields("challenge")).await;
+        for res in [form, review] {
+            assert_eq!(res.status, StatusCode::OK);
+            assert_eq!(res.body.contains("only the first 4000"), shortened);
+        }
+    }
+}
+
+// ---- characters that do not show --------------------------------------------------------------
+
+/// Control characters are refused, by name and line, in every typed field.
+#[tokio::test]
+async fn control_characters_are_refused() {
+    let app = app().await;
+    let sid = writer(&app);
+    for (c, code) in [
+        ('\0', "U+0000"),
+        ('\r', "U+000D"),
+        ('\u{1b}', "U+001B"),
+        ('\u{7f}', "U+007F"),
+        ('\u{85}', "U+0085"),
+    ] {
+        let bad = format!("first\r\nsec{c}ond");
+        let cases = [
+            (
+                "challenge",
+                vec![("challenge_type", "factual_error"), ("explanation", &bad)],
+            ),
+            ("labels", vec![("add", bad.as_str())]),
+            (
+                "supersede",
+                vec![("content", &bad), ("truth_value", "0.1"), ("reason", "r")],
+            ),
+            (
+                "supersede",
+                vec![("content", "new"), ("truth_value", "0.1"), ("reason", &bad)],
+            ),
+        ];
+        for (action, pairs) in cases {
+            let res = submit(&app, &sid, action, &pairs).await;
+            assert_eq!(res.status, StatusCode::BAD_REQUEST, "{action} {code}");
+            assert!(res.body.contains("Line 2 of the"), "{}", res.body);
+            assert!(res.body.contains(code), "{action} {code}: {}", res.body);
+            assert!(!res.body.contains("name=\"pending\""));
+        }
+    }
+    // Line breaks as a browser sends them, and tabs, are ordinary text.
+    let pairs = [
+        ("challenge_type", "factual_error"),
+        ("explanation", "a\r\n\tb"),
+    ];
+    let res = submit(&app, &sid, "challenge", &pairs).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+}
+
+/// Characters that do not show are listed next to the text that holds them,
+/// and sent as they are: some are ordinary writing.
+#[tokio::test]
+async fn hidden_characters_are_listed_and_not_refused() {
+    let app = app_with(claim_json("quoted\u{2066}text", &["on\u{200b}it"])).await;
+    answer(&app, "challenge", ResponseTemplate::new(201)).await;
+    let sid = writer(&app);
+    let text = "a\u{202e}b\u{200b}c\u{200b}d\u{e0041}e\u{feff} \u{1f469}\u{200d}\u{1f52c}";
+    let pairs = [("challenge_type", "factual_error"), ("explanation", text)];
+    let res = submit(&app, &sid, "challenge", &pairs).await;
+    assert_eq!(res.status, StatusCode::OK);
+    let listed = "U+200B (2 times), U+200D, U+202E, U+FEFF, U+E0041<";
+    assert!(res.body.contains(listed), "{}", res.body);
+    assert!(res.body.contains(">U+2066<"), "the quoted claim's own");
+    let res = confirm(&app, &sid, "challenge", &pending(&res)).await;
+    assert_eq!(res.status, StatusCode::OK);
+    let sent: Value = serde_json::from_slice(&writes(&app).await[0].body).unwrap();
+    assert_eq!(sent["explanation"], text, "sent unchanged");
+
+    let pairs = [("add", "re\u{2060}viewed"), ("remove", "on\u{200b}it")];
+    let res = submit(&app, &sid, "labels", &pairs).await;
+    assert!(res.body.contains(">U+2060<") && res.body.contains(">U+200B<"));
+    let pairs = [
+        ("content", "n\u{61c}"),
+        ("truth_value", "0.1"),
+        ("reason", "r\u{2028}"),
+    ];
+    let res = submit(&app, &sid, "supersede", &pairs).await;
+    assert!(res.body.contains(">U+061C<") && res.body.contains(">U+2028<"));
+    let res = submit(&app, &sid, "supersede", &fields("supersede")).await;
+    assert_eq!(res.body.matches("do not show").count(), 1, "the quote only");
+}
+
 // ---- previews waiting for a confirmation -------------------------------------------------------
 
 /// One person's previews, from any number of sessions, push out their own

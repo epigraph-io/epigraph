@@ -229,14 +229,18 @@ sees its refusal, with the text they typed.
 1. `GET` shows the form (or starts the step-up).
 2. `POST` checks the `Origin`, the session, the live write grant and the CSRF
    token, then the form, and answers with a page that shows exactly what will
-   be sent. Nothing is written yet. The checked write is kept in process
-   memory for 10 minutes under a random token, at most 5 per person (then their
-   own oldest goes).
+   be sent, who will see and own it, and the account it is sent as. Nothing is
+   written yet. The checked write is kept in process memory for 10 minutes
+   under a random token, at most 5 per person (then their own oldest goes).
 3. **Confirm** reads the claim again and sends that stored write, once. It
    sends nothing if the claim has since been retired, encrypted, reworded or
    hidden from this person, or (supersede) given another truth value. The token
    works only for the session, claim and action it was shown for, and is used
    up even by a refusal, so a second click or an edited request sends nothing.
+
+Control characters other than line breaks and tabs are refused. Characters that
+do not show (direction controls, zero-width and tag characters) are allowed, as
+some are ordinary writing; the confirmation page lists them by code point.
 
 If the API does not answer (5xx or a timeout), the page says the outcome is
 unknown and does not retry. A retired claim takes none of the three actions.

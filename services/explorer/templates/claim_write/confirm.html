@@ -12,12 +12,22 @@
 <header class="entity-head">
   <p class="entity-kind"><a href="{{ s.claim_url }}">Claim <span class="mono">{{ s.short }}</span></a> · {{ s.title }}</p>
   <h1>Confirm</h1>
-  <blockquote class="claim-text write-quote">{{ quote }}</blockquote>
+  {% include "claim_write/quote.html" %}
 </header>
 
 <section class="section" aria-labelledby="write-sent-title">
   <h2 id="write-sent-title" class="section__title">What will be sent</h2>
+  {%- if let Some(w) = warning %}
+  <p class="notice notice--warn" role="alert">{{ w }}</p>
+  {%- endif %}
   <p>{{ s.effect }}</p>
+  <p>{{ reach }}</p>
+  {%- match account %}
+  {%- when Some with (a) %}
+  <p>Signed in as {% if let Some(n) = a.name %}<strong><bdi>{{ n }}</bdi></strong>, {% endif %}account <span class="mono">{{ a.id }}</span>.</p>
+  {%- when None %}
+  <p>We could not tell which account you are signed in with. If you are not sure, sign out and in again before you confirm.</p>
+  {%- endmatch %}
   {% include "claim_write/sent.html" %}
   <form class="write-form" method="post" action="{{ s.action_url }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

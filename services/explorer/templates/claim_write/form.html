@@ -12,7 +12,7 @@
 <header class="entity-head">
   <p class="entity-kind"><a href="{{ s.claim_url }}">Claim <span class="mono">{{ s.short }}</span></a></p>
   <h1>{{ s.title }}</h1>
-  <blockquote class="claim-text write-quote">{{ quote }}</blockquote>
+  {% include "claim_write/quote.html" %}
 </header>
 
 <section class="section" aria-label="{{ s.title }}">
