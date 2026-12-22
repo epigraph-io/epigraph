@@ -1055,7 +1055,7 @@ mod require_scope_tests {
 
     #[test]
     fn check_refuses_a_context_without_the_scope() {
-        let without = parts_with_scopes(&["claims:read", "claims:admin"]);
+        let without = parts_with_scopes(&["claims:read", "edges:write"]);
         let auth = without.extensions.get::<AuthContext>().cloned().unwrap();
         assert!(matches!(
             RequireScopeWrite::check(auth),
