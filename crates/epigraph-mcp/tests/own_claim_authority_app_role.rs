@@ -944,6 +944,10 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
         rmcp::model::ErrorCode::INTERNAL_ERROR,
         "an unregistered server agent is a deployment fault, not the caller's: {err:?}"
     );
+    assert!(
+        err.message.starts_with("ABR02"),
+        "the fault is the recorder's ABR02, not any other server fault: {err:?}"
+    );
     assert!(is_current(&pool, c).await, "nothing retired");
     assert_eq!(successors(&pool, c).await, 0, "no successor");
     assert_eq!(borrow_events().await, 0, "no audit row");

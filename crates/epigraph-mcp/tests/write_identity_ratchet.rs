@@ -409,6 +409,101 @@ fn only_begin_claim_act_borrows_the_server_stamp() {
     );
 }
 
+/// Scan 8 (ownership P5, migration 436). `SecurityEventRepository::record_admin_borrow`
+/// records a `claims:admin` borrow on the borrowed transaction, and the claims
+/// trigger then credits the recorded caller across humans. Its ONE sanctioned
+/// caller in the whole workspace is `tools/supersede.rs::begin_claim_act`,
+/// right after `stamp_borrow_actor` on the same transaction; the repository
+/// only defines it (and names the SQL definer `epigraph_record_admin_borrow`).
+/// A second caller would be a new borrow path that needs its own review.
+///
+/// Verified load-bearing by planting: a second `record_admin_borrow(` call
+/// added to `tools/claims.rs` fails this scan (the file appears in the call
+/// list).
+#[test]
+fn only_begin_claim_act_records_an_admin_borrow() {
+    const NEEDLE: &str = "record_admin_borrow(";
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut roots = Vec::new();
+    for group in ["crates", "tests"] {
+        let Ok(entries) = std::fs::read_dir(workspace.join(group)) else {
+            continue;
+        };
+        for entry in entries {
+            let dir = entry.expect("entry").path();
+            if dir.join("src").is_dir() {
+                roots.push(dir.join("src"));
+            }
+        }
+    }
+    assert!(
+        roots.len() >= 15,
+        "the scan must see the workspace's crates; saw {}",
+        roots.len()
+    );
+    let mut calls: Vec<(String, usize)> = Vec::new();
+    let mut definitions = 0usize;
+    while let Some(dir) = roots.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                roots.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
+            let mut n = 0usize;
+            for line in text.lines().filter(|l| l.contains(NEEDLE)) {
+                if line.contains("fn record_admin_borrow(") {
+                    definitions += 1;
+                } else if !line.contains("epigraph_record_admin_borrow(") {
+                    n += line.matches(NEEDLE).count();
+                }
+            }
+            if n > 0 {
+                let rel = path
+                    .strip_prefix(&workspace)
+                    .expect("under the workspace")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                calls.push((rel, n));
+            }
+        }
+    }
+    calls.sort();
+    assert_eq!(
+        definitions, 1,
+        "CALIBRATION: the repository's definition of record_admin_borrow must be seen once"
+    );
+    assert_eq!(
+        calls,
+        vec![("crates/epigraph-mcp/src/tools/supersede.rs".to_string(), 1)],
+        "record_admin_borrow may be called only from tools/supersede.rs::begin_claim_act; a new \
+         recorder of a claims:admin borrow needs its own review"
+    );
+    let supersede = std::fs::read_to_string(tools_dir().join("supersede.rs")).expect("read");
+    let body_at = supersede
+        .find("async fn begin_claim_act")
+        .expect("calibration: begin_claim_act must be found");
+    let body_end = supersede[body_at..]
+        .find("\n}\n")
+        .map(|i| body_at + i)
+        .expect("calibration: begin_claim_act's closing brace must be found");
+    let body = &supersede[body_at..body_end];
+    let stamp = body
+        .find("stamp_borrow_actor(&mut tx")
+        .expect("begin_claim_act names the borrow's caller on its transaction");
+    let record = body
+        .find(NEEDLE)
+        .expect("the one call must be inside begin_claim_act");
+    assert!(
+        stamp < record && body[record..].starts_with("record_admin_borrow(\n        &mut tx,"),
+        "begin_claim_act records the borrow on the same transaction, after stamp_borrow_actor"
+    );
+}
+
 /// Receivers whose `.agent_id()` is not a context's, each with its type. A
 /// row is a reviewed exemption from
 /// [`no_other_crate_borrows_the_stamp_or_resolves_the_server_agent`]; never
