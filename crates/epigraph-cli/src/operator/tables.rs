@@ -912,6 +912,11 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// results, when the parent's pair changes. The snapshot names the experiments
 /// of the parents and their results, and each must afterwards carry its
 /// parent's pair. The experiment halves are a no-op before 426.
+///
+/// Since migration 449 (backlog 770e32e0) an `evidence_embeddings` row carries
+/// its EVIDENCE row's pair, and 449's follow trigger on `evidence` re-stamps
+/// it when that pair changes. The snapshot names the rows of the parents'
+/// evidence. That half is a no-op before 449.
 #[derive(Debug, Default)]
 pub struct RunsFollow {
     /// Run id -> `(owner_group_id, visibility)` before the batch's first write.
@@ -928,6 +933,10 @@ pub struct RunsFollow {
     /// Experiment result id -> `(owner_group_id, visibility)` before the
     /// batch's first write; empty before migration 426.
     experiment_results_before: BTreeMap<Uuid, (Uuid, String)>,
+    /// `(evidence id, space id)` -> `(owner_group_id, visibility)` of each
+    /// evidence vector before the batch's first write; empty before migration
+    /// 449.
+    evidence_embeddings_before: BTreeMap<(Uuid, Uuid), (Uuid, String)>,
 }
 
 /// A `provenance_log` row's `(owner_group_id, visibility, co_owner_group_id)`.
@@ -1049,6 +1058,22 @@ impl RunsFollow {
             } else {
                 (Vec::new(), Vec::new())
             };
+        // 449: an evidence row's vectors follow the evidence row.
+        let evidence_embeddings: Vec<(Uuid, Uuid, Uuid, String)> =
+            if has_column(conn, "evidence_embeddings", "owner_group_id").await? {
+                sqlx::query_as(
+                    "SELECT v.evidence_id, v.space_id, v.owner_group_id, v.visibility::text \
+                       FROM evidence_embeddings v \
+                       JOIN evidence e ON e.id = v.evidence_id \
+                      WHERE e.claim_id = ANY($1)",
+                )
+                .bind(parents)
+                .fetch_all(&mut *conn)
+                .await
+                .context("reading the evidence vectors of the batch's parents")?
+            } else {
+                Vec::new()
+            };
         Ok(Some(Self {
             before: rows.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
             reports_before: reports.into_iter().map(|(id, g, v)| (id, (g, v))).collect(),
@@ -1064,12 +1089,17 @@ impl RunsFollow {
                 .into_iter()
                 .map(|(id, g, v)| (id, (g, v)))
                 .collect(),
+            evidence_embeddings_before: evidence_embeddings
+                .into_iter()
+                .map(|(e, s, g, v)| ((e, s), (g, v)))
+                .collect(),
         }))
     }
 
-    /// Add the runs, reports, provenance rows, experiments and experiment
-    /// results whose pair changed to `expected[<table>]` (one UPDATE each), and
-    /// return one violation per row that does not now carry its parent's pair.
+    /// Add the runs, reports, provenance rows, experiments, experiment
+    /// results and evidence vectors whose pair changed to `expected[<table>]`
+    /// (one UPDATE each), and return one violation per row that does not now
+    /// carry its parent's pair.
     ///
     /// # Errors
     /// A query fails.
@@ -1200,6 +1230,43 @@ impl RunsFollow {
                 expected,
                 &mut v,
             );
+        }
+        if !self.evidence_embeddings_before.is_empty() {
+            let ids: Vec<Uuid> = self
+                .evidence_embeddings_before
+                .keys()
+                .map(|(e, _)| *e)
+                .collect();
+            let rows: Vec<(Uuid, Uuid, Uuid, String, Uuid, String)> = sqlx::query_as(
+                "SELECT v.evidence_id, v.space_id, v.owner_group_id, v.visibility::text, \
+                        e.owner_group_id, e.visibility::text \
+                   FROM evidence_embeddings v \
+                   JOIN evidence e ON e.id = v.evidence_id \
+                  WHERE v.evidence_id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .context("re-reading the evidence vectors of the batch's parents")?;
+            let mut changed = 0_i64;
+            for (e, s, g, vis, eg, ev) in rows {
+                if (eg, ev.as_str()) != (g, vis.as_str()) {
+                    v.push(format!(
+                        "evidence_embeddings ({e}, {s}): the vector carries ({vis}, {g}) but \
+                         its evidence row is ({ev}, {eg}); migration 449's follow trigger did \
+                         not re-stamp it"
+                    ));
+                }
+                if self.evidence_embeddings_before.get(&(e, s)) != Some(&(g, vis)) {
+                    changed += 1;
+                }
+            }
+            if changed > 0 {
+                expected
+                    .entry("evidence_embeddings".to_string())
+                    .or_default()
+                    .1 += changed;
+            }
         }
         Ok(v)
     }

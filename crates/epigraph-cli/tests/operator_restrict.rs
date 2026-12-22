@@ -2344,3 +2344,57 @@ async fn a_claims_provenance_rows_follow_restrict_and_reverse(pool: PgPool) {
         assert_eq!(prov, edge, "edge {e}'s row follows the reversal");
     }
 }
+
+/// A figure's vector in a space (migration 449) carries its evidence row's
+/// pair, so a batch that narrows the evidence narrows the vector with it, the
+/// batch's own accounting admits that write, and the reversal restores it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evidence_vector_follows_restrict_and_reverse(pool: PgPool) {
+    let fx = seed(&pool).await;
+    sqlx::query(
+        "INSERT INTO evidence_embeddings (evidence_id, space_id, vector) \
+         VALUES ($1, '7275ad55-8832-471a-a56d-3ffe62e04846', $2::vector)",
+    )
+    .bind(fx.ev_a)
+    .bind(format!("[{}]", vec!["0.5"; 1536].join(",")))
+    .execute(&pool)
+    .await
+    .expect("seed the vector");
+    let vector_pair = || async {
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT owner_group_id, visibility::text FROM evidence_embeddings \
+              WHERE evidence_id = $1",
+        )
+        .bind(fx.ev_a)
+        .fetch_one(&pool)
+        .await
+        .expect("the vector's pair")
+    };
+    let before = row(&pool, "evidence", fx.ev_a).await;
+    assert_eq!(before.1, "public", "PREMISE: the evidence starts public");
+    assert_eq!(vector_pair().await, before, "PREMISE");
+
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(row(&pool, "evidence", fx.ev_a).await, grp(fx.target));
+    assert_eq!(vector_pair().await, grp(fx.target));
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(row(&pool, "evidence", fx.ev_a).await, before);
+    assert_eq!(vector_pair().await, before);
+}
