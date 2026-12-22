@@ -153,6 +153,13 @@ ignore = [
     # floor is a blocking ratchet in
     # crates/epigraph-db/tests/zstd_advisory_floor.rs. They were never
     # suppressed; do not add them.
+    #
+    # serde_json (RUSTSEC-2026-0649 / -0650 / -0659) was cleared by a
+    # semver-compatible lockfile bump to 1.0.157. -0650 (stack overflow on
+    # untrusted input) needs the `raw_value` feature, which sqlx's `json`
+    # feature turns on in every server binary. The floor is a blocking ratchet
+    # in crates/epigraph-auth/tests/dependency_security_floor.rs. They were
+    # never suppressed; do not add them.
 ]
 
 # ── GitHub advisories with no RustSec ID (Dependabot only) ─────────────────

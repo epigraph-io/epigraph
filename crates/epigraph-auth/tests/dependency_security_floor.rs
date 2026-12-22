@@ -23,6 +23,13 @@
 //!   an OAuth-client SSRF filter that checked host strings rather than resolved
 //!   addresses (RUSTSEC-2026-0457, 3.7.0) and unbounded response-body buffering
 //!   in the Streamable HTTP client (RUSTSEC-2026-0462, 3.9.0).
+//! - `serde_json` < 1.0.157: with the `raw_value` feature on (sqlx's `json`
+//!   feature turns it on in every server binary), parsing an untrusted `Value`
+//!   can bypass the 128-level nesting limit and overflow the stack
+//!   (RUSTSEC-2026-0650), and a `RawValue` read from a `Map` can hold text that
+//!   is not one JSON value (RUSTSEC-2026-0649); a non-ASCII key of a
+//!   bool-keyed map gives a non-UTF-8 error string (RUSTSEC-2026-0659, fixed in
+//!   1.0.156).
 //!
 //! Every resolved copy of a package is checked, not just the first, and the
 //! comparison is numeric (a string compare orders 0.10.9 above 0.10.80).
@@ -35,6 +42,7 @@ const FLOORS: &[(&str, [u64; 3])] = &[
     ("jsonwebtoken", [10, 3, 0]),
     ("openssl", [0, 10, 80]),
     ("rmcp", [3, 9, 0]),
+    ("serde_json", [1, 0, 157]),
 ];
 
 fn workspace_lockfile() -> String {
