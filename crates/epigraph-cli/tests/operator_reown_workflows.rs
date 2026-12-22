@@ -1669,6 +1669,55 @@ async fn group_apply_narrows_every_moved_row_into_the_target_and_bumps_the_epoch
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Every moved table's rows as text, without the epoch tables: usable on a
+/// database that does not hold migration 452.
+async fn moved_rows(pool: &PgPool) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in ["workflows", "claims", "evidence", "mass_functions", "edges"] {
+        let rows: Vec<String> =
+            sqlx::query_scalar(&format!("SELECT t::text FROM {t} t ORDER BY t.id"))
+                .fetch_all(pool)
+                .await
+                .unwrap_or_else(|e| panic!("{t}: {e}"));
+        out.extend(rows.into_iter().map(|r| format!("{t}: {r}")));
+    }
+    out
+}
+
+/// This binary on a database that does not hold migration 452: the old
+/// triggers write `atlas_layout_epoch` and `atlas_map_epochs`, which the
+/// batch's expectations no longer name, so its census finds an unpredicted
+/// write and the batch rolls back. A refusal, never a narrowing the audit
+/// under-reports.
+#[sqlx::test(migrations = "../../migrations")]
+async fn on_a_database_without_452_a_narrowing_batch_is_refused_whole(pool: PgPool) {
+    let fx = seed_with(&pool, Neighbour::Target).await;
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/452-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("undo 452");
+    let dir = scratch_dir();
+    let before = moved_rows(&pool).await;
+
+    let r = apply_to(
+        &pool,
+        &fx,
+        &dir,
+        &dir.join("m.jsonl"),
+        fx.target,
+        Some("group"),
+    )
+    .await;
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert!(
+        r.show().contains("atlas_layout_epoch"),
+        "refused for another reason: {}",
+        r.show()
+    );
+    assert_eq!(moved_rows(&pool).await, before, "a refused batch wrote");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn group_reverse_restores_every_row_and_its_visibility_exactly(pool: PgPool) {
     let fx = seed_with(&pool, Neighbour::Target).await;
