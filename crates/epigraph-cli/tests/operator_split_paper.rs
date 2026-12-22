@@ -63,6 +63,26 @@ async fn run_op(pool: &PgPool, args: &[&str]) -> Run {
     }
 }
 
+/// Run an applied split as an operator does: a dry run of the same arguments
+/// first, whose tenancy digest is repeated back.
+async fn apply_op(pool: &PgPool, args: &[&str]) -> Run {
+    let from = args.iter().position(|a| *a == "--apply").expect("--apply");
+    let digest = confirmed(&run_op(pool, &args[..from]).await);
+    let mut args = args.to_vec();
+    args.extend(["--confirm-tenancy", &digest]);
+    run_op(pool, &args).await
+}
+
+/// The tenancy digest a dry run printed.
+fn confirmed(dry: &Run) -> String {
+    dry.stdout
+        .split("--confirm-tenancy ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no digest: {}", dry.show()))
+        .to_string()
+}
+
 fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("operator-split-paper-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&d).expect("scratch dir");
@@ -266,7 +286,7 @@ async fn a_placeholder_paper_splits_by_thesis_provenance_and_reverses(pool: PgPo
     );
 
     let manifest = scratch("split.jsonl");
-    let apply = run_op(
+    let apply = apply_op(
         &pool,
         &[
             "split-paper",
@@ -355,7 +375,7 @@ async fn a_real_document_key_is_never_split(pool: PgPool) {
     let works = scratch("works.tsv");
     std::fs::write(&works, format!("{}\tone\n", fx.t3)).unwrap();
     let manifest = scratch("split.jsonl");
-    let r = run_op(
+    let r = apply_op(
         &pool,
         &[
             "split-paper",
@@ -387,7 +407,7 @@ async fn a_work_key_someone_already_holds_is_refused(pool: PgPool) {
     let works = scratch("works.tsv");
     std::fs::write(&works, format!("{}\t{label}\n", fx.t3)).unwrap();
     let manifest = scratch("split.jsonl");
-    let r = run_op(
+    let r = apply_op(
         &pool,
         &[
             "split-paper",
@@ -450,7 +470,7 @@ async fn a_work_narrower_than_the_merged_row_is_refused(pool: PgPool) {
     );
     assert_eq!(to_move(&dry.stdout), 4, "{}", dry.show());
     let manifest = scratch("split.jsonl");
-    let r = run_op(
+    let r = apply_op(
         &pool,
         &[
             "split-paper",
@@ -601,7 +621,7 @@ async fn narrowest_gives_each_work_the_row_its_claims_need_and_reverses(pool: Pg
         "--reason",
         "test",
     ]);
-    let apply = run_op(&pool, &args).await;
+    let apply = apply_op(&pool, &args).await;
     assert_eq!(apply.code, 0, "{}", apply.show());
     let open_row = paper_by_key(&pool, &work_key(merged, "open", Some("Open")))
         .await
@@ -679,7 +699,7 @@ async fn a_reversal_never_widens_the_edge_of_a_claim_made_private_since(pool: Pg
     let works = scratch("works.tsv");
     std::fs::write(&works, format!("{t}\tmixed\n")).unwrap();
     let manifest = scratch("split.jsonl");
-    let apply = run_op(
+    let apply = apply_op(
         &pool,
         &[
             "split-paper",
@@ -747,7 +767,7 @@ async fn a_work_of_two_groups_fits_no_row_and_is_refused(pool: PgPool) {
     let works = scratch("works.tsv");
     std::fs::write(&works, format!("{t}\ttwo-groups\n")).unwrap();
     let manifest = scratch("split.jsonl");
-    let r = run_op(
+    let r = apply_op(
         &pool,
         &[
             "split-paper",
@@ -807,7 +827,7 @@ async fn a_reversal_waits_for_an_uncommitted_narrowing(pool: &PgPool, end: End) 
     args.extend(["--work-visibility", "narrowest", "--apply"]);
     args.extend(["--confirm-count", "4", "--manifest-out", p(&manifest)]);
     args.extend(["--reason", "test"]);
-    let apply = run_op(pool, &args).await;
+    let apply = apply_op(pool, &args).await;
     assert_eq!(apply.code, 0, "{}", apply.show());
 
     let (sql, id) = match end {
@@ -907,4 +927,73 @@ async fn a_reversal_waits_for_the_merged_paper_being_narrowed(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_reversal_waits_for_a_claim_being_narrowed(pool: PgPool) {
     a_reversal_waits_for_an_uncommitted_narrowing(&pool, End::Claim).await;
+}
+
+/// The dry run showed a group's row; the claim is public by the time of the
+/// apply, so the row would be too, titled for readers nobody approved.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_whose_rows_have_other_readers_than_the_dry_run_is_refused(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "split-paper-widened").await;
+    let merged = paper(&pool, "unknown").await;
+    let t = fixture::seed_group_claim(&pool, agent, group, "split thesis, then public").await;
+    ingest_edges(&pool, merged, t, agent).await;
+    let works = scratch("works.tsv");
+    std::fs::write(&works, format!("{t}\tone\tConfidential Title\n")).unwrap();
+    let manifest = scratch("split.jsonl");
+    let merged_arg = merged.to_string();
+    let mut args = vec!["split-paper", "--paper", &merged_arg, "--works", p(&works)];
+    args.extend(["--work-visibility", "narrowest"]);
+    let dry = run_op(&pool, &args).await;
+    assert!(
+        dry.stdout.contains(&format!("new row: group {group}")),
+        "{}",
+        dry.show()
+    );
+    let digest = confirmed(&dry);
+    args.extend(["--apply", "--confirm-count", "2"]);
+    args.extend(["--manifest-out", p(&manifest), "--reason", "test"]);
+    let without = run_op(&pool, &args).await;
+    assert_eq!(without.code, 1, "{}", without.show());
+    assert!(
+        without.stderr.contains("needs --confirm-tenancy"),
+        "{}",
+        without.show()
+    );
+
+    // Stands in for the audited publicize act, whose own tests are elsewhere.
+    let widening: Vec<String> = sqlx::query_scalar(
+        "SELECT tgname::text FROM pg_trigger WHERE tgrelid = 'public.claims'::regclass \
+            AND tgfoid = 'public.epigraph_claims_block_widening()'::regprocedure",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(!widening.is_empty());
+    for trigger in &widening {
+        sqlx::query(&format!("ALTER TABLE claims DISABLE TRIGGER {trigger}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE claims SET visibility = 'public' WHERE id = $1")
+        .bind(t)
+        .execute(&pool)
+        .await
+        .expect("widen the thesis");
+
+    args.extend(["--confirm-tenancy", &digest]);
+    let r = run_op(&pool, &args).await;
+    assert_eq!(r.code, 1, "{}", r.show());
+    assert!(
+        r.stderr.contains("--confirm-tenancy is not the digest"),
+        "{}",
+        r.show()
+    );
+    let titled: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM papers WHERE title = 'Confidential Title'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(titled, 0);
+    assert!(!manifest.exists());
 }

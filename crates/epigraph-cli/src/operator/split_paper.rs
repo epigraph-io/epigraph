@@ -88,11 +88,14 @@
 //!
 //! Maintenance DSN only. A dry run is READ-ONLY. `--apply` needs `--works`,
 //! `--confirm-count` (the dry run's `to_move` under the same works file),
-//! `--manifest-out` (a new file) and `--reason`, and refuses a merged row
-//! whose key is not a placeholder. It runs in ONE transaction under
+//! `--confirm-tenancy` (the dry run's digest of each work's title and who may
+//! read its new row: [`tenancy_digest`]), `--manifest-out` (a new file) and
+//! `--reason`, and refuses a merged row whose key is not a placeholder. It runs in ONE transaction under
 //! `lock_timeout` (a merged row holds a few thousand edges), holding the
 //! advisory lock [`LOCK_NAME`]; the plan is recomputed inside it and must
-//! still equal the confirmed count. The manifest (the new rows, and every
+//! still equal the confirmed count and digest, so a claim made public, or
+//! narrowed, since the dry run is refused rather than titled for readers nobody
+//! approved. The manifest (the new rows, and every
 //! re-pointed edge) is `fsync`ed BEFORE the commit and gets a `committed`
 //! line after it. One `security_events` row. The merged row and its asserted
 //! claims are locked against a tenancy change until the commit, so a claim
@@ -275,6 +278,7 @@ pub struct Options {
     pub works_out: Option<PathBuf>,
     pub apply: bool,
     pub confirm_count: Option<u64>,
+    pub confirm_tenancy: Option<String>,
     pub manifest_out: Option<PathBuf>,
     pub reason: String,
     pub lock_timeout: String,
@@ -283,8 +287,9 @@ pub struct Options {
 /// Refuse a bad option set before any connection.
 ///
 /// # Errors
-/// Under `--apply`: no `--works`, `--confirm-count`, `--manifest-out` or
-/// `--reason`, or a manifest path that exists. A `--works-out` that exists.
+/// Under `--apply`: no `--works`, `--confirm-count`, `--confirm-tenancy`,
+/// `--manifest-out` or `--reason`, or a manifest path that exists. A
+/// `--works-out` that exists.
 pub fn validate(o: &Options) -> anyhow::Result<()> {
     if let Some(p) = &o.works_out {
         if p.exists() {
@@ -300,6 +305,9 @@ pub fn validate(o: &Options) -> anyhow::Result<()> {
         }
         if o.confirm_count.is_none() {
             bail!("--apply needs --confirm-count <the dry run's to_move>");
+        }
+        if o.confirm_tenancy.is_none() {
+            bail!("--apply needs --confirm-tenancy <the digest the dry run printed>");
         }
         let Some(path) = &o.manifest_out else {
             bail!("--apply needs --manifest-out <a new file>");
@@ -711,6 +719,29 @@ pub fn plan(shape: &Shape, works: &Works, mode: WorkVisibility) -> anyhow::Resul
     Ok(out)
 }
 
+/// What `--confirm-tenancy` repeats back: a digest of each work's label, title
+/// and key, and of its new row's tenancy.
+#[must_use]
+pub fn tenancy_digest(plan: &Plan) -> String {
+    let mut h = blake3::Hasher::new();
+    for w in &plan.works {
+        let row = w
+            .tenancy
+            .as_ref()
+            .map_or_else(|| "none fits".to_string(), Tenancy::describe);
+        for field in [
+            w.label.as_str(),
+            w.title.as_deref().unwrap_or(""),
+            w.key.as_str(),
+            row.as_str(),
+        ] {
+            h.update(field.as_bytes());
+            h.update(b"\x1f");
+        }
+    }
+    h.finalize().to_hex()[..16].to_string()
+}
+
 fn describe(
     shape: &Shape,
     plan: &Plan,
@@ -760,7 +791,11 @@ fn describe(
             asserts,
             w.edges.len() - asserts,
         )?;
-        if mode == WorkVisibility::Narrowest {
+        if mode == WorkVisibility::Merged {
+            if let Some(t) = &w.tenancy {
+                writeln!(out, "  new row: {} (the merged row's)", t.describe())?;
+            }
+        } else {
             match &w.tenancy {
                 Some(t) => writeln!(
                     out,
@@ -983,8 +1018,8 @@ pub struct Report {
 /// # Errors
 /// No such paper; a works file that does not parse or names a non-thesis;
 /// under `--apply`, a key that is not a placeholder, the lock held, a
-/// `--confirm-count` that is not the plan's, or a statement failing (the one
-/// transaction rolls back).
+/// `--confirm-count` or `--confirm-tenancy` that is not the plan's, or a
+/// statement failing (the one transaction rolls back).
 pub async fn run(
     conn: &mut PgConnection,
     o: &Options,
@@ -1014,8 +1049,10 @@ pub async fn run(
         writeln!(
             out,
             "DRY RUN: read-only; nothing was written. --apply --works <reviewed file> \
-             --confirm-count {} --manifest-out <new file> --reason <text> splits the paper.",
-            p.to_move
+             --confirm-count {} --confirm-tenancy {} --manifest-out <new file> --reason <text> \
+             splits the paper.",
+            p.to_move,
+            tenancy_digest(&p)
         )?;
         return Ok(Report {
             to_move: p.to_move,
@@ -1082,6 +1119,13 @@ async fn apply(
              work's row the narrowest tenancy its claims need (--work-visibility narrowest). \
              Nothing was written",
             p.narrower
+        );
+    }
+    if o.confirm_tenancy.as_deref() != Some(tenancy_digest(&p).as_str()) {
+        bail!(
+            "refusing --apply: --confirm-tenancy is not the digest of the rows above: the \
+             readers of a work's new row, or its title, are not those of the dry run. Re-run \
+             the dry run and review them. Nothing was written"
         );
     }
     let path = o

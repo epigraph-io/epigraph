@@ -2161,6 +2161,10 @@ enum Command {
         /// Under `--apply`, the dry run's `to_move` (same works file).
         #[arg(long)]
         confirm_count: Option<u64>,
+        /// Under `--apply`, the digest the dry run printed of each work's
+        /// new row: its title and who may read it.
+        #[arg(long)]
+        confirm_tenancy: Option<String>,
         /// Where to write the undo manifest (must not exist).
         #[arg(long)]
         manifest_out: Option<PathBuf>,
@@ -3561,6 +3565,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         work_visibility,
         apply,
         confirm_count,
+        confirm_tenancy,
         manifest_out,
         reason,
         lock_timeout,
@@ -3573,6 +3578,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             work_visibility: *work_visibility,
             apply: *apply,
             confirm_count: *confirm_count,
+            confirm_tenancy: confirm_tenancy.clone(),
             manifest_out: manifest_out.clone(),
             reason: reason.clone(),
             lock_timeout: lock_timeout.clone(),
