@@ -756,7 +756,8 @@ wrote. Only a person may narrow: an operated agent or a service is refused.
 
 - `to: "group"` takes PUBLIC claims back to their owning group. The caller
   must be a live member of that group.
-- `to: "private"` takes TEAM claims back to the caller's home group.
+- `to: "private"` takes TEAM claims back to the caller's home group. A claim
+  already in the caller's own personal group is refused: it is private.
 
 **When it is admitted.**
 

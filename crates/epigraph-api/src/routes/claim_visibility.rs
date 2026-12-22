@@ -209,6 +209,23 @@ fn require_write(
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])
 }
 
+/// Refuse a request that is not a person making the call themselves
+/// (spec ruling R1): a human client's own token, not an agent client's and
+/// not a delegated run's. The act's definer then confirms the principal is a
+/// registered human operator.
+fn require_person(
+    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    act: &str,
+) -> Result<(), ApiError> {
+    if auth_ctx.is_some_and(|a| a.0.is_persons_own_token()) {
+        Ok(())
+    } else {
+        Err(ApiError::from(
+            epigraph_db::repos::claim_visibility::not_a_persons_request(act),
+        ))
+    }
+}
+
 fn bounded(ids: &[Uuid]) -> Result<(), ApiError> {
     if ids.is_empty() || ids.len() > 500 {
         return Err(ApiError::ValidationError {
@@ -295,7 +312,8 @@ pub async fn publicize_claims(
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Json(body): Json<PublicizeClaimsRequest>,
 ) -> Result<Json<VisibilityActResponse>, ApiError> {
-    require_write(auth_ctx, "POST /api/v1/claims/publicize")?;
+    require_write(auth_ctx.clone(), "POST /api/v1/claims/publicize")?;
+    require_person(auth_ctx, "publicize_claims")?;
     let target = target_of(&body.claim_ids, body.selection.as_ref())?;
     let mut tx = state.write_as(&viewer, "publicize_claims").await?;
     // The act and the moved claims' cached-belief refold, in this transaction
@@ -373,7 +391,8 @@ pub async fn share_claims_with_team(
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Json(body): Json<ShareClaimsWithTeamRequest>,
 ) -> Result<Json<VisibilityActResponse>, ApiError> {
-    require_write(auth_ctx, "POST /api/v1/claims/share-with-team")?;
+    require_write(auth_ctx.clone(), "POST /api/v1/claims/share-with-team")?;
+    require_person(auth_ctx, "share_claims_with_team")?;
     let target = target_of(&body.claim_ids, body.selection.as_ref())?;
     let mut tx = state.write_as(&viewer, "share_claims_with_team").await?;
     let report = visibility_act::act(

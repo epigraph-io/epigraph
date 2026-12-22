@@ -223,7 +223,7 @@ async fn derived_tenancy(pool: &PgPool, claim: Uuid) -> Vec<(String, Uuid)> {
 async fn a_default_write_lands_in_the_team_and_only_members_read_it(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "acme-team").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "vis-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "vis-bob").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "vis-carol").await;
     add_member(&pool, t, alice, "writer").await;
@@ -262,7 +262,7 @@ async fn a_default_write_lands_in_the_team_and_only_members_read_it(pool: PgPool
 async fn private_and_public_writes(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "vis-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "vis-bob").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "vis-carol").await;
     add_member(&pool, t, alice, "writer").await;
@@ -486,7 +486,7 @@ async fn an_operated_agent_writes_into_its_humans_team(pool: PgPool) {
 async fn a_resubmit_with_another_visibility_returns_the_existing_claim_flagged(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "vis-alice").await;
     add_member(&pool, t, alice, "writer").await;
     let first = write_as(&pool, &s, alice, submit("said once", Some("public"), None))
         .await
@@ -555,8 +555,8 @@ async fn publicized_events(pool: &PgPool) -> Vec<(Option<Uuid>, serde_json::Valu
 async fn a_team_admin_publicizes_and_others_are_refused(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "vis-writer").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "vis-admin").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "vis-writer").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "vis-admin").await;
     let (carol, _) = fixture::seed_agent_with_group(&pool, "vis-stranger").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, eve, "admin").await;
@@ -696,8 +696,8 @@ async fn a_team_admin_publicizes_and_others_are_refused(pool: PgPool) {
 async fn publicizing_a_claim_a_group_plan_executes_keeps_the_plans_edge_the_plans(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "vis-writer").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "vis-admin").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "vis-writer").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "vis-admin").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, eve, "admin").await;
     let c = claim_of(
@@ -775,7 +775,7 @@ async fn publicizing_a_claim_a_group_plan_executes_keeps_the_plans_edge_the_plan
 async fn a_sealed_claim_is_refused_and_074_still_holds(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "vis-admin").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "vis-admin").await;
     add_member(&pool, t, eve, "admin").await;
     let c = claim_of(
         &write_as(&pool, &s, eve, submit("sealed finding", None, None))
@@ -828,7 +828,7 @@ async fn a_private_claim_is_shared_with_a_team_the_author_writes(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
     let other = team(&pool, "not-mine").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "vis-alice").await;
     let (bob, _) = fixture::seed_agent_with_group(&pool, "vis-bob").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, bob, "reader").await;
@@ -903,7 +903,7 @@ async fn a_temp_table_planted_by_the_caller_cannot_steer_publicize_or_share(pool
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
     let other = team(&pool, "not-mine").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "vis-alice").await;
     add_member(&pool, t, alice, "writer").await;
     let team_claim = claim_of(
         &write_as(&pool, &s, alice, submit("team finding", None, None))
@@ -1089,8 +1089,8 @@ async fn publicize_decides_on_the_owner_a_concurrent_change_commits(pool: PgPool
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
     let other = team(&pool, "elsewhere").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "vis-writer").await;
-    let (eve, _) = fixture::seed_agent_with_group(&pool, "vis-admin").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "vis-writer").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "vis-admin").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, eve, "admin").await;
     add_member(&pool, other, eve, "writer").await;
@@ -1130,7 +1130,7 @@ async fn share_decides_on_the_owner_a_concurrent_change_commits(pool: PgPool) {
     let s = app_role(&pool).await;
     let t = team(&pool, "team").await;
     let other = team(&pool, "elsewhere").await;
-    let (alice, home) = fixture::seed_agent_with_group(&pool, "vis-alice").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "vis-alice").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, other, alice, "reader").await;
     let c = claim_of(
@@ -1735,4 +1735,73 @@ async fn a_person_sets_their_own_profile_visibility_and_an_agent_cannot(pool: Pg
     .await
     .expect("audit");
     assert_eq!(audited, 2, "one audit row per successful call");
+}
+
+/// Both acts are a person's own (share-with-team ruling R1): the same
+/// registered person, who may do both, is refused on a stdio session, on an
+/// agent client's token naming them and on a run token delegated by them.
+/// Nothing moves, and their own token then does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_persons_own_token_shares_or_publicizes(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
+    let t = team(&pool, "a team").await;
+    add_member(&pool, t, alice, "admin").await;
+    let c = fixture::seed_group_claim(&pool, alice, home, "alice's draft").await;
+    let av = viewer(&pool, alice).await;
+    let agent_client = AuthContext {
+        client_type: ClientType::Agent,
+        ..token(alice)
+    };
+    let delegated = AuthContext {
+        delegated_by: Some(Uuid::new_v4()),
+        ..token(alice)
+    };
+    let own = token(alice);
+    let share = |auth| {
+        share_claims_with_team(
+            &s.server,
+            &av,
+            ShareClaimsWithTeamParams {
+                claim_ids: vec![c.to_string()],
+                selection: None,
+                dry_run: None,
+                group_id: t.to_string(),
+                reason: "test".to_string(),
+            },
+            auth,
+        )
+    };
+    let publish = |auth| {
+        publicize_claims(
+            &s.server,
+            &av,
+            PublicizeClaimsParams {
+                claim_ids: vec![c.to_string()],
+                selection: None,
+                dry_run: None,
+                reason: "test".to_string(),
+            },
+            auth,
+        )
+    };
+    for (who, auth) in [
+        ("stdio", None),
+        ("an agent client's token", Some(&agent_client)),
+        ("a delegated run token", Some(&delegated)),
+    ] {
+        for (act, err) in [
+            ("share", share(auth).await.expect_err(who)),
+            ("publicize", publish(auth).await.expect_err(who)),
+        ] {
+            assert!(err.message.contains("person"), "{who}, {act}: {err:?}");
+        }
+        assert_eq!(
+            tenancy(&pool, "claims", c).await,
+            ("group".to_string(), home),
+            "{who}"
+        );
+    }
+    share(Some(&own)).await.expect("their own token shares");
+    publish(Some(&own)).await.expect("and publishes");
 }

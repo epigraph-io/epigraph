@@ -913,8 +913,18 @@ async fn no_public_hnsw_index_exists(pool: PgPool) {
 /// that after the undos of the later re-statements, newest first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_062_is_idempotent(pool: PgPool) {
+    // 439 re-states 430's share, 413's publicize and 396's narrow, so its undo
+    // runs before theirs (its runbook's ORDER note).
+    let undo_439 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/439-undo.sql"),
+    )
+    .expect("439-undo.sql");
+    sqlx::raw_sql(&undo_439)
+        .execute(&pool)
+        .await
+        .expect("the 439 undo applies at head");
     // 430 re-states 406's share (and 253's legacy re-own), and 406's undo
-    // refuses a share body that is not 406's, so 430's undo runs first (its
+    // refuses a share body that is not 406's, so 430's undo runs next (its
     // runbook's ORDER note).
     let undo_430 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/430-undo.sql"),
@@ -923,7 +933,7 @@ async fn migration_062_is_idempotent(pool: PgPool) {
     sqlx::raw_sql(&undo_430)
         .execute(&pool)
         .await
-        .expect("the 430 undo applies at head");
+        .expect("the 430 undo applies next");
     // 426 re-states 405's `epigraph_node_tenancy` (the experiment arms),
     // whose body 405's undo checks, so its undo runs before 405's.
     let undo_426 = std::fs::read_to_string(

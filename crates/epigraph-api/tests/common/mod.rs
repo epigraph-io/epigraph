@@ -749,6 +749,24 @@ pub async fn test_bearer_token_with_seeded_client_for_agent(
     reason = "shared integration-test fixture: `tests/common/mod.rs` is compiled into every `epigraph-api` integration-test binary, and each binary uses only the subset of helpers it needs, so `dead_code` fires in the others"
 )]
 pub fn mint_token_with_agent(scopes: &[&str], agent_id: Uuid) -> String {
+    mint_token(scopes, agent_id, "agent")
+}
+
+/// [`mint_token_with_agent`] for a PERSON's own token (client type `human`),
+/// which `POST /api/v1/claims/share-with-team` and `/publicize` require.
+#[allow(
+    dead_code,
+    reason = "shared integration-test fixture: `tests/common/mod.rs` is compiled into every `epigraph-api` integration-test binary, and each binary uses only the subset of helpers it needs, so `dead_code` fires in the others"
+)]
+pub fn mint_person_token(scopes: &[&str], agent_id: Uuid) -> String {
+    mint_token(scopes, agent_id, "human")
+}
+
+#[allow(
+    dead_code,
+    reason = "shared integration-test fixture: `tests/common/mod.rs` is compiled into every `epigraph-api` integration-test binary, and each binary uses only the subset of helpers it needs, so `dead_code` fires in the others"
+)]
+fn mint_token(scopes: &[&str], agent_id: Uuid, client_type: &str) -> String {
     let secret = std::env::var("EPIGRAPH_JWT_SECRET")
         .unwrap_or_else(|_| "epigraph-dev-secret-change-in-production!!".to_string());
     let cfg = epigraph_api::oauth::JwtConfig::from_secret(secret.as_bytes());
@@ -756,7 +774,7 @@ pub fn mint_token_with_agent(scopes: &[&str], agent_id: Uuid) -> String {
         .issue_access_token(
             Uuid::new_v4(),
             scopes.iter().map(|s| (*s).to_string()).collect(),
-            "agent",
+            client_type,
             None,
             Some(agent_id),
             chrono::Duration::minutes(60),

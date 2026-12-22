@@ -103,6 +103,22 @@ fn act_error(e: epigraph_engine::visibility_act::VisibilityActError) -> McpError
     }
 }
 
+/// Refuse a call that is not a person's own signed-in request (spec ruling
+/// R1): a stdio session, an agent client's token, a delegated run token. The
+/// database then confirms the principal is a registered human operator
+/// (`refused_not_human`), on every transport.
+fn require_person(auth: Option<&epigraph_auth::AuthContext>, act: &str) -> Result<(), McpError> {
+    if crate::caller_authority::CallerAuthority::of(auth)
+        .auth()
+        .is_some_and(epigraph_auth::AuthContext::is_persons_own_token)
+    {
+        return Ok(());
+    }
+    Err(visibility_caller_error(
+        epigraph_db::repos::claim_visibility::not_a_persons_request(act),
+    ))
+}
+
 /// `publicize_claims`: group → public, team admins only (D-V2), all or nothing.
 /// By explicit ids, or by a selection walked from a root (backlog 02d9e9a1);
 /// `dry_run` returns the plan and changes nothing.
@@ -117,6 +133,7 @@ pub async fn publicize_claims(
     params: PublicizeClaimsParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    require_person(auth, "publicize_claims")?;
     let target = target_of(&params.claim_ids, params.selection.as_ref())?;
     let dry_run = params.dry_run.unwrap_or(false);
     let caller = server.write_identity(auth, viewer).await?;
@@ -152,6 +169,7 @@ pub async fn share_claims_with_team(
     params: ShareClaimsWithTeamParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    require_person(auth, "share_claims_with_team")?;
     let target = target_of(&params.claim_ids, params.selection.as_ref())?;
     let dry_run = params.dry_run.unwrap_or(false);
     let group = Uuid::parse_str(params.group_id.trim())

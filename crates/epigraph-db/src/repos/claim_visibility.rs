@@ -297,6 +297,21 @@ fn map_vis_error(e: sqlx::Error) -> DbError {
     DbError::from_definer(e, crate::refusal_codes::Family::Vis)
 }
 
+/// Whether a widening act's refusal is about the claim's STATE (a conflict the
+/// caller, a reviewer or an unseal can resolve), not about who is asking.
+fn is_state_refusal(outcome: &str) -> bool {
+    matches!(
+        outcome,
+        "refused_not_private"
+            | "refused_sealed"
+            | "refused_sealed_version"
+            | "refused_sealed_evidence"
+            | "refused_sealed_edge"
+            | "refused_rejected"
+            | "refused_not_committed"
+    )
+}
+
 /// The refusal for one act's classification, or the outcomes when every claim
 /// was acted on. `not_found` wins over every refusal and is answered as a
 /// missing claim (an unreadable claim must not read as "exists, forbidden").
@@ -316,9 +331,7 @@ fn outcomes_or_refusal(
         .filter(|(_, o)| !ok.contains(&o.as_str()))
         .collect();
     if !refused.is_empty() {
-        let state_only = refused
-            .iter()
-            .all(|(_, o)| o == "refused_sealed" || o == "refused_not_private");
+        let state_only = refused.iter().all(|(_, o)| is_state_refusal(o));
         let detail = refused
             .iter()
             .map(|(id, o)| format!("{id}: {}", refusal_text(o)))
@@ -455,12 +468,51 @@ async fn preview_conn(
     Ok(out)
 }
 
+/// The refusal of `act` to a request that is not a person's own (spec ruling
+/// R1): what a front end answers when its token check fails, before the
+/// database is asked. The same words as the definer's `refused_not_human`.
+#[must_use]
+pub fn not_a_persons_request(act: &str) -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::Authority,
+        message: format!(
+            "{act}: refused, and nothing was changed: {}",
+            refusal_text("refused_not_human")
+        ),
+    }
+}
+
 fn refusal_text(outcome: &str) -> &'static str {
     match outcome {
         "refused_not_admin" => {
             "only a live admin of the claim's owning group may publish it (owner decision D-V2)"
         }
         "refused_sealed" => "the claim is sealed (encrypted); unseal it first",
+        // Migration 439: sealed rows the claim would carry with it.
+        "refused_sealed_version" => {
+            "a saved version of the claim is sealed (encrypted) for the group that owns it now; \
+             unseal it first"
+        }
+        "refused_sealed_evidence" => {
+            "evidence on the claim is sealed (encrypted) for the group that owns it now; unseal \
+             it first"
+        }
+        "refused_sealed_edge" => {
+            "an edge on the claim or its evidence is sealed (encrypted) for the group that owns \
+             it now; unseal it first"
+        }
+        "refused_rejected" => {
+            "the claim is a rejected proposal; a rejected proposal is neither shared nor published"
+        }
+        "refused_not_committed" => {
+            "the claim is a proposal nobody has accepted yet; accept it before publishing (it may \
+             be shared with a team for review)"
+        }
+        "refused_share_readers_losing" => {
+            "SHR11 narrowing: maintenance only: someone else who reads your private group does \
+             not read the target team and would lose the claim; add them to the team or remove \
+             them from your group, or an operator moves it (epigraph-operator regroup-claims)"
+        }
         "refused_not_private" => {
             "the claim is not private to your home group (it is public, or already a team's)"
         }
@@ -469,18 +521,20 @@ fn refusal_text(outcome: &str) -> &'static str {
             "you are not a live writer or admin of the group this claim is private to (writing \
              the claim does not count: its owner group's writers control it)"
         }
-        // The same arm's answer on a database below migration 430.
+        // Below migration 430 the author arm; since 439 a registered person
+        // whose home group is another person's (an operator link they carry).
         "refused_not_author" => {
-            "you did not write this claim and are not an admin of the group it is private to"
+            "you did not write this claim, and the group it is private to is not yours alone to \
+             share from"
         }
         "refused_not_team_writer" => {
             "the target is not a team you may write (your own live writer or admin membership)"
         }
-        // Migration 242 (spec ruling R1, backlog ecd842bf).
+        // Spec ruling R1 (migrations 242 and 439).
         "refused_not_human" => {
-            "only a human moves existing work out of its group: you are an operated agent, and \
-             an operated agent does not share or publish work on its own authority, whatever \
-             memberships it holds; your human operator makes this call"
+            "only a registered person, signed in as themselves, moves existing work out of its \
+             group; an agent, a delegated run or a local stdio session does not, whatever \
+             memberships it holds; a person makes this call"
         }
         _ => narrow_refusal_text(outcome),
     }
@@ -1264,7 +1318,7 @@ mod tests {
             Err(DbError::Refused {
                 kind: RefusalKind::Authority,
                 message,
-            }) => assert!(message.contains("operated agent"), "{message}"),
+            }) => assert!(message.contains("registered person"), "{message}"),
             other => panic!("expected an authority refusal, got {other:?}"),
         }
     }

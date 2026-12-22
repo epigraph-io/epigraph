@@ -7208,6 +7208,26 @@ the commit that closes it. No block is open.
   exclusion, both preconditions, the undo). Undo: `docs/runbooks/430-undo.sql` (re-states 406's
   and 253's bodies; guarded; run it before 406-undo or the unguarded 253-undo). **Deploy order:**
   either; the binary built with it words both outcome names.
+- **439**: `visibility_acts_person_gate` (share-with-team P1, `docs/tenancy/share-with-team.md`
+  rulings R1 and R2). Re-states three definers, each md5-gated on its current body (55000 over any
+  other): 430's `epigraph_share_claims_with_team`, 413's `epigraph_publicize_claims`, 396's
+  `epigraph_narrow_claims`. Share and publicize answer `refused_not_human` to every principal that
+  is not a registered human operator (`epigraph_is_human_operator`, 122), so an agent that belongs
+  to nobody and a person whose client is suspended no longer pass; 370's agent-scope door stays and
+  admits no agent. New refusals, from the invoker helper `epigraph_visibility_act_block`:
+  `refused_sealed_version`, `refused_sealed_evidence` (a pinned row stays behind and is not
+  counted), `refused_sealed_edge`, `refused_rejected` and, for publicize, `refused_not_committed`.
+  Share alone: `refused_share_readers_losing` while a live member of the home group, the caller's
+  own operated agents aside, does not read the target (`epigraph_share_readers_losing`); and
+  `refused_not_author` for a claim the caller did not write while their home group is an operator's
+  (an operator link they still carry). `epigraph_narrow_claims` to `private` answers
+  `refused_not_narrowable` for a claim already in the caller's own personal group. No row is
+  rewritten; the audit rows keep `migration` 354. Pinned by
+  `epigraph-db/tests/visibility_acts_person_gate_439.rs`. Undo: `docs/runbooks/439-undo.sql`
+  (re-states the three predecessors; guarded; run it before 430-undo, 413-undo and 396-undo).
+  **Deploy order:** either; register every person who shares BEFORE it
+  (`epigraph-operator register-human-operator`), they are refused otherwise. **Applied to
+  throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

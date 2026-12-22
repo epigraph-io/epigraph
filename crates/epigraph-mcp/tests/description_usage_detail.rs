@@ -184,8 +184,8 @@ const USAGE_DETAIL: &[(&str, &str, &str)] = &[
     ),
     (
         "publicize_claims",
-        "even one that is itself an admin: its human makes the call",
-        "the operated-agent refusal",
+        "every agent is refused, whatever memberships it holds",
+        "the person-only rule",
     ),
     (
         "query_claims",
