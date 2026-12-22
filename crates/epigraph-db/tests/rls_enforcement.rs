@@ -546,6 +546,9 @@ const PROTECTED: &[&str] = &[
     // tenancy, a result its experiment's.
     "experiments",
     "experiment_results",
+    // Migration 442 (backlog 15fc940e): maintenance-only, one bypass-only policy
+    // for every command.
+    "experiment_entities",
 ];
 
 // ===========================================================================

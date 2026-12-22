@@ -211,10 +211,11 @@ anything added in 0.8.1–0.8.6 without confirming prod's patch version.
   exemption row is gone. OPEN residuals: no trigger re-meets an edge between
   an experiment or result and a non-claim endpoint (`result_of`, `analyzes`)
   when the hypothesis is later re-tenanted (`regroup-claims` re-meets them
-  itself; a restriction, publicize or share does not), and
-  `experiment_entities` is
-  unclassified, an instance-wide registry with no derivable owner, pending a
-  ruling with `entities`), `counterfactual_scenarios.scenario_a` / `scenario_b`,
+  itself; a restriction, publicize or share does not). The family's third
+  table, `experiment_entities`, is MAINTENANCE-ONLY since migration 442
+  (backlog 15fc940e): no application reader or writer, so FORCEd row security
+  with one bypass-only policy; revisit the class if a writer appears. The
+  `entities` registry is still unclassified), `counterfactual_scenarios.scenario_a` / `scenario_b`,
   `learning_events.lesson` / `resolution`, `match_candidates.verifier_rationale`
   (whose `(claim_a, claim_b)` pair is itself a near-duplicate oracle over the
   private corpus), and `behavioral_executions.goal_text` / `goal_embedding`
