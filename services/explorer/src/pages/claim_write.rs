@@ -12,7 +12,9 @@
 //! - `POST step=confirm` takes that entry (once, and only for the session,
 //!   claim and action it was made for), reads the claim again and applies the
 //!   preview's checks to it, then sends the entry as stored: the browser
-//!   cannot change what was confirmed. `step=edit` goes back to the form.
+//!   cannot change what was confirmed, and a claim that is not the one that
+//!   was shown ([`Seen`]) is not written to. `step=edit` goes back to the
+//!   form.
 //!
 //! Taking the entry uses it up, whatever follows: a refused confirmation is
 //! started again from the form, so one preview can never send twice.
@@ -137,6 +139,10 @@ const UNKNOWN: &str = "EpiGraph did not answer, so we cannot tell whether the ch
      Check the claim before you try again.";
 const CONTENT_CHANGED: &str = "The claim's text has changed since you reviewed this. Nothing \
      was sent. Start again from the current text.";
+const ENCRYPTED_SINCE: &str = "The claim has been encrypted since you reviewed this. Nothing \
+     was sent. Start again if you still want to do this.";
+const TRUTH_CHANGED: &str = "The claim's truth value has changed since you reviewed this. \
+     Nothing was sent. Start again from the current value.";
 const NOT_OWNER: &str = "Only people who can write for the group that owns this claim can \
      do this.";
 
@@ -181,18 +187,52 @@ enum Owner {
     Session(SessionId),
 }
 
+/// The claim as the preview showed it.
+#[derive(Clone, PartialEq)]
+struct Seen {
+    /// SHA-256 of the text; of the sealed text too when it is encrypted.
+    text: [u8; 32],
+    encrypted: bool,
+    truth_value: Option<f64>,
+}
+
+impl Seen {
+    fn of(claim: &ClaimResponse) -> Self {
+        let mut text = Sha256::new_with_prefix(claim.content.as_bytes());
+        if let Some(sealed) = &claim.encrypted_content {
+            text.update([0]);
+            text.update(sealed.as_bytes());
+        }
+        Self {
+            text: text.finalize().into(),
+            encrypted: claim.encrypted_content.is_some(),
+            truth_value: claim.truth_value,
+        }
+    }
+
+    /// Why a write previewed on this claim must not go to `now`, if it must
+    /// not. The truth value counts for a supersession only: the form offers
+    /// it for editing, and the other two do not touch it.
+    fn changed(&self, now: &Self, action: ClaimAction) -> Option<&'static str> {
+        if now.encrypted && !self.encrypted {
+            Some(ENCRYPTED_SINCE)
+        } else if now.text != self.text {
+            Some(CONTENT_CHANGED)
+        } else if action == ClaimAction::Supersede && now.truth_value != self.truth_value {
+            Some(TRUTH_CHANGED)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Pending {
     owner: Owner,
     session: SessionId,
     claim: Uuid,
-    /// [`content_hash`] of the claim as the preview showed it.
-    previewed: [u8; 32],
+    seen: Seen,
     write: ClaimWrite,
-}
-
-fn content_hash(claim: &ClaimResponse) -> [u8; 32] {
-    Sha256::digest(claim.content.as_bytes()).into()
 }
 
 /// Checked writes that have been previewed but not confirmed, by token.
@@ -528,26 +568,56 @@ struct ResultPage {
     s: Subject,
     heading: &'static str,
     outcome: Outcome,
-    /// What was sent, so refused text is not lost.
+    /// What was entered or sent, so refused text is not lost.
     sent: Vec<Sent>,
 }
 
-fn sent_view(write: &ClaimWrite) -> Vec<Sent> {
-    let row = |label, value: &str| Sent {
+fn row(label: &'static str, value: &str) -> Sent {
+    Sent {
         label,
         value: value.to_string(),
+    }
+}
+
+fn challenge_label(challenge_type: &str) -> &str {
+    CHALLENGE_TYPES
+        .iter()
+        .find(|(v, _)| *v == challenge_type)
+        .map_or(challenge_type, |(_, l)| l)
+}
+
+/// What was typed into a form that could not be checked, so it is not lost.
+fn typed_view(input: &Input, action: ClaimAction) -> Vec<Sent> {
+    let mut rows = match action {
+        ClaimAction::Challenge => vec![
+            row("Challenge", challenge_label(&input.challenge_type)),
+            row("Explanation", &input.explanation),
+        ],
+        ClaimAction::Label => {
+            let remove = input.remove.iter().map(|l| row("Remove label", l));
+            std::iter::once(row("Add labels", &input.add))
+                .chain(remove)
+                .collect()
+        }
+        ClaimAction::Supersede => vec![
+            row("New text", &input.content),
+            row("Truth value", &input.truth_value),
+            row("Reason", &input.reason),
+        ],
     };
+    rows.retain(|r| !r.value.trim().is_empty());
+    rows
+}
+
+fn sent_view(write: &ClaimWrite) -> Vec<Sent> {
     match write {
         ClaimWrite::Challenge {
             challenge_type,
             explanation,
-        } => {
-            let label = CHALLENGE_TYPES
-                .iter()
-                .find(|(v, _)| v == challenge_type)
-                .map_or(challenge_type.as_str(), |(_, l)| l);
-            vec![row("Challenge", label), row("Explanation", explanation)]
-        }
+        } => vec![
+            row("Challenge", challenge_label(challenge_type)),
+            row("Explanation", explanation),
+        ],
         ClaimWrite::Label { add, remove } => add
             .iter()
             .map(|l| row("Add label", l))
@@ -635,7 +705,7 @@ async fn read_claim(
         ));
     }
     let claim = api.claim(id).await.map_err(not_found_as("claim"))?;
-    // The successor would hold in clear what the original keeps encrypted.
+    // An encrypted claim cannot be superseded from the Explorer.
     if action == ClaimAction::Supersede && claim.encrypted_content.is_some() {
         return Err(AppError::BadRequest(
             "This claim is encrypted; it cannot be superseded from the Explorer.".into(),
@@ -704,9 +774,25 @@ async fn submit(
         );
         return Err(AppError::Forbidden(BAD_CSRF.into()));
     }
+    // The claim cannot be read or written to: the answer keeps the text.
+    let unusable = |e: AppError, text: Vec<Sent>| -> Result<Response, AppError> {
+        if matches!(e, AppError::Unauthorized | AppError::SessionExpired) {
+            return Err(e);
+        }
+        tracing::info!(
+            action = action.slug(),
+            kind = e.kind(),
+            "claim action refused: the claim cannot be used"
+        );
+        let why = format!("{} Nothing was sent.", e.public_message());
+        result("Nothing was sent", e.status(), Outcome::Notice(why), text)
+    };
     // 4. Check and preview: nothing is written.
     if form.step == Step::Preview {
-        let claim = read_claim(state, &user, id, action).await?;
+        let claim = match read_claim(state, &user, id, action).await {
+            Ok(claim) => claim,
+            Err(e) => return unusable(e, typed_view(&form.input, action)),
+        };
         let subject = Subject::new(state, id, action);
         let write = match form.input.check(action, &claim) {
             Ok(write) => write,
@@ -722,7 +808,7 @@ async fn submit(
                 owner: me.map_or_else(|| Owner::Session(session.clone()), Owner::Person),
                 session: session.clone(),
                 claim: id,
-                previewed: content_hash(&claim),
+                seen: Seen::of(&claim),
                 write,
             }),
             confirm_label: confirm_label(action),
@@ -740,7 +826,10 @@ async fn submit(
         );
     };
     if form.step == Step::Edit {
-        let claim = read_claim(state, &user, id, action).await?;
+        let claim = match read_claim(state, &user, id, action).await {
+            Ok(claim) => claim,
+            Err(e) => return unusable(e, sent_view(&held.write)),
+        };
         let subject = Subject::new(state, id, action);
         let input = Input::from_write(held.write);
         return form_page(user.ctx, subject, &grant, &claim, input, None);
@@ -750,26 +839,27 @@ async fn submit(
     let sent = sent_view(&held.write);
     let now = match read_claim(state, &user, id, action).await {
         Ok(claim) => claim,
-        Err(e @ (AppError::Unauthorized | AppError::SessionExpired)) => return Err(e),
-        Err(e) => {
-            tracing::info!(
-                action = action.slug(),
-                kind = e.kind(),
-                "claim action refused at confirmation"
-            );
-            let why = format!("{} Nothing was sent.", e.public_message());
-            return result("Nothing was sent", e.status(), Outcome::Notice(why), sent);
-        }
+        Err(e) => return unusable(e, sent),
     };
-    if action == ClaimAction::Supersede && content_hash(&now) != held.previewed {
+    if let Some(why) = held.seen.changed(&Seen::of(&now), action) {
         return result(
             "Nothing was sent",
             StatusCode::CONFLICT,
-            Outcome::Notice(CONTENT_CHANGED.into()),
+            Outcome::Notice(why.into()),
             sent,
         );
     }
-    // 7. The one write, with the person's own write grant.
+    // 7. The grant again: signing out while the claim was being read ends it.
+    let still = live_grant(state, &user, NEEDS_SESSION)?;
+    if !still.is_some_and(|g| g.csrf_matches(Some(grant.csrf_token()))) {
+        return result(
+            "Permission needed",
+            StatusCode::FORBIDDEN,
+            Outcome::Notice(GRANT_GONE.into()),
+            sent,
+        );
+    }
+    // 8. The one write, with the person's own write grant.
     match send(state, &grant, id, &held.write).await {
         Ok(ClaimWriteOutcome::Done(w)) => {
             tracing::info!(action = action.slug(), "claim action done");
@@ -927,7 +1017,7 @@ mod tests {
                 owner: Owner::Person(Uuid::new_v4()),
                 session: session.clone(),
                 claim: Uuid::nil(),
-                previewed: [0; 32],
+                seen: Seen::of(&claim("c", 0.5, &[])),
                 write: ClaimWrite::Label {
                     add: vec!["a".into()],
                     remove: vec![],

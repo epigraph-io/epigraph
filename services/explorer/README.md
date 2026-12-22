@@ -233,15 +233,14 @@ sees its refusal, with the text they typed.
    memory for 10 minutes under a random token, at most 5 per person (then their
    own oldest goes).
 3. **Confirm** reads the claim again and sends that stored write, once. It
-   sends nothing if the claim has since been retired, encrypted (supersede) or
-   hidden from this person, or if its text changed (supersede). The token works
-   only for the session, claim and action it was shown for, and is used up
-   even by a refusal, so a second click or an edited request sends nothing.
+   sends nothing if the claim has since been retired, encrypted, reworded or
+   hidden from this person, or (supersede) given another truth value. The token
+   works only for the session, claim and action it was shown for, and is used
+   up even by a refusal, so a second click or an edited request sends nothing.
 
 If the API does not answer (5xx or a timeout), the page says the outcome is
 unknown and does not retry. A retired claim takes none of the three actions.
-An encrypted claim cannot be superseded here,
-because its successor would hold the text in clear.
+An encrypted claim cannot be superseded from the Explorer.
 
 Every other write stays refused. `upstream::claim_write::ClaimAction` is the
 closed list, and `tests/rulings_write.rs` and `tests/claim_write.rs` pin it. The request

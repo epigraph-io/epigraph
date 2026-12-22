@@ -495,7 +495,6 @@ async fn the_longest_accepted_texts_reach_the_confirmation() {
     assert_eq!(res.status, StatusCode::OK);
 }
 
-/// The successor would publish in clear what the original keeps encrypted.
 #[tokio::test]
 async fn an_encrypted_claim_is_not_superseded() {
     let mut claim = claim_json("[encrypted]", &[]);
@@ -535,29 +534,116 @@ async fn assert_confirmation_refused(
 }
 
 #[tokio::test]
-async fn a_claim_encrypted_after_the_preview_is_not_superseded() {
-    let app = app().await;
-    answer(&app, "supersede", ResponseTemplate::new(201)).await;
-    let sid = writer(&app);
-    let token = preview(&app, &sid, "supersede").await;
-    // The text reads the same, so only the encryption check can refuse.
-    let mut claim = claim_json("The current statement.", &["before", "kept"]);
-    claim["encrypted_content"] = json!("b3BhcXVl");
-    claim_becomes(&app, ResponseTemplate::new(200).set_body_json(claim)).await;
-    let bad = StatusCode::BAD_REQUEST;
-    assert_confirmation_refused(&app, &sid, "supersede", &token, bad, "is encrypted").await;
+async fn no_action_is_confirmed_on_a_claim_encrypted_after_the_preview() {
+    for (action, status, why) in [
+        ("challenge", StatusCode::CONFLICT, "has been encrypted"),
+        ("labels", StatusCode::CONFLICT, "has been encrypted"),
+        ("supersede", StatusCode::BAD_REQUEST, "is encrypted"),
+    ] {
+        let app = app().await;
+        answer(&app, action, ResponseTemplate::new(201)).await;
+        let sid = writer(&app);
+        let token = preview(&app, &sid, action).await;
+        // The text reads the same, so only the encryption check can refuse.
+        let mut claim = claim_json("The current statement.", &["before", "kept"]);
+        claim["encrypted_content"] = json!("b3BhcXVl");
+        claim_becomes(&app, ResponseTemplate::new(200).set_body_json(claim)).await;
+        assert_confirmation_refused(&app, &sid, action, &token, status, why).await;
+    }
+}
+
+/// An encrypted claim can still be challenged and labelled, unless its sealed
+/// text changed meanwhile.
+#[tokio::test]
+async fn an_encrypted_claim_is_challenged_and_labelled_while_it_stays_the_same() {
+    for action in ["challenge", "labels"] {
+        let mut claim = claim_json("[encrypted]", &["before", "kept"]);
+        claim["encrypted_content"] = json!("b3BhcXVl");
+        let app = app_with(claim.clone()).await;
+        answer(&app, action, ResponseTemplate::new(200)).await;
+        let sid = writer(&app);
+        let res = preview_and_confirm(&app, &sid, action).await;
+        assert_eq!(res.status, StatusCode::OK, "{action}: {}", res.body);
+        let token = preview(&app, &sid, action).await;
+        claim["encrypted_content"] = json!("b3RoZXI=");
+        claim_becomes(&app, ResponseTemplate::new(200).set_body_json(claim)).await;
+        let res = confirm(&app, &sid, action, &token).await;
+        assert_eq!(res.status, StatusCode::CONFLICT, "{action}");
+        assert_eq!(writes(&app).await.len(), 1, "{action}");
+    }
 }
 
 #[tokio::test]
-async fn a_claim_whose_text_changed_after_the_preview_is_not_superseded() {
-    let app = app().await;
-    answer(&app, "supersede", ResponseTemplate::new(201)).await;
-    let sid = writer(&app);
-    let token = preview(&app, &sid, "supersede").await;
-    let claim = claim_json("Another statement.", &["before", "kept"]);
-    claim_becomes(&app, ResponseTemplate::new(200).set_body_json(claim)).await;
-    let conflict = StatusCode::CONFLICT;
-    assert_confirmation_refused(&app, &sid, "supersede", &token, conflict, "Start again").await;
+async fn no_action_is_confirmed_on_a_claim_whose_text_changed_after_the_preview() {
+    for action in ACTIONS {
+        let app = app().await;
+        answer(&app, action, ResponseTemplate::new(201)).await;
+        let sid = writer(&app);
+        let token = preview(&app, &sid, action).await;
+        let claim = claim_json("Another statement.", &["before", "kept"]);
+        claim_becomes(&app, ResponseTemplate::new(200).set_body_json(claim)).await;
+        let (status, why) = (StatusCode::CONFLICT, "text has changed");
+        assert_confirmation_refused(&app, &sid, action, &token, status, why).await;
+    }
+}
+
+/// The truth value is part of what a supersession replaces. It moves with the
+/// evidence, so it does not stop a challenge or a label.
+#[tokio::test]
+async fn a_changed_truth_value_stops_a_supersession_only() {
+    for action in ACTIONS {
+        let app = app().await;
+        answer(&app, action, ResponseTemplate::new(201)).await;
+        let sid = writer(&app);
+        let token = preview(&app, &sid, action).await;
+        let mut claim = claim_json("The current statement.", &["before", "kept"]);
+        claim["truth_value"] = json!(0.9);
+        claim_becomes(&app, ResponseTemplate::new(200).set_body_json(claim)).await;
+        if action == "supersede" {
+            let (status, why) = (StatusCode::CONFLICT, "truth value has changed");
+            assert_confirmation_refused(&app, &sid, action, &token, status, why).await;
+        } else {
+            let res = confirm(&app, &sid, action, &token).await;
+            assert_eq!(res.status, StatusCode::OK, "{action}: {}", res.body);
+        }
+    }
+}
+
+/// Signing out while the claim is being read again withdraws the write.
+#[tokio::test]
+async fn signing_out_during_the_confirmation_sends_nothing() {
+    for (gone, status) in [
+        ("session", StatusCode::SEE_OTHER),
+        ("grant", StatusCode::FORBIDDEN),
+        ("replaced", StatusCode::FORBIDDEN),
+    ] {
+        let app = app().await;
+        answer(&app, "supersede", ResponseTemplate::new(201)).await;
+        let sid = writer(&app);
+        let token = preview(&app, &sid, "supersede").await;
+        let (sessions, who) = (app.state.sessions.clone(), sid.clone());
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/claims/{CLAIM}")))
+            .respond_with(move |_: &wiremock::Request| {
+                match gone {
+                    "session" => drop(sessions.remove(&who)),
+                    "grant" => drop(sessions.take_write_grant(&who)),
+                    _ => {
+                        let other =
+                            WriteGrant::new("other".into(), Utc::now() + Duration::hours(1));
+                        sessions.set_write_grant(&who, other).unwrap();
+                    }
+                }
+                let claim = claim_json("The current statement.", &["before", "kept"]);
+                ResponseTemplate::new(200).set_body_json(claim)
+            })
+            .with_priority(1)
+            .mount(&app.upstream)
+            .await;
+        let res = confirm(&app, &sid, "supersede", &token).await;
+        assert_eq!(res.status, status, "{gone}: {}", res.body);
+        assert!(writes(&app).await.is_empty(), "{gone}");
+    }
 }
 
 /// Retired, no longer readable, or not checkable: no action is sent.
@@ -586,17 +672,134 @@ async fn no_action_is_confirmed_on_a_claim_retired_or_hidden_after_the_preview()
     }
 }
 
-/// A retired claim has no form either.
+/// A retired claim has no form either, and a current successor in its history
+/// does not make it current.
 #[tokio::test]
-async fn a_retired_claim_has_no_form() {
+async fn a_retired_claim_takes_no_action() {
+    let replaced = json!({"claim_id": CLAIM, "total_versions": 2, "current_version": 2,
+        "versions": [{"claim_id": CLAIM, "version": 1, "is_current": false},
+                     {"claim_id": NEW_CLAIM, "version": 2, "is_current": true}]});
+    for history in [history_json(false), replaced] {
+        let app = app().await;
+        let sid = writer(&app);
+        let mut tokens = Vec::new();
+        for action in ACTIONS {
+            answer(&app, action, ResponseTemplate::new(201)).await;
+            tokens.push(preview(&app, &sid, action).await);
+        }
+        let t = ResponseTemplate::new(200).set_body_json(history);
+        mount_history(&app, t, 1).await;
+        for (action, token) in ACTIONS.into_iter().zip(tokens) {
+            for res in [
+                app.get_as(&page(action), &sid).await,
+                submit(&app, &sid, action, &fields(action)).await,
+                confirm(&app, &sid, action, &token).await,
+            ] {
+                assert_eq!(res.status, StatusCode::BAD_REQUEST, "{action}");
+                assert!(res.body.contains("retired or replaced"), "{}", res.body);
+            }
+        }
+        assert!(writes(&app).await.is_empty());
+    }
+}
+
+// ---- previews waiting for a confirmation -------------------------------------------------------
+
+/// One person's previews, from any number of sessions, push out their own
+/// oldest and nobody else's.
+#[tokio::test]
+async fn a_person_cannot_push_out_anyone_elses_confirmation() {
     let app = app().await;
-    let t = ResponseTemplate::new(200).set_body_json(history_json(false));
-    mount_history(&app, t, 1).await;
-    let sid = writer(&app);
+    answer(&app, "challenge", ResponseTemplate::new(201)).await;
+    let theirs = writer_as(&app, SOMEONE);
+    let kept = preview(&app, &theirs, "challenge").await;
+    let unnamed = writer(&app);
+    let also_kept = preview(&app, &unnamed, "challenge").await;
+
+    let (one, two) = (writer_as(&app, ME), writer_as(&app, ME));
+    let first = preview(&app, &one, "challenge").await;
+    let second = preview(&app, &one, "challenge").await;
+    for _ in 0..4 {
+        preview(&app, &two, "challenge").await;
+    }
+    let res = confirm(&app, &one, "challenge", &first).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "their own oldest");
+    assert!(res.body.contains("several newer ones"), "{}", res.body);
+    let res = confirm(&app, &one, "challenge", &second).await;
+    assert_eq!(res.status, StatusCode::OK, "within the cap");
+
+    // A session whose token names nobody has a cap of its own.
+    let another = writer(&app);
+    for _ in 0..6 {
+        preview(&app, &another, "challenge").await;
+    }
+    for (sid, token) in [(theirs, kept), (unnamed, also_kept)] {
+        let res = confirm(&app, &sid, "challenge", &token).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    }
+}
+
+/// The claim cannot be read at the preview or the edit: the typed text is on
+/// the answer.
+#[tokio::test]
+async fn typed_text_is_kept_when_the_claim_cannot_be_read() {
     for action in ACTIONS {
-        let res = app.get_as(&page(action), &sid).await;
-        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{action}");
-        assert!(res.body.contains("retired or replaced"), "{}", res.body);
+        let app = app().await;
+        let sid = writer(&app);
+        let token = preview(&app, &sid, action).await;
+        claim_becomes(&app, ResponseTemplate::new(503)).await;
+        let edit = [("step", "edit"), ("pending", &token)];
+        for res in [
+            submit(&app, &sid, action, &fields(action)).await,
+            submit(&app, &sid, action, &edit).await,
+        ] {
+            assert_eq!(res.status, StatusCode::BAD_GATEWAY, "{action}");
+            assert!(res.body.contains("Nothing was sent."), "{}", res.body);
+            assert_guarded(&res);
+            let c = contract(action);
+            for (key, value) in c.as_object().unwrap() {
+                let text = match value {
+                    Value::Array(a) => a[0].as_str().unwrap().to_string(),
+                    Value::String(s) if key != "challenge_type" => s.clone(),
+                    Value::String(_) => continue,
+                    other => other.to_string(),
+                };
+                let text = text.replace('\'', "&#39;");
+                assert!(res.body.contains(&text), "{action} {key}: {}", res.body);
+            }
+        }
+    }
+}
+
+// ---- the off switch ------------------------------------------------------------------------------
+
+/// Off, which is the default: no link, and no page for anyone, with nothing
+/// read or sent. The tests above run with it on.
+#[tokio::test]
+async fn turned_off_there_is_no_link_and_no_page() {
+    for env in [&[][..], &[(ENV_CLAIM_WRITES, "false")][..]] {
+        let app = spawn_with(env, Router::new()).await;
+        let sid = writer(&app);
+        for action in ACTIONS {
+            let body = encode(&[("csrf_token", csrf(&app, &sid))]);
+            for res in [
+                app.get(&page(action)).await,
+                app.get_as(&page(action), &sid).await,
+                post(&app, &page(action), Some(&sid), Some(ORIGIN), body).await,
+                submit(&app, &sid, action, &fields(action)).await,
+            ] {
+                assert_eq!(res.status, StatusCode::FORBIDDEN, "{action}");
+                assert!(res.body.contains("turned off"), "{}", res.body);
+            }
+        }
+        assert!(app.data_requests().await.is_empty());
+
+        mount_claim(&app, claim_json("The current statement.", &[])).await;
+        let res = app.get_as(&format!("/explorer/claim/{CLAIM}"), &sid).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+        for action in ACTIONS {
+            assert!(!res.body.contains(&page(action)), "{action}");
+        }
     }
 }
 
@@ -967,72 +1170,4 @@ async fn the_claim_page_links_the_actions_for_a_signed_in_session() {
         assert!(!guest.body.contains(&link), "{action}");
     }
     assert!(PUBLIC_BASE.starts_with(ORIGIN));
-}
-
-// ---- previews waiting for a confirmation -------------------------------------------------------
-
-/// One person's previews, from any number of sessions, push out their own
-/// oldest and nobody else's.
-#[tokio::test]
-async fn a_person_cannot_push_out_anyone_elses_confirmation() {
-    let app = app().await;
-    answer(&app, "challenge", ResponseTemplate::new(201)).await;
-    let theirs = writer_as(&app, SOMEONE);
-    let kept = preview(&app, &theirs, "challenge").await;
-    let unnamed = writer(&app);
-    let also_kept = preview(&app, &unnamed, "challenge").await;
-
-    let (one, two) = (writer_as(&app, ME), writer_as(&app, ME));
-    let first = preview(&app, &one, "challenge").await;
-    let second = preview(&app, &one, "challenge").await;
-    for _ in 0..4 {
-        preview(&app, &two, "challenge").await;
-    }
-    let res = confirm(&app, &one, "challenge", &first).await;
-    assert_eq!(res.status, StatusCode::CONFLICT, "their own oldest");
-    assert!(res.body.contains("several newer ones"), "{}", res.body);
-    let res = confirm(&app, &one, "challenge", &second).await;
-    assert_eq!(res.status, StatusCode::OK, "within the cap");
-
-    // A session whose token names nobody has a cap of its own.
-    let another = writer(&app);
-    for _ in 0..6 {
-        preview(&app, &another, "challenge").await;
-    }
-    for (sid, token) in [(theirs, kept), (unnamed, also_kept)] {
-        let res = confirm(&app, &sid, "challenge", &token).await;
-        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
-    }
-}
-
-// ---- the off switch ------------------------------------------------------------------------------
-
-/// Off, which is the default: no link, and no page for anyone, with nothing
-/// read or sent. The tests above run with it on.
-#[tokio::test]
-async fn turned_off_there_is_no_link_and_no_page() {
-    for env in [&[][..], &[(ENV_CLAIM_WRITES, "false")][..]] {
-        let app = spawn_with(env, Router::new()).await;
-        let sid = writer(&app);
-        for action in ACTIONS {
-            let body = encode(&[("csrf_token", csrf(&app, &sid))]);
-            for res in [
-                app.get(&page(action)).await,
-                app.get_as(&page(action), &sid).await,
-                post(&app, &page(action), Some(&sid), Some(ORIGIN), body).await,
-                submit(&app, &sid, action, &fields(action)).await,
-            ] {
-                assert_eq!(res.status, StatusCode::FORBIDDEN, "{action}");
-                assert!(res.body.contains("turned off"), "{}", res.body);
-            }
-        }
-        assert!(app.data_requests().await.is_empty());
-
-        mount_claim(&app, claim_json("The current statement.", &[])).await;
-        let res = app.get_as(&format!("/explorer/claim/{CLAIM}"), &sid).await;
-        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
-        for action in ACTIONS {
-            assert!(!res.body.contains(&page(action)), "{action}");
-        }
-    }
 }
