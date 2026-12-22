@@ -6,7 +6,15 @@
 //! engine's own `src/`. This file keeps both checks on it here, with the same
 //! per-call scanner (`epigraph-db/tests/viewer_calls/mod.rs`): every database
 //! call in a viewer-holding fn is handed that viewer, with no exception, and
-//! no statement is written outside `epigraph-db`.
+//! no statement is written outside `epigraph-db`. The per-call check asks only
+//! whether a call is handed ONE of its fn's viewers, so no struct here may
+//! carry a viewer and no fn may hold two.
+//!
+//! NOT carried over: a check that every macro binding a connection inside a
+//! closure is on the surface. The crate has no such macro, so
+//! `conn_closure_macros` is empty; add the check with the first one (the model
+//! is `every_executor_macro_binding_a_closure_connection_is_on_the_surface` in
+//! `epigraph-ingest-executor/tests/viewer_calls_register.rs`).
 
 #[path = "../../epigraph-db/tests/viewer_calls/mod.rs"]
 mod viewer_calls;
@@ -109,7 +117,32 @@ fn every_database_call_in_a_viewer_atlas_fn_is_handed_the_viewer() {
     );
 }
 
-/// The check above can fail: the real fn with its viewer handoff removed by a
+/// Two shapes the per-call check cannot judge, both absent today: a struct with
+/// a viewer field (a fn receiving one is not in the population unless it
+/// destructures it) and a fn holding two viewers (a call handed either one
+/// counts as viewed).
+#[test]
+fn no_atlas_struct_carries_a_viewer_and_no_fn_holds_two() {
+    for (file, src) in atlas_files() {
+        let (code, sql) = viewer_calls::views(&src);
+        let structs = viewer_calls::struct_fields(&code);
+        assert_eq!(
+            viewer_calls::viewer_carriers(&structs),
+            Vec::<String>::new(),
+            "{file}: a struct carries a viewer: check that every fn receiving one is measured"
+        );
+        for h in viewer_calls::holders(&code, &sql, &ATLAS, &structs) {
+            assert!(
+                h.viewers.len() < 2,
+                "{file}::{} holds more than one viewer: {:?}",
+                h.name,
+                h.viewers
+            );
+        }
+    }
+}
+
+/// The per-call check can fail: the real fn with its viewer handoff removed by a
 /// one-word edit is reported.
 #[test]
 fn a_real_fn_whose_viewer_handoff_is_removed_is_reported() {
