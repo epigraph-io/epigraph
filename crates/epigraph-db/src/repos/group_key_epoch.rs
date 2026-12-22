@@ -47,7 +47,8 @@ pub enum RotateOutcome {
     RetiringKeyUnrecoverable,
     /// The submitted shares do not cover exactly the live roster the
     /// transaction locked. `missing` are live members with no submitted share;
-    /// `unknown` are submitted shares naming an agent who is not a live member.
+    /// `unknown` are submitted shares naming an agent who is not a live member,
+    /// which includes one whose unrevoked row has LAPSED.
     RosterMismatch {
         missing: Vec<Uuid>,
         unknown: Vec<Uuid>,
@@ -260,6 +261,18 @@ impl GroupKeyEpochRepository {
     ///
     /// `shares` must cover EXACTLY the live roster this transaction locked:
     /// every live member gets a new share, and no share may name a non-member.
+    ///
+    /// LIVE is migration 273's `epigraph_group_live_roster(group)`, not
+    /// `revoked_at IS NULL` alone (backlog f712db53): a row can LAPSE without
+    /// being revoked (migrations 164 and 235), its holder no longer reads the
+    /// group, and a rotation that demanded a share for it would hand the new
+    /// epoch's key to somebody who is not a member. A lapsed row is therefore
+    /// neither required nor accepted, and it is left exactly as it was: at the
+    /// retired epoch, with the share it already had. If the lapse is later
+    /// undone, that member holds no share for the current epoch until the next
+    /// rotation. A member DERIVED from a role binding (migration 165) holds no
+    /// row to carry a share, so it is not on this roster either.
+    ///
     /// This is what discharges the enforceable half of the deferred obligation
     /// `D-PR20-A` — an epoch advance is accompanied by a re-wrapped share for
     /// every live member, in the same transaction, enforced rather than
@@ -270,8 +283,13 @@ impl GroupKeyEpochRepository {
     /// shares wrap a FRESH base key rather than the outgoing one. The wrap
     /// AAD's epoch component binds the wrap message; it is not a substitute.
     ///
-    /// The roster is read `FOR UPDATE`, which closes the concurrent-revocation
-    /// race. It does NOT close a concurrent `add_member`: row locks do not
+    /// The rows are locked `FOR UPDATE`, which closes the concurrent-revocation
+    /// race. Liveness is read by a LATER statement, after both locks are held,
+    /// so a lapse that committed while this transaction waited is seen. A lapse
+    /// writes no `group_memberships` row, so one that commits after that read is
+    /// not serialised against the rotation and counts from the next one.
+    ///
+    /// The row lock does NOT close a concurrent `add_member`: row locks do not
     /// prevent an INSERT, so a member added after this snapshot lands at epoch
     /// N and is not re-wrapped here. That is the pre-existing check-then-act in
     /// `add_member`, not one this function introduces, and the guarantee is
@@ -293,7 +311,9 @@ impl GroupKeyEpochRepository {
     /// discharged that has not been.
     ///
     /// # Errors
-    /// * `DbError::InvalidData` if the epoch counter would overflow `i32`.
+    /// * `DbError::InvalidData` if the epoch counter would overflow `i32`, or
+    ///   if no share was submitted and the connection sees no live member (an
+    ///   epoch advance nobody could read anything under).
     /// * `DbError::QueryFailed` if any statement fails. The caller owns the
     ///   transaction and must roll back — a partial rotation is exactly the
     ///   state that leaves zero or two active epochs.
@@ -303,13 +323,17 @@ impl GroupKeyEpochRepository {
         group_id: Uuid,
         shares: &[(Uuid, Vec<u8>)],
     ) -> Result<RotateOutcome, DbError> {
-        // THE LIVE ROSTER IS LOCKED FIRST, and the order is load-bearing.
+        // THE UNREVOKED ROSTER IS LOCKED FIRST, and the order is load-bearing.
         // `GroupMembershipRepository::revoke_member_unless_last_admin` locks
         // `group_memberships` and then `group_key_epochs`; taking them the
         // other way round here would let a rotation holding the epoch row wait
         // on a removal holding the roster while that removal waited on the
         // epoch row.
-        let live: Vec<(Uuid,)> = sqlx::query_as(
+        //
+        // Every unrevoked row, lapsed ones INCLUDED: the removal path locks the
+        // same rows in the same order. Do not narrow this statement to live
+        // members; which of these rows still count is decided further down.
+        let locked: Vec<(Uuid,)> = sqlx::query_as(
             r#"
             SELECT agent_id
             FROM group_memberships
@@ -363,8 +387,33 @@ impl GroupKeyEpochRepository {
                     .to_string(),
             })?;
 
-        let live_set: BTreeSet<Uuid> = live.into_iter().map(|r| r.0).collect();
+        // WHICH LOCKED ROWS STILL COUNT. A statement of its own, after both
+        // locks: inside the lock statement it would narrow the lock set and be
+        // answered from the snapshot taken before the wait. Intersected with
+        // the locked rows, because a member added since then is not locked.
+        // Migration 273 answers only a session that reads this group's roster;
+        // any other gets no row, and the rotation is refused.
+        let counted: Vec<(Uuid,)> =
+            sqlx::query_as("SELECT agent_id FROM public.epigraph_group_live_roster($1)")
+                .bind(group_id)
+                .fetch_all(&mut *conn)
+                .await?;
+        let counted: BTreeSet<Uuid> = counted.into_iter().map(|r| r.0).collect();
+        let live_set: BTreeSet<Uuid> = locked
+            .into_iter()
+            .map(|r| r.0)
+            .filter(|agent_id| counted.contains(agent_id))
+            .collect();
         let offered: BTreeSet<Uuid> = shares.iter().map(|(agent_id, _)| *agent_id).collect();
+
+        // Two empty sets are equal, so the comparison below would accept them.
+        if live_set.is_empty() && offered.is_empty() {
+            return Err(DbError::InvalidData {
+                reason: "rotation has no live member to re-wrap a share for; refusing to retire \
+                         the group's epoch"
+                    .to_string(),
+            });
+        }
 
         // Duplicates are refused BEFORE the set-difference, because the set is
         // what hides them: collapsing `[A, A, B]` to `{A, B}` makes a
