@@ -334,6 +334,7 @@ fn key_write_refusal(e: epigraph_db::DbError) -> ApiError {
 /// - 404 Not Found: The agent has no active signing key
 /// - 422 Unprocessable Entity: the body does not deserialize (missing field
 ///   or wrong JSON type); refused by the extractor, the same for every caller
+///   that holds the scope (a caller without it is a 403, malformed or not)
 /// - 500 Internal Server Error: the old key left `active` under the request
 ///   (a concurrent rotation; the rotation definer refuses with `AK01`)
 #[cfg(feature = "db")]
