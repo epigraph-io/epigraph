@@ -273,8 +273,6 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("rulings_record::record_ruling", Scope("claims:write")),
     ("search::semantic_search", Exempt(READ_ONLY_POST)),
     ("sketch_search::sketch_search", Exempt(READ_ONLY_POST)),
-    ("spans::close_span", Scope("claims:write")),
-    ("spans::create_span", Scope("claims:write")),
     ("submit::submit_packet", Scope("claims:write")),
     // Migration 263: the definer decides which group and which invitation;
     // the scope says the token class may manage groups at all.

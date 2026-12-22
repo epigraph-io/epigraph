@@ -1732,9 +1732,9 @@ pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
 ///
 /// It covers EVERY claim, not only workflow steps: a plain supersede carries
 /// no marker that would tell a step apart, and a record names the version
-/// that existed when it ran whatever that claim is. The production writer of
-/// these shapes today is `close_span` (`PUT /api/v1/spans/:id/close`:
-/// `span -generated->` and `span -uses_evidence->` any claim): after a
+/// that existed when it ran whatever that claim is. For example a stored
+/// `span -generated->` or `span -uses_evidence->` edge (the span routes that
+/// wrote them were deleted, backlog a9ef44ac; stored edges remain): after a
 /// supersession those edges stay on the retired version, so an edge read
 /// of the head no longer lists that span; the head reaches it by
 /// following `supersedes` to the version the span ran against.

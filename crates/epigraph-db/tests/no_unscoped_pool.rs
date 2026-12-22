@@ -954,7 +954,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// (`routes/conventions.rs` 2 -> 1).
 /// 86 -> 72 (backlog a9ef44ac): the task routes were deleted; `routes/tasks.rs`
 /// 14 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
-const HIGH_WATER: usize = 72;
+/// 72 -> 68 (same backlog): the span routes were deleted; `routes/spans.rs`
+/// 4 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
+const HIGH_WATER: usize = 68;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1035,7 +1037,7 @@ const HIGH_WATER: usize = 72;
 /// 29 -> 28 when `routes/political.rs` was deleted (backlog bd13e0e0).
 /// 28 -> 26 when `routes/edges.rs` and `routes/versioning.rs` reached zero
 /// (backlog 95c3f4fc).
-const HIGH_WATER_FILES: usize = 25;
+const HIGH_WATER_FILES: usize = 24;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1355,10 +1357,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // rather than repo calls; both kept their SQL where it was and changed only
     // the executor, so `viewer_route_table_lint.rs::UNCOMPENSATED_INLINE_READS`
     // still records `("search.rs", 1)` and must not be lowered.
-    // 6 -> 4 (backlog 1dea9589): `create_span`'s span INSERT and its
-    // `attributed_to` edge run on the caller's `AppState::write_as`
-    // transaction. `close_span` (3) and `list_spans` (1) remain.
-    ("routes/spans.rs", 4),
+    // `routes/spans.rs` was 4 and is GONE, not zeroed: backlog a9ef44ac
+    // deleted the span routes.
     // `routes/structural.rs` was 1 and is GONE, not zeroed: conversion shard 5
     // moved `get_structural_features`'s single alias -- which fanned into NINE
     // sequential `StructuralRepository` round-trips -- onto `AppState::read_as`.
@@ -1570,10 +1570,13 @@ fn the_scan_root_resolves_and_is_not_empty() {
         "expected >80 .rs files under {SCAN_ROOT}; found {}",
         files.len()
     );
+    // Floor 40 -> 30 (backlog a9ef44ac): deleting the legacy agent-framework
+    // routes takes the measured count from 42 files to 37. Each deleted file's
+    // key left the register, which the exact-match test below still checks.
     let measured = measure();
     assert!(
-        measured.len() > 40,
-        "expected >40 files to carry at least one {NEEDLE} site; found {}. \
+        measured.len() > 30,
+        "expected >30 files to carry at least one {NEEDLE} site; found {}. \
          A scanner that suddenly finds almost nothing has broken, not been fixed.",
         measured.len()
     );

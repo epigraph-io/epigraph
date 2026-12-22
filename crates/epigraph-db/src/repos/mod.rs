@@ -110,7 +110,6 @@ pub mod seed_posture;
 pub mod semantic_link;
 pub mod sheaf;
 pub mod sources;
-pub mod span;
 pub mod structural;
 pub mod submit_idempotency;
 pub mod supersede_delta;
@@ -376,7 +375,6 @@ pub use refresh_token::{
 pub use revoked_access_token::RevokedAccessTokenRepository;
 pub use role_assignment::{RoleAssignmentRepository, RoleAssignmentRow};
 pub use security_event::{SecurityEventFilter, SecurityEventRepository, SecurityEventRow};
-pub use span::{SpanRepository, SpanRow};
 pub use supersede_delta::{EdgeKeyedBba, FactorlessEdge, SupersedeDeltaRepository};
 pub use system_agent::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};

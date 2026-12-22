@@ -146,8 +146,6 @@ fn claims_write_routes() -> Vec<(Method, String)> {
         (Method::POST, "/api/v1/frames".into()),
         (Method::POST, format!("/api/v1/frames/{a}/evidence")),
         (Method::POST, format!("/api/v1/frames/{a}/refine")),
-        (Method::POST, "/api/v1/spans".into()),
-        (Method::PUT, format!("/api/v1/spans/{a}/close")),
         (
             Method::POST,
             format!("/api/v1/conflicts/{a}/{b}/counterfactuals"),
@@ -262,19 +260,8 @@ async fn a_refused_frame_context_or_perspective_writes_nothing(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_refused_span_event_or_activity_writes_nothing(pool: PgPool) {
+async fn a_refused_event_or_activity_writes_nothing(pool: PgPool) {
     let w = world(pool, "scope-telemetry").await;
-    // `agent_spans.trace_id` is `varchar(32)`: a bare simple UUID fits.
-    let trace = Uuid::new_v4().simple().to_string();
-    assert_write_needs_scope(
-        &w,
-        "/api/v1/spans",
-        json!({ "trace_id": trace, "span_name": "scope span", "attributes": {} }),
-        "SELECT count(*) FROM agent_spans WHERE trace_id = $1",
-        &trace,
-    )
-    .await;
-
     let event_type = format!("scope.event.{}", Uuid::new_v4().simple());
     assert_write_needs_scope(
         &w,

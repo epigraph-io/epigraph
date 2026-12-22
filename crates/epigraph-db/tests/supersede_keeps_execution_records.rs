@@ -19,8 +19,8 @@
 //! replacement's chain to the current head.
 //!
 //! The plain test's claim carries no step marker (no `step_lineage_id`, no
-//! `executes` edge): the rule covers EVERY claim, as a span closed by
-//! `PUT /api/v1/spans/:id/close` (`span -generated->` / `-uses_evidence->` any claim)
+//! `executes` edge): the rule covers EVERY claim, as a stored span
+//! edge (`span -generated->` / `-uses_evidence->` any claim)
 //! records the version it ran against whether or not that claim is a step.
 //!
 //! Verified to fail with the `source_type = ANY($11)` / `target_type =

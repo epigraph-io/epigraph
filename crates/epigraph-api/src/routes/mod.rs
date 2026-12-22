@@ -154,7 +154,6 @@ pub mod search;
 #[cfg(feature = "db")]
 pub mod sketch_search;
 pub mod sources;
-pub mod spans;
 #[cfg(feature = "db")]
 pub mod stats;
 pub mod structural;
@@ -662,8 +661,6 @@ pub fn create_router_with_extensions(
             post(provenance::set_provenance),
         )
         .route("/api/v1/events", post(events::create_event))
-        .route("/api/v1/spans", post(spans::create_span))
-        .route("/api/v1/spans/:id/close", put(spans::close_span))
         .route("/api/v1/activities", post(activities::create_activity))
         .route(
             "/api/v1/activities/:id/complete",
@@ -1252,7 +1249,6 @@ pub fn create_router_with_extensions(
             get(edges::contradicting_evidence),
         )
         .route("/api/v1/activities/:id", get(activities::get_activity))
-        .route("/api/v1/spans", get(spans::list_spans))
         .route("/api/v1/claims/:id/belief", get(belief::get_claim_belief))
         .route("/api/v1/claims/by-belief", get(belief::claims_by_belief))
         .route("/api/v1/claims/by-labels", get(claims::list_by_labels))
@@ -1801,8 +1797,6 @@ pub fn create_router_with_extensions(
             post(analyze::unconstrained_analysis),
         )
         .route("/api/v1/events", post(events::create_event))
-        .route("/api/v1/spans", post(spans::create_span))
-        .route("/api/v1/spans/:id/close", put(spans::close_span))
         .route("/api/v1/activities", post(activities::create_activity))
         .route(
             "/api/v1/activities/:id/complete",
@@ -1918,7 +1912,6 @@ pub fn create_router_with_extensions(
             get(edges::contradicting_evidence),
         )
         .route("/api/v1/activities/:id", get(activities::get_activity))
-        .route("/api/v1/spans", get(spans::list_spans))
         .route("/api/v1/claims/:id/belief", get(belief::get_claim_belief))
         .route("/api/v1/claims/by-belief", get(belief::claims_by_belief))
         .route("/api/v1/claims/by-labels", get(claims::list_by_labels))
