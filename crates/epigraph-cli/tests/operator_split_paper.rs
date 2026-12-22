@@ -800,6 +800,70 @@ async fn a_work_of_two_groups_fits_no_row_and_is_refused(pool: PgPool) {
     assert_eq!(edge_tenancies(&pool, &[t, x, y]).await, before);
 }
 
+/// Narrow `id` to `group` with `sql` in a session that has not committed when
+/// `args` starts, and commit once that run waits on it (or has ended without
+/// waiting). The run, and whether it waited.
+async fn run_while_narrowing(
+    pool: &PgPool,
+    args: &[&str],
+    sql: &str,
+    id: Uuid,
+    group: Uuid,
+) -> (Run, bool) {
+    let mut narrowing = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *narrowing)
+        .await
+        .unwrap();
+    sqlx::query(sql)
+        .bind(id)
+        .bind(group)
+        .execute(&mut *narrowing)
+        .await
+        .expect("narrow");
+    let url = fixture::database_url_for(pool).await;
+    let mut child = Command::new(BIN)
+        .args(args)
+        .args(["--lock-timeout", "60s"])
+        .env("RUST_LOG", "warn")
+        .env_remove("DATABASE_URL")
+        .env_remove("MAINTENANCE_DATABASE_URL")
+        .env(DSN_ENV, &url)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn epigraph-operator");
+    let mut waited = false;
+    for _ in 0..300 {
+        waited = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
+                             WHERE a.datname = current_database() \
+                               AND $1 = ANY(pg_blocking_pids(a.pid)))",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waited || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    narrowing.commit().await.expect("the narrowing commits");
+    let out = child.wait_with_output().expect("the run's output");
+    (
+        Run {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+        waited,
+    )
+}
+
+const NARROW_CLAIM: &str =
+    "UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1";
+
 /// Which end of a recorded edge the racing session narrows.
 #[derive(Clone, Copy)]
 enum End {
@@ -835,61 +899,12 @@ async fn a_reversal_waits_for_an_uncommitted_narrowing(pool: &PgPool, end: End) 
             "UPDATE papers SET visibility = 'group', owner_group_id = $2 WHERE id = $1",
             merged,
         ),
-        End::Claim => (
-            "UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1",
-            t,
-        ),
+        End::Claim => (NARROW_CLAIM, t),
     };
-    let mut narrowing = pool.begin().await.unwrap();
-    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *narrowing)
-        .await
-        .unwrap();
-    sqlx::query(sql)
-        .bind(id)
-        .bind(group)
-        .execute(&mut *narrowing)
-        .await
-        .expect("narrow the end");
-
-    let url = fixture::database_url_for(pool).await;
-    let mut child = Command::new(BIN)
-        .args(["reverse-split-paper", "--manifest", p(&manifest), "--apply"])
-        .args(["--lock-timeout", "60s"])
-        .env("RUST_LOG", "warn")
-        .env_remove("DATABASE_URL")
-        .env_remove("MAINTENANCE_DATABASE_URL")
-        .env(DSN_ENV, &url)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn epigraph-operator");
-    // Until the reversal waits on the narrowing session, or ends without
-    // having waited.
-    let mut waited = false;
-    for _ in 0..300 {
-        waited = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
-                             WHERE a.datname = current_database() \
-                               AND $1 = ANY(pg_blocking_pids(a.pid)))",
-        )
-        .bind(pid)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if waited || child.try_wait().unwrap().is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    narrowing.commit().await.expect("the narrowing commits");
-    let out = child.wait_with_output().expect("reversal output");
-    let shown = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.status.success(), "{shown}");
+    let args = ["reverse-split-paper", "--manifest", p(&manifest), "--apply"];
+    let (run, waited) = run_while_narrowing(pool, &args, sql, id, group).await;
+    let shown = run.show();
+    assert_eq!(run.code, 0, "{shown}");
     let public: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM edges WHERE source_type = 'paper' AND source_id = $1 \
             AND target_id = $2 AND visibility = 'public'",
@@ -996,4 +1011,46 @@ async fn an_apply_whose_rows_have_other_readers_than_the_dry_run_is_refused(pool
             .unwrap();
     assert_eq!(titled, 0);
     assert!(!manifest.exists());
+}
+
+/// The FIRST apply against a claim being narrowed: it waits, sees the private
+/// claim, and refuses the public row its dry run showed. Without the lock on
+/// the claims it would leave a public titled row over a private claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_waits_for_a_claim_being_narrowed(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "split-paper-apply-race").await;
+    let merged = paper(&pool, "unknown").await;
+    let t = fixture::seed_public_claim(&pool, agent, "split thesis, raced").await;
+    ingest_edges(&pool, merged, t, agent).await;
+    let works = scratch("works.tsv");
+    std::fs::write(&works, format!("{t}\tone\tA Title\n")).unwrap();
+    let manifest = scratch("split.jsonl");
+    let merged_arg = merged.to_string();
+    let mut args = vec!["split-paper", "--paper", &merged_arg, "--works", p(&works)];
+    args.extend(["--work-visibility", "narrowest"]);
+    let digest = confirmed(&run_op(&pool, &args).await);
+    args.extend([
+        "--apply",
+        "--confirm-count",
+        "2",
+        "--confirm-tenancy",
+        &digest,
+    ]);
+    args.extend(["--manifest-out", p(&manifest), "--reason", "test"]);
+    let (run, waited) = run_while_narrowing(&pool, &args, NARROW_CLAIM, t, group).await;
+    let public: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM papers WHERE title = 'A Title' AND visibility = 'public'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        public,
+        0,
+        "a public row over a private claim: {}",
+        run.show()
+    );
+    assert!(waited, "{}", run.show());
+    assert_eq!(run.code, 1, "{}", run.show());
+    assert_eq!(asserted_rows(&pool, merged).await, 1, "nothing moved");
 }
