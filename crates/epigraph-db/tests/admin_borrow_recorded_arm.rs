@@ -608,6 +608,50 @@ async fn a_record_admits_only_its_own_act(pool: PgPool) {
     assert_eq!(author_of(&pool, new).await, w.b);
 }
 
+/// THE RECORD, NOT THE SETTING, names the writer. A's borrow is recorded, then
+/// the transaction's `epigraph.borrow_actor_id` is re-pointed at Y, whose human
+/// E writes G: bound on Y, a successor credited to Y would land. The trigger
+/// binds the recorded A instead, who does not write G: `OPL02`, nothing
+/// written.
+///
+/// CONTROL: the same setting and the same credit with NO record land, so the
+/// refusal is the record's precedence and not Y's authority.
+///
+/// A regression guard: red with the trigger's `v_writer := v_recorded`
+/// removed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_overrides_a_setting_that_names_another_writer(pool: PgPool) {
+    let w = world(&pool).await;
+    let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    let other = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    arm(&pool).await;
+
+    let r = borrowed_supersede(
+        &pool,
+        w.v,
+        w.g,
+        w.y,
+        Borrow::RecordedCaller {
+            client: w.a_client,
+            recorded: w.a,
+        },
+        old,
+    )
+    .await;
+    assert!(
+        matches!(r, Err(DbError::OperatorScopeRefused { .. })),
+        "a record of A, the setting and the credit naming Y: {r:?}"
+    );
+    assert!(is_current(&pool, old).await, "nothing retired");
+    assert_eq!(successors(&pool, old).await, 0, "no successor");
+    assert_eq!(borrow_events(&pool, w.a, old).await, 0, "no audit row");
+
+    let new = borrowed_supersede(&pool, w.v, w.g, w.y, Borrow::SettingOnly, other)
+        .await
+        .unwrap_or_else(|e| panic!("CONTROL: Y's human writes G: {e:?}"));
+    assert_eq!(author_of(&pool, new).await, w.y);
+}
+
 /// Record a dedup deferral for `dup` onto `canonical` on a
 /// V-stamped application transaction, attributed to `named`, after marking the
 /// pair and recording `records` (each a `(caller, client, claim)`). Returns
