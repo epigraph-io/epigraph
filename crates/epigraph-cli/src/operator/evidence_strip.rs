@@ -1111,7 +1111,7 @@ mod tests {
         assert!(read_key_file(&link).is_err(), "a symlink");
         for (text, mode) in [(secret.clone(), 0o640), (format!("{secret}zz"), 0o600)] {
             write(&text, mode);
-            let e = format!("{:#}", read_key_file(&path).err().expect("refused"));
+            let e = format!("{:#}", read_key_file(&path).map(drop).expect_err("refused"));
             assert!(!e.contains(&secret), "{e}");
         }
         let _ = std::fs::remove_dir_all(&dir);
