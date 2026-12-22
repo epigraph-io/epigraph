@@ -440,7 +440,11 @@ fn submission_evidence(server: &EpiGraphMcpFull, sub: &Submission, claim_id: Cla
 ///   for every evidence type, `empirical` included (whose evidence type has no
 ///   URL slot of its own, `parse_evidence_type`) — true of a fresh insert as
 ///   well. It is also the source identity the combine step uses to fold a
-///   re-observation of the same source cautiously (backlog 4c42c0bf).
+///   re-observation of the same source cautiously (backlog 4c42c0bf). A hit
+///   whose `evidence_data` the claim already holds in the evidence row's
+///   tenancy gets no block at all: the evidence row would duplicate one, so
+///   the call is refused and writes nothing ([`evidence_data_already_on_claim`],
+///   backlog 24719c37).
 ///
 /// Only supplied inputs are listed; see `types::Deduplicated`. On a
 /// novelty-gate hit `novelty_threshold` is the input that DECIDED the hit, so
@@ -898,7 +902,15 @@ async fn write_submission(
         epigraph_db::EvidenceEdge::supports(Some(edge_key)),
     )
     .await
-    .map_err(internal_error)?;
+    // Only a content-hash hit can get here with a duplicate: the claim
+    // already holds this `evidence_data` in the evidence row's tenancy (the
+    // per-owner de-duplication, migration 171). A named refusal, not an
+    // internal error (backlog 24719c37); the caller drops the transaction,
+    // so the label merge and the trace above are undone with it.
+    .map_err(|e| match e {
+        epigraph_db::DbError::DuplicateKey { .. } => evidence_data_already_on_claim(claim_uuid),
+        other => internal_error(other),
+    })?;
 
     // Verb-edges: every submission references its own Evidence + Trace.
     // Emitted on both branches per the architecture doc's "re-occurrence
@@ -3151,6 +3163,36 @@ fn evidence_not_writer(claim_id: Uuid) -> McpError {
             "retryable": false,
         })),
     }
+}
+
+/// The `data.rule` of [`evidence_data_already_on_claim`].
+pub const EVIDENCE_DATA_ALREADY_ON_CLAIM_RULE: &str = "evidence_data_already_on_claim";
+
+/// The named refusal for a `submit_claim` content-hash hit whose
+/// `evidence_data` the claim already holds in the same tenancy (backlog
+/// 24719c37).
+///
+/// Evidence on one claim is de-duplicated per owner on its body (BLAKE3 of
+/// `evidence_data`, migration 171), so `EvidenceRepository` refuses the new
+/// row with `DbError::DuplicateKey`, which used to surface as an opaque
+/// `INTERNAL_ERROR`. It names the claim, which the caller can already read (a
+/// content-hash hit reports it as `existing_claim_id`), and the input to
+/// change. A dataset rides on its own evidence row, so it needs its own
+/// `evidence_data` too.
+fn evidence_data_already_on_claim(claim_id: Uuid) -> McpError {
+    let mut err = invalid_params(format!(
+        "claim {claim_id} already exists with this content and already holds this \
+         evidence_data, so the new evidence row duplicates one it has; nothing was written. \
+         To attach more evidence (a dataset included), give it its own evidence_data, \
+         e.g. a one-line description of the run"
+    ));
+    if let Some(serde_json::Value::Object(data)) = err.data.as_mut() {
+        data.insert("error".into(), "duplicate_evidence".into());
+        data.insert("rule".into(), EVIDENCE_DATA_ALREADY_ON_CLAIM_RULE.into());
+        data.insert("claim_id".into(), claim_id.to_string().into());
+        data.insert("retryable".into(), false.into());
+    }
+    err
 }
 
 /// The `data.rule` of [`evidence_attach_no_home_group`].

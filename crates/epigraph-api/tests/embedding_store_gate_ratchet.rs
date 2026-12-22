@@ -52,6 +52,11 @@ const QUERY_ONLY: &[(&str, usize, &str)] = &[
         "the semantic-search and pageable-walk query vectors",
     ),
     (
+        "routes/sketch_search.rs",
+        1,
+        "the image (sketch) query vector, from the multimodal provider",
+    ),
+    (
         "routes/hypothesis.rs",
         1,
         "the neighbourhood query; the INSERT binds the vector only under \
