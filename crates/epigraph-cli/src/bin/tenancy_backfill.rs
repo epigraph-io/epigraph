@@ -5847,6 +5847,12 @@ mod definer_register_tests {
         // shape); EXECUTE is revoked from PUBLIC and the application role.
         "epigraph_operator_team_claim_guard",
         "epigraph_operator_team_bba_guard",
+        // 439: what may not go along with a share or publicize, and who would
+        // lose the claim to a share. Both run as the maintenance owner of the
+        // act that calls them (share and publicize, both registered above);
+        // no other role holds EXECUTE.
+        "epigraph_visibility_act_block",
+        "epigraph_share_readers_losing",
     ];
 
     /// `SECURITY DEFINER` bodies re-owned ONLY by migrations at or below 110,
