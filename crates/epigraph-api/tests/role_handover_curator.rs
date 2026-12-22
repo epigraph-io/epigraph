@@ -34,19 +34,18 @@
 //! ONE operator, ever (161's `epigraph_link_operator` refuses a second), and
 //! no verb moves a curator to the new holder. So a handover cuts the curator
 //! off: the ingest refuses its declaration of `G`, and a new workflow
-//! declaring no group is refused `ROL01`. Step 4 holds for the private workflow only: on the
-//! PUBLIC one `H1` keeps acting through the lineage gate's upward arm (it is
-//! still the submitter's operator; the step lands in `H1`'s own group). Step
-//! 5 holds.
+//! declaring no group is refused `ROL01`. Step 4 holds: since ownership P1
+//! the lineage gate has no operator arm, so `H1`, still the submitter's
+//! operator, writes neither workflow's owner group and is refused on both.
+//! Step 5 holds.
 //!
 //! The TARGET is the five steps above, every one holding. It is not a test
 //! function of its own: an `#[ignore]`d target would need a CI lane that runs
 //! it (the `ignored_tests_have_a_lane` ratchet), and a target that is meant to
 //! fail would keep that lane red. [`a_role_handover_today`] runs every step
-//! and pins what each one does now (steps 3 and 4b do not hold), so when a
-//! transfer verb lands, or the operator arm stops admitting the previous
-//! holder, the pin goes red and should be turned into the target's assertion
-//! that every step holds.
+//! and pins what each one does now (step 3 does not hold), so when a transfer
+//! verb lands the pin goes red and should be turned into the target's
+//! assertion that every step holds.
 #![cfg(feature = "db")]
 
 #[path = "viewer_fixture.rs"]
@@ -534,9 +533,10 @@ async fn may_run(pool: &PgPool, agent: Uuid) -> (bool, String) {
 /// attached agent is a member only while its OWN human holds the role), so
 /// the ingest refuses its declaration of `G` before anything is written; and
 /// the database refuses the curator any write at all (166's `ROL01`), which
-/// the probe after the steps shows on a new workflow that declares no group. Step 4b is admitted: the previous holder is still the curator's
-/// operator, and the lineage gate's upward arm admits it on a workflow it can
-/// read (the step lands in its own group, not in `G`).
+/// the probe after the steps shows on a new workflow that declares no group.
+/// Step 4b holds: the previous holder is still the curator's operator, which
+/// grants nothing since ownership P1 (the workflow's owner group, `G`, which
+/// `H1` no longer writes, is the only arm besides the audited admin path).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_role_handover_today(pool: PgPool) {
     let Handover {
@@ -555,7 +555,7 @@ async fn a_role_handover_today(pool: PgPool) {
                 false
             ),
             ("4a: H1 is refused on the private workflow", true),
-            ("4b: H1 is refused on the public workflow", false),
+            ("4b: H1 is refused on the public workflow", true),
             ("5: H2 adds a step to the private workflow", true),
         ],
         "today's outcomes changed; update the pin (and the module doc's target): {outcomes:#?}"

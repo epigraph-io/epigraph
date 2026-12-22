@@ -768,6 +768,32 @@ async fn end_role(pool: &PgPool, assignment: Uuid) {
     .await;
 }
 
+/// Make `agent` a live ADMIN of `group` (harness write): its live row is
+/// promoted, or an admin row is added when it holds none (a role binding).
+async fn make_admin(pool: &PgPool, group: Uuid, agent: Uuid) {
+    let promoted = sqlx::query(
+        "UPDATE group_memberships SET role = 'admin' \
+          WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(group)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("promote the membership")
+    .rows_affected();
+    if promoted == 0 {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, ''::bytea, 0, 'admin')",
+        )
+        .bind(group)
+        .bind(agent)
+        .execute(pool)
+        .await
+        .expect("add an admin row");
+    }
+}
+
 async fn writes(pool: &PgPool, agent: Uuid, group: Uuid) -> bool {
     epigraph_db::visibility::Viewer::resolve(pool, agent)
         .await
@@ -798,7 +824,6 @@ struct World {
     rb_g: Uuid,
     rb_role: Uuid,
     dr: Uuid,
-    dr_g: Uuid,
     c: Uuid,
     c_server: epigraph_mcp::server::EpiGraphMcpFull,
 }
@@ -808,7 +833,7 @@ const LEGACY: &str = "acme-legacy-system-written";
 async fn world(pool: &PgPool) -> World {
     let (op, op_g) = fixture::seed_human_operator(pool, "acme-operator").await;
     let (rb, rb_g) = fixture::seed_human_operator(pool, "acme-role-member").await;
-    let (dr, dr_g) = fixture::seed_human_operator(pool, "acme-roster-member").await;
+    let (dr, _) = fixture::seed_human_operator(pool, "acme-roster-member").await;
     let system = {
         let mut conn = pool.acquire().await.expect("acquire");
         epigraph_ingest_executor::get_or_create_system_agent(&mut conn)
@@ -891,7 +916,6 @@ async fn world(pool: &PgPool) -> World {
         rb_g,
         rb_role,
         dr,
-        dr_g,
         c,
         c_server,
     }
@@ -938,10 +962,23 @@ async fn team_writer_cycle(pool: &PgPool, w: &World, via: Via<'_>, caller: Uuid,
         authored_by(pool, caller, added).await,
         "{tag}: AUTHORED edge on the added step"
     );
+    // delete_step is a retirement: a plain writer (the submitter included)
+    // is refused, and an ADMIN of the owner group is admitted.
+    let before = row_counts(pool).await;
+    let refused = via
+        .delete_step(&name, lineage)
+        .await
+        .expect_err("a writer is refused delete_step");
+    assert!(
+        refused.contains("a live admin of the workflow's owner group"),
+        "{tag}: refused for want of admin: {refused}"
+    );
+    assert_eq!(row_counts(pool).await, before, "{tag}: nothing written");
+    make_admin(pool, w.alpha, caller).await;
     let deleted = via
         .delete_step(&name, lineage)
         .await
-        .unwrap_or_else(|e| panic!("{tag}: the submitter deletes a step: {e}"));
+        .unwrap_or_else(|e| panic!("{tag}: an owner-group admin deletes a step: {e}"));
     assert_eq!(deleted, added);
     assert!(soft_deleted(pool, added).await, "{tag}: soft-deleted");
 
@@ -1063,8 +1100,9 @@ fn via_ok(r: Result<Value, String>) -> Value {
 /// system agent wrote to (the operator's group, now private to it), but as
 /// ITSELF; and it edits a step of
 /// the workflow the system agent wrote before this change (a row with no
-/// recorded submitter: on stdio the owner-group writer arm admits it, because
-/// it writes the row's group).
+/// recorded submitter: on stdio the owner-group arm admits it, because it
+/// writes the row's group). Deleting a step is a retirement, so the agent is
+/// refused it as a writer and admitted once it administers the group.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_operators_linked_agent_writes_where_the_system_agent_did_but_as_itself(pool: PgPool) {
     let w = world(&pool).await;
@@ -1113,10 +1151,20 @@ async fn the_operators_linked_agent_writes_where_the_system_agent_did_but_as_its
     // The MIDDLE step (`s0 -> s1 -> added`), so the delete also links its
     // neighbours with a `step_follows` edge written on the caller's stamp.
     let lineage = step_lineage(&pool, legacy_steps[1].0).await;
+    let refused = via
+        .delete_step(LEGACY, lineage)
+        .await
+        .expect_err("a writer is refused delete_step");
+    assert!(
+        refused.contains("a live admin of the workflow's owner group"),
+        "{refused}"
+    );
+    assert!(!soft_deleted(&pool, legacy_steps[1].0).await);
+    make_admin(&pool, w.op_g, w.c).await;
     let deleted = via
         .delete_step(LEGACY, lineage)
         .await
-        .expect("soft-delete a system-authored step");
+        .expect("an owner-group admin soft-deletes a system-authored step");
     assert_eq!(deleted, legacy_steps[1].0);
     assert!(soft_deleted(&pool, deleted).await);
     let bridged: i64 = sqlx::query_scalar(
@@ -1135,10 +1183,13 @@ async fn the_operators_linked_agent_writes_where_the_system_agent_did_but_as_its
 // A new generation of a lineage whose group the caller no longer writes
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Public lineage: the next generation lands in the caller's OWN group, with
-/// the parent link kept. Group-private lineage: refused, nothing written.
+/// A new generation is an edit of the lineage: a caller that no longer writes
+/// the head's owner group is refused it, public lineage or group-private, its
+/// recorded submission notwithstanding, and nothing is written (ownership
+/// P1). Seated again as a writer, the same caller publishes it, public, in
+/// the lineage's own group, with the parent link kept.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_new_generation_outside_the_lineages_group_follows_the_callers_order(pool: PgPool) {
+async fn a_new_generation_needs_a_writer_of_the_lineages_group(pool: PgPool) {
     let w = world(&pool).await;
     let via = Via::McpHttp(&w.mcp, w.rb);
     let public_name = "acme-generations-public";
@@ -1162,20 +1213,59 @@ async fn a_new_generation_outside_the_lineages_group_follows_the_callers_order(p
         "PREMISE: rb no longer writes alpha"
     );
 
-    let out = via_ok(via.ingest(&extraction(public_name, 1, 1), None).await);
-    let g1 = uuid_of(&out["workflow_id"]);
-    let (v, owner, submitter, parent) = workflow_row(&pool, g1).await;
-    assert_eq!(
-        (v.as_str(), owner),
-        ("public", w.rb_g),
-        "gen 1 in the caller's own group"
+    let before = row_counts(&pool).await;
+    // The public head is readable, so the refusal names the rule; the
+    // group-private one is not, so it is refused without being named.
+    let refused = via.ingest(&extraction(public_name, 1, 1), None).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("of the workflow's owner group")),
+        "a public lineage the caller no longer writes: {refused:?}"
     );
+    let refused = via.ingest(&extraction(private_name, 1, 1), None).await;
+    assert!(
+        refused.is_err(),
+        "a private lineage the caller no longer writes: {refused:?}"
+    );
+    for name in [public_name, private_name] {
+        assert_eq!(workflow_named(&pool, name, 1).await, None, "{name}");
+    }
+    assert_eq!(
+        row_counts(&pool).await,
+        before,
+        "the refusals wrote nothing"
+    );
+
+    // A roster-row writer removed from the group: refused the same way, then
+    // admitted once it is a writer again.
+    let via = Via::Rest(&w.router, w.dr);
+    let name = "acme-generations-roster";
+    let g0 = uuid_of(
+        &via_ok(
+            via.ingest_with(&extraction(name, 0, 1), Some(public_alpha.clone()))
+                .await,
+        )["workflow_id"],
+    );
+    remove_roster_row(&pool, w.alpha, w.dr).await;
+    let before = row_counts(&pool).await;
+    let refused = via.ingest(&extraction(name, 1, 1), None).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("of the workflow's owner group")),
+        "a removed roster writer: {refused:?}"
+    );
+    assert_eq!(row_counts(&pool).await, before, "the refusal wrote nothing");
+    add_roster_row(&pool, w.alpha, w.dr, "writer").await;
+    let g1 = uuid_of(&via_ok(via.ingest(&extraction(name, 1, 1), None).await)["workflow_id"]);
+    let (v, owner, submitter, parent) = workflow_row(&pool, g1).await;
+    assert_eq!((v.as_str(), owner, parent), ("public", w.alpha, Some(g0)));
     assert_eq!(
         submitter,
-        Some(w.rb.to_string()),
+        Some(w.dr.to_string()),
         "the lineage's submitter is inherited"
     );
-    assert_eq!(parent, Some(g0), "the parent link is kept");
     let variant_of: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM edges WHERE source_id = $1 AND target_id = $2 \
                          AND relationship = 'variant_of')",
@@ -1186,29 +1276,6 @@ async fn a_new_generation_outside_the_lineages_group_follows_the_callers_order(p
     .await
     .expect("variant_of");
     assert!(variant_of, "the variant_of edge is kept");
-
-    let before = row_counts(&pool).await;
-    let refused = via.ingest(&extraction(private_name, 1, 1), None).await;
-    assert!(
-        refused.is_err(),
-        "a private lineage the caller no longer writes: {refused:?}"
-    );
-    assert_eq!(row_counts(&pool).await, before, "the refusal wrote nothing");
-    assert_eq!(workflow_named(&pool, private_name, 1).await, None);
-
-    // A roster-row writer removed from the group behaves the same.
-    let via = Via::Rest(&w.router, w.dr);
-    let name = "acme-generations-roster";
-    let g0 = uuid_of(
-        &via_ok(
-            via.ingest_with(&extraction(name, 0, 1), Some(public_alpha.clone()))
-                .await,
-        )["workflow_id"],
-    );
-    remove_roster_row(&pool, w.alpha, w.dr).await;
-    let g1 = uuid_of(&via_ok(via.ingest(&extraction(name, 1, 1), None).await)["workflow_id"]);
-    let (v, owner, _, parent) = workflow_row(&pool, g1).await;
-    assert_eq!((v.as_str(), owner, parent), ("public", w.dr_g, Some(g0)));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1297,9 +1364,10 @@ async fn a_membership_ended_after_the_viewer_resolved_is_refused_live(pool: PgPo
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Workflow writes run on the caller's stamp, where a generation private to a
-/// group the caller is not in is invisible. The caller below SUBMITTED the
-/// lineage's visible public head, so the authority gate admits it over that
-/// head; only migration 202's check knows a later, hidden generation exists.
+/// group the caller is not in is invisible. The caller below WRITES the owner
+/// group of the lineage's visible public head (beta), so the authority gate
+/// admits it over that head; only migration 202's check knows a later
+/// generation, private to a group the caller has left (alpha), exists.
 /// Without it the caller would mint a public generation every member then
 /// resolves as the head, add a step to a stale generation, or ingest a
 /// "child" of the hidden lineage with its parent link silently dropped.
@@ -1307,11 +1375,12 @@ async fn a_membership_ended_after_the_viewer_resolved_is_refused_live(pool: PgPo
 async fn a_lineage_with_a_generation_the_caller_cannot_read_is_never_written(pool: PgPool) {
     let w = world(&pool).await;
     let name = "acme-hidden-head";
+    add_roster_row(&pool, w.beta, w.rb, "writer").await;
     let mcp = Via::McpHttp(&w.mcp, w.rb);
     via_ok(
         mcp.ingest_with(
             &extraction(name, 0, 1),
-            Some(json!({"visibility": "public", "owner_group_id": w.alpha})),
+            Some(json!({"visibility": "public", "owner_group_id": w.beta})),
         )
         .await,
     );
@@ -1320,6 +1389,10 @@ async fn a_lineage_with_a_generation_the_caller_cannot_read_is_never_written(poo
     assert!(
         !writes(&pool, w.rb, w.alpha).await,
         "PREMISE: rb left alpha"
+    );
+    assert!(
+        writes(&pool, w.rb, w.beta).await,
+        "PREMISE: rb still writes the visible head's group"
     );
 
     let before = row_counts(&pool).await;
@@ -1594,11 +1667,8 @@ async fn a_writer_of_the_owner_group_edits_a_workflow_it_did_not_submit(pool: Pg
     ] {
         let by_the_gate = |what: &str, r: Result<String, String>| {
             let e = r.expect_err(&format!("{tag}: a reader is refused {what}"));
-            let gate = if tag == "mcp" {
-                e.contains("does not write the workflow's owner group")
-            } else {
-                e.starts_with("403") && e.contains("a writer of its owner group")
-            };
+            let gate = e.contains("of the workflow's owner group")
+                && (tag == "mcp" || e.starts_with("403"));
             assert!(gate, "{tag}: {what} refused by the gate's arms: {e}");
         };
         let before = row_counts(&pool).await;
@@ -1637,7 +1707,21 @@ async fn a_writer_of_the_owner_group_edits_a_workflow_it_did_not_submit(pool: Pg
     }
 
     // rb writes alpha (role binding) and submitted neither: admitted on both
-    // transports, on the submitted row and on the unrecorded one.
+    // transports, on the submitted row and on the unrecorded one. Deleting a
+    // step is a retirement: as a writer rb is refused it, so it is made an
+    // admin of alpha first.
+    let lineage = step_lineage(&pool, steps[0]).await;
+    let before = row_counts(&pool).await;
+    let refused = Via::McpHttp(&w.mcp, w.rb)
+        .delete_step(shared, lineage)
+        .await
+        .expect_err("a writer is refused delete_step");
+    assert!(
+        refused.contains("a live admin of the workflow's owner group"),
+        "{refused}"
+    );
+    assert_eq!(row_counts(&pool).await, before, "nothing written");
+    make_admin(&pool, w.alpha, w.rb).await;
     for (via, tag) in [
         (Via::McpHttp(&w.mcp, w.rb), "mcp"),
         (Via::Rest(&w.router, w.rb), "rest"),
@@ -1654,7 +1738,7 @@ async fn a_writer_of_the_owner_group_edits_a_workflow_it_did_not_submit(pool: Pg
         assert_eq!(claim_row(&pool, added).await.2, w.alpha, "{tag}: in alpha");
         via.delete_step(shared, lineage)
             .await
-            .unwrap_or_else(|e| panic!("{tag}: a co-writer deletes a step: {e}"));
+            .unwrap_or_else(|e| panic!("{tag}: an owner-group admin deletes a step: {e}"));
         let revised = via
             .evolve(
                 steps[if tag == "mcp" { 1 } else { 2 }],
@@ -1715,7 +1799,7 @@ async fn a_writer_of_the_owner_group_edits_a_workflow_it_did_not_submit(pool: Pg
     assert_eq!(submitter2, Some(w.dr.to_string()));
 
     // stdio: the linked agent joins alpha and edits dr's workflow as a writer:
-    // add, delete, evolve and the next generation.
+    // add, evolve and the next generation; the delete needs it to be an admin.
     add_roster_row(&pool, w.alpha, w.c, "writer").await;
     let stdio = Via::McpStdio(&w.c_server);
     let (added, added_lineage) = stdio
@@ -1723,10 +1807,19 @@ async fn a_writer_of_the_owner_group_edits_a_workflow_it_did_not_submit(pool: Pg
         .await
         .expect("a stdio co-writer adds a step");
     assert_eq!(claim_row(&pool, added).await.0, w.c);
+    let refused = stdio
+        .delete_step(shared, added_lineage)
+        .await
+        .expect_err("a stdio writer is refused delete_step");
+    assert!(
+        refused.contains("a live admin of the workflow's owner group"),
+        "{refused}"
+    );
+    make_admin(&pool, w.alpha, w.c).await;
     stdio
         .delete_step(shared, added_lineage)
         .await
-        .expect("a stdio co-writer deletes a step");
+        .expect("a stdio owner-group admin deletes a step");
     let revised = stdio
         .evolve(steps[0], "acme stdio co-writer revision")
         .await
@@ -1827,12 +1920,10 @@ async fn an_allowlisted_agent_of_a_human_gains_no_edit_over_its_workflows(pool: 
     .await
     .expect_err("the binding to h admits nothing");
     assert!(
-        refused
-            .message
-            .contains(&format!("was submitted by agent {h}"))
+        refused.message.contains("of the workflow's owner group")
             && refused
                 .message
-                .contains("does not write the workflow's owner group"),
+                .contains("is not a live writer (or admin) of the workflow's owner group"),
         "refused by the gate itself, after every arm: {}",
         refused.message
     );
@@ -1992,9 +2083,9 @@ async fn an_explicitly_public_workflow_write_is_public(pool: PgPool) {
     }
 }
 
-/// A new generation keeps its lineage's visibility: public stays public (in
-/// the lineage's group when the caller writes it, else the caller's own),
-/// group stays group, on MCP and on REST. A step added to a plan takes the
+/// A new generation keeps its lineage's visibility: public stays public, in
+/// the lineage's group (whose writer the publisher must be), group stays
+/// group, on MCP and on REST. A step added to a plan takes the
 /// plan's tenancy. Declaring a GROUP the caller writes on a public lineage's
 /// next generation makes that generation private (the lineage's earlier rows
 /// are untouched); declaring PUBLIC on a group-private lineage would publish
@@ -2015,7 +2106,8 @@ async fn a_new_generation_keeps_its_lineages_visibility(pool: PgPool) {
                 .await,
         );
         via_ok(via.ingest(&extraction(group_name, 0, 1), None).await);
-        // rb's own public lineage, extended once rb has left alpha (below).
+        // rb's own public lineage, which rb may no longer extend once it has
+        // left alpha (below).
         via_ok(
             via.ingest_with(
                 &extraction(&format!("acme-keep-public-outside-{tag}"), 0, 1),
@@ -2090,21 +2182,24 @@ async fn a_new_generation_keeps_its_lineages_visibility(pool: PgPool) {
     }
 
     // rb leaves alpha. Its own public lineage (submitted above, never
-    // narrowed) gets its next generation in rb's own group, still public.
+    // narrowed) is alpha's, so rb, no longer a writer of alpha, is refused its
+    // next generation, and nothing is written (ownership P1).
     end_role(&pool, w.rb_role).await;
     for (via, tag) in [
         (Via::McpHttp(&w.mcp, w.rb), "mcp"),
         (Via::Rest(&w.router, w.rb), "rest"),
     ] {
         let outside = format!("acme-keep-public-outside-{tag}");
-        let g1 =
-            uuid_of(&via_ok(via.ingest(&extraction(&outside, 1, 1), None).await)["workflow_id"]);
-        let (v, owner, ..) = workflow_row(&pool, g1).await;
-        assert_eq!(
-            (v.as_str(), owner),
-            ("public", w.rb_g),
-            "{tag}: a public lineage outside the caller's groups stays public, in its own group"
+        let before = row_counts(&pool).await;
+        let refused = via.ingest(&extraction(&outside, 1, 1), None).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("of the workflow's owner group")),
+            "{tag}: a public lineage of a group the caller left: {refused:?}"
         );
+        assert_eq!(row_counts(&pool).await, before, "{tag}: nothing written");
+        assert_eq!(workflow_named(&pool, &outside, 1).await, None);
     }
 }
 
@@ -2115,10 +2210,14 @@ async fn g1_of(pool: &PgPool, name: &str) -> Uuid {
 
 /// `deprecate_workflow` with `cascade` reads the lineage on the caller's own
 /// stamp, where a descendant generation private to a group the caller is not
-/// in is invisible. It is refused, never a silent partial cascade.
+/// in is invisible. It is refused, never a silent partial cascade. The
+/// caller administers the visible row's group, so the authority gate (a
+/// retirement needs an owner-group admin) admits it and the cascade's own
+/// check is what refuses.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_cascade_deprecation_refuses_a_lineage_with_hidden_generations(pool: PgPool) {
     let w = world(&pool).await;
+    make_admin(&pool, w.alpha, w.rb).await;
     let via = Via::McpHttp(&w.mcp, w.rb);
     let name = "acme-cascade-hidden";
     via_ok(via.ingest(&extraction(name, 0, 1), None).await);
@@ -2605,7 +2704,7 @@ async fn stdio_admits_only_an_owner_group_writer_on_a_row_with_no_submitter(pool
         ("deprecate", &deprecated),
     ] {
         assert!(
-            text.contains("no recorded submitter") && text.contains("owner group"),
+            text.contains("of the workflow's owner group") && text.contains("owner group"),
             "{what}: the refusal is the gate's own, naming the rule: {text}"
         );
     }

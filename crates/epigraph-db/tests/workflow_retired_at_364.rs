@@ -453,20 +453,25 @@ async fn edge_is_open(pool: &PgPool, edge: Uuid) -> bool {
 }
 
 /// `epigraph_retire_plan_members(workflow, edges)` as the APPLICATION role,
-/// stamped as a session that writes `writable` only: `Ok(rows)` or
-/// `Err((SQLSTATE, message))`.
+/// stamped as `principal`'s session that writes `writable` only: `Ok(rows)`
+/// or `Err((SQLSTATE, message))`.
 async fn retire_as_app(
     pool: &PgPool,
+    principal: Uuid,
     writable: Uuid,
     workflow: Uuid,
     edges: Vec<Uuid>,
 ) -> Result<i64, (String, String)> {
     fixture::as_role(pool, "epigraph_app", move |mut conn| async move {
-        sqlx::query("SELECT set_config('epigraph.writable_group_ids', $1, false)")
-            .bind(writable.to_string())
-            .execute(&mut *conn)
-            .await
-            .expect("stamp the writable group");
+        sqlx::query(
+            "SELECT set_config('epigraph.writable_group_ids', $1, false), \
+                    set_config('epigraph.principal_id', $2, false)",
+        )
+        .bind(writable.to_string())
+        .bind(principal.to_string())
+        .execute(&mut *conn)
+        .await
+        .expect("stamp the writable group and the principal");
         let r = sqlx::query_scalar::<_, i64>("SELECT public.epigraph_retire_plan_members($1, $2)")
             .bind(workflow)
             .bind(edges)
@@ -483,18 +488,23 @@ async fn retire_as_app(
             .execute(&mut *conn)
             .await
             .expect("reset the stamp");
+        sqlx::query("RESET epigraph.principal_id")
+            .execute(&mut *conn)
+            .await
+            .expect("reset the principal");
         (conn, r)
     })
     .await
 }
 
-/// Migration 364's membership definer, called directly by the application
-/// role (a caller that skips `delete_step`'s authority gate):
+/// Migration 364's membership definer (re-bodied by 435 to the owner
+/// group's ADMIN), called directly by the application role (a caller that
+/// skips `delete_step`'s authority gate):
 ///
-/// * a writer of the plan's owner group retires a legacy edge another group
+/// * an admin of the plan's owner group retires a legacy edge another group
 ///   owns (PREMISE: the edge's owner is not the row's), which 117's
 ///   `edges_update_owner` would refuse it on the stamp;
-/// * a writer of neither the plan's owner group nor the edge's is refused
+/// * an admin of neither the plan's owner group nor the edge's is refused
 ///   (WFO05, 42501) and nothing moves, and it gets the same answer for an
 ///   id that names no edge or an edge of another plan (no membership
 ///   oracle);
@@ -526,7 +536,7 @@ async fn the_364_membership_definer_admits_the_plan_owner_group_and_no_one_else(
     );
 
     // A writer of neither group: refused, nothing written.
-    let refused = retire_as_app(&pool, mine, their_plan, vec![their_edge]).await;
+    let refused = retire_as_app(&pool, agent, mine, their_plan, vec![their_edge]).await;
     let (code, message) = refused.expect_err("a non-writer of the plan's group is refused");
     assert_eq!(code, "42501", "{message}");
     assert!(message.starts_with("WFO05:"), "{message}");
@@ -539,7 +549,7 @@ async fn the_364_membership_definer_admits_the_plan_owner_group_and_no_one_else(
         ("an unknown id", vec![Uuid::new_v4()]),
         ("an edge of another plan", vec![mine_edge]),
     ] {
-        let refused = retire_as_app(&pool, mine, their_plan, ids).await;
+        let refused = retire_as_app(&pool, agent, mine, their_plan, ids).await;
         let (code, message) = refused.expect_err(label);
         assert_eq!(code, "42501", "{label}: {message}");
         assert!(message.starts_with("WFO05:"), "{label}: {message}");
@@ -547,16 +557,18 @@ async fn the_364_membership_definer_admits_the_plan_owner_group_and_no_one_else(
     assert!(edge_is_open(&pool, mine_edge).await, "nothing written");
 
     // Another plan's edge, named with the caller's own plan: refused whole.
-    let mixed = retire_as_app(&pool, mine, own_plan, vec![mine_edge, their_edge]).await;
+    let mixed = retire_as_app(&pool, agent, mine, own_plan, vec![mine_edge, their_edge]).await;
     let (code, message) = mixed.expect_err("an edge of another plan is refused");
     assert_eq!(code, "22023", "{message}");
     assert!(message.starts_with("WFO06:"), "{message}");
     assert!(edge_is_open(&pool, mine_edge).await, "all or nothing");
     assert!(edge_is_open(&pool, their_edge).await, "all or nothing");
 
-    // The plan's owner-group writer retires its own plan's legacy edges.
+    // The plan's owner-group admin retires its own plan's legacy edges (a
+    // writer of the group is refused since 435:
+    // `workflow_plan_member_owner_group_435.rs`).
     assert_eq!(
-        retire_as_app(&pool, mine, own_plan, vec![mine_edge, second_edge]).await,
+        retire_as_app(&pool, agent, mine, own_plan, vec![mine_edge, second_edge]).await,
         Ok(2)
     );
     assert!(!edge_is_open(&pool, mine_edge).await);
@@ -567,7 +579,10 @@ async fn the_364_membership_definer_admits_the_plan_owner_group_and_no_one_else(
     );
 
     // An edge already retired is no in-force member.
-    let again = retire_as_app(&pool, mine, own_plan, vec![mine_edge]).await;
+    let again = retire_as_app(&pool, agent, mine, own_plan, vec![mine_edge]).await;
     assert_eq!(again.map_err(|(c, _)| c), Err("22023".to_string()));
-    assert_eq!(retire_as_app(&pool, mine, own_plan, vec![]).await, Ok(0));
+    assert_eq!(
+        retire_as_app(&pool, agent, mine, own_plan, vec![]).await,
+        Ok(0)
+    );
 }

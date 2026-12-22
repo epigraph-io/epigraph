@@ -1352,7 +1352,7 @@ pub struct ReportHierarchicalOutcomeParams {
     pub step_executions: Vec<HierarchicalStepExecution>,
 
     #[schemars(
-        description = "Summary of what happened (e.g. 'Completed in 45s, all checks passed'). Stored on the report's row (at most 65536 bytes): readable by whoever reads the workflow when you have authority over it (its submitter, the submitter's operator, an agent acting for either, a writer of its owner group, or an admin), otherwise only by your own group."
+        description = "Summary of what happened (e.g. 'Completed in 45s, all checks passed'). Stored on the report's row (at most 65536 bytes): readable by whoever reads the workflow when you have authority over it (a live writer of its owner group, or an admin), otherwise only by your own group."
     )]
     pub outcome_details: String,
 
@@ -2233,7 +2233,7 @@ pub struct LinkHierarchicalParams {
     pub relationship: String,
 
     #[schemars(
-        description = "Entity type of the source, validated against the entity_types registry. Default \"claim\". executes, invokes, depends_on and related_to take \"workflow\" here (invokes also \"claim\", for a step claim); asserts takes \"agent\". A workflow source requires authority over that workflow, as add_step does (its submitter, the submitter's operator or delegate, or a writer of its owner group), and a step-claim source of invokes requires it over every workflow executing that step; a refusal writes nothing."
+        description = "Entity type of the source, validated against the entity_types registry. Default \"claim\". executes, invokes, depends_on and related_to take \"workflow\" here (invokes also \"claim\", for a step claim); asserts takes \"agent\". A workflow source requires authority over that workflow, as add_step does (a live writer of its owner group), and a step-claim source of invokes requires it over every workflow executing that step; a refusal writes nothing."
     )]
     #[serde(default)]
     pub source_type: Option<String>,
@@ -2384,7 +2384,7 @@ pub struct LinkAlternativeParams {
     pub claim_b: String,
 
     #[schemars(
-        description = "Entity type of claim_a: \"claim\" (default) or \"workflow\". It must equal target_type: two rival claims, or two rival workflows reaching the same goal (backlog 41d7b27a). A workflow pair needs both workflows readable, any group-private one in a group your agent can write (the edge takes that group's tenancy), and authority over claim_a's workflow, as add_step needs (its submitter, the submitter's operator or delegate, or a writer of its owner group); a refusal writes nothing."
+        description = "Entity type of claim_a: \"claim\" (default) or \"workflow\". It must equal target_type: two rival claims, or two rival workflows reaching the same goal (backlog 41d7b27a). A workflow pair needs both workflows readable, any group-private one in a group your agent can write (the edge takes that group's tenancy), and authority over claim_a's workflow, as add_step needs (a live writer of its owner group); a refusal writes nothing."
     )]
     #[serde(default)]
     pub source_type: Option<String>,

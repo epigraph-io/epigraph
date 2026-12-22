@@ -35,6 +35,12 @@ async fn deprecate_workflow_diamond_dag_no_duplicates(pool: PgPool) {
     // the unstamped pool, where the tier-A `WITH CHECK` refuses the `claims`
     // UPDATE with 42501.
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // Ownership P1: a flat deprecation needs a live ADMIN of each claim's owner
+    // group; the stdio agent administers its personal group, which now owns them.
+    common::own_by_stdio_agent(&pool, &server, root).await;
+    common::own_by_stdio_agent(&pool, &server, a).await;
+    common::own_by_stdio_agent(&pool, &server, b).await;
+    common::own_by_stdio_agent(&pool, &server, c).await;
     let result = epigraph_mcp::tools::workflows::deprecate_workflow(
         &server,
         &viewer,

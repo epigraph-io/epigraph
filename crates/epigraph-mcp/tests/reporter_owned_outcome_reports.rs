@@ -10,8 +10,8 @@
 //!   reads them. One report from the submitter moves the promotion sample.
 //! * A retry with the reporter's idempotency key is answered with the stored
 //!   report and moves nothing.
-//! * A writer of the plan's owner group keeps the plan's pair without
-//!   counting; a live `claims:admin` grant keeps it and counts, with one
+//! * A writer of the plan's owner group keeps the plan's pair and counts
+//!   (ownership P1); a live `claims:admin` grant keeps it and counts, with one
 //!   `workflows.admin_write` audit row (none more on a replay).
 //!
 //! # Verified to fail
@@ -341,12 +341,13 @@ async fn stamps(pool: &PgPool, details: &str) -> Vec<(Uuid, String, bool, bool)>
 }
 
 /// The two arms the outsider test does not reach. A writer of the plan's
-/// owner group (not its submitter) keeps the plan's pair and does NOT count
-/// toward promotion. A live `claims:admin` grant keeps the plan's pair,
+/// owner group (not its submitter) keeps the plan's pair and COUNTS toward
+/// promotion (ownership P1: control is the owner group; the recorded
+/// submitter grants nothing). A live `claims:admin` grant keeps the plan's pair,
 /// counts, and writes exactly one `workflows.admin_write` audit row on the
 /// report's transaction; a replay of its key writes no second one.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_writer_arm_does_not_count_and_the_admin_arm_counts_audited(pool: PgPool) {
+async fn the_writer_arm_counts_and_the_admin_arm_counts_audited(pool: PgPool) {
     let scopes = ["claims:read", "claims:write"];
     let (submitter, _s_auth, _s_view) = seed_caller(&pool, &scopes).await;
     let (writer, w_auth, w_view) = seed_caller(&pool, &scopes).await;
@@ -358,11 +359,11 @@ async fn the_writer_arm_does_not_count_and_the_admin_arm_counts_audited(pool: Pg
     let (server, _scoped) = app_role_server(&pool).await;
 
     report(&server, &w_view, &w_auth, wf, true, None, "writer run").await;
-    let plan_pair = (group, "public".to_string(), false, false);
+    let plan_pair = (group, "public".to_string(), false, true);
     assert_eq!(
         stamps(&pool, "writer run").await,
         vec![plan_pair.clone(), plan_pair],
-        "an owner-group writer keeps the plan's pair and does not count"
+        "an owner-group writer keeps the plan's pair and counts"
     );
 
     let audits = || async {

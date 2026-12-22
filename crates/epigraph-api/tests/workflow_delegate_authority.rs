@@ -1,25 +1,17 @@
-//! The DELEGATE arm of the workflow lineage gate: an agent whose LIVE operator
-//! link names a workflow's submitter is admitted wherever the submitter itself
-//! is admitted by identity (operator ruling R-183), on every transport.
+//! Delegates hold no workflow authority (ownership P1, backlog ee290133).
 //!
-//! The gate (`routes/workflows.rs::workflow_authority`, and its MCP twin
-//! `tools/workflow_authority.rs`, authenticated and stdio arms) admits, in
-//! order: the submitter; the submitter's operator (#503, upward); a DELEGATE
-//! (the caller's acting link names a principal admitted here by identity: the
-//! submitter, or the submitter's operator. One hop on the caller's side, a
-//! not-retired record and a live writer membership of the principal's own
-//! group, `AgentRepository::operator_actor`); a writer of the row's owner
-//! group; the audited `claims:admin` arm. A delegate's write is recorded in
-//! its `workflows.caller_write` row as `"arm": "delegate"` with `operator` =
-//! the principal it acted for, so an audit tells it from the submitter's own.
-//!
-//! Tenancy is unchanged, and pinned: where the gate admits a delegate over a
-//! row whose group it does not write, row security still refuses the write
-//! (steps, deprecation, and the claim ownership gate's widened arm alike).
-//!
-//! Tenancy is unchanged: a delegate writes only into groups it writes itself
-//! (the rows a step creates on a public plan land in its own default group,
-//! its operator's).
+//! The workflow lineage gate (`routes/workflows.rs::workflow_authority`, and
+//! its MCP twin `tools/workflow_authority.rs`, authenticated and stdio arms)
+//! decides on the workflow's OWNER GROUP alone: an edit needs a live writer
+//! (or admin) of it, a retirement a live admin of it, and the audited
+//! `claims:admin` arm stays over HTTP. An agent whose live operator link names
+//! the workflow's submitter (a DELEGATE), the submitter's operator, and the
+//! recorded submitter itself hold nothing by that standing. This suite pins
+//! it on every transport: a delegate is refused where it does not write the
+//! owner group, with nothing written; seated as a writer (or admin) of the
+//! group it is admitted like any member, recorded as `owner_group_writer`
+//! with no operator, and a delegated run token it writes with is still named
+//! in its `workflows.caller_write` row.
 //!
 //! On the authenticated transports an operated agent reaches the gate only
 //! with a DELEGATED run token whose delegation is live (the viewer refuses it
@@ -697,6 +689,24 @@ async fn writes(pool: &PgPool, agent: Uuid, group: Uuid) -> bool {
         .contains(&group)
 }
 
+/// Make `agent`'s live membership of `group` an ADMIN one (harness write).
+async fn promote_to_admin(pool: &PgPool, group: Uuid, agent: Uuid) {
+    let promoted = sqlx::query(
+        "UPDATE group_memberships SET role = 'admin' \
+          WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(group)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("promote the membership")
+    .rows_affected();
+    assert_eq!(
+        promoted, 1,
+        "PREMISE: {agent} holds one live row in {group}"
+    );
+}
+
 async fn acting_operator(pool: &PgPool, agent: Uuid) -> Option<Uuid> {
     let mut conn = pool.acquire().await.expect("acquire");
     epigraph_db::AgentRepository::operator_actor(&mut conn, agent)
@@ -717,8 +727,8 @@ async fn acting_operator(pool: &PgPool, agent: Uuid) -> Option<Uuid> {
 /// * `n` / `n_server`: a stdio agent with no link at all.
 /// * `r` / `r_server`: a stdio agent linked to `p`, then RETIRED (its writer
 ///   membership of `p_g` stays live: the retired record alone must refuse).
-/// * `pub_wf` (`PUB`): `p`'s workflow declared PUBLIC into `t`; nobody but `p`
-///   and writers of `t` was admitted to it before R-183.
+/// * `pub_wf` (`PUB`): `p`'s workflow declared PUBLIC into `t`; only writers
+///   (and admins) of `t` may edit it.
 /// * `own_wf` (`OWN`): `p`'s workflow private to `p_g`, which `d` writes.
 struct World {
     state: AppState,
@@ -908,11 +918,11 @@ impl World {
 }
 
 /// The lineage gate's own refusal over a row the caller reads (every
-/// transport names the submitter there, before and after R-183). A guard
+/// transport names the owner group there). A guard
 /// asserts it so a refusal from another layer (the transport, or the armed
 /// database refusing a write the gate wrongly admitted) cannot pass for the
 /// gate's.
-const GATE_REFUSAL: &str = "was submitted by agent";
+const GATE_REFUSAL: &str = "of the workflow's owner group";
 
 /// Refused with nothing written, with a refusal containing `expect`.
 async fn assert_refused(pool: &PgPool, via: &Via<'_>, name: &str, what: &str, expect: &str) {
@@ -938,75 +948,58 @@ async fn assert_refused(pool: &PgPool, via: &Via<'_>, name: &str, what: &str, ex
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// RED: the delegate arm
+// The delegate holds no arm
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A live delegate of the submitter adds a step to the submitter's PUBLIC
-/// workflow in a team group the delegate does not write, on every transport:
-/// before R-183 no arm admitted it (it is not the submitter, not its operator,
-/// and does not write the owner group). The step is the delegate's own, in its
-/// own default group (its operator's), and the provenance row says
-/// `delegate`, naming the submitter it acted for.
+/// A live delegate of the submitter is refused `add_step` on the submitter's
+/// PUBLIC workflow in a team group the delegate does not write, on every
+/// transport, with nothing written: the link to the submitter grants no
+/// workflow authority (ownership P1). Seated as a writer of the team, the
+/// same delegate is admitted on every transport, like any writer: the step is
+/// its own, public, in the plan's group, and the provenance row says
+/// `owner_group_writer` with no operator, still naming the submitter.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_live_delegate_of_the_submitter_writes_its_public_workflow(pool: PgPool) {
+async fn a_live_delegate_of_the_submitter_is_refused_until_it_writes_the_team(pool: PgPool) {
     let w = world(&pool).await;
-    // Every transport's outcome first, so a red run shows all three.
-    let mut outcomes = Vec::new();
+    for via in w.d_vias() {
+        assert_refused(&pool, &via, PUB, "a live delegate", GATE_REFUSAL).await;
+    }
+    assert!(caller_writes(&pool, w.pub_wf, w.d).await.is_empty());
+
+    add_roster_row(&pool, w.t, w.d, "writer").await;
     for via in w.d_vias() {
         let label = via.label();
         let added = via
             .add_step(PUB, &format!("acme delegate step via {label}"))
-            .await;
-        outcomes.push((label, added));
-    }
-    let admitted: Vec<(&str, bool)> = outcomes.iter().map(|(l, r)| (*l, r.is_ok())).collect();
-    assert_eq!(
-        admitted,
-        vec![("mcp-stdio", true), ("mcp-http", true), ("rest", true)],
-        "a live delegate of the submitter adds a step on every transport: {outcomes:?}"
-    );
-    for (label, added) in outcomes {
+            .await
+            .unwrap_or_else(|e| panic!("{label}: a writer of t adds a step: {e}"));
         assert_eq!(
-            claim_row(&pool, added.expect("admitted")).await,
-            (w.d, "public".to_string(), w.p_g),
-            "{label}: the step is the delegate's, public, in its own default group"
+            claim_row(&pool, added).await,
+            (w.d, "public".to_string(), w.t),
+            "{label}: the step is the writer's, public, in the plan's group"
         );
     }
     let rows = caller_writes(&pool, w.pub_wf, w.d).await;
-    let transports: Vec<Option<String>> = rows.iter().map(|r| r.4.clone()).collect();
     assert_eq!(rows.len(), 3, "one provenance row per transport: {rows:?}");
     for (action, arm, operator, submitter, _) in &rows {
         assert_eq!(action, "add_step");
-        assert_eq!(arm, "delegate", "the arm is recorded as delegate: {rows:?}");
-        assert_eq!(
-            operator.as_deref(),
-            Some(w.p.to_string().as_str()),
-            "the operator the delegate acted for is named: {rows:?}"
-        );
+        assert_eq!(arm, "owner_group_writer", "{rows:?}");
+        assert_eq!(operator, &None, "no operator is named: {rows:?}");
         assert_eq!(submitter.as_deref(), Some(w.p.to_string().as_str()));
     }
-    assert!(
-        transports.contains(&Some("stdio".to_string())),
-        "the stdio write is recorded: {transports:?}"
-    );
     assert_eq!(admin_writes(&pool, w.pub_wf).await, 0, "no admin arm ran");
-    // The delegate does not write `t`, which owns the plan's `executes`
-    // edges (413): each went through migration 414's definer, which
-    // re-checked the live delegation itself.
-    assert_eq!(
-        definer_arms(&pool, w.pub_wf, w.d).await,
-        vec!["delegate", "delegate", "delegate"],
-        "every executes edge was written by the plan membership definer"
+    assert!(
+        definer_arms(&pool, w.pub_wf, w.d).await.is_empty(),
+        "a writer of the plan's group writes its executes edges on its own stamp"
     );
 }
 
-/// Where the owner-group writer arm would ALSO admit (the submitter's own
-/// group, which a live link makes the delegate a writer of), the delegate arm
-/// comes first, so the audit names the delegation and not a membership. This
-/// is the R-183 motivating shape: a stdio agent live-linked to the submitter
-/// evolves a step of the submitter's workflow.
+/// A delegate that writes the workflow's owner group (the submitter's own
+/// group, which a live link makes it a writer of) edits the workflow as that
+/// group's writer, on every transport, recorded as `owner_group_writer` with
+/// no operator. Deleting a step is a retirement, which a writer is refused.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_delegate_write_is_recorded_as_delegate_not_as_an_owner_group_write(pool: PgPool) {
+async fn a_delegate_that_writes_the_owner_group_is_recorded_as_its_writer(pool: PgPool) {
     let w = world(&pool).await;
     let steps = steps_of(&pool, w.own_wf).await;
     assert_eq!(steps.len(), 2, "PREMISE: two steps");
@@ -1014,14 +1007,14 @@ async fn a_delegate_write_is_recorded_as_delegate_not_as_an_owner_group_write(po
     let evolved = vias[0]
         .evolve(steps[0], "acme own step 0, revised by the delegate")
         .await
-        .expect("the delegate evolves a step of the submitter's workflow over stdio");
+        .expect("a writer of p_g evolves a step of p's workflow over stdio");
     assert_eq!(
         claim_row(&pool, evolved).await,
         (w.d, "group".to_string(), w.p_g),
-        "the revision is the delegate's, in the workflow's group"
+        "the revision is the writer's, in the workflow's group"
     );
-    // add, evolve and delete a step on every transport (evolve is its own
-    // call site over REST: `require_api_lineage_authority`).
+    // add and evolve a step on every transport (evolve is its own call site
+    // over REST: `require_api_lineage_authority`); delete is refused.
     for via in &vias {
         let label = via.label();
         let added = via
@@ -1034,13 +1027,19 @@ async fn a_delegate_write_is_recorded_as_delegate_not_as_an_owner_group_write(po
             .unwrap_or_else(|e| panic!("{label}: evolve_step: {e}"));
         assert_eq!(claim_row(&pool, revised).await.0, w.d, "{label}");
         let lineage = step_lineage(&pool, added).await;
-        let deleted = via
+        let before = row_counts(&pool).await;
+        let refused = via
             .delete_step(OWN, lineage)
             .await
-            .unwrap_or_else(|e| panic!("{label}: delete_step: {e}"));
+            .expect_err("a writer is refused delete_step");
         assert!(
-            soft_deleted(&pool, deleted).await,
-            "{label}: the step was soft-deleted"
+            refused.contains("a live admin of the workflow's owner group"),
+            "{label}: {refused}"
+        );
+        assert_eq!(row_counts(&pool).await, before, "{label}: nothing written");
+        assert!(
+            !soft_deleted(&pool, revised).await,
+            "{label}: the step is still in its plan"
         );
     }
     let rows = caller_writes(&pool, w.own_wf, w.d).await;
@@ -1048,19 +1047,16 @@ async fn a_delegate_write_is_recorded_as_delegate_not_as_an_owner_group_write(po
         .iter()
         .map(|(a, arm, op, ..)| (a.as_str(), arm.as_str(), op.as_deref()))
         .collect();
-    let p = Some(w.p.to_string());
-    let p = p.as_deref();
-    let mut expected = vec![("evolve_step", "delegate", p)];
+    let mut expected = vec![("evolve_step", "owner_group_writer", None)];
     for _ in 0..3 {
         expected.extend([
-            ("add_step", "delegate", p),
-            ("evolve_step", "delegate", p),
-            ("delete_step", "delegate", p),
+            ("add_step", "owner_group_writer", None),
+            ("evolve_step", "owner_group_writer", None),
         ]);
     }
     assert_eq!(
         arms, expected,
-        "every write is recorded as the delegate's, naming the submitter"
+        "every write is recorded as the group's writer's"
     );
 }
 
@@ -1245,7 +1241,7 @@ async fn a_lapsed_delegate_cannot_rewrite_a_public_plans_executes_edge(pool: PgP
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GUARDS: what the delegate arm must NOT admit, and what it must not change
+// GUARDS: what an operator link must NOT admit, and what it must not change
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A RETIRED link grants nothing, although the retired agent's writer
@@ -1311,8 +1307,8 @@ async fn a_link_whose_membership_was_revoked_grants_nothing(pool: PgPool) {
 /// A live link to a DIFFERENT operator grants nothing over the submitter's
 /// workflow, on every transport (its delegated token is live: the gate
 /// refuses). Even when that other operator `q` WRITES the row's owner group:
-/// `q` is admitted there by membership, not by identity, and membership is
-/// tenancy, which R-183 does not hand to `q`'s delegate.
+/// `q` is admitted there by its own membership, which its delegate does not
+/// inherit.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_link_to_another_operator_grants_nothing(pool: PgPool) {
     let w = world(&pool).await;
@@ -1441,10 +1437,12 @@ async fn a_two_hop_chain_grants_nothing(pool: PgPool) {
     .await;
 }
 
-/// The upward arm (#503) is unchanged: the OPERATOR of a workflow's submitter
-/// is admitted, recorded as `operator` (not `delegate`), on every transport.
+/// The OPERATOR of a workflow's submitter holds no arm of its own (ownership
+/// P1): an operated agent's workflow lands in its operator's group, so the
+/// operator is admitted as a writer of that group, recorded as
+/// `owner_group_writer` with no operator named, on every transport.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_upward_operator_arm_still_admits(pool: PgPool) {
+async fn the_submitters_operator_is_admitted_as_a_writer_of_the_owner_group(pool: PgPool) {
     let w = world(&pool).await;
     let name = "acme-delegate-submitted-by-the-agent";
     Via::McpStdio(&w.d_server)
@@ -1469,15 +1467,15 @@ async fn the_upward_operator_arm_still_admits(pool: PgPool) {
     Via::McpStdio(&s_server)
         .add_step(s_name, "acme operator step via mcp-stdio")
         .await
-        .expect("stdio: the submitter's operator adds a step");
+        .expect("stdio: the submitter's operator, a writer of its group, adds a step");
     assert_eq!(
         caller_writes(&pool, s_wf, s)
             .await
             .into_iter()
             .map(|r| (r.1, r.2))
             .collect::<Vec<_>>(),
-        vec![("operator".to_string(), Some(s.to_string()))],
-        "stdio: recorded as the operator arm"
+        vec![("owner_group_writer".to_string(), None)],
+        "stdio: recorded as the owner group's writer"
     );
     for via in w.plain_vias(w.p, WRITE_SCOPES, Uuid::new_v4()) {
         let label = via.label();
@@ -1490,14 +1488,13 @@ async fn the_upward_operator_arm_still_admits(pool: PgPool) {
         .into_iter()
         .map(|r| (r.1, r.2))
         .collect();
-    let p = Some(w.p.to_string());
     assert_eq!(
         arms,
         vec![
-            ("operator".to_string(), p.clone()),
-            ("operator".to_string(), p.clone())
+            ("owner_group_writer".to_string(), None),
+            ("owner_group_writer".to_string(), None)
         ],
-        "recorded as the operator arm"
+        "recorded as the owner group's writer"
     );
 }
 
@@ -1580,8 +1577,7 @@ async fn the_admin_arm_is_unchanged(pool: PgPool) {
 /// R-100 masking holds for a delegate too: over the authenticated transports,
 /// a delegate asking about its operator's workflow in a group it cannot read
 /// gets exactly the answer an unknown name / unknown step gets, and nothing is
-/// written or recorded. (The delegate arm, like the operator arm, does not
-/// consult the caller's view; the step routes' own hidden-row answers and row
+/// written or recorded. (The step routes' own hidden-row answers and row
 /// security keep the row unnamed and unwritten.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_delegate_is_answered_as_unknown_on_a_row_it_cannot_read(pool: PgPool) {
@@ -1666,8 +1662,7 @@ async fn a_delegate_is_answered_as_unknown_on_a_row_it_cannot_read(pool: PgPool)
 
 /// Another agent `s` of `p` (live-linked, then optionally RETIRED), a writer
 /// of `t` through a roster row of its own, submits workflow `name` PUBLIC in
-/// `t`. `p` itself is admitted over it by identity (the upward arm, #503,
-/// retired links included); `d` writes neither `t` nor anything of `s`'s.
+/// `t`. `d` writes neither `t` nor anything of `s`'s.
 /// Returns `(s, workflow)`.
 async fn sibling_workflow(
     pool: &PgPool,
@@ -1707,59 +1702,36 @@ async fn sibling_workflow(
     (s, wf)
 }
 
-/// R-183: a delegate is admitted wherever its principal is admitted BY
-/// IDENTITY, and `p` is admitted over its other agents' workflows by the
-/// upward arm (#503), retired agents included. So `d` (live-linked to `p`)
-/// adds a step to a public workflow its sibling submitted, in a group `d` does
-/// not write, on every transport, recorded as `delegate` naming `p` (the
-/// principal it acted for), not the sibling. One hop holds on the caller's
-/// side: `d`'s own link is the only delegation followed.
+/// A delegate of the submitter's OPERATOR is refused a step on a public
+/// workflow its sibling agent submitted into a group the delegate does not
+/// write, live sibling link or retired, on every transport, with nothing
+/// written: neither the delegate's link nor the operator's standing over its
+/// agents grants workflow authority (ownership P1). Another principal's
+/// delegate, an unlinked agent and a retired agent are refused the same way.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_delegate_of_the_submitters_operator_writes_its_sibling_agents_workflow(pool: PgPool) {
+async fn a_delegate_of_the_submitters_operator_is_refused_its_sibling_agents_workflow(
+    pool: PgPool,
+) {
     let w = world(&pool).await;
-    let (live_sib, sib_wf) =
-        sibling_workflow(&pool, &w, 0xC1, "acme-delegate-sibling", false).await;
-    let (retired_sib, rsib_wf) =
+    let (_, sib_wf) = sibling_workflow(&pool, &w, 0xC1, "acme-delegate-sibling", false).await;
+    let (_, rsib_wf) =
         sibling_workflow(&pool, &w, 0xC2, "acme-delegate-retired-sibling", true).await;
-    let p = w.p.to_string();
-    for (name, wf, submitter) in [
-        ("acme-delegate-sibling", sib_wf, live_sib),
-        ("acme-delegate-retired-sibling", rsib_wf, retired_sib),
+    for (name, wf) in [
+        ("acme-delegate-sibling", sib_wf),
+        ("acme-delegate-retired-sibling", rsib_wf),
     ] {
-        let mut outcomes = Vec::new();
         for via in w.d_vias() {
-            let label = via.label();
-            let added = via
-                .add_step(name, &format!("acme sibling step via {label}"))
-                .await;
-            outcomes.push((label, added));
+            assert_refused(
+                &pool,
+                &via,
+                name,
+                "a delegate of the operator",
+                GATE_REFUSAL,
+            )
+            .await;
         }
-        let admitted: Vec<(&str, bool)> = outcomes.iter().map(|(l, r)| (*l, r.is_ok())).collect();
-        assert_eq!(
-            admitted,
-            vec![("mcp-stdio", true), ("mcp-http", true), ("rest", true)],
-            "{name}: a live delegate of the submitter's operator is admitted: {outcomes:?}"
-        );
-        for (label, added) in outcomes {
-            assert_eq!(
-                claim_row(&pool, added.expect("admitted")).await,
-                (w.d, "public".to_string(), w.p_g),
-                "{name} ({label}): the step is the delegate's, in its own default group"
-            );
-        }
-        let rows = caller_writes(&pool, wf, w.d).await;
-        let arms: Vec<(&str, &str, Option<&str>, Option<&str>)> = rows
-            .iter()
-            .map(|(a, arm, op, sub, _)| (a.as_str(), arm.as_str(), op.as_deref(), sub.as_deref()))
-            .collect();
-        let sub = submitter.to_string();
-        assert_eq!(
-            arms,
-            vec![("add_step", "delegate", Some(p.as_str()), Some(sub.as_str())); 3],
-            "{name}: recorded as delegate, naming p as the principal and the sibling as submitter"
-        );
+        assert!(caller_writes(&pool, wf, w.d).await.is_empty(), "{name}");
     }
-    // GUARD: a live delegate of ANOTHER principal is refused by the gate.
     let ql = &w.q_delegator;
     for via in [
         Via::McpStdio(&w.e_server),
@@ -1787,7 +1759,6 @@ async fn a_delegate_of_the_submitters_operator_writes_its_sibling_agents_workflo
         )
         .await;
     }
-    // GUARD: an unlinked agent, and the retired agent `r` on stdio.
     for (via, what) in [
         (Via::McpStdio(&w.n_server), "no link"),
         (Via::McpStdio(&w.r_server), "a retired link"),
@@ -1800,17 +1771,15 @@ async fn a_delegate_of_the_submitters_operator_writes_its_sibling_agents_workflo
 // The HTTP gate's live-delegation conjunct, reached directly
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Over HTTP the delegate arm admits only a context that carries a LIVE
-/// delegation (`dlg`). The transport's viewer refuses an operated principal
-/// without one first, so this test hands the tool a viewer resolved on the
-/// harness pool, and the lineage GATE is what decides: `d` without `dlg` is
-/// refused on `PUB` (where only the delegate arm could admit it) and on the
-/// sibling's workflow; the same call with `dlg` is admitted (calibration).
-/// On `OWN`, where `d` writes the owner group, a no-`dlg` call is admitted by
-/// the owner-group arm and recorded as such, never as `delegate`. The retired
-/// agent `r` with a delegator context is refused by the gate too.
+/// Over HTTP a delegated run token grants no workflow authority. With the
+/// transport's viewer bypassed (a viewer resolved on the harness pool, so
+/// the lineage GATE is what decides), `d` is refused on `PUB` and on the
+/// sibling's workflow both without a live delegation (`dlg`) and with one,
+/// with nothing written. On `OWN`, where `d` writes the owner group, a no-`dlg`
+/// call is admitted by the owner-group arm. The retired agent `r` with a
+/// delegator context is refused by the gate too.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_http_delegate_needs_a_live_delegated_token_at_the_gate(pool: PgPool) {
+async fn an_http_delegated_token_grants_nothing_at_the_gate(pool: PgPool) {
     let w = world(&pool).await;
     let (_, sib_wf) = sibling_workflow(&pool, &w, 0xC3, "acme-delegate-gate-sibling", false).await;
     let dl = &w.p_delegator;
@@ -1818,33 +1787,25 @@ async fn an_http_delegate_needs_a_live_delegated_token_at_the_gate(pool: PgPool)
         .await
         .expect("d's viewer");
     let plain = mcp_auth(dl.delegator_client, w.d, None, WRITE_SCOPES);
+    let delegated = mcp_auth(dl.delegator_client, w.d, Some(dl.delegator), WRITE_SCOPES);
     for (name, wf) in [(PUB, w.pub_wf), ("acme-delegate-gate-sibling", sib_wf)] {
-        let before = row_counts(&pool).await;
-        let err = mcp_add_step_at_the_gate(&w.mcp, &viewer, &plain, name, "acme no-dlg step")
-            .await
-            .expect_err("no dlg: the delegate arm does not admit");
-        assert!(
-            err.contains(GATE_REFUSAL),
-            "{name}: refused by the lineage gate: {err}"
-        );
-        assert_eq!(row_counts(&pool).await, before, "{name}: nothing written");
+        for (ctx, what) in [(&plain, "no dlg"), (&delegated, "a live dlg")] {
+            let before = row_counts(&pool).await;
+            let err = mcp_add_step_at_the_gate(&w.mcp, &viewer, ctx, name, "acme gate step")
+                .await
+                .expect_err("a delegate is no arm");
+            assert!(
+                err.contains(GATE_REFUSAL),
+                "{name} ({what}): refused by the lineage gate: {err}"
+            );
+            assert_eq!(
+                row_counts(&pool).await,
+                before,
+                "{name} ({what}): nothing written"
+            );
+        }
         assert!(caller_writes(&pool, wf, w.d).await.is_empty());
-        // CALIBRATION: the same call with a live delegation is admitted.
-        let delegated = mcp_auth(dl.delegator_client, w.d, Some(dl.delegator), WRITE_SCOPES);
-        mcp_add_step_at_the_gate(&w.mcp, &viewer, &delegated, name, "acme dlg step")
-            .await
-            .unwrap_or_else(|e| {
-                panic!("CALIBRATION {name}: with dlg the delegate is admitted: {e}")
-            });
-        let arms: Vec<String> = caller_writes(&pool, wf, w.d)
-            .await
-            .into_iter()
-            .map(|r| r.1)
-            .collect();
-        assert_eq!(arms, vec!["delegate"], "{name}");
     }
-    // OWN: no dlg, so the delegate arm is skipped and the owner-group arm
-    // admits (d writes p_g through its link membership).
     mcp_add_step_at_the_gate(&w.mcp, &viewer, &plain, OWN, "acme no-dlg own step")
         .await
         .expect("the owner-group arm admits a writer of p_g");
@@ -1853,12 +1814,7 @@ async fn an_http_delegate_needs_a_live_delegated_token_at_the_gate(pool: PgPool)
         .into_iter()
         .map(|r| r.1)
         .collect();
-    assert_eq!(
-        arms,
-        vec!["owner_group_writer"],
-        "without dlg the write is not labelled a delegation"
-    );
-    // The retired agent with a delegator context, at the gate.
+    assert_eq!(arms, vec!["owner_group_writer"]);
     let r_viewer = epigraph_db::Viewer::resolve(&pool, w.r)
         .await
         .expect("r's viewer");
@@ -1866,7 +1822,7 @@ async fn an_http_delegate_needs_a_live_delegated_token_at_the_gate(pool: PgPool)
     let before = row_counts(&pool).await;
     let err = mcp_add_step_at_the_gate(&w.mcp, &r_viewer, &r_ctx, PUB, "acme retired step")
         .await
-        .expect_err("a retired link is no delegate at the gate");
+        .expect_err("a retired link is refused at the gate");
     assert!(err.contains(GATE_REFUSAL), "refused by the gate: {err}");
     assert_eq!(row_counts(&pool).await, before);
 }
@@ -1875,14 +1831,12 @@ async fn an_http_delegate_needs_a_live_delegated_token_at_the_gate(pool: PgPool)
 // Tenancy is unchanged: the gate admits, row security still decides
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The delegate passes the lineage gate on `PUB` (public, owned by team group
-/// `t`, which `d` reads but does not write), but the writes that would touch
-/// `t`'s own claims are refused by ROW SECURITY, not by the gate, and nothing
-/// is written or recorded: evolving a `PUB` step (the revision would land in
-/// the step's group) and soft-deleting a `PUB` step (an update of a `t`-owned
-/// claim). R-183 leaves tenancy unchanged.
+/// A delegate that reads but does not write `PUB`'s group `t` is refused by
+/// the lineage gate itself, before any tenancy check, both evolving a `PUB`
+/// step and soft-deleting one, on every transport (REST 403), and nothing is
+/// written or recorded.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_delegate_passes_the_gate_but_not_tenancy_on_a_group_it_does_not_write(pool: PgPool) {
+async fn a_delegate_is_refused_by_the_gate_on_a_group_it_does_not_write(pool: PgPool) {
     let w = world(&pool).await;
     let steps = steps_of(&pool, w.pub_wf).await;
     let target = steps[0];
@@ -1893,26 +1847,14 @@ async fn a_delegate_passes_the_gate_but_not_tenancy_on_a_group_it_does_not_write
         let before = row_counts(&pool).await;
         let evolved = via.evolve(target, "acme pub step, revised by d").await;
         let deleted = via.delete_step(PUB, lineage).await;
-        let (Err(evolve_err), Err(delete_err)) = (&evolved, &deleted) else {
-            panic!("{label}: tenancy refuses both: evolve {evolved:?}, delete {deleted:?}");
-        };
-        // The write paths' own tenancy refusals (measured on every transport;
-        // REST answers 403 with the same text).
-        for (verb, err, tenancy) in [
-            (
-                "evolve",
-                evolve_err,
-                "no write authority over the group that owns this step",
-            ),
-            (
-                "delete_step",
-                delete_err,
-                "cannot write the workflow's executes edge into it, so it was not removed from the plan",
-            ),
+        for (verb, out) in [
+            ("evolve", evolved.map(|_| ())),
+            ("delete_step", deleted.map(|_| ())),
         ] {
+            let err = out.expect_err("refused");
             assert!(
-                !err.contains(GATE_REFUSAL) && err.contains(tenancy),
-                "{label} {verb}: refused by tenancy ({tenancy:?}), not by the gate: {err}"
+                err.contains(GATE_REFUSAL),
+                "{label} {verb}: by the gate: {err}"
             );
             if matches!(via, Via::Rest(..)) {
                 assert!(err.starts_with("403"), "{label} {verb}: 403: {err}");
@@ -1931,28 +1873,36 @@ async fn a_delegate_passes_the_gate_but_not_tenancy_on_a_group_it_does_not_write
     );
 }
 
-/// A new generation of `p`'s public lineage published by `d` (the delegate
-/// arm admits it over the lineage head, on every transport) INHERITS the
-/// lineage's submitter `p`, not `d`, and lands public in `d`'s own default
-/// group (`d` does not write the lineage's group `t`). Each anchor check is
-/// recorded as `delegate`. Another principal's delegate is refused by the
-/// gate with nothing written.
+/// The next generation of `p`'s public lineage in team `t` (backlog
+/// ee290133): `p`'s delegate `d`, which does not write `t`, is refused it, as
+/// is another principal's delegate, with nothing written. Once `d` is a NEW
+/// writer of `t`, it publishes the next generation on every transport; each
+/// lands public in the lineage's group and INHERITS the lineage's submitter
+/// `p`, and each anchor check is recorded as `owner_group_writer`.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_delegate_publishes_the_next_generation_and_the_submitter_is_inherited(pool: PgPool) {
+async fn a_new_writer_of_the_team_publishes_the_next_generation_and_the_submitter_is_inherited(
+    pool: PgPool,
+) {
     let w = world(&pool).await;
     let ql = &w.q_delegator;
     let before = row_counts(&pool).await;
-    let err = Via::McpHttp(
-        &w.mcp,
-        mcp_auth(ql.delegator_client, w.e, Some(ql.delegator), WRITE_SCOPES),
-    )
-    .ingest(&extraction_gen(PUB, 1, 1), None)
-    .await
-    .expect_err("another principal's delegate cannot extend p's lineage");
-    assert!(err.contains(GATE_REFUSAL), "refused by the gate: {err}");
+    for via in [
+        Via::McpHttp(
+            &w.mcp,
+            mcp_auth(ql.delegator_client, w.e, Some(ql.delegator), WRITE_SCOPES),
+        ),
+        Via::McpStdio(&w.d_server),
+    ] {
+        let err = via
+            .ingest(&extraction_gen(PUB, 1, 1), None)
+            .await
+            .expect_err("a non-writer of t cannot extend the lineage");
+        assert!(err.contains(GATE_REFUSAL), "refused by the gate: {err}");
+    }
     assert_eq!(row_counts(&pool).await, before, "nothing written");
     assert_eq!(workflow_gen(&pool, PUB, 1).await, None);
 
+    add_roster_row(&pool, w.t, w.d, "writer").await;
     let p = w.p.to_string();
     let mut generation = 0;
     for via in w.d_vias() {
@@ -1963,14 +1913,14 @@ async fn a_delegate_publishes_the_next_generation_and_the_submitter_is_inherited
             .expect("the lineage head");
         via.ingest(&extraction_gen(PUB, generation as u32, 1), None)
             .await
-            .unwrap_or_else(|e| panic!("{label}: the delegate publishes gen {generation}: {e}"));
+            .unwrap_or_else(|e| panic!("{label}: the new writer publishes gen {generation}: {e}"));
         let created = workflow_gen(&pool, PUB, generation)
             .await
             .expect("the new generation");
         assert_eq!(
             workflow_row(&pool, created).await,
-            ("public".to_string(), w.p_g, Some(p.clone())),
-            "{label}: public, in d's own default group, submitter INHERITED from the lineage"
+            ("public".to_string(), w.t, Some(p.clone())),
+            "{label}: public, in the lineage's group, submitter INHERITED from the lineage"
         );
         let rows = caller_writes(&pool, head, w.d).await;
         assert!(!rows.is_empty(), "{label}: the anchor check is recorded");
@@ -1984,8 +1934,8 @@ async fn a_delegate_publishes_the_next_generation_and_the_submitter_is_inherited
                 ),
                 (
                     "workflow_ingest",
-                    "delegate",
-                    Some(p.as_str()),
+                    "owner_group_writer",
+                    None,
                     Some(p.as_str())
                 ),
                 "{label}: {rows:?}"
@@ -2057,7 +2007,8 @@ async fn caller_write_tokens(
 ///
 /// `store_workflow` reaches the gate only when the goal's slug already names
 /// a lineage: here `p` started `GAP` at generation 1, and `d` stores
-/// generation 0 under it, which needs authority over the lineage head.
+/// generation 0 under it, which needs authority over the lineage head. `d`
+/// is seated as a writer of `t` so it has that authority.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_delegated_write_names_its_delegator_and_token_in_every_caller_write_row(pool: PgPool) {
     const GAP: &str = "acme-delegate-store-gap";
@@ -2065,6 +2016,9 @@ async fn a_delegated_write_names_its_delegator_and_token_in_every_caller_write_r
     let dl = &w.p_delegator;
     let delegator = Some(dl.delegator.to_string());
     let client = Some(dl.delegator_client.to_string());
+    // d writes t, so it is admitted as a writer of the plan's group; the
+    // delegated token it writes with is what the rows must name.
+    add_roster_row(&pool, w.t, w.d, "writer").await;
 
     // A step route on every transport.
     let vias = w.d_vias();
@@ -2076,7 +2030,7 @@ async fn a_delegated_write_names_its_delegator_and_token_in_every_caller_write_r
         let label = via.label();
         via.add_step(PUB, &format!("acme traced step via {label}"))
             .await
-            .unwrap_or_else(|e| panic!("{label}: the delegate adds a step: {e}"));
+            .unwrap_or_else(|e| panic!("{label}: the delegated writer adds a step: {e}"));
     }
     let rows = caller_write_tokens(&pool, w.pub_wf, w.d).await;
     assert_eq!(rows.len(), 3, "one row per transport: {rows:?}");
@@ -2155,18 +2109,16 @@ async fn a_delegated_write_names_its_delegator_and_token_in_every_caller_write_r
     );
 }
 
-/// `deprecate_workflow` (MCP; REST has no hierarchical deprecation) by `p`'s
-/// delegate. Over `p`'s workflow private to `p_g` (which `d` writes through
-/// its link) it is admitted on stdio and MCP-HTTP and recorded as `delegate`
-/// naming `p`. Over `p`'s public workflow in team group `t` (which `d` does
-/// not write) the gate admits it but the database does not: since migration
-/// 237 the `workflows` row's UPDATE matches nothing for a non-writer of `t`
-/// (and row security refuses the deprecation of `t`'s claims too, which is
-/// answered by name since backlog ab353d54), so the tool refuses the call by
-/// name before any claim is touched, and nothing is written or recorded.
-/// Another principal's delegate is refused by the gate itself.
+/// `deprecate_workflow` (MCP; REST has no hierarchical deprecation) is a
+/// retirement, so it needs a live ADMIN of the workflow's owner group
+/// (ownership P1). Another principal's delegate is refused by the gate; `p`'s
+/// delegate `d` is refused on `p`'s public workflow in `t` (which it does not
+/// write) and, as a mere WRITER of `p_g` (through its link), on `p`'s
+/// workflow private to `p_g`, with nothing written. Made an admin of `p_g`,
+/// `d` deprecates it on stdio and MCP-HTTP, recorded as `owner_group_writer`
+/// with no operator.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_delegate_deprecates_its_operators_workflow(pool: PgPool) {
+async fn a_delegate_deprecates_only_as_an_admin_of_the_owner_group(pool: PgPool) {
     let w = world(&pool).await;
     let p_rest = Via::Rest(
         &w.router,
@@ -2191,36 +2143,53 @@ async fn a_delegate_deprecates_its_operators_workflow(pool: PgPool) {
     assert!(err.contains(GATE_REFUSAL), "refused by the gate: {err}");
     assert_eq!(row_counts(&pool).await, before);
 
-    let [stdio, http, _] = w.d_vias();
     let truth_before = workflow_truth(&pool, in_t).await;
     let step = steps_of(&pool, in_t).await[0];
     let step_truth = truth(&pool, step).await;
-    let err = http
-        .deprecate(in_t)
-        .await
-        .expect_err("the database refuses the delegate's deprecation of t's row");
-    assert!(
-        err.contains("was not deprecated") && err.contains("owner group"),
-        "admitted by the gate (not its refusal), refused below it: {err}"
-    );
-    assert!(!err.contains(GATE_REFUSAL), "not the gate's refusal: {err}");
-    assert_eq!(row_counts(&pool).await, before, "nothing written");
-    assert_eq!(workflow_truth(&pool, in_t).await, truth_before);
-    assert_eq!(truth(&pool, step).await, step_truth);
-    assert!(caller_writes(&pool, in_t, w.d).await.is_empty());
-
-    for (i, via) in [stdio, http].into_iter().enumerate() {
+    let mut own = Vec::new();
+    for (i, via) in w.d_vias().into_iter().take(2).enumerate() {
         let label = via.label();
+        let err = via
+            .deprecate(in_t)
+            .await
+            .expect_err("a non-writer of t is refused");
+        assert!(
+            err.contains("a live admin of the workflow's owner group"),
+            "{label}: refused by the gate: {err}"
+        );
         let name = format!("acme-delegate-deprecated-own-{i}");
         p_rest
             .ingest(&extraction(&name, 1), group_in(w.p_g))
             .await
             .expect("p ingests a workflow private to p_g");
         let wf = workflow_named(&pool, &name).await;
+        let before = row_counts(&pool).await;
+        let err = via
+            .deprecate(wf)
+            .await
+            .expect_err("a writer of p_g is refused a deprecation");
+        assert!(
+            err.contains("a live admin of the workflow's owner group"),
+            "{label}: refused for want of admin: {err}"
+        );
+        assert_eq!(row_counts(&pool).await, before, "{label}: nothing written");
+        assert!(
+            !workflow_truth(&pool, wf).await.1,
+            "{label}: not deprecated"
+        );
+        own.push(wf);
+    }
+    assert_eq!(workflow_truth(&pool, in_t).await, truth_before);
+    assert_eq!(truth(&pool, step).await, step_truth);
+    assert!(caller_writes(&pool, in_t, w.d).await.is_empty());
+
+    promote_to_admin(&pool, w.p_g, w.d).await;
+    for (via, wf) in w.d_vias().into_iter().take(2).zip(own) {
+        let label = via.label();
         let out = via
             .deprecate(wf)
             .await
-            .unwrap_or_else(|e| panic!("{label}: the delegate deprecates it: {e}"));
+            .unwrap_or_else(|e| panic!("{label}: an admin of p_g deprecates it: {e}"));
         assert!(
             workflow_truth(&pool, wf).await.1,
             "{label}: deprecated: {out}"
@@ -2234,20 +2203,22 @@ async fn a_delegate_deprecates_its_operators_workflow(pool: PgPool) {
             arms,
             vec![(
                 "deprecate_workflow".to_string(),
-                "delegate".to_string(),
-                Some(w.p.to_string())
+                "owner_group_writer".to_string(),
+                None
             )],
-            "{label}: recorded as delegate"
+            "{label}: recorded as the owner group's"
         );
     }
 }
 
-/// stdio half of the R-100 masking guard: a stdio delegate asking about its
-/// operator's workflow in a group it cannot read is refused by the stdio
-/// read pre-check (which runs before every arm) without the row's id or
-/// submitter, and nothing is written or recorded.
+/// stdio half of the R-100 masking guard. An unlinked stdio agent asking
+/// about a workflow private to a group it cannot read is refused by the stdio
+/// read check without the row's id or submitter, and nothing is written or
+/// recorded. `p`'s delegate `d` READS that group (an operated agent reads the
+/// teams its human reads, migration 234), so its refusal is the gate's own,
+/// naming the row and its owner group but not the submitter.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_stdio_delegate_is_refused_unnamed_on_a_row_it_cannot_read(pool: PgPool) {
+async fn a_stdio_caller_is_refused_unnamed_on_a_row_it_cannot_read(pool: PgPool) {
     let w = world(&pool).await;
     let hidden = "acme-delegate-hidden-stdio";
     Via::Rest(
@@ -2259,15 +2230,32 @@ async fn a_stdio_delegate_is_refused_unnamed_on_a_row_it_cannot_read(pool: PgPoo
     .expect("p ingests a workflow private to t");
     let wf = workflow_named(&pool, hidden).await;
     let before = row_counts(&pool).await;
+    let err = Via::McpStdio(&w.n_server)
+        .add_step(hidden, "acme hidden step")
+        .await
+        .expect_err("refused");
+    assert!(
+        !err.contains(&wf.to_string())
+            && !err.contains(&w.p.to_string())
+            && !err.contains(&w.t.to_string()),
+        "the refusal names neither the row, its group nor its submitter: {err}"
+    );
+    assert!(!err.contains(GATE_REFUSAL), "{err}");
+    assert_eq!(row_counts(&pool).await, before);
+    assert!(caller_writes(&pool, wf, w.n).await.is_empty());
+
     let err = Via::McpStdio(&w.d_server)
         .add_step(hidden, "acme hidden step")
         .await
         .expect_err("refused");
     assert!(
-        !err.contains(&wf.to_string()) && !err.contains(&w.p.to_string()),
-        "the refusal names neither the row nor its submitter: {err}"
+        err.contains(GATE_REFUSAL) && err.contains(&w.t.to_string()),
+        "a reader is told the owner group it does not write: {err}"
     );
-    assert!(!err.contains(GATE_REFUSAL), "{err}");
+    assert!(
+        !err.contains(&w.p.to_string()),
+        "the submitter is not named: {err}"
+    );
     assert_eq!(row_counts(&pool).await, before);
     assert!(caller_writes(&pool, wf, w.d).await.is_empty());
 }
@@ -2474,12 +2462,11 @@ async fn a_delegate_is_refused_content_but_admitted_labels_on_its_operators_team
 // A row with no recorded submitter, and a row with no plan
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A delegate inherits what its principal is admitted to BY IDENTITY. A
-/// workflow with NO recorded submitter has no principal to act for: every
-/// transport admits there only a live writer of its owner group (and, with a
-/// token, the audited admin arm). So the delegate arm admits nothing on such
-/// a row, and in particular it does not reopen the any-reader admission
-/// stdio used to give it.
+/// A workflow with NO recorded submitter: every transport admits there only a
+/// live writer of its owner group (and, with a token, the audited admin arm),
+/// as on every other row, and in particular no reader is admitted on stdio.
+/// No row's recorded submitter admits anyone, so this holds whatever the row
+/// records.
 ///
 /// The row is public in team group `t`: `p` writes `t`, its delegate `d` only
 /// reads it. `d` is refused `add_step` and a new generation on every
@@ -2487,9 +2474,9 @@ async fn a_delegate_is_refused_content_but_admitted_labels_on_its_operators_team
 /// no-submitter rule's own text, with nothing written and nothing recorded.
 /// CALIBRATIONS (after the refusals, since they write): `p` itself is
 /// admitted there through its MEMBERSHIP (recorded `owner_group_writer`),
-/// which a delegate does not inherit; and once the same row records `p` as
-/// its submitter, `d` is admitted over stdio as `p`'s delegate, so the
-/// missing submitter alone is what refused it.
+/// which a delegate does not inherit; once the same row records `p` as its
+/// submitter, `d` is still refused, and it is admitted only once it writes
+/// `t` itself.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_delegate_admits_nothing_on_a_row_with_no_recorded_submitter(pool: PgPool) {
     let w = world(&pool).await;
@@ -2556,7 +2543,7 @@ async fn a_delegate_admits_nothing_on_a_row_with_no_recorded_submitter(pool: PgP
     for (what, outcome) in &outcomes {
         let err = outcome.as_ref().expect_err("refused");
         assert!(
-            err.contains("no recorded submitter") && err.contains("owner group"),
+            err.contains("of the workflow's owner group") && err.contains("owner group"),
             "{what}: refused by the no-submitter rule itself, naming it: {err}"
         );
     }
@@ -2605,7 +2592,9 @@ async fn a_delegate_admits_nothing_on_a_row_with_no_recorded_submitter(pool: PgP
         "CALIBRATION A: p is admitted by membership, not identity: {p_rows:?}"
     );
 
-    // CALIBRATION B: the same row with p recorded as its submitter admits d.
+    // CALIBRATION B: recording p as the row's submitter changes nothing: the
+    // recorded submitter admits nobody, so d is still refused; seated as a
+    // writer of t, d is admitted, recorded as the owner group's writer.
     sqlx::query(
         "UPDATE workflows SET metadata = metadata || \
                 jsonb_build_object('epigraph_submitted_by', $2::text) WHERE id = $1",
@@ -2615,21 +2604,27 @@ async fn a_delegate_admits_nothing_on_a_row_with_no_recorded_submitter(pool: PgP
     .execute(&pool)
     .await
     .expect("record p as the submitter");
+    let err = Via::McpStdio(&w.d_server)
+        .add_step(UNRECORDED, "acme recorded step by d")
+        .await
+        .expect_err("CALIBRATION B: a recorded submitter admits no delegate");
+    assert!(err.contains(GATE_REFUSAL), "{err}");
+    add_roster_row(&pool, w.t, w.d, "writer").await;
     Via::McpStdio(&w.d_server)
         .add_step(UNRECORDED, "acme recorded step by d")
         .await
-        .expect("CALIBRATION B: with p recorded, d is admitted as p's delegate");
+        .expect("CALIBRATION B: a writer of t is admitted");
     let p_str = w.p.to_string();
     assert_eq!(
         caller_writes(&pool, wf, w.d).await,
         vec![(
             "add_step".to_string(),
-            "delegate".to_string(),
-            Some(p_str.clone()),
+            "owner_group_writer".to_string(),
+            None,
             Some(p_str),
             Some("stdio".to_string()),
         )],
-        "CALIBRATION B: recorded as the delegation"
+        "CALIBRATION B: recorded as the owner group's writer"
     );
 }
 
@@ -2655,10 +2650,10 @@ async fn ingest_provenance(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<(String
 /// pre-transaction ingest left behind) stops the walk before anything is
 /// written under it and runs the lineage gate over that row on the same
 /// transaction (`ExistingWorkflowNeedsAuthority`), on MCP and REST alike.
-/// The delegate arm is part of that gate: `p`'s delegate fills `p`'s
-/// planless row on every transport, recorded as `delegate` (ahead of the
-/// owner-group arm, which `d` would also pass in `p_g`), and since the call
-/// did not create the row it records no submitter, and the row keeps `p`.
+/// `p`'s delegate `d`, a writer of `p_g` through its link, fills `p`'s
+/// planless row in `p_g` on every transport as that group's writer (recorded
+/// `owner_group_writer`), and since the call did not create the row it
+/// records no submitter, and the row keeps `p`.
 /// Another principal's delegate (which cannot read `p_g`) is refused with
 /// nothing written.
 #[sqlx::test(migrations = "../../migrations")]
@@ -2714,7 +2709,7 @@ async fn a_delegate_fills_its_operators_planless_row_through_the_rerun_gate(pool
         let out = via
             .ingest(&refill, None)
             .await
-            .unwrap_or_else(|e| panic!("{label}: p's delegate fills p's planless row: {e}"));
+            .unwrap_or_else(|e| panic!("{label}: a writer of p_g fills p's planless row: {e}"));
         assert_eq!(
             out["already_ingested"],
             json!(false),
@@ -2732,239 +2727,10 @@ async fn a_delegate_fills_its_operators_planless_row_through_the_rerun_gate(pool
         );
         assert_eq!(
             ingest_provenance(&pool, wf, w.d).await,
-            vec![("delegate".to_string(), None)],
-            "{label}: one gate admission, by the delegate arm, recording no submitter"
+            vec![("owner_group_writer".to_string(), None)],
+            "{label}: one gate admission, by the owner-group arm, recording no submitter"
         );
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// The delegate arm against a concurrent end of the link (backlog f1438bfb)
-// ─────────────────────────────────────────────────────────────────────────────
-//
-// The delegate arm admits on the caller's ACTING link. An operator ends that
-// link by retiring it (191's verb) or by revoking the agent's writer row in
-// the operator's group (an acting link needs it). Either must stop a workflow
-// write that is in flight: the act must not commit after the end of the link
-// committed. The race is made deterministic as the claim gate's race test
-// made it (`epigraph-mcp/tests/owner_gate_link_retire_race_app_role.rs`,
-// removed with ownership P1, which deleted the claim gates' link arms): a
-// second session (the harness superuser) ends the link and holds that
-// transaction OPEN, so the act's gate starts while the link still reads as
-// acting; the hold commits once the act has finished or is waiting on a lock;
-// then the act's outcome is read.
-//
-// * Now: the arm reads the link on the act's transaction under 107's link
-//   advisory lock, shared (`AgentRepository::operator_actor_for_act`), and
-//   both ends of a link take it exclusively first (the retire verb, and since
-//   this change `GroupMembershipRepository::revoke_member_unless_last_admin`).
-//   The act waits for the end, reads the link as not acting, and is refused by
-//   the gate with nothing written.
-// * Before: the arm read the link with no lock (`operator_actor`), saw it
-//   live, and the act committed.
-
-/// Sessions of this database waiting on a lock they have not been granted.
-async fn lock_waiters(pool: &PgPool) -> i64 {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
-          WHERE NOT l.granted AND a.datname = current_database()",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("pg_locks")
-}
-
-/// How the race ends `agent`'s acting link on another session.
-#[derive(Clone, Copy, Debug)]
-enum LinkEnd {
-    /// 191's retire verb, with the membership revoke.
-    Retire,
-    /// A direct revoke of the agent's writer row in its operator's group
-    /// (`GroupMembershipRepository::revoke_member_unless_last_admin_conn`),
-    /// the link record left as it is.
-    RevokeMembership,
-}
-
-/// Begin ending `agent`'s link (to `operator`, whose group is `operator_group`)
-/// on a transaction of the harness pool, and return it UNCOMMITTED.
-async fn begin_link_end(
-    pool: &PgPool,
-    end: LinkEnd,
-    agent: Uuid,
-    operator_group: Uuid,
-) -> sqlx::Transaction<'static, sqlx::Postgres> {
-    let mut hold = pool.begin().await.expect("begin the link end");
-    match end {
-        LinkEnd::Retire => {
-            let (outcome, revoked): (String, i32) = sqlx::query_as(
-                "SELECT outcome, memberships_revoked \
-                   FROM public.epigraph_retire_operator_link($1, 'workflow race test', true)",
-            )
-            .bind(agent)
-            .fetch_one(&mut *hold)
-            .await
-            .expect("the retire verb");
-            assert_eq!(
-                (outcome.as_str(), revoked),
-                ("retired", 1),
-                "PREMISE: the retire retires the live link and revokes its writer row"
-            );
-        }
-        LinkEnd::RevokeMembership => {
-            let outcome =
-                epigraph_db::GroupMembershipRepository::revoke_member_unless_last_admin_conn(
-                    &mut hold,
-                    operator_group,
-                    agent,
-                )
-                .await
-                .expect("the membership revoke");
-            assert_eq!(
-                outcome,
-                epigraph_db::RevokeOutcome::Revoked,
-                "PREMISE: the agent's writer row in its operator's group is revoked"
-            );
-        }
-    }
-    hold
-}
-
-/// Run `act` while `hold` (an uncommitted end of the caller's link) is open,
-/// committing it once the act has finished or is waiting on a lock.
-async fn racing_a_link_end<T>(
-    pool: &PgPool,
-    hold: sqlx::Transaction<'static, sqlx::Postgres>,
-    act: impl std::future::Future<Output = T>,
-) -> T {
-    let done = std::sync::atomic::AtomicBool::new(false);
-    let act = async {
-        let out = act.await;
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
-        out
-    };
-    let commit = async {
-        for _ in 0..200 {
-            if done.load(std::sync::atomic::Ordering::SeqCst) || lock_waiters(pool).await > 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        hold.commit().await.expect("commit the link end");
-    };
-    let (out, ()) = tokio::join!(act, commit);
-    out
-}
-
-/// One fresh agent live-linked to `p` per transport, so each race ends a
-/// link of its own: `(stdio server, agent)`. Its HTTP twins use the agent's id
-/// with `p`'s delegator, as `d` does.
-async fn fresh_delegate(
-    w: &World,
-    pool: &PgPool,
-    seed: u8,
-) -> (epigraph_mcp::server::EpiGraphMcpFull, Uuid) {
-    let server = mcp_server(pool, seed).await;
-    let agent = stdio_agent(pool, &server, seed).await;
-    link(pool, agent, w.p).await;
-    assert_eq!(
-        acting_operator(pool, agent).await,
-        Some(w.p),
-        "PREMISE: the fresh delegate acts for p"
-    );
-    (server, agent)
-}
-
-/// For each transport (stdio, MCP HTTP, REST with a live delegated token), a
-/// fresh delegate of `p` adds a step to `p`'s public workflow once with no
-/// race (admitted: the calibration), then again while `end` of its link is
-/// held open: the second write is refused by the GATE, the end committed, and
-/// nothing is written.
-async fn a_link_end_during_a_delegate_write_refuses_it(pool: &PgPool, end: LinkEnd) {
-    let w = world(pool).await;
-    let dl = &w.p_delegator;
-    let mut outcomes = Vec::new();
-    for (i, seed) in [0xE1_u8, 0xE2, 0xE3].into_iter().enumerate() {
-        let (server, agent) = fresh_delegate(&w, pool, seed).await;
-        let via = match i {
-            0 => Via::McpStdio(&server),
-            1 => Via::McpHttp(
-                &w.mcp,
-                mcp_auth(dl.delegator_client, agent, Some(dl.delegator), WRITE_SCOPES),
-            ),
-            _ => Via::Rest(
-                &w.router,
-                rest_token(
-                    &w.state,
-                    dl.delegator_client,
-                    agent,
-                    Some(dl.delegator),
-                    WRITE_SCOPES,
-                ),
-            ),
-        };
-        let label = via.label();
-        via.add_step(PUB, &format!("acme race calibration via {label}"))
-            .await
-            .unwrap_or_else(|e| panic!("{label}: CALIBRATION: the delegate is admitted: {e}"));
-        let admitted_before = caller_writes(pool, w.pub_wf, agent).await.len();
-
-        let hold = begin_link_end(pool, end, agent, w.p_g).await;
-        assert_eq!(
-            acting_operator(pool, agent).await,
-            Some(w.p),
-            "{label}: PREMISE: the end of the link is not committed, so it still reads as acting"
-        );
-        let before = row_counts(pool).await;
-        let out = racing_a_link_end(
-            pool,
-            hold,
-            via.add_step(PUB, &format!("acme race step via {label}")),
-        )
-        .await;
-        assert_eq!(
-            acting_operator(pool, agent).await,
-            None,
-            "{label}: the end of the link committed"
-        );
-        let wrote = row_counts(pool).await;
-        let recorded = caller_writes(pool, w.pub_wf, agent).await.len();
-        outcomes.push((label, out, before == wrote, recorded == admitted_before));
-    }
-    for (label, out, unchanged, unrecorded) in &outcomes {
-        let err = out.as_ref().err().unwrap_or_else(|| {
-            panic!(
-                "{label}: a delegate write admitted on a link ended ({end:?}) before it \
-                 committed must be refused: {outcomes:?}"
-            )
-        });
-        assert!(
-            err.contains(GATE_REFUSAL),
-            "{label}: the lineage gate refused ({end:?}): {err}"
-        );
-        assert!(
-            *unchanged,
-            "{label}: the refused write wrote rows ({end:?})"
-        );
-        assert!(
-            *unrecorded,
-            "{label}: the refused write recorded a provenance row ({end:?})"
-        );
-    }
-}
-
-/// The link RETIRED (191's verb) while a delegate's workflow write is in
-/// flight, on every transport: the write is refused.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_link_retired_during_a_delegate_workflow_write_refuses_it(pool: PgPool) {
-    a_link_end_during_a_delegate_write_refuses_it(&pool, LinkEnd::Retire).await;
-}
-
-/// The delegate's writer row in its operator's group REVOKED directly
-/// (`revoke_member_unless_last_admin`, no roster verb) while its workflow
-/// write is in flight, on every transport: the write is refused.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_membership_revoked_during_a_delegate_workflow_write_refuses_it(pool: PgPool) {
-    a_link_end_during_a_delegate_write_refuses_it(&pool, LinkEnd::RevokeMembership).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3000,15 +2766,16 @@ async fn one_connection_mcp_server(
         .with_run_tokens(RunTokens::On)
 }
 
-/// The delegate arm over the authenticated transport re-asks whether the
-/// caller's delegated run token is live (`viewer::live_delegation_on`). Called
-/// outside the dispatch (which would have left its own answer), that read was
-/// made on `server.pool` while the write's transaction held a connection.
-/// On a ONE-connection server the delegate's `add_step` on `p`'s public
-/// workflow now completes, recorded as a delegate write.
+/// The authenticated transport's gate reads the caller's view, membership and
+/// (for a delegated run token) the token's liveness on the write's own
+/// connection, never a second one taken from `server.pool` while the write's
+/// transaction holds one. On a ONE-connection server a delegated writer of
+/// `t` (`d`, seated there) completes its `add_step` on `p`'s public workflow,
+/// recorded as an owner-group write.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_http_delegate_write_completes_on_a_one_connection_pool(pool: PgPool) {
+async fn an_http_delegated_write_completes_on_a_one_connection_pool(pool: PgPool) {
     let w = world(&pool).await;
+    add_roster_row(&pool, w.t, w.d, "writer").await;
     let dl = &w.p_delegator;
     let server = one_connection_mcp_server(&pool, 0xA2).await;
     let via = Via::McpHttp(
@@ -3018,17 +2785,17 @@ async fn an_http_delegate_write_completes_on_a_one_connection_pool(pool: PgPool)
     let step = via
         .add_step(PUB, "acme one-connection delegate step")
         .await
-        .unwrap_or_else(|e| panic!("the delegate's write completes on one connection: {e}"));
+        .unwrap_or_else(|e| panic!("the delegated write completes on one connection: {e}"));
     assert_eq!(
         claim_row(&pool, step).await,
-        (w.d, "public".to_string(), w.p_g),
-        "the step is the delegate's"
+        (w.d, "public".to_string(), w.t),
+        "the step is the writer's"
     );
     let rows = caller_writes(&pool, w.pub_wf, w.d).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(
-        rows[0].1, "delegate",
-        "admitted on the delegate arm: {rows:?}"
+        rows[0].1, "owner_group_writer",
+        "admitted on the owner-group arm: {rows:?}"
     );
 }
 
@@ -3050,19 +2817,22 @@ async fn declare_scope(pool: &PgPool, agent: Uuid, group: Uuid, class: &'static 
     .await;
 }
 
-/// With migration 370's agent scopes ARMED, the live delegate holds every
-/// declared scope in its own group but no `edge_write` scope in `t`, which
-/// owns `PUB`'s `executes` edges. Its add_step reaches migration 414's
-/// definer (the gate admits it as a delegate; it does not write `t`), whose
-/// scope door refuses it: the caller reads the scope refusal's own code and
-/// text (`AGS01`, the class and the group), not the definer's "no live
-/// workflow authority", on every transport (REST 403), and nothing is
-/// written.
+/// With migration 370's agent scopes ARMED, `d`, seated as a writer of `t`
+/// (which owns `PUB`'s `executes` edges), holds every declared scope in its
+/// own group and every one but `edge_write` in `t`. The gate admits its
+/// add_step (it writes `t`), and the scope door refuses the plan's
+/// membership edge: the caller reads the scope refusal's own code and text
+/// (`AGS01`, the class and the group), not "no live workflow authority", on
+/// every transport (REST 403), and nothing is written.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_armed_scope_refusal_in_the_plan_membership_definer_keeps_its_own_code(pool: PgPool) {
+async fn an_armed_scope_refusal_on_a_plan_membership_keeps_its_own_code(pool: PgPool) {
     let w = world(&pool).await;
+    add_roster_row(&pool, w.t, w.d, "writer").await;
     for class in ["claim_write", "edge_write", "evidence_write", "label_write"] {
         declare_scope(&pool, w.d, w.p_g, class).await;
+    }
+    for class in ["claim_write", "evidence_write", "label_write"] {
+        declare_scope(&pool, w.d, w.t, class).await;
     }
     sqlx::query(
         "UPDATE public.agent_scope_arming \
@@ -3078,7 +2848,7 @@ async fn an_armed_scope_refusal_in_the_plan_membership_definer_keeps_its_own_cod
         let err = via
             .add_step(PUB, &format!("acme scoped step via {label}"))
             .await
-            .expect_err("the definer's scope door refuses the delegate");
+            .expect_err("the scope door refuses the membership edge");
         assert!(
             err.contains("AGS01")
                 && err.contains("edge_write")
@@ -3155,7 +2925,9 @@ async fn the_generic_edge_route_refuses_a_workflow_source_by_name(pool: PgPool) 
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "a claim -> claim edge: {b}");
-    // And its workflow-tool write is unaffected.
+    // And its workflow-tool write, as a writer of the plan's group, is
+    // unaffected.
+    add_roster_row(&pool, w.t, w.d, "writer").await;
     Via::Rest(&w.router, d_tok)
         .add_step(PUB, "acme step after the generic route refused")
         .await

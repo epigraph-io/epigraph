@@ -342,8 +342,10 @@ struct PrivateWorkflow {
 
 /// A PUBLIC workflows row whose two level-2 steps and their `executes` edges
 /// are private to `group` (the shape of `hierarchical_outcome_stamped_reads.rs`),
-/// recorded as submitted by `submitter` so `evolve_step`'s lineage gate admits
-/// it. Only a stamped member session can walk this plan.
+/// recorded as submitted by `submitter` and owned by `group`, so
+/// `evolve_step`'s lineage gate admits a writer of `group` (ownership P1: the
+/// owner group, not the submitter, controls it). Only a stamped member session
+/// can walk this plan.
 async fn private_workflow(pool: &PgPool, submitter: Uuid, group: Uuid) -> PrivateWorkflow {
     let canonical = format!("private-steps-{}", Uuid::new_v4());
     let workflow_id = Uuid::new_v4();
@@ -359,6 +361,12 @@ async fn private_workflow(pool: &PgPool, submitter: Uuid, group: Uuid) -> Privat
     )
     .await
     .expect("insert workflow root");
+    sqlx::query("UPDATE workflows SET owner_group_id = $2 WHERE id = $1")
+        .bind(workflow_id)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("the row is the group's");
 
     let mut steps = Vec::new();
     for i in 0..2 {

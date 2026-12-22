@@ -2211,19 +2211,21 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // deprecation is refused as unchanged-but-live, and its audit INSERT is
     // refused by `security_events_append`. The owner is load-bearing.
     ("epigraph_admin_deprecate_workflow_row", 237),
-    // 364, `delete_step`'s retirement of a plan's `executes` membership edge
+    // 364 (re-bodied by 435: an ADMIN of the plan's owner group),
+    // `delete_step`'s retirement of a plan's `executes` membership edge
     // (backlog 99f6dd92). Fails CLOSED under a non-member owner: its UPDATE is
-    // row-security filtered to the edges the caller's own group owns, so a
-    // writer of the plan's owner group is refused (WFO05, loud) on every
-    // edge another writer's group owns (a plan the shared system agent
-    // ingested). The owner is load-bearing.
+    // row-security filtered to the edges the caller's own group owns, so an
+    // admin of the plan's owner group is refused (WFO05, loud) on every edge
+    // another writer's group owns (a plan the shared system agent ingested).
+    // The owner is load-bearing.
     ("epigraph_retire_plan_members", 364),
-    // 414, `add_step`'s write of a public plan's `executes` edge when the
-    // caller does not write the plan's group (operator ruling 2026-12-06,
-    // option 1). Fails CLOSED under a non-member owner: its INSERT of an edge
-    // owned by the plan's group is refused by `edges_tenancy`'s WITH CHECK
-    // for exactly the callers it exists for, and its audit row is attributed
-    // to the principal (admitted either way). The owner is load-bearing.
+    // 414 (re-bodied by 435: a writer of the plan's owner group, or the
+    // audited `claims:admin` arm), `add_step`'s write of a public plan's
+    // `executes` edge owned by the plan's group. Fails CLOSED under a
+    // non-member owner: its INSERT of an edge owned by the plan's group is
+    // refused by `edges_tenancy`'s WITH CHECK for exactly the callers it
+    // exists for, and its audit row is attributed to the principal (admitted
+    // either way). The owner is load-bearing.
     ("epigraph_add_plan_member", 414),
     // 268 (backlog bedd59b7 / 24a9f4fa), the content-free, paged prompt-history
     // read behind 161's gate, for the GET /api/v1/agents/:id/prompt-history

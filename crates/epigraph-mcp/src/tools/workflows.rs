@@ -2033,9 +2033,10 @@ pub async fn deprecate_workflow(
     // error, not a reported deprecation. The caller-stamped UPDATE that used
     // to run on it was USING-filtered to zero rows, yet the id was listed
     // (pinned by `an_unreadable_flat_claim_is_an_error_not_a_deprecation`).
-    // The read accepts ANY readable claim, not only a `workflow`-labelled one,
-    // as the flat path always has. The HTTP twin requires the label, and
-    // narrowing this path is flat-path authority, which U017 leaves alone.
+    // Since ownership P1 the flat path retires only a `workflow`-labelled claim
+    // (as the HTTP twin always required) and only for a live ADMIN of its
+    // owner group: deprecation is a retirement (`flat_workflow_admin`). A
+    // readable claim that is not a workflow is refused, nothing written.
     // The existence check runs on the same caller-stamped transaction:
     // `workflows` has row security keyed on the plan's tenancy (migration
     // 183), so a row declared into a group the caller does not read is
@@ -2047,13 +2048,28 @@ pub async fn deprecate_workflow(
     )
     .await
     .map_err(internal_error)?
-    .is_some();
+    .is_some()
+        && is_workflow_claim(&mut tx, viewer, workflow_id).await?;
     if !is_claim {
         let is_row = epigraph_db::WorkflowRepository::exists(&mut *tx, workflow_id)
             .await
             .map_err(internal_error)?;
+        let readable_claim = ClaimRepository::get_by_id(
+            &mut *tx,
+            viewer,
+            epigraph_core::ClaimId::from_uuid(workflow_id),
+        )
+        .await
+        .map_err(internal_error)?
+        .is_some();
         tx.rollback().await.map_err(internal_error)?;
         if !is_row {
+            if readable_claim {
+                return Err(crate::errors::invalid_params(format!(
+                    "claim {workflow_id} carries no `workflow` label: deprecate_workflow retires \
+                     workflows only. Nothing was written."
+                )));
+            }
             return Err(deprecate_target_not_found(workflow_id));
         }
         return deprecate_hierarchical_workflow(
@@ -2067,6 +2083,10 @@ pub async fn deprecate_workflow(
         )
         .await;
     }
+
+    // A retirement: a live ADMIN of the claim's owner group (ownership P1).
+    // Checked before any write, on this transaction.
+    flat_workflow_admin(&mut tx, viewer, auth, caller, workflow_id).await?;
 
     // Deprecate the target workflow (A4: also set is_current = false).
     // `deprecate_claim_if_current` ALSO nulls both embedding columns in the
@@ -2154,30 +2174,18 @@ pub async fn deprecate_workflow(
                 }
                 let child_id = edge.source_id;
                 // Filter to workflow-labeled claims only.
-                let is_workflow: bool = {
-                    // PR-09: a label-membership oracle over an id reached by
-                    // graph traversal. Filtered rather than exempted — a child
-                    // the viewer cannot read must not be cascaded into, and
-                    // `unwrap_or(false)` already means "not a workflow, skip".
-                    let sql = viewer.splice(
-                        "SELECT 'workflow' = ANY(c.labels) FROM claims c \
-                         WHERE c.id = $1 /* {VISIBILITY:c} */",
-                        2,
-                    );
-                    let mut q = sqlx::query_scalar(&sql).bind(child_id);
-                    if let Some(g) = viewer.group_bind() {
-                        q = q.bind(g);
-                    }
-                    q.fetch_optional(&mut *tx)
-                        .await
-                        .map_err(internal_error)?
-                        .unwrap_or(false)
-                };
-                if !is_workflow {
+                if !is_workflow_claim(&mut tx, viewer, child_id).await? {
                     continue;
                 }
 
                 if !visited.insert(child_id) {
+                    continue;
+                }
+                // A child is retired only for an ADMIN of ITS owner group; one
+                // the caller does not administer is not written (and not
+                // reported), and the walk still descends through it.
+                if !caller_admins_claim_group(&mut tx, viewer, caller, child_id).await? {
+                    queue.push(child_id);
                     continue;
                 }
 
@@ -2217,6 +2225,169 @@ pub async fn deprecate_workflow(
         kept_shared_claim_ids: Vec::new(),
         reason: params.reason,
     })
+}
+
+/// Whether claim `id` carries the `workflow` label, as `viewer` reads it on
+/// `tx` (false for a claim it cannot read).
+///
+/// PR-09: a label-membership oracle over an id. Filtered rather than exempted:
+/// a claim the viewer cannot read must not be deprecated or cascaded into, and
+/// `unwrap_or(false)` already means "not a workflow, skip".
+async fn is_workflow_claim(
+    tx: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    id: uuid::Uuid,
+) -> Result<bool, McpError> {
+    let sql = viewer.splice(
+        "SELECT 'workflow' = ANY(c.labels) FROM claims c \
+         WHERE c.id = $1 /* {VISIBILITY:c} */",
+        2,
+    );
+    let mut q = sqlx::query_scalar(&sql).bind(id);
+    if let Some(g) = viewer.group_bind() {
+        q = q.bind(g);
+    }
+    Ok(q.fetch_optional(&mut *tx)
+        .await
+        .map_err(internal_error)?
+        .unwrap_or(false))
+}
+
+/// Whether `caller` is a live ADMIN of claim `id`'s owner group on `tx`
+/// (`owner_group_control_conn` at `ControlVerb::Content`), and of the owner
+/// group of the live hierarchical row sharing its id when that is another
+/// group; false for a claim `viewer` cannot read.
+async fn caller_admins_claim_group(
+    tx: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    caller: crate::write_identity::WriteIdentity,
+    id: uuid::Uuid,
+) -> Result<bool, McpError> {
+    let Some((_, _, group)) = ClaimRepository::tenancy_of_conn(&mut *tx, viewer, &[id])
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .next()
+    else {
+        return Ok(false);
+    };
+    if !admins_group(tx, caller, group).await? {
+        return Ok(false);
+    }
+    match live_row_group_other_than(tx, id, group).await? {
+        Some(row_group) => admins_group(tx, caller, row_group).await,
+        None => Ok(true),
+    }
+}
+
+/// Whether `caller` is a live ADMIN of `group` on `tx`
+/// (`owner_group_control_conn` at `ControlVerb::Content`).
+async fn admins_group(
+    tx: &mut sqlx::PgConnection,
+    caller: crate::write_identity::WriteIdentity,
+    group: uuid::Uuid,
+) -> Result<bool, McpError> {
+    let held = epigraph_db::GroupMembershipRepository::owner_group_control_conn(
+        tx,
+        caller.agent_id(),
+        group,
+        epigraph_db::ControlVerb::Content,
+    )
+    .await
+    .map_err(internal_error)?;
+    Ok(epigraph_db::Control::Admin.admits(held))
+}
+
+/// The owner group of the LIVE hierarchical `workflows` row sharing id `id`,
+/// as `tx`'s stamp reaches it (the reach `retire_if_live` has), when it is
+/// another group than `claim_group`; `None` when there is no such row. A flat
+/// deprecation mirrors onto that row, and retiring it is a retirement of THAT
+/// group's workflow (ownership P1), so the claim's group never vouches for it.
+async fn live_row_group_other_than(
+    tx: &mut sqlx::PgConnection,
+    id: uuid::Uuid,
+    claim_group: uuid::Uuid,
+) -> Result<Option<uuid::Uuid>, McpError> {
+    let Some((_, row_group)) = epigraph_db::WorkflowRepository::tenancy_of(&mut *tx, id)
+        .await
+        .map_err(internal_error)?
+    else {
+        return Ok(None);
+    };
+    if row_group == claim_group {
+        return Ok(None);
+    }
+    let live = matches!(
+        epigraph_db::WorkflowRepository::retired_at_of(&mut *tx, id)
+            .await
+            .map_err(internal_error)?,
+        Some(None)
+    );
+    Ok(live.then_some(row_group))
+}
+
+/// The flat path's authority over the workflow claim `id` (ownership P1):
+/// deprecation is a retirement, so a live ADMIN of the claim's owner group
+/// (`tools::claims::require_owner_or_admin` at `Control::Admin`), and of the
+/// owner group of the live hierarchical row sharing its id when that row is
+/// another group's (`live_row_group_other_than`). A
+/// `claims:admin` token that is no admin of the group is REFUSED here: the
+/// flat path writes on the caller's own stamp through no audited admin
+/// definer, so its UPDATE would match nothing, and a deprecation is never
+/// reported over rows that did not change.
+async fn flat_workflow_admin(
+    tx: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    auth: Option<&epigraph_auth::AuthContext>,
+    caller: crate::write_identity::WriteIdentity,
+    id: uuid::Uuid,
+) -> Result<(), McpError> {
+    let Some((_, _, group)) = ClaimRepository::tenancy_of_conn(&mut *tx, viewer, &[id])
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .next()
+    else {
+        return Err(deprecate_target_not_found(id));
+    };
+    let grant = crate::tools::claims::require_owner_or_admin(
+        tx,
+        auth,
+        caller,
+        crate::tools::claims::ControlAsk {
+            claim: id,
+            owner_group: group,
+            verb: epigraph_db::ControlVerb::Content,
+            need: epigraph_db::Control::Admin,
+            action: "deprecate",
+        },
+    )
+    .await?;
+    match grant {
+        crate::tools::claims::OwnershipGrant::OwnerGroup(_) => {
+            match live_row_group_other_than(tx, id, group).await? {
+                Some(row_group) if !admins_group(tx, caller, row_group).await? => {
+                    Err(crate::errors::invalid_params(format!(
+                        "workflow {id}: caller agent {} is no live admin of its hierarchical \
+                         row's owner group. Deprecating a workflow retires the row that shares \
+                         its id, which requires a live admin of that row's owner group. Nothing \
+                         was written.",
+                        caller.agent_id()
+                    )))
+                }
+                _ => Ok(()),
+            }
+        }
+        crate::tools::claims::OwnershipGrant::ClaimsAdmin => {
+            Err(crate::errors::invalid_params(format!(
+                "workflow claim {id}: caller agent {} is no admin of its owner group {group}. A \
+                 claims:admin token does not deprecate a flat workflow claim (no audited admin \
+                 path writes it); deprecate_workflow requires a live admin of the claim's owner \
+                 group. Nothing was written.",
+                caller.agent_id()
+            )))
+        }
+    }
 }
 
 /// `deprecate_workflow`'s answer when row security refuses one of its writes
@@ -2309,10 +2480,8 @@ async fn refuse_a_live_row_left_behind(
         Some(None) => Err(invalid_params(format!(
             "deprecate_workflow: hierarchical workflow {workflow_id} was not deprecated: the \
              database admits a change to a workflows row only from a writer of the row's owner \
-             group, and this caller does not write it (it was admitted as the workflow's \
-             submitter, the submitter's operator or an agent acting for one of them). Ask a \
-             writer of the workflow's owner group, or use the audited claims:admin path. Nothing \
-             was written."
+             group, and this session does not write it. Ask an admin of the workflow's owner \
+             group, or use the audited claims:admin path. Nothing was written."
         ))),
     }
 }
@@ -2329,11 +2498,11 @@ async fn refuse_a_live_row_left_behind(
 ///   workflow` edges describe).
 /// * `require_workflow_authority` over EVERY target, with NO lock held, so a
 ///   caller without authority is refused before it takes or waits for any
-///   lineage row lock; one refusal writes nothing. A legacy row with no
-///   recorded submitter gets U005's rule (admin-only over the authenticated
-///   transport); on stdio the target must be readable on the caller's own
-///   stamp, a group target's group writable by it, and then the submitter or
-///   its operator (backlog 222289f3; `workflow_authority`'s stdio arms).
+///   lineage row lock; one refusal writes nothing. A retirement: each target
+///   needs a live ADMIN of its owner group (ownership P1), or over the
+///   authenticated transport the audited admin arm; on stdio the target must
+///   be readable on the caller's own stamp (backlog 222289f3;
+///   `workflow_authority`'s stdio arm).
 /// * Then every `workflows` row sharing a `canonical_name` with a target is
 ///   locked, so two concurrent deprecations of one lineage cannot each keep a
 ///   claim the other is retiring.
@@ -2396,7 +2565,15 @@ async fn deprecate_hierarchical_workflow(
     let not_found_answer: &(dyn Fn() -> McpError + Send + Sync) = &not_found;
     for &row in &targets {
         crate::tools::workflow_authority::require_workflow_authority(
-            server, &mut tx, auth, caller, viewer, row, TOOL, &not_found,
+            server,
+            &mut tx,
+            auth,
+            caller,
+            viewer,
+            row,
+            TOOL,
+            epigraph_db::Control::Admin,
+            &not_found,
         )
         .await?;
     }
@@ -2452,7 +2629,15 @@ async fn deprecate_hierarchical_workflow(
     for &row in &targets {
         grants.push(
             crate::tools::workflow_authority::require_workflow_authority(
-                server, &mut tx, auth, caller, viewer, row, TOOL, &not_found,
+                server,
+                &mut tx,
+                auth,
+                caller,
+                viewer,
+                row,
+                TOOL,
+                epigraph_db::Control::Admin,
+                &not_found,
             )
             .await?,
         );

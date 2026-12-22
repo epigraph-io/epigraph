@@ -78,8 +78,8 @@ const CLAUSES: &[(&str, &str, &str)] = &[
     ),
     (
         "store_workflow",
-        "a lineage with no recorded submitter: only an owner-group writer or the admin path",
-        "who may add a generation to a lineage with no submitter",
+        "which is provenance and grants nothing: only a live writer of the owner group",
+        "who may change a workflow or add a generation (the submitter grants nothing)",
     ),
     (
         "store_workflow",

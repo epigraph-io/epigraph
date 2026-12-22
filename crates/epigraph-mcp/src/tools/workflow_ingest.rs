@@ -301,6 +301,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
                 viewer,
                 anchor,
                 "workflow_ingest",
+                epigraph_db::Control::Writer,
                 &not_found,
             )
             .await?;
@@ -353,6 +354,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
                         viewer,
                         existing,
                         "workflow_ingest",
+                        epigraph_db::Control::Writer,
                         &not_found,
                     )
                     .await?;

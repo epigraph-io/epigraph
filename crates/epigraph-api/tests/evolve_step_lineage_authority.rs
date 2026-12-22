@@ -60,7 +60,7 @@ use uuid::Uuid;
 const WRITE_SCOPES: &[&str] = &["claims:read", "claims:write", "edges:write"];
 const CALLER_WRITE: &str = "workflows.caller_write";
 const ADMIN_WRITE: &str = "workflows.admin_write";
-const GATE_TEXT: &str = "was submitted by agent";
+const GATE_TEXT: &str = "of the workflow's owner group";
 const NOTHING_WRITTEN: &str = "Nothing was written";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -457,10 +457,10 @@ async fn assert_gate_refused(
 // The arms
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A reader of G who is not the submitter is refused on both edge types; a
-/// writer of G (here its own admin) who is not the submitter is admitted
-/// through the owner-group writer arm; the submitter is admitted; each
-/// admitted write is recorded with its arm.
+/// A reader of G is refused on both edge types; the curator (the recorded
+/// submitter, and G's own admin) and a writer of G who did not submit the
+/// workflow are each admitted through the owner-group arm; each admitted
+/// write is recorded with its arm and control.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_group_reader_is_refused_and_a_group_writer_is_admitted(pool: PgPool) {
     let p = private_plan(&pool, "acme-evolve-writer").await;
@@ -500,7 +500,8 @@ async fn a_group_reader_is_refused_and_a_group_writer_is_admitted(pool: PgPool) 
     assert_eq!(*agent, Some(p.curator), "attributed to the caller: {d}");
     assert_eq!(d["workflow_id"], p.workflow_id.to_string(), "{d}");
     assert_eq!(d["submitter"], p.curator.to_string(), "{d}");
-    assert_eq!(d["arm"], "submitter", "{d}");
+    assert_eq!(d["arm"], "owner_group_writer", "{d}");
+    assert_eq!(d["owner_group"], p.g.to_string(), "{d}");
     assert_eq!(d["acting_agent"], p.curator.to_string(), "{d}");
     assert_eq!(d["write"]["parent_claim_id"], p.step.to_string(), "{d}");
     assert_eq!(d["write"]["claim_id"], head.to_string(), "{d}");
@@ -521,10 +522,12 @@ async fn a_group_reader_is_refused_and_a_group_writer_is_admitted(pool: PgPool) 
     assert_eq!(d["submitter"], p.curator.to_string(), "{d}");
 }
 
-/// The operator arm admits the submitter's human; an agent bound to that
-/// human through an allowlisted service client is refused.
+/// The submitter's human (its operator) is refused while it only reads G,
+/// and so is an agent bound to that human through an allowlisted service
+/// client; seated as a writer of G, the human is admitted through the
+/// owner-group arm with no operator recorded (ownership P1).
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_submitters_operator_may_evolve_and_a_bound_agent_may_not(pool: PgPool) {
+async fn the_submitters_operator_is_refused_until_it_writes_the_owner_group(pool: PgPool) {
     let p = private_plan(&pool, "acme-evolve-operator").await;
     let (h, _) = fixture::seed_human_operator(&pool, "workflow-plan-human").await;
     let (s, _) = fixture::seed_agent_with_group(&pool, "workflow-plan-operated").await;
@@ -536,7 +539,6 @@ async fn the_submitters_operator_may_evolve_and_a_bound_agent_may_not(pool: PgPo
         assert!(out.membership_live && out.link_live, "calibration: {out:?}");
     }
     set_submitter(&pool, p.workflow_id, Some(s)).await;
-    add_writer(&pool, p.g, h).await;
 
     // An agent bound to H through an allowlisted service client (migration
     // 149, arm (c)), itself a READER of G: the binding to H gives it no
@@ -586,16 +588,44 @@ async fn the_submitters_operator_may_evolve_and_a_bound_agent_may_not(pool: PgPo
     )
     .await;
 
+    // The submitter's operator holds no arm of its own. It is seated as a
+    // READER of G so that it reads the private plan and meets the gate (a
+    // non-reader gets the step route's not-found answer instead).
+    add_reader(&pool, p.g, h).await;
+    assert_gate_refused(
+        &pool,
+        &p.api,
+        &token(h),
+        p.step,
+        "the operator's refused revision",
+        "revises",
+        p.workflow_id,
+        GATE_TEXT,
+    )
+    .await;
+
+    // CALIBRATION: a writer of G, the same human is admitted.
+    let promoted = sqlx::query(
+        "UPDATE group_memberships SET role = 'writer' \
+          WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(p.g)
+    .bind(h)
+    .execute(&pool)
+    .await
+    .expect("promote the operator to writer")
+    .rows_affected();
+    assert_eq!(promoted, 1, "calibration: one live row promoted");
     let (status, body) = p
         .api
         .evolve(&token(h), p.step, "the operator's revision", "revises")
         .await;
-    assert_eq!(status, StatusCode::OK, "the submitter's operator: {body}");
+    assert_eq!(status, StatusCode::OK, "a writer of G: {body}");
     let rows = evolve_rows(&pool, CALLER_WRITE).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let d = &rows[0].1;
-    assert_eq!(d["arm"], "operator", "{d}");
-    assert_eq!(d["operator"], h.to_string(), "{d}");
+    assert_eq!(d["arm"], "owner_group_writer", "{d}");
+    assert!(d["operator"].is_null(), "{d}");
     assert_eq!(d["submitter"], s.to_string(), "{d}");
 }
 
@@ -664,7 +694,7 @@ async fn a_second_evolve_of_an_unexecuted_head_is_still_gated(pool: PgPool) {
     let (agent, d) = &rows[before];
     assert_eq!(*agent, Some(p.curator), "{d}");
     assert_eq!(d["workflow_id"], p.workflow_id.to_string(), "{d}");
-    assert_eq!(d["arm"], "submitter", "{d}");
+    assert_eq!(d["arm"], "owner_group_writer", "{d}");
     assert_eq!(d["write"]["parent_claim_id"], head.to_string(), "{d}");
     assert_eq!(
         d["write"]["claim_id"],
@@ -725,8 +755,9 @@ async fn a_step_two_workflows_execute_needs_authority_over_both(pool: PgPool) {
     .await;
     assert!(evolve_rows(&pool, CALLER_WRITE).await.is_empty());
 
-    // CALIBRATION: authority over both.
-    set_submitter(&pool, second, Some(p.curator)).await;
+    // CALIBRATION: authority over both (the curator writes the second
+    // workflow's owner group too).
+    add_writer(&pool, other_g, p.curator).await;
     let (status, body) = p
         .api
         .evolve(
@@ -834,7 +865,7 @@ async fn an_executed_step_of_a_legacy_workflow_admits_a_group_writer_or_the_admi
         "the reader's revision of a legacy step",
         "revises",
         p.workflow_id,
-        "has no recorded submitter",
+        "of the workflow's owner group",
     )
     .await;
     let (status, body) = p
@@ -1037,9 +1068,10 @@ async fn an_executes_edge_in_flight_is_gated_by_a_concurrent_evolve(pool: PgPool
         "no caller_write row"
     );
 
-    // CALIBRATION: once the curator is B's submitter too, the same evolve is
-    // admitted, so the refusal above was the gate's over B and nothing else.
-    set_submitter(&pool, wf_b, Some(curator)).await;
+    // CALIBRATION: once the curator writes B's owner group too, the same
+    // evolve is admitted, so the refusal above was the gate's over B and
+    // nothing else.
+    add_writer(&pool, other_g, curator).await;
     let (status, body) = api
         .evolve(
             &token(curator),

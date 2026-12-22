@@ -518,6 +518,9 @@ async fn a_flat_rerun_reports_nothing(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let viewer = fixture::public_viewer(&pool).await;
     let id = common::seed_workflow_claim(&pool, "u017-flat", &["s1"]).await;
+    // Ownership P1: a flat deprecation needs a live ADMIN of each claim's owner
+    // group; the stdio agent administers its personal group, which now owns them.
+    common::own_by_stdio_agent(&pool, &server, id).await;
     let first = tools::workflows::deprecate_workflow(&server, &viewer, params(id, false), None)
         .await
         .expect("first");
@@ -579,7 +582,7 @@ async fn a_stranger_cannot_deprecate_a_submitted_workflow(pool: PgPool) {
     .await
     .expect_err("a stranger must not deprecate another agent's workflow");
     assert!(
-        err.message.contains("was submitted by agent"),
+        err.message.contains("of the workflow's owner group"),
         "refused by the workflow authority rule: {}",
         err.message
     );
@@ -666,7 +669,7 @@ async fn a_legacy_workflow_is_deprecated_only_through_the_audited_admin_arm(pool
     .await
     .expect_err("claims:write alone may not deprecate a legacy workflow");
     assert!(
-        err.message.contains("no recorded submitter"),
+        err.message.contains("of the workflow's owner group"),
         "refused by the legacy rule: {}",
         err.message
     );
@@ -760,7 +763,7 @@ async fn stdio_deprecation_needs_the_submitter(pool: PgPool) {
         .await
         .expect_err("a stdio caller that did not submit the workflow is refused");
     assert!(
-        err.message.contains("submitted by agent"),
+        err.message.contains("of the workflow's owner group"),
         "{}",
         err.message
     );
@@ -845,9 +848,9 @@ async fn cascade_refuses_when_any_descendant_is_anothers(pool: PgPool) {
     .await
     .expect_err("the owner of gen0 must not retire gen1, which another agent submitted");
     assert!(
-        err.message.contains("was submitted by agent")
-            && err.message.contains(&stranger.to_string()),
-        "refused over gen1's submitter: {}",
+        err.message.contains("of the workflow's owner group")
+            && err.message.contains(&stranger_group.to_string()),
+        "refused over gen1's owner group: {}",
         err.message
     );
     // ALL OR NOTHING: gen0, which the caller may deprecate, is untouched too.
@@ -1014,6 +1017,10 @@ async fn a_flat_cascade_rerun_reports_nothing(pool: PgPool) {
     let parent = common::seed_workflow_claim(&pool, "u017-flat-parent", &["s1"]).await;
     let child = common::seed_workflow_claim(&pool, "u017-flat-child", &["s1"]).await;
     common::insert_claim_edge(&pool, child, parent, "variant_of").await;
+    // Ownership P1: a flat deprecation needs a live ADMIN of each claim's owner
+    // group; the stdio agent administers its personal group, which now owns them.
+    common::own_by_stdio_agent(&pool, &server, parent).await;
+    common::own_by_stdio_agent(&pool, &server, child).await;
 
     let first = tools::workflows::deprecate_workflow(&server, &viewer, params(parent, true), None)
         .await
@@ -1200,7 +1207,7 @@ async fn an_unauthorized_deprecation_takes_no_lineage_lock(pool: PgPool) {
     let ((res, stranger_took), ()) = tokio::join!(stranger_call, release);
     let err = res.expect_err("a stranger must not deprecate another agent's workflow");
     assert!(
-        err.message.contains("was submitted by agent"),
+        err.message.contains("of the workflow's owner group"),
         "refused by the workflow authority rule: {}",
         err.message
     );
@@ -1245,8 +1252,9 @@ async fn an_unauthorized_deprecation_takes_no_lineage_lock(pool: PgPool) {
 /// The owner's call passes the pre-lock check, then waits on the target row,
 /// which another transaction holds while it re-records the submitter as a
 /// stranger and moves the row into the stranger's group. When that commits,
-/// the owner no longer has authority (neither the submitter nor a writer of
-/// the owner group), and the call must refuse with nothing written. A fix that
+/// the owner no longer has authority (it administers no longer the owner
+/// group; the re-recorded submitter grants nothing either way), and the call
+/// must refuse with nothing written. A fix that
 /// checks only before the lock deprecates on a stale grant.
 #[sqlx::test(migrations = "../../migrations")]
 async fn authority_is_rechecked_under_the_lineage_lock(pool: PgPool) {
@@ -1300,8 +1308,8 @@ async fn authority_is_rechecked_under_the_lineage_lock(pool: PgPool) {
     );
     assert!(
         err.message
-            .contains(&format!("was submitted by agent {stranger}")),
-        "refused by the re-check, naming the NEW submitter: {}",
+            .contains(&format!("(owner group {stranger_group}): caller agent")),
+        "refused by the re-check, naming the NEW owner group: {}",
         err.message
     );
     assert!(!retired(&pool, wf).await, "row untouched");
