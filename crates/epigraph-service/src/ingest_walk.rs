@@ -1594,7 +1594,9 @@ async fn walk_document(
     // ingest uses its owning group's own node for the name instead, so the
     // name is never a world-readable row (migration 405) — and is never
     // attached to another agent that merely shares the name (those are
-    // reported as `candidates`; see `tools::ingest_authors`). Affiliations and roles are
+    // reported as `candidates`; see `ingest_authors`). An author node this
+    // document already credits under that name is reused, whatever key it
+    // holds (backlog def105f5). Affiliations and roles are
     // not yet first-class on Agent and remain in the extraction JSON
     // pending an AgentRepository properties surface.
     let mut author_responses = Vec::new();
@@ -2954,8 +2956,9 @@ pub struct IngestAuthorReport {
     /// `retracted_name_key` (the name-derived author was removed from this
     /// paper by an operator replacement: nothing is written for it and it
     /// asserts nothing; the replacing agent is in `also_at_position`),
-    /// `reused_name_key` or
-    /// `created_name_key`.
+    /// `reused_document_author` (this document already credits a name-derived
+    /// author of this name under another key, and it stays the author),
+    /// `reused_name_key` or `created_name_key`.
     pub action: &'static str,
     /// Who vouches for THIS ingester's attribution (each ingest principal
     /// keeps an `authored` row of its own): `name_derived` (the name path),

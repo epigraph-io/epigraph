@@ -431,3 +431,62 @@ async fn a_pre_405_private_paper_keeps_its_public_author_on_reingest(pool: PgPoo
     );
     assert_eq!(again, public);
 }
+
+/// Reuse of a same-named author the document already credits (backlog
+/// def105f5) stays inside the ingest's scope: a group's re-ingest of its own
+/// document under another spelling keeps the group's node, while a public
+/// ingest of the same DOI under that spelling is another copy and never
+/// takes the group's node.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_respelled_author_is_reused_within_its_scope_only(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "author-reuse-scope").await;
+    let doc = |name: &str| {
+        extraction(
+            "10.9999/author-tenancy-reuse",
+            "Respelled Scoped Paper",
+            &[name],
+            "Author tenancy reuse atom",
+        )
+    };
+    let (spelled, respelled) = ("Zoë Marchbank-Tenaway", "Zoe Marchbank Tenaway");
+    let own = ingest_as(
+        &pool,
+        &server,
+        member,
+        &doc(spelled),
+        VisibilityChoice::Private,
+    )
+    .await;
+    let again = ingest_as(
+        &pool,
+        &server,
+        member,
+        &doc(respelled),
+        VisibilityChoice::Private,
+    )
+    .await;
+    assert_eq!(own, again, "the group's document keeps its one author node");
+    let scoped: i64 = sqlx::query_scalar("SELECT count(*) FROM agents WHERE scope_group_id = $1")
+        .bind(group)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(scoped, 1, "no second node in the group");
+
+    let public = ingest_as(
+        &pool,
+        &server,
+        member,
+        &doc(respelled),
+        VisibilityChoice::Public,
+    )
+    .await;
+    assert_ne!(public, own, "a public ingest never credits a group's node");
+    let scope: Option<Uuid> = sqlx::query_scalar("SELECT scope_group_id FROM agents WHERE id = $1")
+        .bind(public)
+        .fetch_one(&pool)
+        .await
+        .expect("row");
+    assert_eq!(scope, None);
+}

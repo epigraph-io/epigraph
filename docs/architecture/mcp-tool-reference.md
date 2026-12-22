@@ -259,7 +259,14 @@ an id on a placeholder name, the same id twice, an id that is another entry's
 name-derived node, and a replacement (below) this server cannot make.
 
 **Without `agent_id`** an author is the name-derived author node (reused, or
-created), never another agent that shares the name. But when THIS ingester
+created), never another agent that shares the name. When this document, in the
+same scope, already credits a name-derived author of the same name under
+another key, that author is reused instead of a second node being created
+(`reused_document_author`). The "same name" ignores case, accents,
+apostrophes, hyphens and periods. An agent that signs in with an OAuth client
+is never reused this way, and neither is one of several same-named authors
+unless it sits at the entry's position. A copy of the document in another
+scope keeps its own authors. And when THIS ingester
 attached an `agent_id` for the same spelling on an earlier run, that agent
 stays the author (`kept_attached`). Another ingester's attachment, pending or
 not, is not kept; it is only listed in `also_at_position`. A name-derived
@@ -276,8 +283,9 @@ earlier non-pending attachment, re-named now that you no longer speak for
 the agent: it stays as written and adds no asserts.
 
 **Replacing a name-derived author.** Re-ingesting with `agent_id` and the
-entry's SAME spelling REPLACES the entry's name-derived author on this
-document; it never adds the agent beside it. That author's authored edge and
+entry's same name REPLACES the entry's name-derived author on this document
+(the one a call without `agent_id` would resolve to, a reused one included);
+it never adds the agent beside it. That author's authored edge and
 its asserts edges onto this document's claims are retracted (a claim another
 of its papers asserts keeps its edge), and the entry reports it in
 `replaced`. Those edges are administrative (an agent's edges belong to no
@@ -338,7 +346,7 @@ as it would be without the key, under `added_authors`, or under
 - `agent_id`, `name`, `position`;
 - `status`: `explicit` | `matched` | `created` | `ambiguous`;
 - `action`: `attached_given` | `kept_attached` | `retracted_name_key` |
-  `reused_name_key` | `created_name_key`;
+  `reused_document_author` | `reused_name_key` | `created_name_key`;
 - `attribution`: `name_derived` | `caller` | `operated_by_caller` |
   `confirmed` | `pending_countersign`;
 - `asserts_claims`;

@@ -46,6 +46,10 @@ const GATED: &[(&str, &str)] = &[
     ("epigraph-db/src/repos/paper.rs", "author_listing_columns"),
     ("epigraph-db/src/repos/agent.rs", "get_public_profile"),
     ("epigraph-db/src/repos/agent_lookup.rs", "author_nodes"),
+    (
+        "epigraph-db/src/repos/agent_lookup.rs",
+        "author_nodes_named_among",
+    ),
     ("epigraph-db/src/repos/agent_lookup.rs", "cards_inner"),
     (
         "epigraph-db/src/repos/agent_lookup.rs",

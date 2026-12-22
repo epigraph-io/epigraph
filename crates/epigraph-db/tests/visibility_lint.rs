@@ -2662,6 +2662,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent_lookup.rs",
+        "author_nodes_named_among",
+        "READ of `agents` (id, public_key; the name only compared) for the ids the document \
+         ingest passes, its own paper's name-path authors, by folded-name equality in the \
+         ingest's author scope (migration 405). A name the STAMPED ingest session may not see \
+         (migration 309's `epigraph_human_named_to_viewer`) never matches; `agents_identity` \
+         and the explicit scope term bound the rows, so there is no Viewer to add.",
+    ),
+    (
+        "agent_lookup.rs",
         "match_by_name",
         "delegates to `match_ranked` (below): the name matcher over `agents`, which has no \
          tenancy columns; whether a candidate's name or ORCID / ROR may match is decided by \

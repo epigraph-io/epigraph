@@ -1397,7 +1397,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // stamped transaction, a definer that applies its own audience), `paper_name_node`
     // (the name path's node in the ingest's scope, read under `agents_identity` on the
     // walk's stamped transaction since 405; the public node by key, a group's by its
-    // scoped key, or the public node a pre-405 non-public ingest of this paper credits).
+    // scoped key, or the public node a pre-405 non-public ingest of this paper credits),
+    // reached through `existing_name_author`; `document_name_authors`
+    // (`AgentLookupRepository::author_nodes_named_among`: which of the paper's own
+    // name-path authors, read through the viewer's edges, carry an entry's name).
     (
         "epigraph-service/src/ingest_authors.rs",
         "resolve_document_authors",
@@ -1410,14 +1413,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "SystemAgentRepository::registered_agent_ids",
             "attributions",
             "check_explicit_author_ids",
-            "paper_name_node",
+            "document_name_authors",
+            "existing_name_author",
         ],
     ),
-    // stamped: `paper_name_node` (as in `resolve_document_authors`).
+    // stamped: `document_name_authors` and `existing_name_author` (as in
+    // `resolve_document_authors`).
     (
         "epigraph-service/src/ingest_authors.rs",
         "retract_replaced_name_nodes",
-        &["paper_name_node"],
+        &["document_name_authors", "existing_name_author"],
     ),
     // write (locks): `ClaimRepository::lock_new_content_hash_agents` takes, in key order, the
     // (content hash, ingesting agent) dedup lock of every NEW atom in the plan before the walk

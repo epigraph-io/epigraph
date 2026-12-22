@@ -1214,6 +1214,67 @@ impl AgentLookupRepository {
         Ok(out)
     }
 
+    /// For each of `names`, in order: which of the agents `among` carry that
+    /// exact (folded) name, the tier [`Self::exact_name_candidates`] lists,
+    /// as author nodes of `scope` (`None`: the public ones; a group: its own
+    /// and the public ones, migration 405).
+    ///
+    /// For the document ingest's name path, which passes the author nodes the
+    /// document ALREADY credits by name (backlog def105f5). Left out: role
+    /// nodes, system identities, an agent the stamped session may not name
+    /// (migration 309), and an agent some OAuth client signs in as. The last
+    /// can rename itself, so its present name says nothing about which author
+    /// of the document it is; an ingest author node cannot.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn author_nodes_named_among(
+        conn: &mut PgConnection,
+        names: &[String],
+        among: &[Uuid],
+        scope: Option<Uuid>,
+    ) -> Result<Vec<Vec<Uuid>>, DbError> {
+        let mut out: Vec<Vec<Uuid>> = vec![Vec::new(); names.len()];
+        if names.is_empty() || among.is_empty() {
+            return Ok(out);
+        }
+        let sql = format!(
+            "WITH q AS ( \
+                 SELECT u.ord, {fold_q} AS f \
+                   FROM unnest($1::text[]) WITH ORDINALITY AS u(name, ord) \
+             ), c AS MATERIALIZED ( \
+                 SELECT a.id, a.public_key, {fold_name} AS f \
+                   FROM agents a \
+                  WHERE a.id = ANY($2::uuid[]) AND a.agent_type <> 'role' \
+                    AND (a.scope_group_id IS NULL OR a.scope_group_id = $3::uuid) \
+                    AND NOT EXISTS (SELECT 1 FROM system_agents s WHERE s.agent_id = a.id) \
+                    AND NOT EXISTS (SELECT 1 FROM oauth_clients o WHERE o.agent_id = a.id) \
+                    AND public.epigraph_human_named_to_viewer(a.id) \
+             ) \
+             SELECT q.ord, c.id, c.public_key FROM q JOIN c ON c.f = q.f \
+              WHERE q.f <> '' ORDER BY q.ord, c.id",
+            fold_q = fold_sql("u.name"),
+            fold_name = fold_sql("a.display_name"),
+        );
+        let rows: Vec<(i64, Uuid, Vec<u8>)> = sqlx::query_as(&sql)
+            .bind(names)
+            .bind(among)
+            .bind(scope)
+            .fetch_all(&mut *conn)
+            .await?;
+        for (ord, id, public_key) in rows {
+            let reserved = <[u8; 32]>::try_from(public_key.as_slice())
+                .is_ok_and(|k| crate::is_reserved_author_key(&k));
+            if let (Some(slot), false) = (
+                usize::try_from(ord - 1).ok().and_then(|i| out.get_mut(i)),
+                reserved,
+            ) {
+                slot.push(id);
+            }
+        }
+        Ok(out)
+    }
+
     /// `find_agent`: rank name matches, card them, filter, cut to the limit.
     ///
     /// # Errors

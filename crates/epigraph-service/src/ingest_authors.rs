@@ -25,11 +25,19 @@
 //!   the author to another agent that merely shares the name: a name
 //!   collision would otherwise put every `asserts` edge of a stranger's paper
 //!   on a real person's node. Those agents are reported as `candidates`
-//!   (`status: "ambiguous"`). The one exception is a re-ingest of a document
-//!   whose author THIS ingester attached by `agent_id` earlier: the name-only
-//!   entry with that same spelling keeps the explicit author
-//!   (`action: "kept_attached"`) instead of adding the name-derived node
-//!   beside it. Another ingester's attachment, pending or not, is that
+//!   (`status: "ambiguous"`), with two exceptions, both read from THIS
+//!   document's own author edges.
+//!   (1) The document already credits, by the name path, an author node with
+//!   exactly this (folded) name in the ingest's scope, under another key (an
+//!   accent, hyphen or initial's period spelled differently derives another
+//!   key, and nodes from older ingests hold other keys): that node is the
+//!   author (`action: "reused_document_author"`), not a duplicate of it
+//!   (backlog def105f5, [`document_name_authors`]). A copy of the document in
+//!   another scope is another `papers` row and is not consulted.
+//!   (2) A re-ingest of a document whose author THIS ingester attached by
+//!   `agent_id` earlier: the name-only entry with that same spelling keeps
+//!   the explicit author (`action: "kept_attached"`) instead of adding the
+//!   name-derived node beside it. Another ingester's attachment, pending or not, is that
 //!   ingester's word and is not kept for the next one: the next one's name
 //!   path runs and the earlier agent is reported in `also_at_position`.
 //!   Which ingester made an attachment is read from the edge's
@@ -73,7 +81,8 @@
 //! An `ambiguous` result is fixed by re-ingesting with `agent_id`, which
 //! REPLACES the name-derived author; it never adds the chosen agent beside
 //! it. When the document already lists THIS entry's own name-derived node
-//! (the node its spelling derives, attached by the name path), the walk
+//! (the node its name path resolves to on this document, attached by the name
+//! path; a [`document_name_authors`] node included), the walk
 //! retracts that node's `authored` edge on this paper and its `asserts` edges
 //! onto this paper's claims (never a claim another paper it authors also
 //! asserts), and reports it in `replaced`.
@@ -258,6 +267,136 @@ async fn paper_name_node(
         }
     }
     name_node(conn, scope, key).await
+}
+
+/// For each entry of `authors` (by index), the author nodes THIS paper already
+/// credits by the name path, or an operator replacement removed from it
+/// (`removed`), whose name is exactly the entry's (folded) and that live in
+/// `scope` (backlog def105f5). Empty for a placeholder.
+///
+/// Only an in-force edge the document walk itself wrote by name counts
+/// (ingest-written marker, neither explicit nor pending): an explicit
+/// attachment is the word of the ingester that made it (module doc), and an
+/// unmarked edge says nothing trustworthy. `elsewhere` names agents another
+/// entry of this call already is; they are never a second entry's author.
+async fn document_name_authors(
+    conn: &mut sqlx::PgConnection,
+    scope: Option<Uuid>,
+    authors: &[AuthorEntry],
+    edges: &[PaperAuthorEdge],
+    removed: &HashSet<Uuid>,
+    elsewhere: &HashSet<Uuid>,
+) -> Result<Vec<Vec<Uuid>>, ServiceError> {
+    let mut among: Vec<Uuid> = edges
+        .iter()
+        .filter(|e| !e.explicit && !e.pending && e.written_by.is_some())
+        .map(|e| e.agent_id)
+        .chain(removed.iter().copied())
+        .filter(|id| !elsewhere.contains(id))
+        .collect();
+    among.sort_unstable();
+    among.dedup();
+    let names: Vec<String> = authors
+        .iter()
+        .map(|a| {
+            if a.is_placeholder() {
+                String::new()
+            } else {
+                a.name.clone()
+            }
+        })
+        .collect();
+    let mut named = AgentLookupRepository::author_nodes_named_among(conn, &names, &among, scope)
+        .await
+        .map_err(internal_error)?;
+    // Two entries whose names fold alike but derive different keys are two
+    // authors: one node is the author of one of them only. It is the entry's
+    // whose own key it holds, else the one at its position, else the first.
+    for id in among {
+        let claimants: Vec<usize> = (0..named.len())
+            .filter(|&i| named[i].contains(&id))
+            .collect();
+        let Some(&first) = claimants.first() else {
+            continue;
+        };
+        let keys: Vec<[u8; 32]> = authors.iter().map(|a| name_key(&a.name)).collect();
+        if claimants.iter().all(|&i| keys[i] == keys[first]) {
+            continue;
+        }
+        let mut owner = None;
+        for &i in &claimants {
+            if paper_name_node(&mut *conn, scope, &keys[i], edges, removed).await? == Some(id) {
+                owner = Some(i);
+                break;
+            }
+        }
+        let owner = owner
+            .or_else(|| {
+                claimants.iter().copied().find(|&i| {
+                    edges
+                        .iter()
+                        .any(|e| e.agent_id == id && e.position == i64::try_from(i).ok())
+                })
+            })
+            .unwrap_or(first);
+        for i in claimants {
+            if keys[i] != keys[owner] {
+                named[i].retain(|n| *n != id);
+            }
+        }
+    }
+    Ok(named)
+}
+
+/// Which of `named` ([`document_name_authors`] of the entry at `idx`) is that
+/// entry's author: the one the paper lists at the entry's position, else the
+/// only one in force. Several in force and none at the position is a guess
+/// between two people of one name: `None`. With none in force, one a
+/// replacement removed, so that the name path declines to credit it again.
+fn pick_document_author(idx: usize, named: &[Uuid], edges: &[PaperAuthorEdge]) -> Option<Uuid> {
+    let position = i64::try_from(idx).ok();
+    let in_force: Vec<Uuid> = named
+        .iter()
+        .copied()
+        .filter(|id| edges.iter().any(|e| e.agent_id == *id && !e.explicit))
+        .collect();
+    let at_position = in_force.iter().copied().find(|id| {
+        edges
+            .iter()
+            .any(|e| e.agent_id == *id && !e.explicit && e.position == position)
+    });
+    match (at_position, in_force.as_slice()) {
+        (Some(id), _) => Some(id),
+        (None, [only]) => Some(*only),
+        (None, []) => named.first().copied(),
+        (None, _) => None,
+    }
+}
+
+/// The name path's EXISTING author for the entry at `idx` on this paper, and
+/// whether it is one [`pick_document_author`] chose: the name's own node when
+/// the paper credits it by name (or a replacement removed it), else the
+/// paper's author of that name, else the name's own node from elsewhere.
+/// `None`: there is none, and the name path creates the name's node.
+async fn existing_name_author(
+    conn: &mut sqlx::PgConnection,
+    scope: Option<Uuid>,
+    key: &[u8; 32],
+    idx: usize,
+    named: &[Uuid],
+    edges: &[PaperAuthorEdge],
+    removed: &HashSet<Uuid>,
+) -> Result<Option<(Uuid, bool)>, ServiceError> {
+    let own = paper_name_node(conn, scope, key, edges, removed).await?;
+    let on_paper = own.is_some_and(|id| {
+        removed.contains(&id) || edges.iter().any(|e| e.agent_id == id && !e.explicit)
+    });
+    if !on_paper {
+        if let Some(id) = pick_document_author(idx, named, edges) {
+            return Ok(Some((id, true)));
+        }
+    }
+    Ok(own.map(|id| (id, false)))
 }
 
 /// The name path's node for the name whose key is `key`, in `scope`
@@ -446,6 +585,10 @@ async fn retract_replaced_name_nodes(
         .filter(|(i, a)| !explicit.contains_key(i) && !a.is_placeholder())
         .map(|(_, a)| name_key(&a.name))
         .collect();
+    let chosen_ids: HashSet<Uuid> = explicit.values().map(|e| e.node.id).collect();
+    let nobody = HashSet::new();
+    let named =
+        document_name_authors(&mut *conn, scope, authors, edges, &nobody, &chosen_ids).await?;
     let mut order: Vec<&usize> = explicit.keys().collect();
     order.sort_unstable();
     for &i in order {
@@ -454,11 +597,20 @@ async fn retract_replaced_name_nodes(
         if name_path_keys.contains(&key) {
             continue;
         }
-        let Some(node_id) =
-            paper_name_node(&mut *conn, scope, &key, edges, &HashSet::new()).await?
+        let Some((node_id, _)) =
+            existing_name_author(&mut *conn, scope, &key, i, &named[i], edges, &nobody).await?
         else {
             continue;
         };
+        // Nor is a node a name-path entry of this document may resolve to
+        // under another key.
+        if named
+            .iter()
+            .enumerate()
+            .any(|(j, ids)| !explicit.contains_key(&j) && ids.contains(&node_id))
+        {
+            continue;
+        }
         // Only a node the NAME path attached: an explicit attachment of the
         // same agent is someone's deliberate choice and is never undone here.
         let attached_by_name = edges.iter().any(|e| e.agent_id == node_id && !e.explicit);
@@ -669,6 +821,11 @@ pub async fn resolve_document_authors(
             .await
             .map_err(internal_error)?
     };
+    // The paper's own name-path authors, by each entry's name: reused rather
+    // than duplicated. Never one this call already attaches to another entry.
+    let elsewhere: HashSet<Uuid> = this_call.iter().chain(&taken).copied().collect();
+    let named =
+        document_name_authors(conn, scope, authors, &edges, &removed_here, &elsewhere).await?;
     let mut out = Vec::new();
     for (idx, author) in authors.iter().enumerate() {
         // Empty or placeholder name: no agent, no `authored` edge. Same original
@@ -740,9 +897,19 @@ pub async fn resolve_document_authors(
             );
             continue;
         }
-        let (agent_uuid, existed): (Uuid, bool) = if let Some(id) =
-            paper_name_node(&mut *conn, scope, &pub_key_bytes, &edges, &removed_here).await?
+        let mut from_document = false;
+        let (agent_uuid, existed): (Uuid, bool) = if let Some((id, reused)) = existing_name_author(
+            &mut *conn,
+            scope,
+            &pub_key_bytes,
+            idx,
+            &named[idx],
+            &edges,
+            &removed_here,
+        )
+        .await?
         {
+            from_document = reused;
             if registered_system_agents.contains(&id) {
                 tracing::warn!(
                     target: "ingest.authors",
@@ -796,6 +963,8 @@ pub async fn resolve_document_authors(
                 status: if existed { "matched" } else { "created" },
                 action: if removed {
                     "retracted_name_key"
+                } else if from_document {
+                    "reused_document_author"
                 } else if existed {
                     "reused_name_key"
                 } else {
@@ -895,4 +1064,53 @@ pub async fn resolve_document_authors(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(agent: u128, position: i64, explicit: bool) -> PaperAuthorEdge {
+        PaperAuthorEdge {
+            edge_id: Uuid::from_u128(agent + 1000),
+            agent_id: Uuid::from_u128(agent),
+            position: Some(position),
+            explicit,
+            author_name: None,
+            pending: false,
+            ingested_by: None,
+            written_by: Some(Uuid::from_u128(9)),
+        }
+    }
+
+    fn ids(v: &[u128]) -> Vec<Uuid> {
+        v.iter().copied().map(Uuid::from_u128).collect()
+    }
+
+    #[test]
+    fn a_document_author_is_picked_by_position_then_only_when_it_is_the_only_one() {
+        let edges = [edge(1, 0, false), edge(2, 3, false)];
+        let pick = |idx, named: &[u128]| {
+            pick_document_author(idx, &ids(named), &edges).map(|u| u.as_u128())
+        };
+        assert_eq!(pick(3, &[1, 2]), Some(2), "the one at the entry's position");
+        assert_eq!(pick(5, &[1]), Some(1), "the only one, wherever it sits");
+        assert_eq!(pick(5, &[1, 2]), None, "two homonyms, neither at position");
+        assert_eq!(pick(0, &[]), None, "nobody of that name");
+    }
+
+    #[test]
+    fn a_removed_author_is_picked_only_when_none_of_that_name_is_in_force() {
+        let edges = [edge(1, 0, false), edge(4, 2, true)];
+        let pick = |idx, named: &[u128]| {
+            pick_document_author(idx, &ids(named), &edges).map(|u| u.as_u128())
+        };
+        assert_eq!(pick(1, &[1, 7]), Some(1), "in force wins over removed 7");
+        assert_eq!(pick(1, &[7]), Some(7), "removed 7 is still that author");
+        assert_eq!(
+            pick(2, &[4, 1]),
+            Some(1),
+            "an explicit attachment is never a name-path author"
+        );
+    }
 }

@@ -3027,3 +3027,183 @@ async fn a_replacement_by_an_agent_already_an_author_here_is_recorded_on_its_own
         "a retracted authorship replaces nobody: {block}"
     );
 }
+
+/// Two spellings of one name: equal once folded (accents, apostrophes,
+/// hyphens), under different name-derived keys.
+const SPELLED: &str = "Jürgen O’Hara-Lindqvist";
+const RESPELLED: &str = "Jurgen OHara Lindqvist";
+
+/// Backlog def105f5. A re-ingest of a document by another ingester whose
+/// extraction spells an author's name differently reuses the author node the
+/// document already credits, and creates none. On ANOTHER document the
+/// respelled name still takes its own node: the document is the evidence,
+/// the name alone is not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_respelled_author_already_on_the_document_is_reused_not_duplicated(pool: PgPool) {
+    let first = app_role_server(&pool).await;
+    let second = app_role_server(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let d = "10.9999/author-reuse-respelled";
+    core_ingest(&first, &public, doc(d, json!([{"name": SPELLED}]))).await;
+    let node = name_key_node(&pool, SPELLED).await.expect("the node");
+
+    let json = core_ingest(
+        &second,
+        &public,
+        doc_with_atoms(
+            d,
+            json!([{"name": "New Coauthor"}, {"name": RESPELLED}]),
+            &["A second ingester's atom."],
+        ),
+    )
+    .await;
+    let report = &json["authors"][1];
+    assert_eq!(report["agent_id"], node.to_string(), "{json}");
+    assert_eq!(report["action"], "reused_document_author", "{json}");
+    assert_eq!(report["status"], "matched", "{json}");
+    assert_eq!(report["asserts_claims"], true, "{json}");
+    assert_eq!(
+        name_key_node(&pool, RESPELLED).await,
+        None,
+        "no second node for the author"
+    );
+    assert_eq!(json["authors"][0]["action"], "created_name_key", "{json}");
+
+    let json = core_ingest(
+        &second,
+        &public,
+        doc(
+            "10.9999/author-reuse-other-document",
+            json!([{"name": RESPELLED}]),
+        ),
+    )
+    .await;
+    assert_eq!(json["authors"][0]["action"], "created_name_key", "{json}");
+    assert_ne!(json["authors"][0]["agent_id"], node.to_string(), "{json}");
+}
+
+/// Two authors of one document whose names fold alike stay two authors: the
+/// node one entry's own key holds is not also the other entry's author, on
+/// the ingest that first lists the second of them and on every later one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_authors_whose_names_fold_alike_stay_two(pool: PgPool) {
+    let first = app_role_server(&pool).await;
+    let second = app_role_server(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let d = "10.9999/author-reuse-two-homonyms";
+    core_ingest(&first, &public, doc(d, json!([{"name": SPELLED}]))).await;
+    let node = name_key_node(&pool, SPELLED).await.expect("the node");
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        // The respelled entry comes first, at the node's recorded position.
+        let json = core_ingest(
+            &second,
+            &public,
+            doc(d, json!([{"name": RESPELLED}, {"name": SPELLED}])),
+        )
+        .await;
+        assert_eq!(json["authors"][1]["agent_id"], node.to_string(), "{json}");
+        assert_ne!(json["authors"][0]["agent_id"], node.to_string(), "{json}");
+        runs.push(json["authors"][0]["agent_id"].clone());
+    }
+    assert_eq!(runs[0], runs[1], "a re-run resolves as the first run did");
+}
+
+/// What the reuse does not reach: an agent an OAuth client signs in as (it
+/// can take any name, the author's included), and another ingester's
+/// explicit attachment of a same-named person. Each time the respelled entry
+/// takes its own node. CALIBRATION: without the client the first is reused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_signed_in_agent_and_an_explicit_attachment_are_never_reused_by_name(pool: PgPool) {
+    let first = app_role_server(&pool).await;
+    let second = app_role_server(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let d = "10.9999/author-reuse-signed-in";
+    core_ingest(&first, &public, doc(d, json!([{"name": SPELLED}]))).await;
+    let node = name_key_node(&pool, SPELLED).await.expect("the node");
+    let json = core_ingest(&second, &public, doc(d, json!([{"name": RESPELLED}]))).await;
+    assert_eq!(
+        json["authors"][0]["agent_id"],
+        node.to_string(),
+        "CALIBRATION: {json}"
+    );
+    sqlx::query(
+        "INSERT INTO oauth_clients (client_id, client_name, client_type, allowed_scopes, \
+                                    status, agent_id, legal_entity_name, legal_contact_email) \
+         VALUES ('author-reuse-client', 'author reuse', 'service', ARRAY['claims:write'], \
+                 'active', $1, 'Fixture Org', 'fixture@example.invalid')",
+    )
+    .bind(node)
+    .execute(&pool)
+    .await
+    .expect("a client that signs in as the node");
+    let json = core_ingest(&second, &public, doc(d, json!([{"name": RESPELLED}]))).await;
+    assert_ne!(json["authors"][0]["agent_id"], node.to_string(), "{json}");
+    assert_eq!(json["authors"][0]["action"], "created_name_key", "{json}");
+
+    let person = human_named(&pool, "Zoë Quist-Amari").await;
+    let d = "10.9999/author-reuse-explicit";
+    core_ingest(
+        &first,
+        &public,
+        doc(
+            d,
+            json!([{"name": "Zoë Quist-Amari", "agent_id": person.to_string()}]),
+        ),
+    )
+    .await;
+    let json = core_ingest(
+        &second,
+        &public,
+        doc(d, json!([{"name": "Zoe Quist Amari"}])),
+    )
+    .await;
+    assert_ne!(json["authors"][0]["agent_id"], person.to_string(), "{json}");
+    assert_eq!(json["authors"][0]["action"], "created_name_key", "{json}");
+}
+
+/// The replacement follows the same rule: an `agent_id` given on an entry
+/// spelled differently replaces the document's reused author (an MCP server
+/// refuses it, the operator CLI performs it), and a later name-only ingest
+/// under either spelling does not credit the removed author again, nor
+/// create a node for the other spelling in its place.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_id_on_a_respelled_entry_replaces_the_reused_author(pool: PgPool) {
+    let cli = privileged_server(&pool);
+    let server = app_role_server(&pool).await;
+    let (_maintenance, viewer) = fixture::bypass(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    let human = human_named(&pool, SPELLED).await;
+    let d = "10.9999/author-reuse-replaced";
+    core_ingest(&server, &public, doc(d, json!([{"name": SPELLED}]))).await;
+    let node = name_key_node(&pool, SPELLED).await.expect("the node");
+    let by_id = json!([{"name": RESPELLED, "agent_id": human.to_string()}]);
+
+    let refused = tools::ingestion::do_ingest_document(
+        &server,
+        &public,
+        &doc(d, by_id.clone()),
+        None,
+        epigraph_core::VisibilityChoice::Public,
+    )
+    .await
+    .expect_err("an MCP server cannot retract the author's edges");
+    assert!(refused.message.contains("REPLACE"), "{}", refused.message);
+    assert_eq!(authored_edges(&pool, human, d).await, 0, "nothing written");
+
+    let json = core_ingest(&cli, &viewer, doc(d, by_id)).await;
+    assert_eq!(
+        json["authors"][0]["replaced"]["agent_id"],
+        node.to_string(),
+        "{json}"
+    );
+    assert_eq!(authored_in_force(&pool, node, d).await, 0);
+    for spelling in [SPELLED, RESPELLED] {
+        let json = core_ingest(&server, &public, doc(d, json!([{"name": spelling}]))).await;
+        let report = &json["authors"][0];
+        assert_eq!(report["agent_id"], node.to_string(), "{spelling}: {json}");
+        assert_eq!(report["action"], "retracted_name_key", "{spelling}: {json}");
+        assert_eq!(report["asserts_claims"], false, "{spelling}: {json}");
+    }
+    assert_eq!(name_key_node(&pool, RESPELLED).await, None);
+}
