@@ -156,6 +156,10 @@ pub async fn create_hypothesis(
     };
     // Back to the pool before the write transaction takes its own.
     drop(conn);
+    // A hypothesis is signed when its author is the caller (backlog 953d5707).
+    let signing_key = state
+        .edge_signing_key()
+        .filter(|_| request.agent_id == principal);
     let mut tx = state
         .begin_claim_write(&viewer, "create_hypothesis")
         .await?;
@@ -176,7 +180,7 @@ pub async fn create_hypothesis(
             embedding: stored_embedding.as_deref(),
         },
         decl,
-        state.edge_signing_key(),
+        signing_key,
     )
     .await
     .map_err(|e| {

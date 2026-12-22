@@ -224,6 +224,21 @@ async fn create_hypothesis_attests_its_claim(pool: PgPool) {
     assert_signed_by(&pool, unsigned, None, "hypothesis").await;
 }
 
+/// A hypothesis is signed when its author is the caller; with another author
+/// it is stored with that author and no signature.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_hypothesis_with_another_author_is_not_attested(pool: PgPool) {
+    seed_frame(&pool).await;
+    let (caller, _) = seed_agent_with_group(&pool, "hypothesis-caller").await;
+    let (author, _) = seed_agent_with_group(&pool, "hypothesis-other").await;
+    let (state, key) = with_key(&pool, app_role_state(&pool).await).await;
+    let own = hypothesis(&pool, state.clone(), caller, caller, "the caller's own").await;
+    assert_signed_by(&pool, own, Some(&key), "CALIBRATION: the caller's own").await;
+    let other = hypothesis(&pool, state, caller, author, "another author's").await;
+    assert_eq!(row(&pool, other).await.agent_id, author);
+    assert_signed_by(&pool, other, None, "another author's").await;
+}
+
 /// A caller with no personal group yet gets its first hypothesis on the first
 /// call, on the application role and on pools that bypass row security: the
 /// group the call creates is part of the viewer the writes run as.

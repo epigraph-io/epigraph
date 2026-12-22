@@ -18,8 +18,9 @@ epigraph-io stack is built on it.
 Who signs: the MCP server signs the claims its submission tools write with
 its own key, and the HTTP API signs the claims its submission routes write
 (claims, signed packets, hypotheses, conventions) with the API's own key once
-`EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). The
-signer is recorded apart from the author.
+`EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). A
+hypothesis is signed when its author is the caller. The signer is recorded
+apart from the author.
 `POST /api/v1/claims` no longer creates sealed claims:
 `privacy_tier: "fully_private"` is refused, and a claim is sealed after it
 exists, through the privatization seal flow (the server holds the plaintext
