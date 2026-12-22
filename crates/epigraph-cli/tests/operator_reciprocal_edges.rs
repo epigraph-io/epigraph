@@ -508,7 +508,7 @@ fn held_line(stdout: &str, retract: Uuid, why: &str) -> bool {
 /// open-ended rows, so the batch used to fail on it on every rerun), a kept
 /// edge of a narrower tenancy than the edge to retract, and an edge to
 /// retract keying a live BBA. And the factor graph: the pair's one factor,
-/// keyed on the edge the run retracts, is left in place.
+/// keyed on the edge the run retracts, stays, keyed on the kept edge.
 #[sqlx::test(migrations = "../../migrations")]
 async fn scheduled_tenancy_and_bba_pairs_are_held_and_the_pair_factor_stays(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "reciprocal-holds").await;
@@ -655,8 +655,9 @@ async fn scheduled_tenancy_and_bba_pairs_are_held_and_the_pair_factor_stays(pool
     assert_eq!(
         pair_factors(&pool, fo, fn_).await,
         1,
-        "the pair's one factor is left in place"
+        "the pair's one factor stays"
     );
+    assert_eq!(pair_factor(&pool, fo, fn_).await.0, kept.to_string());
 
     let rev = run_op(
         &pool,
@@ -671,6 +672,7 @@ async fn scheduled_tenancy_and_bba_pairs_are_held_and_the_pair_factor_stays(pool
     assert_eq!(rev.code, 0, "{}", rev.show());
     assert!(in_force(&pool, first).await, "{}", rev.show());
     assert_eq!(pair_factors(&pool, fo, fn_).await, 1);
+    assert_eq!(pair_factor(&pool, fo, fn_).await.0, first.to_string());
 }
 
 /// Through the library: a census older than the database retracts only what
@@ -744,4 +746,167 @@ async fn a_stale_census_skips_a_changed_pair_and_a_duplicate_return_is_held(pool
     assert_eq!(rev.held_duplicate, 1, "{shown}");
     assert_eq!(rev.restored, 0, "{shown}");
     assert!(!in_force(&pool, d_retract).await, "held, not restored");
+}
+
+/// The pair's one factor: `(source_edge_id, whole row)`.
+async fn pair_factor(pool: &PgPool, a: Uuid, b: Uuid) -> (String, serde_json::Value) {
+    sqlx::query_as(
+        "SELECT properties->>'source_edge_id', to_jsonb(f) FROM factors f \
+          WHERE variable_ids = ARRAY[LEAST($1, $2), GREATEST($1, $2)]::uuid[]",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(pool)
+    .await
+    .expect("the pair's one factor")
+}
+
+/// `factor-audit` over the classes a factor on a retracted edge can fall in.
+async fn audit_selects(pool: &PgPool, operator: Uuid, n: usize) {
+    let r = run_op(
+        pool,
+        &[
+            "factor-audit",
+            "--class",
+            "C1,C2,C3,D,D2",
+            "--operator",
+            &operator.to_string(),
+            "--manifest-out",
+            p(&scratch("audit.jsonl")),
+        ],
+    )
+    .await;
+    assert!(
+        r.code == 0 && r.stdout.contains(&format!("SELECTED-FACTORS\t{n}\n")),
+        "{}",
+        r.show()
+    );
+}
+
+/// Backlog fc6578c3: the run leaves no factor on a retracted edge. Each pair's
+/// factor is minted by the edge the run retracts, a matcher edge with its own
+/// score. After the apply it is the same row keyed on the kept edge, with THAT
+/// edge's potential, and `factor-audit` finds nothing to repair. Of two kept
+/// edges, the one with the retracted edge's readers takes it, though the
+/// other is older. The reversal puts the exact row back with its edge, and
+/// leaves the factor alone where the edge does not come back or the factor
+/// changed since.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_pair_factor_is_rekeyed_to_the_kept_edge_and_back(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "reciprocal-rekey").await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let nil = Uuid::nil();
+    let scored = serde_json::json!({"source": "cross_source_matcher", "score": 0.42});
+    let mut pairs = Vec::new();
+    for name in ["restored", "re-stamped", "factor changed"] {
+        let (old, new) = aged_pair(&pool, agent, name).await;
+        let retract = edge_with(&pool, old, new, "public", nil, scored.clone()).await;
+        let private = edge_with(&pool, new, old, "group", group, serde_json::json!({})).await;
+        let keep = edge_with(&pool, new, old, "public", nil, serde_json::json!({})).await;
+        let before = pair_factor(&pool, old, new).await;
+        assert_eq!(before.0, retract.to_string(), "PREMISE: keyed on it");
+        pairs.push((old, new, retract, private, keep, before.1));
+    }
+    audit_selects(&pool, operator, 0).await;
+
+    let manifest = scratch("rekey.jsonl");
+    let apply = run_op(
+        &pool,
+        &[
+            "retract-reciprocal-edges",
+            "--relationship",
+            "corroborates",
+            "--apply",
+            "--confirm-count",
+            "3",
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    assert!(
+        apply.code == 0
+            && apply.stdout.contains("APPLIED: 3 edge(s) retracted")
+            && apply.stdout.contains(
+                "factors re-keyed to a kept edge: 3; left on a retracted edge (no committed \
+                 in-force edge to take them): 0"
+            ),
+        "{}",
+        apply.show()
+    );
+    for (old, new, _, private, keep, before) in &pairs {
+        let (key, row) = pair_factor(&pool, *old, *new).await;
+        assert_ne!(key, private.to_string(), "not the narrower kept edge");
+        assert_eq!(key, keep.to_string());
+        assert_eq!(row["id"], before["id"], "the same row");
+        assert_eq!(before["potential"], serde_json::json!({"strength": 0.42}));
+        assert_eq!(row["potential"], serde_json::json!({"strength": 0.85}));
+        assert_eq!(row["properties"]["edge_source_id"], new.to_string());
+    }
+    audit_selects(&pool, operator, 0).await;
+
+    // A manifest from before the re-key (no `rekeyed_factors`) still reads.
+    let old_format = scratch("old-format.jsonl");
+    let stripped: Vec<String> = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v.as_object_mut().unwrap().remove("rekeyed_factors");
+            v.to_string()
+        })
+        .collect();
+    std::fs::write(&old_format, stripped.join("\n")).unwrap();
+    let r = run_op(
+        &pool,
+        &["reverse-reciprocal-edges", "--manifest", p(&old_format)],
+    )
+    .await;
+    assert!(
+        r.code == 0
+            && r.stdout.contains("3 recorded edge(s); 3 restored")
+            && r.stdout.contains("on their restored edge: 0;"),
+        "{}",
+        r.show()
+    );
+
+    sqlx::query("UPDATE edges SET valid_to = valid_to - interval '1 second' WHERE id = $1")
+        .bind(pairs[1].2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE factors SET description = 'edited since' \
+          WHERE properties->>'source_edge_id' = $1",
+    )
+    .bind(pairs[2].4.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rev = run_op(
+        &pool,
+        &[
+            "reverse-reciprocal-edges",
+            "--manifest",
+            p(&manifest),
+            "--apply",
+        ],
+    )
+    .await;
+    assert!(
+        rev.code == 0
+            && rev.stdout.contains("3 recorded edge(s); 2 restored")
+            && rev
+                .stdout
+                .contains("on their restored edge: 1; changed since the run (left alone): 1"),
+        "{}",
+        rev.show()
+    );
+    let (old, new, .., before) = &pairs[0];
+    assert_eq!(&pair_factor(&pool, *old, *new).await.1, before, "exact");
+    for (old, new, _, _, keep, _) in &pairs[1..] {
+        assert_eq!(pair_factor(&pool, *old, *new).await.0, keep.to_string());
+    }
 }

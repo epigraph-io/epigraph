@@ -233,7 +233,8 @@
 //!   earlier-to-later edge of every reciprocal claim pair (later paper, then
 //!   later claim, then the larger id as a recorded tie), dry run by default,
 //!   through the edge writer's retraction, with a manifest and an audit row;
-//!   `reverse-reciprocal-edges` puts exactly those edges back.
+//!   the pair's factor is re-keyed to the kept edge ([`factor_rekey`]);
+//!   `reverse-reciprocal-edges` puts exactly those edges and keys back.
 //!
 //! And a paper repair (backlog 4ef74e83; see [`split_paper`]):
 //!
