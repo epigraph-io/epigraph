@@ -1663,3 +1663,207 @@ async fn writer_is_author_an_armed_same_human_borrow_is_authored_by_the_caller(p
         "the successor stays in the predecessor's owning group"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Every borrow leaves its own audit row, and names its caller
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The server agent, an author X and an admin A who writes neither X's nor the
+/// server agent's group, with A's granted token.
+struct BorrowCast {
+    server_agent: Uuid,
+    server_group: Uuid,
+    x: Uuid,
+    xg: Uuid,
+    a: Uuid,
+    token: AuthContext,
+}
+
+async fn borrow_cast(pool: &PgPool, server_agent: Uuid) -> BorrowCast {
+    let server_group = personal_group_of(pool, server_agent).await;
+    let (x, xg) = fixture::seed_agent_with_group(pool, "audit-author-x").await;
+    let (a, _) = fixture::seed_agent_with_group(pool, "audit-admin").await;
+    let token = human(a, &["claims:write", "claims:admin"]);
+    seed_admin_grant(pool, &token).await;
+    BorrowCast {
+        server_agent,
+        server_group,
+        x,
+        xg,
+        a,
+        token,
+    }
+}
+
+async fn consolidate_identity(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    token: &AuthContext,
+    survivor: Uuid,
+    dups: &[Uuid],
+) -> Result<rmcp::model::CallToolResult, epigraph_mcp::errors::McpError> {
+    epigraph_mcp::tools::consolidate::consolidate_claims(
+        server,
+        &viewer(pool, token.agent_id.expect("agent")).await,
+        epigraph_mcp::types::ConsolidateClaimsParams {
+            source_claim_ids: std::iter::once(&survivor)
+                .chain(dups)
+                .map(ToString::to_string)
+                .collect(),
+            merged_content: String::new(),
+            mode: "identity".to_string(),
+            survivor_claim_id: Some(survivor.to_string()),
+            reason: "restatements".to_string(),
+            confidence: None,
+        },
+        Some(token),
+    )
+    .await
+}
+
+/// The agents of the `event_type` cascade rows whose subject is in `subjects`,
+/// `(subject, agent_id, trigger.agent_id)`, ordered by subject.
+async fn cascade_agents(
+    pool: &PgPool,
+    event_type: &str,
+    subjects: &[Uuid],
+) -> Vec<(Uuid, Option<Uuid>, Option<Uuid>)> {
+    sqlx::query_as(
+        "SELECT (details->'trigger'->>'subject_id')::uuid, agent_id, \
+                (details->'trigger'->>'agent_id')::uuid \
+           FROM security_events \
+          WHERE event_type = $1 AND (details->'trigger'->>'subject_id')::uuid = ANY ($2) \
+          ORDER BY 1, 2",
+    )
+    .bind(event_type)
+    .bind(subjects)
+    .fetch_all(pool)
+    .await
+    .expect("cascade rows")
+}
+
+/// A `claims:admin` borrow that marks N sources in one transaction leaves
+/// exactly N `claims.admin_borrow` rows, one per source, each naming the
+/// calling admin and the lending server agent; every mark's `marked_by`, every
+/// deferral and every replayed cascade names the admin too, never the server
+/// agent.
+///
+/// Then a consolidation the SECOND source's act refuses (FA07: its frame
+/// binding may not move onto a canonical the stamp cannot write) rolls the
+/// batch back: no source is marked and no further audit row survives. That
+/// half alone would pass on a server that audits nothing, which the first half
+/// excludes.
+///
+/// Red before: one audit row, for the first source only, and every name the
+/// server agent's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_borrowed_consolidation_audits_every_source_and_names_the_caller(pool: PgPool) {
+    let (server, server_agent) = app_role_server(&pool).await;
+    let w = borrow_cast(&pool, server_agent).await;
+    let survivor = claim_of(&pool, w.x, w.server_group, "public", "the survivor").await;
+    let mut dups = Vec::new();
+    for i in 0..3 {
+        dups.push(
+            claim_of(
+                &pool,
+                w.x,
+                w.server_group,
+                "public",
+                &format!("restatement {i}"),
+            )
+            .await,
+        );
+    }
+    dups.sort_unstable();
+
+    consolidate_identity(&pool, &server, &w.token, survivor, &dups)
+        .await
+        .expect("claims:admin consolidates on the borrowed stamp");
+    let expected: Vec<_> = dups.iter().map(|d| (*d, w.a, w.server_agent)).collect();
+    assert_eq!(
+        borrows(&pool).await,
+        expected,
+        "one audit row per borrowed source, naming the calling admin"
+    );
+    for dup in &dups {
+        assert_eq!(
+            marked_by(&pool, *dup, survivor).await,
+            serde_json::json!(w.a),
+            "the mark names the caller"
+        );
+    }
+    let named: Vec<_> = dups.iter().map(|d| (*d, Some(w.a), Some(w.a))).collect();
+    assert_eq!(
+        cascade_agents(&pool, "cascade.deferred", &dups).await,
+        named,
+        "each deferral names the caller"
+    );
+    let report = replay_now(&pool, "borrowed-consolidation").await;
+    assert_eq!((report.applied, report.failed), (3, 0), "{report:?}");
+    assert_eq!(
+        cascade_agents(&pool, "cascade.admin_applied", &dups).await,
+        named,
+        "each replayed cascade names the caller"
+    );
+
+    // The batch that rolls back.
+    let foreign = claim_of(&pool, w.x, w.xg, "public", "X's own canonical").await;
+    let clean = claim_of(&pool, w.x, w.server_group, "public", "a clean source").await;
+    let bound = claim_of(&pool, w.x, w.server_group, "public", "a bound source").await;
+    let cite = claim_of(&pool, w.x, w.server_group, "public", "a citing claim").await;
+    edge_between(&pool, cite, bound).await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ('binary_truth', ARRAY['TRUE','FALSE']) \
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("frame");
+    sqlx::query(
+        "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 1)",
+    )
+    .bind(bound)
+    .bind(frame)
+    .execute(&pool)
+    .await
+    .expect("bind the second source FALSE");
+    let err = consolidate_identity(&pool, &server, &w.token, foreign, &[clean, bound])
+        .await
+        .expect_err("the second source's act refuses the batch");
+    assert!(err.message.contains("FA07"), "the act's refusal: {err:?}");
+    assert!(is_current(&pool, clean).await && is_current(&pool, bound).await);
+    assert_eq!(
+        borrows(&pool).await,
+        expected,
+        "a rolled-back batch leaves no audit row"
+    );
+}
+
+/// CONTROL: a writer of the group that ALSO holds a live `claims:admin` grant
+/// borrows nothing: its consolidation runs on its own stamp, names it, and
+/// leaves no `claims.admin_borrow` row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unborrowed_consolidation_by_an_admin_leaves_no_borrow_row(pool: PgPool) {
+    let (server, server_agent) = app_role_server(&pool).await;
+    let w = borrow_cast(&pool, server_agent).await;
+    add_member(&pool, w.server_group, w.a, "writer").await;
+    let survivor = claim_of(&pool, w.x, w.server_group, "public", "the survivor").await;
+    let dups = [
+        claim_of(&pool, w.x, w.server_group, "public", "restatement 1").await,
+        claim_of(&pool, w.x, w.server_group, "public", "restatement 2").await,
+    ];
+    consolidate_identity(&pool, &server, &w.token, survivor, &dups)
+        .await
+        .expect("a writer of the group consolidates on its own stamp");
+    for dup in dups {
+        assert_eq!(
+            marked_by(&pool, dup, survivor).await,
+            serde_json::json!(w.a)
+        );
+        assert_eq!(
+            cascade_agents(&pool, "cascade.deferred", &[dup]).await,
+            vec![(dup, Some(w.a), Some(w.a))]
+        );
+    }
+    assert_eq!(borrows(&pool).await, vec![], "nothing was borrowed");
+}

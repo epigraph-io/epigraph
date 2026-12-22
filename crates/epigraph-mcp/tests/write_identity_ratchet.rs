@@ -411,17 +411,20 @@ fn only_begin_claim_act_borrows_the_server_stamp() {
 
 /// Scan 8 (ownership P5, migration 436). `SecurityEventRepository::record_admin_borrow`
 /// records a `claims:admin` borrow on the borrowed transaction, and the claims
-/// trigger then credits the recorded caller across humans. Its ONE sanctioned
-/// caller in the whole workspace is `tools/supersede.rs::begin_claim_act`,
-/// right after `stamp_borrow_actor` on the same transaction; the repository
-/// only defines it (and names the SQL definer `epigraph_record_admin_borrow`).
-/// A second caller would be a new borrow path that needs its own review.
+/// trigger then credits the recorded caller across humans. Its sanctioned calls
+/// in the whole workspace are two, both in `tools/supersede.rs`:
+/// `begin_claim_act`, right after `stamp_borrow_actor` on the same
+/// transaction, and `mark_duplicates_onto`, for the further sources of a batch
+/// on the transaction `begin_claim_act` opened, only for a source whose own
+/// gate borrowed, and before any mark. The repository only defines it (and
+/// names the SQL definer `epigraph_record_admin_borrow`). Another caller would
+/// be a new borrow path that needs its own review.
 ///
 /// Verified load-bearing by planting: a second `record_admin_borrow(` call
 /// added to `tools/claims.rs` fails this scan (the file appears in the call
 /// list).
 #[test]
-fn only_begin_claim_act_records_an_admin_borrow() {
+fn only_the_claim_acts_record_an_admin_borrow() {
     const NEEDLE: &str = "record_admin_borrow(";
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut roots = Vec::new();
@@ -479,9 +482,9 @@ fn only_begin_claim_act_records_an_admin_borrow() {
     );
     assert_eq!(
         calls,
-        vec![("crates/epigraph-mcp/src/tools/supersede.rs".to_string(), 1)],
-        "record_admin_borrow may be called only from tools/supersede.rs::begin_claim_act; a new \
-         recorder of a claims:admin borrow needs its own review"
+        vec![("crates/epigraph-mcp/src/tools/supersede.rs".to_string(), 2)],
+        "record_admin_borrow may be called only from tools/supersede.rs::begin_claim_act and \
+         ::mark_duplicates_onto; a new recorder of a claims:admin borrow needs its own review"
     );
     let supersede = std::fs::read_to_string(tools_dir().join("supersede.rs")).expect("read");
     let body_at = supersede
@@ -501,6 +504,35 @@ fn only_begin_claim_act_records_an_admin_borrow() {
     assert!(
         stamp < record && body[record..].starts_with("record_admin_borrow(\n        &mut tx,"),
         "begin_claim_act records the borrow on the same transaction, after stamp_borrow_actor"
+    );
+
+    let body_of = |start: &str| {
+        let at = supersede
+            .find(start)
+            .unwrap_or_else(|| panic!("calibration: `{start}` must be found"));
+        let end = supersede[at..].find("\n}\n").expect("closing brace");
+        &supersede[at..at + end]
+    };
+    let batch = body_of("async fn mark_duplicates_onto");
+    let opened = batch
+        .find("let (mut tx, actor, caller, first_borrow) = begin_claim_act(")
+        .expect("the batch's transaction is begin_claim_act's");
+    let per_borrow = batch
+        .find("in borrows\n")
+        .expect("the further records are taken from the gates' borrows");
+    let record = batch
+        .find(NEEDLE)
+        .expect("the second call must be inside mark_duplicates_onto");
+    let act = batch
+        .find("mark_duplicate_act_attributed_conn(")
+        .expect("the batch's act");
+    assert!(
+        opened < per_borrow
+            && per_borrow < record
+            && record < act
+            && batch[record..].starts_with("record_admin_borrow(\n            &mut tx,"),
+        "mark_duplicates_onto records each borrowed source on the batch's own transaction, \
+         before any mark"
     );
 }
 

@@ -2029,7 +2029,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `ClaimRepository::lock_dedup_sources_conn` (row locks),
     // `ClaimRepository::mark_duplicate_act_attributed_conn`, each on the one transaction
     // `begin_claim_act` (viewer) opened, whose owner-group gates decided the acts;
-    // maintenance: `maintenance::admin_cascade_session`, `admin_cascade::record_deferral`, after
+    // audit: `SecurityEventRepository::record_admin_borrow`, once for each further duplicate
+    // whose gate borrowed (reads no content, as in `begin_claim_act`); maintenance: `maintenance::admin_cascade_session`, `admin_cascade::record_deferral`, after
     // the acts' gates.
     (
         "supersede.rs",
@@ -2037,6 +2038,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::lock_dedup_sources_conn",
             "ClaimRepository::mark_duplicate_act_attributed_conn",
+            "SecurityEventRepository::record_admin_borrow",
             "admin_cascade::record_deferral",
             "maintenance::admin_cascade_session",
         ],

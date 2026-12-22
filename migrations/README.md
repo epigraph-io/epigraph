@@ -7229,8 +7229,9 @@ the commit that closes it. No block is open.
   transaction, and a record of another caller are refused OPL02; an unbound admin OPL01; the
   inherited successor of another human's writer OPL02; the author and a custodial revision
   land; the application role cannot touch the record or forge its audit row; the recorder's
-  refusals on the application role AND the superuser harness; the md5 precondition and the
-  undo). The binary records every borrow in `begin_claim_act`
+  refusals on the application role AND the superuser harness; the deferral that names only its
+  own transaction's recorded caller; the md5 preconditions and the undo). The binary records
+  every borrow in `begin_claim_act`, and the further sources of a batch in `mark_duplicates_onto`
   (`crates/epigraph-mcp/src/tools/supersede.rs`). Undo: `docs/runbooks/436-undo.sql` (roll
   the binary back FIRST; restores 389's and 398's bodies, drops the recorder, the table and the policy, and
   narrows the CHECK only while no 'mcp-server' row exists; run it before `398-undo.sql` and `389-undo.sql`). **Deploy order:** (1) the ownership

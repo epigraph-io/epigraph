@@ -227,8 +227,9 @@ impl SecurityEventRepository {
     /// scope (`OPL02`). Row security still holds the act to the server
     /// agent's writable groups.
     ///
-    /// The one caller is the MCP server's `tools::supersede::begin_claim_act`
-    /// (`crates/epigraph-mcp/tests/write_identity_ratchet.rs` pins it).
+    /// The callers are the MCP server's `tools::supersede::begin_claim_act`,
+    /// and `mark_duplicates_onto` for the further sources of a batch
+    /// (`crates/epigraph-mcp/tests/write_identity_ratchet.rs` pins them).
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` carrying the definer's refusal, nothing

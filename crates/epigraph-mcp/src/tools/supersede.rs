@@ -430,6 +430,9 @@ pub(crate) async fn admin_session_or_deferral<'s>(
 #[derive(Clone, Copy, Debug)]
 pub struct BorrowedStamp {
     owner_group: uuid::Uuid,
+    /// The caller's token's client record, whose `claims:admin` grant admits
+    /// the borrow and is re-checked wherever the borrow is recorded.
+    client_id: uuid::Uuid,
 }
 
 /// The gate read, the authority decision and the stamped transaction a claim
@@ -493,7 +496,9 @@ pub struct BorrowedStamp {
 ///    recorded claim credited to the recorded caller is held to the caller's
 ///    binding (`OPL01`) but not to its own writer scope: the audited
 ///    `claims:admin` borrow credits the calling admin across humans. Nothing
-///    unrecorded does. What the act writes about itself (a mark's
+///    unrecorded does. The record is for `claim` alone: a batch that borrows
+///    for further claims on this transaction records each
+///    ([`mark_duplicates_onto`]). What the act writes about itself (a mark's
 ///    `marked_by`, the cascade's trigger) names the CALLER, never the lending
 ///    agent, which the borrow's audit row names.
 ///
@@ -623,7 +628,10 @@ async fn begin_claim_act<'p>(
         tx,
         server_agent.agent_id(),
         caller.agent_id(),
-        Some(BorrowedStamp { owner_group }),
+        Some(BorrowedStamp {
+            owner_group,
+            client_id: token.client_id,
+        }),
     ))
 }
 
@@ -800,8 +808,9 @@ fn retract_refusal(claim: uuid::Uuid, e: epigraph_db::DbError) -> McpError {
 /// and nothing else: the caller's authority over both claims, read through
 /// the caller ([`begin_claim_act`]). The transaction it opens is rolled back.
 /// Returns the principal the act would be stamped as (the caller, or this
-/// server's agent on a `claims:admin` borrow). [`mark_duplicates_onto`] asks
-/// it for every duplicate before it opens its one transaction.
+/// server's agent on a `claims:admin` borrow) and, on that borrow only, the
+/// [`BorrowedStamp`]. [`mark_duplicates_onto`] asks it for every duplicate
+/// before it opens its one transaction.
 async fn mark_duplicate_preflight(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -809,8 +818,8 @@ async fn mark_duplicate_preflight(
     dup: uuid::Uuid,
     canon: uuid::Uuid,
     tool: &'static str,
-) -> Result<uuid::Uuid, McpError> {
-    let (tx, actor, _, _) = begin_claim_act(
+) -> Result<(uuid::Uuid, Option<BorrowedStamp>), McpError> {
+    let (tx, actor, _, borrowed) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -822,7 +831,7 @@ async fn mark_duplicate_preflight(
     )
     .await?;
     drop(tx);
-    Ok(actor)
+    Ok((actor, borrowed))
 }
 
 /// Several dedup acts onto ONE canonical, all or nothing
@@ -869,10 +878,14 @@ pub(crate) async fn mark_duplicates_onto(
         return Ok(Vec::new());
     };
 
-    // 1. Every gate, before anything is written; each names its stamp.
+    // 1. Every gate, before anything is written; each names its stamp, and
+    // whether that stamp is the `claims:admin` borrow.
     let mut stamp: Option<uuid::Uuid> = None;
+    let mut borrows: Vec<(uuid::Uuid, BorrowedStamp)> = Vec::new();
     for dup in dups {
-        let actor = mark_duplicate_preflight(server, viewer, auth, *dup, canon, tool).await?;
+        let (actor, borrowed) =
+            mark_duplicate_preflight(server, viewer, auth, *dup, canon, tool).await?;
+        borrows.extend(borrowed.map(|borrow| (*dup, borrow)));
         match stamp {
             None => stamp = Some(actor),
             Some(s) if s == actor => {}
@@ -891,7 +904,7 @@ pub(crate) async fn mark_duplicates_onto(
     // 2. The one transaction. The identity edges are attested at INSERT with
     // the server's key (backlog `dae795f8`), resolved before it opens.
     let edge_key = server.edge_signing_key().await?;
-    let (mut tx, actor, caller, _) = begin_claim_act(
+    let (mut tx, actor, caller, first_borrow) = begin_claim_act(
         server,
         viewer,
         auth,
@@ -907,6 +920,23 @@ pub(crate) async fn mark_duplicates_onto(
             "{tool}: the write identity for claim {first} changed while the call ran (a \
              membership change); nothing was written. Retry."
         )));
+    }
+    // `begin_claim_act` recorded the borrow of the duplicate it was asked for.
+    // The transaction borrows for every other one its gate borrowed for, so
+    // each gets its own audit row and record here, before any act: they commit
+    // or roll back with the batch.
+    for (dup, borrow) in borrows
+        .iter()
+        .filter(|(dup, _)| *dup != first || first_borrow.is_none())
+    {
+        epigraph_db::SecurityEventRepository::record_admin_borrow(
+            &mut tx,
+            caller,
+            borrow.client_id,
+            *dup,
+        )
+        .await
+        .map_err(admin_borrow_record_error)?;
     }
     let n = dups.len();
     let rolled_back = |e: epigraph_db::DbError| dedup_rollback_error(n, e);
@@ -1627,7 +1657,10 @@ mod tests {
         fn a_borrowed_act_refused_for_the_group_is_the_coded_borrow_denial() {
             let c = uuid::Uuid::new_v4();
             let g = uuid::Uuid::new_v4();
-            let borrow = BorrowedStamp { owner_group: g };
+            let borrow = BorrowedStamp {
+                owner_group: g,
+                client_id: uuid::Uuid::nil(),
+            };
             for (row, message) in [
                 ("row security", RLS),
                 ("cx03", "CX03: not recorded as one this session made"),
