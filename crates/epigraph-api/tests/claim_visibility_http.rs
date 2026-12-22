@@ -16,6 +16,9 @@ mod common;
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+#[path = "../../epigraph-db/tests/support/deadlock_fixture.rs"]
+mod deadlock;
+
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::{ScopedPool, SessionGucMode};
 use serde_json::{json, Value};
@@ -896,4 +899,33 @@ async fn only_a_registered_persons_own_token_takes_back_an_act(pool: PgPool) {
         assert_eq!(status, 200, "{by}: {body}");
         assert_eq!(body["results"][0]["admitted_by"], by, "{body}");
     }
+}
+
+/// An act PostgreSQL aborts to break a deadlock with another change is a 409
+/// that says to retry, not a 500; nothing moved, and the retry goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_narrowing_that_lost_a_deadlock_answers_409_retry(pool: PgPool) {
+    deadlock::slow_check(&pool).await;
+    let (addr, _stop) = spawn_app(&pool).await;
+    let t = team(&pool, "http-deadlock").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-deadlock-alice").await;
+    add_member(&pool, t, alice, "admin").await;
+    let a = fixture::seed_group_claim(&pool, alice, t, "one").await;
+    let b = fixture::seed_group_claim(&pool, alice, t, "the other").await;
+    let narrow = || {
+        send(
+            addr,
+            reqwest::Method::POST,
+            "/api/v1/claims/narrow",
+            alice,
+            json!({"claim_ids": [a, b], "to": "private", "reason": "test"}),
+        )
+    };
+    let (status, body) = deadlock::as_victim(&pool, [a, b], narrow()).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("retry"), "{body}");
+    assert_eq!(tenancy(&pool, a).await, ("group".to_string(), t));
+    let (status, body) = narrow().await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(tenancy(&pool, b).await, ("group".to_string(), home));
 }

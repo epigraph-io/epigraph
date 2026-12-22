@@ -303,9 +303,37 @@ fn label_of(visibility: Visibility, owner: Uuid, home: Uuid) -> &'static str {
 
 /// Map a migration-206/209 refusal (`VIS01`..`VIS06`) to a designed refusal
 /// of the kind the refusal-code registry gives it, and anything else to the
-/// ordinary conversion.
+/// ordinary conversion, a deadlock as [`deadlock_as_retry`] answers it.
 fn map_vis_error(e: sqlx::Error) -> DbError {
-    DbError::from_definer(e, crate::refusal_codes::Family::Vis)
+    deadlock_as_retry(DbError::from_definer(e, crate::refusal_codes::Family::Vis))
+}
+
+/// A visibility act PostgreSQL aborted to break a deadlock (`40P01`), as the
+/// state refusal it is for the caller: another change held the claims, nothing
+/// of this one was kept, and the same call may be made again. Any other error
+/// is returned as it came.
+#[must_use]
+pub fn deadlock_as_retry(e: DbError) -> DbError {
+    let deadlock = e
+        .unclassified_database_error()
+        .and_then(|d| d.code().map(|c| c == "40P01"))
+        .unwrap_or(false);
+    if deadlock {
+        deadlock_refusal()
+    } else {
+        e
+    }
+}
+
+/// The refusal of [`deadlock_as_retry`].
+#[must_use]
+pub fn deadlock_refusal() -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::State,
+        message: "another change to the same claims was running at the same time, so the \
+                  database stopped this one; nothing was changed: retry the call"
+            .to_string(),
+    }
 }
 
 /// Whether a widening act's refusal is about the claim's STATE (a conflict the
@@ -1275,6 +1303,13 @@ mod tests {
             ("42501", "VIS05: x", "Refused(Authority): VIS05: x"),
             ("55000", "VIS06: x", "Refused(State): VIS06: x"),
             ("P0001", "VIS07: x", "QueryFailed"),
+            (
+                "40P01",
+                "deadlock detected",
+                "Refused(State): another change to the same claims was running at the same time, \
+                 so the database stopped this one; nothing was changed: retry the call",
+            ),
+            ("40001", "could not serialize access", "QueryFailed"),
             ("P0001", "x VIS01: x", "QueryFailed"),
             ("OPL02", "OPL02: x", "OperatorScopeRefused: OPL02: x"),
             ("P0001", "PVS01: x", "QueryFailed"),
