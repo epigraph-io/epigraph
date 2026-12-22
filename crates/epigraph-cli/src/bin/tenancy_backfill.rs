@@ -3292,6 +3292,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // The two maintenance definers meet the table's grants and the audit.
     ("epigraph_register_team_authority_reader", 431),
     ("epigraph_revoke_team_authority_reader", 431),
+    // 459 (backlog e869518f), the deferred check that a prompt snapshot is
+    // committed with the parts its key names. It reads the FORCEd
+    // `agent_prompt_snapshot_parts`; under a non-member owner it sees no part,
+    // so every registration that stores one is refused 55000 at commit: fail
+    // CLOSED (loud).
+    ("epigraph_agent_prompt_snapshot_has_its_parts", 459),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -7073,6 +7079,8 @@ mod definer_register_tests {
         "epigraph_team_authority_readers_guard_update",
         "epigraph_team_authority_readers_refuse_delete",
         "epigraph_team_authority_readers_audit",
+        // 459: the deferred check that a prompt snapshot has its parts.
+        "epigraph_agent_prompt_snapshot_has_its_parts",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

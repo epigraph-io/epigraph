@@ -8,7 +8,8 @@
 //!   names and `in_prompt`, not the host's metadata, and holds the documented
 //!   maximum of parts;
 //! * a recorded snapshot's part set is closed: no late, partial, changed or
-//!   deleted part, for a superuser included;
+//!   deleted part, for a superuser included; and a snapshot without the parts
+//!   its key names does not commit;
 //! * the listing keeps every column of 268, so an API built before 459 reads
 //!   it unchanged;
 //! * the migration keeps every row and id, refuses any count but 14, and
@@ -472,54 +473,116 @@ async fn a_recorded_part_set_is_closed(pool: PgPool) {
     assert_eq!(parts_of(&pool, r.snapshot_id).await, before);
 
     // A snapshot whose key names two parts takes both at once or none.
-    let new_snapshot = |refused: &'static str| {
+    let copy = |refused: &'static [&'static str], names: &'static [&'static str]| {
         let pool = pool.clone();
         async move {
-            sqlx::query_scalar::<_, Uuid>(
-                "INSERT INTO agent_prompt_snapshots \
-                     (agent_id, context_key, model, prompt_hash, in_prompt, blob_refused, \
-                      parts_key) \
-                 SELECT agent_id, $3, model, prompt_hash, in_prompt, $2::text[], parts_key \
-                   FROM agent_prompt_snapshots WHERE id = $1 RETURNING id",
+            let mut tx = pool.begin().await.expect("begin");
+            let to = snapshot_like(&mut tx, r.snapshot_id, refused).await;
+            sqlx::query(
+                "INSERT INTO agent_prompt_snapshot_parts \
+                 SELECT $2, part_name, blob_hash FROM agent_prompt_snapshot_parts \
+                  WHERE snapshot_id = $1 AND part_name = ANY ($3)",
             )
             .bind(r.snapshot_id)
-            .bind(refused)
-            .bind(format!("g{refused}"))
-            .fetch_one(&pool)
+            .bind(to)
+            .bind(names)
+            .execute(&mut *tx)
             .await
-            .expect("a second snapshot row")
+            .map_err(|e| sqlstate(&e).unwrap_or_else(|| e.to_string()))?;
+            tx.commit().await.expect("commit");
+            Ok::<_, String>(parts_of(&pool, to).await)
         }
     };
-    let copy = "INSERT INTO agent_prompt_snapshot_parts \
-                SELECT $2, part_name, blob_hash FROM agent_prompt_snapshot_parts \
-                 WHERE snapshot_id = $1 AND part_name = ANY ($3)";
-    let both = vec!["group_claude_md".to_string(), "learned_md".to_string()];
-    let plain = new_snapshot("{}").await;
-    let run = |to: Uuid, names: Vec<String>| {
-        let pool = pool.clone();
-        async move {
-            sqlx::query(copy)
-                .bind(r.snapshot_id)
-                .bind(to)
-                .bind(names)
-                .execute(&pool)
-                .await
-                .map(|x| x.rows_affected())
-                .map_err(|e| sqlstate(&e).unwrap_or_else(|| e.to_string()))
-        }
-    };
+    const BOTH: &[&str] = &["group_claude_md", "learned_md"];
     assert_eq!(
-        run(plain, both[..1].to_vec()).await,
+        copy(&[], &BOTH[..1]).await,
         Err("55000".to_string()),
         "half the set"
     );
-    let refusing = new_snapshot("{learned_md}").await;
     assert_eq!(
-        run(refusing, both.clone()).await,
+        copy(&["learned_md"], BOTH).await,
         Err("55000".to_string()),
         "a part the snapshot says was refused"
     );
-    assert_eq!(run(plain, both).await, Ok(2), "CONTROL: the whole set");
+    assert_eq!(copy(&[], BOTH).await, Ok(before), "CONTROL: the whole set");
+}
+
+/// A new snapshot row (superuser) in `tx`, in its own context, whose key names
+/// the stored parts of `like` and `refused`. Its parts are the caller's to
+/// write.
+async fn snapshot_like(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    like: Uuid,
+    refused: &[&str],
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO agent_prompt_snapshots \
+             (agent_id, context_key, model, prompt_hash, in_prompt, blob_refused, parts_key) \
+         SELECT s.agent_id, gen_random_uuid()::text, s.model, s.prompt_hash, s.in_prompt, \
+                $2::text[], \
+                (SELECT public.epigraph_prompt_parts_key(array_agg(p.part_name), \
+                                 array_agg(p.blob_hash), $2::text[], s.in_prompt) \
+                   FROM agent_prompt_snapshot_parts p WHERE p.snapshot_id = s.id) \
+           FROM agent_prompt_snapshots s WHERE s.id = $1 RETURNING id",
+    )
+    .bind(like)
+    .bind(refused)
+    .fetch_one(&mut **tx)
+    .await
+    .expect("a snapshot row")
+}
+
+/// A HOLLOW snapshot, whose key names parts it does not have, is refused 55000
+/// at commit, for a superuser and for the maintenance role alike (each may
+/// insert the row). Otherwise a later registration of that state would find it
+/// and never store its parts. POSITIVE CONTROLS: a snapshot that names no
+/// part commits without one, and after a refused hollow row the registration
+/// of its state writes a whole snapshot.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_snapshot_without_the_parts_its_key_names_does_not_commit(pool: PgPool) {
+    let key = random32();
+    let empty = json!({"parts": {}, "host_meta": {}, "in_prompt": {}});
+    let r = register_raw(&pool, key, None, "g", empty)
+        .await
+        .expect("CONTROL: a snapshot of no parts commits");
+    let whole = json!({"parts": {"a": blob("x")}, "host_meta": {}, "in_prompt": {}});
+    let hollow = "INSERT INTO agent_prompt_snapshots \
+                      (agent_id, context_key, model, prompt_hash, in_prompt, parts_key) \
+                  VALUES ($1, 'h', 'model-x', $2, '{}', \
+                          public.epigraph_prompt_parts_key('{a}', ARRAY[decode($3, 'hex')], \
+                                                           '{}', '{}'))";
+    for role in ["postgres", "epigraph_maintenance"] {
+        let insert = |mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>| async move {
+            let r = async {
+                let mut tx = conn.begin().await.expect("begin");
+                sqlx::query(hollow)
+                    .bind(r.agent_id)
+                    .bind(hash_hex(&key))
+                    .bind(hash_hex(b"x"))
+                    .execute(&mut *tx)
+                    .await
+                    .expect("the row itself is accepted until the commit");
+                tx.commit().await
+            }
+            .await;
+            (conn, r)
+        };
+        let got = if role == "postgres" {
+            insert(pool.acquire().await.expect("a connection")).await.1
+        } else {
+            fixture::as_role(&pool, role, insert).await
+        };
+        let err = got.expect_err("a hollow snapshot was committed");
+        assert_eq!(sqlstate(&err).as_deref(), Some("55000"), "{role}: {err}");
+    }
+    let made = register_raw(&pool, key, None, "h", whole)
+        .await
+        .expect("the state registers");
+    assert!(made.snapshot_created);
+    assert_eq!(
+        parts_of(&pool, made.snapshot_id).await,
+        BTreeMap::from([("a".to_string(), hash_hex(b"x"))])
+    );
 }
 
 /// What an API built before 459 selects from the listing, by name, for the

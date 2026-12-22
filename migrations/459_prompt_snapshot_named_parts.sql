@@ -29,7 +29,9 @@
 --         parts_key). A digest, not the lists: 64 names of 63 characters
 --         do not fit a btree row. A trigger on the child checks, at the end
 --         of every insert statement, that the snapshot's stored parts hash to
---         its parts_key, so a part cannot be added to a recorded snapshot.
+--         its parts_key, so a part cannot be added to a recorded snapshot; a
+--         deferred trigger on the snapshot checks the same at commit, so a
+--         snapshot cannot be recorded without its parts.
 --     Every row keeps its id, so `agent_succession.snapshot_id` and
 --     `paper_ingest_records` are untouched.
 -- (c) `epigraph_register_agent_identity` re-stated (signature, result shape,
@@ -319,6 +321,35 @@ CREATE TRIGGER agent_prompt_snapshot_parts_whole
     AFTER INSERT ON public.agent_prompt_snapshot_parts
     REFERENCING NEW TABLE AS new_parts
     FOR EACH STATEMENT EXECUTE FUNCTION public.epigraph_agent_prompt_parts_whole();
+
+-- The other direction: a snapshot whose parts were never written would keep
+-- its state's key, and every later registration of that state would find it.
+-- Deferred: the snapshot row is written before its parts. A definer: a
+-- deferred trigger runs as the session's role at COMMIT, which may see no part.
+CREATE FUNCTION public.epigraph_agent_prompt_snapshot_has_its_parts()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF NEW.parts_key IS DISTINCT FROM (
+           SELECT public.epigraph_prompt_parts_key(
+                      COALESCE(array_agg(p.part_name), '{}'::text[]),
+                      COALESCE(array_agg(p.blob_hash), '{}'::bytea[]),
+                      NEW.blob_refused, NEW.in_prompt)
+             FROM public.agent_prompt_snapshot_parts p
+            WHERE p.snapshot_id = NEW.id)
+    THEN
+        RAISE EXCEPTION 'agent_prompt_snapshots: snapshot % is committed without the parts its '
+                        'parts_key names (migration 459)', NEW.id
+            USING ERRCODE = '55000';
+    END IF;
+    RETURN NULL;
+END $$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_agent_prompt_snapshot_has_its_parts() FROM PUBLIC;
+CREATE CONSTRAINT TRIGGER agent_prompt_snapshots_has_its_parts
+    AFTER INSERT ON public.agent_prompt_snapshots
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION public.epigraph_agent_prompt_snapshot_has_its_parts();
 
 ALTER TABLE public.agent_prompt_snapshot_parts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.agent_prompt_snapshot_parts FORCE ROW LEVEL SECURITY;
@@ -2300,6 +2331,8 @@ DO $$ BEGIN
                 'TO epigraph_maintenance';
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_prompt_parts_key(text[], bytea[], '
                 'text[], jsonb) TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_agent_prompt_snapshot_has_its_parts() '
+                'OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_agent_prompt_history(uuid) '
                 'OWNER TO epigraph_maintenance';
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_agent_prompt_history(uuid) '

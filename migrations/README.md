@@ -7404,7 +7404,8 @@ the commit that closes it. No block is open.
   `docs/architecture/prompt-snapshot-parts.md`). A prompt snapshot names its parts instead of having
   four file columns. New `agent_prompt_snapshot_parts (snapshot_id, part_name, blob_hash)`
   (append-only, FORCE RLS, no request-role policy; a statement trigger refuses a part set that does
-  not hash to its snapshot's `parts_key`, so a recorded set is closed). On `agent_prompt_snapshots`
+  not hash to its snapshot's `parts_key`, so a recorded set is closed; a deferred one on the snapshot
+  refuses a snapshot committed without its parts). On `agent_prompt_snapshots`
   the four file columns go, `group_folder` becomes `context_key`, `runner_version` and `host_sha`
   become `host_meta jsonb`, and `..._one_per_state` is computed over `parts_key`
   (`epigraph_prompt_parts_key`). Every row keeps its id. `epigraph_register_agent_identity` takes

@@ -21,11 +21,12 @@ host could not attest its prompt, and a fifth file needed a kernel migration.
 `parts_key` is a SHA-256 over one line per part in name order, `name:blob_hash`
 or `name:refused`, and then `in_prompt` (`epigraph_prompt_parts_key`). It lets a
 plain unique constraint cover a set of child rows, and it keeps the index row
-small whatever the number and length of the names. Two rules keep it true: the
-registration computes it, and a trigger on the child table checks at the end of
+small whatever the number and length of the names. The registration computes
+it, and two triggers keep it true. One on the child table checks at the end of
 every insert statement that the snapshot's stored parts hash to its
-`parts_key`. So a part cannot be added to a recorded snapshot, and a set cannot
-be written in halves.
+`parts_key`, so a part cannot be added to a recorded snapshot and a set cannot
+be written in halves. One on the snapshot checks the same at commit, so a
+snapshot cannot be recorded without its parts.
 
 `host_meta` is not part of the key: a new host build with an unchanged prompt
 is the same snapshot, as before, and the row keeps the first start's metadata.

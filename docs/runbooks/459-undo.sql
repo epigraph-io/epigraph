@@ -96,6 +96,7 @@ BEGIN
             USING ERRCODE = '55000';
     END IF;
 
+    DROP TRIGGER agent_prompt_snapshots_has_its_parts ON public.agent_prompt_snapshots;
     ALTER TABLE public.agent_prompt_snapshots
         DROP CONSTRAINT agent_prompt_snapshots_one_per_state,
         DROP CONSTRAINT agent_prompt_snapshots_refused_names,
@@ -153,6 +154,7 @@ BEGIN
     DROP TABLE public.agent_prompt_snapshot_parts;
 END $$;
 DROP FUNCTION IF EXISTS public.epigraph_agent_prompt_parts_whole();
+DROP FUNCTION IF EXISTS public.epigraph_agent_prompt_snapshot_has_its_parts();
 
 CREATE OR REPLACE FUNCTION public.epigraph_agent_prompt_snapshots_guard()
 RETURNS trigger
