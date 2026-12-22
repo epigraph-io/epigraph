@@ -37,7 +37,10 @@
 --
 -- ORDER: newest first. Run this BEFORE `398-undo.sql`, which restores 267's
 -- body of the deferral definer, and BEFORE `389-undo.sql`, which restores
--- 185's body of the trigger function.
+-- 185's body of the trigger function. Run it AFTER `440-undo.sql`: migration
+-- 440's reader and trigger body read the table this script drops, so the
+-- precondition below refuses (55000, nothing changed) unless the trigger body
+-- is 439's (md5 fd2cf2d66fc80c82bad7c9e881c67c65) or already 389's (a re-run).
 --
 -- WHAT IT LEAVES: 439's `_sqlx_migrations` row, and every successor written
 -- while 439 was in force. Re-introducing the rule is a NEW migration, never a
@@ -45,6 +48,24 @@
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+
+-- Precondition: the trigger body is 439's, or already 389's (a re-run). Any
+-- other body means a LATER migration re-stated it, and restoring 389's would
+-- silently drop that migration's delta: undo it first.
+DO $$
+DECLARE
+    v_found text;
+BEGIN
+    SELECT md5(p.prosrc) INTO v_found FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('public.epigraph_claims_require_operator_binding()');
+    IF v_found IS NULL OR v_found NOT IN ('fd2cf2d66fc80c82bad7c9e881c67c65',   -- 439's
+                                          '9c575e0cd939487c9d866b234c962868') THEN -- 389's
+        RAISE EXCEPTION '439-undo: public.epigraph_claims_require_operator_binding() has md5 %, '
+                        'neither 439''s body nor 389''s. A later migration re-stated it; undo '
+                        'that one first (nothing was changed)', COALESCE(v_found, '(absent)')
+            USING ERRCODE = '55000';
+    END IF;
+END $$;
 
 -- Migration 389's body, verbatim.
 CREATE OR REPLACE FUNCTION public.epigraph_claims_require_operator_binding()
