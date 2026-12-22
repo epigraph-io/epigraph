@@ -2093,6 +2093,11 @@ pub async fn deprecate_workflow(
         // claim-version supersedes chains.
         const DESCENDANT_REL: &[&str] = &["variant_of", "supersedes"];
 
+        // The clock `EDGE_IN_FORCE` reads, for the withdrawn links below.
+        let now = EdgeRepository::db_now(&mut *tx)
+            .await
+            .map_err(internal_error)?;
+
         let mut visited: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
         visited.insert(workflow_id);
         let mut queue = vec![workflow_id];
@@ -2132,6 +2137,12 @@ pub async fn deprecate_workflow(
 
             for edge in edges {
                 if !DESCENDANT_REL.contains(&edge.relationship.as_str()) {
+                    continue;
+                }
+                // A withdrawn link makes nothing a descendant, as in REST's
+                // `WorkflowRepository::find_descendants`: the claim behind it
+                // is neither retired nor able to refuse the cascade.
+                if edge.retired_at(now) {
                     continue;
                 }
                 let child_id = edge.source_id;

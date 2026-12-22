@@ -604,7 +604,8 @@ is written, and one descendant the caller can read but does not administer
 refuses the whole call. A flat refusal is coded `not_claim_admin` and its
 `claim_id` is the descendant that blocks (the group that owns it, or the live
 `workflows` row sharing its id, has to agree first). A flat descendant the
-caller cannot read is neither retired nor named.
+caller cannot read is neither retired nor named. A claim whose lineage edge was
+withdrawn (`valid_to` past) is no descendant, on either transport.
 
 **Over stdio.** Over stdio (no token) this server's own agent is checked against the target workflow: it must read
 the workflow on its own stamp (a workflow it cannot read is refused without

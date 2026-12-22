@@ -1445,7 +1445,10 @@ impl WorkflowRepository {
     }
 
     /// Find all descendants of a workflow via `variant_of` or `supersedes` edges
-    /// (for cascade deprecation).
+    /// (for cascade deprecation). Only edges in force are walked
+    /// ([`super::edge::EDGE_IN_FORCE`], spelled out per term here): a withdrawn
+    /// link makes nothing a descendant, so it neither retires the claim behind
+    /// it nor lets that claim refuse the cascade.
     pub async fn find_descendants<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
@@ -1456,11 +1459,13 @@ impl WorkflowRepository {
             "WITH RECURSIVE descendants AS ( \
                  SELECT source_id AS id FROM edges \
                  WHERE target_id = $1 AND relationship IN ('variant_of', 'supersedes') \
+                   AND (valid_to IS NULL OR valid_to > now()) \
                    /* {EDGE_VISIBILITY:edges} */ \
                  UNION ALL \
                  SELECT e.source_id FROM edges e \
                  JOIN descendants d ON e.target_id = d.id \
                  WHERE e.relationship IN ('variant_of', 'supersedes') \
+                   AND (e.valid_to IS NULL OR e.valid_to > now()) \
                    /* {EDGE_VISIBILITY:e} */ \
              ) \
              SELECT id FROM descendants",

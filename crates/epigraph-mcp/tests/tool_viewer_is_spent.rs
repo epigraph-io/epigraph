@@ -2317,11 +2317,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; stamped: `WorkflowRepository::exists`; authority:
     // `refuse_a_live_row_left_behind` (refuses unless the row now reads deprecated).
     // `deprecate_hierarchical_workflow` now takes the viewer (its own entry).
+    // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the clock the flat
+    // cascade judges a withdrawn lineage link on; it reads no table).
     (
         "workflows.rs",
         "deprecate_workflow",
         &[
             "ClaimRepository::deprecate_claim_if_current",
+            "EdgeRepository::db_now",
             "WorkflowRepository::exists",
             "WorkflowRepository::retire_if_live",
             "claim_helper::begin_author_stamped_tx",

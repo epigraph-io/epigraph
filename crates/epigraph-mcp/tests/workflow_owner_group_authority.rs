@@ -1207,6 +1207,68 @@ async fn a_flat_cascade_is_all_or_nothing_superuser(pool: PgPool) {
     flat_cascade_is_all_or_nothing(pool, Harness::Superuser).await;
 }
 
+/// A WITHDRAWN lineage link (`valid_to` past) makes nothing a descendant: the
+/// other group's claim behind it neither refuses the cascade nor is retired,
+/// directly under the root or deeper. A link that closes in the FUTURE is
+/// still in force and still blocks.
+async fn a_withdrawn_link_is_not_walked(pool: PgPool, harness: Harness) {
+    let server = server_on(&pool, harness).await;
+    let t = team(&pool, "wog-wdl").await;
+    let av = t.adm.viewer(&pool).await;
+    let other = member(&pool, "wog-wdl-other").await;
+    let second = fixture::verb_team_group(&pool, "Synthetic second team", other.agent).await;
+    let wf: &[&str] = &["workflow"];
+    let root = flat_claim(&pool, t.w.agent, t.team, wf, None).await;
+    let near = flat_claim(&pool, t.w.agent, t.team, wf, None).await;
+    let beside = flat_claim(&pool, other.agent, second, wf, None).await;
+    let below = flat_claim(&pool, other.agent, second, wf, None).await;
+    descends(&pool, near, root, "variant_of").await;
+    descends(&pool, beside, root, "variant_of").await;
+    descends(&pool, below, near, "supersedes").await;
+    let close = |source: Uuid, hours: i32| {
+        sqlx::query(
+            "UPDATE edges SET valid_to = now() + make_interval(hours => $2) \
+              WHERE source_id = $1 AND relationship IN ('variant_of', 'supersedes')",
+        )
+        .bind(source)
+        .bind(hours)
+        .execute(&pool)
+    };
+    assert_eq!(close(beside, 1).await.expect("close").rows_affected(), 1);
+    assert_eq!(close(below, -1).await.expect("close").rows_affected(), 1);
+
+    let err = tools::workflows::deprecate_workflow(&server, &av, cascade(root), Some(&t.adm.auth))
+        .await
+        .expect_err("a link that closes in the future is in force");
+    assert_eq!(
+        err.data.as_ref().map(|d| &d["claim_id"]),
+        Some(&json!(beside.to_string())),
+        "{harness:?}: {err:?}"
+    );
+    assert!(is_current(&pool, root).await && is_current(&pool, near).await);
+
+    assert_eq!(close(beside, -1).await.expect("close").rows_affected(), 1);
+    admitted(
+        tools::workflows::deprecate_workflow(&server, &av, cascade(root), Some(&t.adm.auth)).await,
+        "withdrawn links block nothing",
+    );
+    assert!(!is_current(&pool, root).await && !is_current(&pool, near).await);
+    assert!(
+        is_current(&pool, beside).await && is_current(&pool, below).await,
+        "{harness:?}: claims behind withdrawn links are untouched"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_flat_cascade_skips_withdrawn_links_app_role(pool: PgPool) {
+    a_withdrawn_link_is_not_walked(pool, Harness::AppRole).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_flat_cascade_skips_withdrawn_links_superuser(pool: PgPool) {
+    a_withdrawn_link_is_not_walked(pool, Harness::Superuser).await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // (e) executes adoption follows the step's owner group
 // ─────────────────────────────────────────────────────────────────────────────

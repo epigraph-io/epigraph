@@ -15,6 +15,8 @@
 //! * a cascade is all-or-nothing: a descendant in a group the caller only
 //!   writes refuses the whole request, the root it does administer included;
 //!   promoted to admin of that group, the same caller deprecates both;
+//! * a withdrawn lineage edge makes nothing a descendant: the other group's
+//!   claim behind it neither refuses the cascade nor is retired;
 //! * the hierarchical `workflows` row sharing the id is retired only by an
 //!   admin of ITS owner group: an admin of the claim's group who only writes
 //!   the row's group is refused, nothing written;
@@ -313,6 +315,58 @@ async fn flat_deprecate_needs_an_owner_group_admin(pool: PgPool, harness: Harnes
         "{harness:?}: claim deprecated"
     );
     assert!(retired(&pool, split).await, "{harness:?}: row retired");
+}
+
+/// Withdrawn links, directly under the root and one level deeper, are not
+/// walked; a link that closes in the future is in force and still blocks.
+async fn a_withdrawn_link_is_not_walked(pool: PgPool, harness: Harness) {
+    let router = router(&pool, harness).await;
+    let (adm, personal) = fixture::seed_human_operator(&pool, "wfoga-wdl-admin").await;
+    let (other, others) = fixture::seed_human_operator(&pool, "wfoga-wdl-other").await;
+    let root = claim(&pool, adm, personal, &["workflow"]).await;
+    let near = claim(&pool, adm, personal, &["workflow"]).await;
+    let beside = claim(&pool, other, others, &["workflow"]).await;
+    let below = claim(&pool, other, others, &["workflow"]).await;
+    supersedes(&pool, near, root).await;
+    supersedes(&pool, beside, root).await;
+    supersedes(&pool, below, near).await;
+    let close = |source: Uuid, hours: i32| {
+        sqlx::query(
+            "UPDATE edges SET valid_to = now() + make_interval(hours => $2) \
+              WHERE source_id = $1 AND relationship = 'supersedes'",
+        )
+        .bind(source)
+        .bind(hours)
+        .execute(&pool)
+    };
+    // Each link in turn is the one still in force, so each blocks alone.
+    for (open, withdrawn) in [(beside, below), (below, beside)] {
+        assert_eq!(close(open, 1).await.expect("close").rows_affected(), 1);
+        assert_eq!(
+            close(withdrawn, -1).await.expect("close").rows_affected(),
+            1
+        );
+        let (status, body) = deprecate(&router, root, adm, true).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{harness:?}: {body}");
+        assert!(body.contains(&open.to_string()), "{harness:?}: {body}");
+        assert!(state_of(&pool, root).await.0, "{harness:?}: untouched");
+    }
+    assert_eq!(close(below, -1).await.expect("close").rows_affected(), 1);
+    let (status, body) = deprecate(&router, root, adm, true).await;
+    assert_eq!(status, StatusCode::OK, "{harness:?}: {body}");
+    for (id, current) in [(root, false), (near, false), (beside, true), (below, true)] {
+        assert_eq!(state_of(&pool, id).await.0, current, "{harness:?}: {id}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cascade_skips_withdrawn_links_app_role(pool: PgPool) {
+    a_withdrawn_link_is_not_walked(pool, Harness::AppRole).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cascade_skips_withdrawn_links_superuser(pool: PgPool) {
+    a_withdrawn_link_is_not_walked(pool, Harness::Superuser).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
