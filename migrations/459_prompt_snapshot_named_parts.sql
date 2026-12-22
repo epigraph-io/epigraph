@@ -261,9 +261,13 @@ ALTER TABLE public.agent_prompt_snapshots
     DROP COLUMN runner_version,
     DROP COLUMN host_sha,
     ADD CONSTRAINT agent_prompt_snapshots_refused_names CHECK (
-        array_position(blob_refused, NULL) IS NULL
+        COALESCE(array_ndims(blob_refused), 1) = 1
+        AND array_position(blob_refused, NULL) IS NULL
         AND array_to_string(blob_refused, ',')
-            ~ '^([a-z][a-z0-9_]{0,62}(,[a-z][a-z0-9_]{0,62})*)?$'),
+            ~ '^([a-z][a-z0-9_]{0,62}(,[a-z][a-z0-9_]{0,62})*)?$'
+        -- One name per element: not {''}, not {'a,b'}.
+        AND cardinality(string_to_array(array_to_string(blob_refused, ','), ','))
+            = cardinality(blob_refused)),
     ADD CONSTRAINT agent_prompt_snapshots_host_meta CHECK (
         jsonb_typeof(host_meta) = 'object' AND length(host_meta::text) <= 4096),
     ADD CONSTRAINT agent_prompt_snapshots_parts_key CHECK (octet_length(parts_key) = 32),

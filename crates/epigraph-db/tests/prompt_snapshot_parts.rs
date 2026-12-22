@@ -526,11 +526,13 @@ async fn a_recorded_part_set_is_closed(pool: PgPool) {
     assert_eq!(parts_of(&pool, r.snapshot_id).await, before);
 
     // A snapshot whose key names two parts takes both at once or none.
-    let copy = |refused: &'static [&'static str], names: &'static [&'static str]| {
+    let copy = |refused: &'static str, names: &'static [&'static str]| {
         let pool = pool.clone();
         async move {
             let mut tx = pool.begin().await.expect("begin");
-            let to = snapshot_like(&mut tx, r.snapshot_id, refused).await;
+            let to = snapshot_like(&mut tx, r.snapshot_id, refused)
+                .await
+                .expect("a snapshot row");
             sqlx::query(
                 "INSERT INTO agent_prompt_snapshot_parts \
                  SELECT $2, part_name, blob_hash FROM agent_prompt_snapshot_parts \
@@ -548,16 +550,16 @@ async fn a_recorded_part_set_is_closed(pool: PgPool) {
     };
     const BOTH: &[&str] = &["group_claude_md", "learned_md"];
     assert_eq!(
-        copy(&[], &BOTH[..1]).await,
+        copy("{}", &BOTH[..1]).await,
         Err("55000".to_string()),
         "half the set"
     );
     assert_eq!(
-        copy(&["learned_md"], BOTH).await,
+        copy("{learned_md}", BOTH).await,
         Err("55000".to_string()),
         "a part the snapshot says was refused"
     );
-    assert_eq!(copy(&[], BOTH).await, Ok(before), "CONTROL: the whole set");
+    assert_eq!(copy("{}", BOTH).await, Ok(before), "CONTROL: the whole set");
 }
 
 /// A new snapshot row (superuser) in `tx`, in its own context, whose key names
@@ -566,15 +568,15 @@ async fn a_recorded_part_set_is_closed(pool: PgPool) {
 async fn snapshot_like(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     like: Uuid,
-    refused: &[&str],
-) -> Uuid {
+    refused: &str,
+) -> Result<Uuid, sqlx::Error> {
     sqlx::query_scalar(
         "INSERT INTO agent_prompt_snapshots \
              (agent_id, context_key, model, prompt_hash, in_prompt, blob_refused, parts_key) \
          SELECT s.agent_id, gen_random_uuid()::text, s.model, s.prompt_hash, s.in_prompt, \
-                $2::text[], \
+                $2::text::text[], \
                 (SELECT public.epigraph_prompt_parts_key(array_agg(p.part_name), \
-                                 array_agg(p.blob_hash), $2::text[], s.in_prompt) \
+                                 array_agg(p.blob_hash), $2::text::text[], s.in_prompt) \
                    FROM agent_prompt_snapshot_parts p WHERE p.snapshot_id = s.id) \
            FROM agent_prompt_snapshots s WHERE s.id = $1 RETURNING id",
     )
@@ -582,7 +584,31 @@ async fn snapshot_like(
     .bind(refused)
     .fetch_one(&mut **tx)
     .await
-    .expect("a snapshot row")
+}
+
+/// `blob_refused` is a flat list of part names, one per element, for every
+/// writer: a superuser's row with anything else is refused 23514. POSITIVE
+/// CONTROL: a well-formed list is accepted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_list_that_is_not_part_names_is_refused(pool: PgPool) {
+    let r = register_raw(&pool, random32(), None, "g", legacy("rules\n", "lesson\n"))
+        .await
+        .expect("register");
+    for (refused, want) in [
+        ("{}", None),
+        ("{a,b}", None),
+        (r#"{""}"#, Some("23514")),
+        (r#"{"a,b"}"#, Some("23514")),
+        ("{{a},{b}}", Some("23514")),
+        ("{NULL}", Some("23514")),
+        ("{A}", Some("23514")),
+    ] {
+        let mut tx = pool.begin().await.expect("begin");
+        let got = snapshot_like(&mut tx, r.snapshot_id, refused).await;
+        let code = got.as_ref().err().and_then(sqlstate);
+        assert_eq!(code.as_deref(), want, "{refused}: {got:?}");
+        tx.rollback().await.expect("rollback");
+    }
 }
 
 /// A HOLLOW snapshot, whose key names parts it does not have, is refused 55000
