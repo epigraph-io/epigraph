@@ -4,7 +4,7 @@ The script used to mark duplicates with its own SQL: a raw `UPDATE claims SET
 supersedes = ..., is_current = false` plus hand-written re-pointing of mass
 functions, edges, evidence and traces. That wrote no `same_as` identity edge
 carrying `properties.dedup` and no revert record, so its marks could not be
-un-marked and were invisible to `label_dedup_index_view`. It must mark through
+un-marked and were invisible to every reader of that edge. It must mark through
 `POST /api/v1/claims/{dup}/dedup` instead, and read the database only.
 
 These tests drive `main()` against a REAL local HTTP server (the standard
