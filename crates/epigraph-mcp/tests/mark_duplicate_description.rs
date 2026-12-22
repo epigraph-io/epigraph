@@ -9,9 +9,11 @@
 //! one-way.
 //!
 //! Asserted against `EpiGraphMcpFull::static_tools()`, the router-derived
-//! manifest `tools/list` serves. No DB.
+//! manifest `tools/list` serves, and the checked-in hygiene doc. No DB.
 
 use epigraph_mcp::server::EpiGraphMcpFull;
+
+const HYGIENE_DOC: &str = include_str!("../../../docs/conventions/duplicates-and-index-hygiene.md");
 
 fn mark_duplicate_description() -> String {
     EpiGraphMcpFull::static_tools()
@@ -49,6 +51,23 @@ fn mark_duplicate_description_no_longer_says_a_mark_is_one_way() {
              must not call it {phrase:?}: {d}"
         );
     }
+}
+
+/// The hygiene doc may say "one-way" only to deny it (backlog 1f8fda35), and
+/// it does deny it once.
+#[test]
+fn the_hygiene_doc_says_one_way_only_to_deny_it() {
+    let lower = HYGIENE_DOC.to_ascii_lowercase();
+    let total = lower.matches("one-way").count() + lower.matches("one way").count();
+    let denied = lower.matches("not one-way").count();
+    assert_eq!(
+        total, denied,
+        "duplicates-and-index-hygiene.md calls a mark one-way without denying it"
+    );
+    assert!(
+        denied > 0,
+        "the hygiene doc no longer says a mark is undoable"
+    );
 }
 
 /// Regression pin: the description sends an agent to `unmark_duplicate`, so

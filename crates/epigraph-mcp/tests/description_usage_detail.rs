@@ -28,11 +28,6 @@ const USAGE_DETAIL: &[(&str, &str, &str)] = &[
         "when the response's plan_index is null",
     ),
     (
-        "apply_label_dedup",
-        "the loser becomes non-current, keeps its labels and evidence",
-        "what a cluster mark does to each loser",
-    ),
-    (
         "backfill_embeddings",
         "Errors if the server has no OPENAI_API_KEY and dry_run is false",
         "the no-embedder refusal and how dry_run avoids it",
@@ -186,11 +181,6 @@ const USAGE_DETAIL: &[(&str, &str, &str)] = &[
         "delete_edge",
         "it needs a live admin of the workflow's owner group (WEX02)",
         "who takes a step out of a private plan through the edge tools",
-    ),
-    (
-        "plan_label_dedup",
-        "label dedup is index bookkeeping, never a merge of knowledge claims",
-        "when not to use this tool",
     ),
     (
         "publicize_claims",
