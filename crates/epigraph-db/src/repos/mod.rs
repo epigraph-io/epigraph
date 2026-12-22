@@ -74,7 +74,6 @@ pub mod external_identity;
 pub mod factor;
 pub mod foreign_attach;
 pub mod frame;
-pub mod gap;
 pub mod graph_view;
 pub mod group;
 pub mod group_key_epoch;
@@ -110,12 +109,9 @@ pub mod seed_posture;
 pub mod semantic_link;
 pub mod sheaf;
 pub mod sources;
-pub mod span;
-pub mod structural;
 pub mod submit_idempotency;
 pub mod supersede_delta;
 pub mod system_agent;
-pub mod task;
 pub mod trace;
 pub mod triple;
 pub(crate) mod vector_scan;
@@ -280,7 +276,6 @@ pub use external_identity::{
 };
 pub use factor::FactorRepository;
 pub use frame::FrameRepository;
-pub use gap::{GapAnalysisResult, GapRecord, GapRepository};
 pub use graph_view::{
     AtomicNodeRow, CompoundGroupRow, CompoundNeighborRow, CompoundNodeRow, GqlColumn, GqlCondition,
     GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphNodeRow, GraphViewRepository,
@@ -327,7 +322,6 @@ pub use sources::{
     SourcePage, SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX,
     SOURCE_AUTHORS_MAX,
 };
-pub use structural::{BeliefIntervalRow, StructuralRepository};
 pub use submit_idempotency::SubmitIdempotencyRepository;
 pub use trace::{ReasoningTraceRepository, TraceProvenanceStep};
 pub use triple::{IndexCounts, MentionRow, TripleRepository, TripleRow};
@@ -377,10 +371,8 @@ pub use refresh_token::{
 pub use revoked_access_token::RevokedAccessTokenRepository;
 pub use role_assignment::{RoleAssignmentRepository, RoleAssignmentRow};
 pub use security_event::{SecurityEventFilter, SecurityEventRepository, SecurityEventRow};
-pub use span::{SpanRepository, SpanRow};
 pub use supersede_delta::{EdgeKeyedBba, FactorlessEdge, SupersedeDeltaRepository};
 pub use system_agent::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
-pub use task::{TaskRepository, TaskRow};
 pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};
 pub use workflow_portability::{PortabilityFilter, PortabilityMarker, StoredPortability};
 pub use workflow_run::{WorkflowRunRepository, WorkflowRunRow};

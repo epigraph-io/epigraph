@@ -1,4 +1,4 @@
-//! /api/v1/policies/* — labeled-claim view over network access policies.
+//! /api/v1/policy-challenges — challenges against network access policies.
 //!
 //! All policies are stored as ordinary claims with `policy:active` and
 //! `policy:network` labels and `host`/`port`/`protocol`/`decay_exempt`
@@ -7,7 +7,8 @@
 //!
 //! Reference implementation: `epigraph-nano/src/persistence.rs:7332-7530`.
 //!
-//! Read-and-challenge only. The three admin writes that used to live here
+//! `GET /api/v1/policies/network` was deleted (backlog a9ef44ac); policy claims
+//! stay readable by label query. Create and read of a challenge only. The three admin writes that used to live here
 //! (`POST /api/v1/policies/:claim_id/outcome`, `POST /api/v1/policies/decay-sweep`
 //! and `POST /api/v1/policy-challenges/:id/resolve`) ran unaudited inline
 //! claim updates on the raw pool and had no caller; they were deleted
@@ -16,7 +17,7 @@
 
 #[cfg(feature = "db")]
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, State},
     Json,
 };
 use serde::Deserialize;
@@ -27,49 +28,10 @@ use uuid::Uuid;
 use crate::{errors::ApiError, AppState};
 
 #[derive(Debug, Deserialize)]
-pub struct ListPoliciesQuery {
-    #[serde(default = "default_min_truth")]
-    pub min_truth: f64,
-}
-const fn default_min_truth() -> f64 {
-    0.5
-}
-
-#[derive(Debug, Deserialize)]
 pub struct CreateChallengeRequest {
     pub host: String,
     pub port: i64,
     pub protocol: Option<String>,
-}
-
-/// GET /api/v1/policies/network — list active network-access policies.
-#[cfg(feature = "db")]
-pub async fn list_network_policies(
-    State(state): State<AppState>,
-    Query(params): Query<ListPoliciesQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let min_truth = epigraph_core::validate_unit_interval("min_truth", params.min_truth)?;
-    let rows = epigraph_db::PolicyRepository::list_active_network(&state.db_pool, min_truth)
-        .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("Failed to list policies: {e}"),
-        })?;
-
-    let policies: Vec<serde_json::Value> = rows
-        .into_iter()
-        .map(|(id, truth_value, properties)| {
-            serde_json::json!({
-                "claim_id": id,
-                "host": properties.get("host"),
-                "port": properties.get("port"),
-                "protocol": properties.get("protocol"),
-                "truth_value": truth_value,
-                "decay_exempt": properties.get("decay_exempt").and_then(|v| v.as_bool()).unwrap_or(false),
-            })
-        })
-        .collect();
-
-    Ok(Json(serde_json::json!({ "policies": policies })))
 }
 
 /// POST /api/v1/policy-challenges — create a pending challenge claim.
@@ -311,7 +273,6 @@ mod tests {
     /// Build a router exposing the policy routes under test.
     fn policy_router(state: AppState) -> Router {
         Router::new()
-            .route("/api/v1/policies/network", get(list_network_policies))
             .route("/api/v1/policy-challenges", post(create_challenge))
             .route("/api/v1/policy-challenges/:id", get(get_challenge))
             .with_state(state)
@@ -342,38 +303,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Insert a claim labeled `policy:active` + `policy:network` with the
-    /// given network attributes in `properties`.
-    async fn seed_policy(
-        pool: &PgPool,
-        host: &str,
-        port: i64,
-        protocol: &str,
-        truth: f64,
-        decay_exempt: bool,
-    ) -> Uuid {
-        let agent_id = ensure_system_agent(pool).await;
-        let content = format!("policy:network {host}:{port}/{protocol}");
-        let content_hash = epigraph_crypto::ContentHasher::hash(content.as_bytes());
-        sqlx::query_scalar::<_, Uuid>(
-            "INSERT INTO claims (content, content_hash, agent_id, truth_value, labels, properties) \
-             VALUES ($1, $2, $3, $4, ARRAY['policy:active','policy:network'], $5) RETURNING id",
-        )
-        .bind(&content)
-        .bind(content_hash.as_slice())
-        .bind(agent_id)
-        .bind(truth)
-        .bind(serde_json::json!({
-            "host": host,
-            "port": port,
-            "protocol": protocol,
-            "decay_exempt": decay_exempt,
-        }))
-        .fetch_one(pool)
-        .await
-        .unwrap()
-    }
-
     async fn parse_body(response: axum::response::Response) -> serde_json::Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
@@ -397,69 +326,6 @@ mod tests {
     }
 
     // ── Tests ──
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn list_network_policies_returns_active_policies_above_min_truth(pool: PgPool) {
-        seed_policy(&pool, "example.com", 443, "https", 0.92, false).await;
-        seed_policy(&pool, "blocked.com", 443, "https", 0.10, false).await;
-        let state = test_state(pool.clone());
-
-        let router = policy_router(state);
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/policies/network?min_truth=0.5")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: serde_json::Value = parse_body(response).await;
-        let policies = body["policies"].as_array().unwrap();
-        assert_eq!(policies.len(), 1);
-        assert_eq!(policies[0]["host"], "example.com");
-    }
-
-    /// `min_truth` outside `[0.0, 1.0]` is a 400 naming the field, not a
-    /// filter silently clamped to the nearest end (backlog f489f694). `NaN`
-    /// and `inf` parse as `f64` from a query string, so they reach the check.
-    /// Both ends are still accepted.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn list_network_policies_refuses_min_truth_outside_the_unit_interval(pool: PgPool) {
-        let router = policy_router(test_state(pool));
-        for v in ["1.5", "-0.1", "NaN", "inf"] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/api/v1/policies/network?min_truth={v}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "min_truth={v}");
-            let body = parse_body(response).await;
-            assert!(
-                body.to_string().contains("min_truth"),
-                "the 400 names the field: {body}"
-            );
-        }
-        for v in ["0.0", "1.0"] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/api/v1/policies/network?min_truth={v}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "min_truth={v}");
-        }
-    }
 
     // ── create_challenge idempotency ──
 

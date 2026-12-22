@@ -2135,6 +2135,9 @@ only surviving record of what the dropped rows declared —
 and `encryption_key_id` are gone. `docs/runbooks/084-undo.sql` recreates the
 empty shape and says so plainly; it does not bring the rows back.
 
+The structural-features endpoint the next three paragraphs describe has since
+been deleted (backlog a9ef44ac); they stand as the record of what 084 changed.
+
 **What the endpoint census lost.** `GET /api/v1/structural-features/:owner_id`
 broke its node counts down by `ownership.node_type` across six tables. After 084
 only two tables name an owning agent — `claims.agent_id` and
@@ -2158,8 +2161,8 @@ from the request body at write time. This endpoint is now a consumer of it, so a
 caller with `claims:write` can inflate another agent's public counts. That is
 attribution injection into a caller-facing read, **not** a confidentiality leak
 — every statement still `AND`s the viewer predicate — and it is tracked against
-`D-PR16-claim-authorship-is-not-a-credential`, owned by the write-gate PR. See
-`crates/epigraph-db/src/repos/structural.rs`.
+`D-PR16-claim-authorship-is-not-a-credential`, owned by the write-gate PR. The
+statements lived in `repos/structural.rs`, deleted with the endpoint.
 
 **Nothing replaces the deleted write surface, and that is a capability removal,
 not a relocation.** There is still no API and no MCP tool that reclassifies an

@@ -1735,9 +1735,9 @@ pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
 ///
 /// It covers EVERY claim, not only workflow steps: a plain supersede carries
 /// no marker that would tell a step apart, and a record names the version
-/// that existed when it ran whatever that claim is. The production writer of
-/// these shapes today is `close_span` (`PUT /api/v1/spans/:id/close`:
-/// `span -generated->` and `span -uses_evidence->` any claim): after a
+/// that existed when it ran whatever that claim is. For example a stored
+/// `span -generated->` or `span -uses_evidence->` edge (the span routes that
+/// wrote them were deleted, backlog a9ef44ac; stored edges remain): after a
 /// supersession those edges stay on the retired version, so an edge read
 /// of the head no longer lists that span; the head reaches it by
 /// following `supersedes` to the version the span ran against.
@@ -3768,41 +3768,6 @@ impl ClaimRepository {
         Ok(q.fetch_optional(executor).await?)
     }
 
-    /// Corpus-wide embedding-neighbourhood cardinality and mean similarity.
-    ///
-    /// Backs `GET /api/v1/voids/density`, which ran this aggregate inline and
-    /// unfiltered over the whole corpus against a caller-supplied probe vector.
-    /// A bare `COUNT(*)` there is a cardinality oracle in the sense
-    /// [`MassFunctionRepository::count_for_claim`] documents: it reports how
-    /// much of the corpus sits near an arbitrary point in embedding space
-    /// without disclosing any of it. Filtered, the count is the reader's count.
-    ///
-    /// # Errors
-    /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor, viewer, embedding))]
-    pub async fn embedding_density_stats<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        viewer: &crate::visibility::Viewer,
-        embedding: &str,
-        radius: f64,
-    ) -> Result<(i64, Option<f64>), DbError> {
-        let sql = viewer.splice(
-            "SELECT COUNT(*), AVG(1 - (c.embedding <=> $1::vector)) \
-             FROM claims c \
-             WHERE c.embedding IS NOT NULL \
-               AND 1 - (c.embedding <=> $1::vector) >= $2 \
-               /* {VISIBILITY:c} */",
-            3,
-        );
-        let mut q = sqlx::query_as::<_, (i64, Option<f64>)>(&sql)
-            .bind(embedding)
-            .bind(radius);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        Ok(q.fetch_one(executor).await?)
-    }
-
     /// Raw `claims.embedding` vectors for a probe neighbourhood, viewer-filtered.
     ///
     /// Backs the optional clustering branch of `POST /api/v1/experiments/hypothesize`.
@@ -3851,13 +3816,12 @@ impl ClaimRepository {
     ///
     /// Backs MCP `embedding_neighborhood_density` (PR-09). That tool ran this
     /// aggregate inline in `epigraph-mcp/src/tools/embeddings.rs` with no
-    /// `Viewer` parameter at all. It is the same cardinality-oracle shape as
-    /// [`Self::embedding_density_stats`] — which already exists for the HTTP
-    /// twin `GET /api/v1/voids/density` — but not the same query: this one
-    /// gates on cosine *distance* `<= radius` rather than similarity
-    /// `>= min_similarity`, and adds the median. Keeping them separate is
-    /// deliberate: collapsing them would silently change one caller's
-    /// threshold semantics.
+    /// `Viewer` parameter at all. A bare `COUNT(*)` here is a cardinality
+    /// oracle in the sense [`MassFunctionRepository::count_for_claim`]
+    /// documents: it reports how much of the corpus sits near an arbitrary
+    /// point in embedding space without disclosing any of it. Filtered, the
+    /// count is the reader's count. It gates on cosine *distance*
+    /// `<= radius`, not on similarity.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.

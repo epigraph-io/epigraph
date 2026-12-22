@@ -281,10 +281,10 @@
 //! only the initial public release, because the registration line itself never
 //! changed and only the enclosing `public`/`protected` block boundary moved.
 //! `routes/mod.rs` is untouched by PR-08 and the anonymous→401 acceptance
-//! criterion is *tested*
-//! (`crates/epigraph-api/tests/structural_features_authz.rs::anonymous_is_401`)
-//! rather than implemented. The rest of PR-08 — nine statements into
-//! `repos/structural.rs` with spliced predicates, an `epsilon` default of 1.0
+//! criterion was *tested* (by an `anonymous_is_401` arm) rather than
+//! implemented. The route, its test file and `repos/structural.rs`, named below
+//! and in PR-22's entry, have since been deleted (backlog a9ef44ac).
+//! The rest of PR-08 — nine statements into `repos/structural.rs` with spliced predicates, an `epsilon` default of 1.0
 //! that is also the unprivileged ceiling, and a `claims:admin` gate on exact
 //! counts — is a read path and a scope check, neither of which is one of the
 //! four decisions.

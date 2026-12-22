@@ -1110,11 +1110,9 @@ async fn a_raw_pool_writer_attests_its_edge() {
 
 /// The single-edge CRUD and span writers, on the raw pool:
 /// `POST /api/v1/evidence` (claim -> evidence DERIVED_FROM),
-/// `POST /api/v1/reasoning-traces` (claim -> trace HAS_TRACE),
-/// `POST /api/v1/spans` (agent -> span attributed_to) and
-/// `PUT /api/v1/spans/:id/close` (span -> claim generated).
+/// `POST /api/v1/reasoning-traces` (claim -> trace HAS_TRACE).
 #[tokio::test(flavor = "multi_thread")]
-async fn the_evidence_trace_and_span_writers_attest_their_edges() {
+async fn the_evidence_and_trace_writers_attest_their_edges() {
     let (url, pool) = pool().await;
     let (signer, signer_id) = api_signer(&pool).await;
     let (addr, _shutdown) = spawn_signed(&url, signer).await;
@@ -1168,38 +1166,6 @@ async fn the_evidence_trace_and_span_writers_attest_their_edges() {
     .await;
     let e = between(claim, id_of(&tr, "id"), "HAS_TRACE").await;
     assert_attested(&pool, e, signer_id, "reasoning-traces HAS_TRACE").await;
-
-    let span = post(
-        addr,
-        &token,
-        "/api/v1/spans",
-        serde_json::json!({
-            "trace_id": Uuid::new_v4().simple().to_string(),
-            "span_name": "r50-span", "agent_id": agent,
-        }),
-    )
-    .await;
-    let span_id = id_of(&span, "id");
-    let e = between(agent, span_id, "attributed_to").await;
-    assert_attested(&pool, e, signer_id, "spans attributed_to").await;
-
-    let resp = reqwest::Client::new()
-        .put(format!("http://{addr}/api/v1/spans/{span_id}/close"))
-        .bearer_auth(&token)
-        .json(&serde_json::json!({ "generated_ids": [claim], "consumed_ids": [claim] }))
-        .send()
-        .await
-        .unwrap();
-    let status = resp.status();
-    assert!(
-        status.is_success(),
-        "close span: {status}: {}",
-        resp.text().await.unwrap()
-    );
-    let e = between(span_id, claim, "generated").await;
-    assert_attested(&pool, e, signer_id, "spans/close generated").await;
-    let e = between(span_id, claim, "uses_evidence").await;
-    assert_attested(&pool, e, signer_id, "spans/close uses_evidence").await;
 }
 
 /// The experiment loop (`POST /api/v1/experiments/new`, `.../:id/results`,
