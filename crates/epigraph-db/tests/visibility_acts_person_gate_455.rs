@@ -10,6 +10,9 @@
 //!   refuse both acts, and pinned sealed evidence, which stays behind, does
 //!   not; a rejected proposal is refused by both, an unreviewed one by
 //!   publicize only; `narrow_claims` refuses the same sealed rows;
+//! * a seal in flight is waited for and then holds the claim;
+//! * taking back a share of someone else's claim that was built on is refused
+//!   even when no reader would lose it;
 //! * share refuses while a live reader of the home group does not read the
 //!   team, the caller's own operated agents aside;
 //! * a registered person who still carries an operator link shares from the
@@ -313,6 +316,10 @@ async fn a_row_sealed_for_the_team_holds_the_undo_of_the_share(pool: PgPool) {
     assert_eq!(narrow_private(&pool, p.agent, c).await, "narrowed");
 }
 
+const SEAL_EVIDENCE: &str =
+    "INSERT INTO evidence_encryption (evidence_id, group_id, epoch, privacy_tier, \
+         encrypted_content) VALUES ($1, $2, 0, 'fully_private', 'ct')";
+
 async fn seal_evidence(pool: &PgPool, claim: Uuid, owner: Uuid) {
     let ev = fixture::seed_evidence(pool, claim, "document").await;
     exec(
@@ -321,13 +328,116 @@ async fn seal_evidence(pool: &PgPool, claim: Uuid, owner: Uuid) {
         &[ev],
     )
     .await;
-    exec(
-        pool,
-        "INSERT INTO evidence_encryption (evidence_id, group_id, epoch, privacy_tier, \
-             encrypted_content) VALUES ($1, $2, 0, 'fully_private', 'ct')",
-        &[ev, owner],
-    )
-    .await;
+    exec(pool, SEAL_EVIDENCE, &[ev, owner]).await;
+}
+
+/// A seal being written while the act runs is waited for, then seen: both
+/// acts lock the claim's evidence, which the seal's foreign key needs. The
+/// seal commits only once the act waits for it (or has answered without).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_in_flight_is_waited_for_and_then_holds_the_claim(pool: PgPool) {
+    let p = person(&pool, "racing-seal").await;
+    for owner in [p.home, p.team] {
+        let c =
+            fixture::seed_group_claim(&pool, p.agent, owner, &format!("sealed late {owner}")).await;
+        let ev = fixture::seed_evidence(&pool, c, "document").await;
+        exec(
+            &pool,
+            "UPDATE evidence SET raw_content = '' WHERE id = $1",
+            &[ev],
+        )
+        .await;
+        let mut sealing = pool.begin().await.expect("begin");
+        let sealer: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *sealing)
+            .await
+            .expect("pid");
+        sqlx::query(SEAL_EVIDENCE)
+            .bind(ev)
+            .bind(owner)
+            .execute(&mut *sealing)
+            .await
+            .expect("the seal, uncommitted");
+
+        let running = {
+            let (pool, agent, team, home) = (pool.clone(), p.agent, p.team, p.home);
+            tokio::spawn(async move {
+                if owner == home {
+                    share(&pool, agent, c, team).await
+                } else {
+                    publicize(&pool, agent, c).await
+                }
+            })
+        };
+        let waits = async {
+            while !running.is_finished() {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
+                                     WHERE a.datname = current_database() \
+                                       AND $1 = ANY(pg_blocking_pids(a.pid)))",
+                )
+                .bind(sealer)
+                .fetch_one(&pool)
+                .await
+                .expect("who waits for the seal");
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), waits)
+            .await
+            .expect("the act waits for the seal or answers");
+        sealing.commit().await.expect("the seal lands");
+        assert_eq!(
+            running.await.expect("the act"),
+            "refused_sealed_evidence",
+            "owned by {owner}"
+        );
+        assert_eq!(tenancy(&pool, c).await, ("group".into(), owner));
+    }
+}
+
+/// Taking back one's own share of a claim someone else wrote is refused once
+/// an outsider has built on it, even when nobody would lose the claim: no
+/// reader losing it admits only the caller's own claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_built_on_is_not_taken_back_from_its_author_though_no_reader_loses_it(
+    pool: PgPool,
+) {
+    let p = person(&pool, "sharer").await;
+    let (bob, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "outsider").await;
+    member(&pool, p.home, bob, "writer").await;
+    member(&pool, p.team, bob, "writer").await;
+    let narrow = |claim: Uuid| {
+        act(
+            &pool,
+            p.agent,
+            "SELECT outcome || ', ' || readers_losing || ' losing' \
+               FROM public.epigraph_narrow_claims($1, 'private', 'test ' || $2::text)",
+            claim,
+            Uuid::nil(),
+        )
+    };
+    for (what, want) in [
+        ("untouched", "narrowed, 0 losing"),
+        ("challenged", "refused_built_on, 0 losing"),
+    ] {
+        let c = fixture::seed_group_claim(&pool, bob, p.home, what).await;
+        assert_eq!(share(&pool, p.agent, c, p.team).await, "shared", "{what}");
+        if what == "challenged" {
+            exec(
+                &pool,
+                "INSERT INTO challenges (claim_id, challenger_id, challenge_type, explanation) \
+                 VALUES ($1, $2, 'factual_error', 'the outsider disagrees')",
+                &[c, carol],
+            )
+            .await;
+        }
+        assert_eq!(narrow(c).await, want, "{what}");
+    }
 }
 
 /// Evidence an operator pinned stays in the home group, so its seal is not a
