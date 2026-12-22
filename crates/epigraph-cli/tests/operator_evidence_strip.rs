@@ -856,6 +856,35 @@ async fn a_bare_body_is_stripped_only_from_a_signer_the_operator_names(pool: PgP
     )
     .await;
     assert_eq!(verify.code, 4, "{}", verify.show());
+    assert!(
+        verify
+            .stdout
+            .contains(&format!("NOT accounted for: 1 (e.g. {note})\n")),
+        "{}",
+        verify.show()
+    );
+    // Accepting another row accounts for nothing; naming the note does.
+    let accept = dir.join("accepted.tsv");
+    let mut verify = vec!["verify-evidence-strip", "--manifest", s(&manifest)];
+    verify.extend(["--accept-held", s(&accept)]);
+    for (id, code, line) in [
+        (ours, 4, "0 of those row(s); 1 accepted row(s) are not"),
+        (note, 0, "1 of those row(s); 0 accepted row(s) are not"),
+    ] {
+        std::fs::write(&accept, format!("{id}\tthe client's own note\n")).unwrap();
+        let v = run_op(&pool, &verify).await;
+        assert_eq!(v.code, code, "{}", v.show());
+        assert!(v.stdout.contains(line), "{line:?}: {}", v.show());
+    }
+    // A row that does not verify is never accepted away.
+    sqlx::query("UPDATE evidence SET signature = decode(repeat('00', 64), 'hex') WHERE id = $1")
+        .bind(ours)
+        .execute(&pool)
+        .await
+        .unwrap();
+    std::fs::write(&accept, format!("{ours}\tfine\n{note}\tits own note\n")).unwrap();
+    let v = run_op(&pool, &verify).await;
+    assert_eq!(v.code, 3, "{}", v.show());
 }
 
 /// Start an applied run, wait until it is blocked by `holder`'s session, run

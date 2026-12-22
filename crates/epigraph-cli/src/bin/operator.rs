@@ -1628,12 +1628,16 @@ enum Command {
     /// every recorded row's body, content hash and signature under the
     /// recorded signer, then the census. Exits 3 unless every row verifies and
     /// none is left to strip; else 4 while a row the strip leaves alone still
-    /// holds text no licence is shown to permit (listed with sample ids); else
-    /// 0.
+    /// holds text no licence is shown to permit (listed with sample ids) and
+    /// --accept-held does not name it; else 0.
     VerifyEvidenceStrip {
         /// The run's manifest.
         #[arg(long)]
         manifest: PathBuf,
+        /// Held rows accepted as they are: a file of `<evidence id><TAB><reason>`
+        /// lines (`#` comments and blank lines skipped).
+        #[arg(long)]
+        accept_held: Option<PathBuf>,
         /// `statement_timeout` for the read-only census.
         #[arg(long, default_value = "10min")]
         statement_timeout: String,
@@ -5070,10 +5074,24 @@ async fn main_inner() -> anyhow::Result<i32> {
         }
         Command::VerifyEvidenceStrip {
             manifest,
+            accept_held,
             statement_timeout,
         } => {
-            let r = evidence_strip::verify(db.pool(), &manifest, &statement_timeout, &mut stdout)
-                .await?;
+            let accepted = match &accept_held {
+                Some(path) => evidence_strip::parse_accepted(
+                    &std::fs::read_to_string(path)
+                        .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?,
+                )?,
+                None => evidence_strip::Accepted::new(),
+            };
+            let r = evidence_strip::verify(
+                db.pool(),
+                &manifest,
+                &accepted,
+                &statement_timeout,
+                &mut stdout,
+            )
+            .await?;
             Ok(r.exit_code())
         }
         Command::ReverseEvidenceEdges {

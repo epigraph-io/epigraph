@@ -43,7 +43,9 @@
 //!
 //! A row left alone while no licence is shown to permit its text is listed
 //! apart, with sample ids, and `verify-evidence-strip` exits 4 while there is
-//! one: the run is done, the passages are not all gone.
+//! one: the run is done, the passages are not all gone. A row that is to keep
+//! its text (a client's own note) is accepted by naming it with a reason in a
+//! file (`--accept-held`, [`parse_accepted`]); 0 needs every one accounted for.
 //!
 //! A paper with NO recorded licence reads as closed, as the database's guard
 //! reads it, when its key is a DOI. A key that is not one (a minted `urn:`, a
@@ -861,6 +863,8 @@ pub struct Census {
     /// Left alone while holding text no licence is shown to permit: what this
     /// verb does not take and someone still has to settle.
     pub held: BTreeMap<&'static str, Tally>,
+    /// Every row of [`Self::held`].
+    held_ids: BTreeSet<Uuid>,
     /// Of [`Self::to_strip`], rows whose old signature is not a proof of
     /// their signer, by why.
     pub unproven: BTreeMap<&'static str, Tally>,
@@ -953,6 +957,11 @@ impl Census {
         self.held.values().map(|t| t.n).sum()
     }
 
+    fn hold(&mut self, label: &'static str, id: Uuid) {
+        self.held.entry(label).or_default().add(id);
+        self.held_ids.insert(id);
+    }
+
     /// Over every row to strip, in id order: its id, the hash of the body it
     /// holds and the hash of the body it would get.
     #[must_use]
@@ -1022,9 +1031,9 @@ pub async fn census(
             match v {
                 Verdict::Withheld => c.withheld += 1,
                 Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
-                Verdict::Held(label, id) => c.held.entry(label).or_default().add(id),
+                Verdict::Held(label, id) => c.hold(label, id),
                 Verdict::Kept(label, s) => {
-                    c.held.entry(label).or_default().add(s.id);
+                    c.hold(label, s.id);
                     if s.kind == "bare" {
                         let named = s.old_signer.is_some_and(|a| bare_signers.contains(&a));
                         c.add_bare(named, &s);
@@ -1558,19 +1567,50 @@ pub struct VerifyReport {
     pub failed: Vec<Uuid>,
     /// The census's `to_strip` now.
     pub remaining: u64,
-    /// The census's [`Census::still_holding`] now.
-    pub still_holding: u64,
+    /// The rows left alone that still hold text, and are not accepted.
+    pub unaccounted: Tally,
+}
+
+/// The rows an operator accepts as they are, each with the reason.
+pub type Accepted = BTreeMap<Uuid, String>;
+
+/// Parse an `--accept-held` file: `<evidence id><TAB><reason>` lines. Blank
+/// lines and `#` comments are skipped.
+///
+/// # Errors
+/// A line without an evidence id or a reason, or a row named twice.
+pub fn parse_accepted(text: &str) -> anyhow::Result<Accepted> {
+    let mut out = Accepted::new();
+    for (n, line) in text.lines().enumerate() {
+        let n = n + 1;
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let (id, reason) = line.split_once('\t').unwrap_or((line, ""));
+        let id: Uuid = id
+            .trim()
+            .parse()
+            .with_context(|| format!("accepted line {n}: the first field is not a row id"))?;
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!("accepted line {n}: no reason after a tab");
+        }
+        if out.insert(id, reason.to_string()).is_some() {
+            bail!("accepted line {n}: row {id} is named twice");
+        }
+    }
+    Ok(out)
 }
 
 impl VerifyReport {
     /// 3 when the run is not finished or does not verify, 4 when it is but a
     /// row this verb does not take still holds text no licence is shown to
-    /// permit, 0 when neither.
+    /// permit and nobody accepted it, 0 when neither.
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         if !self.failed.is_empty() || self.not_written > 0 || self.remaining > 0 {
             3
-        } else if self.still_holding > 0 {
+        } else if self.unaccounted.n > 0 {
             4
         } else {
             0
@@ -1589,6 +1629,7 @@ impl VerifyReport {
 pub async fn verify(
     pool: &PgPool,
     manifest: &Path,
+    accepted: &Accepted,
     statement_timeout: &str,
     out: &mut impl Write,
 ) -> anyhow::Result<VerifyReport> {
@@ -1676,7 +1717,9 @@ pub async fn verify(
     }
     let now = census(&mut conn, &bare_signers, statement_timeout).await?;
     r.remaining = now.to_strip;
-    r.still_holding = now.still_holding();
+    for id in now.held_ids.iter().filter(|id| !accepted.contains_key(id)) {
+        r.unaccounted.add(*id);
+    }
     writeln!(
         out,
         "{} recorded row(s): {} verify under {agent}; {} never written (rolled back); {} \
@@ -1691,6 +1734,18 @@ pub async fn verify(
     }
     for line in describe(&now) {
         writeln!(out, "{line}")?;
+    }
+    if !accepted.is_empty() {
+        let stale = accepted.keys().filter(|id| !now.held_ids.contains(id));
+        writeln!(
+            out,
+            "accepted as they are: {} of those row(s); {} accepted row(s) are not among them",
+            now.still_holding() - r.unaccounted.n,
+            stale.count()
+        )?;
+    }
+    if r.unaccounted.n > 0 {
+        writeln!(out, "NOT accounted for: {}", r.unaccounted.show())?;
     }
     Ok(r)
 }
@@ -1747,6 +1802,25 @@ mod tests {
             classify(&marker, "10.5555/other", "level_3"),
             Shape::Other(_)
         ));
+    }
+
+    #[test]
+    fn an_accepted_row_needs_an_id_and_a_reason() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let ok = parse_accepted(&format!("# notes\n\n{a}\ta note\n {b} \t its own words \n"));
+        assert_eq!(
+            ok.unwrap(),
+            Accepted::from([(a, "a note".to_string()), (b, "its own words".to_string())])
+        );
+        for bad in [
+            format!("{a}\n"),
+            format!("{a}\t \n"),
+            format!("{a} a note\n"),
+            "x\ta note\n".to_string(),
+            format!("{a}\tone\n{a}\ttwo\n"),
+        ] {
+            assert!(parse_accepted(&bad).is_err(), "{bad:?}");
+        }
     }
 
     /// Under a placeholder DOI the new body names the asserting paper only to
