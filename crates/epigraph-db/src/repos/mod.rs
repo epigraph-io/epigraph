@@ -115,7 +115,6 @@ pub mod structural;
 pub mod submit_idempotency;
 pub mod supersede_delta;
 pub mod system_agent;
-pub mod task;
 pub mod trace;
 pub mod triple;
 pub(crate) mod vector_scan;
@@ -380,7 +379,6 @@ pub use security_event::{SecurityEventFilter, SecurityEventRepository, SecurityE
 pub use span::{SpanRepository, SpanRow};
 pub use supersede_delta::{EdgeKeyedBba, FactorlessEdge, SupersedeDeltaRepository};
 pub use system_agent::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
-pub use task::{TaskRepository, TaskRow};
 pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};
 pub use workflow_portability::{PortabilityFilter, PortabilityMarker, StoredPortability};
 pub use workflow_run::{WorkflowRunRepository, WorkflowRunRow};

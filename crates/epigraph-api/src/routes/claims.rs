@@ -96,7 +96,7 @@ use crate::{errors::ApiError, state::AppState};
 
 // `DEFAULT_PAGE_LIMIT` (20) and `MAX_PAGE_LIMIT` (100) are the pagination
 // convention's defaults (`routes/pagination.rs`), re-exported under the names
-// `crud.rs`, `tasks.rs` and tests import. This file's list endpoints clamp
+// `crud.rs` and tests import. This file's list endpoints clamp
 // with `PageParams::limit(DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT)`.
 use super::pagination::PageParams;
 pub use super::pagination::{DEFAULT_LIMIT as DEFAULT_PAGE_LIMIT, MAX_LIMIT as MAX_PAGE_LIMIT};

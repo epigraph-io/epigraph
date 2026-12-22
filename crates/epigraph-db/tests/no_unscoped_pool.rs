@@ -952,7 +952,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 87 -> 86 (same backlog): `forget_convention` holds no pool alias; the truth
 /// update of a public convention joins its `AppState::write_as` transaction
 /// (`routes/conventions.rs` 2 -> 1).
-const HIGH_WATER: usize = 86;
+/// 86 -> 72 (backlog a9ef44ac): the task routes were deleted; `routes/tasks.rs`
+/// 14 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
+const HIGH_WATER: usize = 72;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1033,7 +1035,7 @@ const HIGH_WATER: usize = 86;
 /// 29 -> 28 when `routes/political.rs` was deleted (backlog bd13e0e0).
 /// 28 -> 26 when `routes/edges.rs` and `routes/versioning.rs` reached zero
 /// (backlog 95c3f4fc).
-const HIGH_WATER_FILES: usize = 26;
+const HIGH_WATER_FILES: usize = 25;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1371,10 +1373,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // (its agent-existence and dedup reads). Read off this test's own failure
     // (`recorded 4, measured 2`).
     ("routes/submit.rs", 2),
-    // 15 -> 14 (backlog 716288f9): the state-and-workflow arm of `list_tasks`
-    // folded into the workflow arm; its own `list_by_workflow` call on
-    // `state.db_pool` went with it. Removed, not converted.
-    ("routes/tasks.rs", 14),
+    // `routes/tasks.rs` was 14 and is GONE, not zeroed: backlog a9ef44ac
+    // deleted the task routes.
     ("routes/timeline.rs", 2),
     // 9 before conversion shard 7, which moved `claim_history` onto
     // `AppState::read_as`. Of the eight that remain, six are `supersede_claim`

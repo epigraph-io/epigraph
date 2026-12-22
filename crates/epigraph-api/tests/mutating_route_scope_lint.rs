@@ -276,10 +276,6 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("spans::close_span", Scope("claims:write")),
     ("spans::create_span", Scope("claims:write")),
     ("submit::submit_packet", Scope("claims:write")),
-    ("tasks::assign_task", Scope("tasks:write")),
-    ("tasks::complete_task", Scope("tasks:write")),
-    ("tasks::create_task", Scope("tasks:write")),
-    ("tasks::fail_task", Scope("tasks:write")),
     // Migration 263: the definer decides which group and which invitation;
     // the scope says the token class may manage groups at all.
     ("team_groups::accept_invitation", Scope("groups:write")),

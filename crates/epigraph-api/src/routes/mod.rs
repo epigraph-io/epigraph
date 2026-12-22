@@ -160,7 +160,6 @@ pub mod stats;
 pub mod structural;
 pub mod submit;
 #[cfg(feature = "db")]
-pub mod tasks;
 /// Person-facing keyless team groups and consented invitations (migration 263).
 #[cfg(feature = "db")]
 pub mod team_groups;
@@ -906,11 +905,6 @@ pub fn create_router_with_extensions(
             "/api/v1/triples/batch",
             post(entities::batch_create_triples),
         )
-        // Task management — write endpoints
-        .route("/api/v1/tasks", post(tasks::create_task))
-        .route("/api/v1/tasks/:id/assign", post(tasks::assign_task))
-        .route("/api/v1/tasks/:id/complete", post(tasks::complete_task))
-        .route("/api/v1/tasks/:id/fail", post(tasks::fail_task))
         // Security audit log — requires audit:read scope
         .route("/api/v1/audit/security", get(audit::query_security_events))
         // D4 admin privatization (FINAL-PLAN §6.5.7). PROTECTED, never public:
@@ -1386,9 +1380,6 @@ pub fn create_router_with_extensions(
             "/api/v1/agents/:id/epistemic-profile",
             get(agents::epistemic_profile),
         )
-        // Task management — read endpoints
-        .route("/api/v1/tasks", get(tasks::list_tasks))
-        .route("/api/v1/tasks/:id", get(tasks::get_task))
         // MCP tool discovery. Moved behind auth: the same catalog is
         // available to an authenticated caller over MCP `list_tools`, so an
         // anonymous copy only gave a scanner a free capability map.
