@@ -1228,3 +1228,116 @@ pub async fn papers_default_to_an_open_licence(pool: &PgPool) {
         .await
         .expect("an open default licence for this test's papers");
 }
+
+/// Give an existing claim to a fresh agent's group and return that agent's
+/// viewer: a caller that may EDIT the claim. For a test whose seed left the
+/// claim world-owned, which no session writes.
+pub async fn adopt_claim(pool: &PgPool, claim: Uuid) -> Viewer {
+    let (agent, group) = seed_agent_with_group(pool, "claim-owner").await;
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("own the claim");
+    Viewer::resolve(pool, agent).await.expect("owner viewer")
+}
+
+/// A role-attached agent in its role's holder gap, on an armed database
+/// (migration 166): what a write test needs to ask whether the role-holder
+/// rule (`ROL01`) reaches a path. See [`role_gap`].
+pub struct RoleGap {
+    /// The human the agent is linked to.
+    pub human: Uuid,
+    /// The human's group, which the agent writes through its link.
+    pub group: Uuid,
+    /// The attached agent. Nobody holds its role until [`RoleGap::close`].
+    pub agent: Uuid,
+    role: String,
+}
+
+impl RoleGap {
+    /// The positive control: the agent's human now holds the role.
+    pub async fn close(&self, pool: &PgPool) {
+        grant_role_now(pool, &self.role, self.human).await;
+    }
+}
+
+/// Seed a [`RoleGap`]: a human operator, an agent linked to it and attached to
+/// a fresh platform role nobody holds, and the operator binding armed. Seed
+/// every claim the test needs AFTER this call or on the superuser pool; the
+/// checks bind application sessions only.
+pub async fn role_gap(pool: &PgPool, label: &str) -> RoleGap {
+    let role = format!("role:{label}");
+    let node = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, agent_type, role, labels) \
+         VALUES ($1, uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()), $2, 'role', \
+                 'custom', ARRAY['role'])",
+    )
+    .bind(node)
+    .bind(&role)
+    .execute(pool)
+    .await
+    .expect("role node");
+    sqlx::query(
+        "INSERT INTO platform_roles (key, elevates, reads_audit, role_node_id, description) \
+         VALUES ($1, false, false, $2, 'test role')",
+    )
+    .bind(&role)
+    .bind(node)
+    .execute(pool)
+    .await
+    .expect("platform role");
+    let (human, group) = seed_human_operator(pool, &format!("{label}-human")).await;
+    let (agent, _) = seed_agent_with_group(pool, &format!("{label}-agent")).await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, agent, human)
+            .await
+            .expect("live operator link");
+    }
+    let key = role.clone();
+    as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        let _: Uuid = sqlx::query_scalar(
+            "SELECT public.epigraph_attach_agent_to_role($1, $2, now() - interval '5 seconds', \
+                                                         NULL, 'test attach')",
+        )
+        .bind(&key)
+        .bind(agent)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("the maintenance role attaches");
+        (conn, ())
+    })
+    .await;
+    sqlx::query("INSERT INTO operator_binding_arming DEFAULT VALUES")
+        .execute(pool)
+        .await
+        .expect("arm (the harness stands in for the maintenance role)");
+    RoleGap {
+        human,
+        group,
+        agent,
+        role,
+    }
+}
+
+/// Make row security admit EVERY application session's `UPDATE claims`,
+/// stamped or not: the shape of a database that still carries a permissive
+/// policy no migration of this tree creates.
+///
+/// On a clean migrate an unstamped `UPDATE claims` is refused by row security
+/// (`42501`) before anything can say whether the role-holder rule saw the
+/// writer. The hole a stamp closes is the one where row security ADMITS the
+/// session, so a role-gap test installs this policy: without the stamp the
+/// write LANDS, and with it the write is refused `ROL01`.
+pub async fn admit_every_claims_update(pool: &PgPool) {
+    sqlx::query(
+        "CREATE POLICY test_admits_every_update ON claims FOR UPDATE TO epigraph_app \
+         USING (true) WITH CHECK (true)",
+    )
+    .execute(pool)
+    .await
+    .expect("permissive UPDATE policy");
+}

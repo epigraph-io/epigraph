@@ -124,6 +124,7 @@ async fn call(
         server,
         viewer,
         ListWorkflowsParams {
+            portability: None,
             limit: Some(limit),
             cursor,
             include_deprecated,
@@ -347,6 +348,7 @@ async fn a_paged_walk_lists_every_lineage_once_as_its_head(pool: PgPool) {
         &server,
         &r.member,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: "workflow".to_string(),
             limit: Some(50),
             resolve_to_latest: Some(true),

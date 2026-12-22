@@ -628,7 +628,9 @@ jobs:
   lint:
     name: Lint (clippy, fmt, no-db)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Clippy alone takes 41-58 minutes depending on the runner; at 60 a slow one
+    # was cancelled during the last step with nothing wrong in the code.
+    timeout-minutes: 90
     env:
       DATABASE_URL: postgres://epigraph:epigraph@localhost:5432/epigraph
       # PR-16 (ops F9). `epigraph-migrate` reads MIGRATION_DATABASE_URL and

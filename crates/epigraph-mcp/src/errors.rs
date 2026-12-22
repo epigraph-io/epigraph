@@ -746,6 +746,51 @@ pub fn claim_not_writer(claim_id: uuid::Uuid, action: &str) -> McpError {
     }
 }
 
+/// The named refusal of a claim act that needs an ADMIN of the claim's owning
+/// group, asked by a caller that is at most a writer there and lacks
+/// `claims:admin`: `INVALID_REQUEST` with `{"error": "not_owner", "rule":
+/// "not_claim_admin", "claim_id": "<id>", "retryable": false}`. As for
+/// [`claim_not_writer`], a claim the caller cannot read keeps the not-found
+/// answer instead.
+pub fn claim_not_admin(claim_id: uuid::Uuid, action: &str) -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: Cow::from(epigraph_auth::claim_act::not_claim_admin_message(
+            claim_id, action,
+        )),
+        data: Some(serde_json::json!({
+            "kind": McpErrorKind::Forbidden.as_str(),
+            "code": null,
+            "error": "not_owner",
+            "rule": epigraph_auth::claim_act::NOT_CLAIM_ADMIN_RULE,
+            "claim_id": claim_id,
+            "retryable": false,
+        })),
+    }
+}
+
+/// `deprecate_workflow`'s refusal of a caller that is no live admin of an
+/// owner group a flat deprecation retires (`message` says which: the workflow
+/// claim's, or the hierarchical row's sharing its id). The same coded shape as
+/// [`claim_not_admin`], in words of its own: that helper's text offers
+/// `claims:admin`, which retires no workflow (operator ruling 99bf36ee).
+/// `workflow_id` names the workflow the caller does not administer, never one
+/// it cannot read.
+pub fn flat_workflow_not_admin(workflow_id: uuid::Uuid, message: String) -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: Cow::from(message),
+        data: Some(serde_json::json!({
+            "kind": McpErrorKind::Forbidden.as_str(),
+            "code": null,
+            "error": "not_owner",
+            "rule": epigraph_auth::claim_act::NOT_CLAIM_ADMIN_RULE,
+            "claim_id": workflow_id,
+            "retryable": false,
+        })),
+    }
+}
+
 /// Parse a caller-supplied UUID: `invalid_params` `invalid UUID: <reason>`
 /// for a malformed one. The text is `epigraph_service::errors::parse_uuid`'s,
 /// which the service-crate cores and the HTTP twins parse with.

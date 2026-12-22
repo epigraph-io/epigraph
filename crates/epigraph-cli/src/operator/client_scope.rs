@@ -38,7 +38,9 @@
 //! * **Admin-only scopes only.** The scope must be in `ADMIN_ONLY_SCOPES` (the
 //!   constant itself, not a copy). Ordinary scopes are the business of
 //!   registration and of approval (`epigraph-operator approve-client`); this
-//!   command exists for the scopes those paths never grant. Checked before any connection is used.
+//!   command exists for the scopes those paths never grant. Checked before any
+//!   connection is used. The one ordinary scope an ACTIVE client can be given
+//!   is `groups:authority`, by its own verb (see [`super::authority_scope`]).
 //! * **Human clients only.** A `service` client's scopes are managed by
 //!   `bootstrap_clients` (the canonical names ARE their scope definition) and
 //!   an `agent` client's when it is approved (`epigraph-operator
@@ -216,6 +218,29 @@ impl Operator {
         })
     }
 
+    /// The `operator` object of an audit row's `details`: every fact above,
+    /// with the connection's origin as the server saw it
+    /// (`SecurityEventRepository::connection_origin_conn`).
+    #[must_use]
+    pub fn audit_json(
+        &self,
+        client_addr: Option<&str>,
+        application_name: Option<&str>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "session_user": self.session_user,
+            "os_user": self.os_user,
+            "os_user_source": "environment (SUDO_USER, USER, LOGNAME): advisory, settable \
+                               by the caller",
+            "process_uid": self.process_uid,
+            "process_user": self.process_user,
+            "login_uid": self.login_uid,
+            "login_user": self.login_user,
+            "client_addr": client_addr,
+            "application_name": application_name,
+        })
+    }
+
     /// The OS user from the environment: `SUDO_USER` first, so a `sudo -u`
     /// run records the person rather than the service account.
     #[must_use]
@@ -258,7 +283,8 @@ pub fn validate_scope(scope: &str) -> anyhow::Result<()> {
     bail!(
         "refusing scope {scope:?}: this command grants and revokes only admin-only scopes \
          ({}). Ordinary scopes are managed by client registration and approval \
-         (epigraph-operator approve-client).",
+         (epigraph-operator approve-client); groups:authority has its own verb \
+         (epigraph-operator grant-authority-scope).",
         ADMIN_ONLY_SCOPES.join(", ")
     )
 }
@@ -372,18 +398,7 @@ pub async fn run(
         details: serde_json::json!({
             "tool": "epigraph-operator",
             "command": op.command(),
-            "operator": {
-                "session_user": operator.session_user,
-                "os_user": operator.os_user,
-                "os_user_source": "environment (SUDO_USER, USER, LOGNAME): advisory, settable \
-                                   by the caller",
-                "process_uid": operator.process_uid,
-                "process_user": operator.process_user,
-                "login_uid": operator.login_uid,
-                "login_user": operator.login_user,
-                "client_addr": client_addr,
-                "application_name": application_name,
-            },
+            "operator": operator.audit_json(client_addr.as_deref(), application_name.as_deref()),
             "client": {
                 "id": client,
                 "client_id": row.client_id,

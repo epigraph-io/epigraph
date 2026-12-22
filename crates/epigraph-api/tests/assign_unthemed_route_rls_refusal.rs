@@ -5,9 +5,11 @@
 //!
 //! # The defect, reproduced
 //!
-//! The route runs `ClaimThemeRepository::assign_unthemed_batch` on
-//! `state.db_pool`, which in production logs in as `epigraph_app` (neither
-//! superuser nor `BYPASSRLS`) against `claims`, whose row security is FORCEd.
+//! The route ran `ClaimThemeRepository::assign_unthemed_batch` on
+//! `state.db_pool` (since backlog d7368e01, on its caller's stamped
+//! transaction, which this refusal reaches the same way). In production that
+//! logs in as `epigraph_app` (neither superuser nor `BYPASSRLS`) against
+//! `claims`, whose row security is FORCEd.
 //! A batch holding a claim the caller can read but not write (a public claim
 //! owned by another group) fails as a whole: "new row violates row-level
 //! security policy for table claims", SQLSTATE 42501. Measured on prod

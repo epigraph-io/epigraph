@@ -527,7 +527,9 @@ pub struct Standalone {
 }
 
 /// Which listed claims are the operator's: owned by its personal group, or
-/// authored by the operator or by an agent linked to it (retired or actor) AND
+/// whose ORIGIN author (the author of its supersede chain's root,
+/// `tables::origin_author_of`; ownership P3: never the successor's credit)
+/// is the operator or an agent linked to it (retired or actor) AND
 /// owned by the world group or that author's own personal group
 /// ([`super::owner_is_takeable`], the rule `reown::classify` applies). A claim
 /// a THIRD group owns is HELD even when a linked agent wrote it: hiding moves
@@ -552,8 +554,11 @@ async fn scope(
             in_scope.push(c.id);
             continue;
         }
-        let linked = c.author == operator
-            || super::operator_of_author(conn, c.author).await? == Some(operator);
+        // The ORIGIN author (the supersede chain root's), never the
+        // successor's credit (ownership P3; `tables::origin_author_of`).
+        let author = c.origin_author;
+        let linked =
+            author == operator || super::operator_of_author(conn, author).await? == Some(operator);
         if !linked {
             held.push((
                 *id,
@@ -563,7 +568,7 @@ async fn scope(
             ));
             continue;
         }
-        let personal = super::authors_personal_group(conn, c.author).await?;
+        let personal = super::authors_personal_group(conn, author).await?;
         if super::owner_is_takeable(c.owner, personal) {
             in_scope.push(c.id);
         } else {

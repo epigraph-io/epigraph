@@ -414,9 +414,9 @@ pub async fn supersede_claim(
     //    Stamped, the owner's supersede commits, and a caller whose writable set
     //    lacks the claim's owner group gets 403 with nothing written.
     let old_claim_id = ClaimId::from_uuid(claim_id);
-    // The ACTING agent, recorded as the replacement's `AUTHORED` edge (backlog
-    // 73085534, ruling R-23): the replacement keeps the retired claim's author,
-    // so this edge is the only record in the graph of who restated it.
+    // The ACTING agent: the replacement's author (ownership P3, backlog
+    // 3d02368f: the writer is the author) and its `AUTHORED` edge (backlog
+    // 73085534). The replacement stays in the retired claim's owner group.
     // `ViewerExtractor` already refuses an agentless token, so a principal-less
     // viewer does not reach here; it is refused rather than recorded as nobody.
     let Some(acting_agent) = viewer.principal() else {
@@ -447,59 +447,10 @@ pub async fn supersede_claim(
     let now = Utc::now();
     let new_claim_id = ClaimId::from_uuid(new_uuid);
 
-    // 8. Record version history for the new claim, on the same transaction and
-    //    under a SAVEPOINT. Supplementary: a failure is logged and rolled back
-    //    to the savepoint, and the supersession still commits. The savepoint is
-    //    what makes "supplementary" true inside a transaction; unsavepointed, a
-    //    refused INSERT would abort the transaction and PostgreSQL would answer
-    //    the COMMIT with a silent ROLLBACK. It used to run on the raw pool after
-    //    the commit, where `claim_versions`' row security refused it on config A
-    //    and the 201 went out with no version row.
-    #[cfg(feature = "db")]
-    {
-        use epigraph_db::repos::claim_version::ClaimVersionRow;
-        use epigraph_db::ClaimVersionRepository;
-        use sqlx::Acquire as _;
-
-        // BOTH statements under the savepoint, the read included: a failed
-        // statement aborts the enclosing transaction whether it read or wrote.
-        let mut sp = tx.begin().await.map_err(|e| ApiError::DatabaseError {
-            message: format!("Failed to open a savepoint: {e}"),
-        })?;
-        let recorded = match ClaimVersionRepository::latest_version_number(
-            &mut *sp, &viewer, claim_id,
-        )
-        .await
-        {
-            Ok(latest) => {
-                // The version was created by the agent that performed the
-                // act, not by the author the replacement inherits (backlog
-                // 1a54283d, ruling R-85).
-                let version_row = ClaimVersionRow {
-                    id: uuid::Uuid::new_v4(),
-                    claim_id: new_uuid,
-                    version_number: latest + 1,
-                    content: request.content.clone(),
-                    truth_value: request.truth_value,
-                    created_by: Some(acting_agent),
-                    created_at: now,
-                };
-                ClaimVersionRepository::create(&mut *sp, &version_row).await
-            }
-            Err(e) => Err(e),
-        };
-        match recorded {
-            Ok(_) => sp.commit().await.map_err(|e| ApiError::DatabaseError {
-                message: format!("Failed to release the savepoint: {e}"),
-            })?,
-            Err(e) => {
-                tracing::warn!("Failed to record claim version: {e}");
-                sp.rollback().await.map_err(|e| ApiError::DatabaseError {
-                    message: format!("Failed to roll back the savepoint: {e}"),
-                })?;
-            }
-        }
-    }
+    // 8. No version row: `claim_versions` is frozen history (migration 433;
+    //    the application role holds no INSERT and a trigger refuses CVF01).
+    //    The record of who performed the act is the `AUTHORED` edge onto the
+    //    successor, written above from `SupersedeActor`, on every transport.
 
     // The administrative cascade's trigger, and its administrative session,
     // acquired BEFORE the act commits. With none (not configured, or not
@@ -540,12 +491,14 @@ pub async fn supersede_claim(
         message: format!("Failed to commit the supersession: {e}"),
     })?;
 
-    // 9. Publish ClaimSubmitted event for the new claim (fire-and-forget)
+    // 9. Publish ClaimSubmitted event for the new claim (fire-and-forget),
+    //    naming its author: the acting agent (ownership P3, C8), not the
+    //    retired claim's author.
     let _ = state
         .event_bus
         .publish(EpiGraphEvent::ClaimSubmitted {
             claim_id: new_claim_id,
-            agent_id: AgentId::from_uuid(agent_uuid),
+            agent_id: AgentId::from_uuid(acting_agent),
             initial_truth: truth_value,
         })
         .await;
@@ -1075,9 +1028,12 @@ pub async fn mark_duplicate(
 /// - 400 Bad Request: `retracted_by` is the claim itself, or the reason is
 ///   empty or too long
 /// - 401 Unauthorized: no bearer token
-/// - 403 Forbidden: the token lacks `claims:write`; or `not_owner` (rule
-///   `not_claim_writer`): the caller can read the claim but does not write its
-///   owning group and lacks `claims:admin`; or the act's FA04 refusal (the
+/// - 403 Forbidden: the token lacks `claims:write`; or `not_owner` with rule
+///   `not_claim_admin`: the caller writes the claim's owning group but is not
+///   an admin of it (retiring a claim needs an owner-group admin, ownership
+///   P1) and lacks `claims:admin`; or `not_owner` with rule
+///   `not_claim_writer`: the caller can read the claim but holds nothing over
+///   its owning group and lacks `claims:admin`; or the act's FA04 refusal (the
 ///   retracting claim is not public and the caller cannot write it)
 /// - 404 Not Found: either claim does not exist, or the caller cannot read it
 /// - 409 Conflict: the claim is already retired, or the retracting claim is
@@ -1164,17 +1120,32 @@ pub async fn retract_claim(
             .ok_or_else(|| not_found(req.retracted_by))?;
         target
     };
-    let arm = crate::middleware::scopes::require_claim_act_authority(
+    // THE ACT, on ONE transaction stamped with the CALLER's viewer. The edge
+    // is attested at INSERT with the API's own key, `None` when none is
+    // configured.
+    let mut tx = state.write_as(&viewer, "retract_claim").await?;
+
+    // Retiring a claim needs an ADMIN of its owning group (ownership P1): a
+    // live writer is refused `not_claim_admin`, a caller holding nothing
+    // `not_claim_writer`, both before anything is written and on every
+    // database login. Asked on THIS transaction, so the membership the gate
+    // reads is the one the act's stamp carries. `claims:admin` is admitted as
+    // before; the database's WITH CHECK on this stamp still decides whether
+    // its write lands.
+    let arm = crate::middleware::scopes::require_owner_or_admin(
+        &mut tx,
         &auth,
-        viewer.principal(),
-        viewer.writable_groups(),
-        epigraph_auth::claim_act::ClaimActTarget {
-            author: target.0,
+        &viewer,
+        crate::middleware::scopes::ClaimControlAsk {
+            claim: claim_id,
             owner_group: target.1,
+            verb: epigraph_db::ControlVerb::Content,
+            need: epigraph_db::Control::Admin,
+            action: "retract",
         },
-        claim_id,
-        "retract",
-    )?;
+    )
+    .await?
+    .arm;
     tracing::info!(
         handler = "retract_claim",
         claim = %claim_id,
@@ -1182,12 +1153,6 @@ pub async fn retract_claim(
         arm = arm.as_str(),
         "claim act admitted"
     );
-
-    // THE ACT, on ONE transaction stamped with the CALLER's viewer: the
-    // database decides write authority over the retracted claim. The edge is
-    // attested at INSERT with the API's own key, `None` when none is
-    // configured.
-    let mut tx = state.write_as(&viewer, "retract_claim").await?;
     let act = ClaimRepository::retract_act_conn(
         &mut tx,
         state.edge_signing_key(),

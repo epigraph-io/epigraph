@@ -445,6 +445,76 @@ async fn a_public_plan_reports_public_items_and_their_stored_owner(pool: PgPool)
     }
 }
 
+/// The stored `workflows` row's owner group, read by the harness superuser.
+async fn row_owner(pool: &PgPool, workflow_id: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT owner_group_id FROM workflows WHERE id = $1")
+        .bind(workflow_id)
+        .fetch_one(pool)
+        .await
+        .expect("harness: the workflows row's owner group")
+}
+
+/// The plan carries the `workflows` ROW's owner group (`owner_group_id` at the
+/// top level), which a pinned-workflow resolver checks against the team it
+/// pinned. It is the row's, not an item's, and it follows the row:
+///
+/// 1. the plan is ingested public into the curator's group and only its
+///    CLAIMS are restricted to G (the row stays where it was), so the row's
+///    owner group differs from every item's (calibrated);
+/// 2. the plan half of the restriction then moves the row into G, and the
+///    plan reports G.
+///
+/// Both times the field is outside the digest: the echo still equals the
+/// independently computed `wfd1`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_plan_carries_the_workflow_rows_owner_group_outside_the_digest(pool: PgPool) {
+    let (curator, curator_own) =
+        fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "workflow-plan-writer").await;
+    let (reader, _) = fixture::seed_agent_with_group(&pool, "workflow-plan-reader").await;
+    let g = team_group(&pool, writer, "workflow-plan role group").await;
+    add_member(&pool, g, reader, "reader").await;
+    let api = Api::prod_shaped(&pool).await;
+    let wf = api
+        .ingest(
+            &token(curator, WRITE_SCOPES),
+            &public_in(extraction(), curator_own),
+        )
+        .await;
+    let claims: Vec<Uuid> = vector_plan()
+        .iter()
+        .map(|i| uuid_of(&i["claim_id"]))
+        .collect();
+    let mut conn = pool.acquire().await.expect("acquire");
+    let moved = PrivatizationRepository::restrict_claims_conn(&mut conn, &claims, g)
+        .await
+        .expect("restrict the claims");
+    assert_eq!(moved.len(), claims.len(), "every claim moved");
+
+    let stored = row_owner(&pool, wf).await;
+    assert_eq!(stored, curator_own, "calibration: the row stays put");
+    let p = api.plan(&token(reader, READ_SCOPES), wf).await;
+    assert_items_are_the_vectors(&p);
+    assert_eq!(p["owner_group_id"], json!(stored.to_string()), "{p}");
+    for item in p["items"].as_array().unwrap() {
+        assert_eq!(
+            item["owner_group_id"],
+            json!(g.to_string()),
+            "calibration: every item is in G, not the row's group: {item}"
+        );
+    }
+    assert_eq!(p["digest_echo"], vectors()["ingest"]["wfd1"]);
+
+    PrivatizationRepository::restrict_plan_workflows_conn(&mut conn, &moved, g)
+        .await
+        .expect("restrict the plan's row");
+    drop(conn);
+    assert_eq!(row_owner(&pool, wf).await, g, "calibration: the row moved");
+    let p = api.plan(&token(reader, READ_SCOPES), wf).await;
+    assert_eq!(p["owner_group_id"], json!(g.to_string()), "{p}");
+    assert_eq!(p["digest_echo"], vectors()["ingest"]["wfd1"]);
+}
+
 /// A non-member sees no `executes` edge of a G-private plan, so it has no plan
 /// to read: 404, with no claim id and no content in the body. (The exact
 /// number of hidden items is not countable on an RLS-bound connection: each
@@ -970,9 +1040,9 @@ async fn a_middle_insert_into_a_public_plan_is_left_unindexed_and_says_so(pool: 
 #[sqlx::test(migrations = "../../migrations")]
 async fn evolve_step_leaves_the_items_and_digest_and_sets_heads_diverged(pool: PgPool) {
     let w = private_workflow(&pool).await;
-    // evolve_step needs workflow authority (#636): the submitter, its operator,
-    // or claims:admin. A plain writer of G is refused, so evolve as the curator
-    // that ingested the workflow, given a writer row in G so it can read the step.
+    // evolve_step needs a live writer of the workflow's owner group (or the
+    // audited claims:admin path); having submitted the workflow grants nothing.
+    // The curator that ingested it holds no row in G, so it is given one here.
     add_member(&pool, w.g, w.curator, "writer").await;
     let step = uuid_of(&vector_plan()[2]["claim_id"]);
     let (status, body) = w
@@ -1006,9 +1076,9 @@ async fn evolve_step_leaves_the_items_and_digest_and_sets_heads_diverged(pool: P
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_revises_evolve_sets_heads_diverged_on_a_step_that_stays_current(pool: PgPool) {
     let w = private_workflow(&pool).await;
-    // evolve_step needs workflow authority (#636): the submitter, its operator,
-    // or claims:admin. A plain writer of G is refused, so evolve as the curator
-    // that ingested the workflow, given a writer row in G so it can read the step.
+    // evolve_step needs a live writer of the workflow's owner group (or the
+    // audited claims:admin path); having submitted the workflow grants nothing.
+    // The curator that ingested it holds no row in G, so it is given one here.
     add_member(&pool, w.g, w.curator, "writer").await;
     let step = uuid_of(&vector_plan()[5]["claim_id"]);
     let (status, body) = w
@@ -1101,8 +1171,8 @@ async fn content_hash_ok_accepts_legacy_and_scoped_rows_and_rejects_tampered_one
     }
 }
 
-/// PM-7 over REST, as a plain member of the plan's group would do it: a G
-/// writer exchanges two `plan_index` values, then writes a STRING index on a
+/// PM-7 over REST, as an admin of the plan's group does it (a plain writer is
+/// refused `WEX02`, `workflow_plan_edge_admin.rs`): G's admin exchanges two `plan_index` values, then writes a STRING index on a
 /// third edge, then retracts a fourth. Each step is reported as what it is:
 ///
 /// 1. the exchange: the items follow the stored indices, no flag is raised,
@@ -1112,7 +1182,7 @@ async fn content_hash_ok_accepts_legacy_and_scoped_rows_and_rejects_tampered_one
 /// 3. the retraction (of the tail edge, after the string index is undone):
 ///    counted, not an item, no echo, though no gap is left.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_group_writer_reordering_or_retracting_edges_changes_what_the_read_reports(pool: PgPool) {
+async fn a_group_admin_reordering_or_retracting_edges_changes_what_the_read_reports(pool: PgPool) {
     let w = private_workflow(&pool).await;
     let v = vectors();
     let writer = token(w.writer, WRITE_SCOPES);

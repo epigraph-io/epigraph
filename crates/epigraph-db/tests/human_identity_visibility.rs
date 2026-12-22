@@ -4075,3 +4075,69 @@ async fn the_cheap_role_probe_answers_as_249_does(pool: PgPool) {
         "CALIBRATION: both fallback targets are named by 249's via-agent candidate"
     );
 }
+
+/// Ownership P3 pin (backlog 3d02368f) on 343's core: a supersede successor
+/// is credited to the agent that WROTE it, so a public restatement written by
+/// `bot_w` (bound to `hw`) names `hw`, and it does NOT name `hp`, whose bound
+/// agent authored the restated claim before its own binding (C5: that claim
+/// never counts). The successor inherits the predecessor's public visibility
+/// and is created after both bindings began.
+///
+/// Red at the pre-P3 contract: the successor was credited to `bot_p`, created
+/// after `bot_p`'s link, so it named `hp` (whose agent wrote nothing new) and
+/// not `hw` (whose agent wrote it).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_supersede_successor_names_its_writers_human(pool: PgPool) {
+    let scoped = app_pool(&pool).await;
+    let (outsider, _) = named(&pool, "Wim Watcher").await;
+    let (hp, _) = human(&pool, "Xena Predecessor").await;
+    let (bot_p, _) = named(&pool, "xena-bot").await;
+    let early = fixture::seed_public_claim(&pool, bot_p, "a public claim before the link").await;
+    backdate(&pool, "claims", early).await;
+    link(&pool, bot_p, hp).await;
+    let (hw, _) = human(&pool, "Yuri Writer").await;
+    let (bot_w, _) = named(&pool, "yuri-bot").await;
+    link(&pool, bot_w, hw).await;
+    assert!(
+        !named_to(&pool, &scoped, outsider, hp).await,
+        "CALIBRATION: a pre-link public claim does not name hp"
+    );
+    assert!(
+        !named_to(&pool, &scoped, outsider, hw).await,
+        "CALIBRATION: hw's agent has asserted nothing yet"
+    );
+
+    let mut tx = pool.begin().await.expect("begin");
+    let (successor, _) = epigraph_db::ClaimRepository::supersede_act_conn(
+        &mut tx,
+        None,
+        epigraph_core::ClaimId::from_uuid(early),
+        "a public restatement by another person's agent",
+        epigraph_core::TruthValue::clamped(0.6),
+        "343 pin",
+        epigraph_db::SupersedeActor::new(bot_w, epigraph_db::SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("the writer's supersession lands");
+    tx.commit().await.expect("commit");
+    let (author, visibility): (Uuid, String) =
+        sqlx::query_as("SELECT agent_id, visibility::text FROM claims WHERE id = $1")
+            .bind(successor)
+            .fetch_one(&pool)
+            .await
+            .expect("the successor");
+    assert_eq!(
+        (author, visibility.as_str()),
+        (bot_w, "public"),
+        "the successor is the writer's, and public like its predecessor"
+    );
+
+    assert!(
+        named_to(&pool, &scoped, outsider, hw).await,
+        "a public successor names the human its writer is bound to"
+    );
+    assert!(
+        !named_to(&pool, &scoped, outsider, hp).await,
+        "the restated claim's author gains no new public assertion from another's supersede"
+    );
+}

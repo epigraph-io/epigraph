@@ -607,6 +607,14 @@ async fn update_labels_doc() {}
 async fn evolve_step_doc() {}
 
 /// Search hierarchical workflows (doc stub)
+///
+/// The portability filter and the check of a marker against the plan's digest
+/// are features of the MCP tools (`find_workflow_hierarchical`,
+/// `list_workflows`, `find_workflow`, `start_workflow_run`). This route takes
+/// no portability filter, by design. The `metadata.portability` it returns is
+/// the raw stored text, not a guarantee that the plan runs in any harness: the
+/// plan may have changed since it was marked. MCP `start_workflow_run` is the
+/// check that decides.
 #[utoipa::path(
     get,
     path = "/api/v1/workflows/hierarchical/search",

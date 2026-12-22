@@ -45,9 +45,10 @@
 //!   and neither application role may UPDATE or DELETE `operator_links`). So
 //!   the test characterizes the refusal: after the curator's acting link is
 //!   ended the documented way (its writer row in the operator group revoked),
-//!   `operator_of_author` still names the FIRST operator, who keeps the
-//!   operator arm over the curator's workflows on REST and on MCP, and the
-//!   second human never gains it. A linked curator cannot publish over REST:
+//!   `operator_of_author` still names the FIRST operator. Neither human gains
+//!   any authority over the curator's workflows from the link, on REST or on
+//!   MCP: only a writer of the owner group has it. So a handover brings a new
+//!   curator (`role_handover_curator.rs`). A linked curator cannot publish over REST:
 //!   the ingest route refuses its token, before and after the acting link
 //!   ends.
 //! * (f) Who can publish once operator binding is ARMED, with the ingest
@@ -73,10 +74,10 @@
 //!   group-private plan a member's report resolves the steps, and a
 //!   non-member, which reads none of the plan's `executes` edges, is answered
 //!   404 (MCP: the unknown-id error) with nothing written.
-//! * `executes` edge mutation: any principal that writes G (an `admin` or a
-//!   plain `writer` row) can rewrite `plan_index` and retract an `executes`
-//!   edge of a G-private workflow, over REST and over the stdio MCP tools; a
-//!   reader and a non-member cannot, on either.
+//! * `executes` edge mutation: only a live ADMIN of G rewrites `plan_index` or
+//!   retracts an `executes` edge of a G-private workflow, over REST and over
+//!   the stdio MCP tools; a plain writer, a reader and a non-member cannot, on
+//!   either (ruling a0d4b610).
 //!
 //! # How a workflow becomes group-private here
 //!
@@ -1038,12 +1039,13 @@ fn assert_operated_refusal(status: StatusCode, body: &Value, what: &str) {
 /// operator and neither application role can write `operator_links`.
 ///
 /// The curator ingests over REST while UNLINKED, because once linked the
-/// REST ingest refuses its token (the test pins that too). Once linked, its
-/// first operator holds the operator arm over its workflow. Ending the
+/// REST ingest refuses its token (the test pins that too). Ending the
 /// curator's acting link the documented way (revoking its writer row in the
-/// operator group) leaves `operator_of_author` on the FIRST operator, so that
-/// human keeps the operator arm, on REST and on MCP, the second human never
-/// gets it, and the REST ingest still refuses the curator's token.
+/// operator group) leaves `operator_of_author` on the FIRST operator, and the
+/// REST ingest still refuses the curator's token. Since ownership P1 neither
+/// operator has any authority over the workflow through the link (there is no
+/// operator arm): each is refused on REST and on MCP, before and after, until
+/// it writes the workflow's owner group.
 #[sqlx::test(migrations = "../../migrations")]
 async fn workflow_authority_keeps_the_first_operator_because_a_relink_is_refused(pool: PgPool) {
     let (o1, og1) = fixture::seed_human_operator(&pool, "workflow-plan-o1").await;
@@ -1078,13 +1080,14 @@ async fn workflow_authority_keeps_the_first_operator_because_a_relink_is_refused
     let (s, b) = api.add_step(&o1_t, name, "first operator, before").await;
     assert_eq!(
         s,
-        StatusCode::OK,
-        "the first operator holds the operator arm: {b}"
+        StatusCode::FORBIDDEN,
+        "the first operator holds no operator arm: {b}"
     );
     let (s, b) = api.add_step(&o2_t, name, "second operator, before").await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
 
-    // The re-link the handover needs is refused through every shipped path.
+    // A re-link is refused through every shipped path, so a handover brings a
+    // new curator instead (`role_handover_curator.rs`).
     assert_relink_refused(&pool, curator, o2).await;
     // End the acting link the documented way, then try the re-link again.
     revoke_membership(&pool, og1, curator).await;
@@ -1110,23 +1113,28 @@ async fn workflow_authority_keeps_the_first_operator_because_a_relink_is_refused
         "the curator no longer acts for anyone"
     );
 
-    // REST: the first operator keeps the arm; the second never gains it.
-    let (s, b) = api.add_step(&o1_t, name, "first operator, after").await;
-    assert_eq!(
-        s,
-        StatusCode::OK,
-        "the first operator keeps the operator arm: {b}"
-    );
-    let (s, b) = api.add_step(&o2_t, name, "second operator, after").await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-    // MCP (`require_workflow_authority`): the same.
-    mcp_add_step(&server, o1, name, "first operator, mcp")
+    // REST and MCP (`require_workflow_authority`): neither operator writes.
+    for (op_t, op, who) in [(&o1_t, o1, "first"), (&o2_t, o2, "second")] {
+        let (s, b) = api
+            .add_step(op_t, name, &format!("{who} operator, after"))
+            .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "REST: the {who} operator: {b}");
+        let refused = mcp_add_step(&server, op, name, &format!("{who} operator, mcp"))
+            .await
+            .expect_err("MCP: the operator is refused");
+        assert!(
+            refused.contains("of the workflow's owner group"),
+            "{refused}"
+        );
+    }
+    // Calibration: the first operator, seated as a writer of the owner group,
+    // is admitted on both transports.
+    add_member(&pool, curator_own, o1, "writer").await;
+    let (s, b) = api.add_step(&o1_t, name, "first operator, writer").await;
+    assert_eq!(s, StatusCode::OK, "REST: an owner-group writer: {b}");
+    mcp_add_step(&server, o1, name, "first operator, writer, mcp")
         .await
-        .expect("MCP: the first operator keeps the operator arm");
-    let refused = mcp_add_step(&server, o2, name, "second operator, mcp")
-        .await
-        .expect_err("MCP: the second operator is refused");
-    assert!(refused.contains("was submitted by agent"), "{refused}");
+        .expect("MCP: an owner-group writer");
     // The curator's refusal is keyed on the link record, not on acting.
     let (s, b) = api
         .post("/api/v1/workflows/ingest", &curator_t, &next_generation(1))
@@ -1417,7 +1425,11 @@ async fn the_app_role_no_longer_rewrites_workflow_truth_or_submitter(pool: PgPoo
     let (s, b) = api
         .add_step(&token(curator, WRITE_SCOPES), name, "curator, after")
         .await;
-    assert_eq!(s, StatusCode::OK, "the curator is still its submitter: {b}");
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the curator still writes the owner group: {b}"
+    );
     let arm: Option<String> = sqlx::query_scalar(
         "SELECT details->>'arm' FROM security_events \
           WHERE event_type = 'workflows.caller_write' AND details->>'workflow_id' = $1::text \
@@ -1428,7 +1440,7 @@ async fn the_app_role_no_longer_rewrites_workflow_truth_or_submitter(pool: PgPoo
     .fetch_optional(&pool)
     .await
     .expect("the curator's provenance row");
-    assert_eq!(arm.as_deref(), Some("submitter"));
+    assert_eq!(arm.as_deref(), Some("owner_group_writer"));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1639,15 +1651,14 @@ async fn stdio_delete_edge(
     Ok(())
 }
 
-/// CHARACTERIZATION. Nothing in the edge mutation paths looks at
-/// `relationship`: any principal that writes G rewrites an `executes` edge's
-/// `plan_index` and retracts another, on REST with real tokens and on the
-/// stdio MCP tools; a reader of G and a non-member are refused on both and
-/// write nothing. "Writes G" is an `admin` or a plain `writer` row, and both
-/// are exercised. A retracted edge stays in the edge listing with `valid_to`
-/// set, so a reader that does not filter on `valid_to` still counts it.
+/// An `executes` edge of a G-private plan is rewritten and retracted through
+/// the generic edge tools only by a live ADMIN of G (ruling a0d4b610), on REST
+/// with real tokens and on the stdio MCP tools; a plain WRITER and a reader of
+/// G are refused `WEX02`, a non-member is told "not found", and none of them
+/// writes. A retracted edge stays in the edge listing with `valid_to` set, so
+/// a reader that does not filter on `valid_to` still counts it.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: PgPool) {
+async fn only_a_group_admin_rewrites_plan_index_and_retracts_an_executes_edge(pool: PgPool) {
     let w = private_workflow(&pool, small_extraction("acme-mutable-plan", 4)).await;
     let reader_t = token(w.reader, WRITE_SCOPES);
     let edges = w.api.executes_edges(&reader_t, w.workflow_id).await;
@@ -1663,9 +1674,12 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
     let patch = json!({"properties": {"plan_index": 7}});
 
     // ── REST ──
-    // A reader can see the edge but does not write G: 403. A non-member cannot
-    // see it at all: 404.
+    // A reader and a plain writer can see the edge but do not administer G:
+    // 403 WEX02. A non-member cannot see it at all: 404.
+    let (plain_writer, _) = fixture::seed_agent_with_group(&pool, "workflow-plan-writer").await;
+    add_member(&pool, w.g, plain_writer, "writer").await;
     for (who, label, refused) in [
+        (plain_writer, "plain writer", StatusCode::FORBIDDEN),
         (w.reader, "reader", StatusCode::FORBIDDEN),
         (w.stranger, "non-member", StatusCode::NOT_FOUND),
     ] {
@@ -1682,6 +1696,11 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
             status, refused,
             "{label} must not patch the executes edge: {body}"
         );
+        assert_eq!(
+            body.to_string().contains("WEX02"),
+            refused == StatusCode::FORBIDDEN,
+            "{label}: {body}"
+        );
         let (status, body) = w
             .api
             .call(
@@ -1695,14 +1714,16 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
             status, refused,
             "{label} must not retract the executes edge: {body}"
         );
+        assert_eq!(
+            body.to_string().contains("WEX02"),
+            refused == StatusCode::FORBIDDEN,
+            "{label}: {body}"
+        );
     }
     assert_eq!(executes_edge_state(&pool, first).await, (Some(0), true));
     assert_eq!(executes_edge_state(&pool, second).await, (Some(1), true));
 
-    // G's creator (an `admin` row) patches; a member with a plain `writer`
-    // row retracts.
-    let (plain_writer, _) = fixture::seed_agent_with_group(&pool, "workflow-plan-writer").await;
-    add_member(&pool, w.g, plain_writer, "writer").await;
+    // G's creator (an `admin` row) patches and retracts.
     let (status, body) = w
         .api
         .call(
@@ -1723,14 +1744,14 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
         .call(
             Method::DELETE,
             &format!("/api/v1/edges/{second}"),
-            &token(plain_writer, WRITE_SCOPES),
+            &token(w.writer, WRITE_SCOPES),
             None,
         )
         .await;
     assert_eq!(
         status,
         StatusCode::NO_CONTENT,
-        "a plain writer of G retracts it: {body}"
+        "G's admin retracts it: {body}"
     );
 
     let after = w.api.executes_edges(&reader_t, w.workflow_id).await;
@@ -1755,6 +1776,9 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
 
     // ── stdio MCP (`do_patch_edge`, `do_delete_edge`) ──
     // Each server acts as its own agent, as a container's `epigraph-mcp` does.
+    let mcp_admin = mcp_server(&pool, 0xB2).await;
+    let admin_agent = stdio_agent(&pool, &mcp_admin, 0xB2).await;
+    add_member(&pool, w.g, admin_agent, "admin").await;
     let mcp_writer = mcp_server(&pool, 0xC3).await;
     let writer_agent = stdio_agent(&pool, &mcp_writer, 0xC3).await;
     add_member(&pool, w.g, writer_agent, "writer").await;
@@ -1764,9 +1788,11 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
     let mcp_stranger = mcp_server(&pool, 0xE5).await;
     stdio_agent(&pool, &mcp_stranger, 0xE5).await;
 
-    // A reader of G sees the edge, so its refusal is the named owner refusal;
-    // a non-member does not, so its refusal is "not found". Neither writes.
-    for (server, label, owner_refusal) in [
+    // A reader and a plain writer of G see the edge, so their refusal is the
+    // coded WEX02; a non-member does not, so its refusal is "not found". None
+    // of them writes.
+    for (server, label, coded) in [
+        (&mcp_writer, "MCP plain writer", true),
         (&mcp_reader, "MCP reader", true),
         (&mcp_stranger, "MCP non-member", false),
     ] {
@@ -1780,28 +1806,24 @@ async fn a_group_writer_rewrites_plan_index_and_retracts_an_executes_edge(pool: 
             ("retract", stdio_delete_edge(server, fourth).await.err()),
         ] {
             let e = refusal.unwrap_or_else(|| panic!("{label} must not {what} the executes edge"));
-            let not_owner = e.data.as_ref().map(|d| d["error"] == "not_owner");
+            let wex02 = e.data.as_ref().map(|d| d["code"] == "WEX02");
             assert_eq!(
-                not_owner == Some(true),
-                owner_refusal,
-                "{label}: refused as not_owner = {owner_refusal}: {e:?}"
+                wex02 == Some(true),
+                coded,
+                "{label}: refused WEX02 = {coded}: {e:?}"
             );
-            assert_eq!(
-                e.message.contains("not found"),
-                !owner_refusal,
-                "{label}: {e:?}"
-            );
+            assert_eq!(e.message.contains("not found"), !coded, "{label}: {e:?}");
         }
     }
     assert_eq!(executes_edge_state(&pool, third).await, (Some(2), true));
     assert_eq!(executes_edge_state(&pool, fourth).await, (Some(3), true));
 
-    stdio_patch_edge(&mcp_writer, third, json!({"plan_index": 9}))
+    stdio_patch_edge(&mcp_admin, third, json!({"plan_index": 9}))
         .await
-        .expect("a plain writer of G patches plan_index over stdio");
-    stdio_delete_edge(&mcp_writer, fourth)
+        .expect("an admin of G patches plan_index over stdio");
+    stdio_delete_edge(&mcp_admin, fourth)
         .await
-        .expect("a plain writer of G retracts over stdio");
+        .expect("an admin of G retracts over stdio");
     assert_eq!(
         executes_edge_state(&pool, third).await,
         (Some(9), true),
@@ -1827,21 +1849,19 @@ async fn edges_from(pool: &PgPool, wf: Uuid) -> Vec<(String, String, Uuid)> {
     .expect("edges from the workflow")
 }
 
-/// Ruling 2026-12-06 option 1, the next generation (backlog 0239f852): the
-/// submitter's OPERATOR, which does not write the plan's group, publishes the
-/// next generation of the submitter's public plan over REST, and the
-/// operator's live-linked stdio agent (a delegate: its link names the
-/// submitter's operator) the one after. Neither hits the refusal `add_step`
-/// does: a new generation is a NEW row, in a group its publisher writes (the
-/// operator's own group, `resolve_caller_owner`: it does not write the
-/// lineage's group), and every edge whose source is that row (`variant_of`
-/// to its parent, `executes` into the reused public steps) is owned by the
-/// new row's group (413: the source end). So no definer is needed here.
+/// The next generation (backlog 0239f852, ee290133): since ownership P1 a new
+/// generation is an edit of the lineage, so it needs a live writer of the
+/// head's owner group. The submitter's OPERATOR (REST) and the operator's
+/// live-linked stdio agent (a delegate), neither of which writes the plan's
+/// group, are refused, and nothing is written. Seated as writers of that
+/// group, each publishes the next generation, and every edge whose source is
+/// the new row (`variant_of` to its parent, `executes` into the reused public
+/// steps) is owned by the new row's group (413: the source end).
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_operator_and_its_delegate_publish_the_next_generation_into_their_own_group(
+async fn the_operator_and_its_delegate_publish_the_next_generation_only_as_owner_group_writers(
     pool: PgPool,
 ) {
-    let (o1, og1) = fixture::seed_human_operator(&pool, "workflow-plan-o1").await;
+    let (o1, _) = fixture::seed_human_operator(&pool, "workflow-plan-o1").await;
     let (curator, curator_own) =
         fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
     let api = Api::prod_shaped(&pool).await;
@@ -1878,6 +1898,39 @@ async fn the_operator_and_its_delegate_publish_the_next_generation_into_their_ow
         e["source"]["generation"] = json!(g);
         e
     };
+    let before = workflows_named(&pool, name).await;
+    let (s, b) = api
+        .post(
+            "/api/v1/workflows/ingest",
+            &token(o1, WRITE_SCOPES),
+            &generation(1),
+        )
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "the operator, writing no owner group, is refused: {b}"
+    );
+    assert!(
+        b.to_string().contains("of the workflow's owner group"),
+        "{b}"
+    );
+    let refused = stdio_ingest(&od_server, &generation(1))
+        .await
+        .expect_err("the operator's stdio agent is refused");
+    assert!(
+        refused.contains("of the workflow's owner group"),
+        "{refused}"
+    );
+    assert_eq!(
+        workflows_named(&pool, name).await,
+        before,
+        "nothing written"
+    );
+
+    // Seated as writers of the plan's group, each publishes a generation.
+    add_member(&pool, curator_own, o1, "writer").await;
+    add_member(&pool, curator_own, od, "writer").await;
     let (s, b) = api
         .post(
             "/api/v1/workflows/ingest",
@@ -1888,11 +1941,11 @@ async fn the_operator_and_its_delegate_publish_the_next_generation_into_their_ow
     assert_eq!(
         s,
         StatusCode::OK,
-        "the operator publishes generation 1: {b}"
+        "an owner-group writer publishes generation 1: {b}"
     );
     stdio_ingest(&od_server, &generation(2))
         .await
-        .expect("the operator's stdio agent publishes generation 2");
+        .expect("an owner-group writer on stdio publishes generation 2");
 
     for g in [1, 2] {
         let wf: Uuid = sqlx::query_scalar(
@@ -1903,16 +1956,17 @@ async fn the_operator_and_its_delegate_publish_the_next_generation_into_their_ow
         .fetch_one(&pool)
         .await
         .unwrap_or_else(|e| panic!("generation {g}: {e}"));
-        let row: (String, Uuid) =
+        let (visibility, row_group): (String, Uuid) =
             sqlx::query_as("SELECT visibility::text, owner_group_id FROM workflows WHERE id = $1")
                 .bind(wf)
                 .fetch_one(&pool)
                 .await
                 .expect("the row");
+        assert_eq!(visibility, "public", "generation {g}: public");
         assert_eq!(
-            row,
-            ("public".to_string(), og1),
-            "generation {g}: public, in the operator's own group"
+            row_group, curator_own,
+            "generation {g}: a public lineage's generation stays in the lineage's group, which \
+             its publisher writes"
         );
         let edges = edges_from(&pool, wf).await;
         let rels: std::collections::BTreeSet<&str> =
@@ -1925,28 +1979,11 @@ async fn the_operator_and_its_delegate_publish_the_next_generation_into_their_ow
         for (rel, visibility, owner) in &edges {
             assert_eq!(
                 (visibility.as_str(), *owner),
-                ("public", og1),
-                "generation {g}: its {rel} edge is owned by the new row's group (its source \
-                 end), not the plan group {curator_own}"
+                ("public", row_group),
+                "generation {g}: its {rel} edge is owned by the new row's group (its source end)"
             );
         }
     }
-}
-
-/// The `workflows.plan_member_write` arms of migration 414's definer about
-/// `wf` written by `acting` (harness read).
-async fn definer_arms(pool: &PgPool, wf: Uuid, acting: Uuid) -> Vec<String> {
-    sqlx::query_scalar(
-        "SELECT details->>'arm' FROM security_events \
-          WHERE event_type = 'workflows.plan_member_write' \
-            AND details->>'workflow_id' = $1::text AND details->>'acting_agent' = $2::text \
-          ORDER BY created_at, id",
-    )
-    .bind(wf)
-    .bind(acting)
-    .fetch_all(pool)
-    .await
-    .expect("definer audit rows")
 }
 
 /// A public row of the curator's, in the curator's own group, whose plan was
@@ -1974,20 +2011,19 @@ async fn planless_public_row(
     wf
 }
 
-/// Ruling 2026-12-06 option 1, the planless refill: a re-ingest of the
-/// submitter's PLANLESS public row, in the submitter's own group, by the
-/// submitter's OPERATOR (REST) and by the operator's live-linked stdio agent
-/// (a delegate), neither of which writes that group. The plan's `executes`
-/// edges are the plan group's (413), so they go through migration 414's
-/// definer: the plan is attached, every edge public and owned by the
-/// submitter's group, and each audited with the arm that admitted it. An
-/// outsider is refused by the gate (403); an undeclared stdio signer is
-/// refused by the stdio gate's declared-signer rule, not a 500. Nothing is
-/// written by either refusal. (The definer's own refusal of a caller without
-/// live workflow authority is pinned on the database by
-/// `workflow_add_plan_member_414`.)
+/// The planless refill: a re-ingest of the submitter's PLANLESS public row,
+/// in the submitter's own group. Since ownership P1 it is an edit of the row,
+/// so the submitter's OPERATOR (REST) and the operator's live-linked stdio
+/// agent (a delegate), neither of which writes that group, are refused by the
+/// gate, and nothing is written. Seated as writers of the group, each refills
+/// its row: the plan is attached, every edge public and owned by the
+/// submitter's group. An outsider is refused by the gate (403); an undeclared
+/// stdio signer is refused by the stdio gate's declared-signer rule, not a
+/// 500. (The definer's own refusal of a caller without live workflow
+/// authority is pinned on the database by `workflow_add_plan_member_414` and
+/// `workflow_plan_member_owner_group_435`.)
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_operator_and_its_delegate_refill_a_planless_public_row_through_the_definer(
+async fn the_operator_and_its_delegate_refill_a_planless_public_row_only_as_owner_group_writers(
     pool: PgPool,
 ) {
     let (o1, og1) = fixture::seed_human_operator(&pool, "workflow-plan-o1").await;
@@ -2015,7 +2051,8 @@ async fn the_operator_and_its_delegate_refill_a_planless_public_row_through_the_
         "PREMISE: the operator's group is not the plan's"
     );
 
-    // The operator over REST.
+    // The operator over REST and its delegate on stdio: refused, nothing
+    // written.
     let (s, b) = api
         .post(
             "/api/v1/workflows/ingest",
@@ -2023,34 +2060,56 @@ async fn the_operator_and_its_delegate_refill_a_planless_public_row_through_the_
             &small_extraction(by_operator, 2),
         )
         .await;
-    assert_eq!(
-        s,
-        StatusCode::OK,
-        "the operator refills the planless row: {b}"
+    assert_eq!(s, StatusCode::FORBIDDEN, "the operator is refused: {b}");
+    assert!(
+        b.to_string().contains("of the workflow's owner group"),
+        "{b}"
     );
-    // Its delegate on stdio.
+    let refused = stdio_ingest(&od_server, &small_extraction(by_delegate, 2))
+        .await
+        .expect_err("the operator's stdio agent is refused");
+    assert!(
+        refused.contains("of the workflow's owner group"),
+        "{refused}"
+    );
+    for wf in [op_wf, dl_wf] {
+        assert!(
+            edges_from(&pool, wf)
+                .await
+                .iter()
+                .all(|(r, _, _)| r != "executes"),
+            "a refused refill attaches no plan"
+        );
+    }
+
+    // Seated as writers of the plan's group, each refills its row.
+    add_member(&pool, curator_own, o1, "writer").await;
+    add_member(&pool, curator_own, od, "writer").await;
+    let (s, b) = api
+        .post(
+            "/api/v1/workflows/ingest",
+            &token(o1, WRITE_SCOPES),
+            &small_extraction(by_operator, 2),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "an owner-group writer refills: {b}");
     stdio_ingest(&od_server, &small_extraction(by_delegate, 2))
         .await
-        .expect("the operator's stdio agent refills the planless row");
-    for (wf, acting, arm) in [(op_wf, o1, "operator"), (dl_wf, od, "delegate")] {
+        .expect("an owner-group writer on stdio refills");
+    for (wf, who) in [(op_wf, "operator"), (dl_wf, "delegate")] {
         let edges = edges_from(&pool, wf).await;
         let executes: Vec<_> = edges.iter().filter(|(r, _, _)| r == "executes").collect();
         assert!(
             !executes.is_empty(),
-            "{arm}: the plan is attached: {edges:?}"
+            "{who}: the plan is attached: {edges:?}"
         );
         for (_, visibility, owner) in &executes {
             assert_eq!(
                 (visibility.as_str(), *owner),
                 ("public", curator_own),
-                "{arm}: owned by the plan's group, not the caller's"
+                "{who}: owned by the plan's group, not the caller's"
             );
         }
-        assert_eq!(
-            definer_arms(&pool, wf, acting).await,
-            vec![arm.to_string(); executes.len()],
-            "{arm}: each executes edge was written by the definer and audited with its arm"
-        );
     }
 
     // An outsider (no link, no membership): the gate refuses it, 403.
@@ -2063,7 +2122,10 @@ async fn the_operator_and_its_delegate_refill_a_planless_public_row_through_the_
         )
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
-    assert!(b.to_string().contains("was submitted by agent"), "{b}");
+    assert!(
+        b.to_string().contains("of the workflow's owner group"),
+        "{b}"
+    );
     // An undeclared stdio signer: the stdio gate refuses every mutation of an
     // existing workflow by a server with no declared signer identity.
     let undeclared = mcp_server(&pool, 0x6F)

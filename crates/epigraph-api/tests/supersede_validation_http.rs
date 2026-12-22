@@ -386,9 +386,9 @@ async fn boundary_values_supersede_and_move_the_snapshot(pool: PgPool) {
     );
     assert_eq!(after.claims, before.claims + 1, "one replacement claim");
     assert!(after.edges > before.edges, "the lineage edge is visible");
-    assert!(
-        after.claim_versions > before.claim_versions,
-        "the version row is visible"
+    assert_eq!(
+        after.claim_versions, before.claim_versions,
+        "no version row: claim_versions is frozen"
     );
     assert!(
         after.security_events > before.security_events,

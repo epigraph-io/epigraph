@@ -944,7 +944,15 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// `routes/claims.rs` 6 -> 4, `routes/crud.rs` 22 -> 17, `routes/edges.rs`
 /// 4 -> 0 and `routes/versioning.rs` 1 -> 0, both keys DELETED:
 /// `HIGH_WATER_FILES` falls by two with them).
-const HIGH_WATER: usize = 94;
+/// 94 -> 88 (backlog d7368e01): `reassign_claim` reads on the caller's
+/// `AppState::read_as` connection and writes the claim's theme on its
+/// `AppState::write_as` transaction (`routes/crud.rs` 17 -> 11).
+/// 88 -> 87 (same backlog): `assign_unthemed` runs each batch on the caller's
+/// `AppState::write_as` transaction (`routes/crud.rs` 11 -> 10).
+/// 87 -> 86 (same backlog): `forget_convention` holds no pool alias; the truth
+/// update of a public convention joins its `AppState::write_as` transaction
+/// (`routes/conventions.rs` 2 -> 1).
+const HIGH_WATER: usize = 86;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1142,9 +1150,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // that serves `routes/workflows.rs::list_workflows` — one signature change
     // for two converted sites in two files. 3 -> 2 (backlog 1c822492):
     // `learn_convention` writes every row on the caller's `AppState::write_as`
-    // transaction and holds no `pool` alias. The two that remain
-    // (`forget_convention`, `share_skill`) both WRITE.
-    ("routes/conventions.rs", 2),
+    // transaction and holds no `pool` alias. 2 -> 1 (backlog
+    // d7368e01): nor does `forget_convention`. The one that remains,
+    // `share_skill`, WRITES.
+    ("routes/conventions.rs", 1),
     // 7 until U012 (concurrent match-candidate decides), which removed the
     // promote arm's own `EdgeRepository::create_symmetric_if_absent(&state.db_pool, …)`:
     // the edge is now written inside `MatchCandidateRepo::promote_if_pending`,
@@ -1202,7 +1211,9 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // transaction stamped from the caller's viewer. `create_analysis`'s stays
     // on the pool (`ProvenanceSession::PublicKindPool`): 421 stamps an
     // analysis row public, `analyses` carrying no tenancy.
-    ("routes/crud.rs", 17),
+    // 17 -> 10 (backlog d7368e01): `reassign_claim` (6 sites) and
+    // `assign_unthemed` (1) run on the caller's stamped connections.
+    ("routes/crud.rs", 10),
     // `routes/edges.rs` was 4 and is GONE (backlog 95c3f4fc, migration 421):
     // the provenance rows of `create_edge`, `delete_edge`, `patch_edge` and
     // `relate_claims`, the last post-commit side effects on the raw pool, are

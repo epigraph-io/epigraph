@@ -186,6 +186,17 @@ pub fn refuse_lineage_relationships(extraction: &DocumentExtraction) -> Result<(
         .map_err(invalid_params)
 }
 
+/// Refuse a document whose `relationships` name `CORROBORATED` in any
+/// spelling (ownership spec P4): the re-assertion record is the re-assertion
+/// acts' alone. A caller payload error, before any write, on every document
+/// entry point.
+pub fn refuse_corroborated_relationships(
+    extraction: &DocumentExtraction,
+) -> Result<(), ServiceError> {
+    epigraph_ingest::common::schema::refuse_corroborated_relationships(&extraction.relationships)
+        .map_err(invalid_params)
+}
+
 /// Refuse a document whose `relationships` name a path that resolves to no
 /// node of it (a section, paragraph or atom index past the last one): the
 /// plan builder would skip that relationship and the caller would never learn
@@ -372,27 +383,33 @@ async fn label_resolved_claim(
 }
 
 /// The labels this ingest may merge onto a claim it RESOLVED TO: the full set
-/// ([`ingest_claim_labels`]) when the ingesting agent authored that claim, and
-/// only `doi:<doi>` (its first entry) otherwise.
+/// ([`ingest_claim_labels`]) when the ingesting agent is a live writer of that
+/// claim's OWNING GROUP, and only `doi:<doi>` (its first entry) otherwise.
 ///
-/// # Why the caller's labels stop at another author's row
+/// # Why the caller's labels stop at a group it does not write
 ///
 /// The resolved branch is reached by content, not by ownership: an atom
 /// converges onto ANY row with its `content_hash` (`ClaimRepository::create_conn`
 /// has no author filter), and a document-scoped node onto any row with its
-/// (title, path, text) id. The only check on the label write is RLS, and under
-/// D1 a writer of a TEAM group passes it on a colleague's claim owned by that
-/// team. `doi:<doi>` is safe there — its fixed prefix can never spell a
-/// workflow label. Caller vocabulary is not: `labels: ["resolved"]` on an atom
-/// restating a colleague's backlog item retired it with no `Resolves <id>:`
-/// trail, past the claim tools' retirement gate and the HTTP
-/// whole-mutation `require_owner_or_admin` bar on `update_labels`. MEASURED on
-/// `epigraph_app` (`tests/ingest_caller_labels_foreign_claim.rs`).
+/// (title, path, text) id. `doi:<doi>` is safe on any of them: its fixed
+/// prefix can never spell a workflow label. Caller vocabulary is not:
+/// `labels: ["resolved"]` on an atom restating another group's backlog item
+/// retired it with no `Resolves <id>:` trail, past the claim tools'
+/// retirement gate and the HTTP whole-mutation `require_owner_or_admin` bar on
+/// `update_labels`. MEASURED on `epigraph_app`
+/// (`tests/ingest_caller_labels_foreign_claim.rs`).
 ///
-/// Author equality is deliberately narrower than `require_owner_or_admin`: an
-/// agent linked to the author's operator, or an admin, gets `doi:` only here
-/// and relabels through `update_labels`, which asks those questions. Fail
-/// closed: an author this walk cannot read (`None`) is treated as foreign.
+/// The question is the one every claim-control gate asks (ownership P1: teams
+/// own, writers get credit): `owner_group_control_conn` with the `Label` verb,
+/// on the walk's own transaction, for the ingesting agent. A writer of a TEAM
+/// group therefore labels a colleague's claim that team owns, as
+/// `update_labels` lets it; an author that no longer writes the owning group
+/// gets `doi:` only. The answer does not depend on the database login: the
+/// operator CLI's `Privileged` transaction carries its acting agent's stamp
+/// ([`stamp_privileged_ingest`]) and is judged by it. Where that agent could
+/// not be resolved the transaction carries none, the predicate answers no one,
+/// and caller labels are withheld: fail closed. A claim this walk cannot read
+/// is treated as foreign.
 ///
 /// With no caller labels the set is just `[doi:<doi>]` and no read is made, so
 /// the default ingest's behaviour and cost are unchanged.
@@ -400,30 +417,38 @@ async fn labels_for_resolved_claim<'l>(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     claim_id: Uuid,
-    known_author: Option<Uuid>,
     agent_id: Uuid,
     claim_labels: &'l [String],
 ) -> Result<&'l [String], ServiceError> {
     if claim_labels.len() <= 1 {
         return Ok(claim_labels);
     }
-    let author = match known_author {
-        Some(author) => Some(author),
-        None => ClaimRepository::get_agent_id(&mut *conn, viewer, claim_id)
-            .await
-            .map_err(internal_error)?,
+    let owner_group = ClaimRepository::write_target_of(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(internal_error)?
+        .map(|(_, owner_group)| owner_group);
+    let held = match owner_group {
+        Some(owner_group) => epigraph_db::GroupMembershipRepository::owner_group_control_conn(
+            conn,
+            agent_id,
+            owner_group,
+            epigraph_db::ControlVerb::Label,
+        )
+        .await
+        .map_err(internal_error)?,
+        None => None,
     };
-    if author == Some(agent_id) {
+    if epigraph_db::Control::Writer.admits(held) {
         return Ok(claim_labels);
     }
     tracing::warn!(
         target: "tenancy.scoped_write",
         claim_id = %claim_id,
-        author = ?author,
+        owner_group = ?owner_group,
         ingesting_agent = %agent_id,
         withheld = ?&claim_labels[1..],
-        "ingest resolved to a claim another agent authored; the caller's labels were NOT \
-         added to it (only the document's doi: label is)"
+        "ingest resolved to a claim owned by a group this agent does not write; the caller's \
+         labels were NOT added to it (only the document's doi: label is)"
     );
     Ok(&claim_labels[..1])
 }
@@ -432,9 +457,11 @@ async fn labels_for_resolved_claim<'l>(
 ///
 /// `Stamped` is the production shape: `begin_author_stamped_tx` from the
 /// ingesting agent. `Privileged` exists for exactly one caller, the operator
-/// `ingest-document` CLI, which runs on `MaintenancePool` (BYPASSRLS) and has no
-/// tenancy context to stamp; it is reachable only when the server was built
-/// with `Ctx::on_a_privileged_pool`. A server with neither fails
+/// `ingest-document` CLI, which runs on `MaintenancePool` (BYPASSRLS): row
+/// security judges none of its rows, and the stamp it carries
+/// ([`stamp_privileged_ingest`]) only names its acting agent. It is reachable
+/// only when the server was built with `Ctx::on_a_privileged_pool`. A server
+/// with neither fails
 /// closed with `begin_author_stamped_tx`'s refusal.
 enum IngestTx<'p> {
     Stamped(epigraph_db::ScopedTx<'p>),
@@ -545,7 +572,8 @@ impl IngestTx<'_> {
     /// walk is spawned and before the `papers` row is written.
     ///
     /// The Privileged arm (the operator CLI on `MaintenancePool`, BYPASSRLS)
-    /// calls `default_decl_for_author`: there is no stamp to reason about. Since
+    /// calls `default_decl_for_author`: no row check will ask whether the stamp
+    /// writes the group, so there is nothing for this arm to prove. Since
     /// batch F that helper no longer reads the group on the caller's connection
     /// first, so an operator ingest authored by an agent whose personal
     /// membership is REVOKED is refused (`DbError::MembershipRevoked`) instead
@@ -790,6 +818,96 @@ fn spawn_ingest_embeds<H: IngestHost>(
     queued
 }
 
+/// Stamp the operator CLI's privileged ingest transaction with its acting
+/// agent: the signer, whose key the CLI holds and whom the ingest already
+/// credits. The groups are the ones `Viewer::resolve` reads for that agent
+/// from its live memberships, never an argument and never the login. A D-V3
+/// team grant is not added: no row check runs here to need it, and the `Label`
+/// control rule reaches the operator's teams itself (migration 392).
+///
+/// # What the stamp decides
+///
+/// * `owner_group_control_conn`: whether the caller's `labels` merge onto a
+///   claim the ingest converges onto ([`labels_for_resolved_claim`]). Without a
+///   principal it answers no one (backlog b5061e27).
+/// * the edges trigger (migration 413's `epigraph_edges_tenancy`):
+///   `writer_group_id` records the agent's home group instead of NULL, and an
+///   edge between two PUBLIC claims or evidence rows is owned by that group
+///   instead of the world, as on every service ingest ("Edges between public
+///   claims are their writer's (120)", docs/tenancy.md).
+///
+/// # Why it narrows nothing
+///
+/// Every other trigger and definer on this path that reads the principal
+/// answers a session that bypasses row security before it looks at one, or
+/// decides the same with or without it: the claims operator binding (389),
+/// retirement record (398), supersedes (117) and candidate-state (417) guards,
+/// the writer-owner attach (114), the authored-source (391) and root-attach
+/// (407) edge guards, the role and scope agent doors (166, 370), the
+/// operator-team guards (392, 415), the membership and paper-ingest definers,
+/// and `foreign_attach`'s predicate for beliefs and frames. So an agent that
+/// writes NO group is stamped too, where `begin_author_stamped_tx` refuses it:
+/// refusing here would take away an ingest the operator can run.
+///
+/// # Read on this transaction, in a savepoint that never commits
+///
+/// The groups are read on `tx` itself (`Viewer::resolve_conn`), so the ingest
+/// takes no second connection. The read stamps the agent as principal to be
+/// answered at all, and on a database without migration 234 it answers after a
+/// statement error; so it runs in a savepoint rolled back whatever it answers.
+/// What the transaction carries afterwards is [`epigraph_db::stamp_transaction_as`]'s
+/// stamp or nothing.
+///
+/// # An agent that cannot be resolved
+///
+/// No stamp, and a warning: the ingest runs as it did before, its converged
+/// claims' caller labels are withheld and counted, and its edges name no
+/// writer.
+///
+/// # Errors
+/// `Internal` for a failed stamp, or a savepoint that cannot be opened or
+/// rolled back (the transaction's state is then unknown).
+async fn stamp_privileged_ingest(
+    tx: &mut sqlx::PgConnection,
+    agent_id: Uuid,
+    tool_name: &'static str,
+) -> Result<(), ServiceError> {
+    use sqlx::Acquire;
+    let savepoint_failed = |e: sqlx::Error| {
+        crate::errors::internal_error_logged(
+            format!("{tool_name}: the savepoint around the agent's group read failed"),
+            e,
+        )
+    };
+    let mut sp = tx.begin().await.map_err(savepoint_failed)?;
+    let viewer = epigraph_db::visibility::Viewer::resolve_conn(&mut sp, agent_id).await;
+    // Before the answer is looked at: an `Err` and an `Ok` both need it.
+    sp.rollback().await.map_err(savepoint_failed)?;
+    let viewer = match viewer {
+        Ok(viewer) => viewer,
+        Err(e) => {
+            tracing::warn!(
+                target: "tenancy.scoped_write",
+                tool = tool_name,
+                agent = %agent_id,
+                error = %e,
+                "could not resolve the ingesting agent's groups, so this privileged ingest \
+                 carries NO principal: the caller's labels will be withheld from every claim it \
+                 converges onto, and its edges will record no writer"
+            );
+            return Ok(());
+        }
+    };
+    epigraph_db::stamp_transaction_as(tx, &viewer)
+        .await
+        .map_err(|e| {
+            crate::errors::internal_error_logged(
+                format!("{tool_name}: could not stamp the ingest transaction"),
+                e,
+            )
+        })
+}
+
 async fn begin_ingest_tx<'p>(
     server: &'p Ctx,
     author: crate::write_identity::WriteIdentity,
@@ -801,14 +919,15 @@ async fn begin_ingest_tx<'p>(
             tracing::info!(
                 tool = tool_name,
                 reason = reason,
-                "document ingest on a DECLARED privileged pool: a plain transaction, no stamp"
+                "document ingest on a DECLARED privileged pool: its own transaction, no row checks"
             );
-            let tx = server.pool.begin().await.map_err(|e| {
+            let mut tx = server.pool.begin().await.map_err(|e| {
                 crate::errors::internal_error_logged(
                     format!("{tool_name}: could not begin a transaction"),
                     e,
                 )
             })?;
+            stamp_privileged_ingest(&mut tx, author.agent_id(), tool_name).await?;
             return Ok(IngestTx::Privileged(tx));
         }
     }
@@ -1309,6 +1428,7 @@ async fn walk_document(
     epigraph_ingest::document::axis::validate_axes(extraction)
         .map_err(|e| invalid_params(format!("axis declaration invalid: {e}")))?;
     refuse_lineage_relationships(extraction)?;
+    refuse_corroborated_relationships(extraction)?;
     refuse_unresolved_relationship_paths(extraction, levels)?;
     refuse_bad_author_ids(extraction)?;
     refuse_out_of_range_confidences(extraction)?;
@@ -1678,15 +1798,9 @@ async fn walk_document(
         // shared across papers (convergence) picks up every paper's label —
         // when this author may write it; see `label_resolved_claim`.
         if resolved_to_existing {
-            let labels = labels_for_resolved_claim(
-                &mut tx,
-                viewer,
-                persisted_id,
-                known_author,
-                agent_id,
-                &claim_labels,
-            )
-            .await?;
+            let labels =
+                labels_for_resolved_claim(&mut tx, viewer, persisted_id, agent_id, &claim_labels)
+                    .await?;
             if !label_resolved_claim(&mut tx, persisted_id, labels).await? {
                 converged_unlabelled += 1;
             } else if labels.len() < claim_labels.len() {
@@ -2279,7 +2393,7 @@ pub fn is_synthetic_key(key: &str) -> bool {
 /// (deduplicated, order-preserving). With no caller labels this is exactly
 /// `[doi:<doi>]`, the set the writer applied before caller labels existed.
 /// `doi:<doi>` is always entry 0: [`labels_for_resolved_claim`] keeps only that
-/// entry for a resolved row another agent authored.
+/// entry for a resolved row owned by a group the ingesting agent does not write.
 ///
 /// Validated HERE so every entry point fails closed before any write: the two
 /// detached handlers call it before the walk is spawned (a refusal inside the
@@ -2505,7 +2619,7 @@ async fn ingest_plan_for_scope(
 /// already knows it without another read: the ingesting agent for a row it
 /// created, the existing row's author for an atom. It is `None` for a
 /// document-scoped node the walk resolved to (`ON CONFLICT (id) DO NOTHING`
-/// returns nothing about the existing row); see [`labels_for_resolved_claim`].
+/// returns nothing about the existing row).
 ///
 /// Two classes, per `epigraph_ingest::common::ids`:
 ///
@@ -2942,8 +3056,9 @@ pub struct IngestDocumentSpineResponse {
     /// `labels`) were not added to them.
     /// See `IngestDocumentResponse::converged_claims_unlabelled`.
     pub converged_claims_unlabelled: usize,
-    /// Spine nodes this ingest resolved to that ANOTHER agent authored: they got
-    /// the document's `doi:` label but not the caller's `labels`.
+    /// Spine nodes this ingest resolved to whose owning group the ingesting
+    /// agent does not write: they got the document's `doi:` label but not the
+    /// caller's `labels`.
     /// See `IngestDocumentResponse::converged_claims_caller_labels_withheld`.
     pub converged_claims_caller_labels_withheld: usize,
     /// `true` when every paragraph in the extraction already existed; nothing new was written.
@@ -3043,11 +3158,12 @@ pub struct IngestDocumentResponse {
     /// `tenancy.scoped_write`), and a caller that needs the gap must compare
     /// the paper's `asserts` edges against its `doi:` label set itself.
     pub converged_claims_unlabelled: usize,
-    /// Claims this ingest RESOLVED TO that another agent authored, which got the
-    /// document's `doi:` label but NOT the caller's `labels`: caller vocabulary
-    /// (a `resolved`, a `policy:` tag) is never written onto someone else's
-    /// claim by an ingest, even one the ingesting agent's group membership lets
-    /// it write. Disjoint from `converged_claims_unlabelled` (which counts rows
+    /// Claims this ingest RESOLVED TO whose owning group the ingesting agent
+    /// does not write, whoever authored them, which got the document's `doi:`
+    /// label but NOT the caller's `labels`: caller vocabulary (a `resolved`, a
+    /// `policy:` tag) needs control of the claim's group. The operator CLI is
+    /// judged the same way, by its acting agent; if that agent's groups could
+    /// not be read, every converged claim counts here. Disjoint from `converged_claims_unlabelled` (which counts rows
     /// that got no label at all) and always 0 when the extraction carries no
     /// `labels`. Reaches callers exactly as `converged_claims_unlabelled` does;
     /// a `wait: false` (detached) walk logs one WARN per claim (target

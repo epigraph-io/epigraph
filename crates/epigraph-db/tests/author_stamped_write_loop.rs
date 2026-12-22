@@ -29,7 +29,7 @@
 //!
 //! # Why arm 2 is not a restatement of the type
 //!
-//! `apply_session_gucs` is private with exactly two callers and cannot be called
+//! `apply_session_gucs` is private to `epigraph-db` and cannot be called
 //! directly, so the only way to observe what `begin_as` wrote is to ask the
 //! database the same question the policies ask — `SELECT
 //! epigraph_writable_groups()` — inside the transaction it opened. A test that

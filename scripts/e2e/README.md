@@ -425,6 +425,9 @@ item additive or a fix (measured by the review, TIP vs BASE, unless noted):
    operator links for the declared-signer fleet agents, and change step 8 to
    `resolve_backlog_item` in the same rollout. Neither can be checked from this
    repository; if they cannot land together, open a cross-repo backlog item.
+   Since ownership P1 an operator link grants no control: a fleet agent
+   retires an item only when it holds writer (or admin) membership in the
+   group that owns the item, so the precondition is now that membership.
 2. **The unauthenticated socket's cross-group writes** stop (above). Identify
    what uses that listener in production before deploying, or decide that it
    should keep them under an explicit audited principal.
@@ -548,15 +551,13 @@ decision or conversion before the operator drops `claims_privacy`,
    - `evolve_step`: 42501 on A. Its population was step claims authored by
      `workflow-ingest-system`; since workflow writes moved to the caller, new
      steps are authored by their caller, and `evolve_step` writes as its caller
-     under the lineage authority gate (submitter, its operator, an agent acting
-     for the submitter or for the submitter's operator through a live operator
-     link, a writer of the
-     workflow's owner group, or the audited admin path).
-   - `refresh_workflow_promotion`'s `merge_properties`: same population, same H3
-     question. Its A behaviour is measured: on a member's own group-private
-     variant the tool fails at this write with the opaque -32603 and writes
-     nothing (`epigraph-mcp/tests/write_tool_source_reads_app_role.rs`,
-     `refresh_promotion_on_a_members_private_variant_fails_at_the_unstamped_write`).
+     under the lineage authority gate (a live writer of the workflow's owner
+     group, or the audited admin path; since ownership P1 the recorded
+     submitter admits nobody).
+   - `refresh_workflow_promotion`: CONVERTED (backlog d7368e01). The verdict is
+     written on the caller's stamped transaction and needs a writer of the
+     variant's owner group; another group's variant is refused `not_claim_writer`
+     (`epigraph-mcp/tests/write_tool_source_reads_app_role.rs`).
    - `mark_duplicate`: CONVERTED in batch H-b (gate read, dedup and cascade on
      one caller-stamped transaction); both retraction cascades are stamped from
      the caller with a savepoint per edge and per target. A downstream claim the
@@ -617,6 +618,11 @@ decision or conversion before the operator drops `claims_privacy`,
    policies admit it; on A the stamped write now refuses it (403). The authority
    decision is #374 / H3.
 8. **H3, hierarchical workflows: PARTLY closed by batch H-b, forward-only.**
+   SUPERSEDED by ownership P1: the workflow's OWNER GROUP controls it on every
+   transport (a live writer edits it and publishes the next generation, plus the
+   audited admin path over HTTP; only a live admin of the group retires it, with
+   no `claims:admin` arm, ruling 99bf36ee), and the recorded submitter admits
+   nobody. What batch H-b did, as measured then:
    `add_step` / `delete_step` (MCP and HTTP) and every NEW GENERATION check the
    caller against the workflow's recorded submitter (the submitter, its
    operator, or the audited admin arm; over HTTP only, stdio unchanged). A new
@@ -631,9 +637,9 @@ decision or conversion before the operator drops `claims_privacy`,
    generation of a legacy lineage records no submitter either, and stdio is
    unchanged. The `--allow-unauthenticated-http` context (claims:admin, no
    client record) now gets ADM02 on legacy rows.
-   `evolve_step`, `refresh_workflow_promotion` and `report_hierarchical_outcome`
-   (item 4; the last is an unguarded read-modify-write of `workflows.metadata`
-   counters) are not covered. Measured by
+   `evolve_step` and `report_hierarchical_outcome` (item 4; the last is an
+   unguarded read-modify-write of `workflows.metadata` counters) are not
+   covered. Measured by
    `epigraph-mcp/tests/workflow_caller_authority.rs`, the API
    `workflow_lineage_and_admin_arm_are_checked_over_http` and
    `a_legacy_workflow_is_refused_to_a_stranger_over_http`, and

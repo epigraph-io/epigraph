@@ -106,8 +106,10 @@ pub struct Ctx {
     /// [`Self::on_a_privileged_pool`]. The field is `pub` so a front end can
     /// read it; a crate can write it only on a `Ctx` it owns, since the MCP
     /// server lends its context through `Deref` alone (no `DerefMut`). The operator `ingest-document` CLI runs
-    /// its whole ingest on `MaintenancePool`, where there is no tenancy context
-    /// to stamp and a plain transaction is the correct shape. Declared rather
+    /// its whole ingest on `MaintenancePool`, which has no `ScopedPool`: its
+    /// transaction is opened on that pool, and
+    /// `ingest_walk::stamp_privileged_ingest` stamps the acting agent on it,
+    /// which names the writer and grants no row. Declared rather
     /// than defaulted, mirroring the MCP embedder's `on_a_privileged_pool`: a
     /// context on an ORDINARY pool with no `ScopedPool` keeps failing closed.
     pub privileged_pool: Option<&'static str>,
