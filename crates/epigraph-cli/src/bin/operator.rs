@@ -1614,8 +1614,10 @@ enum Command {
     },
     /// Check a `strip-evidence-passages` run from its manifest, read-only:
     /// every recorded row's body, content hash and signature under the
-    /// recorded signer, then how many rows are left to strip. Exits 3 unless
-    /// every row verifies and none is left.
+    /// recorded signer, then the census. Exits 3 unless every row verifies and
+    /// none is left to strip; else 4 while a row the strip leaves alone still
+    /// holds text no licence is shown to permit (listed with sample ids); else
+    /// 0.
     VerifyEvidenceStrip {
         /// The run's manifest.
         #[arg(long)]
@@ -5050,7 +5052,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         } => {
             let r = evidence_strip::verify(db.pool(), &manifest, &statement_timeout, &mut stdout)
                 .await?;
-            Ok(if r.is_clean() { 0 } else { 3 })
+            Ok(r.exit_code())
         }
         Command::ReverseEvidenceEdges {
             manifest,

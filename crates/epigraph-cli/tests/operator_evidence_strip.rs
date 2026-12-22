@@ -450,7 +450,19 @@ async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes
 
     let verify = ["verify-evidence-strip", "--manifest", s(&manifest)];
     let ok = run_op(&pool, &verify).await;
-    assert_eq!(ok.code, 0, "{}", ok.show());
+    // Every recorded row verifies, but four rows this verb leaves alone still
+    // hold an unlicensed passage: not the exit code of a finished job.
+    assert_eq!(ok.code, 4, "{}", ok.show());
+    let holding = "STILL HOLDING text no licence is shown to permit: 4\n";
+    for out in [&dry, &ok] {
+        assert!(out.stdout.contains(holding), "{}", out.show());
+        assert!(
+            out.stdout
+                .contains(&format!("BLAKE3: 1 (e.g. {mismatched})")),
+            "{}",
+            out.show()
+        );
+    }
     assert!(
         ok.stdout.contains("5 recorded row(s): 5 verify"),
         "{}",
@@ -634,7 +646,7 @@ async fn a_placeholder_doi_is_answered_by_the_works_asserting_the_claim(pool: Pg
     );
     for line in [
         "a paper asserting its claim permits retention: 3\n",
-        "the papers asserting its claim do not settle its licence: 3\n",
+        "the papers asserting its claim do not settle its licence: 3 (e.g. ",
     ] {
         assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
     }

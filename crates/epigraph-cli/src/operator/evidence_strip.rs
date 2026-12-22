@@ -33,6 +33,10 @@
 //! a passage beside its hash. Figure rows are counted, never touched. So are
 //! claims: a paragraph (level 2) claim's own content is not evidence.
 //!
+//! A row left alone while no licence is shown to permit its text is listed
+//! apart, with sample ids, and `verify-evidence-strip` exits 4 while there is
+//! one: the run is done, the passages are not all gone.
+//!
 //! # What is written
 //!
 //! [`withheld_passage_body`], the ingest's own formatter, with a locator that
@@ -420,15 +424,18 @@ struct Strip {
 #[derive(Debug)]
 enum Verdict {
     Strip(Box<Strip>),
-    /// Left alone, under this census label.
+    /// Left alone, under this census label: licensed, or holding no text.
     Leave(&'static str),
+    /// Left alone, under this census label, and still holding text no licence
+    /// is shown to permit.
+    Held(&'static str, Uuid),
     Withheld,
 }
 
 const LEAVE_LICENSED: &str = "licensed: a paper under its DOI permits retention";
 const LEAVE_ASSERTER: &str =
     "licensed: its DOI names no paper, and a paper asserting its claim permits retention";
-const LEAVE_UNSETTLED: &str =
+const HELD_UNSETTLED: &str =
     "placeholder DOI: the papers asserting its claim do not settle its licence";
 
 /// A paper asserting a row's claim.
@@ -511,12 +518,15 @@ async fn judge(
 }
 
 fn judge_row(r: EvidenceRow, papers: &[Paper], asserting: &[Asserter]) -> Verdict {
-    if r.sealed {
-        return Verdict::Leave("sealed");
-    }
     let Some(body) = r.raw_content.as_deref() else {
         return Verdict::Withheld;
     };
+    if body == "[sealed]" {
+        return Verdict::Leave("sealed");
+    }
+    if body.trim().is_empty() {
+        return Verdict::Leave("an empty body");
+    }
     let doi = r.doi.as_deref().unwrap_or("");
     let target = r.target.as_deref().unwrap_or("");
     let shape = classify(body, doi, target);
@@ -530,8 +540,11 @@ fn judge_row(r: EvidenceRow, papers: &[Paper], asserting: &[Asserter]) -> Verdic
     if (papers.is_empty() || placeholder) && asserting.iter().any(|a| a.paper.permits()) {
         return Verdict::Leave(LEAVE_ASSERTER);
     }
+    if r.sealed {
+        return Verdict::Held("its claim or itself is sealed, yet its body is text", r.id);
+    }
     if doi.trim().is_empty() {
-        return Verdict::Leave("no DOI");
+        return Verdict::Held("no DOI", r.id);
     }
     if placeholder
         && (asserting.is_empty()
@@ -539,10 +552,10 @@ fn judge_row(r: EvidenceRow, papers: &[Paper], asserting: &[Asserter]) -> Verdic
                 .iter()
                 .any(|a| !a.keyed || a.paper.licence.is_none()))
     {
-        return Verdict::Leave(LEAVE_UNSETTLED);
+        return Verdict::Held(HELD_UNSETTLED, r.id);
     }
     if r.evidence_type != "reference" {
-        return Verdict::Leave("not a reference row");
+        return Verdict::Held("not a reference row", r.id);
     }
     // What the row's own readers may read of the paper that answered: under a
     // placeholder DOI an asserting one, and only if they may read that it
@@ -565,11 +578,11 @@ fn judge_row(r: EvidenceRow, papers: &[Paper], asserting: &[Asserter]) -> Verdic
             passage,
             cli_locator(target).unwrap_or_else(|| target.to_string()),
         ),
-        Shape::Other(label) => return Verdict::Leave(label),
+        Shape::Other(label) => return Verdict::Held(label, r.id),
         Shape::Withheld => return Verdict::Withheld,
     };
     if ContentHasher::hash(body.as_bytes()).as_slice() != r.content_hash.as_slice() {
-        return Verdict::Leave("content_hash is not its body's BLAKE3");
+        return Verdict::Held("content_hash is not its body's BLAKE3", r.id);
     }
     let passage_hash = ContentHasher::to_hex(&ContentHasher::hash(passage.as_bytes()));
     let licence = readable().find_map(|p| p.licence.as_deref());
@@ -582,7 +595,10 @@ fn judge_row(r: EvidenceRow, papers: &[Paper], asserting: &[Asserter]) -> Verdic
         licence,
     );
     if !is_withheld(&new_body) {
-        return Verdict::Leave("its DOI or licence cannot be written in the withheld shape");
+        return Verdict::Held(
+            "its DOI or licence cannot be written in the withheld shape",
+            r.id,
+        );
     }
     Verdict::Strip(Box::new(Strip {
         id: r.id,
@@ -598,6 +614,30 @@ fn judge_row(r: EvidenceRow, papers: &[Paper], asserting: &[Asserter]) -> Verdic
     }))
 }
 
+/// How many ids of a count are printed.
+const SAMPLE: usize = 5;
+
+/// A count of rows and the first few of their ids.
+#[derive(Debug, Default, Clone)]
+pub struct Tally {
+    pub n: u64,
+    pub sample: Vec<Uuid>,
+}
+
+impl Tally {
+    fn add(&mut self, id: Uuid) {
+        self.n += 1;
+        if self.sample.len() < SAMPLE {
+            self.sample.push(id);
+        }
+    }
+
+    fn show(&self) -> String {
+        let ids: Vec<String> = self.sample.iter().map(Uuid::to_string).collect();
+        format!("{} (e.g. {})", self.n, ids.join(", "))
+    }
+}
+
 /// The read-only census.
 #[derive(Debug, Default, Clone)]
 pub struct Census {
@@ -611,9 +651,21 @@ pub struct Census {
     /// Of [`Self::to_strip`], rows whose new body names [`NO_TITLE`].
     pub untitled: u64,
     pub withheld: u64,
+    /// Left alone: licensed, or holding no text.
     pub left: BTreeMap<&'static str, u64>,
+    /// Left alone while holding text no licence is shown to permit: what this
+    /// verb does not take and someone still has to settle.
+    pub held: BTreeMap<&'static str, Tally>,
     /// Figure rows holding an image or caption (never touched).
     pub figures: i64,
+}
+
+impl Census {
+    /// Rows left alone that still hold text no licence is shown to permit.
+    #[must_use]
+    pub fn still_holding(&self) -> u64 {
+        self.held.values().map(|t| t.n).sum()
+    }
 }
 
 /// The census, on a read-only snapshot.
@@ -650,6 +702,7 @@ pub async fn census(conn: &mut PgConnection, statement_timeout: &str) -> anyhow:
             match v {
                 Verdict::Withheld => c.withheld += 1,
                 Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
+                Verdict::Held(label, id) => c.held.entry(label).or_default().add(id),
                 Verdict::Strip(s) => {
                     c.to_strip += 1;
                     *c.by_kind.entry(s.kind).or_default() += 1;
@@ -686,9 +739,16 @@ pub fn describe(c: &Census) -> Vec<String> {
         c.untitled
     ));
     out.push(format!("already without a passage: {}", c.withheld));
-    out.push("left alone:".to_string());
+    out.push("left alone, licensed or holding no text:".to_string());
     for (label, n) in &c.left {
         out.push(format!("  {label}: {n}"));
+    }
+    out.push(format!(
+        "left alone, STILL HOLDING text no licence is shown to permit: {}",
+        c.still_holding()
+    ));
+    for (label, t) in &c.held {
+        out.push(format!("  {label}: {}", t.show()));
     }
     out.push(format!(
         "figure rows holding an image or caption (never touched here): {}",
@@ -1008,19 +1068,30 @@ pub struct VerifyReport {
     pub failed: Vec<Uuid>,
     /// The census's `to_strip` now.
     pub remaining: u64,
+    /// The census's [`Census::still_holding`] now.
+    pub still_holding: u64,
 }
 
 impl VerifyReport {
+    /// 3 when the run is not finished or does not verify, 4 when it is but a
+    /// row this verb does not take still holds text no licence is shown to
+    /// permit, 0 when neither.
     #[must_use]
-    pub fn is_clean(&self) -> bool {
-        self.failed.is_empty() && self.not_written == 0 && self.remaining == 0
+    pub fn exit_code(&self) -> i32 {
+        if !self.failed.is_empty() || self.not_written > 0 || self.remaining > 0 {
+            3
+        } else if self.still_holding > 0 {
+            4
+        } else {
+            0
+        }
     }
 }
 
 /// Check every row a manifest names (its body hashes to the recorded
 /// `content_hash` and the recorded signer's signature over it verifies, the
-/// key still admitted for that agent), then count what is left to strip.
-/// Read-only.
+/// key still admitted for that agent), then print the census: what is left to
+/// strip, and what was left alone and why. Read-only.
 ///
 /// # Errors
 /// The manifest cannot be read or is not this operation's, its key is not
@@ -1110,19 +1181,23 @@ pub async fn verify(
             }
         }
     }
-    r.remaining = census(&mut conn, statement_timeout).await?.to_strip;
+    let now = census(&mut conn, statement_timeout).await?;
+    r.remaining = now.to_strip;
+    r.still_holding = now.still_holding();
     writeln!(
         out,
         "{} recorded row(s): {} verify under {agent}; {} never written (rolled back); {} \
-         missing, changed since or not verifying\nto_strip: {}",
+         missing, changed since or not verifying",
         r.recorded,
         r.verified,
         r.not_written,
         r.failed.len(),
-        r.remaining
     )?;
     for id in &r.failed {
         writeln!(out, "  FAILED {id}")?;
+    }
+    for line in describe(&now) {
+        writeln!(out, "{line}")?;
     }
     Ok(r)
 }
