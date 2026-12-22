@@ -453,6 +453,11 @@ fn manifest_line(path: &Path, id: Uuid) -> serde_json::Value {
         .unwrap_or_else(|| panic!("factor {id} is not in {}", path.display()))
 }
 
+fn manifest_header(path: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(path).expect("read the manifest");
+    serde_json::from_str(text.lines().next().expect("a header")).expect("a JSON header")
+}
+
 fn line_with(stdout: &str, prefix: &str, needles: &[&str]) -> bool {
     stdout
         .lines()
@@ -1290,11 +1295,34 @@ async fn factor_audit_refuses_an_edge_stranded_since_the_review(pool: PgPool) {
         manifest_line(&dry, forged)["freed_slot_edge_ids"],
         serde_json::json!([late.to_string()])
     );
+    assert!(r.stdout.contains("UNCOUPLED-EDGES\t0\t"), "{}", r.show());
     let r = audit(&dsn, operator, "A", &dir.join("apply.jsonl"), Some(&dry));
     assert!(
-        r.code == 0 && r.stdout.contains("deleted: 1"),
+        r.code == 0
+            && r.stdout.contains("deleted: 1")
+            && r.stdout.contains("UNCOUPLED-EDGES-AFTER\t1\t(0 before)")
+            && r.stdout.contains(&format!("UNCOUPLED-NEW\t{late}\t")),
         "{}",
         r.show()
+    );
+    // No class shows that edge now; the count of uncoupled edges does. An
+    // edge that can hold no factor (its claim a candidate) is not in it.
+    let c = fixture::seed_public_claim(&pool, author, "a candidate claim").await;
+    as_candidate(&pool, "claims", c).await;
+    edge(&pool, k[0], c, "corroborates", "{}").await;
+    let after = dir.join("after.jsonl");
+    let r = audit(&dsn, operator, ALL, &after, None);
+    assert!(
+        r.code == 0
+            && r.stdout.contains("SELECTED-FACTORS\t0\n")
+            && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
+            && r.stdout.contains("UNCOUPLED-EDGES\t1\t"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        manifest_header(&after)["uncoupled_edge_ids"],
+        serde_json::json!([late.to_string()])
     );
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;

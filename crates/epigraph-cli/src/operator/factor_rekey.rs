@@ -19,7 +19,7 @@ use super::reciprocal_edges::EdgeTenancy;
 use anyhow::{anyhow, Context};
 use serde_json::{json, Value};
 use sqlx::PgConnection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// `m(ft, fwd, rev)`: today's factor mapping of the edge aliased `e`, as
@@ -99,6 +99,36 @@ pub(super) fn target_edge_sql() -> String {
            LIMIT 1)",
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE.replace("e.", "l."),
     )
+}
+
+/// Every in-force edge the mint would couple ([`COUPLES_SQL`]) whose slot
+/// `(type, pair)` holds no factor in any frame, whichever edge a factor there
+/// is keyed on. A classification of factor ROWS cannot show these.
+///
+/// # Errors
+/// The statement fails.
+pub(super) async fn uncoupled_edges(conn: &mut PgConnection) -> anyhow::Result<BTreeSet<Uuid>> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "-- VISIBILITY-EXEMPT: maintenance read; factor re-keys run on the privileged connection.
+         SELECT l.id FROM edges l
+           JOIN claims ls ON ls.id = l.source_id
+           JOIN claims lt ON lt.id = l.target_id
+          CROSS JOIN LATERAL edge_to_factor_type(l.relationship) ft
+          WHERE l.source_type = 'claim' AND l.target_type = 'claim'
+            AND lower(l.relationship) <> 'decomposes_to'
+            AND ft.factor_type IS NOT NULL
+            AND {in_force}
+            AND {COUPLES_SQL}
+            AND NOT EXISTS (SELECT 1 FROM factors k
+                             WHERE k.factor_type = ft.factor_type
+                               AND k.variable_ids = ARRAY[LEAST(l.source_id, l.target_id),
+                                                          GREATEST(l.source_id, l.target_id)])",
+        in_force = epigraph_db::repos::edge::EDGE_IN_FORCE.replace("e.", "l."),
+    ))
+    .fetch_all(&mut *conn)
+    .await
+    .context("reading the edges with no factor")?;
+    Ok(ids.into_iter().collect())
 }
 
 /// One planned re-key: the whole row (`to_jsonb` text) before and after.

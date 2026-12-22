@@ -109,6 +109,13 @@
 //! (`INELIGIBLE-SLOT-EDGES`). An apply refuses when the edges a delete would
 //! leave factorless are not exactly the review's.
 //!
+//! The classes are of factor ROWS, so none shows an edge that has no factor at
+//! all. Every run therefore also counts the in-force edges that can hold a
+//! factor and whose type and pair have none (`UNCOUPLED-EDGES`; the manifest's
+//! header names them, `uncoupled_edge_ids`), and an apply counts them again
+//! after its writes and names each new one (`UNCOUPLED-NEW`). A dry run
+//! before an apply is the baseline to compare a later dry run with.
+//!
 //! # Dry run, review, apply
 //!
 //! A dry run (the default) is one `REPEATABLE READ READ ONLY` transaction: it
@@ -976,6 +983,34 @@ fn print_selection(
     Ok(())
 }
 
+/// Print what a run's writes did to the uncoupled edges, and name each edge
+/// it left with no factor. `known`: those uncoupled before an earlier run.
+fn print_uncoupled_change(
+    out: &mut dyn Write,
+    before: &BTreeSet<Uuid>,
+    after: &BTreeSet<Uuid>,
+    known: &BTreeSet<Uuid>,
+) -> anyhow::Result<()> {
+    writeln!(
+        out,
+        "UNCOUPLED-EDGES-AFTER\t{}\t({} before)",
+        after.len(),
+        before.len()
+    )?;
+    for id in after.difference(before) {
+        writeln!(
+            out,
+            "UNCOUPLED-NEW\t{id}\t{}",
+            if known.contains(id) {
+                "(left with no factor, as before the reversed run)"
+            } else {
+                "(left with no factor by these writes)"
+            }
+        )?;
+    }
+    Ok(())
+}
+
 /// One row of the reviewed dry run.
 struct ReviewedRow {
     class: String,
@@ -1213,6 +1248,13 @@ pub async fn run(
         )?;
     }
     print_selection(out, &sel, &x_from, &mut report, opts.sample)?;
+    let uncoupled = factor_rekey::uncoupled_edges(&mut tx).await?;
+    writeln!(
+        out,
+        "UNCOUPLED-EDGES\t{}\t(in-force edges that can hold a factor and whose type and pair have \
+         none, now, in no class; the manifest's header names them)",
+        uncoupled.len()
+    )?;
     let header = json!({
         "kind": MANIFEST_KIND,
         "mode": if opts.apply { "apply" } else { "dry_run" },
@@ -1224,6 +1266,7 @@ pub async fn run(
         "rows": sel.len(),
         "by_class": report.by_class,
         "x_from": x_from,
+        "uncoupled_edge_ids": uncoupled,
         "created_at": chrono::Utc::now().to_rfc3339(),
     });
     // `ManifestFile::line` writes the header with `serde_json::to_writer`,
@@ -1366,6 +1409,9 @@ pub async fn run(
         );
     }
 
+    let uncoupled_after = factor_rekey::uncoupled_edges(&mut tx).await?;
+    print_uncoupled_change(out, &uncoupled, &uncoupled_after, &BTreeSet::new())?;
+
     // A re-keyed row is recorded as deleted (before) and minted (after) under
     // one id, so the reversal puts the old row back the way it does any other.
     for k in &rekeys {
@@ -1414,6 +1460,8 @@ pub async fn run(
             "bp_messages_removed": report.bp_messages,
             "freed_slot_edges": report.freed_slot_edges,
             "ineligible_slot_edges": report.ineligible_slot_edges,
+            "uncoupled_edges_before": uncoupled.len(),
+            "uncoupled_edges_after": uncoupled_after.len(),
         }),
     )
     .await?;
