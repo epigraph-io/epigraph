@@ -4086,6 +4086,21 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// [`CONN_WITHOUT_VIEWER`] are, so each entry is a visible diff naming the
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
+    // Backlog 30c84267: the conflict routes moved off the raw pool.
+    (
+        "counterfactual.rs",
+        "store",
+        "INSERT INTO `counterfactual_scenarios` (no tenancy columns, no row security). The \
+         route first refuses a claim the caller cannot read, on the same stamped transaction, \
+         and `get_for_claims` filters by both claims with the viewer (backlog 30c84267).",
+    ),
+    (
+        "learning_event.rs",
+        "insert",
+        "INSERT INTO `learning_events` (no tenancy columns, no row security). The route writes \
+         it on the stamped transaction that filed the challenge it names, and `list` filters by \
+         the challenge and claims with the viewer (backlog 30c84267).",
+    ),
     // Backlog 57943a39: a verifier holding key BYTES asks whether they are a
     // signature verifier.
     (

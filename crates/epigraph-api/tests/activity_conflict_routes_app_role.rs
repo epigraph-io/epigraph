@@ -1,0 +1,350 @@
+//! The conflict routes run on the caller's stamped connection, on
+//! the APPLICATION ROLE (backlog 30c84267).
+//!
+//! `learning_events` and `counterfactual_scenarios` have no
+//! tenancy columns, so a row count cannot show which connection a statement
+//! used. Every test here therefore runs on a state whose `db_pool` is CLOSED: a
+//! statement still on the raw pool fails, whatever table it touches.
+//!
+//! What the stamp decides is pinned on top of that:
+//!
+//! * `resolve_conflict` files and accepts the challenge as the caller, for a
+//!   writer of the losing claim's owning group only;
+//! * counterfactuals and learning events, free text about claims, reach only a
+//!   caller that can read those claims.
+#![cfg(feature = "db")]
+
+mod viewer_fixture;
+
+use axum::extract::{Path, Query, State};
+use axum::{Extension, Json};
+use epigraph_api::errors::ApiError;
+use epigraph_api::middleware::bearer::{AuthContext, RequireScopeWrite, ViewerExtractor};
+use epigraph_api::middleware::ClientType;
+use epigraph_api::routes::conflicts;
+use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+use viewer_fixture::{
+    database_url_for, downgraded_pool, seed_agent_with_group, seed_group_claim, seed_public_claim,
+};
+
+/// Both pools on `epigraph_app` (no BYPASSRLS), and the raw one closed.
+async fn state_without_a_raw_pool(pool: &PgPool) -> AppState {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "CALIBRATION: epigraph_app is under row security"
+    );
+    let url = database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let raw = downgraded_pool(pool, "epigraph_app").await;
+    let mut state = AppState::with_db(raw, ApiConfig::default());
+    state.scoped = Some(scoped);
+    state
+        .load_entity_type_cache()
+        .await
+        .expect("load the entity-type cache");
+    state.db_pool.close().await;
+    assert!(
+        sqlx::query("SELECT 1")
+            .execute(&state.db_pool)
+            .await
+            .is_err(),
+        "CALIBRATION: the raw pool answers nothing"
+    );
+    state
+}
+
+async fn viewer(pool: &PgPool, agent: Uuid) -> ViewerExtractor {
+    ViewerExtractor(Viewer::resolve(pool, agent).await.expect("resolve viewer"))
+}
+
+fn auth(agent: Uuid, scopes: &[&str]) -> AuthContext {
+    AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(agent),
+        client_type: ClientType::Service,
+        scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+fn write_scope(agent: Uuid) -> RequireScopeWrite {
+    RequireScopeWrite(auth(agent, &["claims:write"]))
+}
+
+fn body<T: DeserializeOwned>(value: Value) -> Json<T> {
+    Json(serde_json::from_value(value).expect("request body"))
+}
+
+fn query<T: DeserializeOwned>(value: Value) -> Query<T> {
+    Query(serde_json::from_value(value).expect("query"))
+}
+
+async fn count(pool: &PgPool, sql: &str, id: Uuid) -> i64 {
+    sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+// -- conflicts --
+
+async fn resolve(
+    pool: &PgPool,
+    state: &AppState,
+    caller: Uuid,
+    (winner, loser): (Uuid, Uuid),
+) -> Result<Json<Value>, ApiError> {
+    conflicts::resolve_conflict(
+        viewer(pool, caller).await,
+        State(state.clone()),
+        Some(Extension(auth(caller, &["claims:admin"]))),
+        Path((winner, loser)),
+        body(json!({
+            "winner_id": winner,
+            "resolution": "the winner was measured directly",
+            "lesson": "prefer direct measurements",
+        })),
+    )
+    .await
+}
+
+const CHALLENGES_ON: &str = "SELECT count(*) FROM challenges WHERE claim_id = $1";
+const LESSONS_ON: &str = "SELECT count(*) FROM learning_events WHERE conflict_claim_b = $1";
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_losing_claims_writer_resolves_a_conflict_as_itself(pool: PgPool) {
+    let state = state_without_a_raw_pool(&pool).await;
+    let (owner, group) = seed_agent_with_group(&pool, "resolve-owner").await;
+    let winner = seed_group_claim(&pool, owner, group, "winner").await;
+    let loser = seed_group_claim(&pool, owner, group, "loser").await;
+
+    let Json(out) = resolve(&pool, &state, owner, (winner, loser))
+        .await
+        .expect("the owner resolves");
+    let challenge: Uuid = out["challenge_id"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .expect("challenge_id");
+
+    let row: (Uuid, String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT claim_id, state, challenger_id, resolved_by FROM challenges WHERE id = $1",
+    )
+    .bind(challenge)
+    .fetch_one(&pool)
+    .await
+    .expect("the challenge");
+    assert_eq!(
+        row,
+        (loser, "accepted".to_string(), Some(owner), Some(owner))
+    );
+    assert_eq!(count(&pool, LESSONS_ON, loser).await, 1, "the lesson");
+    let actors: Vec<Option<Uuid>> =
+        sqlx::query_scalar("SELECT actor_id FROM events WHERE event_type = 'conflict.resolved'")
+            .fetch_all(&pool)
+            .await
+            .expect("events");
+    assert_eq!(actors, vec![Some(owner)], "one event, by the resolver");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_caller_who_may_not_settle_the_losing_claim_writes_nothing(pool: PgPool) {
+    let state = state_without_a_raw_pool(&pool).await;
+    let (owner, group) = seed_agent_with_group(&pool, "refuse-owner").await;
+    let (stranger, _) = seed_agent_with_group(&pool, "refuse-stranger").await;
+    let open = seed_public_claim(&pool, owner, "public winner").await;
+    let public_loser = seed_public_claim(&pool, owner, "public loser").await;
+    // Public, but owned by the owner's group: readable by the stranger, not
+    // theirs to settle.
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = ANY($1)")
+        .bind(vec![open, public_loser])
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("own the public claims");
+    let private = seed_group_claim(&pool, owner, group, "private loser").await;
+
+    let refused = resolve(&pool, &state, stranger, (open, public_loser)).await;
+    assert!(
+        matches!(refused, Err(ApiError::Forbidden { .. })),
+        "claims:admin does not replace the claim's writer: {refused:?}"
+    );
+    // Unreadable as the loser, and as the winner: the same 404.
+    for pair in [(open, private), (private, public_loser)] {
+        let hidden = resolve(&pool, &state, stranger, pair).await;
+        assert!(
+            matches!(&hidden, Err(ApiError::NotFound { id, .. }) if *id == private.to_string()),
+            "an unreadable claim answers as a missing one: {hidden:?}"
+        );
+    }
+    for claim in [public_loser, private] {
+        assert_eq!(count(&pool, CHALLENGES_ON, claim).await, 0);
+        assert_eq!(count(&pool, LESSONS_ON, claim).await, 0);
+    }
+    // CONTROL: the same pair resolves for the claim's writer.
+    let _ = resolve(&pool, &state, owner, (open, public_loser))
+        .await
+        .expect("CONTROL: the owner resolves the pair the stranger was refused");
+}
+
+async fn learning_events(
+    pool: &PgPool,
+    state: &AppState,
+    caller: Uuid,
+    params: Value,
+) -> Vec<Value> {
+    let Json(out) = conflicts::list_learning_events(
+        viewer(pool, caller).await,
+        State(state.clone()),
+        query(params),
+    )
+    .await
+    .expect("learning events");
+    out["learning_events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("an event list: {out}"))
+        .clone()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lesson_reaches_only_a_reader_of_its_claims(pool: PgPool) {
+    let state = state_without_a_raw_pool(&pool).await;
+    let (owner, group) = seed_agent_with_group(&pool, "lesson-owner").await;
+    let (stranger, _) = seed_agent_with_group(&pool, "lesson-stranger").await;
+    // The challenged claim is public; only the winner is private, so the
+    // conflict-claim arm alone hides the first lesson.
+    let private = seed_group_claim(&pool, owner, group, "private winner").await;
+    let loser = seed_public_claim(&pool, owner, "public loser").await;
+    let open = seed_public_claim(&pool, owner, "public winner").await;
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = ANY($1)")
+        .bind(vec![loser, open])
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("own the public claims");
+    let _ = resolve(&pool, &state, owner, (private, loser))
+        .await
+        .expect("resolve over the private claim");
+    // `challenges.visibility` follows its claim, so this one is public.
+    let _ = resolve(&pool, &state, owner, (open, loser))
+        .await
+        .expect("resolve over public claims");
+
+    for params in [
+        json!({}),
+        json!({"claim_id": loser}),
+        json!({"search": "direct measurements"}),
+    ] {
+        assert_eq!(
+            learning_events(&pool, &state, owner, params.clone())
+                .await
+                .len(),
+            2,
+            "the owner reads both: {params}"
+        );
+        let seen = learning_events(&pool, &state, stranger, params.clone()).await;
+        assert_eq!(seen.len(), 1, "{params}: {seen:?}");
+        assert_eq!(
+            seen[0]["conflict_claim_a"],
+            json!(open),
+            "the stranger reads only the lesson over public claims: {params}"
+        );
+    }
+    assert!(
+        learning_events(&pool, &state, stranger, json!({"claim_id": private}))
+            .await
+            .is_empty()
+    );
+    // On the test's privileged pool no row security helps: the predicate alone.
+    let ViewerExtractor(outsider) = viewer(&pool, stranger).await;
+    let alone = epigraph_db::LearningEventRepository::list(&pool, &outsider, None, None, None, 10)
+        .await
+        .expect("list");
+    assert_eq!(alone.len(), 1, "the predicate hides the lesson by itself");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn counterfactuals_are_gated_on_both_claims(pool: PgPool) {
+    let state = state_without_a_raw_pool(&pool).await;
+    let (owner, group) = seed_agent_with_group(&pool, "cf-owner").await;
+    let (stranger, _) = seed_agent_with_group(&pool, "cf-stranger").await;
+    let private = seed_group_claim(&pool, owner, group, "private").await;
+    let open = seed_public_claim(&pool, owner, "public").await;
+    let store = |caller: Uuid, pair: (Uuid, Uuid)| {
+        let (pool, state) = (pool.clone(), state.clone());
+        async move {
+            conflicts::store_counterfactuals(
+                write_scope(caller),
+                viewer(&pool, caller).await,
+                State(state),
+                Path(pair),
+                body(json!({"scenario_a": {"t": "a"}, "scenario_b": {"t": "b"}})),
+            )
+            .await
+        }
+    };
+    let read = |caller: Uuid| {
+        let (pool, state) = (pool.clone(), state.clone());
+        async move {
+            let Json(out) = conflicts::get_counterfactuals(
+                viewer(&pool, caller).await,
+                State(state),
+                Path((private, open)),
+            )
+            .await
+            .expect("get");
+            out["counterfactuals"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a list: {out}"))
+                .len()
+        }
+    };
+
+    let refused = store(stranger, (open, private)).await;
+    assert!(
+        matches!(&refused, Err(ApiError::NotFound { id, .. }) if *id == private.to_string()),
+        "{refused:?}"
+    );
+    assert_eq!(read(owner).await, 0, "the refused store wrote nothing");
+    let _ = store(owner, (open, private))
+        .await
+        .expect("the owner stores");
+    assert_eq!(read(owner).await, 1, "either order finds the pair");
+    assert_eq!(read(stranger).await, 0, "one unreadable claim hides it");
+    // On the test's privileged pool no row security helps: the predicate alone.
+    let ViewerExtractor(outsider) = viewer(&pool, stranger).await;
+    let alone =
+        epigraph_db::CounterfactualRepository::get_for_claims(&pool, &outsider, private, open)
+            .await
+            .expect("get_for_claims");
+    assert!(alone.is_empty(), "the predicate hides the pair by itself");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn silence_check_reads_without_the_raw_pool(pool: PgPool) {
+    let state = state_without_a_raw_pool(&pool).await;
+    let (agent, _) = seed_agent_with_group(&pool, "silence-agent").await;
+    let _ = conflicts::silence_check(viewer(&pool, agent).await, State(state))
+        .await
+        .expect("silence check");
+}

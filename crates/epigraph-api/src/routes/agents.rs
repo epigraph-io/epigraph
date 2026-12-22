@@ -516,9 +516,10 @@ pub async fn get_agent(
 }
 
 /// A viewer-stamped connection for `handler`, or the 500 every scoped read in
-/// this file answers when none can be had.
+/// this file (and the conflict reads) answers when
+/// none can be had.
 #[cfg(feature = "db")]
-async fn scoped_read<'s>(
+pub(crate) async fn scoped_read<'s>(
     state: &'s AppState,
     viewer: &epigraph_db::Viewer,
     handler: &'static str,

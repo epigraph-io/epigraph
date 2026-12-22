@@ -952,7 +952,12 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 87 -> 86 (same backlog): `forget_convention` holds no pool alias; the truth
 /// update of a public convention joins its `AppState::write_as` transaction
 /// (`routes/conventions.rs` 2 -> 1).
-const HIGH_WATER: usize = 86;
+/// 86 -> 78 (backlog 30c84267): `resolve_conflict`, `store_counterfactuals`,
+/// `get_counterfactuals`, `list_learning_events` and `silence_check` hold a
+/// `Viewer` and run on the caller's stamped connection
+/// (`routes/conflicts.rs` 8 -> 0, key DELETED: `HIGH_WATER_FILES` falls by one
+/// with it).
+const HIGH_WATER: usize = 78;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1033,7 +1038,8 @@ const HIGH_WATER: usize = 86;
 /// 29 -> 28 when `routes/political.rs` was deleted (backlog bd13e0e0).
 /// 28 -> 26 when `routes/edges.rs` and `routes/versioning.rs` reached zero
 /// (backlog 95c3f4fc).
-const HIGH_WATER_FILES: usize = 26;
+/// 26 -> 25 when `routes/conflicts.rs` reached zero (backlog 30c84267).
+const HIGH_WATER_FILES: usize = 25;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1133,9 +1139,11 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 52b96600, finding F-SHARD4-A1): `compose_subgraphs` takes a `Viewer`
     // and runs its two neighborhood walks and its belief read on ONE
     // `AppState::read_as` connection, through repo fns that splice it.
-    // 12 before this PR. `classify_conflict` is the pilot conversion onto
-    // `AppState::read_as`; see `epigraph-api/tests/scoped_read_is_fail_closed.rs`.
-    ("routes/conflicts.rs", 8),
+    // `routes/conflicts.rs` was 12 and is GONE, not zeroed. `classify_conflict`
+    // was the pilot conversion onto `AppState::read_as` (see
+    // `epigraph-api/tests/scoped_read_is_fail_closed.rs`); the last 8 sites
+    // followed (backlog 30c84267). Pinned by
+    // `epigraph-api/tests/activity_conflict_routes_app_role.rs`.
     // 5 before conversion shard 5, which moved `list_contexts`, `get_context`,
     // `list_active_contexts` and `frame_contexts` onto `AppState::read_as`. The
     // one that remains is `create_context`, which WRITES through its alias:
@@ -1571,9 +1579,11 @@ fn the_scan_root_resolves_and_is_not_empty() {
         files.len()
     );
     let measured = measure();
+    // A floor for a broken needle, not a count: >40 until conversions brought
+    // the tree to 40 files (backlog 30c84267).
     assert!(
-        measured.len() > 40,
-        "expected >40 files to carry at least one {NEEDLE} site; found {}. \
+        measured.len() > 20,
+        "expected >20 files to carry at least one {NEEDLE} site; found {}. \
          A scanner that suddenly finds almost nothing has broken, not been fixed.",
         measured.len()
     );
