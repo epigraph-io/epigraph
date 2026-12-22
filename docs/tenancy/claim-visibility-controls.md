@@ -427,7 +427,7 @@ rows. Pinned evidence keeps its pin owner. Edges take the meet as usual, since n
 group-to-group moves are not blocked. One `security_events` row, `claim.shared_with_team`, is
 written. `narrow_claims` (396) is the way back; there is no `team → other team`.
 
-**Saved revisions (migration 440, share-with-team ruling R9).** With `p_hull` the act also moves
+**Saved revisions (migration 456, share-with-team ruling R9).** With `p_hull` the act also moves
 the claims' saved revisions: the `supersedes` chain both ways and the step-lineage siblings, to a
 fixed point, among the rows of `H` only. Each round is locked before the next is read, so a
 revision committed while the act waited is taken along; one that changed after it was read fails
@@ -443,7 +443,7 @@ the call (`VIS04`), and a retry reads the new state.
 * The audit row's `claim_ids` names every moved id (396's undo window matches on it), and
   `named_claim_ids` and `hull` say what was asked.
 
-The three-argument form is the same act without revisions, for a binary built before 440.
+The three-argument form is the same act without revisions, for a binary built before 456.
 Publicize takes no revisions: publishing a draft's history is a separate decision, so the answer
 lists the revisions that stay behind instead.
 

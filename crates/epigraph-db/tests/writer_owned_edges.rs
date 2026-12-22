@@ -1514,15 +1514,15 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
     assert_ne!(head.0, BODY_120, "at head the body is 430's, not 120's");
     assert_eq!((head.1.as_str(), &head.2), ("epigraph_maintenance", &path));
 
-    let undo_440 = std::fs::read_to_string(concat!(
+    let undo_456 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/runbooks/440-undo.sql"
+        "/../../docs/runbooks/456-undo.sql"
     ))
-    .expect("read 440's undo");
-    sqlx::raw_sql(&undo_440)
+    .expect("read 456's undo");
+    sqlx::raw_sql(&undo_456)
         .execute(&pool)
         .await
-        .expect("440's undo applies first");
+        .expect("456's undo applies first");
     let undo_439 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/439-undo.sql"
@@ -1531,7 +1531,7 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
     sqlx::raw_sql(&undo_439)
         .execute(&pool)
         .await
-        .expect("439's undo applies next");
+        .expect("455's undo applies next");
     let undo_430 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/runbooks/430-undo.sql"

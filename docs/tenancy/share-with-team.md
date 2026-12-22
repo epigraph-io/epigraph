@@ -354,7 +354,7 @@ everything in terms of that set.
     forbidden");
   * plus the **lineage hull**, unless the caller opts out (included by default, R9).
 * **The lineage hull.** The `supersedes` chain in both directions, plus `step_lineage_id`
-  siblings, to a fixed point (migration 440, `epigraph_share_claims_with_team(.., p_hull)`).
+  siblings, to a fixed point (migration 456, `epigraph_share_claims_with_team(.., p_hull)`).
   * The problem it solves: share a successor and leave its predecessor private, and every team
     member reads a `supersedes` UUID that resolves to nothing. That is an existence oracle on
     the private corpus.
@@ -363,7 +363,7 @@ everything in terms of that set.
     not mentioned at all, because naming it would be the oracle; and a rejected proposal stays
     behind, with whatever lies past it.
   * Not 080's `epigraph_content_lineage_hull`: that reads every group's rows, so its answer and
-    its size would tell the caller about revisions they may not read, and it takes no lock. 440's
+    its size would tell the caller about revisions they may not read, and it takes no lock. 456's
     walk reads the source group's rows only and locks each round before it reads the next.
   * No truncation: the call is refused (`VIS03`) past 500 rows in all. The undo works from the
     audit row's `claim_ids`, which names every moved revision, and never re-walks the hull.

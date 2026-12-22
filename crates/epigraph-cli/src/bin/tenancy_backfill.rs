@@ -4180,7 +4180,7 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_share_claims_with_team(uuid[], uuid, text)",
         true,
     ),
-    // 440: the act itself; the three-argument form above is its wrapper for
+    // 456: the act itself; the three-argument form above is its wrapper for
     // an older binary.
     (
         "epigraph_share_claims_with_team",

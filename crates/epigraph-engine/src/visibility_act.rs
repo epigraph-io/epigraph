@@ -211,7 +211,7 @@
 //!
 //! Workflow lineages are not walked (their moves stay an operator act).
 //!
-//! # Saved revisions (migration 440, ruling R9)
+//! # Saved revisions (migration 456, ruling R9)
 //!
 //! A share takes each claim's saved revisions along (`hull`, the front ends'
 //! default): the definer finds and moves the ones private to the same home
@@ -310,7 +310,7 @@ pub async fn publicize_claims(
 
 /// `share_claims_with_team` (migration 215 section 5), then the refold of
 /// every claim it shared, the saved revisions it took along (`hull`,
-/// migration 440) included. See the module doc.
+/// migration 456) included. See the module doc.
 ///
 /// # Errors
 /// As [`publicize_claims`].
@@ -785,7 +785,7 @@ pub enum WideningAct {
     ShareWithTeam {
         /// The team.
         group_id: Uuid,
-        /// Take the claims' saved revisions along (migration 440).
+        /// Take the claims' saved revisions along (migration 456).
         hull: bool,
     },
 }

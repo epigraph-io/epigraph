@@ -1,4 +1,4 @@
-//! Migration 440 (share-with-team P1, `docs/tenancy/share-with-team.md`
+//! Migration 456 (share-with-team P1, `docs/tenancy/share-with-team.md`
 //! ruling R9): a share takes the claims' saved revisions with them.
 //!
 //! What these pin, on the application role and a fresh database:
@@ -601,17 +601,17 @@ async fn functions(pool: &PgPool) -> Vec<String> {
 
 fn undo() -> String {
     std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/440-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/456-undo.sql"),
     )
-    .expect("440-undo.sql")
+    .expect("456-undo.sql")
 }
 
 #[sqlx::test(migrations = false)]
-async fn the_440_undo_returns_the_functions_below_440(pool: PgPool) {
-    migrate(&pool, 439).await.expect("migrate below 440");
+async fn the_456_undo_returns_the_functions_below_456(pool: PgPool) {
+    migrate(&pool, 455).await.expect("migrate below 456");
     let before = functions(&pool).await;
-    migrate(&pool, 440).await.expect("migrate through 440");
-    assert_ne!(functions(&pool).await, before, "CALIBRATION: 440 applied");
+    migrate(&pool, 456).await.expect("migrate through 456");
+    assert_ne!(functions(&pool).await, before, "CALIBRATION: 456 applied");
     for run in ["first", "second"] {
         sqlx::raw_sql(&undo())
             .execute(&pool)
@@ -623,7 +623,7 @@ async fn the_440_undo_returns_the_functions_below_440(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn migration_and_undo_refuse_over_a_foreign_body(pool: PgPool) {
-    migrate(&pool, 439).await.expect("migrate below 440");
+    migrate(&pool, 455).await.expect("migrate below 456");
     sqlx::raw_sql(
         "DO $f$ BEGIN EXECUTE replace(pg_get_functiondef(to_regprocedure( \
              'public.epigraph_share_claims_with_team(uuid[], uuid, text)')), \
@@ -633,7 +633,7 @@ async fn migration_and_undo_refuse_over_a_foreign_body(pool: PgPool) {
     .await
     .expect("forge");
     let before = functions(&pool).await;
-    let err = migrate(&pool, 440).await.expect_err("440 refuses");
+    let err = migrate(&pool, 456).await.expect_err("456 refuses");
     assert!(
         format!("{err:?}").contains("nothing was changed"),
         "{err:?}"

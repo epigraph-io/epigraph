@@ -2350,7 +2350,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "preview_share_with_team_conn",
         "CLASSIFY through 206's definer `epigraph_share_claims_with_team`, as \
          `preview_publicize_conn`: never acting, always rolled back, the definer's own \
-         classification of the ids the caller passed and, on request (440), of their saved \
+         classification of the ids the caller passed and, on request (456), of their saved \
          revisions private to the caller's own home group.",
     ),
     (

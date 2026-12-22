@@ -1,4 +1,4 @@
--- 440: a share takes the claims' saved revisions with them, unless the
+-- 456: a share takes the claims' saved revisions with them, unless the
 -- caller opts out (share-with-team P1, `docs/tenancy/share-with-team.md`
 -- ruling R9 and section 3.1).
 --
@@ -17,7 +17,7 @@
 -- WHAT THIS FILE CHANGES
 -- ===================================================================
 --
---   1. `epigraph_share_claims_with_team(ids, group, reason, p_hull)`, 439's
+--   1. `epigraph_share_claims_with_team(ids, group, reason, p_hull)`, 455's
 --      body with the lineage step. With `p_hull` the act moves the named
 --      claims AND their saved revisions (the `supersedes` chain both ways
 --      and the step-lineage siblings, to a fixed point) that are private to
@@ -44,13 +44,13 @@
 -- PRECONDITION, DEPLOY AND UNDO
 -- ===================================================================
 --
--- GUARD: applies only over 439's three-argument body (md5 of `prosrc`);
+-- GUARD: applies only over 455's three-argument body (md5 of `prosrc`);
 -- anything else fails it loudly (55000, nothing changed).
 --
 -- Deploy: this file BEFORE the binary built with it (that binary calls the
 -- four-argument form); an older binary keeps working on the wrapper. Undo:
--- `docs/runbooks/440-undo.sql`, after rolling the binary back and before
--- `docs/runbooks/439-undo.sql`.
+-- `docs/runbooks/456-undo.sql`, after rolling the binary back and before
+-- `docs/runbooks/455-undo.sql`.
 
 SET LOCAL lock_timeout = '3s';
 
@@ -59,9 +59,9 @@ DECLARE v_share text;
 BEGIN
     SELECT md5(p.prosrc) INTO v_share FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_share_claims_with_team(uuid[], uuid, text)');
-    IF v_share IS DISTINCT FROM 'e91ecd3ee073d5fa6734d4d5d5155a0b' THEN
-        RAISE EXCEPTION '440: epigraph_share_claims_with_team (prosrc md5 %) is not the body '
-                        'this file was written from (439''s); re-state the merged body in a '
+    IF v_share IS DISTINCT FROM '74d6a15866322bb3ff1a5c3fbacdfba5' THEN
+        RAISE EXCEPTION '456: epigraph_share_claims_with_team (prosrc md5 %) is not the body '
+                        'this file was written from (455''s); re-state the merged body in a '
                         'later migration instead; nothing was changed',
                         COALESCE(v_share, '(absent)')
             USING ERRCODE = '55000';
@@ -69,7 +69,7 @@ BEGIN
 END $$;
 
 -- ===================================================================
--- 1. THE ACT: 439's body; delta = sections 1 to 3 of the header
+-- 1. THE ACT: 455's body; delta = sections 1 to 3 of the header
 -- ===================================================================
 
 CREATE FUNCTION public.epigraph_share_claims_with_team(
@@ -121,7 +121,7 @@ BEGIN
                         'changed' USING ERRCODE = '22023';
     END IF;
 
-    -- 439 section 1: a registered person acts, and nobody else.
+    -- 455 section 1: a registered person acts, and nobody else.
     v_person := public.epigraph_is_human_operator(v_principal);
 
     SELECT a.operator_group_id INTO v_home FROM public.epigraph_operator_actor(v_principal) a;
@@ -130,7 +130,7 @@ BEGIN
          WHERE g.did_key = 'did:epigraph:personal:' || v_principal::text
            AND g.kind = 'personal';
     END IF;
-    -- 439 section 3: a registered person who still carries an operator link
+    -- 455 section 3: a registered person who still carries an operator link
     -- acts from the OPERATOR's personal group. That group is another
     -- person's, so only what the caller wrote there is theirs to share.
     v_home_linked := v_home IS NOT NULL AND NOT EXISTS (
@@ -147,12 +147,12 @@ BEGIN
         SELECT 1 FROM public.epigraph_writable_teams(v_principal) t
          WHERE t.group_id = p_group_id AND t.via = 'own');
 
-    -- 439 section 4 (spec R2): who reads the home group and not the target.
+    -- 455 section 4 (spec R2): who reads the home group and not the target.
     IF v_person AND v_home_writer AND v_team_ok THEN
         v_losing := public.epigraph_share_readers_losing(v_principal, v_home, p_group_id);
     END IF;
 
-    -- 440 section 1: the named claims' saved revisions, private to the same
+    -- 456 section 1: the named claims' saved revisions, private to the same
     -- home group. Each round LOCKS the frontier and only then reads what it
     -- leads to: a supersede updates the row it supersedes, so once a row is
     -- locked no new revision of it can commit unseen. The walk reads and
@@ -220,7 +220,7 @@ BEGIN
       WHERE c.id = ANY(v_ids) AND c.visibility::text = 'group'
         AND c.owner_group_id = ANY(COALESCE(v_readable, ARRAY[]::uuid[]))
       ORDER BY c.id FOR NO KEY UPDATE;
-    -- 439 section 2: their evidence too, so that a seal in flight on it is
+    -- 455 section 2: their evidence too, so that a seal in flight on it is
     -- waited for and then seen (`FOR UPDATE` conflicts with the seal row's
     -- foreign-key check; `FOR NO KEY UPDATE` does not).
     PERFORM 1 FROM public.evidence ev
@@ -245,7 +245,7 @@ BEGIN
                THEN public.epigraph_visibility_act_block(c.id, false)
              WHEN NOT v_team_ok THEN 'refused_not_team_writer'
              WHEN v_losing > 0 THEN 'refused_share_readers_losing'
-             -- 440 section 2: a revision the caller reads in a THIRD group.
+             -- 456 section 2: a revision the caller reads in a THIRD group.
              WHEN p_hull AND EXISTS (
                     SELECT 1 FROM public.claims o
                      WHERE (o.id = c.supersedes OR o.supersedes = c.id
@@ -420,7 +420,7 @@ DO $$ BEGIN
         EXECUTE 'ALTER FUNCTION public.epigraph_share_claims_with_team(uuid[], uuid, text) '
                 'OWNER TO epigraph_maintenance';
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 440 bodies stay '
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 456 bodies stay '
                      'owned by the migrating role. Run `epigraph-tenancy-backfill verify` '
                      'before deploying.';
     END IF;

@@ -166,7 +166,7 @@ pub struct VisibilityActOutcome {
     /// `publicized` / `already_public`, or `shared`.
     pub outcome: String,
     /// `None` for a claim the call named. For a saved revision that a share
-    /// takes along (migration 440), the claim it is a revision of: a named
+    /// takes along (migration 456), the claim it is a revision of: a named
     /// one, or another revision.
     pub revision_of: Option<Uuid>,
 }
@@ -519,7 +519,7 @@ fn refusal_text(outcome: &str) -> &'static str {
             "an edge on the claim or its evidence is sealed (encrypted) for the group that owns \
              it now; unseal it first"
         }
-        // Migration 440.
+        // Migration 456.
         "refused_lineage_elsewhere" => {
             "a saved revision of the claim is in another group, and the target team could not \
              open it; move that revision too, or share without revisions (hull: false)"
@@ -1040,7 +1040,7 @@ impl ClaimRepository {
 
     /// Move private claims (`('group', home)`) into a team the session principal
     /// writes. All or nothing. One `claim.shared_with_team` audit row is written
-    /// (migration 206 section 5). With `hull` (migration 440) their saved
+    /// (migration 206 section 5). With `hull` (migration 456) their saved
     /// revisions private to the same home group move too, and the outcomes
     /// list them ([`VisibilityActOutcome::revision_of`]).
     ///

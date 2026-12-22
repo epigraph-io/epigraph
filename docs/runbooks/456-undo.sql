@@ -1,25 +1,25 @@
 -- ===================================================================
--- 440-undo.sql: take migration 440 (a share takes the claims' saved
+-- 456-undo.sql: take migration 456 (a share takes the claims' saved
 -- revisions with them) back out, in ONE transaction, on the migration
 -- (superuser) DSN.
 --
--- WHAT IT DOES: re-states 439's three-argument
+-- WHAT IT DOES: re-states 455's three-argument
 -- `epigraph_share_claims_with_team`, byte for byte, and drops the
 -- four-argument form. CREATE OR REPLACE keeps owner and ACL.
 --
--- GUARD: it refuses (55000, nothing changed) unless each body is 440's or
--- the state is already 439's, so it never reverts a later re-statement.
+-- GUARD: it refuses (55000, nothing changed) unless each body is 456's or
+-- the state is already 455's, so it never reverts a later re-statement.
 -- Idempotent.
 --
--- ORDER: roll the binary back FIRST (a binary built with 440 calls the
+-- ORDER: roll the binary back FIRST (a binary built with 456 calls the
 -- four-argument form); then this file, BEFORE
--- `docs/runbooks/439-undo.sql`.
+-- `docs/runbooks/455-undo.sql`.
 --
--- WHAT IT LEAVES: revisions shared while 440 was applied, with their audit
+-- WHAT IT LEAVES: revisions shared while 456 was applied, with their audit
 -- rows (`claim_ids` names them, so `narrow_claims` still undoes them inside
--- the window); and 440's `_sqlx_migrations` row (delete it as well if 440 is
+-- the window); and 456's `_sqlx_migrations` row (delete it as well if 456 is
 -- to be re-applied by `epigraph-migrate`):
---   DELETE FROM _sqlx_migrations WHERE version = 440;
+--   DELETE FROM _sqlx_migrations WHERE version = 456;
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
@@ -33,17 +33,17 @@ BEGIN
      WHERE p.oid = to_regprocedure(
            'public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)');
     IF NOT COALESCE((v_three = '53473ec59fbd9da6a78907b9012490ce'
-                     AND v_four = 'd10d454248a4e95ae011fa2b299bf54b')
-                    OR (v_three = 'e91ecd3ee073d5fa6734d4d5d5155a0b' AND v_four IS NULL), false) THEN
-        RAISE EXCEPTION '440-undo: epigraph_share_claims_with_team (prosrc md5 %, with revisions '
-                        '%) is neither 440''s nor 439''s; a later migration re-stated it, undo '
+                     AND v_four = '4b10a845638d68b9b86b461b9ae5d11f')
+                    OR (v_three = '74d6a15866322bb3ff1a5c3fbacdfba5' AND v_four IS NULL), false) THEN
+        RAISE EXCEPTION '456-undo: epigraph_share_claims_with_team (prosrc md5 %, with revisions '
+                        '%) is neither 456''s nor 455''s; a later migration re-stated it, undo '
                         'that first; nothing was changed',
                         COALESCE(v_three, '(absent)'), COALESCE(v_four, '(absent)')
             USING ERRCODE = '55000';
     END IF;
 END $$;
 
--- 439's body, byte for byte.
+-- 455's body, byte for byte.
 CREATE OR REPLACE FUNCTION public.epigraph_share_claims_with_team(
     p_claim_ids uuid[], p_group_id uuid, p_reason text)
 RETURNS TABLE (claim_id uuid, outcome text)
@@ -84,7 +84,7 @@ BEGIN
                         'changed' USING ERRCODE = '22023';
     END IF;
 
-    -- 439 section 1: a registered person acts, and nobody else.
+    -- 455 section 1: a registered person acts, and nobody else.
     v_person := public.epigraph_is_human_operator(v_principal);
 
     SELECT a.operator_group_id INTO v_home FROM public.epigraph_operator_actor(v_principal) a;
@@ -93,7 +93,7 @@ BEGIN
          WHERE g.did_key = 'did:epigraph:personal:' || v_principal::text
            AND g.kind = 'personal';
     END IF;
-    -- 439 section 3: a registered person who still carries an operator link
+    -- 455 section 3: a registered person who still carries an operator link
     -- acts from the OPERATOR's personal group. That group is another
     -- person's, so only what the caller wrote there is theirs to share.
     v_home_linked := v_home IS NOT NULL AND NOT EXISTS (
@@ -110,7 +110,7 @@ BEGIN
         SELECT 1 FROM public.epigraph_writable_teams(v_principal) t
          WHERE t.group_id = p_group_id AND t.via = 'own');
 
-    -- 439 section 4 (spec R2): who reads the home group and not the target.
+    -- 455 section 4 (spec R2): who reads the home group and not the target.
     IF v_person AND v_home_writer AND v_team_ok THEN
         v_losing := public.epigraph_share_readers_losing(v_principal, v_home, p_group_id);
     END IF;
@@ -120,7 +120,7 @@ BEGIN
       WHERE c.id = ANY(v_ids) AND c.visibility::text = 'group'
         AND c.owner_group_id = ANY(COALESCE(v_readable, ARRAY[]::uuid[]))
       ORDER BY c.id FOR NO KEY UPDATE;
-    -- 439 section 2: their evidence too, so that a seal in flight on it is
+    -- 455 section 2: their evidence too, so that a seal in flight on it is
     -- waited for and then seen (`FOR UPDATE` conflicts with the seal row's
     -- foreign-key check; `FOR NO KEY UPDATE` does not).
     PERFORM 1 FROM public.evidence ev
