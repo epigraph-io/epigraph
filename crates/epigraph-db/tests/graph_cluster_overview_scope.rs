@@ -31,7 +31,8 @@ use epigraph_db::GraphViewRepository;
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
-    public_viewer, seed_agent_with_group, seed_group_claim, seed_public_claim, world_group,
+    public_viewer, seed_agent_with_group, seed_group_claim, seed_human_operator, seed_public_claim,
+    verb_team_group, verb_team_group_add, world_group,
 };
 
 struct Cast {
@@ -329,6 +330,24 @@ async fn a_member_of_two_frames_and_two_runs_counts_once(pool: PgPool) {
     );
 }
 
+/// Two frames holding equally many readable members: the lower id is dominant.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dominant_frame_tie_goes_to_the_lower_frame_id(pool: PgPool) {
+    let c = cast(&pool).await;
+    let (f1, f2) = frames(&pool).await;
+    let r = run(&pool).await;
+    let only = cluster(&pool, r).await;
+    for frame in [f2, f1, f1, f2] {
+        let id = c.claim(&pool, Who::Public, None).await;
+        in_frame(&pool, id, frame).await;
+        join(&pool, r, only, id).await;
+    }
+    assert_eq!(
+        overview(&pool, &c.outsider, r, None, None).await.clusters,
+        vec![row(only, f1.to_string(), 4, None, Some(f1))]
+    );
+}
+
 /// The frameless label of a degraded run is the job's `unframed`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_degraded_run_labels_a_frameless_cluster_unframed(pool: PgPool) {
@@ -563,6 +582,69 @@ async fn node_edges_drop_a_private_edge_between_public_members(pool: PgPool) {
             .iter()
             .all(|e| (e.source_id, e.target_id) == (source, target)));
         assert_eq!(rows.iter().filter(|e| e.is_allowed).count(), allowed);
+    }
+}
+
+/// An edge owned by one group and co-owned by another is readable only by a
+/// member of BOTH, in the overview weights and in the expansion. Both endpoints
+/// are public, so the edge's own two owners are all that can hide it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_co_owned_edge_needs_membership_in_both_groups(pool: PgPool) {
+    let c = cast(&pool).await;
+    let (in_a, _) = seed_human_operator(&pool, "gco-a").await;
+    let (in_b, _) = seed_human_operator(&pool, "gco-b").await;
+    let (in_both, _) = seed_human_operator(&pool, "gco-both").await;
+    let a = verb_team_group(&pool, "gco team a", in_a).await;
+    let b = verb_team_group(&pool, "gco team b", in_b).await;
+    for team in [a, b] {
+        verb_team_group_add(&pool, team, in_both, "reader").await;
+    }
+
+    let r = run(&pool).await;
+    let (x, y) = (cluster(&pool, r).await, cluster(&pool, r).await);
+    let source = c.claim(&pool, Who::Public, None).await;
+    let target = c.claim(&pool, Who::Public, None).await;
+    join(&pool, r, x, source).await;
+    join(&pool, r, y, target).await;
+    let id = edge(&pool, source, target, "supports").await;
+
+    // Either group in either column: the predicate may not check one of them.
+    for (owner, co_owner) in [(a, b), (b, a)] {
+        let stored: (String, Uuid, Option<Uuid>) = sqlx::query_as(
+            "UPDATE edges SET visibility = 'group', owner_group_id = $2, co_owner_group_id = $3 \
+             WHERE id = $1 RETURNING visibility::text, owner_group_id, co_owner_group_id",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(co_owner)
+        .fetch_one(&pool)
+        .await
+        .expect("co-own the edge");
+        assert_eq!(
+            stored,
+            ("group".to_string(), owner, Some(co_owner)),
+            "CALIBRATION: the forced ownership must stick"
+        );
+
+        for (who, agent, seen) in [("a", in_a, 0), ("b", in_b, 0), ("both", in_both, 1)] {
+            let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+            let weights = GraphViewRepository::cluster_overview_edges(
+                &pool,
+                &viewer,
+                r,
+                &["supports"],
+                None,
+                None,
+            )
+            .await
+            .expect("cluster_overview_edges");
+            assert_eq!(weights.len(), seen, "overview, a member of {who}");
+            let edges =
+                GraphViewRepository::cluster_node_edges(&pool, &viewer, &[source, target], None)
+                    .await
+                    .expect("cluster_node_edges");
+            assert_eq!(edges.len(), seen, "expand, a member of {who}");
+        }
     }
 }
 
