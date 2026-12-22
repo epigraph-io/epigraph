@@ -70,7 +70,7 @@ async fn viewer(pool: &PgPool, agent: Uuid) -> Viewer {
 /// (`owner_id`) is NOT that agent, so the pre-OA1 token-owner rule is not what
 /// admits it.
 fn human(agent: Uuid, scopes: &[&str]) -> RequireScopeWrite {
-    RequireScopeWrite(AuthContext {
+    RequireScopeWrite::check(AuthContext {
         client_id: Uuid::new_v4(),
         agent_id: Some(agent),
         owner_id: Some(Uuid::new_v4()),
@@ -83,6 +83,7 @@ fn human(agent: Uuid, scopes: &[&str]) -> RequireScopeWrite {
         admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
         delegated_by: None,
     })
+    .expect("the token holds claims:write")
 }
 
 async fn claim_of(

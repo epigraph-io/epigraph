@@ -122,7 +122,7 @@ async fn http_supersede_embeds_the_replacement_on_the_app_role(pool: PgPool) {
     let resp = epigraph_api::routes::versioning::supersede_claim(
         ViewerExtractor(viewer),
         State(state),
-        RequireScopeWrite(writer_token(agent)),
+        RequireScopeWrite::check(writer_token(agent)).expect("the token holds claims:write"),
         Path(old),
         Json(req),
     )

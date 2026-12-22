@@ -191,7 +191,8 @@ async fn the_supersede_route_attests_its_edges_with_the_api_key(pool: PgPool) {
     let _written = epigraph_api::routes::versioning::supersede_claim(
         viewer(&pool, caller).await,
         State(state.clone()),
-        RequireScopeWrite(writer(caller).expect("a token").0),
+        RequireScopeWrite::check(writer(caller).expect("a token").0)
+            .expect("the token holds claims:write"),
         Path(old),
         Json(
             serde_json::from_value(json!({
@@ -219,7 +220,8 @@ async fn the_dedup_route_attests_its_identity_edge_with_the_api_key(pool: PgPool
     let _written = epigraph_api::routes::versioning::mark_duplicate(
         viewer(&pool, caller).await,
         State(state.clone()),
-        RequireScopeWrite(writer(caller).expect("a token").0),
+        RequireScopeWrite::check(writer(caller).expect("a token").0)
+            .expect("the token holds claims:write"),
         Path(dup),
         Json(
             serde_json::from_value(json!({"canonical_id": canon, "reason": "same"}))

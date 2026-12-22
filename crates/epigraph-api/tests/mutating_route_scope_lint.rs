@@ -23,6 +23,8 @@
 //!   `check_scopes(` / `has_scope(` call's arguments. For [`Gate::Via`], the handler calls
 //!   the named helper and the helper's body shows the scope that way.
 //! * [`every_exemption_says_why`]: a [`Gate::Exempt`] carries a reason.
+//! * [`no_source_builds_a_scope_extractor_unchecked`]: outside test modules, a
+//!   `RequireScope*` extractor is only extracted, or built with its `check`.
 //! * [`the_scope_evidence_scanner_is_not_vacuous`]: calibration. A handler
 //!   with no gate yields no evidence; each accepted spelling yields its scope.
 //!
@@ -697,5 +699,252 @@ fn the_scope_evidence_scanner_is_not_vacuous() {
                 "n::replace".to_string()
             ),
         ]
+    );
+}
+
+/// `src`, comments stripped, without its test modules: each column-0
+/// `#[cfg(test)]` or `#[cfg(all(test, ..))]` `mod`, up to the first column-0
+/// `}`. Ending early (a raw string with a `}` line) leaves more to scan, not
+/// less.
+fn without_test_modules(src: &str) -> String {
+    let mut out = String::new();
+    let mut lines = strip_comments(src)
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .peekable();
+    while let Some(line) = lines.next() {
+        if !(line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test,")) {
+            out.push_str(&line);
+            out.push('\n');
+            continue;
+        }
+        while lines
+            .peek()
+            .is_some_and(|l| l.trim().is_empty() || l.starts_with("#["))
+        {
+            lines.next();
+        }
+        let opens_module = lines.peek().is_some_and(|l| {
+            let decl = l
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub ");
+            decl.starts_with("mod ") && l.ends_with('{')
+        });
+        if opens_module {
+            for l in lines.by_ref() {
+                if l == "}" {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every `src/**/*.rs` file, as `(path, source without test modules)`.
+fn all_sources() -> Vec<(String, String)> {
+    let mut dirs = vec![src_dir()];
+    let mut out = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("src is readable") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let raw = std::fs::read_to_string(&path).expect("source is UTF-8");
+                out.push((path.display().to_string(), without_test_modules(&raw)));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The byte ranges of every identifier in `src` that starts `RequireScope`.
+fn extractor_mentions(src: &str) -> Vec<(usize, usize)> {
+    src.match_indices("RequireScope")
+        .filter(|(at, _)| !src[..*at].ends_with(is_ident))
+        .map(|(at, _)| {
+            let len = src[at..].find(|c| !is_ident(c)).unwrap_or(src.len() - at);
+            (at, at + len)
+        })
+        .collect()
+}
+
+/// `text` without a trailing path prefix (`crate::middleware::bearer::`) or
+/// trailing whitespace.
+fn before_path(text: &str) -> &str {
+    let mut t = text.trim_end();
+    while let Some(head) = t.strip_suffix("::") {
+        t = head.trim_end().trim_end_matches(is_ident).trim_end();
+    }
+    t
+}
+
+/// The brackets still open at `at`, innermost first, as their byte offsets.
+/// Stops after the first `{`, or at a `;` outside every closed bracket.
+fn open_brackets(src: &str, at: usize) -> Vec<usize> {
+    let b = src.as_bytes();
+    let (mut closed, mut open) = (Vec::new(), Vec::new());
+    for i in (0..at).rev() {
+        match b[i] {
+            // The `>` of `->` and `=>` closes nothing.
+            b'>' if i > 0 && matches!(b[i - 1], b'-' | b'=') => {}
+            c @ (b')' | b']' | b'}' | b'>') => closed.push(c),
+            b'<' => {
+                if closed.last() == Some(&b'>') {
+                    closed.pop();
+                } else if closed.is_empty() {
+                    open.push(i);
+                }
+            }
+            c @ (b'(' | b'[' | b'{') => {
+                while closed.last() == Some(&b'>') {
+                    closed.pop();
+                }
+                if closed.pop().is_none() {
+                    open.push(i);
+                    if c == b'{' {
+                        break;
+                    }
+                }
+            }
+            b';' if closed.is_empty() => break,
+            _ => {}
+        }
+    }
+    open
+}
+
+/// Whether the extractor named at `src[at..end]` is used as the framework
+/// means it to be: extracted in a parameter, named as a type, imported under
+/// its own name, or built with `check`. Everything else (the tuple
+/// constructor called or passed as a function, a struct literal, an alias) can
+/// make one without a scope check, so the list is of what is allowed.
+fn is_checked_use(src: &str, at: usize, end: usize) -> bool {
+    let before = before_path(&src[..at]);
+    let after = src[end..].trim_start();
+    if before.ends_with("require_scope_extractor!(") {
+        return true;
+    }
+    if let Some(item) = after.strip_prefix("::") {
+        return item.trim_start().starts_with("check(");
+    }
+    if after.starts_with('(') {
+        // `RequireScopeWrite(auth): RequireScopeWrite` in a parameter list.
+        let rest = after[close_of(after, 0)..].trim_start();
+        return rest.starts_with(':') && !rest.starts_with("::");
+    }
+    let statement = &src[src[..at].rfind(';').map_or(0, |i| i + 1)..at];
+    let in_use_item = statement
+        .match_indices("use ")
+        .any(|(i, _)| !statement[..i].ends_with(is_ident));
+    if in_use_item {
+        return after.starts_with([',', '}', ';']);
+    }
+    if before.ends_with("->") {
+        return true;
+    }
+    if before.ends_with('<') {
+        return after.starts_with([',', '>']);
+    }
+    if before.ends_with(':') {
+        // `field: RequireScopeWrite,` in braces may be a value, so it needs
+        // the parameter list's `(` around it.
+        let in_parens = open_brackets(src, at)
+            .first()
+            .is_some_and(|i| src.as_bytes()[*i] == b'(');
+        return after.starts_with(['=', '|', '>']) || (in_parens && after.starts_with([',', ')']));
+    }
+    false
+}
+
+/// The lines of `src` that use an extractor any other way.
+fn unchecked_uses(src: &str) -> Vec<String> {
+    extractor_mentions(src)
+        .into_iter()
+        .filter(|(at, end)| !is_checked_use(src, *at, *end))
+        .map(|(at, _)| line_of(src, at))
+        .collect()
+}
+
+fn line_of(src: &str, at: usize) -> String {
+    let start = src[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = src[at..].find('\n').map_or(src.len(), |i| at + i);
+    src[start..end].trim().to_string()
+}
+
+#[test]
+fn no_source_builds_a_scope_extractor_unchecked() {
+    let sources = all_sources();
+    let mentions: usize = sources
+        .iter()
+        .map(|(_, src)| extractor_mentions(src).len())
+        .sum();
+    assert!(
+        mentions > 100,
+        "CALIBRATION: only {mentions} extractor mentions found in src/"
+    );
+    let failures: Vec<String> = sources
+        .iter()
+        .flat_map(|(path, src)| {
+            unchecked_uses(src)
+                .into_iter()
+                .map(move |l| format!("{path}: {l}"))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "a RequireScope* extractor stands for a scope check that has run. Take it as a handler \
+         parameter, or build it with its `check`:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn the_unchecked_use_scanner_is_not_vacuous() {
+    for refused in [
+        "fn f() { h(RequireScopeWrite(auth)) }",
+        "fn f() { h(crate::middleware::bearer::RequireScopeWrite(auth)) }",
+        "fn f() { h(RequireScopeWrite (auth), b) }",
+        "fn f() { let s = RequireScopeWrite(auth); }",
+        "fn f() { auth.map(RequireScopeWrite) }",
+        "fn f() { let make = RequireScopeWrite; }",
+        "fn f() { h(RequireScopeWrite { 0: auth }) }",
+        "fn f() { let s = S { gate: RequireScopeWrite { 0: auth } }; }",
+        "fn f() { let s = S { make: RequireScopeWrite, n: 1 }; }",
+        "fn f() { h(S { gate: RequireScopeWrite }) }",
+        "use bearer::{AuthContext, RequireScopeWrite as W};",
+        "type W = RequireScopeWrite;",
+        "impl RequireScopeWrite { fn any(a: AuthContext) -> Self { Self(a) } }",
+        "impl From<AuthContext> for RequireScopeWrite {}",
+    ] {
+        assert_eq!(unchecked_uses(refused).len(), 1, "not refused: {refused}");
+    }
+    for allowed in [
+        "async fn f(\n    RequireScopeWrite(auth): RequireScopeWrite,\n    b: B,\n) {}",
+        "async fn f(_s: crate::middleware::bearer::RequireScopeWrite) {}",
+        "use crate::middleware::bearer::{AuthContext, RequireScopeWrite, ViewerExtractor};",
+        "use crate::middleware::bearer::RequireScopeWrite;",
+        "fn f() -> R { let s: RequireScopeWrite = RequireScopeWrite::check(auth)?; }",
+        "fn f() -> RequireScopeWrite { g() }",
+        "fn f() { from_extractor::<RequireScopeWrite>() }",
+        "require_scope_extractor!(RequireScopeWrite, \"claims:write\");",
+    ] {
+        assert_eq!(unchecked_uses(allowed), Vec::<String>::new());
+    }
+
+    // A test module is skipped, and only the module: what follows is scanned.
+    let file = "#[cfg(test)]\nmod tests {\n    fn f() { h(RequireScopeAdmin(a)) }\n}\n\
+                #[cfg(test)]\nconst N: u8 = 1;\nfn g() { h(RequireScopeWrite(a)) }\n";
+    assert_eq!(
+        unchecked_uses(&without_test_modules(file)),
+        vec!["fn g() { h(RequireScopeWrite(a)) }".to_string()]
     );
 }

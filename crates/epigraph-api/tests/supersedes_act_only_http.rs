@@ -174,7 +174,8 @@ async fn the_supersede_route_still_writes_its_lineage_edge(pool: PgPool) {
     let (_, Json(resp)) = supersede_claim(
         ViewerExtractor(viewer(&pool, h).await),
         State(state.clone()),
-        RequireScopeWrite(auth(h, &["claims:write"]).expect("a token").0),
+        RequireScopeWrite::check(auth(h, &["claims:write"]).expect("a token").0)
+            .expect("the token holds claims:write"),
         Path(old),
         Json(SupersedeRequest {
             content: "k12a the restated claim".to_string(),

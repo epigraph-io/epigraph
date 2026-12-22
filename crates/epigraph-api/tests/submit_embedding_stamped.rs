@@ -493,7 +493,7 @@ async fn supersede_embeds_the_replacement_on_the_callers_stamp(pool: PgPool) {
     let (status, Json(body)) = epigraph_api::routes::versioning::supersede_claim(
         ViewerExtractor(Viewer::resolve(&pool, h).await.expect("viewer")),
         State(state),
-        RequireScopeWrite(human_token(h).0),
+        RequireScopeWrite::check(human_token(h).0).expect("the token holds claims:write"),
         axum::extract::Path(old),
         Json(epigraph_api::routes::versioning::SupersedeRequest {
             content: restated.clone(),

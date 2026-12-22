@@ -63,7 +63,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
 }
 
 fn auth(agent: Uuid) -> RequireScopeWrite {
-    RequireScopeWrite(AuthContext {
+    RequireScopeWrite::check(AuthContext {
         client_id: agent,
         agent_id: Some(agent),
         owner_id: Some(agent),
@@ -76,6 +76,7 @@ fn auth(agent: Uuid) -> RequireScopeWrite {
         admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
         delegated_by: None,
     })
+    .expect("the token holds claims:write")
 }
 
 fn request(
