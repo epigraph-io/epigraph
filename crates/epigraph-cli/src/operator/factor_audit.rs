@@ -99,10 +99,15 @@
 //! frees it: an in-force edge on the same pair with no factor of its own (its
 //! trigger insert lost the slot to this row) is then factorless until a mint
 //! fills it. A C1 or C2 row's regeneration refills its edge's slot, not the
-//! forged one it frees. The manifest counts such edges per row
-//! (`freed_slot_edges`, every class; an edge this run regenerates is not
-//! counted) so the operator can measure them; this verb does not mint for
-//! them.
+//! forged one it frees. The manifest counts and names such edges per row
+//! (`freed_slot_edges`, `freed_slot_edge_ids`, every class; an edge this run
+//! regenerates or re-keys to is not counted) so the operator can measure
+//! them; this verb does not mint for them. Only an edge that could hold a
+//! factor counts, by the re-key's own rule (`factor_rekey::COUPLES_SQL`), so
+//! `FREED-SLOT-EDGES 0` means no coupling is lost; the others (an uncommitted
+//! edge or endpoint, a retired endpoint, a dedup `same_as`) are counted apart
+//! (`INELIGIBLE-SLOT-EDGES`). An apply refuses when the edges a delete would
+//! leave factorless are not exactly the review's.
 //!
 //! # Dry run, review, apply
 //!
@@ -456,7 +461,10 @@ async fn take_lock(conn: &mut PgConnection) -> anyhow::Result<()> {
 struct Selected {
     c: Classified,
     bp_messages: i64,
-    freed_slot_edges: i64,
+    /// The edges its delete leaves with no factor, sorted.
+    freed_slot_edges: Vec<Uuid>,
+    /// Edges on its slot that could hold no factor anyway.
+    ineligible_slot_edges: i64,
     /// `to_jsonb(f)::text`.
     row: String,
     /// D2 only: the re-key, with the whole row it leaves.
@@ -471,7 +479,8 @@ struct Selected {
 /// and a C2 row's forged type are slots its regeneration does not refill (it
 /// mints its edge's own slot), while a C3 row's slot is its own edge's, which
 /// is regenerated and so not counted. A re-keyed (D2) row frees nothing, and
-/// the edge it is re-keyed to is not counted for any other row.
+/// the edge it is re-keyed to is not counted for any other row. An edge that
+/// could hold no factor (`factor_rekey::COUPLES_SQL`) is counted apart.
 async fn fetch_selected(
     conn: &mut PgConnection,
     sel: &[Classified],
@@ -503,7 +512,7 @@ async fn fetch_selected(
     .fetch_all(&mut *conn)
     .await
     .context("reading the selected factors")?;
-    let freed: Vec<(Uuid, i64)> = sqlx::query_as(&format!(
+    let freed: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(&format!(
         "-- VISIBILITY-EXEMPT: maintenance read; the factor audit runs on the privileged connection.
          WITH sel AS (
              SELECT id, factor_type, variable_ids FROM factors
@@ -512,20 +521,23 @@ async fn fetch_selected(
              SELECT DISTINCT properties->>'source_edge_id' AS k FROM factors
               WHERE properties ? 'source_edge_id' AND NOT (id = ANY($1))
          )
-         SELECT s.id, count(e.id)
+         SELECT s.id, l.id, COALESCE({couples}, false)
            FROM sel s
-           JOIN edges e
-             ON (e.source_id = s.variable_ids[1] AND e.target_id = s.variable_ids[2])
-             OR (e.source_id = s.variable_ids[2] AND e.target_id = s.variable_ids[1])
-          CROSS JOIN LATERAL edge_to_factor_type(e.relationship) ft
-          WHERE e.source_type = 'claim' AND e.target_type = 'claim'
-            AND lower(e.relationship) <> 'decomposes_to'
+           JOIN edges l
+             ON (l.source_id = s.variable_ids[1] AND l.target_id = s.variable_ids[2])
+             OR (l.source_id = s.variable_ids[2] AND l.target_id = s.variable_ids[1])
+           LEFT JOIN claims ls ON ls.id = l.source_id
+           LEFT JOIN claims lt ON lt.id = l.target_id
+          CROSS JOIN LATERAL edge_to_factor_type(l.relationship) ft
+          WHERE l.source_type = 'claim' AND l.target_type = 'claim'
+            AND lower(l.relationship) <> 'decomposes_to'
             AND ft.factor_type = s.factor_type
             AND {in_force}
-            AND NOT (e.id = ANY($2))
-            AND NOT EXISTS (SELECT 1 FROM keyed WHERE keyed.k = e.id::text)
-          GROUP BY s.id",
-        in_force = epigraph_db::repos::edge::EDGE_IN_FORCE,
+            AND NOT (l.id = ANY($2))
+            AND NOT EXISTS (SELECT 1 FROM keyed WHERE keyed.k = l.id::text)
+          ORDER BY s.id, l.id",
+        couples = factor_rekey::COUPLES_SQL,
+        in_force = epigraph_db::repos::edge::EDGE_IN_FORCE.replace("e.", "l."),
     ))
     .bind(&ids)
     .bind(&coupled_after)
@@ -533,7 +545,15 @@ async fn fetch_selected(
     .fetch_all(&mut *conn)
     .await
     .context("counting the edges a delete leaves factorless")?;
-    let freed: BTreeMap<Uuid, i64> = freed.into_iter().collect();
+    let mut slots: BTreeMap<Uuid, (Vec<Uuid>, i64)> = BTreeMap::new();
+    for (factor, edge, couples) in freed {
+        let slot = slots.entry(factor).or_default();
+        if couples {
+            slot.0.push(edge);
+        } else {
+            slot.1 += 1;
+        }
+    }
     let by_id: BTreeMap<Uuid, (String, i64)> =
         rows.into_iter().map(|(id, r, n)| (id, (r, n))).collect();
     sel.iter()
@@ -542,10 +562,12 @@ async fn fetch_selected(
                 .get(&c.id)
                 .cloned()
                 .ok_or_else(|| anyhow!("factor {} vanished while it was read", c.id))?;
+            let (freed_slot_edges, ineligible_slot_edges) = slots.remove(&c.id).unwrap_or_default();
             Ok(Selected {
                 c: c.clone(),
                 bp_messages,
-                freed_slot_edges: freed.get(&c.id).copied().unwrap_or(0),
+                freed_slot_edges,
+                ineligible_slot_edges,
                 row,
                 rekey: rekeys.remove(&c.id),
             })
@@ -723,7 +745,8 @@ pub struct Report {
     /// Regenerated edges that minted nothing.
     pub regenerated_none: Vec<Uuid>,
     pub bp_messages: i64,
-    pub freed_slot_edges: i64,
+    pub freed_slot_edges: usize,
+    pub ineligible_slot_edges: i64,
     pub applied: bool,
 }
 
@@ -738,7 +761,9 @@ fn deleted_line(s: &Selected) -> Value {
         "writer_shape": s.c.writer_shape,
         "framed": s.c.framed,
         "bp_messages": s.bp_messages,
-        "freed_slot_edges": s.freed_slot_edges,
+        "freed_slot_edges": s.freed_slot_edges.len(),
+        "freed_slot_edge_ids": s.freed_slot_edges,
+        "ineligible_slot_edges": s.ineligible_slot_edges,
         "row": s.row,
     });
     if let Some(k) = &s.rekey {
@@ -805,7 +830,8 @@ fn print_selection(
         } else {
             report.bp_messages += s.bp_messages;
         }
-        report.freed_slot_edges += s.freed_slot_edges;
+        report.freed_slot_edges += s.freed_slot_edges.len();
+        report.ineligible_slot_edges += s.ineligible_slot_edges;
     }
     for (class, n) in &report.by_class {
         let action = match Class::of_name(class) {
@@ -896,6 +922,13 @@ fn print_selection(
          minted by this verb)",
         report.freed_slot_edges
     )?;
+    writeln!(
+        out,
+        "INELIGIBLE-SLOT-EDGES\t{}\t(in-force edges on a deleted row's pair that can hold no \
+         factor: uncommitted, on an uncommitted or retired claim, or a dedup same_as; not in \
+         FREED-SLOT-EDGES)",
+        report.ineligible_slot_edges
+    )?;
     writeln!(out, "SELECTED-FACTORS\t{}", sel.len())?;
     report.selected = sel.len();
     Ok(())
@@ -910,6 +943,8 @@ struct ReviewedRow {
     rekeyed_row: Option<String>,
     /// D2: both edges' visibility and groups ([`Rekey::readers_json`]).
     readers: Option<Value>,
+    /// `freed_slot_edge_ids`.
+    freed: Option<Value>,
 }
 
 /// Classify, and on `--apply` repair: see the module doc.
@@ -958,6 +993,7 @@ pub async fn run(
                             .and_then(Value::as_str)
                             .map(str::to_string),
                         readers: l.get("readers").cloned(),
+                        freed: l.get("freed_slot_edge_ids").cloned(),
                     },
                 );
             }
@@ -1066,7 +1102,11 @@ pub async fn run(
         // another score.
         let mut moved = 0;
         let mut other_readers = 0;
+        let mut other_freed = 0;
         for s in &sel {
+            other_freed += usize::from(
+                r.get(&s.c.id).and_then(|v| v.freed.clone()) != Some(json!(s.freed_slot_edges)),
+            );
             other_readers += usize::from(
                 r.get(&s.c.id).and_then(|v| v.readers.clone())
                     != s.rekey.as_ref().map(Rekey::readers_json),
@@ -1087,6 +1127,13 @@ pub async fn run(
                 "the visibility or groups of an edge {other_readers} reviewed factor(s) are \
                  re-keyed from or to are not the review's; nothing was written: run a new dry \
                  run and review it"
+            );
+        }
+        if other_freed != 0 {
+            bail!(
+                "the edges left with no factor by {other_freed} reviewed factor(s) are not the \
+                 review's (freed_slot_edge_ids); nothing was written: run a new dry run and \
+                 review it"
             );
         }
     }
@@ -1299,6 +1346,7 @@ pub async fn run(
             "regenerated_none": report.regenerated_none.len(),
             "bp_messages_removed": report.bp_messages,
             "freed_slot_edges": report.freed_slot_edges,
+            "ineligible_slot_edges": report.ineligible_slot_edges,
         }),
     )
     .await?;

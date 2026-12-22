@@ -1120,7 +1120,13 @@ async fn factor_audit_never_rekeys_to_an_uncommitted_edge_or_endpoint(pool: PgPo
     let dir = scratch_dir();
     let dry = dir.join("candidates.jsonl");
     let r = audit(&dsn, operator, "D,D2", &dry, None);
-    assert_eq!(r.code, 0, "{}", r.show());
+    assert!(
+        r.code == 0
+            && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
+            && r.stdout.contains("INELIGIBLE-SLOT-EDGES\t3\t"),
+        "an edge that can hold no factor loses none: {}",
+        r.show()
+    );
     for (case, factor) in rows {
         let want = if case == "committed" {
             "D2_edge_retracted_pair_live"
@@ -1231,4 +1237,59 @@ async fn set_readers(pool: &PgPool, edge: Uuid, visibility: &str, group: Uuid) {
         .await
         .expect("edge tenancy");
     tx.commit().await.unwrap();
+}
+
+/// Review of #1422, finding 7: the edges a delete leaves with no factor are
+/// part of the review. An edge written on the row's slot since (its trigger
+/// lost the slot to the row) refuses the apply; a new dry run counts and names
+/// it, and an apply of THAT review goes ahead.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_refuses_an_edge_stranded_since_the_review(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let k = [
+        fixture::seed_public_claim(&pool, author, "a slot claim").await,
+        fixture::seed_public_claim(&pool, author, "another slot claim").await,
+    ];
+    let forged = forge_factor(&pool, k, "{}", "a hand-written factor").await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&dsn, operator, "A", &dry, None);
+    assert!(
+        r.code == 0 && r.stdout.contains("FREED-SLOT-EDGES\t0\t"),
+        "{}",
+        r.show()
+    );
+    let late = edge(&pool, k[0], k[1], "corroborates", "{}").await;
+    let before = factors(&pool).await;
+    assert_eq!(before.len(), 1, "PREMISE: the new edge lost the slot");
+    let refused = dir.join("refused.jsonl");
+    let r = audit(&dsn, operator, "A", &refused, Some(&dry));
+    assert!(
+        r.code == 1 && r.stderr.contains("(freed_slot_edge_ids)") && !refused.exists(),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+
+    let dry = dir.join("dry-again.jsonl");
+    let r = audit(&dsn, operator, "A", &dry, None);
+    assert!(
+        r.code == 0 && r.stdout.contains("FREED-SLOT-EDGES\t1\t"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        manifest_line(&dry, forged)["freed_slot_edge_ids"],
+        serde_json::json!([late.to_string()])
+    );
+    let r = audit(&dsn, operator, "A", &dir.join("apply.jsonl"), Some(&dry));
+    assert!(
+        r.code == 0 && r.stdout.contains("deleted: 1"),
+        "{}",
+        r.show()
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
 }
