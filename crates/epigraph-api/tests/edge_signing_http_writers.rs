@@ -409,22 +409,39 @@ async fn authored_edges(pool: &PgPool, author: Uuid, claim: Uuid) -> Vec<Uuid> {
     .expect("AUTHORED edges")
 }
 
-/// Backlog 4952d77a: an `if_not_exists` resubmission over HTTP by the matched
-/// claim's AUTHOR is an authorship event and adds one `AUTHORED` edge,
-/// attested by the API key, as MCP's `submit_claim` does on every submission.
-/// A resubmission naming that author by a caller who is NOT it adds none.
+/// Every `CORROBORATED` edge `author -> claim`, oldest first.
+async fn corroborated_edges(pool: &PgPool, author: Uuid, claim: Uuid) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'CORROBORATED' AND properties->>'was_created' = 'false' \
+          ORDER BY created_at, id",
+    )
+    .bind(author)
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("CORROBORATED edges")
+}
+
+/// Backlog 4952d77a, as ownership spec P4 restates it: an `if_not_exists`
+/// resubmission over HTTP by the matched claim's AUTHOR re-asserts the claim
+/// and adds one `CORROBORATED` edge (`was_created: false`), attested by the
+/// API key, as MCP's `submit_claim` records a dedup hit; it adds no second
+/// `AUTHORED` edge. A resubmission naming that author by a caller who is NOT
+/// it adds neither.
 ///
 /// The first write is PRIVATE and the resubmit asks for PUBLIC. This
 /// harness's pool bypasses row security, so the stamped write of the dedup
 /// arm is pinned on the application role instead
 /// (`claim_routes_bind_the_caller.rs`,
-/// `an_authors_resubmit_of_its_private_claim_adds_authored_on_the_app_role`).
+/// `an_authors_resubmit_adds_corroborated_not_authored_on_the_app_role`).
 ///
-/// Verified to fail on the pre-4952d77a handler (edges only `if was_created`):
-/// the count after the author's resubmit stays 1. With the dedup arm admitting
-/// any caller (no author check), the non-author's resubmit adds an edge.
+/// Verified to fail on the pre-P4 handler (the resubmit wrote `AUTHORED`):
+/// the AUTHORED count after the author's resubmit is 2 and no CORROBORATED
+/// edge exists. With the dedup arm admitting any caller (no author check),
+/// the non-author's resubmit adds an edge.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_authors_http_resubmit_adds_one_attested_authored_edge() {
+async fn an_authors_http_resubmit_adds_one_attested_corroborated_edge() {
     let (url, pool) = pool().await;
     let (signer, signer_id) = api_signer(&pool).await;
     let (addr, _shutdown) = spawn_signed(&url, signer).await;
@@ -472,18 +489,19 @@ async fn an_authors_http_resubmit_adds_one_attested_authored_edge() {
         claim,
         "the resubmit matched the claim"
     );
-    let after = authored_edges(&pool, author, claim).await;
     assert_eq!(
-        after.len(),
-        2,
-        "the author's resubmit adds exactly one AUTHORED edge: {after:?}"
+        authored_edges(&pool, author, claim).await,
+        before,
+        "a resubmit is not authorship: no second AUTHORED edge"
     );
-    let added = *after
-        .iter()
-        .find(|e| !before.contains(e))
-        .expect("the new edge");
+    let added = corroborated_edges(&pool, author, claim).await;
+    assert_eq!(
+        added.len(),
+        1,
+        "the author's resubmit adds exactly one CORROBORATED edge: {added:?}"
+    );
     // Read as the author: the matched claim is private, and so is its edge.
-    assert_attested_as(&pool, author, added, signer_id, "resubmit AUTHORED").await;
+    assert_attested_as(&pool, author, added[0], signer_id, "resubmit CORROBORATED").await;
 
     // Another caller resubmits the author's content naming the author: a
     // dedup hit on a claim it did not author, so no edge at all. A PUBLIC
@@ -526,7 +544,8 @@ async fn an_authors_http_resubmit_adds_one_attested_authored_edge() {
         "the stranger's resubmit matched it"
     );
     let edges_to_claim: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM edges WHERE target_id = $1 AND relationship = 'AUTHORED'",
+        "SELECT count(*) FROM edges WHERE target_id = $1 \
+            AND relationship IN ('AUTHORED', 'CORROBORATED')",
     )
     .bind(public_claim)
     .fetch_one(&pool)
@@ -534,8 +553,29 @@ async fn an_authors_http_resubmit_adds_one_attested_authored_edge() {
     .expect("count");
     assert_eq!(
         edges_to_claim, 1,
-        "a non-author's resubmit writes no AUTHORED edge, from anyone"
+        "a non-author's resubmit writes no AUTHORED or CORROBORATED edge, from anyone"
     );
+
+    // The PUBLIC arm: the author resubmits its public claim, public. One
+    // attested CORROBORATED edge, still no second AUTHORED.
+    let fourth = post(addr, &token, "/api/v1/claims", public_body).await;
+    assert!(fourth.get("was_created").is_none(), "a dedup hit: {fourth}");
+    assert_eq!(id_of(&fourth, "id"), public_claim, "{fourth}");
+    assert_eq!(
+        authored_edges(&pool, author, public_claim).await.len(),
+        1,
+        "the public resubmit adds no AUTHORED edge"
+    );
+    let public_added = corroborated_edges(&pool, author, public_claim).await;
+    assert_eq!(public_added.len(), 1, "{public_added:?}");
+    assert_attested_as(
+        &pool,
+        author,
+        public_added[0],
+        signer_id,
+        "public resubmit CORROBORATED",
+    )
+    .await;
 }
 
 /// Control: with no key configured (every other fixture, and a server with

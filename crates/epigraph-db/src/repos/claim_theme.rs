@@ -362,19 +362,35 @@ impl ClaimThemeRepository {
         Ok(n.unwrap_or(0))
     }
 
-    /// Assign a single claim to a theme
+    /// Assign a single claim to a theme, as `viewer`.
+    ///
+    /// Takes a CONNECTION, never the pool: run it on a transaction stamped
+    /// with the viewer, so the rules the database keys on the writer apply
+    /// (migration 166's role-holder rule reads the stamped principal; backlog
+    /// d7368e01). The statement also splices `{WRITABLE:c}`, so `false` means
+    /// no row matched: no such claim, or one whose owner group the viewer does
+    /// not write.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails, and
+    /// `DbError::RoleHolderRequired` when the role-holder rule refuses.
     pub async fn assign_claim(
-        pool: &PgPool,
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
         theme_id: Uuid,
-    ) -> Result<(), DbError> {
-        sqlx::query("UPDATE claims SET theme_id = $2, updated_at = NOW() WHERE id = $1")
-            .bind(claim_id)
-            .bind(theme_id)
-            .execute(pool)
-            .await
-            .map_err(DbError::from)?;
-        Ok(())
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice_write(
+            "UPDATE claims AS c SET theme_id = $2, updated_at = NOW() \
+              WHERE c.id = $1 /* {WRITABLE:c} */",
+            3,
+        );
+        let mut q = sqlx::query(&sql).bind(claim_id).bind(theme_id);
+        // Conditional: a `Bypass` viewer renders `" "` and has no `$3`.
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        Ok(q.execute(&mut *conn).await?.rows_affected() > 0)
     }
 
     /// Bulk assign a slice of claims to a theme
@@ -661,19 +677,6 @@ impl ClaimThemeRepository {
     /// Returns `(theme_id, label, similarity)` tuples ordered by descending similarity.
     /// Uses the pgvector `<=>` cosine distance operator; similarity = 1 - distance.
     ///
-    /// Legacy 1536d-only convenience over [`Self::find_similar_themes_at_dim`].
-    /// New callers should use the dim-aware variant.
-    pub async fn find_similar_themes(
-        pool: &PgPool,
-        query_vec: &str,
-        limit: i32,
-    ) -> Result<Vec<(Uuid, String, f64)>, DbError> {
-        Self::find_similar_themes_at_dim(pool, query_vec, limit, 1536).await
-    }
-
-    /// Dim-aware variant of [`Self::find_similar_themes`] for the diverse-retrieval
-    /// pipeline.
-    ///
     /// `centroid_dim` selects the pgvector column inside `claim_themes`:
     /// `1536` → `centroid`, `3072` → `centroid_3072`. Any other value returns
     /// `DbError::InvalidData` — the dim gate is the *only* path by which a
@@ -685,8 +688,8 @@ impl ClaimThemeRepository {
     /// Generic over [`sqlx::PgExecutor`] so a caller holding a viewer-stamped
     /// connection can run this statement on it instead of the raw pool. PR-29
     /// widened it for `routes/search.rs::semantic_search`; `&PgPool` still
-    /// satisfies the bound, so [`Self::find_similar_themes`] and the
-    /// `epigraph-engine` wrapper compile unchanged.
+    /// satisfies the bound, so the `epigraph-engine` wrapper compiles
+    /// unchanged.
     ///
     /// It takes no `&Viewer` because `claim_themes` carries no tenancy to filter
     /// on — see the `EXECUTOR_WITHOUT_VIEWER` entry in
@@ -696,9 +699,8 @@ impl ClaimThemeRepository {
     /// cannot read, so no request path that answers a viewer uses it any more
     /// (backlog 408e1f7a): REST `semantic_search` and the engine's diverse
     /// pipeline rank with [`Self::find_similar_visible_themes_at_dim`]. Its
-    /// callers are the `claims:admin` theme reassignment route (via
-    /// [`Self::find_similar_themes`]) and the engine's pool wrapper, whose only
-    /// caller is a test.
+    /// callers are the `claims:admin` theme reassignment route and the engine's
+    /// pool wrapper, whose only caller is a test.
     pub async fn find_similar_themes_at_dim<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         query_vec: &str,
@@ -1241,13 +1243,27 @@ impl ClaimThemeRepository {
     ///
     /// Used when no existing theme is a good fit — the claim becomes an outlier
     /// that Phase 5 (detect new theme candidates) can pick up.
-    pub async fn unassign_claim(pool: &PgPool, claim_id: Uuid) -> Result<(), DbError> {
-        sqlx::query("UPDATE claims SET theme_id = NULL, updated_at = NOW() WHERE id = $1")
-            .bind(claim_id)
-            .execute(pool)
-            .await
-            .map_err(DbError::from)?;
-        Ok(())
+    ///
+    /// Runs as `viewer` on its stamped connection and answers whether a row
+    /// matched, exactly as [`Self::assign_claim`].
+    ///
+    /// # Errors
+    /// As [`Self::assign_claim`].
+    pub async fn unassign_claim(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice_write(
+            "UPDATE claims AS c SET theme_id = NULL, updated_at = NOW() \
+              WHERE c.id = $1 /* {WRITABLE:c} */",
+            2,
+        );
+        let mut q = sqlx::query(&sql).bind(claim_id);
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        Ok(q.execute(&mut *conn).await?.rows_affected() > 0)
     }
 
     /// Get the cosine distance from a claim's embedding to its current theme centroid.
@@ -1277,7 +1293,8 @@ impl ClaimThemeRepository {
         Ok(row.map(|r| r.get::<f64, _>("distance")))
     }
 
-    /// Get a claim's embedding as a pgvector string for use in find_similar_themes.
+    /// Get a claim's embedding as a pgvector string for use in
+    /// [`Self::find_similar_themes_at_dim`].
     ///
     /// Returns `None` if the claim has no embedding.
     pub async fn get_claim_embedding_str<'e, E: sqlx::PgExecutor<'e>>(

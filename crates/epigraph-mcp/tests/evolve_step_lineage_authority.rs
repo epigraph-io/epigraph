@@ -3,17 +3,19 @@
 //! production pool shape, is `epigraph-api/tests/evolve_step_lineage_authority.rs`).
 //!
 //! `add_step`, `delete_step` and `deprecate_workflow` require the workflow
-//! authority of `tools/workflow_authority.rs` (the submitter, its operator, a
-//! writer of the workflow's owner group, or the audited `claims:admin` path);
+//! authority of `tools/workflow_authority.rs` (since ownership P1 a live writer
+//! of the workflow's owner group, or the audited `claims:admin` path);
 //! `evolve_step` checked none, so any
 //! `claims:write` caller could branch or retire a step another caller's
 //! workflow executes. These arms pin:
 //!
 //! * an authenticated stranger is refused, by id and by name, with nothing
-//!   written; the submitter is admitted and the write recorded;
+//!   written; the submitter, a writer of the owner group, is admitted and the
+//!   write recorded on the owner-group arm;
 //! * an agent bound to the submitting human (allowlisted, through the real HTTP
-//!   viewer; live-linked, at the gate) is refused, while the human, the
-//!   submitter's operator, is admitted;
+//!   viewer; live-linked, at the gate), the recorded submitter and the human
+//!   (its operator) are refused when none writes the owner group, while an
+//!   owner-group writer that is not the submitter is admitted;
 //! * the new head, which no workflow executes directly, is still gated, and
 //!   the submitter still evolves it;
 //! * a step two workflows execute needs authority over both;
@@ -133,6 +135,20 @@ async fn ingest_as(
     .fetch_one(pool)
     .await
     .expect("the workflow's step")
+}
+
+/// Move workflow `wf`'s row into `agent`'s personal group (harness), of which
+/// `agent` is the live admin.
+async fn move_to_group_of(pool: &PgPool, wf: Uuid, agent: Uuid) {
+    let group = common::personal_group_of(pool, agent).await;
+    let n = sqlx::query("UPDATE workflows SET owner_group_id = $2 WHERE id = $1")
+        .bind(wf)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("move the workflow row")
+        .rows_affected();
+    assert_eq!(n, 1, "fixture: workflow {wf} exists");
 }
 
 /// Record `agent` as workflow `wf`'s submitter (harness).
@@ -259,7 +275,7 @@ async fn an_authenticated_stranger_cannot_evolve_an_executed_step(pool: PgPool) 
             by_id(step, &format!("a stranger's {edge_type}"), edge_type),
             step,
             wf,
-            "was submitted by agent",
+            "of the workflow's owner group",
         )
         .await;
     }
@@ -271,7 +287,7 @@ async fn an_authenticated_stranger_cannot_evolve_an_executed_step(pool: PgPool) 
         by_name("acme-mcp-evolve", "a stranger's revision by name"),
         step,
         wf,
-        "was submitted by agent",
+        "of the workflow's owner group",
     )
     .await;
 
@@ -288,7 +304,7 @@ async fn an_authenticated_stranger_cannot_evolve_an_executed_step(pool: PgPool) 
     assert_eq!(rows.len(), 1, "{rows:?}");
     let d = &rows[0].1;
     assert_eq!(d["workflow_id"], wf.to_string(), "{d}");
-    assert_eq!(d["arm"], "submitter", "{d}");
+    assert_eq!(d["arm"], "owner_group_writer", "{d}");
     assert_eq!(d["acting_agent"], owner.to_string(), "{d}");
     assert_eq!(d["client_id"], owner_token.client_id.to_string(), "{d}");
     assert_eq!(d["write"]["parent_claim_id"], step.to_string(), "{d}");
@@ -302,7 +318,7 @@ async fn an_authenticated_stranger_cannot_evolve_an_executed_step(pool: PgPool) 
         by_id(head, "a stranger's evolve of the new head", "supersedes"),
         head,
         wf,
-        "was submitted by agent",
+        "of the workflow's owner group",
     )
     .await;
 
@@ -321,7 +337,7 @@ async fn an_authenticated_stranger_cannot_evolve_an_executed_step(pool: PgPool) 
     assert_eq!(rows.len(), 2, "exactly one new row: {rows:?}");
     let d = &rows[1].1;
     assert_eq!(d["workflow_id"], wf.to_string(), "{d}");
-    assert_eq!(d["arm"], "submitter", "{d}");
+    assert_eq!(d["arm"], "owner_group_writer", "{d}");
     assert_eq!(d["write"]["parent_claim_id"], head.to_string(), "{d}");
     assert_eq!(d["write"]["claim_id"], claim_id(&res).to_string(), "{d}");
 }
@@ -340,7 +356,8 @@ async fn also_executes(pool: &PgPool, wf: Uuid, step: Uuid) {
 }
 
 /// A step two workflows execute, over the authenticated transport: each
-/// submitter is refused naming the OTHER workflow (so a gate that stops after
+/// submitter (the writer of its own workflow's group only) is refused naming
+/// the OTHER workflow (so a gate that stops after
 /// the first workflow it admits is caught whichever id sorts first). With
 /// authority over both the evolve is admitted and recorded once per workflow.
 #[sqlx::test(migrations = "../../migrations")]
@@ -374,7 +391,7 @@ async fn a_step_two_workflows_execute_needs_authority_over_both(pool: PgPool) {
         by_id(step, "the first submitter's revision", "revises"),
         step,
         wf_b,
-        "was submitted by agent",
+        "of the workflow's owner group",
     )
     .await;
     assert_refused(
@@ -385,13 +402,16 @@ async fn a_step_two_workflows_execute_needs_authority_over_both(pool: PgPool) {
         by_id(step, "the second submitter's revision", "revises"),
         step,
         wf_a,
-        "was submitted by agent",
+        "of the workflow's owner group",
     )
     .await;
     assert!(evolve_rows(&pool, CALLER_WRITE).await.is_empty());
 
     // CALIBRATION: authority over both.
-    set_submitter(&pool, wf_b, a).await;
+    // Ownership P1: authority is the owner group, so A gets B's workflow by
+    // its owner group moving to A's own (re-recording the submitter would
+    // grant nothing).
+    move_to_group_of(&pool, wf_b, a).await;
     let res = tools::evolve_step::evolve_step(
         &server,
         &a_viewer,
@@ -457,7 +477,7 @@ async fn a_retracted_executes_edge_still_gates_the_evolve(pool: PgPool) {
         ),
         step,
         wf,
-        "was submitted by agent",
+        "of the workflow's owner group",
     )
     .await;
     tools::evolve_step::evolve_step(
@@ -512,12 +532,14 @@ async fn an_authenticated_evolve_of_a_claim_no_workflow_executes_is_unaffected(p
     assert!(evolve_rows(&pool, ADMIN_WRITE).await.is_empty());
 }
 
-/// The operator ruling (2026-10-13) applies to `evolve_step`: on a workflow
-/// whose submitter is a live-linked agent S of the human H, H is admitted
-/// through the operator arm; an allowlisted agent bound to H and the
-/// live-linked agent L of H (not the submitter) are refused.
+/// On a workflow whose recorded submitter is a live-linked agent S of the
+/// human H, and whose owner group is the ingester's: an allowlisted agent
+/// bound to H, the live-linked agent L of H, S itself and H (S's operator) are
+/// all refused, since none writes the owner group (ownership P1 removed the
+/// submitter and operator arms), and the ingester, a writer of the owner group
+/// that is not the recorded submitter, is admitted.
 #[sqlx::test(migrations = "../../migrations")]
-async fn bound_agents_are_refused_and_the_submitters_operator_is_admitted(pool: PgPool) {
+async fn bound_agents_the_submitter_and_its_operator_are_refused(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let (h, _) = fixture::seed_human_operator(&pool, "workflow-plan-human").await;
     let link = |label: &'static str| {
@@ -589,7 +611,7 @@ async fn bound_agents_are_refused_and_the_submitters_operator_is_admitted(pool: 
         by_id(step, "the bound agent's revision", "revises"),
         step,
         wf,
-        "was submitted by agent",
+        "of the workflow's owner group",
     )
     .await;
     let l_auth = token(l, Uuid::new_v4());
@@ -604,33 +626,50 @@ async fn bound_agents_are_refused_and_the_submitters_operator_is_admitted(pool: 
         by_id(step, "the linked agent's revision", "revises"),
         step,
         wf,
-        "was submitted by agent",
+        "of the workflow's owner group",
     )
     .await;
 
-    let h_auth = token(h, Uuid::new_v4());
-    let h_viewer = tools::viewer::request_viewer(&server, Some(&h_auth))
-        .await
-        .expect("H's viewer");
+    // Ownership P1: the recorded submitter and its operator hold no authority
+    // of their own; neither writes the workflow's owner group (the ingester's).
+    for (who, agent) in [("the submitter", s), ("the submitter's operator", h)] {
+        let auth = token(agent, Uuid::new_v4());
+        // The linked submitter gets no HTTP viewer (operated agents are
+        // stdio-only); it is driven at the gate with its resolved viewer.
+        let viewer = epigraph_db::visibility::Viewer::resolve(&pool, agent)
+            .await
+            .expect("viewer");
+        assert_refused(
+            &server,
+            &pool,
+            &viewer,
+            &auth,
+            by_id(step, &format!("{who}'s revision"), "revises"),
+            step,
+            wf,
+            "of the workflow's owner group",
+        )
+        .await;
+    }
+
+    // CALIBRATION: a writer of the owner group, which is not the recorded
+    // submitter, is admitted and recorded on the owner-group arm.
     tools::evolve_step::evolve_step(
         &server,
-        &h_viewer,
-        by_id(step, "the operator's revision", "revises"),
-        Some(&h_auth),
+        &ingester_viewer,
+        by_id(step, "the owner-group writer's revision", "revises"),
+        Some(&ingester_token),
     )
     .await
-    .expect("the submitter's operator evolves the step");
+    .expect("an owner-group writer evolves the step");
     let rows = evolve_rows(&pool, CALLER_WRITE).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let d = &rows[0].1;
-    assert_eq!(d["arm"], "operator", "{d}");
-    assert_eq!(d["operator"], h.to_string(), "{d}");
+    assert_eq!(d["arm"], "owner_group_writer", "{d}");
+    assert!(d["operator"].is_null(), "{d}");
     assert_eq!(d["submitter"], s.to_string(), "{d}");
 }
 
-/// The audited admin arm: a live `claims:admin` grant is admitted and the
-/// write records one `workflows.admin_write` row; the same scope with no
-/// client grant is refused ADM02 with nothing written.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_admin_arm_is_audited_and_a_grantless_admin_is_refused(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -677,7 +716,7 @@ async fn the_admin_arm_is_audited_and_a_grantless_admin_is_refused(pool: PgPool)
 }
 
 /// stdio is checked (backlog 222289f3, reversing the batch H-b bar): with no
-/// token the stdio agent is not the workflow's submitter, so it is refused
+/// token the stdio agent writes no group owning the workflow, so it is refused
 /// with nothing written and nothing recorded.
 #[sqlx::test(migrations = "../../migrations")]
 async fn stdio_evolve_needs_the_submitter(pool: PgPool) {
@@ -703,7 +742,7 @@ async fn stdio_evolve_needs_the_submitter(pool: PgPool) {
     .await
     .expect_err("a stdio caller that did not submit the workflow is refused");
     assert!(
-        err.message.contains("was submitted by agent"),
+        err.message.contains("of the workflow's owner group"),
         "{}",
         err.message
     );
@@ -808,7 +847,7 @@ async fn an_executes_edge_in_flight_is_gated_by_a_concurrent_evolve(pool: PgPool
         "the evolve did not wait for the in-flight executes edge: {outcome:?}"
     );
     let msg = outcome.expect_err("the gate refuses A over B's workflow");
-    assert!(msg.contains("was submitted by agent"), "{msg}");
+    assert!(msg.contains("of the workflow's owner group"), "{msg}");
     assert!(msg.contains("Nothing was written"), "{msg}");
     assert!(msg.contains(&wf_b.to_string()), "names B's workflow: {msg}");
     assert_eq!(claims_with_content(&pool, content).await, 0, "no claim");
@@ -816,7 +855,10 @@ async fn an_executes_edge_in_flight_is_gated_by_a_concurrent_evolve(pool: PgPool
     assert!(evolve_rows(&pool, CALLER_WRITE).await.is_empty());
 
     // CALIBRATION: with authority over both, the same evolve is admitted.
-    set_submitter(&pool, wf_b, a).await;
+    // Ownership P1: authority is the owner group, so A gets B's workflow by
+    // its owner group moving to A's own (re-recording the submitter would
+    // grant nothing).
+    move_to_group_of(&pool, wf_b, a).await;
     tools::evolve_step::evolve_step(
         &server,
         &a_viewer,

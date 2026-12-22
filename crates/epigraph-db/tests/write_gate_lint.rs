@@ -162,7 +162,6 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
     // wraps it. A rename, not a new ungated write.
     ("claim.rs::evolve_step_conn", "caller-supplied id"),
 
-    ("claim.rs::merge_properties", "caller-supplied id"),
     ("claim.rs::patch_claim_atomic_conn", "caller-supplied id"),
     (
         "claim.rs::supersede_act_conn",
@@ -290,13 +289,11 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
         "claim.rs::store_embedding",
         "embedding backfill corpus-wide AND PUT /claims/:id; statement refuses sealed rows",
     ),
-    ("claim_theme.rs::assign_claim", "clustering, corpus-wide"),
     (
         "claim_theme.rs::assign_unthemed_batch",
         "clustering, corpus-wide",
     ),
     ("claim_theme.rs::bulk_assign", "clustering, corpus-wide"),
-    ("claim_theme.rs::unassign_claim", "clustering, corpus-wide"),
     // `evidence.rs::store_embedding` left this register with the function
     // (backlog f78526ad): it had no caller and no seal predicate.
     (

@@ -210,7 +210,7 @@ pub async fn seed_claims(conn: &mut PgConnection) -> anyhow::Result<Vec<ClaimRow
             .await
             .context("selecting the seed group's claims")?;
     let mut rows = fetch_claims(conn, &ids, false).await?;
-    rows.sort_by_key(|r| (r.author, r.id));
+    rows.sort_by_key(|r| (r.origin_author, r.id));
     Ok(rows)
 }
 
@@ -338,7 +338,9 @@ pub async fn run_claims(
     report.selected = rows.len();
     let mut by_author: BTreeMap<Uuid, Vec<ClaimRow>> = BTreeMap::new();
     for r in rows {
-        by_author.entry(r.author).or_default().push(r);
+        // By ORIGIN author (ownership P3): a successor goes to the personal
+        // group of whoever's claim it restates, never of its writer.
+        by_author.entry(r.origin_author).or_default().push(r);
     }
     let mut plan = Classified::default();
     for (author, claims) in &by_author {
@@ -414,13 +416,18 @@ pub async fn run_claims(
     writeln!(out, "ELIGIBLE-CLAIMS\t{}", plan.eligible.len())?;
     let mut per_target: BTreeMap<Uuid, usize> = BTreeMap::new();
     for c in &plan.eligible {
-        *per_target.entry(report.targets[&c.author]).or_default() += 1;
+        *per_target
+            .entry(report.targets[&c.origin_author])
+            .or_default() += 1;
     }
     for (author, group) in &report.targets {
         writeln!(
             out,
             "TARGET\tauthor={author}\tgroup={group}\t{} claim(s)",
-            plan.eligible.iter().filter(|c| c.author == *author).count()
+            plan.eligible
+                .iter()
+                .filter(|c| c.origin_author == *author)
+                .count()
         )?;
     }
     for (id, h) in &plan.held {
@@ -549,7 +556,7 @@ pub async fn run_claims(
         let ids: Vec<Uuid> = plan
             .eligible
             .iter()
-            .filter(|c| c.author == *author)
+            .filter(|c| c.origin_author == *author)
             .map(|c| c.id)
             .collect();
         for chunk in ids.chunks(opts.batch_size.max(1)) {

@@ -1251,9 +1251,11 @@ pub(crate) async fn create_claim_core(
     // `HAS_TRACE` and `DERIVED_FROM` edges off another tenant's claim, so a
     // dedup hit writes them only for the matched claim's AUTHOR.
     //
-    // For that author a resubmission is itself an authorship event, so it
-    // gets its own `AUTHORED` edge, as MCP's `submit_claim` emits on every
-    // submission (`claim_helper::create_claim_idempotent`; backlog 4952d77a).
+    // For that author a resubmission re-asserts a claim it already wrote, so
+    // it gets one `CORROBORATED` edge (`was_created: false`), as MCP's
+    // `submit_claim` records a dedup hit (`claim_helper::create_claim_idempotent`).
+    // Not `AUTHORED`: that verb means only "wrote or restated" (ownership spec
+    // P4), so a repeat no longer reads as a second act of authorship.
     // The author is the AUTHENTICATED principal (`author_agent_id`, never the
     // body's `agent_id`), and the matched row's `agent_id` must equal it.
     // `HAS_TRACE` / `DERIVED_FROM` are still not re-emitted on a resubmit
@@ -1262,17 +1264,49 @@ pub(crate) async fn create_claim_core(
     let resubmitted_by_author =
         !was_created && Uuid::from(created_claim.agent_id) == author_agent_id;
     if was_created || resubmitted_by_author {
-        let mut structural: Vec<(Uuid, &str, Uuid, &str, &str)> = if was_created {
-            vec![(request.agent_id, "agent", claim_uuid, "claim", "AUTHORED")]
+        type StructuralEdge<'a> = (
+            Uuid,
+            &'a str,
+            Uuid,
+            &'a str,
+            &'a str,
+            Option<serde_json::Value>,
+        );
+        let mut structural: Vec<StructuralEdge<'_>> = if was_created {
+            vec![(
+                request.agent_id,
+                "agent",
+                claim_uuid,
+                "claim",
+                epigraph_db::AUTHORED_RELATIONSHIP,
+                None,
+            )]
         } else {
-            vec![(author_agent_id, "agent", claim_uuid, "claim", "AUTHORED")]
+            vec![(
+                author_agent_id,
+                "agent",
+                claim_uuid,
+                "claim",
+                epigraph_db::CORROBORATED_RELATIONSHIP,
+                Some(serde_json::json!({
+                    "tool": "POST /api/v1/claims",
+                    "was_created": false,
+                })),
+            )]
         };
         if was_created {
             if let Some(trace_uuid) = request.trace_id {
-                structural.push((claim_uuid, "claim", trace_uuid, "trace", "HAS_TRACE"));
+                structural.push((claim_uuid, "claim", trace_uuid, "trace", "HAS_TRACE", None));
             }
             if let Some(evidence_id) = request.evidence_id {
-                structural.push((claim_uuid, "claim", evidence_id, "evidence", "DERIVED_FROM"));
+                structural.push((
+                    claim_uuid,
+                    "claim",
+                    evidence_id,
+                    "evidence",
+                    "DERIVED_FROM",
+                    None,
+                ));
             }
         }
         // A group-visible claim (the team / private default,
@@ -1289,7 +1323,7 @@ pub(crate) async fn create_claim_core(
         // writes as the caller: the author can see and reference its own row.
         let group_visible =
             resubmitted_by_author || resolved.decl.visibility_bind() == Some("group");
-        for (source, source_type, target, target_type, relationship) in structural {
+        for (source, source_type, target, target_type, relationship, properties) in structural {
             if group_visible {
                 let written = async {
                     let mut etx = state
@@ -1303,7 +1337,7 @@ pub(crate) async fn create_claim_core(
                         target,
                         target_type,
                         relationship,
-                        None,
+                        properties,
                         None,
                         None,
                     )
@@ -1329,7 +1363,7 @@ pub(crate) async fn create_claim_core(
                     target,
                     target_type,
                     relationship,
-                    None,
+                    properties,
                     None,
                     None,
                 )
@@ -2182,7 +2216,7 @@ pub async fn update_claim(
     // The write target, read through the CALLER's viewer, as `patch_claim` and
     // `update_labels` do. A claim the caller cannot read is 404, exactly like
     // one that does not exist, and 404 fires before the 403 below.
-    let claim_agent_id = {
+    let owner_group_id = {
         let mut read = state.read_as(&viewer).await.map_err(|e| {
             tracing::error!(
                 target: "tenancy.scoped_read",
@@ -2203,21 +2237,13 @@ pub async fn update_claim(
                 entity: "Claim".to_string(),
                 id: id.to_string(),
             })?
-            .0
+            .1
     };
 
-    // Ownership / admin gate (after the 404 to avoid leaking existence).
-    crate::middleware::scopes::require_owner_or_admin(&auth, claim_agent_id)?;
-
     // EVERY write runs on one transaction stamped from the CALLER's viewer
-    // (backlog a2d3e945). The gate above admits by authorship; whether the
-    // caller may still WRITE the claim is `claims_tenancy`'s WITH CHECK on
-    // this stamp: an author whose membership in the owning group was revoked
-    // or downgraded to `reader` is refused (42501, answered 403, nothing
-    // written). These writes ran on the unstamped `state.db_pool`: on the
-    // application role they reached no row for any caller, and on a pool with
-    // a permissive orphan policy authorship alone would have decided the write.
-    // A `claims:admin` caller is stamped as itself too: this route has no
+    // (backlog a2d3e945). These writes ran on the unstamped `state.db_pool`:
+    // on the application role they reached no row for any caller. A
+    // `claims:admin` caller is stamped as itself too: this route has no
     // audited admin path (`PATCH` has one), so it writes only where the admin
     // writes.
     let refused = |e: epigraph_db::DbError| -> ApiError {
@@ -2234,6 +2260,28 @@ pub async fn update_claim(
         e.into()
     };
     let mut tx = state.write_as(&viewer, "update_claim").await?;
+
+    // The control gate, after the 404 (no existence leak) and ON THIS
+    // TRANSACTION (ownership P1): a live writer of the claim's OWNING GROUP
+    // edits it, whoever wrote it; an author that no longer writes the group
+    // is refused `not_claim_writer` before anything is written, on every
+    // database login (on a session that bypasses row security this gate is
+    // the only owner-group check). A `PUT` may change the trace and
+    // properties, so it is a content write even when it carries only a truth
+    // value: migration 392's operator-team label grant does not reach it.
+    crate::middleware::scopes::require_owner_or_admin(
+        &mut tx,
+        &auth,
+        &viewer,
+        crate::middleware::scopes::ClaimControlAsk {
+            claim: id,
+            owner_group: owner_group_id,
+            verb: epigraph_db::ControlVerb::Content,
+            need: epigraph_db::Control::Writer,
+            action: "edit",
+        },
+    )
+    .await?;
 
     // Update truth value if provided
     if let Some(tv) = request.truth_value {
@@ -2425,7 +2473,7 @@ pub async fn patch_claim(
     // cannot read and 404 for one that does not exist, which told it the
     // unreadable claim exists. An unreadable claim is now 404, exactly like a
     // missing one, and 404 still fires before the 403 below.
-    let (claim_agent_id, owner_group_id) = {
+    let (_author, owner_group_id) = {
         let mut read = state.read_as(&viewer).await.map_err(|e| {
             tracing::error!(
                 target: "tenancy.scoped_read",
@@ -2447,19 +2495,6 @@ pub async fn patch_claim(
                 id: id.to_string(),
             })?
     };
-    crate::middleware::scopes::require_owner_or_admin(&auth, claim_agent_id)?;
-
-    // ── 4a. THE AUDITED ADMIN PATH (batch H-b, D2; review finding) ───────────
-    // A `claims:admin` caller whose own writable set does not hold the claim's
-    // owning group goes through migration 111's definer, exactly as
-    // `PATCH /api/v1/claims/:id/labels` and MCP `patch_claim` do. Measured by
-    // the review on config B before this: an admin `PATCH /api/v1/claims/:id`
-    // with `add_labels: [.., "resolved"]` on a world-owned public claim landed
-    // (200, label on the row) through the orphan policy with NO audit row and
-    // no admin principal, bypassing D2 on the one route it had not reached.
-    // The owning group comes from the viewer-scoped read above.
-    let admin_path =
-        auth.has_scope("claims:admin") && !viewer.writable_groups().contains(&owner_group_id);
 
     // ── 5. Open transaction — all mutations + provenance are atomic ──────────
     // EVERY path runs on a transaction stamped from the CALLER's own viewer.
@@ -2469,11 +2504,46 @@ pub async fn patch_claim(
     // `state.db_pool.begin()`, an unstamped transaction, so on the application
     // role every author was refused (500, even on its own group's claim), and
     // on a privileged pool an author patched a claim owned by a group it
-    // cannot write. A caller that cannot write the owning group is now refused
-    // by the database (uncoded 42501) and answered 403 with nothing written,
-    // exactly as `PATCH /api/v1/claims/:id/labels` answers it. That refusal is
-    // not pre-empted in Rust, for the reason `update_labels` gives.
+    // cannot write. A caller that does not write the owning group is refused
+    // by the gate below (coded `not_claim_writer`, 403, nothing written); the
+    // database's own WITH CHECK on this stamp stays behind it.
     let mut tx = state.write_as(&viewer, "patch_claim").await?;
+
+    // ── 5a. The control gate (ownership P1), on THIS transaction ────────────
+    // A live writer of the claim's OWNING GROUP patches it, whoever wrote it;
+    // an author that no longer writes the group is refused `not_claim_writer`
+    // with nothing written, on every database login. A patch that touches
+    // only labels is a label write (migration 392's operator-team grant
+    // reaches it, as it reaches `PATCH .../labels`); a trace or properties
+    // change is a content write, which that grant never reaches (OPW01).
+    let labels_only = request.trace_id.is_none() && request.properties.is_none();
+    let grant = crate::middleware::scopes::require_owner_or_admin(
+        &mut tx,
+        &auth,
+        &viewer,
+        crate::middleware::scopes::ClaimControlAsk {
+            claim: id,
+            owner_group: owner_group_id,
+            verb: if labels_only {
+                epigraph_db::ControlVerb::Label
+            } else {
+                epigraph_db::ControlVerb::Content
+            },
+            need: epigraph_db::Control::Writer,
+            action: "patch",
+        },
+    )
+    .await?;
+
+    // ── 5b. THE AUDITED ADMIN PATH (batch H-b, D2; review finding) ───────────
+    // A `claims:admin` caller that does not itself write the claim's owning
+    // group goes through migration 111's definer, exactly as
+    // `PATCH /api/v1/claims/:id/labels` and MCP `patch_claim` do. Measured by
+    // the review on config B before this: an admin `PATCH /api/v1/claims/:id`
+    // with `add_labels: [.., "resolved"]` on a world-owned public claim landed
+    // (200, label on the row) through the orphan policy with NO audit row and
+    // no admin principal, bypassing D2 on the one route it had not reached.
+    let admin_path = grant.takes_admin_path();
 
     // ── 6 & 7. Fetch before-state and apply mutations atomically ─────────────
     let (before_labels, after_labels, before_props, after_props, before_trace, after_trace) =
@@ -2757,7 +2827,7 @@ pub async fn update_labels(
     // principal could therefore relabel a claim it cannot read. A claim the
     // caller cannot see is now 404, exactly like one that does not exist, and
     // 404 still fires before the 403 below, so ownership leaks nothing either.
-    let (claim_agent_id, owner_group_id) = {
+    let (_author, owner_group_id) = {
         let mut read = state.read_as(&viewer).await.map_err(|e| {
             tracing::error!(
                 target: "tenancy.scoped_read",
@@ -2779,7 +2849,6 @@ pub async fn update_labels(
                 id: id.to_string(),
             })?
     };
-    crate::middleware::scopes::require_owner_or_admin(&auth, claim_agent_id)?;
 
     // ── Whose write authority the transaction is stamped with: the CALLER's ──
     //
@@ -2787,12 +2856,11 @@ pub async fn update_labels(
     // the claim's `owner_group_id` is in `epigraph_writable_groups()`. On the
     // raw, unstamped pool that set is empty, so without the orphan
     // `claims_privacy` policy (config A) this route refused EVERY caller with
-    // 42501, owners included. Stamped with the caller's viewer, an owner (or any
-    // writer of the owning group) relabels; a caller that cannot write the group
-    // is refused by the database with 42501, answered 403 below with nothing
-    // written. That refusal is NOT pre-empted in Rust: on a schema that still
-    // carries the orphan policies the write is admitted, and a Rust-side refusal
-    // would be a regression there.
+    // 42501, owners included. Stamped with the caller's viewer, any live writer
+    // of the owning group relabels, whoever wrote the claim; a caller that does
+    // not write the group is refused by the control gate below (ownership P1:
+    // coded `not_claim_writer`, 403, nothing written), on every database login.
+    // The database's WITH CHECK on this stamp stays behind the gate.
     //
     // NO AUTHORITY IS BORROWED. An earlier revision of this route stamped a
     // `claims:admin` caller that could not write the group with the claim
@@ -2806,8 +2874,8 @@ pub async fn update_labels(
     // cross-agent ownership decision (H-b, #374); lending the author's stamp
     // decided it silently, so the route stamps the caller only.
     //
-    // THE AUDITED ADMIN PATH (batch H-b, D2). A `claims:admin` caller whose own
-    // writable set does not hold the claim's owning group no longer gets a bare
+    // THE AUDITED ADMIN PATH (batch H-b, D2). A `claims:admin` caller that does
+    // not itself write the claim's owning group no longer gets a bare
     // 403: its write goes through migration 111's
     // `epigraph_admin_patch_claim`, on this SAME caller-stamped transaction (so
     // `epigraph.principal_id` is the ADMIN), which re-checks the token's client
@@ -2816,12 +2884,27 @@ pub async fn update_labels(
     // before/after). Everyone else stays on the caller's own stamp. MCP
     // `update_labels` routes identically (`epigraph-mcp/src/tools/admin_write.rs`).
     let stamp: &epigraph_db::Viewer = &viewer;
-    let admin_path =
-        auth.has_scope("claims:admin") && !viewer.writable_groups().contains(&owner_group_id);
 
     // Never a fallback to `state.db_pool`: an unstamped write is exactly what
     // this conversion removes.
     let mut tx = state.write_as(stamp, "update_labels").await?;
+
+    // The control gate, on THIS transaction: a label write, so migration 392's
+    // operator-team grant reaches it as it reaches MCP `update_labels`.
+    let admin_path = crate::middleware::scopes::require_owner_or_admin(
+        &mut tx,
+        &auth,
+        &viewer,
+        crate::middleware::scopes::ClaimControlAsk {
+            claim: id,
+            owner_group: owner_group_id,
+            verb: epigraph_db::ControlVerb::Label,
+            need: epigraph_db::Control::Writer,
+            action: "relabel",
+        },
+    )
+    .await?
+    .takes_admin_path();
 
     if admin_path {
         let written = ClaimRepository::admin_patch_claim_conn(
@@ -3407,8 +3490,10 @@ mod db_tests {
 
     /// Insert a minimal agent + claim directly for test setup.
     ///
-    /// `owner_id` is used as the claim's `agent_id` so that ownership checks
-    /// pass when the caller's AuthContext carries the same id as `owner_id`.
+    /// `owner_id` is the claim's `agent_id`, and the claim is OWNED by a group
+    /// `owner_id` is a live `writer` of: control of a claim is control of its
+    /// owning group (ownership P1), so that membership, not the authorship,
+    /// is what admits a caller whose AuthContext carries `owner_id`.
     async fn insert_test_claim(
         pool: &epigraph_db::PgPool,
         claim_id: Uuid,
@@ -3428,14 +3513,33 @@ mod db_tests {
         .await
         .expect("upsert agent");
 
-        // Insert claim with agent_id = owner_id so ownership checks pass
+        // The owning group, with `owner_id` a live writer of it.
+        let group: Uuid = sqlx::query_scalar(
+            "INSERT INTO groups (display_name, did_key, public_key, kind) \
+             VALUES ('patch test team', 'did:test:team:' || gen_random_uuid(), \
+                     decode(repeat('ab', 32), 'hex'), 'team') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("insert owning group");
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, ''::bytea, 0, 'writer')",
+        )
+        .bind(group)
+        .bind(owner_id)
+        .execute(pool)
+        .await
+        .expect("insert writer membership");
+
         let labels_arr: Vec<String> = labels.iter().map(|s| s.to_string()).collect();
         sqlx::query(
             r#"INSERT INTO claims
-               (id, content, agent_id, content_hash, truth_value, properties, labels, created_at, updated_at)
+               (id, content, agent_id, content_hash, truth_value, properties, labels,
+                owner_group_id, created_at, updated_at)
                VALUES ($1, $2, $3,
                        '\x0000000000000000000000000000000000000000000000000000000000000000'::bytea,
-                       $4, $5, $6, NOW(), NOW())
+                       $4, $5, $6, $7, NOW(), NOW())
                ON CONFLICT (id) DO NOTHING"#,
         )
         .bind(claim_id)
@@ -3444,6 +3548,7 @@ mod db_tests {
         .bind(truth)
         .bind(&properties)
         .bind(&labels_arr)
+        .bind(group)
         .execute(pool)
         .await
         .expect("insert claim");

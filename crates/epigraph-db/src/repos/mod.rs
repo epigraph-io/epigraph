@@ -123,6 +123,7 @@ pub mod webhook;
 pub mod workflow;
 pub mod workflow_execution;
 pub mod workflow_outcome_metrics;
+pub mod workflow_portability;
 pub mod workflow_run;
 
 // Re-export all repositories for convenience
@@ -356,7 +357,10 @@ pub use edge_signature::{
 pub use evidence_encryption::{EvidenceEncryptionRepository, EvidenceEncryptionRow};
 pub use group::{GroupRepository, GroupRow};
 pub use group_key_epoch::{GroupKeyEpochRepository, KeyEpochRow, RotateOutcome};
-pub use group_membership::{GroupMembershipRepository, MembershipRow, RevokeOutcome};
+pub use group_membership::{
+    Control, ControlVerb, GroupMembershipRepository, MembershipRow, RevokeOutcome, TeamAuthority,
+    TeamAuthorityOutcome,
+};
 pub use instance_admin::{InstanceAdminRepository, InstanceAdminRow};
 pub use job::{JobRepository, JobRow, JobTxError, ReapedRow, StrandedPlanRow};
 pub use match_features::{MatchFeatureRepository, PairFeatureRow};
@@ -378,6 +382,7 @@ pub use supersede_delta::{EdgeKeyedBba, FactorlessEdge, SupersedeDeltaRepository
 pub use system_agent::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use task::{TaskRepository, TaskRow};
 pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};
+pub use workflow_portability::{PortabilityFilter, PortabilityMarker, StoredPortability};
 pub use workflow_run::{WorkflowRunRepository, WorkflowRunRow};
 
 /// Compare what a write could SEE with what it CHANGED, and refuse loudly when

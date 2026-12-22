@@ -178,6 +178,16 @@ const USAGE_DETAIL: &[(&str, &str, &str)] = &[
         "that retiring an edge leaves the target's belief",
     ),
     (
+        "patch_edge",
+        "it needs a live admin of the workflow's owner group (WEX02)",
+        "who changes a private plan's executes edge",
+    ),
+    (
+        "delete_edge",
+        "it needs a live admin of the workflow's owner group (WEX02)",
+        "who takes a step out of a private plan through the edge tools",
+    ),
+    (
         "plan_label_dedup",
         "label dedup is index bookkeeping, never a merge of knowledge claims",
         "when not to use this tool",

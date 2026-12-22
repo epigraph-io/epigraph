@@ -55,13 +55,17 @@
 //! answers the explicit `not_owner` refusal naming the rule
 //! (`errors::edge_not_owner`), never "not found".
 //!
-//! One relationship is refused whoever owns the edge: a public `executes` edge
-//! whose source is a PUBLIC workflow (`WEX01`, migration 413's guard, backlog
-//! 526f35fd). Since 413 such an edge is no longer world-owned, and a public
-//! plan's membership changes only through `delete_step` / `add_step` under live
-//! workflow authority. The check is in the repo calls both transports make
-//! (`EdgeRepository::update_valid_to_and_properties` and `retract_by_id`), and
-//! the refusal is a coded `INVALID_REQUEST` here, a 403 over HTTP.
+//! One relationship is not the edge owner's to change: an `executes` edge whose
+//! source is a workflow. A public edge of a PUBLIC workflow is refused to
+//! everyone (`WEX01`, migration 413's guard, backlog 526f35fd): a public plan's
+//! membership changes only through `delete_step` / `add_step`. Any other (a
+//! group-private plan, or a public plan whose step was restricted into a group)
+//! needs a live ADMIN of the WORKFLOW's owner group, whichever group owns the
+//! edge (`WEX02`, ruling a0d4b610, backlog 8aa55f85). A workflow the caller
+//! cannot read answers "not found". The check is in the repo calls both
+//! transports make (`EdgeRepository::update_valid_to_and_properties` and
+//! `retract_by_id`), and the refusal is a coded `INVALID_REQUEST` here, a 403
+//! over HTTP.
 //!
 //! # `valid_to: "now"`
 //!
@@ -153,8 +157,8 @@ fn map_edge_err(e: DbError) -> McpError {
     match e {
         DbError::NotFound { id, .. } => invalid_params(format!("edge {id} not found")),
         e @ DbError::WriteRefused { .. } => crate::errors::db_caller_error(e),
-        // The repo's own refusal, e.g. `WEX01` (a public plan's `executes`
-        // edge): a coded `INVALID_REQUEST` whose `data` carries the kind and
+        // The repo's own refusal, e.g. `WEX01` / `WEX02` (a workflow's
+        // `executes` edge): a coded `INVALID_REQUEST` whose `data` carries the kind and
         // the code, the caller's authority refusal as over HTTP (403).
         DbError::Refused { kind, message } => crate::errors::refused(kind, message),
         other => internal_error(other),

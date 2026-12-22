@@ -153,9 +153,13 @@ fn description(tool: &str) -> String {
 ///   same `canonical_name` does not apply when `parent_canonical_name` names a
 ///   different lineage at a missing generation; that row is stored with no
 ///   parent (`WorkflowRepository::resolve_ingest_parent`).
-/// * `add_step`: on stdio the server's agent must write the owner group only
-///   for a group workflow (`workflow_authority::stdio_workflow_authority`
-///   checks writability only when `visibility == "group"`).
+/// * `add_step`: on stdio the server's agent must read the workflow and be a
+///   live writer of its owner group, whatever the workflow's visibility
+///   (ownership P1: `workflow_authority::stdio_workflow_authority` asks
+///   `owner_group_arm` of every row it reads, public ones included). The
+///   group-workflow condition the pre-P1 text carried no longer holds: a
+///   description that brought it back would excuse a public workflow from
+///   the owner-group write the code requires.
 #[test]
 fn trimmed_descriptions_keep_the_conditions_of_their_rules() {
     let ingest = description("ingest_workflow");
@@ -168,8 +172,15 @@ fn trimmed_descriptions_keep_the_conditions_of_their_rules() {
     );
     let add_step = description("add_step");
     assert!(
-        add_step.contains("must read the workflow (and write a group workflow's group)"),
-        "add_step must scope its stdio group-write rule to group workflows: {add_step}"
+        add_step.contains(
+            "On stdio this server's own agent must read the workflow and be a live writer of \
+             its owner group"
+        ),
+        "add_step must state its stdio rule as the owner-group writer rule: {add_step}"
+    );
+    assert!(
+        !add_step.contains("write a group workflow's group"),
+        "add_step must not scope its stdio owner-group rule to group workflows: {add_step}"
     );
 }
 

@@ -5,8 +5,9 @@
 //! that operator: `agent --OPERATED_BY--> operator` plus a `writer` membership in
 //! the operator's personal group (`epigraph_link_operator`). From then on the
 //! agent authors into the operator's group
-//! (`ClaimRepository::default_decl_for_author`) and shares ownership with the
-//! operator and its other agents (`tools::claims::require_owner_or_admin`).
+//! (`ClaimRepository::default_decl_for_author`), so those claims are the
+//! operator's group's to control, its own writer membership included
+//! (`tools::claims::require_owner_or_admin` asks the owner group).
 //!
 //! # Trust basis
 //!
@@ -267,7 +268,8 @@ fn operator_http_signer_reason(agent_id: Uuid) -> String {
 /// while this server's signer agent has an operator link of either kind.
 ///
 /// The startup gate runs once. Every write re-reads the operator records
-/// (`default_decl_for_author`, `require_owner_or_admin`), so a link recorded
+/// (`default_decl_for_author`, and the operator-team label grant the
+/// owner-group gate asks), so a link recorded
 /// AFTER the listener started — a stdio process under the same `--agent-key` or
 /// `--agent-model` identity with `EPIGRAPH_OPERATOR_ID` set, or a retired link
 /// recorded by an operator — would otherwise take effect immediately and stay

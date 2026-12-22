@@ -17,12 +17,13 @@
 //!    the token, and the sites still spelled that way are the open half of
 //!    c1fc8d8c (`caller_authority`'s module doc).
 //! 2. **Every direct `require_owner_or_admin(` call is registered**
-//!    ([`DIRECT_GATE_CALLS`]). An HTTP-only ownership gate goes through
-//!    `CallerAuthority::must_own`; a direct call is a gate that must also hold
-//!    on stdio (the retirement label, `resolve_backlog_item`, supersede), and
-//!    a new one is reviewed into the register. Without it,
-//!    `if let Some(t) = auth { require_owner_or_admin(..) }` would bring the
-//!    ad hoc branch back past scan 1.
+//!    ([`DIRECT_GATE_CALLS`]). An edit verb's ownership gate goes through
+//!    `CallerAuthority::must_own`; a direct call is a gate with its own shape
+//!    (`resolve_backlog_item`, supersede's `begin_claim_act`, label dedup's
+//!    per-member control), and a new one is reviewed into the register.
+//!    Since ownership P1 every one of them holds on both transports. Without
+//!    the register, `if let Some(t) = auth { require_owner_or_admin(..) }`
+//!    would bring an ad hoc HTTP-only branch back past scan 1.
 //!
 //! The only exemption from scan 1 is `caller_authority.rs`, whose doc names
 //! the pattern it replaced. `auth_owned.is_some()` in `call_tool` is not
@@ -53,23 +54,25 @@ const FORBIDDEN: &[&str] = &[
 
 /// The reviewed direct callers of `tools::claims::require_owner_or_admin`, as
 /// (file under `src/`, number of call lines). Each is a gate that is not an
-/// HTTP-only "must own" rule: it holds on every transport, or (supersede's
-/// `begin_claim_act`) is the stdio arm of a tool whose HTTP arm decides
-/// ownership separately, or (the link re-decisions) re-runs an earlier gate
-/// on the committing transaction. `caller_authority.rs` is `must_own`'s
-/// HTTP arm.
+/// HTTP-only "must own" rule: it holds on every transport (since ownership P1
+/// every claim-control gate asks the owner group on stdio as well as HTTP).
+/// `caller_authority.rs` is `must_own`'s arm, which every transport takes.
 const DIRECT_GATE_CALLS: &[(&str, usize)] = &[
-    // `CallerAuthority::must_own`, the HTTP-only ownership gate.
+    // `CallerAuthority::must_own`, the owner-group gate of the edit verbs.
     ("caller_authority.rs", 1),
     // `resolve_backlog_item` (twice: the gate, and its re-decision on the
-    // write transaction) and `gate_retirement_label`, both gated on every
-    // transport.
-    ("tools/claims.rs", 3),
-    // `member_not_owned` and the retirement-label prediction.
-    ("tools/label_dedup.rs", 2),
-    // `begin_claim_act`'s stdio arm, the un-mark's `LinkRecheck`, and
-    // `mark_duplicates_onto`'s link re-decision on the committing transaction.
-    ("tools/supersede.rs", 3),
+    // write transaction). P1 removed `gate_retirement_label`: the retirement
+    // label is gated by `must_own` with every other label.
+    ("tools/claims.rs", 2),
+    // `claim_control`, each member's gate (Content for a mark, Label for a
+    // relabel). P1 removed the retirement-label prediction, which
+    // `claim_control`'s Label ask now covers.
+    ("tools/label_dedup.rs", 1),
+    // `begin_claim_act`: the act's claim and, for a mark, the canonical it is
+    // marked onto. P1 removed the un-mark's `LinkRecheck` and
+    // `mark_duplicates_onto`'s link re-decision with the operator-link arms
+    // they re-ran.
+    ("tools/supersede.rs", 2),
 ];
 
 fn is_ident(c: Option<char>) -> bool {

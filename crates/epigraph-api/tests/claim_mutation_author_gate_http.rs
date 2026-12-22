@@ -1,30 +1,33 @@
 #![cfg(feature = "db")]
-//! The REST claim-mutation ownership gate (`middleware::scopes::require_owner_or_admin`,
-//! backlog a2d3e945) on a token minted the way production mints one: a client
-//! registered in `oauth_clients`, a `client_credentials` grant through the real
+//! The REST claim-mutation control gate (`middleware::scopes::require_owner_or_admin`,
+//! backlog a2d3e945; re-keyed on the OWNER GROUP by ownership P1) on a token
+//! minted the way production mints one: a client registered in
+//! `oauth_clients`, a `client_credentials` grant through the real
 //! `/oauth/token` route, and the principal the mint provisions
 //! (`AgentRepository::ensure_for_client`). That principal is an `agents.id`
 //! distinct from the client's `oauth_clients.id`, and it is the id a claim the
 //! token writes is authored as.
 //!
 //! The three gated routes (`PUT /api/v1/claims/:id`, `PATCH /api/v1/claims/:id`,
-//! `PATCH /api/v1/claims/:id/labels`) must admit that author on its own claim,
-//! and must not admit a claim whose author id merely equals the token's
-//! `oauth_clients.id` (an `agents` row created with that id).
+//! `PATCH /api/v1/claims/:id/labels`) must admit that principal on a claim its
+//! own home group owns (it writes that group; authorship itself admits
+//! nothing), and must not admit a claim whose author id merely equals the
+//! token's `oauth_clients.id` (an `agents` row created with that id, owning
+//! its own personal group the token's principal does not write).
 //!
 //! # Verified to fail
 //!
 //! With the gate's pre-a2d3e945 body (`auth.owner_id.unwrap_or(auth.client_id)
-//! == target`) the two router tests fail: the author's three edits are 403,
+//! == target`) the two router tests fail: the principal's three edits are 403,
 //! and the client-id-authored claim's three edits are 200.
 //!
 //! The router tests run on the harness pool, which bypasses row security, so
-//! they pin the GATE. What the write does after the gate admits is pinned on
-//! the application role by
-//! `put_by_the_author_lands_on_the_app_role_and_a_reader_author_is_refused`:
-//! with the new gate and `update_claim`'s writes still on the unstamped
-//! `state.db_pool`, the author's PUT is 404 there (the unstamped read and
-//! UPDATE reach no row), measured before the stamping landed.
+//! they pin the GATE. On the application role
+//! `put_by_the_author_lands_on_the_app_role_and_a_reader_author_is_refused`
+//! pins that an author demoted to `reader` of the owning group is refused BY
+//! THE GATE (coded `not_claim_writer`), not only by the database's uncoded
+//! WITH CHECK refusal behind it; the pre-P1 authorship gate admitted that
+//! author and left the refusal to the database.
 
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
@@ -361,10 +364,10 @@ async fn put_as(
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// On the APPLICATION ROLE (row security live), `PUT /api/v1/claims/:id` by the
-/// claim's author lands, and an author whose membership in the owning group was
-/// downgraded to `reader` is refused with nothing written: the gate admits by
-/// authorship, and the write itself must still be the caller's to make.
+/// On the APPLICATION ROLE (row security live), `PUT /api/v1/claims/:id` by a
+/// writer of the owning group (here also the author) lands, and once its
+/// membership is downgraded to `reader` it is refused by the gate (`not_owner`,
+/// rule `not_claim_writer`) with nothing written: authorship admits nothing.
 #[sqlx::test(migrations = "../../migrations")]
 async fn put_by_the_author_lands_on_the_app_role_and_a_reader_author_is_refused(pool: PgPool) {
     let (author, group) = viewer_fixture::seed_agent_with_group(&pool, "a2d3e945-put").await;
@@ -422,6 +425,12 @@ async fn put_by_the_author_lands_on_the_app_role_and_a_reader_author_is_refused(
         status,
         StatusCode::FORBIDDEN,
         "a reader author's PUT: {body}"
+    );
+    let refusal: Value = serde_json::from_str(&body).expect("a JSON refusal");
+    assert_eq!(refusal["error"], "not_owner", "{body}");
+    assert_eq!(
+        refusal["rule"], "not_claim_writer",
+        "the gate, not the database, refuses: {body}"
     );
     let (truth, props) = read(claim).await;
     assert!((truth - 0.8).abs() < 1e-9, "truth unchanged: {truth}");

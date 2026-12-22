@@ -2442,6 +2442,7 @@ pub async fn plan(
                     .push(by_id.get(id).cloned().unwrap_or(ClaimRow {
                         id: *id,
                         author: Uuid::nil(),
+                        origin_author: Uuid::nil(),
                         owner: Uuid::nil(),
                         visibility: "absent".to_string(),
                     }));

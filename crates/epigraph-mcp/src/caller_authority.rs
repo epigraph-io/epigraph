@@ -32,13 +32,13 @@
 //!
 //! # The rules it carries
 //!
-//! * **Over HTTP the caller must own the row** it mutates where a tool asks
+//! * **The caller must control the claim** it mutates where a tool asks
 //!   (`patch_claim`, `update_labels`, a label merge through
-//!   `update_with_evidence`, `set_source_reliability`, `plan_label_dedup`'s
-//!   prediction): [`CallerAuthority::must_own`] runs
-//!   `tools::claims::require_owner_or_admin`. On stdio those gates are open
-//!   (batch H-b left stdio unchanged); the retirement label is gated on every
-//!   transport by its own gate, which does not go through this type.
+//!   `update_with_evidence`, `plan_label_dedup`'s prediction):
+//!   [`CallerAuthority::must_own`] runs `tools::claims::require_owner_or_admin`
+//!   on EVERY transport (ownership P1: control is the claim's owner group;
+//!   on stdio the caller is the server's own agent). Only the `claims:admin`
+//!   arm is HTTP-only, since only a token carries it.
 //! * **Over HTTP a row is attributed to its caller**: a caller-named owner or
 //!   actor that is not the caller is refused (`create_perspective`,
 //!   `publish_event`); stdio keeps the parameter as given.
@@ -50,8 +50,7 @@
 use epigraph_auth::AuthContext;
 use rmcp::ErrorData as McpError;
 
-use crate::server::EpiGraphMcpFull;
-use crate::tools::claims::OwnershipGrant;
+use crate::tools::claims::{ControlAsk, OwnershipGrant};
 use crate::write_identity::WriteIdentity;
 
 /// The transport a tool call runs on, read off the `Option<&AuthContext>`
@@ -107,41 +106,24 @@ impl<'a> CallerAuthority<'a> {
         }
     }
 
-    /// "Over HTTP the caller must own the row; stdio is ungated."
+    /// "The caller must control the claim's owner group", on both transports.
     ///
-    /// Over HTTP: `tools::claims::require_owner_or_admin` for `row_author`
-    /// (its admin, author, operator and delegate arms), answered as
-    /// `Some(grant)`, and its refusal as the error. On stdio: `None`, no
-    /// question asked and nothing read (a gate that must also hold on stdio,
-    /// such as the retirement label's, calls `require_owner_or_admin`
-    /// itself).
-    ///
-    /// `conn` is the act's own transaction, as `require_owner_or_admin`
-    /// requires (its link arms lock on it).
+    /// `tools::claims::require_owner_or_admin` for `ask`, with this call's
+    /// token over HTTP (whose `claims:admin` is the one extra arm) and none on
+    /// stdio. `conn` is a transaction stamped as `caller`, the one the act
+    /// commits on.
     ///
     /// # Errors
     ///
-    /// Whatever `require_owner_or_admin` returns over HTTP: its ownership
-    /// refusal, or an internal error when an arm's read fails.
+    /// Whatever `require_owner_or_admin` returns: its coded refusal, or an
+    /// internal error when the predicate's read fails.
     pub(crate) async fn must_own(
         self,
-        server: &EpiGraphMcpFull,
         conn: &mut sqlx::PgConnection,
         caller: WriteIdentity,
-        row_author: uuid::Uuid,
-    ) -> Result<Option<OwnershipGrant>, McpError> {
-        match self {
-            Self::Http(auth) => crate::tools::claims::require_owner_or_admin(
-                server,
-                conn,
-                Some(auth),
-                caller,
-                row_author,
-            )
-            .await
-            .map(Some),
-            Self::Stdio => Ok(None),
-        }
+        ask: ControlAsk<'_>,
+    ) -> Result<OwnershipGrant, McpError> {
+        crate::tools::claims::require_owner_or_admin(conn, self.auth(), caller, ask).await
     }
 }
 

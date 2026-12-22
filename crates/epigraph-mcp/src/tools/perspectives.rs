@@ -126,6 +126,46 @@ pub async fn create_perspective(
     }))
 }
 
+/// Whether `caller` may set the source reliability of a perspective owned by
+/// agent `owner` (the nil id for an ownerless one). Perspectives are owned by
+/// an AGENT (`perspectives.owner_agent_id`), not by a group, so this keeps
+/// the agent-keyed rule claims used before they were controlled by their
+/// owner group. Over HTTP: `claims:admin`; the owner itself; the owner's
+/// operator ([`crate::tools::claims::operator_arm_allows`]), or, through a
+/// delegated run token whose delegation is live now
+/// ([`crate::tools::viewer::live_delegation`]), an agent acting for that
+/// operator or for the owner ([`crate::tools::claims::delegate_arm_allows`]).
+/// stdio is ungated (the batch H-b bar): `true`. An ownerless perspective
+/// matches no agent and no operator link, so only `claims:admin` passes.
+///
+/// A failed lookup is an error, not a `false`: the gate does not decide on an
+/// answer it did not get.
+async fn require_perspective_owner_or_admin(
+    server: &EpiGraphMcpFull,
+    conn: &mut sqlx::PgConnection,
+    auth: Option<&epigraph_auth::AuthContext>,
+    caller: crate::write_identity::WriteIdentity,
+    owner: uuid::Uuid,
+) -> Result<bool, McpError> {
+    let CallerAuthority::Http(auth) = CallerAuthority::of(auth) else {
+        return Ok(true);
+    };
+    let caller_agent = caller.agent_id();
+    if auth.has_scope(crate::scope_map::CLAIMS_ADMIN) || caller_agent == owner {
+        return Ok(true);
+    }
+    let allow_actor = crate::tools::viewer::live_delegation(server, Some(auth), caller_agent)
+        .await?
+        .is_some();
+    if crate::tools::claims::operator_arm_allows(&mut *conn, caller_agent, owner, allow_actor)
+        .await?
+    {
+        return Ok(true);
+    }
+    Ok(allow_actor
+        && crate::tools::claims::delegate_arm_allows(&mut *conn, caller_agent, owner).await?)
+}
+
 /// Set a perspective's source-reliability map (the frame-function lens): evidence-type
 /// tag -> alpha in [0,1], merged into `properties.source_reliability`. Empty map clears it.
 /// Set a perspective's source-reliability map.
@@ -169,18 +209,14 @@ pub async fn set_source_reliability(
     // perspective with no owner has no author arm; only claims:admin passes
     // (the nil id matches no agent and no operator link).
     let owner = row.owner_agent_id.unwrap_or_else(uuid::Uuid::nil);
-    CallerAuthority::of(auth)
-        .must_own(server, &mut tx, caller, owner)
-        .await
-        .map_err(|e| {
-            invalid_params(format!(
-                "perspective {id} is owned by agent {owner}; setting its source \
-                 reliability over HTTP requires that owner, its operator, an agent acting \
-                 for it through a live delegated run token, or claims:admin ({}). Nothing \
-                 was written.",
-                e.message
-            ))
-        })?;
+    if !require_perspective_owner_or_admin(server, &mut tx, auth, caller, owner).await? {
+        return Err(invalid_params(format!(
+            "perspective {id} is owned by agent {owner}; setting its source reliability over \
+             HTTP requires that owner, its operator, an agent acting for it through a live \
+             delegated run token, or claims:admin (caller agent {}). Nothing was written.",
+            caller.agent_id()
+        )));
+    }
     let changed =
         PerspectiveRepository::set_source_reliability_conn(&mut tx, id, &params.source_reliability)
             .await

@@ -3316,6 +3316,7 @@ mod tests {
         let c = |o: u128, v: &str| ClaimRow {
             id: g(9),
             author: g(9),
+            origin_author: g(9),
             owner: g(o),
             visibility: v.into(),
         };

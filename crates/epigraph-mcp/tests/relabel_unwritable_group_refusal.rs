@@ -10,6 +10,12 @@
 //! retries, for a denial of authority no retry can fix. The reported case is a
 //! stdio agent relabelling another agent's PUBLIC claim with a free label.
 //!
+//! Since ownership P1 (backlog 2e2c3ec3) the claim-control gate refuses such a
+//! write before the `UPDATE` is sent, with its coded `not_claim_writer`
+//! refusal; the named refusal of the row-security error stays for a write the
+//! gate admits and row security still refuses, and the last two arms pin what
+//! that mapping must not rename.
+//!
 //! What these arms pin, on an APPLICATION-ROLE server (both pools downgraded to
 //! `epigraph_app`; a superuser pool bypasses row security, so every refusal
 //! here would be vacuous on it):
@@ -19,8 +25,8 @@
 //!   group is not disclosed, the labels are unchanged; the same call on the
 //!   server agent's own claim lands (calibration);
 //! * stdio `patch_claim` with `add_labels`: the same refusal, nothing written;
-//! * HTTP `update_labels` by the claim's AUTHOR (who passes the ownership gate)
-//!   on a claim owned by a group it cannot write: the same refusal;
+//! * HTTP `update_labels` by the claim's AUTHOR on a claim owned by a group it
+//!   cannot write: the same refusal (authorship is no control);
 //! * HTTP `patch_claim` by the claim's AUTHOR on such a claim: the same
 //!   refusal (calibration: its own group's claim patches);
 //! * stdio `patch_claim` with `properties` only (no labels): the same
@@ -43,8 +49,12 @@ use rmcp::model::ErrorCode;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// The `data.rule` the refusal carries.
-const RULE: &str = "label_requires_claim_group_writer";
+/// The `data.rule` the refusal carries. Since ownership P1 the claim-control
+/// gate answers first, on the same stamped transaction, with its own coded
+/// refusal: a caller whose stamp cannot write the claim's owning group holds
+/// no control of it, so the `UPDATE` that row security would refuse
+/// (`label_requires_claim_group_writer`, backlog 3e7bfee3) is never sent.
+const RULE: &str = "not_claim_writer";
 
 async fn app_role_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid, Viewer) {
     let bypassrls: bool =
@@ -124,7 +134,7 @@ fn assert_named_refusal(e: &rmcp::ErrorData, claim: Uuid, group: Uuid, arm: &str
         "{arm}: the message names the audited admin path as the remedy: {e:?}"
     );
     let data = e.data.clone().expect("the refusal carries data");
-    assert_eq!(data["error"], "not_writer", "{arm}: {data}");
+    assert_eq!(data["error"], "not_owner", "{arm}: {data}");
     assert_eq!(data["rule"], RULE, "{arm}: {data}");
     assert_eq!(data["claim_id"], claim.to_string(), "{arm}: {data}");
     assert_eq!(data["retryable"], false, "{arm}: {data}");
