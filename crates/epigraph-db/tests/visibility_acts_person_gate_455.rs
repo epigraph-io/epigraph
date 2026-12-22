@@ -1,4 +1,4 @@
-//! Migration 439 (share-with-team P1, `docs/tenancy/share-with-team.md`
+//! Migration 455 (share-with-team P1, `docs/tenancy/share-with-team.md`
 //! rulings R1 and R2): who may share or publicize an existing claim, and
 //! which claims neither act moves.
 //!
@@ -15,7 +15,7 @@
 //! * a registered person who still carries an operator link shares from the
 //!   operator's group only what they wrote, and cannot narrow a claim out of
 //!   their own personal group;
-//! * 439 refuses (55000) over a foreign body, and `docs/runbooks/439-undo.sql`
+//! * 455 refuses (55000) over a foreign body, and `docs/runbooks/455-undo.sql`
 //!   returns the catalog below it, twice.
 
 #[path = "viewer_fixture.rs"]
@@ -525,17 +525,17 @@ async fn forge(pool: &PgPool, signature: &str) {
 
 fn undo() -> String {
     std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/439-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/455-undo.sql"),
     )
-    .expect("439-undo.sql")
+    .expect("455-undo.sql")
 }
 
 #[sqlx::test(migrations = false)]
-async fn the_439_undo_returns_the_functions_below_439(pool: PgPool) {
-    migrate(&pool, 438).await.expect("migrate below 439");
+async fn the_455_undo_returns_the_functions_below_455(pool: PgPool) {
+    migrate(&pool, 454).await.expect("migrate below 455");
     let before = functions(&pool).await;
-    migrate(&pool, 439).await.expect("migrate through 439");
-    assert_ne!(functions(&pool).await, before, "CALIBRATION: 439 re-bodied");
+    migrate(&pool, 455).await.expect("migrate through 455");
+    assert_ne!(functions(&pool).await, before, "CALIBRATION: 455 re-bodied");
     for run in ["first", "second"] {
         sqlx::raw_sql(&undo())
             .execute(&pool)
@@ -547,7 +547,7 @@ async fn the_439_undo_returns_the_functions_below_439(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn migration_and_undo_refuse_over_a_foreign_body(pool: PgPool) {
-    migrate(&pool, 438).await.expect("migrate below 439");
+    migrate(&pool, 454).await.expect("migrate below 455");
     for signature in [SHARE, PUBLICIZE, NARROW] {
         let original: String = sqlx::query_scalar("SELECT pg_get_functiondef($1::regprocedure)")
             .bind(signature)
@@ -556,7 +556,7 @@ async fn migration_and_undo_refuse_over_a_foreign_body(pool: PgPool) {
             .expect("definition");
         forge(&pool, signature).await;
         let before = functions(&pool).await;
-        let err = migrate(&pool, 439).await.expect_err("439 refuses");
+        let err = migrate(&pool, 455).await.expect_err("455 refuses");
         assert!(
             format!("{err:?}").contains("nothing was changed"),
             "{err:?}"
@@ -589,7 +589,7 @@ async fn migration_and_undo_refuse_over_a_foreign_body(pool: PgPool) {
             .await
             .expect("restore the original");
     }
-    migrate(&pool, 439)
+    migrate(&pool, 455)
         .await
-        .expect("439 applies over the originals");
+        .expect("455 applies over the originals");
 }

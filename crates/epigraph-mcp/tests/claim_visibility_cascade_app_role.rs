@@ -36,7 +36,7 @@
 //!   (`cache_owner_frame_keeping_recorded`); the claim's NEXT ordinary
 //!   recompute applies the admissible-first owner rule (8d720490) and refolds
 //!   the cache from `claim_validity`.
-//! * backlog ecd842bf (migration 439): an operated agent does not share or
+//! * backlog ecd842bf (migration 455): an operated agent does not share or
 //!   publicize on its own authority, even when it holds the target team's
 //!   writer (share) or the owning team's admin (publicize) membership itself,
 //!   and even when its human's team is the target; its human makes the same

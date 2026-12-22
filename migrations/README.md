@@ -7208,7 +7208,7 @@ the commit that closes it. No block is open.
   exclusion, both preconditions, the undo). Undo: `docs/runbooks/430-undo.sql` (re-states 406's
   and 253's bodies; guarded; run it before 406-undo or the unguarded 253-undo). **Deploy order:**
   either; the binary built with it words both outcome names.
-- **439**: `visibility_acts_person_gate` (share-with-team P1, `docs/tenancy/share-with-team.md`
+- **455**: `visibility_acts_person_gate` (share-with-team P1, `docs/tenancy/share-with-team.md`
   rulings R1, R2, R11 and R12). Re-states three definers, each md5-gated on its current body (55000 over any
   other): 430's `epigraph_share_claims_with_team`, 413's `epigraph_publicize_claims`, 396's
   `epigraph_narrow_claims`. Share and publicize answer `refused_not_human` to every principal that
@@ -7225,7 +7225,7 @@ the commit that closes it. No block is open.
   back the caller's own share or publicize of a claim someone else wrote (ruling R12), inside the
   undo window, until a later act of that kind replaces it and unless the claim was built on since.
   No row is rewritten; the audit rows keep `migration` 354. Pinned by
-  `epigraph-db/tests/visibility_acts_person_gate_439.rs`. Undo: `docs/runbooks/439-undo.sql`
+  `epigraph-db/tests/visibility_acts_person_gate_455.rs`. Undo: `docs/runbooks/455-undo.sql`
   (re-states the three predecessors; guarded; run it before 430-undo, 413-undo and 396-undo).
   **Deploy order:** either; register every person who shares BEFORE it
   (`epigraph-operator register-human-operator`), they are refused otherwise. **Applied to

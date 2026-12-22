@@ -74,7 +74,7 @@ async fn stamp(conn: &mut PgConnection, pool: &PgPool, agent: Uuid) {
 // 1. Share: the owner group's writers control it
 // ===========================================================================
 
-/// A registered person (439: nobody else shares), its personal (home) group,
+/// A registered person (455: nobody else shares), its personal (home) group,
 /// and its OWN membership of that group
 /// at `role` (production gives the creator `admin`; a `writer` or `reader`
 /// row is the shape whose authority the share arm decides).

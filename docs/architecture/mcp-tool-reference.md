@@ -748,7 +748,7 @@ not-found error as an unknown id, and nothing is written.
 
 Narrows the caller's own claims, or takes back the caller's own share or
 publicize, through the definer `epigraph_narrow_claims(claim_ids, to, reason)`
-(migrations 396 and 439).
+(migrations 396 and 455).
 
 **Whose claims.** Claims the caller wrote, or that an agent the caller operates
 wrote; and claims anyone wrote that the caller's own share or publicize moved,

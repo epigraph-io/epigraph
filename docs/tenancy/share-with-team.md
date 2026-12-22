@@ -39,7 +39,7 @@ PR #784, decisions D-V1..D-V5), [papers-tenancy-followup.md](papers-tenancy-foll
   * Sealed rows are refused.
   * Anything that removes a current reader is a **narrowing**, and is maintenance-only (R2),
     except a person narrowing their own claims when no reader loses them, or taking back
-    their own publicize or share inside the undo window (migrations 396 and 439, section 4.5).
+    their own publicize or share inside the undo window (migrations 396 and 455, section 4.5).
 * **Operator rulings 2026-11-12** (section 0.1, R1–R8) settle eight questions:
   * a human is required for every act;
   * team → team is allowed, but any narrowing is maintenance-only;
@@ -487,12 +487,12 @@ The roles:
 
 | act | rule (this spec) | today (206) |
 |---|---|---|
-| share private → team | a **human** (R1) who is a live writer or admin of the home group, which owns the claim (control follows the owner group; writing the claim confers none), and who writes the target by **own** membership (`via = 'own'`) | since migration 439: a registered person, refused while a home reader would lose the claim (`refused_share_readers_losing`). Since 430: a live writer or admin of the home group, whoever wrote the claim (`refused_not_writer`); the target is taken by `via = 'own'` only (242). Before 430 the arm was author **or** home admin (`refused_not_author`). |
+| share private → team | a **human** (R1) who is a live writer or admin of the home group, which owns the claim (control follows the owner group; writing the claim confers none), and who writes the target by **own** membership (`via = 'own'`) | since migration 455: a registered person, refused while a home reader would lose the claim (`refused_share_readers_losing`). Since 430: a live writer or admin of the home group, whoever wrote the claim (`refused_not_writer`); the target is taken by `via = 'own'` only (242). Before 430 the arm was author **or** home admin (`refused_not_author`). |
 | move A → B | a **human** (R1) with its own live admin membership of A and writer membership of B; refused when `readers_losing > 0` (R2) | not app-callable |
-| publicize | a **human** (R1) with its own live admin membership of the owning group (D-V2) | D-V2, and only for a registered person since migration 439 (`refused_not_human`) |
+| publicize | a **human** (R1) with its own live admin membership of the owning group (D-V2) | D-V2, and only for a registered person since migration 455 (`refused_not_human`) |
 | undo a publicize | inside the window (R3): the **person** who publicized, whoever wrote the claims, with a live membership (any role; admin is not required) of the owning group; refused if anyone outside the owning group has built on it (R8). After the window, or when refused: maintenance only. | `narrow_claims` with `to: group` (migration 396, row below) |
 | undo a share or move | undo a share, inside the window (R7): the **person** who shared, whoever wrote the claims, back to their home group (no admin role of the team is required); refused if anyone outside the home group has built on it (R8). A move is not app-callable, so neither is its undo. After the window, or when refused: maintenance only (`reown-reverse`), which keeps attached claims in the team (R4). | share: `narrow_claims` with `to: private` (migration 396, row below); move: none |
-| narrow own claims (`narrow_claims`, migration 396) | a **person** (a human principal, not an operated agent) on a claim it wrote or an agent it operates wrote, or (since 439) one its own share or publicize moved; `group` (public → its owning group) needs a live membership of that group, `private` (team → home) goes to the caller's home group; admitted when `readers_losing = 0` (claims of its own only), or inside the undo window of the caller's own act naming the claim, unless built on (R8) | claims only, one call of up to 500 ids, all or nothing |
+| narrow own claims (`narrow_claims`, migration 396) | a **person** (a human principal, not an operated agent) on a claim it wrote or an agent it operates wrote, or (since 455) one its own share or publicize moved; `group` (public → its owning group) needs a live membership of that group, `private` (team → home) goes to the caller's home group; admitted when `readers_losing = 0` (claims of its own only), or inside the undo window of the caller's own act naming the claim, unless built on (R8) | claims only, one call of up to 500 ids, all or nothing |
 
 * **Operated agents (verified at `55b524f37`).** 206's classification together with
   `epigraph_writable_teams`'s `operator` arm lets an operated epiclaw agent move work it authored
@@ -515,7 +515,7 @@ The roles:
 * **Migration 242 lands part of R1** (backlog ecd842bf): both acts refuse an operated agent
   (`epigraph_human_of(caller, false)` is another agent) with `refused_not_human`, and share
   takes the target by `via = 'own'` only.
-* **Migration 439 completes R1 on both acts**: `refused_not_human` unless
+* **Migration 455 completes R1 on both acts**: `refused_not_human` unless
   `epigraph_is_human_operator(epigraph_principal_id())` holds, so an agent that belongs to no
   human, and a person whose client is suspended, are refused too. The front ends refuse first a
   request that is not a person's own sign-in: a stdio session, an agent client's token, a
@@ -585,7 +585,7 @@ The roles:
     wrote or an agent it operates wrote. Another agent's claim is refused (`refused_not_own`),
     with one exception below.
   * **Taking back one's own act on someone else's claim** (R12, migration
-    439). The
+    455). The
     person who shared or publicized the claim may narrow it inside the window. It is admitted by
     the window alone, never by `readers_losing = 0`, and R8 is checked even when no reader loses
     it. The act must still be what gives the claim its audience: a later publicize, share or
@@ -627,7 +627,7 @@ The roles:
 * **Private → team** is a narrowing only for readers of the home group who are not in the team.
   A personal group's readers are the human and its role-attached agents. The human must write
   the target (R1), so the set is normally empty. When it is not, R2 applies: the share is refused
-  (`refused_share_readers_losing`, migration 439). The agents the sharer operates, or operated, do
+  (`refused_share_readers_losing`, migration 455). The agents the sharer operates, or operated, do
   not count: they are part of the human (R11).
 * **Team → team** is always computed this way. Under R2 and R6 the app performs it only when
   the target's readers include every reader of the source.
@@ -1155,4 +1155,4 @@ each open question below.
     should their own role-attached agents, which read that group, count as readers lost (and so
     make the app refuse under R2), or be treated as part of the human? *Resolved by R11:* part of
     the human. They do not count: `epigraph_share_readers_losing`'s one exclusion (migration
-    439).
+    455).

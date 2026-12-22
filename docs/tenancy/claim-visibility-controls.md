@@ -342,7 +342,7 @@ Every id is classified first, in this order, and nothing changes unless every id
 
 1. The row must exist and be readable by the session. Otherwise it is answered as `not_found`;
    existence of an unreadable claim is never disclosed.
-2. The caller must be a registered person (migration 439, share-with-team ruling R1:
+2. The caller must be a registered person (migration 455, share-with-team ruling R1:
    `epigraph_is_human_operator`, a live registry row whose own OAuth client is a human one and
    active), else every readable id is `refused_not_human`, whatever memberships the caller holds.
    An operated agent, an agent that belongs to nobody and a suspended person are all refused; a
@@ -353,11 +353,11 @@ Every id is classified first, in this order, and nothing changes unless every id
 4. The caller must be authorized under **D-V2**, else `refused_not_admin`.
 5. It must not be sealed (`claim_encryption` row), else `refused_sealed`. This is a returned
    outcome, not a raised error, and it is checked before anything changes. The 074 trigger is
-   the backstop. Nor may anything sealed go with it (439, `epigraph_visibility_act_block`): a
+   the backstop. Nor may anything sealed go with it (455, `epigraph_visibility_act_block`): a
    sealed saved version (`refused_sealed_version`), sealed evidence that is not pinned
    (`refused_sealed_evidence`), a sealed edge on the claim or its evidence
    (`refused_sealed_edge`). The claims' evidence is locked before this is read.
-6. It must not be a proposal (439): a rejected candidate is `refused_rejected`, an unreviewed one
+6. It must not be a proposal (455): a rejected candidate is `refused_rejected`, an unreviewed one
    `refused_not_committed`.
 
 Then, for the `publicize` claims:
@@ -396,26 +396,26 @@ control follows the owner group, and the credit in `claims.agent_id` confers non
 with no write membership of `H` is refused and a writer of `H` shares what another member wrote
 there). Below 430 the arm was "the claim's author, or a live admin of `H`". `p_group_id` must be a team
 the caller writes by its **own** live membership (`epigraph_writable_teams(caller)` rows with
-`via = 'own'`, migration 242) and must not be `H`. Only a registered person shares (439, §4.2
+`via = 'own'`, migration 242) and must not be `H`. Only a registered person shares (455, §4.2
 item 2): an operated agent may write into its human's teams (D-V3), but it does not move existing
 work out of a group on its own authority.
 
 A registered person who still carries an operator link has the OPERATOR's personal group as `H`.
-It is another person's, so from it they share only what they wrote (439).
+It is another person's, so from it they share only what they wrote (455).
 
 Every id is classified first, in this order, all or nothing as in §4.2:
 
 | Outcome | When |
 |---|---|
 | `not_found` | no such claim, or the session cannot read it |
-| `refused_not_human` | the caller is not a registered person (439); every readable id gets it |
+| `refused_not_human` | the caller is not a registered person (455); every readable id gets it |
 | `refused_not_private` | the claim is public, or owned by a group other than `H` |
 | `refused_not_writer` | the caller is not a live writer or admin of `H` (430; `refused_not_author`, "neither wrote it nor is a live admin of `H`", below 430) |
-| `refused_not_author` | `H` is an operator's group and the caller did not write the claim (439) |
+| `refused_not_author` | `H` is an operator's group and the caller did not write the claim (455) |
 | `refused_sealed`, `refused_sealed_version`, `refused_sealed_evidence`, `refused_sealed_edge` | the claim, or a row that would go with it, is sealed (its key material is bound to its group); §4.2 item 5 |
 | `refused_rejected` | it is a rejected proposal; an unreviewed one may be shared, so that a team can review it |
 | `refused_not_team_writer` | the caller has no own writer or admin membership of the target, or it is `H` |
-| `refused_share_readers_losing` | a live member of `H`, other than the caller and the agents they operate or operated, does not read the target and would lose the claim (439; ruling R2 leaves such an act to an operator) |
+| `refused_share_readers_losing` | a live member of `H`, other than the caller and the agents they operate or operated, does not read the target and would lose the claim (455; ruling R2 leaves such an act to an operator) |
 | `share` | to be moved; returned as `shared` once moved |
 
 The rows are locked before they are classified, as in §4.2. If every id is `share`, the
@@ -567,7 +567,7 @@ now measures the stamped structural edges), and the explicit-`public` fixtures.
   audited (`agent.default_group_set`). Amended 2026-11-12 (section 7): a default can also be
   private, which beats every team in this chain.
 * **D-V2 who may publicize: team admins only.** It takes the caller's **own** live `admin`
-  membership of the claim's owning group, and the caller must be a registered person (439). An
+  membership of the claim's owning group, and the caller must be a registered person (455). An
   operated agent does not inherit its human's admin role for this act. There is no second approver, and every publicize writes a
   `claim.publicized` `security_events` row. A private claim can be publicized too, because its
   owner is the human's personal group, where the human is admin.

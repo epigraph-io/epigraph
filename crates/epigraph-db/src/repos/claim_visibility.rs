@@ -488,7 +488,7 @@ fn refusal_text(outcome: &str) -> &'static str {
             "only a live admin of the claim's owning group may publish it (owner decision D-V2)"
         }
         "refused_sealed" => "the claim is sealed (encrypted); unseal it first",
-        // Migration 439: sealed rows the claim would carry with it.
+        // Migration 455: sealed rows the claim would carry with it.
         "refused_sealed_version" => {
             "a saved version of the claim is sealed (encrypted) for the group that owns it now; \
              unseal it first"
@@ -521,7 +521,7 @@ fn refusal_text(outcome: &str) -> &'static str {
             "you are not a live writer or admin of the group this claim is private to (writing \
              the claim does not count: its owner group's writers control it)"
         }
-        // Below migration 430 the author arm; since 439 a registered person
+        // Below migration 430 the author arm; since 455 a registered person
         // whose home group is another person's (an operator link they carry).
         "refused_not_author" => {
             "you did not write this claim, and the group it is private to is not yours alone to \
@@ -530,7 +530,7 @@ fn refusal_text(outcome: &str) -> &'static str {
         "refused_not_team_writer" => {
             "the target is not a team you may write (your own live writer or admin membership)"
         }
-        // Spec ruling R1 (migrations 242 and 439).
+        // Spec ruling R1 (migrations 242 and 455).
         "refused_not_human" => {
             "only a registered person, signed in as themselves, moves existing work out of its \
              group; an agent, a delegated run or a local stdio session does not, whatever \
@@ -1043,14 +1043,14 @@ impl ClaimRepository {
     }
 
     /// Narrow the caller's own claims, or take back the caller's own act
-    /// (migrations 396 and 439, `epigraph_narrow_claims`): `to` [`NarrowTo::Group`] takes public claims
+    /// (migrations 396 and 455, `epigraph_narrow_claims`): `to` [`NarrowTo::Group`] takes public claims
     /// back to their group, [`NarrowTo::Private`] takes team claims back to
     /// the caller's home group. Admitted only for a person, and only when the
     /// act removes no current reader or falls inside the undo window of the
     /// caller's own publicize or share of the claim (and nobody outside the
     /// narrower audience has built on it since). A claim someone else wrote
     /// is admitted by that window alone, and only while no later act has
-    /// replaced the caller's (migration 439).
+    /// replaced the caller's (migration 455).
     /// All or nothing; one `claim.narrowed` audit row.
     ///
     /// Nothing is refolded: a cached belief folded for a wider audience leaks

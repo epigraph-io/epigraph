@@ -197,7 +197,7 @@ pub async fn share_claims_with_team(
     respond(report, dry_run)
 }
 
-/// `narrow_claims` (migrations 396 and 439): a person takes their own claims, or
+/// `narrow_claims` (migrations 396 and 455): a person takes their own claims, or
 /// the claims their own act moved, back from public to their group (`to: group`) or from a team to
 /// their home group (`to: private`), admitted only when no current reader
 /// loses them or inside the undo window of their own publicize or share

@@ -1,25 +1,25 @@
 -- ===================================================================
--- 439-undo.sql: take migration 439 (share and publicize by a registered
+-- 455-undo.sql: take migration 455 (share and publicize by a registered
 -- person only, sealed and rejected rows held, no reader taken away) back
 -- out, in ONE transaction, on the migration (superuser) DSN.
 --
 -- WHAT IT DOES: re-states 430's `epigraph_share_claims_with_team`, 413's
 -- `epigraph_publicize_claims` and 396's `epigraph_narrow_claims`, byte for
--- byte (CREATE OR REPLACE keeps owner and ACL), and drops 439's two helpers.
+-- byte (CREATE OR REPLACE keeps owner and ACL), and drops 455's two helpers.
 -- Afterwards an agent that belongs to no person can share and publish again,
 -- and sealed evidence, versions and edges move with their claim.
 --
--- GUARD: it refuses (55000, nothing changed) unless each body is 439's or
+-- GUARD: it refuses (55000, nothing changed) unless each body is 455's or
 -- already its predecessor's, so it never reverts a later re-statement.
 -- Idempotent.
 --
 -- ORDER: run this BEFORE `docs/runbooks/430-undo.sql`,
 -- `docs/runbooks/413-undo.sql` or `docs/runbooks/396-undo.sql`.
 --
--- WHAT IT LEAVES: claims shared, published or narrowed while 439 was
--- applied, with their audit rows; and 439's `_sqlx_migrations` row (delete
--- it as well if 439 is to be re-applied by `epigraph-migrate`):
---   DELETE FROM _sqlx_migrations WHERE version = 439;
+-- WHAT IT LEAVES: claims shared, published or narrowed while 455 was
+-- applied, with their audit rows; and 455's `_sqlx_migrations` row (delete
+-- it as well if 455 is to be re-applied by `epigraph-migrate`):
+--   DELETE FROM _sqlx_migrations WHERE version = 455;
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
@@ -33,12 +33,12 @@ BEGIN
      WHERE p.oid = to_regprocedure('public.epigraph_publicize_claims(uuid[], text)');
     SELECT md5(p.prosrc) INTO v_nar FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_narrow_claims(uuid[], text, text)');
-    IF v_share IS NULL OR v_share NOT IN ('e91ecd3ee073d5fa6734d4d5d5155a0b', '6429264d66a3639b738ea09a7532109c')
-       OR v_pub IS NULL OR v_pub NOT IN ('7bb0d6d2fd023bb89f3f924d75fa1093', 'a6b211023c1fde20494d75aa92f51879')
-       OR v_nar IS NULL OR v_nar NOT IN ('d3a3ea6ce2147630dfbc5f3a1d1802fe', 'c181aea8c6c1ec508265a2f48d540fbf') THEN
-        RAISE EXCEPTION '439-undo: epigraph_share_claims_with_team (prosrc md5 %), '
+    IF v_share IS NULL OR v_share NOT IN ('74d6a15866322bb3ff1a5c3fbacdfba5', '6429264d66a3639b738ea09a7532109c')
+       OR v_pub IS NULL OR v_pub NOT IN ('e3a6c51fe83deecafe08e774fe401b8d', 'a6b211023c1fde20494d75aa92f51879')
+       OR v_nar IS NULL OR v_nar NOT IN ('0a4a1381b5b2c8959d23560b71aad717', 'c181aea8c6c1ec508265a2f48d540fbf') THEN
+        RAISE EXCEPTION '455-undo: epigraph_share_claims_with_team (prosrc md5 %), '
                         'epigraph_publicize_claims (%) or epigraph_narrow_claims (%) is neither '
-                        '439''s nor its predecessor''s (430''s, 413''s, 396''s) body; a later '
+                        '455''s nor its predecessor''s (430''s, 413''s, 396''s) body; a later '
                         'migration re-stated it, undo that first; nothing was changed',
                         COALESCE(v_share, '(absent)'), COALESCE(v_pub, '(absent)'),
                         COALESCE(v_nar, '(absent)')

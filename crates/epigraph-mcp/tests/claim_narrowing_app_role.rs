@@ -20,7 +20,7 @@
 //! * a claim someone else wrote is taken back by whoever shared or published
 //!   it, inside the window, and by nobody else: not its author, not another
 //!   admin, not once built on, and not once a later act has replaced theirs
-//!   (share-with-team ruling R12, migration 439);
+//!   (share-with-team ruling R12, migration 455);
 //! * the window cannot be forged: an application session may not write the
 //!   acts' audit rows itself;
 //! * inside the window, a claim someone outside the narrower audience has

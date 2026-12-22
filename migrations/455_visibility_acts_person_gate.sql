@@ -1,4 +1,4 @@
--- 439: only a registered person shares or publicizes existing claims, and
+-- 455: only a registered person shares or publicizes existing claims, and
 -- neither act moves a sealed or rejected row or takes a reader away
 -- (share-with-team P1, `docs/tenancy/share-with-team.md` rulings R1, R2, R11
 -- and R12).
@@ -84,7 +84,7 @@
 -- are refused afterwards.
 --
 -- Deploy: either order. An older binary answers the new outcomes through its
--- generic refusal text. Undo: `docs/runbooks/439-undo.sql`, before
+-- generic refusal text. Undo: `docs/runbooks/455-undo.sql`, before
 -- `docs/runbooks/430-undo.sql`.
 
 SET LOCAL lock_timeout = '3s';
@@ -101,7 +101,7 @@ BEGIN
     IF v_share IS DISTINCT FROM '6429264d66a3639b738ea09a7532109c'
        OR v_pub IS DISTINCT FROM 'a6b211023c1fde20494d75aa92f51879'
        OR v_nar IS DISTINCT FROM 'c181aea8c6c1ec508265a2f48d540fbf' THEN
-        RAISE EXCEPTION '439: epigraph_share_claims_with_team (prosrc md5 %), '
+        RAISE EXCEPTION '455: epigraph_share_claims_with_team (prosrc md5 %), '
                         'epigraph_publicize_claims (%) or epigraph_narrow_claims (%) is not the '
                         'body this file was written from (430''s, 413''s, 396''s); re-state the '
                         'merged bodies in a later migration instead; nothing was changed',
@@ -209,7 +209,7 @@ BEGIN
                         'changed' USING ERRCODE = '22023';
     END IF;
 
-    -- 439 section 1: a registered person acts, and nobody else.
+    -- 455 section 1: a registered person acts, and nobody else.
     v_person := public.epigraph_is_human_operator(v_principal);
 
     SELECT a.operator_group_id INTO v_home FROM public.epigraph_operator_actor(v_principal) a;
@@ -218,7 +218,7 @@ BEGIN
          WHERE g.did_key = 'did:epigraph:personal:' || v_principal::text
            AND g.kind = 'personal';
     END IF;
-    -- 439 section 3: a registered person who still carries an operator link
+    -- 455 section 3: a registered person who still carries an operator link
     -- acts from the OPERATOR's personal group. That group is another
     -- person's, so only what the caller wrote there is theirs to share.
     v_home_linked := v_home IS NOT NULL AND NOT EXISTS (
@@ -235,7 +235,7 @@ BEGIN
         SELECT 1 FROM public.epigraph_writable_teams(v_principal) t
          WHERE t.group_id = p_group_id AND t.via = 'own');
 
-    -- 439 section 4 (spec R2): who reads the home group and not the target.
+    -- 455 section 4 (spec R2): who reads the home group and not the target.
     IF v_person AND v_home_writer AND v_team_ok THEN
         v_losing := public.epigraph_share_readers_losing(v_principal, v_home, p_group_id);
     END IF;
@@ -245,7 +245,7 @@ BEGIN
       WHERE c.id = ANY(v_ids) AND c.visibility::text = 'group'
         AND c.owner_group_id = ANY(COALESCE(v_readable, ARRAY[]::uuid[]))
       ORDER BY c.id FOR NO KEY UPDATE;
-    -- 439 section 2: their evidence too, so that a seal in flight on it is
+    -- 455 section 2: their evidence too, so that a seal in flight on it is
     -- waited for and then seen (`FOR UPDATE` conflicts with the seal row's
     -- foreign-key check; `FOR NO KEY UPDATE` does not).
     PERFORM 1 FROM public.evidence ev
@@ -445,7 +445,7 @@ BEGIN
             USING ERRCODE = '22023';
     END IF;
 
-    -- 439 section 1: a registered person acts, and nobody else.
+    -- 455 section 1: a registered person acts, and nobody else.
     v_person := public.epigraph_is_human_operator(v_principal);
 
     -- Lock what may be acted on before classifying it (206's header: DECIDED
@@ -454,7 +454,7 @@ BEGIN
       WHERE c.id = ANY(v_ids) AND c.visibility::text = 'group'
         AND c.owner_group_id = ANY(COALESCE(v_readable, ARRAY[]::uuid[]))
       ORDER BY c.id FOR NO KEY UPDATE;
-    -- 439 section 2: their evidence too, so that a seal in flight on it is
+    -- 455 section 2: their evidence too, so that a seal in flight on it is
     -- waited for and then seen (`FOR UPDATE` conflicts with the seal row's
     -- foreign-key check; `FOR NO KEY UPDATE` does not).
     PERFORM 1 FROM public.evidence ev
@@ -726,7 +726,7 @@ BEGIN
            AND g.kind = 'personal';
     END IF;
 
-    -- 439 section 3: a claim in the caller's OWN personal group is already
+    -- 455 section 3: a claim in the caller's OWN personal group is already
     -- private, whatever group an operator link they carry calls home.
     SELECT g.id INTO v_own_personal FROM public.groups g
      WHERE g.did_key = 'did:epigraph:personal:' || v_principal::text AND g.kind = 'personal';
@@ -788,7 +788,7 @@ BEGIN
                CASE
                  WHEN NOT c0.readable THEN 'not_found'
                  WHEN NOT v_person THEN 'refused_not_person'
-                 -- 439 section 5: someone else's claim, only by undoing the
+                 -- 455 section 5: someone else's claim, only by undoing the
                  -- caller's own act, while no later act of that kind (or its
                  -- undo) has replaced it.
                  WHEN NOT c0.mine
@@ -1032,7 +1032,7 @@ DO $$ BEGIN
         EXECUTE 'ALTER FUNCTION public.epigraph_share_readers_losing(uuid, uuid, uuid) '
                 'OWNER TO epigraph_maintenance';
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 439 bodies stay '
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 455 bodies stay '
                      'owned by the migrating role. Run `epigraph-tenancy-backfill verify` '
                      'before deploying.';
     END IF;
