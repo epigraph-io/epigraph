@@ -122,7 +122,7 @@ const RESIDUAL_UNSTAMPED_WRITES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "server.rs",
-        "EventRepository::publish_or_log",
+        "WriteRecord::record_call",
         1,
         "`emit_tool_invoked`'s `tool.invoked` event, best-effort. `events` takes no \
          `owner_group_id`, so there is no WITH CHECK for a stamp to satisfy (the same reason as \

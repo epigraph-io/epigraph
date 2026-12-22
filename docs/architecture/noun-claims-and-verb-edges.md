@@ -27,7 +27,7 @@ EpiGraph's `claims` and `edges` tables encode two distinct kinds of element. Unt
 
 1. Re-occurrence of the same lifecycle event = new edge, not new claim.
 2. Re-ingesting the same source content = new edge from a (per-run) source-artifact noun to the existing fact-claim, not a duplicated fact-claim.
-3. `provenance_log` (cryptographic audit) is unchanged. Every claim/edge create still gets a row there. The change is what writers *create*: more edges, fewer duplicate claims.
+3. `provenance_log` (cryptographic audit) is unchanged. An edge created, patched or retracted with a token gets a row there over HTTP and MCP alike (`epigraph_db::WriteRecord`), except by the hierarchical link writers; a claim gets one from the HTTP routes only, and a write over MCP stdio, which carries no token, gets none. The change is what writers *create*: more edges, fewer duplicate claims.
 
 The schema already supports this: `edges` carries `created_at`, `valid_from`/`valid_to`, `properties` JSONB, `labels`, `signature`, `signer_id`. The schema was designed for this; the writers drifted. No new columns are required.
 

@@ -2166,8 +2166,8 @@ refusal, `error_data`.
   savepoint, since any failure drops the whole transaction.
 
 **dry_run.** Runs the whole batch on the transaction, reports it, and rolls
-it back with `committed: false`. Edges, mass functions, belief caches and
-`edge.added` events are not written. Like every call, the dispatch's
+it back with `committed: false`. Edges, mass functions, belief caches,
+`edge.added` events and `provenance_log` rows are not written. Like every call, the dispatch's
 `tool.invoked` audit event is still recorded.
 
 **One recompute per target.**
