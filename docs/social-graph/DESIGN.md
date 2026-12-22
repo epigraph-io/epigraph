@@ -151,10 +151,11 @@ group, and `public_key` is the public half of a fresh keypair whose secret is di
 (`seed-derived`, not a verifier). One change to 405 is needed. A person node has no
 `scoped_name_key`: two people of one name in one group are two nodes, and a person node is found
 again by an external identifier or its id, never by name. So `agents_scoped_name_key_shape` (scope
-and name key set together) becomes: a scoped row holds exactly one of `scoped_name_key` (an author
-node) or `subject_kind` (a person or organisation node). This also tightens 405, whose CHECK keys on
-the key kind alone: a `seed-derived` principal given a scope would be refused by the schema, not only
-by the absence of a writer.
+and name key set together) becomes: a scoped row whose `state` is not `erased` holds exactly one of
+`scoped_name_key` (an author node) or `subject_kind` (a person or organisation node), and a scoped
+row whose `state` is `erased` holds neither (section 8). This also tightens 405, whose CHECK keys on
+the key kind alone: a `seed-derived` principal given a scope would be refused by the schema, not
+only by the absence of a writer.
 
 Row security and `epigraph_node_tenancy`'s `agent` arm then work unchanged for a scoped person node.
 
@@ -165,8 +166,10 @@ Row security and `epigraph_node_tenancy`'s `agent` arm then work unchanged for a
   `create_person_agent` never writes `authored` or `asserts` edges (4e093f21). This is the
   "demonstrably separate" arm of 1c02326b (4).
 - A person node may be LINKED to a principal (the human who is that person, once they sign in) by
-  371's audited link, extended to accept a person node as the linked record. Linking never merges
-  a principal and never rewrites edges (371's rule).
+  371's audited link, extended to accept a person node as the linked record. Linking never merges a
+  principal and never rewrites edges (371's rule). Whatever path reads a link, SQL or Rust, answers
+  with nothing unless the viewer may read both sides and may see the human named; the extension of
+  371 states this as a rule on every caller and tests it on each.
 
 ### 3.4 Any agent may be a tie endpoint
 
@@ -211,8 +214,13 @@ the columns and only ties would use them; the edge's signature covers `propertie
 is signed; and the social reads filter on it after the indexed endpoint lookup. The cost is that the
 database does not type it: the extension's writer validates it, including `holds_to >= holds_from`.
 
-The evidence is in `edge_evidence (edge_id, claim_id)`, a kernel table (K3): `edge_id` cascades from
-`edges`, and each row takes its edge's tenancy.
+The evidence is in `edge_evidence (edge_id, claim_id, added_at)`, a kernel table (K3): `edge_id`
+cascades from `edges`, and `added_at` records when each claim was cited. 6.2 says who may read a
+link.
+
+A tie holds no free text and names nobody but its two endpoints. What a writer wants to say in words
+goes in a claim, which has its own tenancy, and the tie cites it. So every rule of sections 6 to 8
+that follows a tie's endpoints covers everyone the tie mentions.
 
 ### 4.2 One writer
 
@@ -232,29 +240,55 @@ The evidence is in `edge_evidence (edge_id, claim_id)`, a kernel table (K3): `ed
 - **Idempotent** on (owner, source, target, relationship, `holds_from`) among current rows. No unique
   index can express this (`holds_from` is in `properties`, and an extension adds no index to a kernel
   table), so the writer takes a transaction-scoped advisory lock on that tuple and then looks. Undated
-  ties compare equal. A repeated write adds its evidence to the existing row.
+  ties compare equal. A repeated write adds its evidence to the existing row; 4.5 covers a row the
+  writer can no longer read.
 - It publishes no edge event.
 
 ### 4.3 Ending, correcting, retiring
 
 A tie that ended (a board seat that ended in a given year) has `holds_to` set and stays current. A
-tie recorded in error is retired: `valid_to` set, with a reason. The two are never conflated.
+tie recorded in error is withdrawn: `valid_to` set, with a reason from a fixed list of codes. The two
+are never conflated.
 
 A tie row's content is never edited in place. Setting `holds_to`, correcting a field or removing
 evidence retires the row and writes a successor in the same transaction, naming the row it replaces.
 So `as_of` can answer what was recorded at a time, and no signature is left covering content that has
 changed. Adding evidence is the one in-place change: it can only narrow who reads the tie.
 
-Only a writer of the owning group may do any of these (117's and 120's edge policies).
+Who may do what follows the rulings on claims, workflows and their edges (9d35d59c, 26a16b6a): an
+edit needs a writer of the owning group, a retirement needs its admin. Ending or correcting a tie
+writes a successor, so it is an edit. Withdrawing a tie leaves nothing in its place, so it is a
+retirement. Neither ruling names ties; the sign-off confirms the reading.
 
 ### 4.4 Belief
 
-A tie stores no belief mass, no factor is minted for it (section 1), and its type has
-`moves_belief = false`. Its belief is derived on read: the highest `truth_value` among its evidence
-claims, which the viewer can always read in full (6.2). A path's belief is the product of its hops',
-reported with the path and never stored (12.9). `truth_value` is what the ruling names; the
+A tie stores no belief mass, no factor is minted for it (section 1), and its type has `moves_belief
+= false`. Its belief is derived on read: the highest `truth_value` among its evidence current
+evidence claims (4.5), all of which the viewer can read (6.2). A path's belief is the product of its
+hops', reported with the path and never stored (12.9). `truth_value` is what the ruling names; the
 instance's convention for ordering by belief is the pignistic probability, so the derivation is one
 function, and moving it to that measure later changes no stored row.
+
+### 4.5 When the evidence changes
+
+A claim is cited at one moment and can change later. The tie follows it on read; no job rewrites
+ties.
+
+| Evidence claim | Effect on the tie |
+|---|---|
+| superseded, retracted, or otherwise not current | the link stays and is shown as such, but does not count toward belief. A tie with no current evidence left is reported as `unsupported`, and the social reads do not follow it unless asked to |
+| narrowed to readers the viewer is not among | the tie is hidden from that viewer (6.2) |
+| sealed | counts as unreadable, for every viewer, until it is unsealed |
+| deleted | the delete retires each tie it would leave with no evidence, in the same transaction, so no tie is ever current with an empty evidence list |
+
+A tie can become hidden from its own group, for example when another group narrows a public claim
+the tie cites. The group must still be able to clean up:
+
+- An admin of the owning group can list the ids of that group's own hidden ties, and nothing else
+  about them, and withdraw them.
+- A repeated write that meets a hidden row retires that row and writes the new tie with the new
+  evidence, in one transaction. The answer is the one a first write gets, so it neither duplicates
+  the tie nor reveals that a hidden one existed.
 
 ## 5. The relationship types
 
@@ -321,8 +355,9 @@ are the kinds a set `subject_kind` must match; an agent with none is admitted (3
 `roles` for the person-to-organisation types carry the positions c83605cc names (founder, chief
 executive, board member, general partner, venture partner, and so on), so a status that changes over
 time is two ties with intervals, not a free-text caveat. `introduced_by` is really three-place (who
-was introduced to whom, by whom); the seed records the pair only, and the third party is an
-allow-listed key in `properties.tie`.
+was introduced to whom, by whom). The tie records the pair only. The third person is named in the
+evidence claim, never in the tie, because a person who is not an endpoint is covered by no read
+rule, merge or erasure.
 
 ### 5.3 Sensitive categories are excluded by default
 
@@ -362,8 +397,13 @@ recorded in the extension, and no migration enables a group (1c02326b (5)).
   purpose: a claim may follow a private default into the writer's personal group, and a node or tie
   never does.
 - **Nodes.** The create verbs make a scoped node. `visibility: public` is refused with its own code
-  (12.2). A public person node exists only by widening, through the kernel's author-node widening
-  (34864fb5).
+  (12.2). A public person node exists only by widening, by the kernel function that 34864fb5 builds
+  for author nodes, under two conditions. First, the act must name the node: publicizing or sharing
+  a claim widens the author nodes on that claim and never a node with `subject_kind`, including one
+  that gained it by merge. Such a node stays as it is, and the answer says so. Second, only listed
+  fields widen: the name, the kind, `org_kind`, and identifiers in the public schemes of 7.1 that
+  have been verified. Aliases and a homepage widen only when the act names them, and an `email-hmac`
+  never does.
 - **Ties.** Every tie declares its group, and the database refuses one that does not (4.2). The
   declaration is always recorded, and neither a re-meet nor a plain UPDATE widens a declared edge
   (K2). So widening a person node never publishes the ties on it, which on `main` today it would
@@ -374,7 +414,8 @@ recorded in the extension, and no migration enables a group (1c02326b (5)).
   then an operator question.
 - **Events.** No event carries a person's or organisation's name. The create verbs insert without
   `agent.registered`, as `create_group_author_conn` does (section 1); the tie writer publishes no
-  edge event; merge and erase publish ids only, to readers of the row (K8). The event log is
+  edge event. Merge and erase publish nothing to the event list either: each writes one record to the
+  security audit log, ids only, which the actor and administrators can read. The event log is
   append-only, so a name published there cannot be withdrawn by the application.
 
 ### 6.2 The most restrictive endpoint, including evidence
@@ -397,9 +438,13 @@ requirements on the implementation, not assumptions:
 - **Cost.** `edges` is on every hot read path. The policy first tests a boolean column on the row
   (`evidence_bound`, set by the insert trigger from the registry), so an ordinary edge pays one column
   test. The plan and timing of the main edge reads are measured before and after.
-- **Failing closed.** `edge_evidence` rows carry a copy of their edge's tenancy, so a viewer who passes
-  the edge's own tenancy sees every link, and a link whose claim row security hides counts against the
-  row. A row marked `evidence_bound` with no link visible is hidden, never shown.
+- **Failing closed.** A row marked `evidence_bound` is hidden unless it has at least one link and
+  the viewer may read every linked claim. The viewer must not need to see a link to be refused
+  because of it, so the policy asks one kernel function that answers yes or no, and answers no for
+  an edge that does not exist.
+- **The links themselves.** Reading `edge_evidence` must reveal nothing about an edge the viewer
+  cannot read: not the edge id, not a claim id, not a count. The application role gets no direct
+  read of the table; links are read through a function that applies the edge's rule first.
 - **Definers.** Row security does not bind a security-definer function or a maintenance session.
   Every definer that returns or counts edges is listed, and each either applies the same rule or is
   shown not to reach agent-to-agent edges. Aggregates and layouts precomputed by a maintenance role
@@ -432,12 +477,15 @@ does not make it a person node, and no ingest writes a tie or a person node.
 
 ### 6.5 No sensitive attributes
 
-- `properties` on a person or organisation node, and `properties.tie`, accept an allow-list of keys
-  (aliases, `org_kind`, a homepage, the third party of an `introduced_by`, a note, and the tie fields
-  of 4.1); any other key is refused. It holds no key for health, family, immigration, politics,
-  religion or the other sensitive categories, so no writer can attach one as a structured attribute.
-- Free text (a note, a claim's content) is the writer's: the design does not scan it. Claims about a
-  person keep their own tenancy, and a tie citing them is bounded by it (6.2).
+- `properties` on a person or organisation node, and `properties.tie`, accept an allow-list of keys:
+  aliases, `org_kind` and a homepage on a node, and the tie fields of 4.1 on a tie. Any other key is
+  refused, and there is no key for a note. No key exists for health, family, immigration, politics,
+  religion or the other sensitive categories.
+- The allow-list does not stop a tie from implying one. A `member_of` tie to a religious body, a
+  political party, a trade union or a clinic states a sensitive fact through its other end. Whether
+  such organisations are marked, and ties to them held to the rule of 5.3, is open (section 12).
+- A claim's content is the writer's: the design does not scan it. Claims about a person keep their
+  own tenancy, and a tie citing them is bounded by it (6.2).
 
 ## 7. External identifiers and merge (8bd5bca8)
 
@@ -452,14 +500,31 @@ does not make it a person node, and no ingest writes a tie or a person node.
   node and a claim or paper of the same group could not both hold one identity (a `wikidata` id,
   say). A new migration narrows that index to the existing kinds and adds a partial unique index of
   the same shape for `record_kind = 'agent'`.
-- Schemes: `orcid` and `ror` (kept in step with the existing `agents.orcid` / `ror_id` columns),
-  `github`, `linkedin`, `crunchbase`, `lei`, `wikidata`, and `email-hmac`.
+- **Which agents.** Only an ingest author, a provenance organisation, and a person or organisation
+  node can hold a row. Every other agent, and so every principal, is refused. A principal's `agents`
+  row is readable by everyone, and whether its ORCID may be seen is a question for the profile rule
+  (`details` in `agent_lookup.rs`). A crosswalk row must not answer it differently.
+- **The same rule on every path.** A row, and a lookup by `external_id`, shows or matches an
+  identifier only where `get_agent` would show that viewer the same identifier. A lookup that
+  matches a hidden one answers as if nothing matched.
+- **Written by one kernel function.** It writes the crosswalk row directly and keeps `agents.orcid`
+  and `ror_id` equal to it for the agents that may hold one. It does not go through
+  `properties.external`, the path 423's triggers read, so an identifier never appears in an agent's
+  `properties`. The application role keeps read access only to the table.
+- **Verified or asserted.** Each row records whether the identifier was checked with its registry or
+  only typed by a writer. An asserted identifier is good enough to find a node, not to merge or
+  publish one (7.2, 6.1).
+- Schemes: `orcid`, `ror`, `github`, `linkedin`, `crunchbase`, `lei`, `wikidata`, and `email-hmac`.
 - **Email** (12.7). An address is never stored, as a value or as a plain hash: a plain hash can be
   reversed by guessing and links one person across instances. `email-hmac` is a keyed HMAC of the
   normalised address, computed by the extension with a per-instance secret held outside the database.
   This overrides the email hash that 4e093f21 and 8bd5bca8 ask for. Rotating the secret orphans every
   stored value, because the addresses are not kept: custody and rotation are the operator's to set
   (section 12, open question 4).
+- **Email lookup** is a separate verb of the extension, because it can be used to test a guess. It
+  is open only to a writer of the group it is asked for, it answers only from nodes that group owns,
+  it is rate-limited, and each call is audited without the address. No read returns a stored
+  `email-hmac`, and `find_agent` refuses the scheme.
 - `find_agent` takes an `external_id` filter (`scheme`, `id`) and returns the agents the viewer may
   read with that identity: at most one per scope (12.12). Collapsing them to one at read time would
   tell a member of one group what another group holds. 8bd5bca8's "exactly one node" therefore reads
@@ -469,7 +534,7 @@ does not make it a person node, and no ingest writes a tie or a person node.
 
 ### 7.2 Merge (K6)
 
-`merge_agents(canonical, duplicates[], reason)` follows 406's paper merge, which is reviewed and
+`merge_agents(canonical, duplicates[], reason_code)` follows 406's paper merge, which is reviewed and
 revertible. It rewrites kernel rows that no application session can write, so it is a kernel function
 and a kernel tool, and it works with no extension installed:
 
@@ -485,17 +550,23 @@ and a kernel tool, and it works with no extension installed:
 - re-point 371's identity-link references, and leave a `merged_into` redirect so an old id resolves
   for a viewer who may read both rows;
 - record one `agent_merges` row (what moved, what was retired, the metadata disagreements) and one
-  audited event naming ids only. `revert_agent_merge(merge, reason)` undoes it.
+  security audit record naming ids only (6.1). `revert_agent_merge(merge, reason_code)` undoes it.
 
 Who may merge, and when:
 
-- Automatically, only on a strong identifier: both rows hold the same identity in the crosswalk.
-- A name-only or otherwise ambiguous match is never merged by the system, since distinct people share
-  names (34864fb5 (6)). It becomes a candidate (7.3).
-- Within one scope, an owning-group writer may merge. Across scopes (a group's node into the public
-  node), only through 34864fb5's widening.
+- **Nobody, automatically, within one scope.** The unique key of 7.1 means two current nodes of one
+  scope cannot hold the same identity, so a match inside a scope is always a judgement. An
+  owning-group writer may merge there.
+- **With a person's approval** when either node is a person or organisation node, or when the
+  survivor is public. A shared identifier supports the merge; it does not replace the approval,
+  unless both rows are marked verified (7.1). Across scopes (a group's node into the public node),
+  the merge runs only as part of the widening of 6.1.
+- **Two ingest author nodes that share an ORCID** are 34864fb5's case, and its text asks for an
+  automatic merge. That item governs until it is amended (section 12).
+- **Never on a name.** A name-only or otherwise ambiguous match is never merged by the system, since
+  distinct people share names (34864fb5 (6)). It becomes a candidate (7.3).
 - A principal is never merged; it is linked (3.3). `merge_agents` refuses a principal pair and records
-  a "kept distinct" decision with its reason in `agent_merges` (12.12), which 8bd5bca8's DONE accepts.
+  a "kept distinct" decision with its reason code in `agent_merges` (12.12), which 8bd5bca8's DONE accepts.
   The ingest author rows of the set are linked to the principal through 371 or merged into a person
   node.
 
@@ -504,7 +575,7 @@ Who may merge, and when:
 036's `match_candidates` holds claim pairs only and has no row security (section 1). A candidate
 pairing group G's private node with the public node of the same name would tell every reader that G
 holds a person of that name. So candidates go in a new tier-A table, `agent_match_candidates`
-(12.14), **in the extension**: the two node ids in canonical order, the reason, the decision, the
+(12.14), **in the extension**: the two node ids in canonical order, a reason code, the decision, the
 decider, and an owning group, with FORCE row security. The owner is the scoped node's group; for two
 public nodes, the group 6.1 resolves. A row is readable only to a viewer who may read the row and both
 nodes, and a pair whose nodes the owning group cannot both read is never filed. Accepting a candidate
@@ -517,34 +588,57 @@ safe outcome. The extension's `find_agent_matches` finds such pairs later, from 
 
 ## 8. Erasure as a unit (1c02326b (6))
 
-The extension's `erase_agent(node, reason)` removes a person or organisation node and what the social
-graph holds about it, in one transaction: it deletes the extension's rows, then calls the kernel's
-erase function (K6) for the kernel's.
+The extension's `erase_agent(nodes[], reason_code)` removes person or organisation nodes and what the
+social graph holds about them, in one transaction: it deletes the extension's rows, then calls the
+kernel's erase function (K6) for the kernel's.
+
+**What one erasure covers.** One person can have a node in several groups, and each node can have
+absorbed others. An administrator therefore starts with a lookup, across every group, by id,
+external identifier or name. It is audited, and its result goes to the administrator only. The
+administrator picks the nodes, because a name match may be another person. Each picked node brings
+its whole merge set: the survivor and every row merged into it, at any depth. Everything below
+applies to every row of that set.
 
 | Row | Effect |
 |---|---|
-| `edges` rows with the node at an end whose relation is `social` or `sensitive`, retired ones included, and their `edge_evidence` rows | deleted |
-| `AFFILIATED_WITH`, `EMPLOYED_BY` and `MEMBER_OF` edges between the node and another agent | deleted (12.13). They state a tie, and are world-owned, so a public affiliation of an erased person would otherwise survive. No factor or mass exists for an agent-to-agent edge (section 1) |
+| `edges` rows with the node at an end whose relation the registry marks `erase_with_agent` (5.1), retired ones included, and their `edge_evidence` rows | deleted. The mark is set on every social and sensitive relation, and on `AFFILIATED_WITH`, `EMPLOYED_BY` and `MEMBER_OF` (12.13), which state a tie and are world-owned, so a public affiliation of an erased person would otherwise survive. No factor or mass exists for an agent-to-agent edge (section 1) |
 | `edges` rows that are a claim's provenance: `ATTRIBUTED_TO`, `AUTHORED`, `authored`, `asserts`, `WAS_ASSOCIATED_WITH` | kept, pointing at the tombstone: they are the claim's record of who said it, and once the tombstone holds no name they name nobody. A paper's author count must come from these edges, not from a join on readable `agents` rows (every such reader is checked when the erased arm lands) |
 | any other agent-to-agent edge (`OPERATED_BY`, `MANUFACTURED_BY`, the role-projection edges) | kept: identity, device and authority records, not social ties. The erased relations are a list, never "every agent-to-agent row" |
 | the node's `external_identifiers` rows | deleted |
 | `agent_match_candidates` rows naming the node | deleted, by the extension. 036's `match_candidates` is not touched |
 | `agent_merges` rows naming the node, and its `merged_into` redirects | the personal fields cleared; the row kept as a record that a merge happened. A merge of an erased node cannot be reverted |
-| the `agents` row | reduced to a tombstone: `display_name`, `properties`, `labels`, `metadata`, `state_reason`, `orcid`, `ror_id` and `subject_kind` cleared, `state = 'erased'`; the id stays. 3.2's CHECK admits an erased scoped row that holds neither key. `agents_identity` (405) gains an arm that hides an erased row from every session but the bypasses, so every read answers it as an unknown id; foreign keys still resolve |
-| `agent_state_history`, `provenance_log`, security events, `agent_identity_links` | kept: append-only. The erase writes one transition to `erased`, and every writer of them for a person or organisation node carries ids only |
+| the `agents` row | reduced to a tombstone: `display_name`, `properties`, `labels`, `metadata`, `state_reason`, `orcid`, `ror_id`, `scoped_name_key` and `subject_kind` cleared, `public_key` replaced by a fresh random one, `state = 'erased'`; the id stays. 3.2's CHECK has a case for it. `agents_identity` (405) gains an arm that hides an erased row from every session but the bypasses, so every read answers it as an unknown id; foreign keys still resolve |
+| `agent_identity_links` rows naming the node | a live link is revoked, and the free text of its reasons is redacted wherever it was recorded. The row stays, ids only: 371 refuses DELETE. Redacting needs an arm of its own in 371's guard, open to the erase function alone |
+| `agent_state_history`, `provenance_log`, security events | kept: append-only. The erase writes one transition to `erased`. Every writer of them for a person or organisation node carries ids and fixed codes only, so there is nothing in them to redact but the link reasons above |
 | `events` rows that carry the node's name | none for a node created by the create verbs (6.1). A node merged from a PUBLIC ingest author was registered through the shared insert path, so its name is in an `agent.registered` payload that the application cannot change. The erase report lists those event ids, and the operator redacts them with the maintenance role on each erasure, by a runbook (12.8) |
-| claims that mention the person, and the documents those claims came from | not deleted: they are other writers' records with their own tenancy. The erase report lists the ones the caller may read, for review (12.8) |
+| claims that mention the person, and the documents those claims came from, with the author list a document printed | not deleted: they are other writers' records with their own tenancy. The erase report lists the ones the caller may read, for review (12.8) |
+
+The table is a design list, not a proof that it is complete. Before the erase function is built,
+every column and JSON field in the kernel and the extension that can hold a person's name or
+identifier is listed, and each is put in a row above. A test keeps that list equal to the schema.
+
+**After an erasure** the name is free. A later ingest of a document by the same name creates a new
+author node with no connection to the tombstone, which is what must happen for a namesake, and the
+ingest must succeed. Erasure is not a block list: the system keeps nothing that would let it
+recognise the person again, so a new public document can name them again, and a new request can be
+made.
 
 **Who.** An instance administrator, on the request of the owning group's admin or of the person
 (12.8). The report goes to the administrator; a request whose node another group owns is not
 confirmed to the requester.
 
 **A principal's row is not erased this way.** A principal may be a tie endpoint (3.4), but its
-`agents` row is an account. On a principal's request the verb deletes the social edges at that agent
-and the extension's rows naming it, and leaves the account, its identifiers and its provenance alone.
+`agents` row is an account. On a principal's request the verb deletes the ties at that agent (its
+`evidence_bound` edges, 6.2) and the extension's rows naming it, and leaves the account, its
+identifiers and its provenance alone.
 
 **Backups** are outside the database and keep what they hold until they expire. Their retention rule
-is the operator's to set (section 12, open question 5).
+is the operator's to set (section 12, open question 5). Whatever it is, a restore must not bring an
+erased person back. So each erasure is entered in a ledger kept outside the database and its
+backups: the ids of the erased rows and redacted events, and the date, with no name and no reason
+text. The entry is written before the erase commits, and voided if the erase fails. A restore, of
+any age, replays every entry later than the backup, the event redactions included, before the
+instance serves a request.
 
 ## 9. Traversal scope (db724e4e)
 
@@ -568,10 +662,11 @@ is the operator's to set (section 12, open question 5).
 - **A start node the caller cannot read** answers as an unknown id, identical to a node that does
   not exist.
 - **Principals and author nodes** can lie on a path (12.3), shown through the identity projection.
-- **Retired ties** are excluded. `as_of` reads the record as it stood (`created_at <= as_of` and
-  `valid_to` unset or later) and the tie's own interval at that date (`holds_from <= as_of <=
-  holds_to`, open ends included). Visibility is always the viewer's present one, never that of the
-  `as_of` date.
+- **Retired ties** are excluded, and `unsupported` ones too unless the call asks for them. `as_of`
+  reads the record as it stood: rows with `created_at <= as_of` and `valid_to` unset or later,
+  evidence with `added_at <= as_of`, and the tie's own interval at that date (`holds_from <= as_of
+  <= holds_to`, open ends included). Visibility and the state of the evidence (4.5) are always the
+  present ones, never those of the `as_of` date.
 - **Direction**: a hop may follow a tie from either end; a directed type is reported with its name
   from the source end and its inverse from the target end.
 - **Organisation hubs**: by default the reads follow person-to-person types only. Organisation hops
@@ -660,6 +755,8 @@ kernel test (it names no social type, using a test relation with the same flags)
 | K | an edge declared to G on a node scoped to G stays `('group', G)` when that node is widened; a plain UPDATE to public is refused | 6.1, K2 |
 | K | an `evidence_required` edge with no evidence row fails at commit | 4.2 |
 | K | narrowing an evidence claim or an endpoint hides the edge at once from a reader who loses it, through `traverse`, `get_neighborhood`, the edge list and every listed definer | 6.2, 9.3 |
+| K | reading `edge_evidence`, and the function behind the read rule, reveal nothing about an edge the viewer cannot read; the answer for its id is the one for an unknown id | 6.2 |
+| K | sealing a cited claim hides the edge from every viewer until it is unsealed; deleting the last evidence claim retires the edge in the same transaction | 4.5 |
 | K | the plans of the main edge reads are unchanged for an edge with no evidence | 6.2 |
 | K | every generic writer, PATCH and DELETE refuses a `reserved` relation | 4.2 |
 | K | the registry and `REGISTRY` agree on every new column; `symmetric` agrees with today's constant; no `social` row moves belief | 5.1 |
@@ -667,21 +764,33 @@ kernel test (it names no social type, using a test relation with the same flags)
 | K | an event about an agent-to-agent edge the viewer cannot read is not listed | K8 |
 | K | 396's audience estimate seen by group H is the same before and after group G creates scoped agents | 6.3 |
 | K | an agent and a claim or paper of one group may hold the same external identity; two agents of one scope may not; a lookup returns one agent per readable scope | 7.1 |
+| K | no crosswalk row can be written for a principal; a lookup by a registered human's ORCID answers as if nothing matched, for a viewer `get_agent` would not show it to; an author node's identifier follows the same rule on both paths | 7.1 |
+| K | an identifier is written with no trace in the agent's `properties`, and the application role cannot write the table | 7.1 |
+| K | publicizing or sharing a claim leaves a node with `subject_kind` as it was, also when it was merged with that claim's author; widening it by name publishes only the listed fields and never an `email-hmac` | 6.1 |
+| K | a merge into a public node, or of a person node, on an asserted identifier is refused without an approval | 7.2 |
 | K | a merge re-points every agent-end edge, retires a would-be self-loop, keeps symmetric rows canonical, and reverts exactly | 7.2 |
 | K | a principal pair is refused by `merge_agents` and recorded as kept distinct with its reason | 7.2 |
 | K | a name collision on widening leaves both nodes and reports it, with no extension installed | 7.3 |
 | K | erase deletes the listed relations and identifiers, keeps attribution, `OPERATED_BY` and role edges, and leaves a tombstone that `get_agent`, `find_agent` and the agent list answer as an unknown id | 8 |
+| K | erasing a node clears every row of its merge set, replaces its key, and revokes its identity link with the reason text redacted; an erased scoped row satisfies the CHECK | 3.2, 8 |
+| K | after a public author is erased, a later public ingest naming the same author succeeds and creates an unconnected node | 8 |
+| K | a database restored from before an erasure, with the ledger replayed, holds neither the person nor the event payload; no request is served before the replay ends | 8 |
+| K | the list of columns that can hold a person's name equals the schema | 8 |
 | X | a scoped person node, its ties and every path through them are invisible to a session outside the group, through every read of section 10, with the unknown-id answer | 6.1, 6.3, 9.2 |
 | X | a tie naming an evidence claim or endpoint the owning group cannot read is refused, with the same answer as a non-existent id; a stored tie never has a co-owner | 4.2, 6.2 |
 | X | with no group named: the default team, the operator's team, the only writable team, then a refusal; never the personal group, even with a private default set | 6.1 |
 | X | a tie to a registered human the viewer may not name is byte-identical, ids aside, to one to a nameless service principal, in every read; a kind refusal is the same for both | 3.4 |
+| X | a tie whose evidence is all superseded or retracted is reported `unsupported`, adds no belief, and is not followed by default | 4.5, 9.2 |
+| X | an admin of the group can list and withdraw its hidden ties by id only; a repeated write over a hidden tie leaves one current row and answers as a first write | 4.5 |
+| X | withdrawing a tie needs an admin of the owning group; ending or correcting one needs a writer | 4.3 |
+| X | an email lookup is refused outside the group's writers, answers only from the group's nodes, is rate-limited, and never returns the stored value | 7.1 |
 | X | a principal and an ingest author node are accepted as endpoints; no ingest path writes a tie or a person node | 3.4, 6.4 |
 | X | a public person node cannot be created directly | 6.1 |
 | X | an unregistered type, a contradicting kind, a role outside the list, a sensitive type and a key outside the allow-list are each refused with their own code, identically on REST and MCP | 3.4, 5.3, 5.4, 6.5 |
 | X | each type's direction, symmetry and inverse; a symmetric tie written from either end is one row; an inverse read returns the stored row | 5 |
 | X | two concurrent writes of one tie, dated or undated, leave one row | 4.2 |
 | X | an ended tie is current, a retired one is not; correcting a tie leaves the old row retired and both signatures matching; `as_of` answers each correctly | 4.3, 9.2 |
-| X | creating a node, writing a tie, merging and erasing publish no event carrying the node's name, and no tie event reaches a second session | 6.1 |
+| X | creating a node, writing a tie, merging and erasing publish nothing that carries the node's name, and nothing about them reaches the event list | 6.1 |
 | X | a candidate pairing G's private node with a public node is invisible outside G; a pair G cannot read both ends of is never filed; a name-only match merges nothing | 7.3 |
 | X | erasing a node removes its ties and candidates in one transaction; a failure in either half leaves both; erasing at a principal leaves the account | 8 |
 | X | the social reads follow no provenance, `AFFILIATED_WITH`, `OPERATED_BY` or role edge | 9.2 |
