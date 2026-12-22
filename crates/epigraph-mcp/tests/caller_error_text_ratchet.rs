@@ -78,6 +78,13 @@ const CONVERTED: &[&str] = &[
     "tools/workflow_authority.rs",
 ];
 
+/// The [`CONVERTED`] files whose internal-error sites have all moved to the
+/// service crate, where `no_caller_facing_service_error_carries_an_error`
+/// scans them (`claim_helper.rs`'s went to `claims.rs`, backlog 371bd58a). A
+/// file here stays scanned, for the caller errors it still builds, and must
+/// hold at least one of those ([`CONVERTED_CONSTRUCTORS`]).
+const INTERNAL_SITES_MOVED: &[&str] = &["claim_helper.rs"];
+
 /// Caller-error constructors that also send their message as written,
 /// scanned in the [`CONVERTED`] files only (see the module doc for why not
 /// crate-wide). The bare spellings match `McpError::invalid_request(` and
@@ -368,10 +375,15 @@ fn no_caller_facing_internal_error_carries_an_error() {
             .replace('\\', "/");
         let text = strip(&std::fs::read_to_string(path).expect("read source"));
         let found = if CONVERTED.contains(&rel.as_str()) {
-            let internal = sites(&text, CONSTRUCTORS);
-            converted_seen.insert(rel.clone(), internal.len());
-            let mut all = internal;
-            all.extend(sites(&text, CONVERTED_CONSTRUCTORS));
+            let mut all = sites(&text, CONSTRUCTORS);
+            let caller = sites(&text, CONVERTED_CONSTRUCTORS);
+            let held = if INTERNAL_SITES_MOVED.contains(&rel.as_str()) {
+                caller.len()
+            } else {
+                all.len()
+            };
+            converted_seen.insert(rel.clone(), held);
+            all.extend(caller);
             all
         } else {
             sites(&text, CONSTRUCTORS)
@@ -403,8 +415,9 @@ fn no_caller_facing_internal_error_carries_an_error() {
             .unwrap_or_else(|| panic!("{file} was not scanned (moved or renamed?)"));
         assert!(
             n > 0,
-            "{file} holds no caller-text internal-error constructor any more; the scan no \
-             longer covers it. Update CONVERTED to where its error sites went."
+            "{file} holds no caller-text constructor of its kind any more; the scan no \
+             longer covers it. Update CONVERTED (or INTERNAL_SITES_MOVED) to where its error \
+             sites went."
         );
     }
     for (file, allowed, why) in ALLOWED {
