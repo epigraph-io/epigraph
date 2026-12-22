@@ -239,6 +239,12 @@ pub struct EventListResponse {
     /// newest-first view has no "next").
     #[serde(default)]
     pub next_cursor: Option<EventNextCursor>,
+    /// Under `after` only (absent otherwise): whether this page read to the
+    /// end of what the log had released. `false` means page again at once,
+    /// even if `events` is short or empty. See [`list_events`], "Following the
+    /// log".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caught_up: Option<bool>,
 }
 
 /// The `next_cursor` of an [`EventListResponse`], as the request paged.
@@ -350,8 +356,17 @@ const _: () = assert!(EVENTS_SINCE_OVERLAP_SECS == epigraph_db::EventCursor::SIN
 /// * An event waits until every older write transaction on the database
 ///   cluster has ended, so one long write transaction delays the feed. It
 ///   does not lose events.
-/// * A page shorter than `limit` has caught up; poll again with its
-///   `next_cursor`, which is never `null` here. `total` is the page's size.
+/// * `caught_up` says when to wait. `false`: page again at once from
+///   `next_cursor`, even if this page is short or EMPTY. A page examines at
+///   most `epigraph_db::EventRepository::LOG_SCAN_BUDGET` events, so a filter
+///   that matches little moves through the log over many such pages. `true`:
+///   everything released has been read; poll again later. Newer events may
+///   still be waiting behind an open write transaction (above).
+/// * `next_cursor` is never `null` here. `total` is the page's size.
+/// * After a database restore that lost commits, start again from `start` and
+///   drop repeats by event id. A cursor from before the restore is refused
+///   only until the transaction counter catches up with it, and then silently
+///   skips events.
 /// * `limit` defaults to 100 and is clamped to `[1, 1000]`. `offset`, `since`
 ///   and `after_id` are each a 400 beside `after`, as is a cursor this server
 ///   did not issue.
@@ -520,6 +535,7 @@ pub async fn list_events(
             events,
             total,
             next_cursor,
+            caught_up: None,
         }))
     }
     #[cfg(not(feature = "db"))]
@@ -540,6 +556,7 @@ pub async fn list_events(
             events,
             total,
             next_cursor,
+            caught_up: None,
         }))
     }
 }
@@ -574,6 +591,7 @@ async fn follow_log(
         total: events.len(),
         events,
         next_cursor: Some(EventNextCursor::Log(page.next_cursor.to_string())),
+        caught_up: Some(page.caught_up),
     }))
 }
 

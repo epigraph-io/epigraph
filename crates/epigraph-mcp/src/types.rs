@@ -3501,7 +3501,7 @@ pub struct ListEventsParams {
     pub group_id: Option<String>,
 
     #[schemars(
-        description = "Resumable cursor that serves each event you may read exactly once, oldest first, even while others are writing. Pass 'start' (from the oldest event) or 'now' (no events, only a cursor for what comes next), then each response's next_cursor (an opaque string) unchanged; it survives a restart. A page shorter than limit has caught up: poll again later. Events wait until every older write transaction on the database has ended. Order is by writing transaction, not created_at. Cannot be combined with since or after_id."
+        description = "Resumable cursor that serves each event you may read exactly once, oldest first, even while others are writing. Pass 'start' (from the oldest event) or 'now' (no events, only a cursor for what comes next), then each response's next_cursor (an opaque string) unchanged; it survives a restart. While the response's caught_up is false, page again at once, even if the page is short or empty; when it is true, poll again later. Newer events may still be waiting: each is released once every older write transaction in the database cluster has ended. After a database restore, start again from 'start' and drop repeats by event id. Order is by writing transaction, not created_at. Cannot be combined with since or after_id."
     )]
     pub after: Option<String>,
 

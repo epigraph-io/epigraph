@@ -1446,9 +1446,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "event.rs",
         "log_bounds",
-        "READ of two transaction ids: the snapshot horizon and the highest `events.written_xact` \
-         below it (migration 448). Neither names an event, a claim or an owner; like \
-         `graph_version` they only count writes. The events themselves are read by \
+        "READ of positions in the event log (migration 448): the snapshot horizon, the highest \
+         `events.written_xact` below it, and the transaction and `graph_version` where the page's \
+         scan budget ends. No event id, type, actor or payload, and no claim or owner. They do \
+         reveal activity the caller cannot read: the horizon moves with every write transaction \
+         in the cluster, and the others with hidden events. Accepted: a caller already sees \
+         hidden events as gaps in `graph_version`; what this adds is which of them shared a \
+         transaction, to a caller who builds cursors by hand. The events themselves are read by \
          `EventRepository::fetch`, which splices the viewer.",
     ),
     (
@@ -6461,9 +6465,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // disclosure on the caller's stamped connection (a definer that applies
     // its own audience).
     ("ego.rs", "hydrate", &["AgentDisclosureRepository::names"]),
-    // untenanted: `events` has no tenancy columns, and `log_bounds` returns two transaction ids
-    // (the snapshot horizon and the newest `written_xact` below it), never an event's id, type or
-    // payload. The page's events come from `fetch`, which splices the viewer.
+    // untenanted: `events` has no tenancy columns, and `log_bounds` returns log positions (the
+    // horizon, the newest `written_xact` below it, the end of the scan budget), never an event's
+    // id, type, actor or payload. They reveal that hidden activity happened, cluster-wide for the
+    // horizon; see its CONN_WITHOUT_VIEWER entry. The page's events come from `fetch`, which
+    // splices the viewer.
     ("event.rs", "list_after", &["Self::log_bounds"]),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     ("evidence.rs", "delete", &["sqlx::query!(WITH).fetch_one"]),

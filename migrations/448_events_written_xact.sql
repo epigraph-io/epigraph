@@ -45,16 +45,25 @@
 -- `lock_timeout` makes a busy table fail this file with nothing changed.
 --
 -- ===================================================================
--- 4. LOGICAL RESTORE INTO ANOTHER CLUSTER
+-- 4. RESTORES
 -- ===================================================================
 --
--- The stored ids belong to this cluster's transaction counter. A pg_dump
+-- ANY RESTORE THAT LOSES COMMITS (point-in-time recovery, an older backup,
+-- failover to a standby that was behind) voids every `after` cursor.
+-- Consumers restart from `after=start` and drop repeats by event id. The
+-- restore turns the transaction counter back, so new events reuse ids that an
+-- old cursor has already passed. The reader refuses a cursor that is ahead of
+-- the log, but only TEMPORARILY: once the counter passes it, the cursor is
+-- accepted and the events behind it are skipped with no error. The rows need
+-- no repair. A physical restore that loses no commit, and pg_upgrade, keep the
+-- counter and need nothing.
+--
+-- A LOGICAL RESTORE INTO ANOTHER CLUSTER also needs the rows repaired. The stored ids belong to this cluster's transaction counter. A pg_dump
 -- restored into a cluster with a LOWER counter carries ids that are still in
 -- the future there, and the reader withholds those rows until the counter
 -- passes them. After such a restore run docs/runbooks/448-undo.sql and then
 -- this file's statements again (all rows become one block, in
--- `graph_version` order), and restart consumers from `after=start`. A
--- physical restore and pg_upgrade keep the counter and need nothing.
+-- `graph_version` order), and restart consumers as above.
 --
 -- No grant or policy change: a new column is covered by the table's grants,
 -- and `events` has no row security.
@@ -83,4 +92,4 @@ CREATE INDEX idx_events_written_xact
 COMMENT ON COLUMN public.events.written_xact IS
   'Top-level transaction that wrote the event (migration 448, backlog 5dbfa597). Set by the '
   'default, never by a writer. Rows that existed before 448 carry 448''s own transaction. '
-  'Compare only with this cluster''s ids: see 448''s header for a logical restore.';
+  'Compare only with this cluster''s ids: see 448''s header for restores.';

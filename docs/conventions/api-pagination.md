@@ -114,8 +114,9 @@ model for new code:
   - `after`, the way to poll it. `next_cursor` is an opaque string, as in the
     convention, with these differences: the first `after` is the word `start`
     or `now` (without `after` the endpoint serves its newest events);
-    `next_cursor` is never `null`, and a page shorter than `limit` has caught
-    up; a cursor ahead of the log is a 400. `limit` is 100, max 1000.
+    `next_cursor` is never `null`, and `caught_up` says when to wait: while it
+    is `false`, page again at once, even after a short or empty page (each page
+    examines a bounded number of events). `limit` is 100, max 1000.
   - `since` + `after_id`, an older keyset. Its `next_cursor` is an object,
     `{since, after_id}`, at the last event served (an empty page returns the
     request's own cursor), and never `null`. A client drains it until a page

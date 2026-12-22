@@ -7409,7 +7409,8 @@ the commit that closes it. No block is open.
   `events` for one index build (`lock_timeout` 3s to acquire it). **Predeploy check:** `SELECT
   count(*), pg_size_pretty(pg_total_relation_size('events')) FROM events` sizes that build.
   **Residual:** a login that may INSERT into `events` can name the column and so misplace its own
-  event; no code does. A logical restore into another cluster needs the steps in the file's header.
+  event; no code does. A restore that loses commits voids every `after` cursor (consumers restart
+  from `after=start`), and a logical restore into another cluster needs the steps in the header.
   Pinned by `epigraph-db/tests/event_log_after_cursor.rs`, `epigraph-mcp/tests/list_events_cursor.rs`
   and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/448-undo.sql` (roll the
   binary back first). **Deploy order:** before the binary that serves `after`; without it only

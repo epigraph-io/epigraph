@@ -17,7 +17,7 @@ use epigraph_db::EventRepository;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
-use viewer_fixture::{scoped_pool, seed_agent_with_group};
+use viewer_fixture::{scoped_pool, seed_agent_with_group, seed_group_claim};
 
 /// The handler on a query string, parsed as the router parses it.
 async fn get(state: &AppState, caller: Uuid, query: &str) -> (u16, Value) {
@@ -83,6 +83,7 @@ async fn after_pages_the_log_once_and_refuses_the_other_positions(pool: PgPool) 
     // `since` keeps its object cursor, and no cursor keeps null.
     let (_, since) = get(&state, agent, "since=1970-01-01T00:00:00Z&limit=1").await;
     assert!(since["next_cursor"]["after_id"].is_string(), "{since}");
+    assert!(since.get("caught_up").is_none(), "{since}");
     let (_, newest) = get(&state, agent, "limit=1").await;
     assert!(newest["next_cursor"].is_null(), "{newest}");
 
@@ -97,4 +98,93 @@ async fn after_pages_the_log_once_and_refuses_the_other_positions(pool: PgPool) 
         assert_eq!(status, 400, "{query}: {body}");
         assert!(body.to_string().contains("after"), "{query}: {body}");
     }
+}
+
+/// `event_type` and `group_id` reach the log read, a hidden event is neither
+/// served nor named, a stranger's group is a 403, and `caught_up` is the
+/// repository's answer: `false` on the empty page that spent its scan budget.
+#[sqlx::test(migrations = "../../migrations")]
+async fn after_applies_the_filters_and_reports_caught_up(pool: PgPool) {
+    let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+    state.scoped = Some(scoped_pool(&pool).await);
+    let (me, g) = seed_agent_with_group(&pool, "evafter-me").await;
+    let (other, h) = seed_agent_with_group(&pool, "evafter-other").await;
+    let mine = seed_group_claim(&pool, me, g, "evafter claim of G").await;
+    let theirs = seed_group_claim(&pool, other, h, "evafter claim of H").await;
+
+    // One transaction, so all of it is released together.
+    let mut tx = pool.begin().await.expect("begin");
+    let mut seeded = Vec::new();
+    for (event_type, payload) in [
+        ("evafter.a", json!({ "claim_id": mine })),
+        ("evafter.a", json!({ "claim_id": theirs })),
+        ("evafter.a", json!({ "note": "names no claim" })),
+        ("evafter.b", json!({ "claim_id": mine })),
+    ] {
+        seeded.push(
+            EventRepository::insert_on(&mut *tx, event_type, Some(other), &payload)
+                .await
+                .expect("insert"),
+        );
+    }
+    sqlx::query(
+        "INSERT INTO events (event_type, actor_id, payload, graph_version) \
+         SELECT 'evafter.noise', $1, '{}', nextval('events_graph_version_seq') \
+         FROM generate_series(1, $2::bigint)",
+    )
+    .bind(other)
+    .bind(EventRepository::LOG_SCAN_BUDGET)
+    .execute(&mut *tx)
+    .await
+    .expect("noise");
+    tx.commit().await.expect("commit");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let (status, body) = get(&state, me, "after=start&limit=1").await;
+        assert_eq!(status, 200, "{body}");
+        if body["events"].as_array().is_some_and(|e| !e.is_empty()) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "never released");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    for (filter, expected) in [
+        (format!("group_id={g}"), vec![seeded[0], seeded[3]]),
+        (
+            "event_type=evafter.a".to_string(),
+            vec![seeded[0], seeded[2]],
+        ),
+        ("event_type=evafter.b".to_string(), vec![seeded[3]]),
+        (
+            format!("event_type=evafter.a&group_id={g}"),
+            vec![seeded[0]],
+        ),
+    ] {
+        let (status, first) = get(&state, me, &format!("after=start&{filter}")).await;
+        assert_eq!(status, 200, "{filter}: {first}");
+        let served: Vec<Uuid> = first["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .map(|e| e["id"].as_str().expect("id").parse().expect("uuid"))
+            .collect();
+        assert_eq!(served, expected, "{filter}");
+        assert_eq!(first["caught_up"], false, "{filter}: {first}");
+        assert!(
+            !first.to_string().contains(&theirs.to_string()),
+            "{filter}: {first}"
+        );
+
+        let next = first["next_cursor"].as_str().expect("cursor");
+        let (status, rest) = get(&state, me, &format!("after={next}&{filter}")).await;
+        assert_eq!(status, 200, "{filter}: {rest}");
+        assert_eq!(rest["events"], json!([]), "{filter}");
+        assert_eq!(rest["caught_up"], true, "{filter}: {rest}");
+    }
+
+    let (status, body) = get(&state, me, &format!("after=start&group_id={h}")).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(!body.to_string().contains(&theirs.to_string()), "{body}");
 }

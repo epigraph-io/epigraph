@@ -410,11 +410,13 @@ async fn an_after_page_moves_past_hidden_events_and_names_none_of_them(pool: PgP
                 "{filter}: the page or its cursor names a hidden id {hidden}: {text}"
             );
         }
+        assert_eq!(body["caught_up"], true, "{filter}: {body}");
         // The short page moved to the end of the log, where `now` also points,
         // so the hidden events are not scanned again.
         let now = page(&server, &member_viewer, ask(json!("now"))).await;
         assert!(ids(&now).is_empty(), "now serves nothing: {now}");
         assert_eq!(body["next_cursor"], now["next_cursor"], "{filter}");
+        assert_eq!(now["caught_up"], true, "{filter}: {now}");
     }
 
     // What comes after `now` is served from it.
@@ -426,6 +428,48 @@ async fn an_after_page_moves_past_hidden_events_and_names_none_of_them(pool: PgP
     follower.cursor = now["next_cursor"].clone();
     follower.poll_until(&server, &member_viewer, 1).await;
     assert_eq!(follower.served, vec![next]);
+}
+
+/// A page that spent its scan budget on events the filter drops is empty, says
+/// it has not caught up, and its cursor leads to the event behind them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_empty_after_page_that_is_not_caught_up_leads_to_the_next_event(pool: PgPool) {
+    let server = build_test_server(pool.clone());
+    let (agent, _g) = fixture::seed_agent_with_group(&pool, "evcur-budget").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    // One transaction, so all of it is released together.
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "INSERT INTO events (event_type, actor_id, payload, graph_version) \
+         SELECT 'evcur.noise', $1, '{}', nextval('events_graph_version_seq') \
+         FROM generate_series(1, $2::bigint)",
+    )
+    .bind(agent)
+    .bind(EventRepository::LOG_SCAN_BUDGET)
+    .execute(&mut *tx)
+    .await
+    .expect("noise");
+    let wanted = EventRepository::insert_on(&mut *tx, "evcur.wanted", Some(agent), &json!({}))
+        .await
+        .expect("insert");
+    tx.commit().await.expect("commit");
+    Follower::new(agent, 1)
+        .poll_until(&server, &viewer, 1)
+        .await;
+
+    let ask = |after: Value| json!({ "event_type": "evcur.wanted", "limit": 5, "after": after });
+    let first = page(&server, &viewer, ask(json!("start"))).await;
+    assert!(ids(&first).is_empty(), "{first}");
+    assert_eq!(first["caught_up"], false, "{first}");
+    let second = page(&server, &viewer, ask(first["next_cursor"].clone())).await;
+    assert_eq!(ids(&second), vec![wanted], "{second}");
+    assert_eq!(second["caught_up"], true, "{second}");
+
+    // The other views have no such answer, and do not pretend to.
+    for other in [json!({}), json!({ "since": "1970-01-01T00:00:00Z" })] {
+        let body = page(&server, &viewer, other).await;
+        assert!(body.get("caught_up").is_none(), "{body}");
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]

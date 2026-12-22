@@ -35,8 +35,9 @@ const _: () = assert!(
 /// `limit` events after the cursor, oldest first, plus a `next_cursor` to pass
 /// back. That cursor is not commit-ordered and can miss an event that commits
 /// late. `after` is the commit-safe one (`EventRepository::list_after`): its
-/// `next_cursor` is an opaque string, and a consumer that passes it back is
-/// served each event exactly once. `group_id` narrows to events naming a
+/// `next_cursor` is an opaque string, a consumer that passes it back is served
+/// each event exactly once, and `caught_up` (under `after` only) says whether to
+/// page again at once. `group_id` narrows to events naming a
 /// readable claim of one of the caller's groups.
 pub async fn list_events(
     server: &EpiGraphMcpFull,
@@ -97,7 +98,13 @@ pub async fn list_events(
     let page = match after {
         Some(after) => EventRepository::list_after(&mut read, viewer, &query, after)
             .await
-            .map(|p| (p.events, serde_json::json!(p.next_cursor.to_string()))),
+            .map(|p| {
+                (
+                    p.events,
+                    serde_json::json!(p.next_cursor.to_string()),
+                    Some(p.caught_up),
+                )
+            }),
         None => EventRepository::list_query(&mut *read, viewer, &query)
             .await
             .map(|events| {
@@ -109,10 +116,10 @@ pub async fn list_events(
                         .last()
                         .map_or(c, |e| epigraph_db::EventCursor::after(e.created_at, e.id))
                 });
-                (events, serde_json::json!(next))
+                (events, serde_json::json!(next), None)
             }),
     };
-    let (events, next_cursor) = page.map_err(|e| match e {
+    let (events, next_cursor, caught_up) = page.map_err(|e| match e {
         // A group the caller is not in, or a cursor this log did not issue:
         // the repo's designed refusal, as a caller error with its own text.
         epigraph_db::DbError::Refused { kind, message } => refused(kind, message),
@@ -133,13 +140,16 @@ pub async fn list_events(
         })
         .collect();
 
+    let mut body = serde_json::json!({
+        "events": results,
+        "total": results.len(),
+        "next_cursor": next_cursor,
+    });
+    if let Some(caught_up) = caught_up {
+        body["caught_up"] = caught_up.into();
+    }
     Ok(CallToolResult::success(vec![ContentBlock::text(
-        serde_json::json!({
-            "events": results,
-            "total": results.len(),
-            "next_cursor": next_cursor,
-        })
-        .to_string(),
+        body.to_string(),
     )]))
 }
 

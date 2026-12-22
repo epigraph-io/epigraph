@@ -74,7 +74,7 @@ async fn log(pool: &PgPool, viewer: &Viewer, n: usize) -> Vec<Uuid> {
             let p = page(pool, viewer, 2, after).await;
             served.extend(p.events.iter().map(|e| e.id));
             after = EventAfter::Cursor(p.next_cursor);
-            if p.events.len() < 2 {
+            if p.caught_up {
                 break;
             }
         }
@@ -213,6 +213,129 @@ async fn a_cursor_does_not_move_back_when_the_newest_events_are_deleted(pool: Pg
     assert_eq!(after.next_cursor, cursor);
 }
 
+/// A page examines a bounded number of events and says so, and following its
+/// cursor still serves each event once: across the budget's edge, through two
+/// events that share a `graph_version` there, and through a page that matches
+/// nothing. All in ONE transaction, the shape of every row older than 448.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_page_stops_at_the_scan_budget_and_its_cursor_skips_nothing(pool: PgPool) {
+    const B: i64 = EventRepository::LOG_SCAN_BUDGET;
+    let (agent, _g) = fixture::seed_agent_with_group(&pool, "evlog-budget").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(
+        before, 0,
+        "CALIBRATION: positions below assume an empty log"
+    );
+    // Position `g` has id `g`. Position B + 1 repeats B's `graph_version`, so
+    // the first page's range must end after both.
+    sqlx::query(
+        "INSERT INTO events (id, event_type, actor_id, payload, graph_version) \
+         SELECT lpad(to_hex(g), 32, '0')::uuid, \
+                CASE WHEN g = ANY($2::bigint[]) THEN 'evlog.t' ELSE 'evlog.other' END, \
+                $1, '{}', CASE WHEN g = $3 + 1 THEN $3 ELSE g END \
+         FROM generate_series(1::bigint, 3 * $3 + 5) g",
+    )
+    .bind(agent)
+    .bind(vec![B, B + 1, B + 2, 3 * B + 5])
+    .bind(B)
+    .execute(&pool)
+    .await
+    .expect("seed");
+
+    // The whole log is released at once; wait for it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let start = page(&pool, &viewer, 10, EventAfter::Now).await.next_cursor;
+    let mut released = start;
+    while released == epigraph_db::EventLogCursor::START {
+        assert!(std::time::Instant::now() < deadline, "never released");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        released = page(&pool, &viewer, 10, EventAfter::Now).await.next_cursor;
+    }
+
+    let mut pages = Vec::new();
+    let mut after = EventAfter::Start;
+    let mut last = epigraph_db::EventLogCursor::START;
+    loop {
+        let p = page(&pool, &viewer, 10, after).await;
+        assert!(p.next_cursor > last, "the cursor must advance");
+        last = p.next_cursor;
+        after = EventAfter::Cursor(last);
+        let served: Vec<u128> = p.events.iter().map(|e| e.id.as_u128()).collect();
+        pages.push((served, p.caught_up));
+        assert!(pages.len() < 10, "{pages:?}");
+        if p.caught_up {
+            break;
+        }
+    }
+    let at = |n: i64| u128::try_from(n).expect("positive");
+    assert_eq!(
+        pages,
+        vec![
+            (vec![at(B), at(B + 1)], false),
+            (vec![at(B + 2)], false),
+            (vec![], false),
+            (vec![at(3 * B + 5)], true),
+        ]
+    );
+    assert_eq!(last, released, "caught up is where `now` points");
+
+    // A page that is full has not caught up, whatever is left.
+    let full = page(&pool, &viewer, 2, EventAfter::Start).await;
+    assert_eq!((full.events.len(), full.caught_up), (2, false));
+}
+
+/// The refusal starts exactly AT the horizon: an event of the transaction
+/// there may still commit, so a cursor in it could be overtaken.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cursor_at_the_horizon_is_refused_and_one_below_it_is_served(pool: PgPool) {
+    let (agent, _g) = fixture::seed_agent_with_group(&pool, "evlog-horizon").await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    // While this transaction is open the horizon cannot pass it, and it gets
+    // there once every older one in the cluster has ended.
+    let mut open = pool.begin().await.expect("begin");
+    let mine: i64 = sqlx::query_scalar("SELECT pg_current_xact_id()::text::bigint")
+        .fetch_one(&mut *open)
+        .await
+        .expect("xid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let horizon: i64 =
+            sqlx::query_scalar("SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint")
+                .fetch_one(&pool)
+                .await
+                .expect("horizon");
+        if horizon == mine {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{horizon} < {mine}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let ask = |xact: i64| {
+        let (pool, viewer) = (&pool, &viewer);
+        async move {
+            let after: EventAfter = format!("e1.{xact}.1.{}", Uuid::nil().simple())
+                .parse()
+                .expect("token");
+            let mut conn = pool.acquire().await.expect("acquire");
+            let query = EventQuery {
+                limit: 10,
+                ..EventQuery::default()
+            };
+            EventRepository::list_after(&mut conn, viewer, &query, after).await
+        }
+    };
+    let refused = ask(mine).await.expect_err("at the horizon");
+    assert!(
+        refused.to_string().contains("did not issue it"),
+        "{refused}"
+    );
+    ask(mine - 1).await.expect("below the horizon");
+}
+
 /// The page's predicate and order are served by the index, as one range.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_index_serves_the_cursor_range_in_order(pool: PgPool) {
@@ -225,7 +348,8 @@ async fn the_index_serves_the_cursor_range_in_order(pool: PgPool) {
         "EXPLAIN SELECT id FROM events e \
           WHERE (e.written_xact, e.graph_version, e.id) \
                 > ('5'::text::xid8, 1::bigint, '00000000-0000-0000-0000-000000000000'::uuid) \
-            AND e.written_xact <= '9'::text::xid8 \
+            AND (e.written_xact, e.graph_version, e.id) \
+                <= ('9'::text::xid8, 7::bigint, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid) \
           ORDER BY e.written_xact ASC, e.graph_version ASC, e.id ASC LIMIT 5",
     )
     .fetch_all(&mut *tx)

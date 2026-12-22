@@ -16,6 +16,12 @@
 -- 448's header: a binary built with 448 answers an `after` request with an
 -- error without the column. Its other event reads and writes do not name it.
 --
+-- THE OLDER BINARY AND A DATABASE THAT IS AHEAD: while 448's
+-- `_sqlx_migrations` row is there, a binary built without 448 that migrates on
+-- boot (EPIGRAPH_MIGRATE_ON_BOOT) refuses to start unless
+-- EPIGRAPH_MIGRATE_ALLOW_DB_AHEAD=1 is set. Set it for the rollback and unset
+-- it afterwards, or delete the row (below) with this undo.
+--
 -- WHAT IT LEAVES:
 --   * 448's `_sqlx_migrations` row; delete it as well if 448 is to be
 --     re-applied by `epigraph-migrate`:

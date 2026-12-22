@@ -1715,21 +1715,30 @@ To reconcile, page with the `after` cursor: start with `after=start` (the
 whole log) or `after=now` (only what comes next), then pass each response's
 `next_cursor`, an opaque string, back as `after`. Each event the caller may
 read is served exactly once, even while others write, and the cursor can be
-stored across a restart. A page shorter than `limit` has caught up. Both
-surfaces also take `group_id` (one of the caller's own groups) to narrow to
+stored across a consumer's restart (not across a database restore, below).
+Both surfaces also take `group_id` (one of the caller's own groups) to narrow to
 events naming that group's readable claims.
 
+* **`caught_up` says when to wait, not the page's length.** One page examines at
+  most 2,000 events (`EventRepository::LOG_SCAN_BUDGET`), so with a filter that
+  matches little a page can be short or empty long before the end. While
+  `caught_up` is `false`, page again at once from `next_cursor`. When it is
+  `true`, everything released so far has been read; newer events may still be
+  waiting behind an open write transaction (next point).
 * **A long write transaction delays the feed.** An event is served only once
   every older write transaction in the database CLUSTER (any database) has
   ended. If the feed stands still while events are written, look for the
   oldest one: `SELECT pid, datname, state, xact_start, backend_xid FROM
   pg_stat_activity WHERE backend_xid IS NOT NULL ORDER BY age(backend_xid)
   DESC LIMIT 5`, and `SELECT * FROM pg_prepared_xacts`.
-* **A cursor belongs to one database cluster.** After a `pg_dump` is restored
-  into a different cluster, follow the header of
-  `migrations/448_events_written_xact.sql`, and restart consumers from
-  `after=start`, skipping event ids they have already processed. A cursor
-  that is ahead of the log is refused rather than answered with empty pages.
+* **A restore that loses commits voids every cursor.** After point-in-time
+  recovery, an older backup, or failover to a standby that was behind, restart
+  every consumer from `after=start` and drop repeats by event id. Do this even
+  if no consumer reports an error: a cursor ahead of the log is refused only
+  until the transaction counter catches up with it, and from then on it skips
+  events silently. After a `pg_dump` is restored into a different cluster, also
+  repair the rows as the header of `migrations/448_events_written_xact.sql`
+  says.
 
 The older `(since, after_id)` cursor is not commit-ordered: an event that
 commits after a later-started one can land behind a cursor that has already
