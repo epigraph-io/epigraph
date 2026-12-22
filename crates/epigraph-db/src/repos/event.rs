@@ -327,7 +327,8 @@ impl EventRepository {
     /// deleted node's cascade; the product's own `delete_edge` RETIRES the row,
     /// so its `edge.deleted` stays readable to the edge's readers). And a
     /// caller-published `edge.*` event with no usable `edge_id`. The type is
-    /// compared trimmed and lower-cased, so no spelling of it escapes.
+    /// compared through 250's `epigraph_event_type_norm` (Unicode whitespace
+    /// trimmed, lower-cased), as [`Self::is_reserved_type`] reads one.
     ///
     /// An array argument, so one definer call classifies every id of an event.
     /// Migrate to 450 before a binary carrying this serves traffic: without the
@@ -515,7 +516,7 @@ impl EventRepository {
 [0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', 'g') AS me)) ed \
                      WHERE (true /* {EDGE_VISIBILITY:ed} */) IS NOT TRUE \
                    ) \
-               AND ($7::bool OR lower(btrim(e.event_type)) NOT LIKE 'edge.%' OR EXISTS ( \
+               AND ($7::bool OR public.epigraph_event_type_norm(e.event_type) NOT LIKE 'edge.%' OR EXISTS ( \
                      SELECT 1 \
                      FROM public.epigraph_edge_tenancy_by_ids(ARRAY( \
                             SELECT mi[1]::uuid \

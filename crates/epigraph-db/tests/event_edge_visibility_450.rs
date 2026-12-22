@@ -197,6 +197,10 @@ async fn an_edge_event_whose_edge_is_gone_is_hidden(pool: PgPool) {
     let mut events = edge_events(&pool, edge, member, stranger).await;
     for (spelling, payload) in [
         (" Edge.Deleted", json!({ "edge_id": edge })),
+        // Every whitespace `epigraph_event_type_norm` trims, not the space alone.
+        ("\tedge.deleted", json!({ "edge_id": edge })),
+        ("\nedge.deleted", json!({ "edge_id": edge })),
+        ("\u{a0}edge.deleted\r\n", json!({ "edge_id": edge })),
         (
             "EDGE.ADDED",
             json!({ "edge_id": edge, "source_id": member }),
