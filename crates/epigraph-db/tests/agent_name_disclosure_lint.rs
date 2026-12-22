@@ -132,6 +132,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          agent id and the document's spelling only",
     ),
     (
+        "epigraph-cli/src/operator/author_orcid_report.rs",
+        "run",
+        "operator report on the maintenance DSN (spec 7.J): a privileged operator act; it prints \
+         how many agents state an ORCID, never the ORCID or a name",
+    ),
+    (
         "epigraph-db/src/repos/agent.rs",
         "ensure_for_client",
         "the PROVISIONING writer (spec 9): reads the locked client row and the agent it adopts; \
