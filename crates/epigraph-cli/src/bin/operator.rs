@@ -1265,15 +1265,17 @@ enum Command {
     },
     /// Classify the belief-propagation factors that do not match the edge
     /// they name (A null source edge, A2 unparseable, B dangling, C1 pair, C2
-    /// type, C3 potential mismatch, D retracted edge, E a missing or retired
-    /// claim; the decomposition rows are never touched), and, with `--apply`,
-    /// delete the selected classes (C1-C3: delete, then mint the edge's factor
-    /// afresh with the edge trigger's mapping). A dry run writes the review
+    /// type, C3 potential mismatch, D retracted edge, D2 retracted edge whose
+    /// pair has an in-force edge of the same factor type, E a missing or
+    /// retired claim; the decomposition rows are never touched), and, with
+    /// `--apply`, delete the selected classes (C1-C3: delete, then mint the
+    /// edge's factor afresh with the edge trigger's mapping; D2: keep, re-keyed
+    /// to the in-force edge). A dry run writes the review
     /// manifest; an apply deletes exactly what that reviewed dry run listed,
     /// or nothing. Reversed exactly by `factor-audit-reverse`.
     FactorAudit {
         /// The classes to select (repeatable, or comma-separated): A, A2, B,
-        /// C1, C2, C3, D, E, or their full names.
+        /// C1, C2, C3, D, D2, E, or their full names.
         #[arg(long = "class", required = true)]
         classes: Vec<String>,
         /// The person's agent id the act is attributed to (the audit row).

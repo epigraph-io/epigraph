@@ -30,11 +30,12 @@
 //! | `C1_pair_mismatch` | is not exactly its edge's sorted claim pair (or the edge is not claim-to-claim) |
 //! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none), or names a `decomposes_to` edge (which mints no factor since migration 262) and is one BP reads |
 //! | `C3_potential_mismatch` | has a potential other than today's mapping (with the cross-source matcher's score override) |
+//! | `D2_edge_retracted_pair_live` | would be C3 or D, names an edge no longer in force, and another in-force edge maps to the same type on the same pair |
 //! | `D_edge_retracted` | names an edge that is no longer in force |
 //! | `OK` | matches its edge |
 //!
 //! The A-D order and their tests restate the read-only measurement the
-//! operator ran before ruling, with two differences, and every row records
+//! operator ran before ruling, with three differences, and every row records
 //! the class that measurement gave it (`kit_class`) so the counts reconcile:
 //!
 //! * X. The measurement put in X every factor whose key OR whose edge's
@@ -52,6 +53,12 @@
 //!   non-current endpoint), so the A-D counts are the measurement's minus the
 //!   rows E takes; the dry run prints, for each E row, the class the
 //!   measurement gave it (`E-FROM`).
+//! * D2 is split out of the measurement's D (and out of C3, whose
+//!   regeneration mints nothing from a retracted edge). A slot holds one
+//!   factor, keyed on the edge written first, so such a factor is the
+//!   in-force edge's only coupling and deleting it would decouple that edge
+//!   (backlog fc6578c3). `--class D` therefore never selects it
+//!   (`MEASURED-AS D2_... D_edge_retracted <n>`).
 //!
 //! The
 //! expected `(type, pair, potential)` is the edge INSERT trigger's mapping, as
@@ -60,7 +67,7 @@
 //! regenerates must (checked before commit).
 //!
 //! `--class` takes the full names or their letters (`A`, `A2`, `B`, `C1`,
-//! `C2`, `C3`, `D`, `E`); `X` and `OK` are never selectable.
+//! `C2`, `C3`, `D`, `D2`, `E`); `X` and `OK` are never selectable.
 //!
 //! # What an apply does, by class
 //!
@@ -72,6 +79,12 @@
 //!   `(type, pair, frame)` another factor holds, whose relationship maps to no
 //!   factor any more, or with a non-current endpoint, mints nothing; the run
 //!   reports it (`REGENERATED-NONE`).
+//! * D2: keep the row and re-key it, in place, to the slot's in-force edge
+//!   ([`factor_rekey`]: which edge, and what is re-stated, the potential
+//!   included). Its id, frame and `bp_messages` stay. The dry run counts the
+//!   re-keys by relationship (`REKEY <old> -> <new>`), with how many change
+//!   the potential; the manifest carries the target edge and the whole new
+//!   row, and an apply that would write any other refuses.
 //!
 //! `bp_messages` of a deleted factor go with it (`ON DELETE CASCADE`); the
 //! manifest counts them. Deleting a factor that holds a `(type, pair)` slot
@@ -111,13 +124,15 @@
 //!
 //! Exact or nothing, in one transaction under the same lock: every minted row
 //! must still be exactly as recorded (whole row), and is deleted; every
-//! deleted row is inserted back whole (`jsonb_populate_record`), and must not
+//! deleted row is inserted back whole (`jsonb_populate_record`; a re-keyed
+//! row is recorded as both, so it gets its old key back), and must not
 //! collide with an id or a `(type, pair, frame)` slot held since; the restored
 //! rows are then compared whole with the manifest. Anything else refuses the
 //! whole manifest, and nothing is written. `bp_messages` are not restored (BP
 //! re-derives them). One `security_events` row
 //! (`operator.factors_audit_reversed`); a dry run writes and rolls back.
 
+use super::factor_rekey::{self, Rekey};
 use anyhow::{anyhow, bail, Context};
 use epigraph_db::repos::factor::bp_readable_factor_sql;
 use serde_json::{json, Value};
@@ -150,10 +165,11 @@ pub enum Class {
     C2,
     C3,
     D,
+    D2,
 }
 
 impl Class {
-    pub const ALL: [Class; 8] = [
+    pub const ALL: [Class; 9] = [
         Class::E,
         Class::A,
         Class::A2,
@@ -162,6 +178,7 @@ impl Class {
         Class::C2,
         Class::C3,
         Class::D,
+        Class::D2,
     ];
 
     #[must_use]
@@ -175,6 +192,7 @@ impl Class {
             Self::C2 => "C2_type_mismatch",
             Self::C3 => "C3_potential_mismatch",
             Self::D => "D_edge_retracted",
+            Self::D2 => "D2_edge_retracted_pair_live",
         }
     }
 
@@ -188,6 +206,7 @@ impl Class {
             Self::C2 => "C2",
             Self::C3 => "C3",
             Self::D => "D",
+            Self::D2 => "D2",
         }
     }
 
@@ -202,16 +221,32 @@ impl Class {
             .find(|c| c.name() == s || c.letter().eq_ignore_ascii_case(s))
             .ok_or_else(|| {
                 anyhow!(
-                    "--class {s:?} is not a class this verb repairs (A, A2, B, C1, C2, C3, D, E, \
+                    "--class {s:?} is not a class this verb repairs (A, A2, B, C1, C2, C3, D, D2, E, \
                      or their full names; X_decomposes_to is decomposes_to_factor_sweep's)"
                 )
             })
     }
 
-    /// C1-C3 are deleted and regenerated from their edge; the rest deleted.
+    /// C1-C3 are deleted and regenerated from their edge.
     #[must_use]
     pub fn regenerates(self) -> bool {
         matches!(self, Self::C1 | Self::C2 | Self::C3)
+    }
+
+    /// D2 is kept, re-keyed to the in-force edge of its slot.
+    #[must_use]
+    pub fn rekeys(self) -> bool {
+        matches!(self, Self::D2)
+    }
+
+    fn action(self) -> &'static str {
+        if self.regenerates() {
+            "regenerate"
+        } else if self.rekeys() {
+            "rekey"
+        } else {
+            "delete"
+        }
     }
 
     fn of_name(s: &str) -> Option<Self> {
@@ -266,30 +301,15 @@ fn classify_sql(restrict: bool) -> String {
                     CASE WHEN e.source_id < e.target_id THEN ARRAY[e.source_id, e.target_id]
                          ELSE ARRAY[e.target_id, e.source_id] END AS edge_pair,
                     m.ft AS map_ft,
-                    CASE WHEN m.ft = 'mutual_exclusion' THEN '{{}}'::jsonb
-                         WHEN m.ft = 'directional_support' THEN jsonb_build_object(
-                              'forward_strength', m.fwd, 'reverse_strength', m.rev,
-                              'source_var', e.source_id::text)
-                         WHEN m.ft IS NOT NULL THEN jsonb_build_object('strength', m.fwd)
-                    END AS map_pot
+                    {potential} AS map_pot,
+                    CASE WHEN NOT {in_force} AND m.ft = f.factor_type
+                              AND cardinality(f.variable_ids) = 2
+                         THEN {target} END AS live_edge
                FROM f
                LEFT JOIN edges e ON e.id = f.seid
-               LEFT JOIN LATERAL (
-                 SELECT ft.factor_type AS ft,
-                        COALESCE(ms.score, ft.forward_strength) AS fwd,
-                        COALESCE(ms.score, ft.reverse_strength) AS rev
-                   FROM edge_to_factor_type(e.relationship) ft
-                  CROSS JOIN LATERAL (
-                    SELECT CASE WHEN ft.factor_type = 'evidential_support'
-                                 AND e.properties->>'source' = 'cross_source_matcher'
-                                 AND e.properties->>'score'
-                                     ~ '^\s*[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]{{1,3}})?\s*$'
-                                THEN GREATEST(0.0, LEAST(1.0,
-                                       (e.properties->>'score')::numeric))::double precision
-                           END AS score) ms
-               ) m ON e.id IS NOT NULL
+               LEFT JOIN LATERAL {mapping} m ON e.id IS NOT NULL
          ), k AS (
-             SELECT j.id, j.seid, j.description, j.frame_id, j.hidden,
+             SELECT j.id, j.seid, j.description, j.frame_id, j.hidden, j.live_edge,
                     CASE WHEN NOT j.has_key THEN 'A_null_source_edge'
                          WHEN j.seid IS NULL THEN 'A2_unparseable_source_edge'
                          WHEN j.edge_id IS NULL THEN 'B_dangling_edge'
@@ -312,6 +332,8 @@ fn classify_sql(restrict: bool) -> String {
                     CASE WHEN k.kit_x THEN 'X_decomposes_to' ELSE k.base_cls END AS kit_cls,
                     CASE WHEN k.hidden THEN 'X_decomposes_to'
                          WHEN k.gone THEN 'E_retired_or_missing_claim'
+                         WHEN k.base_cls IN ('C3_potential_mismatch', 'D_edge_retracted')
+                          AND k.live_edge IS NOT NULL THEN 'D2_edge_retracted_pair_live'
                          ELSE k.base_cls END AS cls
                FROM k
          )
@@ -319,7 +341,8 @@ fn classify_sql(restrict: bool) -> String {
                 CASE WHEN description LIKE 'Auto-generated from %' THEN 'trigger'
                      WHEN description LIKE 'Backfilled from %' THEN 'migration_011'
                      WHEN description IS NULL THEN 'none' ELSE 'other' END AS writer_shape,
-                frame_id IS NOT NULL AS framed
+                frame_id IS NOT NULL AS framed,
+                CASE WHEN cls = 'D2_edge_retracted_pair_live' THEN live_edge END AS rekey_to
            FROM c
           WHERE cls NOT IN ('OK', 'X_decomposes_to')
              OR (cls = 'X_decomposes_to' AND kit_cls <> 'X_decomposes_to')
@@ -327,6 +350,9 @@ fn classify_sql(restrict: bool) -> String {
         filter = if restrict { "WHERE f.id = ANY($1)" } else { "" },
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE,
         readable = bp_readable_factor_sql(),
+        potential = factor_rekey::EDGE_POTENTIAL_SQL,
+        mapping = factor_rekey::EDGE_MAPPING_SQL,
+        target = factor_rekey::target_edge_sql(),
     )
 }
 
@@ -350,6 +376,8 @@ pub struct Classified {
     /// The factor has a `frame_id` (a framed factor, e.g. a hypothesis
     /// assessment's, written without a source edge by design).
     pub framed: bool,
+    /// D2 only: the in-force edge of the row's slot it is re-keyed to.
+    pub rekey_to: Option<Uuid>,
 }
 
 async fn classify(
@@ -357,7 +385,18 @@ async fn classify(
     ids: Option<&[Uuid]>,
 ) -> anyhow::Result<Vec<Classified>> {
     let sql = classify_sql(ids.is_some());
-    let mut q = sqlx::query_as::<_, (Uuid, String, String, Option<Uuid>, String, bool)>(&sql);
+    let mut q = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            String,
+            String,
+            Option<Uuid>,
+            String,
+            bool,
+            Option<Uuid>,
+        ),
+    >(&sql);
     if let Some(ids) = ids {
         q = q.bind(ids.to_vec());
     }
@@ -366,13 +405,14 @@ async fn classify(
         .context("classifying factors")?
         .into_iter()
         .map(
-            |(id, class, kit_class, source_edge_id, writer_shape, framed)| Classified {
+            |(id, class, kit_class, source_edge_id, writer_shape, framed, rekey_to)| Classified {
                 id,
                 class,
                 kit_class,
                 source_edge_id,
                 writer_shape,
                 framed,
+                rekey_to,
             },
         )
         .collect())
@@ -411,6 +451,8 @@ struct Selected {
     freed_slot_edges: i64,
     /// `to_jsonb(f)::text`.
     row: String,
+    /// D2 only: the re-key, with the whole row it leaves.
+    rekey: Option<Rekey>,
 }
 
 /// The whole rows of `ids`, their `bp_messages`, and the in-force
@@ -420,17 +462,29 @@ struct Selected {
 /// delete frees. That holds for a regenerated row too: a C1 row's forged pair
 /// and a C2 row's forged type are slots its regeneration does not refill (it
 /// mints its edge's own slot), while a C3 row's slot is its own edge's, which
-/// is regenerated and so not counted.
+/// is regenerated and so not counted. A re-keyed (D2) row frees nothing, and
+/// the edge it is re-keyed to is not counted for any other row.
 async fn fetch_selected(
     conn: &mut PgConnection,
     sel: &[Classified],
 ) -> anyhow::Result<Vec<Selected>> {
     let ids: Vec<Uuid> = sel.iter().map(|c| c.id).collect();
-    let regenerated: Vec<Uuid> = sel
+    let coupled_after: Vec<Uuid> = sel
         .iter()
         .filter(|c| Class::of_name(&c.class).is_some_and(Class::regenerates))
         .filter_map(|c| c.source_edge_id)
+        .chain(sel.iter().filter_map(|c| c.rekey_to))
         .collect();
+    let removed: Vec<Uuid> = sel
+        .iter()
+        .filter(|c| c.rekey_to.is_none())
+        .map(|c| c.id)
+        .collect();
+    let targets: Vec<(Uuid, Uuid)> = sel
+        .iter()
+        .filter_map(|c| c.rekey_to.map(|e| (c.id, e)))
+        .collect();
+    let mut rekeys = factor_rekey::plan(&mut *conn, &targets).await?;
     let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
         "-- VISIBILITY-EXEMPT: maintenance read; the factor audit runs on the privileged connection.
          SELECT f.id, to_jsonb(f)::text,
@@ -445,7 +499,7 @@ async fn fetch_selected(
         "-- VISIBILITY-EXEMPT: maintenance read; the factor audit runs on the privileged connection.
          WITH sel AS (
              SELECT id, factor_type, variable_ids FROM factors
-              WHERE id = ANY($1) AND cardinality(variable_ids) = 2
+              WHERE id = ANY($3) AND cardinality(variable_ids) = 2
          ), keyed AS MATERIALIZED (
              SELECT DISTINCT properties->>'source_edge_id' AS k FROM factors
               WHERE properties ? 'source_edge_id' AND NOT (id = ANY($1))
@@ -466,7 +520,8 @@ async fn fetch_selected(
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE,
     ))
     .bind(&ids)
-    .bind(&regenerated)
+    .bind(&coupled_after)
+    .bind(&removed)
     .fetch_all(&mut *conn)
     .await
     .context("counting the edges a delete leaves factorless")?;
@@ -484,6 +539,7 @@ async fn fetch_selected(
                 bp_messages,
                 freed_slot_edges: freed.get(&c.id).copied().unwrap_or(0),
                 row,
+                rekey: rekeys.remove(&c.id),
             })
         })
         .collect()
@@ -648,6 +704,8 @@ pub struct Report {
     pub by_class: BTreeMap<String, usize>,
     pub deleted: usize,
     pub minted: usize,
+    /// D2 rows re-keyed to the in-force edge of their slot.
+    pub rekeyed: usize,
     /// Regenerated edges that minted nothing.
     pub regenerated_none: Vec<Uuid>,
     pub bp_messages: i64,
@@ -656,20 +714,36 @@ pub struct Report {
 }
 
 fn deleted_line(s: &Selected) -> Value {
-    let regen = Class::of_name(&s.c.class).is_some_and(Class::regenerates);
-    json!({
+    let mut v = json!({
         "record": "deleted",
         "id": s.c.id,
         "class": s.c.class,
         "kit_class": s.c.kit_class,
-        "action": if regen { "regenerate" } else { "delete" },
+        "action": Class::of_name(&s.c.class).map(Class::action),
         "source_edge_id": s.c.source_edge_id,
         "writer_shape": s.c.writer_shape,
         "framed": s.c.framed,
         "bp_messages": s.bp_messages,
         "freed_slot_edges": s.freed_slot_edges,
         "row": s.row,
-    })
+    });
+    if let Some(k) = &s.rekey {
+        v["rekey_to"] = json!(k.to_edge);
+        v["rekeyed_row"] = json!(k.after);
+    }
+    v
+}
+
+/// The `relationship` a factor's row text is keyed with, and its potential.
+fn key_and_potential(row: &str) -> anyhow::Result<(String, Value)> {
+    let v: Value = serde_json::from_str(row)?;
+    Ok((
+        v["properties"]["relationship"]
+            .as_str()
+            .unwrap_or("(none)")
+            .to_string(),
+        v["potential"].clone(),
+    ))
 }
 
 fn print_selection(
@@ -684,6 +758,8 @@ fn print_selection(
     let mut measured_as: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut framed: BTreeMap<String, usize> = BTreeMap::new();
     let mut samples: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
+    // (old relationship, new) -> (rows, of which the potential changes).
+    let mut rekeys: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
     for s in sel {
         *report.by_class.entry(s.c.class.clone()).or_default() += 1;
         *shapes
@@ -703,14 +779,22 @@ fn print_selection(
         if v.len() < sample {
             v.push(s.c.id);
         }
-        report.bp_messages += s.bp_messages;
+        if let Some(k) = &s.rekey {
+            let (old_rel, old_pot) = key_and_potential(&k.before)?;
+            let (new_rel, new_pot) = key_and_potential(&k.after)?;
+            let n = rekeys.entry((old_rel, new_rel)).or_default();
+            n.0 += 1;
+            n.1 += usize::from(old_pot != new_pot);
+        } else {
+            report.bp_messages += s.bp_messages;
+        }
         report.freed_slot_edges += s.freed_slot_edges;
     }
     for (class, n) in &report.by_class {
-        let action = if Class::of_name(class).is_some_and(Class::regenerates) {
-            "delete and regenerate"
-        } else {
-            "delete"
+        let action = match Class::of_name(class) {
+            Some(c) if c.regenerates() => "delete and regenerate",
+            Some(c) if c.rekeys() => "re-key to the pair's in-force edge",
+            _ => "delete",
         };
         writeln!(out, "CLASS\t{class}\t{n}\t{action}")?;
     }
@@ -732,10 +816,21 @@ fn print_selection(
         )?;
     }
     for ((class, kit), n) in &measured_as {
+        let why = if class == Class::D2.name() {
+            "keyed on a retracted edge, with an in-force edge on the same slot"
+        } else {
+            "keyed to a decomposes_to edge, but BP reads them"
+        };
         writeln!(
             out,
             "MEASURED-AS\t{class}\t{kit}\t{n}\t(rows of this class the measurement counted in \
-             {kit}: keyed to a decomposes_to edge, but BP reads them)"
+             {kit}: {why})"
+        )?;
+    }
+    for ((old, new), (n, changed)) in &rekeys {
+        writeln!(
+            out,
+            "REKEY\t{old} -> {new}\t{n}\t{changed} with another potential (the new edge's own)"
         )?;
     }
     for (kit, n) in x_from {
@@ -766,6 +861,15 @@ fn print_selection(
     Ok(())
 }
 
+/// One row of the reviewed dry run.
+struct ReviewedRow {
+    class: String,
+    /// The whole row, `to_jsonb` text.
+    row: String,
+    /// D2: the whole row the re-key leaves.
+    rekeyed_row: Option<String>,
+}
+
 /// Classify, and on `--apply` repair: see the module doc.
 ///
 /// # Errors
@@ -778,8 +882,8 @@ pub async fn run(
 ) -> anyhow::Result<Report> {
     let mut report = Report::default();
     let names: Vec<&str> = opts.classes.iter().map(|c| c.name()).collect();
-    // id -> (class, the whole row `to_jsonb` text) as the dry run recorded it.
-    let reviewed: Option<BTreeMap<Uuid, (String, String)>> = match &opts.reviewed {
+    // id -> what the dry run recorded of it.
+    let reviewed: Option<BTreeMap<Uuid, ReviewedRow>> = match &opts.reviewed {
         None => None,
         Some(p) => {
             let m = read_manifest(p)?;
@@ -790,10 +894,14 @@ pub async fn run(
             for l in &m.deleted {
                 ids.insert(
                     uuid_of(l, "id")?,
-                    (
-                        str_of(l, "class")?.to_string(),
-                        str_of(l, "row")?.to_string(),
-                    ),
+                    ReviewedRow {
+                        class: str_of(l, "class")?.to_string(),
+                        row: str_of(l, "row")?.to_string(),
+                        rekeyed_row: l
+                            .get("rekeyed_row")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    },
                 );
             }
             Some(ids)
@@ -837,7 +945,7 @@ pub async fn run(
     )?;
     if let Some(r) = &reviewed {
         let now: BTreeMap<Uuid, String> = live.iter().map(|c| (c.id, c.class.clone())).collect();
-        let was: BTreeMap<Uuid, String> = r.iter().map(|(k, v)| (*k, v.0.clone())).collect();
+        let was: BTreeMap<Uuid, String> = r.iter().map(|(k, v)| (*k, v.class.clone())).collect();
         if now != was {
             let added = now.keys().filter(|k| !was.contains_key(k)).count();
             let missing = was.keys().filter(|k| !now.contains_key(k)).count();
@@ -856,7 +964,7 @@ pub async fn run(
         // potential) and still classify the same. Under the FOR UPDATE lock,
         // every reviewed row must still be exactly the row the review shows.
         let (ids, rows): (Vec<Uuid>, Vec<String>) =
-            r.iter().map(|(k, v)| (*k, v.1.clone())).unzip();
+            r.iter().map(|(k, v)| (*k, v.row.clone())).unzip();
         let exact = exact_rows(&mut tx, &ids, &rows).await?;
         if exact != ids.len() as i64 {
             bail!(
@@ -868,7 +976,46 @@ pub async fn run(
             );
         }
     }
+    if opts.apply {
+        // A re-key's target edge must still be in force at the commit: a
+        // concurrent change to one fails this lock (REPEATABLE READ) or waits.
+        let targets: Vec<Uuid> = live
+            .iter()
+            .filter_map(|c| c.rekey_to)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let locked: Vec<Uuid> = sqlx::query_scalar(
+            "-- VISIBILITY-EXEMPT: maintenance read; the factor audit runs on the privileged connection.
+             SELECT id FROM edges WHERE id = ANY($1) ORDER BY id FOR SHARE",
+        )
+        .bind(&targets)
+        .fetch_all(&mut *tx)
+        .await
+        .context("locking the edges to re-key to")?;
+        if locked.len() != targets.len() {
+            bail!("an edge to re-key to is gone or cannot be locked; nothing was written");
+        }
+    }
     let sel = fetch_selected(&mut tx, &live).await?;
+    if let Some(r) = &reviewed {
+        // The row a re-key leaves is part of the review too: another in-force
+        // edge may be the slot's target since, or the same one may carry
+        // another score.
+        let mut moved = 0;
+        for s in &sel {
+            let was = r.get(&s.c.id).and_then(|v| v.rekeyed_row.as_deref());
+            let now = s.rekey.as_ref().map(|k| k.after.as_str());
+            let parse = |t: Option<&str>| t.map(serde_json::from_str::<Value>).transpose();
+            moved += usize::from(parse(was)? != parse(now)?);
+        }
+        if moved != 0 {
+            bail!(
+                "{moved} reviewed factor(s) would be re-keyed to another edge or potential than \
+                 the review shows; nothing was written: run a new dry run and review it"
+            );
+        }
+    }
     print_selection(out, &sel, &x_from, &mut report, opts.sample)?;
     let header = json!({
         "kind": MANIFEST_KIND,
@@ -897,7 +1044,7 @@ pub async fn run(
         "MANIFEST\t{}\t{}",
         opts.manifest_out.display(),
         if opts.apply {
-            "the rows to delete, written and fsynced before the first delete"
+            "the rows to delete or re-key, written and fsynced before the first write"
         } else {
             "(dry run: the review; pass it back as --reviewed with --apply)"
         }
@@ -908,7 +1055,11 @@ pub async fn run(
     }
 
     // ---- delete ----
-    let ids: Vec<Uuid> = sel.iter().map(|s| s.c.id).collect();
+    let ids: Vec<Uuid> = sel
+        .iter()
+        .filter(|s| s.rekey.is_none())
+        .map(|s| s.c.id)
+        .collect();
     let mut deleted: Vec<Uuid> = sqlx::query_scalar(
         "-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
          DELETE FROM factors WHERE id = ANY($1) RETURNING id",
@@ -928,6 +1079,22 @@ pub async fn run(
         );
     }
     report.deleted = deleted.len();
+
+    // ---- re-key ----
+    let rekeys: Vec<&Rekey> = sel.iter().filter_map(|s| s.rekey.as_ref()).collect();
+    let (from, to): (Vec<String>, Vec<String>) = rekeys
+        .iter()
+        .map(|k| (k.before.clone(), k.after.clone()))
+        .unzip();
+    let rekeyed = factor_rekey::swap(&mut tx, &from, &to).await?;
+    if rekeyed.len() != rekeys.len() {
+        bail!(
+            "{} of the {} factor(s) to re-key changed; rolled back, nothing was written",
+            rekeys.len() - rekeyed.len(),
+            rekeys.len()
+        );
+    }
+    report.rekeyed = rekeyed.len();
 
     // ---- regenerate, in the trigger's order ----
     let regen_edges: Vec<Uuid> = sel
@@ -987,21 +1154,28 @@ pub async fn run(
     if left != 0 {
         bail!("{left} selected factor(s) remain after the delete; rolled back");
     }
-    let minted_ids: Vec<Uuid> = minted.iter().map(|m| m.0).collect();
-    let not_ok: Vec<Classified> = classify(&mut tx, Some(&minted_ids))
+    let written: Vec<Uuid> = minted.iter().map(|m| m.0).chain(rekeyed).collect();
+    let not_ok: Vec<Classified> = classify(&mut tx, Some(&written))
         .await?
         .into_iter()
         .filter(|c| Class::of_name(&c.class).is_some())
         .collect();
     if let Some(c) = not_ok.first() {
         bail!(
-            "a regenerated factor {} classifies {}, not OK: the mint and this classifier disagree \
+            "a regenerated or re-keyed factor {} classifies {}, not OK: the mint and this classifier disagree \
              (a mapping changed in one of them); rolled back, nothing was written",
             c.id,
             c.class
         );
     }
 
+    // A re-keyed row is recorded as deleted (before) and minted (after) under
+    // one id, so the reversal puts the old row back the way it does any other.
+    for k in &rekeys {
+        mf.line(&json!({
+            "record": "minted", "id": k.factor, "source_edge_id": k.to_edge, "row": k.after,
+        }))?;
+    }
     for (id, edge, row) in &minted {
         mf.line(&json!({"record": "minted", "id": id, "source_edge_id": edge, "row": row}))?;
     }
@@ -1037,6 +1211,7 @@ pub async fn run(
             "by_class": report.by_class,
             "deleted": report.deleted,
             "minted": report.minted,
+            "rekeyed": report.rekeyed,
             "regenerated_none": report.regenerated_none.len(),
             "bp_messages_removed": report.bp_messages,
             "freed_slot_edges": report.freed_slot_edges,
@@ -1049,9 +1224,10 @@ pub async fn run(
     report.applied = true;
     writeln!(
         out,
-        "RESULT\n  deleted: {}\n  regenerated (minted): {}\n  regenerated edges that minted \
+        "RESULT\n  deleted: {}\n  re-keyed: {}\n  regenerated (minted): {}\n  regenerated edges that minted \
          nothing: {}\n  audit row: {EVENT_APPLY}",
         report.deleted,
+        report.rekeyed,
         report.minted,
         report.regenerated_none.len()
     )?;

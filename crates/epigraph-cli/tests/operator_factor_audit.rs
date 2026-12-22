@@ -29,7 +29,7 @@ use viewer_fixture as fixture;
 
 const BIN: &str = env!("CARGO_BIN_EXE_epigraph-operator");
 const DSN_ENV: &str = "EPIGRAPH_OPERATOR_MAINTENANCE_DSN";
-const ALL: &str = "A,A2,B,C1,C2,C3,D,E";
+const ALL: &str = "A,A2,B,C1,C2,C3,D,D2,E";
 
 struct Run {
     code: i32,
@@ -758,4 +758,208 @@ async fn factor_audit_reverse_refuses_when_a_minted_row_changed(pool: PgPool) {
     assert_eq!(events(&pool, "operator.factors_audit_reversed").await, 0);
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &fx.role).await;
+}
+
+/// The factor `id`: `(source_edge_id, potential, whole row)`.
+async fn factor_row(pool: &PgPool, id: Uuid) -> (String, serde_json::Value, serde_json::Value) {
+    sqlx::query_as(
+        "SELECT properties->>'source_edge_id', potential, to_jsonb(f) FROM factors f WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("factor {id}: {e}"))
+}
+
+async fn retract(pool: &PgPool, edge: Uuid) {
+    exec(
+        pool,
+        "UPDATE edges SET valid_to = now() - interval '1 hour' WHERE id = $1",
+        edge,
+    )
+    .await;
+}
+
+/// Backlog fc6578c3. A factor keyed on a retracted edge whose pair has
+/// another in-force edge of the same factor type is that edge's only
+/// coupling: class D does not select it and a class D apply leaves it, while
+/// D still takes a factor whose pair has only edges that couple nothing of
+/// its type (a contradiction, a decomposition). Class D2 re-keys it in place
+/// (id, frame, `bp_messages` kept) to the in-force edge with that edge's own
+/// potential, refuses when the target changed since the review, and reverses
+/// exactly.
+#[sqlx::test(migrations = "../../migrations")]
+#[allow(clippy::too_many_lines)]
+async fn factor_audit_rekeys_a_stranded_factor_and_class_d_never_deletes_it(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let mut k = Vec::new();
+    for i in 0..6 {
+        k.push(fixture::seed_public_claim(&pool, author, &format!("stranded claim {i}")).await);
+    }
+    // Two directional relationships on one pair: one slot, keyed on the first.
+    let old = edge(&pool, k[0], k[1], "supports", "{}").await;
+    let live = edge(&pool, k[1], k[0], "refines", "{}").await;
+    let (stranded, _) = factor_of(&pool, old).await;
+    // A framed factor, stranded the same way.
+    let old_framed = edge(&pool, k[2], k[3], "corroborates", "{}").await;
+    let live_framed = edge(
+        &pool,
+        k[3],
+        k[2],
+        "corroborates",
+        r#"{"source": "cross_source_matcher", "score": 0.42}"#,
+    )
+    .await;
+    let (framed, _) = factor_of(&pool, old_framed).await;
+    exec(
+        &pool,
+        "UPDATE factors SET frame_id = (SELECT id FROM frames ORDER BY id LIMIT 1) WHERE id = $1",
+        framed,
+    )
+    .await;
+    // Nothing in force on this pair couples as `directional_support`.
+    let lone = edge(&pool, k[4], k[5], "supports", "{}").await;
+    edge(&pool, k[4], k[5], "decomposes_to", "{}").await;
+    edge(&pool, k[5], k[4], "contradicts", "{}").await;
+    let (dead, _) = factor_of(&pool, lone).await;
+    let keyed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM factors WHERE properties->>'source_edge_id' = ANY($1)",
+    )
+    .bind(vec![live.to_string(), live_framed.to_string()])
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(keyed, 0, "PREMISE: the in-force edges have no factor");
+    for e in [old, old_framed, lone] {
+        retract(&pool, e).await;
+    }
+    let message: Uuid = sqlx::query_scalar(
+        "INSERT INTO bp_messages (direction, factor_id, variable_id, message) \
+         VALUES ('factor_to_var', $1, $2, '{\"belief\": 0.5}'::jsonb) RETURNING id",
+    )
+    .bind(stranded)
+    .bind(k[0])
+    .fetch_one(&pool)
+    .await
+    .expect("a BP message");
+    let before_d = (
+        factor_row(&pool, stranded).await,
+        factor_row(&pool, framed).await,
+    );
+
+    // ---- class D: only the dead one ----
+    let dir = scratch_dir();
+    let dry = dir.join("d.jsonl");
+    let r = audit(&dsn, operator, "D", &dry, None);
+    assert!(
+        r.code == 0
+            && r.stdout.contains("SELECTED-FACTORS\t1\n")
+            && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
+            && r.stdout
+                .contains(&format!("SAMPLE\tD_edge_retracted\t{dead}")),
+        "{}",
+        r.show()
+    );
+    let r = audit(&dsn, operator, "D", &dir.join("d-apply.jsonl"), Some(&dry));
+    assert!(
+        r.code == 0 && r.stdout.contains("deleted: 1"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(
+        (
+            factor_row(&pool, stranded).await,
+            factor_row(&pool, framed).await
+        ),
+        before_d,
+        "a class D apply leaves the stranded factors as they were"
+    );
+
+    // ---- class D2: the review, then a target that moved ----
+    let before = factors(&pool).await;
+    let dry = dir.join("d2.jsonl");
+    let r = audit(&dsn, operator, "D2", &dry, None);
+    assert!(
+        r.code == 0
+            && r.stdout
+                .contains("CLASS\tD2_edge_retracted_pair_live\t2\tre-key")
+            && r.stdout
+                .contains("MEASURED-AS\tD2_edge_retracted_pair_live\tD_edge_retracted\t2\t")
+            && r.stdout.contains("REKEY\tsupports -> refines\t1\t1 with")
+            && r.stdout
+                .contains("REKEY\tcorroborates -> corroborates\t1\t1 with")
+            && r.stdout.contains("FREED-SLOT-EDGES\t0\t"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "a dry run writes nothing");
+    assert_eq!(
+        manifest_line(&dry, stranded)["rekey_to"],
+        live.to_string(),
+        "the review names the target"
+    );
+    retract(&pool, live).await;
+    let next = edge(&pool, k[0], k[1], "refines", "{}").await;
+    let refused = dir.join("refused.jsonl");
+    let r = audit(&dsn, operator, "D2", &refused, Some(&dry));
+    assert!(
+        r.code == 1
+            && r.stderr
+                .contains("1 reviewed factor(s) would be re-keyed to another edge"),
+        "{}",
+        r.show()
+    );
+    assert!(!refused.exists(), "no apply manifest");
+    assert_eq!(factors(&pool).await, before, "nothing is written");
+
+    // ---- the re-key ----
+    let dry = dir.join("d2-again.jsonl");
+    assert_eq!(audit(&dsn, operator, "D2", &dry, None).code, 0);
+    let applied = dir.join("d2-apply.jsonl");
+    let r = audit(&dsn, operator, "D2", &applied, Some(&dry));
+    assert!(
+        r.code == 0 && r.stdout.contains("deleted: 0") && r.stdout.contains("re-keyed: 2"),
+        "{}",
+        r.show()
+    );
+    let (key, potential, row) = factor_row(&pool, stranded).await;
+    assert_eq!(key, next.to_string());
+    assert_eq!(
+        potential,
+        serde_json::json!({
+            "forward_strength": 0.6, "reverse_strength": 0.2, "source_var": k[0].to_string(),
+        }),
+        "the in-force edge's own potential"
+    );
+    assert_eq!(row["properties"]["edge_source_id"], k[0].to_string());
+    assert_eq!(row["properties"]["relationship"], "refines");
+    let (key, potential, row) = factor_row(&pool, framed).await;
+    assert_eq!(key, live_framed.to_string());
+    assert_eq!(potential, serde_json::json!({"strength": 0.42}));
+    assert_eq!(
+        row["frame_id"], before_d.1 .2["frame_id"],
+        "the frame stays"
+    );
+    assert!(
+        bp_message_exists(&pool, message).await,
+        "a re-key is in place: the factor's messages stay"
+    );
+    let again = audit(&dsn, operator, ALL, &dir.join("again.jsonl"), None);
+    assert!(
+        again.code == 0 && again.stdout.contains("SELECTED-FACTORS\t0\n"),
+        "{}",
+        again.show()
+    );
+
+    let rev = reverse(&dsn, operator, &applied, true);
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(
+        factors(&pool).await,
+        before,
+        "the reversal restores every factor byte-for-byte"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
 }
