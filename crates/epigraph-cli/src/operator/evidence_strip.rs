@@ -55,6 +55,12 @@
 //! (the CLI's) reads as the server's from then on. The manifest keeps the
 //! replaced signer and signature, and the census counts rows by signer.
 //!
+//! The new signature vouches for the body this verb wrote, not for the old
+//! one. So the census also counts, over the strippable rows and over the bare
+//! ones by signer, those whose old signature is missing or verifies under no
+//! key its signer ever had: their `signer_id` was never proof of the writer,
+//! and after the strip nothing but the manifest says so.
+//!
 //! # Run shape
 //!
 //! Maintenance DSN only. The dry run is READ-ONLY. `--apply` needs
@@ -705,10 +711,72 @@ pub struct Census {
     /// Left alone while holding text no licence is shown to permit: what this
     /// verb does not take and someone still has to settle.
     pub held: BTreeMap<&'static str, Tally>,
-    /// Every unlicensed BARE row by signer, and whether it was named.
-    pub bare: BTreeMap<String, (bool, Tally)>,
+    /// Of [`Self::to_strip`], rows whose old signature is not a proof of
+    /// their signer, by why.
+    pub unproven: BTreeMap<&'static str, Tally>,
+    /// Every unlicensed BARE row by signer.
+    pub bare: BTreeMap<String, Bare>,
     /// Figure rows holding an image or caption (never touched).
     pub figures: i64,
+}
+
+/// One signer's unlicensed BARE rows.
+#[derive(Debug, Default, Clone)]
+pub struct Bare {
+    /// Whether `--bare-signer` names it.
+    pub named: bool,
+    pub rows: Tally,
+    /// Of `rows`, those whose old signature does not prove the signer.
+    pub unproven: u64,
+}
+
+/// Every public key each of `agents` has or had, in any state.
+async fn read_keys(
+    conn: &mut PgConnection,
+    agents: &BTreeSet<Uuid>,
+) -> anyhow::Result<HashMap<Uuid, Vec<[u8; 32]>>> {
+    let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT a.id, a.public_key FROM public.agents a \
+          WHERE a.id = ANY($1) AND a.public_key IS NOT NULL \
+         UNION SELECT k.agent_id, k.public_key FROM public.agent_keys k \
+          WHERE k.agent_id = ANY($1)",
+    )
+    .bind(agents.iter().copied().collect::<Vec<_>>())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out: HashMap<Uuid, Vec<[u8; 32]>> = HashMap::new();
+    for (agent, key) in rows {
+        if let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) {
+            out.entry(agent).or_default().push(key);
+        }
+    }
+    Ok(out)
+}
+
+impl Strip {
+    /// Why the old signature does not prove the old signer, if it does not.
+    fn unproven(&self, keys: &HashMap<Uuid, Vec<[u8; 32]>>) -> Option<&'static str> {
+        let (Some(signer), Some(signature)) = (self.old_signer, &self.old_signature) else {
+            return Some("unsigned");
+        };
+        let proven = <[u8; 32]>::try_from(self.old_content_hash.as_slice())
+            .ok()
+            .zip(<[u8; 64]>::try_from(signature.as_slice()).ok())
+            .is_some_and(|(hash, signature)| {
+                keys.get(&signer).into_iter().flatten().any(|key| {
+                    matches!(
+                        SignatureVerifier::verify_entity(
+                            key,
+                            SignedEntity::Evidence,
+                            &hash,
+                            &signature
+                        ),
+                        Ok(Some(_))
+                    )
+                })
+            });
+        (!proven).then_some("signed, but under no key of its signer")
+    }
 }
 
 impl Census {
@@ -718,10 +786,11 @@ impl Census {
         self.held.values().map(|t| t.n).sum()
     }
 
-    fn add_bare(&mut self, named: bool, s: &Strip) {
+    fn add_bare(&mut self, named: bool, unproven: bool, s: &Strip) {
         let entry = self.bare.entry(s.signer()).or_default();
-        entry.0 = named;
-        entry.1.add(s.id);
+        entry.named = named;
+        entry.rows.add(s.id);
+        entry.unproven += u64::from(unproven);
     }
 }
 
@@ -759,18 +828,31 @@ pub async fn census(
         let rows = page(&mut tx, after, MAX_BATCH).await?;
         let Some(last) = rows.last() else { break };
         after = last.id;
-        for v in judge(&mut tx, &papers, bare_signers, rows).await? {
+        let verdicts = judge(&mut tx, &papers, bare_signers, rows).await?;
+        let signers: BTreeSet<Uuid> = verdicts
+            .iter()
+            .filter_map(|v| match v {
+                Verdict::Strip(s) | Verdict::Unnamed(s) => s.old_signer,
+                _ => None,
+            })
+            .collect();
+        let keys = read_keys(&mut tx, &signers).await?;
+        for v in verdicts {
             match v {
                 Verdict::Withheld => c.withheld += 1,
                 Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
                 Verdict::Held(label, id) => c.held.entry(label).or_default().add(id),
                 Verdict::Unnamed(s) => {
                     c.held.entry(HELD_UNNAMED).or_default().add(s.id);
-                    c.add_bare(false, &s);
+                    c.add_bare(false, s.unproven(&keys).is_some(), &s);
                 }
                 Verdict::Strip(s) => {
+                    let unproven = s.unproven(&keys);
                     if s.kind == "bare" {
-                        c.add_bare(true, &s);
+                        c.add_bare(true, unproven.is_some(), &s);
+                    }
+                    if let Some(why) = unproven {
+                        c.unproven.entry(why).or_default().add(s.id);
                     }
                     c.to_strip += 1;
                     c.ids.insert(s.id);
@@ -798,13 +880,21 @@ pub fn describe(c: &Census) -> Vec<String> {
         out.push(format!("    {signer}: {n}"));
     }
     out.push("  bare Page/Full document rows, by signer:".to_string());
-    for (signer, (named, t)) in &c.bare {
-        let named = if *named {
+    for (signer, b) in &c.bare {
+        let named = if b.named {
             "named"
         } else {
             "NOT NAMED, left alone"
         };
-        out.push(format!("    {signer} [{named}]: {}", t.show()));
+        out.push(format!(
+            "    {signer} [{named}]: {}; {} not provably its own",
+            b.rows.show(),
+            b.unproven
+        ));
+    }
+    out.push("  whose old signature does not prove the signer replaced:".to_string());
+    for (why, t) in &c.unproven {
+        out.push(format!("    {why}: {}", t.show()));
     }
     out.push(format!("  stored vectors cleared: {}", c.vectors));
     out.push(format!(

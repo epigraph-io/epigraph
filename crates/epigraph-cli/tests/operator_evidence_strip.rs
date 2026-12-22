@@ -782,8 +782,8 @@ async fn a_bare_body_is_stripped_only_from_a_signer_the_operator_names(pool: PgP
     let dry = run_op(&pool, &["strip-evidence-passages"]).await;
     for line in [
         "to_strip: 0\n".to_string(),
-        format!("{cli} [NOT NAMED, left alone]: 1 (e.g. {ours})\n"),
-        format!("{client} [NOT NAMED, left alone]: 1 (e.g. {note})\n"),
+        format!("{cli} [NOT NAMED, left alone]: 1 (e.g. {ours}); 0 not provably its own\n"),
+        format!("{client} [NOT NAMED, left alone]: 1 (e.g. {note}); 0 not provably its own\n"),
     ] {
         assert!(dry.stdout.contains(&line), "{line:?}: {}", dry.show());
     }
@@ -988,4 +988,36 @@ async fn a_row_that_becomes_strippable_mid_run_waits_for_the_next(pool: PgPool) 
     assert_eq!(whole(&pool, open).await, open_before, "beyond the count");
     let dry = run_op(&pool, &["strip-evidence-passages"]).await;
     assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+}
+
+/// The strip gives every row it writes a good server signature, so the census
+/// says beforehand which old ones never proved their signer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_census_counts_rows_whose_old_signature_proves_nothing(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 54).await;
+    let (_, other_key, _) = signer(&pool, &dir, 55).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-signed").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: signed").await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_1", &body).await;
+    let forged = old_row(&pool, claim, (cli, &other_key), CLOSED, "level_2", &body).await;
+    let forged_bare = old_row(&pool, claim, (cli, &other_key), CLOSED, "Page 2", PASSAGE).await;
+    let unsigned = old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_3", &body).await;
+    sqlx::query("UPDATE evidence SET signature = NULL, signer_id = NULL WHERE id = $1")
+        .bind(unsigned)
+        .execute(&pool)
+        .await
+        .expect("an unsigned row");
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    for line in [
+        "to_strip: 3\n".to_string(),
+        format!("under no key of its signer: 1 (e.g. {forged})\n"),
+        format!("unsigned: 1 (e.g. {unsigned})\n"),
+        format!("1 (e.g. {forged_bare}); 1 not provably its own\n"),
+    ] {
+        assert!(dry.stdout.contains(&line), "{line:?}: {}", dry.show());
+    }
 }
