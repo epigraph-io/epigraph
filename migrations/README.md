@@ -7479,6 +7479,22 @@ the commit that closes it. No block is open.
   a borrowed supersede is refused AUT02 but a borrowed retraction or dedup silently records the
   server agent; (4) deploy the binary built with 440, whose every retirement fails 42883 before
   step 2. **Applied to throwaway databases only, NOT to any deployed database.**
+- **445**: `seal_theme_record_maintenance_only` (backlog ab53f23d). A privatization seal records the
+  themes it took a member out of in one unattributed `security_events` row of type
+  `privatization.seal_themes_touched`, for the maintenance relabel. An instance admin's session read
+  it (129's admin arm, and 126's elevated arm once elevated), and the seal routes require an instance
+  admin, so the sealing actor read it; and any session could write one. Adds two RESTRICTIVE
+  policies on `security_events` and re-states none: `security_events_seal_themes_read` (SELECT of
+  this type needs `epigraph_bypass()`, the maintenance session; no definer arm, as no definer reads
+  it) and `security_events_seal_themes_privileged` (INSERT needs the maintenance session or a
+  maintenance-owned definer frame). The type is matched whole, ignoring case and surrounding blanks;
+  the rest of the `privatization.` prefix is not reserved. There is no `created_at = now()` conjunct:
+  the seal stamps the record with the time it was written. Pinned by
+  `epigraph-db/tests/seal_side_channels.rs` (the sealing admin, the forged inserts, the seal and the
+  read as the maintenance role, the undo) and `elevated_arms.rs` (an elevated custodian). Undo:
+  `docs/runbooks/445-undo.sql`. **Deploy order:** either order with the binary. Policy DDL under
+  `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Applied to throwaway
+  databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

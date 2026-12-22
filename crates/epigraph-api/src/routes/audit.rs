@@ -67,7 +67,9 @@ pub struct SecurityEventResponse {
 /// The read runs on a connection stamped with the caller's viewer
 /// (`AppState::read_as`), so the `security_events_read` row-security policy
 /// (latest definition: migration 169) narrows the result to what that policy
-/// admits for the caller. The handler adds no row predicate of its own. Note
+/// admits for the caller, and the restrictive `security_events_seal_themes_read`
+/// (migration 445) leaves out the theme record a privatization seal writes, for
+/// every application session. The handler adds no row predicate of its own. Note
 /// that `audit:read` is a member of `canonical_scopes::READ_SCOPES`, not of
 /// `ADMIN_ONLY_SCOPES`, so the scope gate alone does not make this an
 /// administrator's route.

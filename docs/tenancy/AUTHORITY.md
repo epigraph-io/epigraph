@@ -61,11 +61,11 @@ three through three invoker helpers that return whatever is set:
 Every tenancy policy starts with these two arms; for example `claims_tenancy` reads
 `epigraph_bypass() OR epigraph_definer_bypass() OR visibility = 'public' OR owner_group_id = ANY
 (epigraph_session_groups())`, and its WITH CHECK replaces the last two terms with
-`epigraph_writable_groups()`. The exceptions: the per-table elevation arms (section 6); 12 registry
-write policies that admit a maintenance SESSION only, not even a definer an application session
-calls (`role_assignments_maintenance_insert`, `role_assignments_maintenance_update`,
-`platform_roles_maintenance_insert`, `instance_admins_maintenance_insert`,
-`privatization_audit_append`, ...); the world-readable catalogues (`agents_identity`,
+`epigraph_writable_groups()`. The exceptions: the per-table elevation arms (section 6); 13 policies
+that admit a maintenance SESSION only, not even a definer an application session calls (registry
+writes: `role_assignments_maintenance_insert`, `role_assignments_maintenance_update`,
+`platform_roles_maintenance_insert`, `privatization_audit_append`, ...; one read, of one event
+type: `security_events_seal_themes_read`, 445); the world-readable catalogues (`agents_identity`,
 `platform_roles_read`); and the caller-only `submit_idempotency_records_read`,
 `submit_idempotency_records_insert`, `workflow_runs_read` and `workflow_runs_insert`.
 `epigraph_lockdown_privileged()` and `epigraph_session_is_privileged_writer()` widen the same idea
@@ -146,7 +146,7 @@ read by a custodian or auditor through `epigraph_platform_audit`.
 (set by the maintenance-only `epigraph_set_admin_scope_enforcement`): unarmed,
 `epigraph_is_instance_admin` of the stamped principal; armed, only
 `epigraph_is_elevated()` (129). `security_events_read` admits an admin to
-every row (anyone to its own non-cascade rows); `privatization_plans_read`,
+every row but a seal's touched-theme record (445); `privatization_plans_read`,
 `privatization_plan_items_read` and `privatization_audit_read` admit an admin
 only of the plan's target group (`epigraph_is_group_admin`), waived for an
 audit row with no entity.
