@@ -82,7 +82,7 @@ TYPE_TOP_VALUES = frozenset({
 # Bump when the prompt template's wording changes; the report carries this
 # plus a hash of the rendered template, the whitelist and the synonym map.
 PROMPT_VERSION = "pilot-v1"
-DEFAULT_MODEL = "claude-haiku-4-5-20251001"
+DEFAULT_MODEL = "claude-haiku-5-5"
 
 # Baselines the gates are measured against (PREDICATES.md and the
 # rdf-triple-matching experiment's CONCLUSION.md).
