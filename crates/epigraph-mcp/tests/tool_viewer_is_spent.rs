@@ -1565,9 +1565,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "claim_control",
         &["claims::require_owner_or_admin"],
     ),
-    // authority: `claims::require_owner_or_admin` at ADMIN, flat `deprecate_workflow`'s
-    // retirement gate on the deprecation's own transaction (`begin_author_stamped_tx`, stamped
-    // from the caller; ownership P1); `admins_group`, whether the caller is a live admin of a
+    // authority: flat `deprecate_workflow`'s retirement gate over the target and each cascaded
+    // descendant, on the deprecation's own transaction (`begin_author_stamped_tx`, stamped from
+    // the caller; ownership P1): `admins_group` (twice), whether the caller is a live admin of a
     // group (`GroupMembershipRepository::owner_group_control_conn` at `ControlVerb::Content` for
     // the caller's agent id and the stamp's writable groups, never the login's; one boolean);
     // `live_row_group_other_than`, the owner group of a live `workflows` row sharing the claim's
@@ -1578,19 +1578,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "workflows.rs",
         "flat_workflow_admin",
-        &[
-            "admins_group",
-            "claims::require_owner_or_admin",
-            "live_row_group_other_than",
-        ],
-    ),
-    // authority: `admins_group` (twice) and `live_row_group_other_than`, as in
-    // `flat_workflow_admin` above: whether the caller administers a cascade child's owner group,
-    // and the group of a live hierarchical row sharing the child's id, asked on the deprecation's
-    // stamped transaction. It answers a boolean; a child it refuses is skipped, never reported.
-    (
-        "workflows.rs",
-        "caller_admins_claim_group",
         &["admins_group", "admins_group", "live_row_group_other_than"],
     ),
     // opener: `claim_helper::begin_author_stamped_tx`; maintenance:
@@ -2312,7 +2299,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["WorkflowRepository::max_generation_by_canonical"],
     ),
     // write: `ClaimRepository::retire_for_workflow_deprecation`,
-    // `WorkflowRepository::admin_deprecate_row` (migration 237's audited admin definer),
     // `WorkflowRepository::lock_lineages_for_deprecation`,
     // `WorkflowRepository::retire_if_live`; opener:
     // `claim_helper::begin_caller_workflow_tx`; stamped: `WorkflowRepository::canonical_names_of`,
@@ -2326,7 +2312,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "deprecate_hierarchical_workflow",
         &[
             "ClaimRepository::retire_for_workflow_deprecation",
-            "WorkflowRepository::admin_deprecate_row",
             "WorkflowRepository::canonical_names_of",
             "WorkflowRepository::executed_structural_claims",
             "WorkflowRepository::lineage_descendants",
@@ -2343,14 +2328,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; stamped: `WorkflowRepository::exists`; authority:
     // `refuse_a_live_row_left_behind` (refuses unless the row now reads deprecated).
     // `deprecate_hierarchical_workflow` now takes the viewer (its own entry).
+    // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the clock the flat
+    // cascade judges a withdrawn lineage link on; it reads no table).
     (
         "workflows.rs",
         "deprecate_workflow",
         &[
             "ClaimRepository::deprecate_claim_if_current",
-            "ClaimRepository::deprecate_claim_if_current",
+            "EdgeRepository::db_now",
             "WorkflowRepository::exists",
-            "WorkflowRepository::retire_if_live",
             "WorkflowRepository::retire_if_live",
             "claim_helper::begin_author_stamped_tx",
             "refuse_a_live_row_left_behind",

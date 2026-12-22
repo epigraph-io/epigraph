@@ -3,8 +3,8 @@
 //! edges, checked against frozen vectors computed outside these crates
 //! (`fixtures/wfd1-vectors.json`, written by `fixtures/gen_wfd1_vectors.py`).
 //!
-//! The flags exist because the order of a plan is a MUTABLE edge property: any
-//! writer of the plan's group can rewrite an `executes` edge's `plan_index`
+//! The flags exist because the order of a plan is a MUTABLE edge property: a
+//! live admin of the plan's group can rewrite an `executes` edge's `plan_index`
 //! with `patch_edge`, or retract the edge. Nothing here repairs such a plan.
 //! A plan whose stored indices are not exactly `0..n-1` gets no digest echo,
 //! and a reordered one gets the digest of the order it now has. The integrity

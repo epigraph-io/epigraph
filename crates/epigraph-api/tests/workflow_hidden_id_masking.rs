@@ -869,14 +869,13 @@ async fn delete_admin_rows(pool: &PgPool) -> Vec<(Option<Uuid>, Value)> {
 /// `delete_step` over a hidden group workflow, REST and MCP.
 ///
 /// * A non-member, and a `claims:admin` token whose client record grants
-///   nothing (ADM02), are refused exactly as for an unknown name, naming
+///   nothing, are refused exactly as for an unknown name, naming
 ///   nothing hidden, with the step untouched.
-/// * A live `claims:admin` holder OUTSIDE the group is now refused the same
-///   way, with nothing written and no `workflows.admin_write` row: workflow
-///   writes run on the caller's own stamp, and no caller writes a group it
-///   does not write through any path, the audited admin arm included. (It was
-///   admitted through the shared system agent's stamp before.) The masking
-///   still changes no arm: an admin who writes the group is admitted by it.
+/// * A live `claims:admin` holder OUTSIDE the group is refused the same way,
+///   with nothing written and no `workflows.admin_write` row. It cannot read
+///   the workflow, so this pins the masking, not the absence of an admin arm
+///   (operator ruling 99bf36ee), which `workflow_deprecate_owner_group_admin`
+///   pins over workflows the admin can read.
 /// * The member (the submitter) is admitted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn delete_step_over_a_hidden_workflow_is_masked_and_admits_only_writers_of_its_group(

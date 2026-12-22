@@ -119,11 +119,19 @@
 //!   the write records a `workflows.admin_write` `security_events` row on its
 //!   own transaction, naming the admin, the token, the workflow, its submitter
 //!   and what was written (D2's semantics for a write that needs no definer).
+//! * THE ADMIN ARM ADMITS EDITS ONLY. A RETIREMENT (`delete_step`,
+//!   `deprecate_workflow`: `need` is [`Control::Admin`]) has no admin arm at
+//!   all: only a live admin of the owner group retires a workflow (operator
+//!   ruling 99bf36ee, 2026-12-21; backlog 352a42b8). A `claims:admin` token,
+//!   its grant live or not, is refused as any other caller is, in words that
+//!   offer no admin path. The break-glass is the operator's privileged
+//!   maintenance session, never a token's scope. Before the ruling the gate
+//!   admitted the scope and migration 435's definer then refused it.
 //! * A workflow with NO record (every workflow written before batch H-b)
 //!   follows the same rule: a live writer (admin, to retire) of its owner
-//!   group, or the audited admin arm. A legacy platform row is owned by a
-//!   memberless group, so only the admin arm reaches it, and its audit row
-//!   records `"submitter": null`. When the custodian role (#529) lands, its
+//!   group, or for an edit the audited admin arm. A legacy platform row is
+//!   owned by a memberless group, so only the admin arm edits it, its audit
+//!   row records `"submitter": null`, and no request retires it. When the custodian role (#529) lands, its
 //!   check replaces `claims:admin` in `admin_arm`.
 //! * A refusal names the WORKFLOW, its owner group and the control the tool
 //!   needs. It names them only to a caller that can READ the row (backlog
@@ -136,12 +144,9 @@
 //! edge in one it does not. On the existing `workflows` row itself, migration
 //! 237's `workflows_update_owner` admits an UPDATE (or a row lock) only from a
 //! writer of the row's owner group, public rows included, so the database
-//! backs the owner-group arm. The admin arm writes the row through 237's
-//! audited admin definer (`WorkflowRepository::admin_deprecate_row`), which
-//! re-checks the live grant and writes the audit row itself. An entry point
-//! must still never update an existing row on a path these arms did not admit
-//! (a
-//! re-ingest stores no goal embedding).
+//! backs the owner-group arm. An entry point must still never update an
+//! existing row on a path these arms did not admit (a re-ingest stores no goal
+//! embedding).
 
 use crate::caller_authority::CallerAuthority;
 use crate::errors::{internal_error_logged, internal_error_text, McpError};
@@ -193,13 +198,13 @@ fn needs_text(need: Control) -> &'static str {
 }
 
 /// Refuse the caller unless it holds `need` over workflow `workflow_id`'s
-/// owner group, or (over the authenticated transport) the audited admin arm;
-/// see the module doc for the rule.
+/// owner group, or, for an EDIT over the authenticated transport, the audited
+/// admin arm; see the module doc for the rule.
 ///
 /// `need` is the tool's: [`Control::Writer`] for an edit (`add_step`,
 /// `evolve_step`, a new generation, a rival link), [`Control::Admin`] for a
 /// retirement (`deprecate_workflow`, `delete_step` through
-/// [`DELETE_STEP_NEEDS`]). The recorded submitter is read for the grant (and
+/// [`DELETE_STEP_NEEDS`]), which no admin arm admits. The recorded submitter is read for the grant (and
 /// so for the provenance row) and admits nothing.
 ///
 /// `not_found` is the CALL SITE's answer for a workflow that does not exist
@@ -270,22 +275,26 @@ pub(crate) async fn require_workflow_authority(
     if let Some(arm) = owner_group_arm(conn, caller_agent, view.as_ref(), need, tool_name).await? {
         return Ok(grant(arm));
     }
-    // 2. The AUDITED admin arm.
-    let subject = format!("workflow {workflow_id}");
-    let needs = format!("{}, or a live claims:admin grant", needs_text(need));
-    if admin_arm(
-        conn,
-        auth,
-        caller_agent,
-        &subject,
-        &needs,
-        tool_name,
-        &refuse,
-    )
-    .await?
-    .is_some()
-    {
-        return Ok(grant(WorkflowArm::Admin));
+    // 2. The AUDITED admin arm: edits only. A retirement asks nothing of the
+    //    token's scope, so its refusal below is the one any caller gets
+    //    (ruling 99bf36ee).
+    if admin_arm_applies(need) {
+        let subject = format!("workflow {workflow_id}");
+        let needs = format!("{}, or a live claims:admin grant", needs_text(need));
+        if admin_arm(
+            conn,
+            auth,
+            caller_agent,
+            &subject,
+            &needs,
+            tool_name,
+            &refuse,
+        )
+        .await?
+        .is_some()
+        {
+            return Ok(grant(WorkflowArm::Admin));
+        }
     }
     let group = view.as_ref().map(|(_, g)| *g);
     Err(refuse(refusal_text(
@@ -298,9 +307,21 @@ pub(crate) async fn require_workflow_authority(
     )))
 }
 
+/// Whether the audited `claims:admin` arm can admit a tool that needs `need`:
+/// an edit's [`Control::Writer`] only. [`Control::Admin`] is what a retirement
+/// needs, and only a live admin of the owner group retires a workflow
+/// (operator ruling 99bf36ee).
+fn admin_arm_applies(need: Control) -> bool {
+    match need {
+        Control::Writer => true,
+        Control::Admin => false,
+    }
+}
+
 /// The refusal for a caller that reads the row and holds `need` over neither
-/// its owner group nor (over HTTP) the audited admin arm. A recorded
-/// submitter is not named: it grants nothing.
+/// its owner group nor (for an edit over HTTP) the audited admin arm. A
+/// recorded submitter is not named: it grants nothing. A retirement's text
+/// names the owner group's admin and nothing else (`admin_arm_applies`).
 fn refusal_text(
     workflow_id: uuid::Uuid,
     group: Option<uuid::Uuid>,
@@ -310,7 +331,9 @@ fn refusal_text(
     http: bool,
 ) -> String {
     let group = group.map_or_else(String::new, |g| format!(" (owner group {g})"));
-    let (holds, admin) = if http {
+    let (holds, admin) = if !admin_arm_applies(need) {
+        ("", "")
+    } else if http {
         (
             " and holds no claims:admin",
             ", or the audited claims:admin path",
@@ -587,8 +610,8 @@ async fn caller_view_of(
         })
 }
 
-/// The AUDITED admin arm, after the owner-group arm, on every row (a legacy
-/// platform row's only arm). The token's scope is
+/// The AUDITED admin arm of an EDIT, after the owner-group arm, on every row
+/// (a legacy platform row's only arm; `admin_arm_applies`). The token's scope is
 /// necessary, not sufficient: its client record must still grant
 /// `claims:admin` to this principal (migration 111's ADM02 predicate), and the
 /// write that follows records a `workflows.admin_write` audit row on the same
@@ -637,15 +660,13 @@ async fn admin_arm(
 
 /// The `details` of a `workflows.admin_write` audit row: the tool, the
 /// target, its recorded submitter, the token's delegator and the tool's own
-/// before / after facts. Shared by [`audit_admin_workflow_write`] and the
-/// admin deprecation of a row (`deprecate_workflow`), whose definer writes the
-/// row itself.
+/// before / after facts, as [`audit_admin_workflow_write`] writes them.
 ///
 /// The admin arm needs a token, so its row is always an authenticated
 /// call's; it states so, as every `workflows.caller_write` row states its
 /// transport (backlog 26a436c6), and it names the token's delegator, null for
 /// an undelegated token (backlog 7d95803e).
-pub(crate) fn admin_workflow_audit_record(
+fn admin_workflow_audit_record(
     tool_name: &'static str,
     workflow_id: uuid::Uuid,
     submitter: Option<uuid::Uuid>,

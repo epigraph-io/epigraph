@@ -2593,14 +2593,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "workflow.rs",
         "admin_deprecate_row",
         "WRITE through migration 237's SECURITY DEFINER `epigraph_admin_deprecate_workflow_row` \
-         (re-bodied by 364), for the workflow authority gate's admin arm only (the \
+         (re-bodied by 364). No request path calls it since operator ruling 99bf36ee (a \
+         retirement has no admin arm); the binding serves the definer's own tests (the \
          `admin_patch_claim_conn` shape). The function takes the admin from the session's \
          `epigraph.principal_id`, re-checks the token's live `claims:admin` grant in \
          `oauth_clients` through `client_id`, and writes `workflows.retired_at` (now, where it \
          is NULL; nothing else) plus its `workflows.admin_write` \
          `security_events` audit row on the caller's transaction; it returns a changed-row \
-         count. There is no read to filter, and the target is the one row \
-         `require_workflow_authority`'s admin arm admitted.",
+         count. There is no read to filter.",
     ),
     (
         "workflow.rs",
@@ -3624,7 +3624,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "retract_by_id",
         "WRITE. `UPDATE edges SET valid_to = now()` on one edge by primary key, on the caller's \
          stamped connection (the MCP `delete_edge` tool, the HTTP DELETE route), after \
-         `refuse_public_plan_executes`. Authority is edges_tenancy on that connection: its USING \
+         `refuse_plan_executes`. Authority is edges_tenancy on that connection: its USING \
          decides whether the row is reachable at all (an unreachable edge is `false`, i.e. not \
          found), and its WITH CHECK decides whether it may be kept.",
     ),
@@ -3632,16 +3632,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "edge.rs",
         "update_valid_to_and_properties",
         "WRITE. One `UPDATE edges` by primary key, on the caller's stamped connection (`patch_edge`, \
-         the HTTP PATCH route), after `refuse_public_plan_executes`. edges_tenancy on that \
+         the HTTP PATCH route), after `refuse_plan_executes`. edges_tenancy on that \
          connection authorises the row; an unreachable edge is `DbError::NotFound`.",
     ),
     (
         "edge.rs",
-        "refuse_public_plan_executes",
-        "WRITE GUARD (backlog 526f35fd). Reads one `edges` row by primary key, joined to its source \
-         `workflows` row, on the caller's own stamped connection, before the generic patch or \
-         retraction: refuses (WEX01) a public `executes` edge of a public plan. The read is bounded \
-         by the caller's own row security and answers a refusal, not data.",
+        "refuse_plan_executes",
+        "WRITE GUARD (backlog 526f35fd, 8aa55f85). Reads one `edges` row by primary key, joined to \
+         its source `workflows` row where the session stamp reads that row, on the caller's own \
+         stamped connection, before the generic patch or retraction: refuses (WEX01) a public \
+         `executes` edge of a public plan, and (WEX02) any other `executes` edge of a workflow to a \
+         caller that is no live admin of the workflow's owner group. An unreadable plan row \
+         answers not found. The read answers a refusal, not data.",
     ),
     (
         "edge.rs",

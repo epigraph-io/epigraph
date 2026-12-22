@@ -1935,7 +1935,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "workflows.rs",
         "delete_step",
         &[
-            "audit_api_admin_workflow_write",
             "epigraph_ingest_executor::delete_step",
             "record_api_caller_workflow_write",
         ],

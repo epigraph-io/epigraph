@@ -41,9 +41,10 @@
 //!   group (migration 413; operator ruling 2026-12-06, option 1), so the
 //!   caller must write that group too (refused by name otherwise, nothing
 //!   written); `owned_by_caller` is then true and a writer of that group may
-//!   patch or retract it, except a PUBLIC plan's `executes` edge, which the
-//!   generic edge tools refuse to everyone (`WEX01`; `delete_step` changes a
-//!   public plan's membership); the field is read from the row, so a re-run
+//!   patch or retract it, except an `executes` edge: the generic edge tools
+//!   refuse a PUBLIC plan's to everyone (`WEX01`; `delete_step` changes a
+//!   public plan's membership) and any other to all but a live admin of the
+//!   workflow's owner group (`WEX02`); the field is read from the row, so a re-run
 //!   that returns an edge written before 413 (still world-owned) reports
 //!   false,
 //! - `asserts` credits its source agent with the claim, so only that agent or

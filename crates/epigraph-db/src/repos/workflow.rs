@@ -1445,7 +1445,10 @@ impl WorkflowRepository {
     }
 
     /// Find all descendants of a workflow via `variant_of` or `supersedes` edges
-    /// (for cascade deprecation).
+    /// (for cascade deprecation). Only edges in force are walked
+    /// ([`super::edge::EDGE_IN_FORCE`], spelled out per term here): a withdrawn
+    /// link makes nothing a descendant, so it neither retires the claim behind
+    /// it nor lets that claim refuse the cascade.
     pub async fn find_descendants<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
@@ -1456,11 +1459,13 @@ impl WorkflowRepository {
             "WITH RECURSIVE descendants AS ( \
                  SELECT source_id AS id FROM edges \
                  WHERE target_id = $1 AND relationship IN ('variant_of', 'supersedes') \
+                   AND (valid_to IS NULL OR valid_to > now()) \
                    /* {EDGE_VISIBILITY:edges} */ \
                  UNION ALL \
                  SELECT e.source_id FROM edges e \
                  JOIN descendants d ON e.target_id = d.id \
                  WHERE e.relationship IN ('variant_of', 'supersedes') \
+                   AND (e.valid_to IS NULL OR e.valid_to > now()) \
                    /* {EDGE_VISIBILITY:e} */ \
              ) \
              SELECT id FROM descendants",
@@ -3379,10 +3384,13 @@ impl WorkflowRepository {
     /// caller's stamped transaction. Returns the rows CHANGED (0 for a row
     /// already retired).
     ///
-    /// For the workflow authority gate's admin arm only: since 237 the
-    /// `workflows` UPDATE policy admits only a writer of the row's owner
-    /// group, and the admin arm admits a caller that writes none. The definer
-    /// re-checks the session principal's live `claims:admin` grant through
+    /// NO REQUEST PATH CALLS THIS. It served the workflow gate's admin arm of
+    /// `deprecate_workflow`, which operator ruling 99bf36ee removed: only a live
+    /// admin of the owner group retires a workflow. The binding stays while the
+    /// definer is in the schema (dropping it needs a migration), for the tests
+    /// that pin the definer's own checks. Do not wire it to a new caller.
+    ///
+    /// The definer re-checks the session principal's live `claims:admin` grant through
     /// `client_id` (111's predicate) and writes the `workflows.admin_write`
     /// audit row itself, with `details` under its own facts, on the same
     /// transaction. It writes `retired_at` only, and never clears it.

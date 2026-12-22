@@ -1171,8 +1171,8 @@ async fn content_hash_ok_accepts_legacy_and_scoped_rows_and_rejects_tampered_one
     }
 }
 
-/// PM-7 over REST, as a plain member of the plan's group would do it: a G
-/// writer exchanges two `plan_index` values, then writes a STRING index on a
+/// PM-7 over REST, as an admin of the plan's group does it (a plain writer is
+/// refused `WEX02`, `workflow_plan_edge_admin.rs`): G's admin exchanges two `plan_index` values, then writes a STRING index on a
 /// third edge, then retracts a fourth. Each step is reported as what it is:
 ///
 /// 1. the exchange: the items follow the stored indices, no flag is raised,
@@ -1182,7 +1182,7 @@ async fn content_hash_ok_accepts_legacy_and_scoped_rows_and_rejects_tampered_one
 /// 3. the retraction (of the tail edge, after the string index is undone):
 ///    counted, not an item, no echo, though no gap is left.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_group_writer_reordering_or_retracting_edges_changes_what_the_read_reports(pool: PgPool) {
+async fn a_group_admin_reordering_or_retracting_edges_changes_what_the_read_reports(pool: PgPool) {
     let w = private_workflow(&pool).await;
     let v = vectors();
     let writer = token(w.writer, WRITE_SCOPES);

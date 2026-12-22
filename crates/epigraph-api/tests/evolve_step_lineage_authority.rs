@@ -779,8 +779,8 @@ async fn a_step_two_workflows_execute_needs_authority_over_both(pool: PgPool) {
     assert_eq!(recorded, want, "one provenance row per workflow");
 }
 
-/// Any writer of G can retract an `executes` edge of a G-private plan
-/// (`DELETE /api/v1/edges/:id`). Retracting it does not lift the gate for a
+/// An admin of G can retract an `executes` edge of a G-private plan
+/// (`DELETE /api/v1/edges/:id`; a plain writer is refused `WEX02`). Retracting it does not lift the gate for a
 /// caller without authority, and does not lock the submitter out either.
 #[sqlx::test(migrations = "../../migrations")]
 async fn retracting_the_executes_edge_does_not_lift_the_gate(pool: PgPool) {
@@ -794,11 +794,7 @@ async fn retracting_the_executes_edge_does_not_lift_the_gate(pool: PgPool) {
             None,
         )
         .await;
-    assert_eq!(
-        status,
-        StatusCode::NO_CONTENT,
-        "the writer retracts: {body}"
-    );
+    assert_eq!(status, StatusCode::NO_CONTENT, "G's admin retracts: {body}");
     let live: bool = sqlx::query_scalar("SELECT valid_to IS NULL FROM edges WHERE id = $1")
         .bind(p.step_edge)
         .fetch_one(&pool)
