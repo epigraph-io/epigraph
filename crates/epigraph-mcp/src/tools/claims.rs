@@ -1626,20 +1626,20 @@ pub(crate) async fn wire_attached_evidence_in_tx(
     // the same unit as its BBA.
     //
     // C-1: pass evidence UUID as perspective_id so each evidence gets its own BBA row
-    // A promoted hypothesis's readers read `research_validity`, never
+    // A hypothesis's status and promotion gate read its status frame
+    // (`hypothesis_assessment`, or `research_validity` once promoted), never
     // `binary_truth`, so its evidence is filed there (operator rulings R-8 and
-    // R-17), instead of on `binary_truth`, never on both: the fold reads every
-    // two-hypothesis frame and would count it twice. A missing or non-binary
-    // `research_validity` is the caller's refusal, with nothing written.
-    let file_on =
-        epigraph_engine::promotion::promoted_hypothesis_filing_frame(&mut *conn, viewer, claim_id)
-            .await
-            .map_err(|e| match e {
-                epigraph_db::DbError::InvalidData { .. }
-                | epigraph_db::DbError::NotFound { .. } => invalid_params(e.to_string()),
-                other => internal_error(other),
-            })?
-            .map(|frame| frame.id);
+    // R-17, backlog 4146768d). A missing or non-binary status frame is the
+    // caller's refusal, with nothing written.
+    let file_on = epigraph_engine::promotion::hypothesis_filing_frame(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(|e| match e {
+            epigraph_db::DbError::InvalidData { .. } | epigraph_db::DbError::NotFound { .. } => {
+                invalid_params(e.to_string())
+            }
+            other => internal_error(other),
+        })?
+        .map(|frame| frame.id);
     let ds = ds_auto::auto_wire_ds_update_filed_on(
         &mut *conn,
         viewer,
@@ -2125,8 +2125,9 @@ pub async fn update_with_evidence(
             "claim {claim_id}'s cached belief was NOT updated: it is carried on another frame \
              (or on an older cache with no recorded frame), which a non-owner does not \
              re-point. Your evidence and its BBA are stored; belief, plausibility and \
-             pignistic_prob in this response are this call's combination on binary_truth, \
-             not the claim's cached values."
+             pignistic_prob in this response are this call's combination on frame {}, \
+             not the claim's cached values.",
+            ds.frame_id
         ));
     }
     // Backlog 8ff648c9: the three ways the cache write departs from "this

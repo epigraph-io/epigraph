@@ -563,9 +563,10 @@ pub const REFUSED_NOT_WRITABLE: &str = "claim not writable by caller";
 pub const REFUSED_OTHER_SCOPE: &str = "claim visibility differs from this write's";
 
 /// [`crate::types::Corroboration::Refused`]'s reason when the matched claim is
-/// a promoted hypothesis whose evidence frame (`research_validity`) is missing
-/// or not binary, so no evidence can be filed on it
-/// (`epigraph_engine::promotion::promoted_hypothesis_filing_frame`).
+/// a hypothesis whose status frame (`hypothesis_assessment`, or
+/// `research_validity` once promoted) is missing or not binary, so no evidence
+/// can be filed on it
+/// (`epigraph_engine::promotion::hypothesis_filing_frame`).
 pub const REFUSED_NO_FILING_FRAME: &str =
     "claim cannot take this evidence: its evidence frame is missing or not binary";
 
@@ -796,8 +797,8 @@ pub async fn corroborate(
         });
     }
 
-    // Can the matched claim take evidence at all? A promoted hypothesis files
-    // it on `research_validity`, and a missing or non-binary frame refuses
+    // Can the matched claim take evidence at all? A hypothesis files it on
+    // its status frame, and a missing or non-binary frame refuses
     // every attachment (`tools::claims::wire_attached_evidence_in_tx`). That
     // refusal is a fact about the MATCHED claim, which the caller never named:
     // failing the caller's submission on it would lose a write that was a
@@ -805,9 +806,7 @@ pub async fn corroborate(
     // before any write, and the caller's own claim is inserted instead. Any
     // other failure (a read or write error) still propagates: a retry may
     // corroborate, and a transient error must not leave a duplicate behind.
-    match epigraph_engine::promotion::promoted_hypothesis_filing_frame(&mut tx, viewer, existing_id)
-        .await
-    {
+    match epigraph_engine::promotion::hypothesis_filing_frame(&mut tx, viewer, existing_id).await {
         Ok(_) => {}
         Err(
             e @ (epigraph_db::DbError::NotFound { .. } | epigraph_db::DbError::InvalidData { .. }),

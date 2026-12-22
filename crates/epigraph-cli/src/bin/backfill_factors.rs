@@ -622,7 +622,21 @@ async fn run_evidence_phase(
                 continue;
             }
         };
-        match ds_auto::auto_wire_ds_update(
+        // A hypothesis's evidence goes on its status frame, as every other
+        // evidence writer files it (backlog 4146768d).
+        let file_on = match epigraph_engine::promotion::hypothesis_filing_frame(
+            &mut conn, viewer, claim_id,
+        )
+        .await
+        {
+            Ok(frame) => frame.map(|f| f.id),
+            Err(e) => {
+                tracing::warn!(claim=%claim_id, evidence=%evidence_id, "evidence wire failed: {e}");
+                summary.failed += 1;
+                continue;
+            }
+        };
+        match ds_auto::auto_wire_ds_update_filed_on(
             &mut conn,
             viewer,
             claim_id,
@@ -636,6 +650,7 @@ async fn run_evidence_phase(
             // be derived from the very evidence this backfills, so seeding it
             // would count that evidence twice (drain U026, operator Q3).
             false,
+            file_on,
         )
         .await
         {
