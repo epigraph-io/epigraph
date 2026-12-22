@@ -39,6 +39,21 @@ async fn main() {
         println!("{}", json);
         return;
     }
+    // Before tracing starts (its lines go to stdout) and before any gate or
+    // connection: stdout is the JWK Set alone. Lossy, so a key that is not
+    // UTF-8 is refused as malformed, not reported as unset.
+    if args.iter().any(|arg| arg == "--print-jwks") {
+        let signing_key = std::env::var_os(epigraph_auth::JWT_SIGNING_KEY_VAR);
+        let signing_key = signing_key.as_deref().map(std::ffi::OsStr::to_string_lossy);
+        match epigraph_api::boot::public_jwks_json(signing_key.as_deref()) {
+            Ok(jwks) => println!("{jwks}"),
+            Err(reason) => {
+                eprintln!("ERROR: --print-jwks: {reason}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     // Initialize tracing subscriber for structured logging.
     //

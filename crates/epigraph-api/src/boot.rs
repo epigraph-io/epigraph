@@ -262,6 +262,33 @@ pub fn check_env_gates_from(
     })
 }
 
+/// The PUBLIC JWK Set of the kernel's Ed25519 `signing_key` (the value of
+/// `EPIGRAPH_JWT_SIGNING_KEY`), as one line of JSON: the document an API
+/// started with that key serves at `/.well-known/jwks.json`. What the server
+/// binary's `--print-jwks` prints, so a verifier can be given the key before
+/// the API signs with it.
+///
+/// It takes the signing key alone: `EPIGRAPH_JWT_SECRET` has no public half
+/// and is no input here.
+///
+/// # Errors
+/// No key (unset or blank): an HS256 kernel has nothing to publish, and an
+/// empty set is one every verifier refuses. Or a key that does not parse
+/// ([`epigraph_auth::parse_ed25519_seed`]). Neither reason echoes the value.
+pub fn public_jwks_json(signing_key: Option<&str>) -> Result<String, String> {
+    let key = signing_key
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "{} is not set, so there is no public key to print",
+                epigraph_auth::JWT_SIGNING_KEY_VAR
+            )
+        })?;
+    let seed = epigraph_auth::parse_ed25519_seed(key)?;
+    let jwks = epigraph_auth::JwtConfig::from_ed25519_seed(&seed).jwks();
+    serde_json::to_string(&jwks).map_err(|e| format!("the JWK Set does not serialize: {e}"))
+}
+
 /// The inputs [`check_db_posture`] cannot read from the pool.
 #[derive(Debug, Clone, Copy)]
 pub struct DbPostureOptions<'a> {

@@ -387,8 +387,11 @@ EPIGRAPH_PROVIDERS_CONFIG=<path to providers.toml>
   1. Deploy every verifier able to read a JWKS first (the HTTP MCP units
      with `--jwt-jwks` beside `--jwt-secret`; each extension with its JWKS
      verifier plus the HS256 window), with the JWKS of the key you are about
-     to set (start a scratch API with the key and read
-     `/.well-known/jwks.json`).
+     to set. `server --print-jwks` prints it: with that key in
+     `EPIGRAPH_JWT_SIGNING_KEY` it writes the public JWK Set to stdout as one
+     line of JSON and exits, without opening a database or a port. It prints
+     no private material, and exits 1 with nothing on stdout when the key is
+     unset or malformed.
   2. Set `EPIGRAPH_JWT_SIGNING_KEY` on the API, keeping `EPIGRAPH_JWT_SECRET`
      as the window, and restart it. New tokens are EdDSA.
   3. After the longest access-token lifetime (one hour), remove
