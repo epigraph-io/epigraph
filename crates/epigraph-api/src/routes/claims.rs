@@ -243,6 +243,13 @@ pub struct ClaimResponse {
     /// `POST /api/v1/claims/batch-get` items included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authored_by: Option<AuthoredByView>,
+    /// How the claim was retired, as the caller may see it. Present on
+    /// `GET /api/v1/claims/:id` only, and only for a claim whose retirement
+    /// carries a typed record; `POST /api/v1/claims/batch-get` items omit it.
+    /// Its absence does not prove the claim current: a claim retired before
+    /// typed records existed may have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<RetirementView>,
     /// On a create: where the claim landed, `team`, `private` or `public`
     /// (docs/tenancy/claim-visibility-controls.md). Omitted elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -254,6 +261,34 @@ pub struct ClaimResponse {
     /// existing claim of another visibility was returned unchanged (D-V4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility_note: Option<String>,
+}
+
+/// A retired claim's typed retirement record (migration 398), the fields MCP
+/// `get_claim` answers as `retirement`.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct RetirementView {
+    /// Why the claim was retired: `retraction`, `revision`, `identity` (a
+    /// duplicate), `merge` or `withdrawal`.
+    pub kind: String,
+    /// The claim the retirement points at (the retracting claim, the
+    /// successor, the canonical). Omitted when the retirement names none and
+    /// when the caller may not read the claim it names; the two look the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retired_into: Option<Uuid>,
+    /// When the claim was retired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[cfg(feature = "db")]
+impl From<epigraph_db::repos::claim_retraction::RetirementRecord> for RetirementView {
+    fn from(r: epigraph_db::repos::claim_retraction::RetirementRecord) -> Self {
+        Self {
+            kind: r.kind,
+            retired_into: r.retired_into,
+            retired_at: r.retired_at,
+        }
+    }
 }
 
 /// A claim's `authored_by` block (`epigraph_db::authored_by`), tagged by
@@ -540,6 +575,7 @@ impl From<Claim> for ClaimResponse {
             labels: Vec::new(),
             was_created: false,
             authored_by: None,
+            retirement: None,
             visibility: None,
             owner_group_id: None,
             visibility_note: None,
@@ -1493,6 +1529,7 @@ pub async fn create_claim(
         labels: Vec::new(),
         was_created: false,
         authored_by: None,
+        retirement: None,
         visibility: None,
         owner_group_id: None,
         visibility_note: None,
@@ -1636,6 +1673,11 @@ pub async fn get_claim(
     )
     .await?;
 
+    // How it was retired, if it was (backlog 5f0c974a): the read MCP
+    // `get_claim` makes, on the same stamped connection. The claim the
+    // retirement points at is named only to a caller who may read it.
+    let retirement = ClaimRepository::retirement_record(&mut *read, &viewer, id).await?;
+
     // Whether the caller may read the trace the claim names, on the same
     // stamped connection: a claim's `trace_id` is a bare FK, and a trace
     // private to another group can hang off a public claim. Unreadable, the
@@ -1656,8 +1698,9 @@ pub async fn get_claim(
 
     let mut response = claim_response_for_read(claim, labels, encryption, trace_readable);
     // GET only: `POST /api/v1/claims/batch-get` shares the body above and
-    // carries no `authored_by` (the field is omitted there).
+    // carries neither field (both are omitted there).
     response.authored_by = Some(authored_by.into());
+    response.retirement = retirement.map(Into::into);
 
     // No redaction pass. `get_by_id_with_labels` above already ran under `&viewer`,
     // so reaching this line means the claim is readable; the post-pass that
@@ -1727,6 +1770,7 @@ pub async fn get_claim(
         labels: Vec::new(),
         was_created: false,
         authored_by: None,
+        retirement: None,
         visibility: None,
         owner_group_id: None,
         visibility_note: None,
