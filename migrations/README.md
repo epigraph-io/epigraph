@@ -7399,6 +7399,27 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **446**: `retirement_record_integrity` (backlog de65d02f, partial). The database half of 398's
+  typed retirement record. **(1)** `claims_retired_into_idx`, partial on `retired_into IS NOT
+  NULL`. **(2)** `claims_retired_into_fkey` (`retired_into` -> `claims.id`, NO ACTION like
+  `claims_supersedes_fkey`, DEFERRABLE INITIALLY DEFERRED, validated here): a claim something was
+  retired into (a successor, a canonical, a merged or a retracting claim) can no longer be hard
+  deleted from under it (23503 at COMMIT); delete both in one transaction. **(3)**
+  `epigraph_claims_retirement_record_integrity()` (SECURITY INVOKER, `pg_catalog, pg_temp`, EXECUTE
+  revoked from PUBLIC) on `claims_retirement_record_integrity_insert` / `_update`: a claim current
+  after the statement carries no record (`SR04`, 55000); a reopen that leaves the record has it
+  cleared, and the prior record kept in a `claim.reopen.transitional` `security_events` row; a
+  non-privileged session does not change or clear the record of an already retired claim (`SR02`,
+  42501) except to point a revision at its successor in the transaction that retired it. A
+  retraction on a current claim stays 398's CHECK's to refuse. 398's guard is not re-stated.
+  Existing rows are not judged, and the pointer's shape by kind is not enforced yet. Pinned by
+  `epigraph-db/tests/retirement_record_integrity_446.rs`. **Predeploy check** (must be 0, else 446
+  refuses 55000 and changes nothing): `SELECT count(*) FROM claims c WHERE c.retired_into IS NOT
+  NULL AND NOT EXISTS (SELECT 1 FROM claims k WHERE k.id = c.retired_into)`. **Locks:** writes to
+  `claims` wait from the index build to COMMIT; build the index first with the header's `CREATE
+  INDEX CONCURRENTLY` to keep the table scan out of it. Undo: `docs/runbooks/446-undo.sql` (before
+  398's). **Deploy order:** either order with the binary. **Applied to throwaway databases only,
+  NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 
