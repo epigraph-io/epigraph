@@ -40,6 +40,13 @@
 //! apart, with sample ids, and `verify-evidence-strip` exits 4 while there is
 //! one: the run is done, the passages are not all gone.
 //!
+//! A paper with NO recorded licence reads as closed, as the database's guard
+//! reads it, when its key is a DOI. A key that is not one (a minted `urn:`, a
+//! page's URL) may be someone's own document, so its row is held until a
+//! licence is recorded on its paper row. The census splits the rows by what
+//! answered ([`Basis`]), with the papers, keys and sample ids of each, and
+//! lists every key that is not a DOI.
+//!
 //! # What is written
 //!
 //! [`withheld_passage_body`], the ingest's own formatter, with a locator that
@@ -98,7 +105,7 @@ use epigraph_crypto::{
     AgentSigner, ContentHasher, SignatureScheme, SignatureVerifier, SignedEntity,
 };
 use epigraph_db::repos::agent_key::KeyAdmissionEnd;
-use epigraph_db::repos::paper::{canonical_document_key, is_placeholder_document_key};
+use epigraph_db::repos::paper::{canonical_document_key, is_bare_doi, is_placeholder_document_key};
 use epigraph_db::AgentKeyRepository;
 use epigraph_ingest::common::licence::{passage_retention_permitted, withheld_passage_body};
 use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
@@ -443,6 +450,75 @@ struct Strip {
     untitled: bool,
     /// The paper rows whose licence this verdict rests on.
     papers: Vec<Uuid>,
+    /// The row's canonical document key.
+    key: String,
+    basis: Basis,
+    /// The paper rows [`Self::basis`] is about.
+    answered_by: Vec<Uuid>,
+}
+
+/// What says that no licence permits a row's passage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Basis {
+    /// A paper row that answers has a recorded licence, and none permits.
+    /// Under a placeholder DOI those are the papers asserting the claim.
+    Recorded,
+    /// Its key is a DOI whose paper row has no licence recorded.
+    DoiUnrecorded,
+    /// Its key is a DOI no paper row has.
+    DoiNoPaper,
+    /// No licence is recorded, and its key is a `urn:`. Held.
+    Urn,
+    /// No licence is recorded, and its key is a URL. Held.
+    Url,
+    /// No licence is recorded, and its key is of no known kind. Held.
+    OtherKey,
+}
+
+impl Basis {
+    const ALL: [Self; 6] = [
+        Self::Recorded,
+        Self::DoiUnrecorded,
+        Self::DoiNoPaper,
+        Self::Urn,
+        Self::Url,
+        Self::OtherKey,
+    ];
+
+    /// Of a row whose canonical key is `key` and whom `papers` answer.
+    fn of(key: &str, papers: &[&Paper]) -> Self {
+        if papers.iter().any(|p| p.licence.is_some()) {
+            Self::Recorded
+        } else if is_bare_doi(key) {
+            if papers.is_empty() {
+                Self::DoiNoPaper
+            } else {
+                Self::DoiUnrecorded
+            }
+        } else if key.to_ascii_lowercase().starts_with("urn:") {
+            Self::Urn
+        } else if key.contains("://") {
+            Self::Url
+        } else {
+            Self::OtherKey
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Recorded => "a recorded licence that does not permit retention",
+            Self::DoiUnrecorded => "NO licence recorded: a DOI with a paper row",
+            Self::DoiNoPaper => "NO licence recorded: a DOI with no paper row",
+            Self::Urn => "NO licence recorded: a urn: key",
+            Self::Url => "NO licence recorded: a URL key",
+            Self::OtherKey => "NO licence recorded: another kind of key",
+        }
+    }
+
+    /// Whether a row on this basis is left alone.
+    const fn holds(self) -> bool {
+        matches!(self, Self::Urn | Self::Url | Self::OtherKey)
+    }
 }
 
 impl Strip {
@@ -455,8 +531,9 @@ impl Strip {
 #[derive(Debug)]
 enum Verdict {
     Strip(Box<Strip>),
-    /// A BARE row [`Self::Strip`] would hold, had its signer been named.
-    Unnamed(Box<Strip>),
+    /// A row of a shape this verb takes, left alone under this census label
+    /// and still holding its passage.
+    Kept(&'static str, Box<Strip>),
     /// Left alone, under this census label: licensed, or holding no text.
     Leave(&'static str),
     /// Left alone, under this census label, and still holding text no licence
@@ -642,6 +719,13 @@ fn judge_row(
             r.id,
         );
     }
+    let answering: Vec<&Paper> = if placeholder {
+        asserting.iter().map(|a| &a.paper).collect()
+    } else {
+        papers.iter().collect()
+    };
+    let key = canonical_document_key(doi);
+    let basis = Basis::of(&key, &answering);
     let named = kind == "marker" || r.signer_id.is_some_and(|a| bare_signers.contains(&a));
     let strip = Box::new(Strip {
         id: r.id,
@@ -656,14 +740,19 @@ fn judge_row(
             .chain(asserting.iter().map(|a| &a.paper))
             .map(|p| p.id)
             .collect(),
+        key,
+        basis,
+        answered_by: answering.iter().map(|p| p.id).collect(),
         old_content_hash: r.content_hash,
         old_signature: r.signature,
         old_signer: r.signer_id,
     });
-    if named {
-        Verdict::Strip(strip)
+    if strip.basis.holds() {
+        Verdict::Kept(strip.basis.label(), strip)
+    } else if !named {
+        Verdict::Kept(HELD_UNNAMED, strip)
     } else {
-        Verdict::Unnamed(strip)
+        Verdict::Strip(strip)
     }
 }
 
@@ -699,6 +788,8 @@ pub struct Census {
     /// Those rows: an applied run strips no other.
     ids: HashSet<Uuid>,
     pub by_kind: BTreeMap<&'static str, u64>,
+    /// The rows of [`Self::to_strip`], and those a [`Basis`] holds, by basis.
+    pub by_basis: BTreeMap<Basis, Answered>,
     /// Of [`Self::to_strip`], by the agent whose signature is replaced.
     pub by_signer: BTreeMap<String, u64>,
     /// Of [`Self::to_strip`], rows whose stored vector is cleared.
@@ -718,6 +809,25 @@ pub struct Census {
     pub bare: BTreeMap<String, Bare>,
     /// Figure rows holding an image or caption (never touched).
     pub figures: i64,
+}
+
+/// The rows of one [`Basis`].
+#[derive(Debug, Default, Clone)]
+pub struct Answered {
+    pub rows: Tally,
+    /// The distinct paper rows that answered.
+    pub papers: HashSet<Uuid>,
+    /// Rows by canonical document key.
+    pub keys: BTreeMap<String, u64>,
+}
+
+/// Keys and their row counts, most rows first.
+fn most_rows_first<'a>(
+    keys: impl IntoIterator<Item = (&'a String, &'a u64)>,
+) -> Vec<(&'a String, &'a u64)> {
+    let mut keys: Vec<_> = keys.into_iter().collect();
+    keys.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    keys
 }
 
 /// One signer's unlicensed BARE rows.
@@ -786,6 +896,13 @@ impl Census {
         self.held.values().map(|t| t.n).sum()
     }
 
+    fn answer(&mut self, s: &Strip) {
+        let a = self.by_basis.entry(s.basis).or_default();
+        a.rows.add(s.id);
+        a.papers.extend(&s.answered_by);
+        *a.keys.entry(s.key.clone()).or_default() += 1;
+    }
+
     fn add_bare(&mut self, named: bool, unproven: bool, s: &Strip) {
         let entry = self.bare.entry(s.signer()).or_default();
         entry.named = named;
@@ -832,7 +949,7 @@ pub async fn census(
         let signers: BTreeSet<Uuid> = verdicts
             .iter()
             .filter_map(|v| match v {
-                Verdict::Strip(s) | Verdict::Unnamed(s) => s.old_signer,
+                Verdict::Strip(s) | Verdict::Kept(_, s) => s.old_signer,
                 _ => None,
             })
             .collect();
@@ -842,9 +959,15 @@ pub async fn census(
                 Verdict::Withheld => c.withheld += 1,
                 Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
                 Verdict::Held(label, id) => c.held.entry(label).or_default().add(id),
-                Verdict::Unnamed(s) => {
-                    c.held.entry(HELD_UNNAMED).or_default().add(s.id);
-                    c.add_bare(false, s.unproven(&keys).is_some(), &s);
+                Verdict::Kept(label, s) => {
+                    c.held.entry(label).or_default().add(s.id);
+                    if s.kind == "bare" {
+                        let named = s.old_signer.is_some_and(|a| bare_signers.contains(&a));
+                        c.add_bare(named, s.unproven(&keys).is_some(), &s);
+                    }
+                    if s.basis.holds() {
+                        c.answer(&s);
+                    }
                 }
                 Verdict::Strip(s) => {
                     let unproven = s.unproven(&keys);
@@ -857,6 +980,7 @@ pub async fn census(
                     c.to_strip += 1;
                     c.ids.insert(s.id);
                     *c.by_kind.entry(s.kind).or_default() += 1;
+                    c.answer(&s);
                     *c.by_signer.entry(s.signer()).or_default() += 1;
                     c.vectors += u64::from(s.had_vector);
                     c.untitled += u64::from(s.untitled);
@@ -901,6 +1025,52 @@ pub fn describe(c: &Census) -> Vec<String> {
         "  new bodies saying \"{NO_TITLE}\": {}",
         c.untitled
     ));
+    for holds in [false, true] {
+        out.push(if holds {
+            "NOT in to_strip, held until a licence is recorded on the paper row:".to_string()
+        } else {
+            "  by what says no licence permits them:".to_string()
+        });
+        for basis in Basis::ALL.into_iter().filter(|b| b.holds() == holds) {
+            let none = Answered::default();
+            let a = c.by_basis.get(&basis).unwrap_or(&none);
+            out.push(format!(
+                "    {}: {} row(s), {} paper(s), {} key(s)",
+                basis.label(),
+                a.rows.n,
+                a.papers.len(),
+                a.keys.len()
+            ));
+            if a.rows.n == 0 {
+                continue;
+            }
+            let keys: Vec<String> = most_rows_first(&a.keys)
+                .into_iter()
+                .take(SAMPLE)
+                .map(|(key, n)| format!("{key:?} ({n})"))
+                .collect();
+            let ids: Vec<String> = a.rows.sample.iter().map(Uuid::to_string).collect();
+            out.push(format!("      keys, e.g. {}", keys.join(", ")));
+            out.push(format!("      rows, e.g. {}", ids.join(", ")));
+        }
+    }
+    // Several works can share such a key (a page's URL), and then one paper
+    // row answers for all of them: every key is listed, not a sample.
+    // A key is under one basis, unless it is a placeholder.
+    let odd = most_rows_first(
+        c.by_basis
+            .values()
+            .flat_map(|a| &a.keys)
+            .filter(|(key, _)| !is_bare_doi(key) && !is_placeholder_document_key(key)),
+    );
+    out.push(format!(
+        "keys of the rows above that are neither a DOI nor a placeholder: {} key(s), {} row(s)",
+        odd.len(),
+        odd.iter().map(|(_, n)| **n).sum::<u64>()
+    ));
+    for (key, n) in odd {
+        out.push(format!("  {key:?}: {n}"));
+    }
     out.push(format!("already without a passage: {}", c.withheld));
     out.push("left alone, licensed or holding no text:".to_string());
     for (label, n) in &c.left {

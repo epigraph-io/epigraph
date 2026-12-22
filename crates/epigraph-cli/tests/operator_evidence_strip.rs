@@ -1027,3 +1027,104 @@ async fn the_census_counts_rows_whose_old_signature_proves_nothing(pool: PgPool)
         assert!(dry.stdout.contains(&line), "{line:?}: {}", dry.show());
     }
 }
+
+/// An irreversible strip rests on a licence somebody recorded, on none being
+/// recorded, or on no paper row at all. The dry run says how many rows, papers
+/// and keys each is, and a key that is not a DOI is held while no licence is
+/// recorded for it: it may be somebody's own document.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_dry_run_says_what_each_strip_rests_on(pool: PgPool) {
+    const UNRECORDED: &str = "10.5555/unrecorded.1";
+    const URL: &str = "https://example.org/notebook";
+    const URN: &str = "urn:epigraph:doc:note-0011223344556677";
+    const CLOSED_URN: &str = "urn:epigraph:doc:book-0011223344556677";
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 58).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-basis").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: basis").await;
+    let empty = run_op(&pool, &["strip-evidence-passages"]).await;
+    for line in [
+        "that does not permit retention: 0 row(s), 0 paper(s), 0 key(s)\n",
+        "recorded: a DOI with no paper row: 0 row(s), 0 paper(s), 0 key(s)\n",
+        "neither a DOI nor a placeholder: 0 key(s), 0 row(s)\n",
+    ] {
+        assert!(empty.stdout.contains(line), "{line:?}: {}", empty.show());
+    }
+
+    let work = "urn:epigraph:doc:split-w-0011223344556677";
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    paper(&pool, OPEN, "Open", Some("CC-BY-4.0"), None).await;
+    paper(&pool, UNRECORDED, "Unrecorded", None, None).await;
+    paper(&pool, URL, "Notebook", None, None).await;
+    paper(&pool, URN, "Note", None, None).await;
+    paper(&pool, CLOSED_URN, "Book", Some("CC-BY-NC-4.0"), None).await;
+    // The merged row has no licence, and is not what answers.
+    paper(&pool, "unknown", "Merged", None, None).await;
+    paper(&pool, work, "Work", Some("CC-BY-NC-4.0"), None).await;
+    let split = fixture::seed_public_claim(&pool, agent, "strip: basis, split").await;
+    asserts(&pool, split, work).await;
+    guard(&pool, "DISABLE").await;
+    let mut ids = std::collections::HashMap::new();
+    for (claim, doi, rows) in [
+        (claim, CLOSED, 2),
+        (claim, OPEN, 1),
+        (claim, UNRECORDED, 1),
+        (claim, GONE, 1),
+        (claim, URL, 3),
+        // No paper row has this one.
+        (claim, "https://example.org/gone", 1),
+        (claim, URN, 1),
+        (claim, "lab-book-7", 1),
+        (claim, CLOSED_URN, 1),
+        (split, "unknown", 1),
+    ] {
+        for n in 0..rows {
+            let target = format!("level_{n}");
+            let body = marker("T", doi);
+            let id = old_row(&pool, claim, (cli, &cli_key), doi, &target, &body).await;
+            ids.insert(doi, id);
+        }
+    }
+    guard(&pool, "ENABLE").await;
+
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    let one = |label: &str, papers: u32, key: &str| {
+        format!(
+            "    {label}: 1 row(s), {papers} paper(s), 1 key(s)\n      keys, e.g. {key:?} (1)\n\
+             \x20     rows, e.g. {}\n",
+            ids[key]
+        )
+    };
+    for text in [
+        "to_strip: 6\n".to_string(),
+        format!(
+            "    a recorded licence that does not permit retention: 4 row(s), 3 paper(s), 3 \
+             key(s)\n      keys, e.g. {CLOSED:?} (2), \"unknown\" (1), {CLOSED_URN:?} (1)\n"
+        ),
+        one("NO licence recorded: a DOI with a paper row", 1, UNRECORDED),
+        one("NO licence recorded: a DOI with no paper row", 0, GONE),
+        one("NO licence recorded: a urn: key", 1, URN),
+        one("NO licence recorded: another kind of key", 0, "lab-book-7"),
+        format!(
+            "    NO licence recorded: a URL key: 4 row(s), 1 paper(s), 2 key(s)\n      keys, \
+             e.g. {URL:?} (3), \"https://example.org/gone\" (1)\n"
+        ),
+        format!("neither a DOI nor a placeholder: 5 key(s), 7 row(s)\n  {URL:?}: 3\n"),
+        "STILL HOLDING text no licence is shown to permit: 6\n".to_string(),
+    ] {
+        assert!(dry.stdout.contains(&text), "{text:?}: {}", dry.show());
+    }
+}
+
+/// A current `asserts` edge from the paper keyed `doi` to `claim`.
+async fn asserts(db: impl sqlx::PgExecutor<'_>, claim: Uuid, doi: &str) {
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT id, 'paper', $1, 'claim', 'asserts' FROM papers WHERE doi = $2",
+    )
+    .bind(claim)
+    .bind(doi)
+    .execute(db)
+    .await
+    .expect("asserts");
+}
