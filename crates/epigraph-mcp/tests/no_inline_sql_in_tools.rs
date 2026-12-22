@@ -156,6 +156,8 @@ fn tools_dir() -> PathBuf {
 /// backlog 9a826a1a). They are scanned as if still under `tools/`, keyed
 /// `epigraph-service/src/<name>.rs`, so a move does not take their SQL out of
 /// the ratchet.
+// `claims.rs`: `tools::claims`' submission write and the claim create under it
+// (backlog 371bd58a);
 // `ingest.rs`: `tools::ingestion`'s twin cores (backlog 22c9321e);
 // `claims_read.rs` and `key_binding.rs`: `tools::claims`' twin cores and the
 // signature binder `verify_claim_report` runs, and `alternative_sets.rs`:
@@ -164,6 +166,7 @@ fn tools_dir() -> PathBuf {
 // `rulings_docket/read.rs` and `rulings_docket/record.rs`: `tools::docket`'s
 // Rulings Docket cores (backlog 3ed8be55).
 const MOVED_TOOL_MODULES: &[&str] = &[
+    "claims.rs",
     "ds_auto.rs",
     "ingest.rs",
     "claims_read.rs",
