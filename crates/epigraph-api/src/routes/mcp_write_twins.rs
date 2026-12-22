@@ -41,8 +41,8 @@
 //!
 //! `ingest_document` reads a path on the serving process's own disk, and
 //! `sweep_semantic_duplicates` runs on a privileged maintenance session as the
-//! server's own agent. Neither gets a route, by decision; the spec's section
-//! 8.2 records both.
+//! server's own agent. Neither has a route; the spec's section 8.2 proposes that
+//! neither gets one.
 
 use axum::{extract::State, http::StatusCode, Json};
 use std::sync::Arc;

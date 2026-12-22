@@ -299,8 +299,8 @@ caller's viewer-stamped read, under the tool's `scope_map` scope; see
 | `ingest_document_inline` | Routed (2026-12-22): `POST /api/v1/ingest/document`, `claims:write`. The caller is the author and the API's own key signs. A 200 with the tool's report, or a 202 with its `queued` body for `wait: false`; a 503 with nothing written when the API has no signing key |
 | `ingest_document_spine` | Routed (2026-12-22): `POST /api/v1/ingest/document/spine`, on the same terms; always waited for |
 | `memorize`, `update_with_evidence`, `consolidate_claims`, `resolve_backlog_item` | Open. The signing question is decided: the API signs with its own key and the caller is the author, as the ingest twins do (`epigraph-api`'s `mcp_write_host`). What is left is moving each tool's body from `epigraph-mcp` to `epigraph-service`, so that the route shares it |
-| `ingest_document` | Decided (2026-12-22): no route. It reads `file_path` from the serving process's own filesystem (under its working directory); over HTTP that is a read of the server's disk. `ingest_document_inline` is the HTTP-shaped form |
-| `sweep_semantic_duplicates` | Decided (2026-12-22): no route. It runs on a privileged maintenance session as the server's own agent, with no viewer; the request servers serve no maintenance surface |
+| `ingest_document` | Proposed: do not expose. It reads `file_path` from the serving process's own filesystem (under its working directory); over HTTP that is a read of the server's disk. `ingest_document_inline` is the HTTP-shaped form |
+| `sweep_semantic_duplicates` | Proposed: do not expose. It runs on a privileged maintenance session as the server's own agent, with no viewer; the request servers serve no maintenance surface |
 | `update_partition` | Obsolete: the tool was deleted (PR-14); nothing to route |
 
 ### 8.3 The drift is already real — `recall` vs `/search/semantic`
