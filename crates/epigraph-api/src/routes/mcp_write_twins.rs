@@ -78,7 +78,9 @@ pub const TWINS: &[(&str, &str)] = &[
 fn from_service(e: ServiceError) -> ApiError {
     match e {
         ServiceError::InvalidParams(message) => ApiError::BadRequest { message },
-        ServiceError::Denied(reason) => ApiError::Forbidden { reason },
+        ServiceError::Denied(reason) | ServiceError::NoWriteAuthority(reason) => {
+            ApiError::Forbidden { reason }
+        }
         ServiceError::Internal(message) => ApiError::InternalError { message },
         ServiceError::InternalLogged { message, cause } => ApiError::InternalError {
             message: format!("{message}: {cause}"),

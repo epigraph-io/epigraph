@@ -662,7 +662,7 @@ impl Ctx {
 /// * `ServiceError::Internal` if this process was not built from a
 ///   [`epigraph_db::ScopedPool`] — never a fallback to the unstamped pool.
 /// * `ServiceError::Internal` if the author's viewer cannot be resolved.
-/// * `ServiceError::Internal` if that viewer has no writable group.
+/// * `ServiceError::NoWriteAuthority` if that viewer has no writable group.
 pub async fn author_write_authority<'p>(
     scoped: Option<&'p epigraph_db::ScopedPool>,
     pool: &sqlx::PgPool,
@@ -712,7 +712,7 @@ pub async fn author_write_authority<'p>(
              `admin`/`writer` membership in a group the submission's rows would be owned by. \
              Nothing was written."
         );
-        return Err(ServiceError::Internal(format!(
+        return Err(ServiceError::NoWriteAuthority(format!(
             "{tool_name}: the author ({author_agent_id}) has no live writable group membership, \
              so no connection can be stamped with write authority for the rows this submission \
              would own. Nothing was written."

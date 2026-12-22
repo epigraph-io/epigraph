@@ -627,3 +627,50 @@ async fn a_dropped_request_does_not_cut_the_walk_short(pool: PgPool) {
         assert_eq!(claims_of(&pool, doi).await.len(), claims, "{path}");
     }
 }
+
+/// An author with no live write authority over its home group is refused with
+/// the tool's reason, not a redacted 500: a revoked membership, a read-only
+/// one, and a read-only one held by an author who can still write a team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_who_cannot_write_its_home_group_is_told_so(pool: PgPool) {
+    let s = surfaces(&pool).await;
+    let revoke = "UPDATE group_memberships SET revoked_at = now() \
+                   WHERE group_id = $1 AND agent_id = $2";
+    let demote = "UPDATE group_memberships SET role = 'reader' \
+                   WHERE group_id = $1 AND agent_id = $2";
+    for (case, sql, in_a_team, says) in [
+        (
+            "revoked",
+            revoke,
+            false,
+            "no live writable group membership",
+        ),
+        ("reader", demote, false, "no live writable group membership"),
+        ("team-writer", demote, true, "READ-ONLY membership"),
+    ] {
+        let (author, home) = fixture::seed_human_operator(&pool, &format!("wt-home-{case}")).await;
+        if in_a_team {
+            fixture::verb_team_group(&pool, "a team the author still writes", author).await;
+        }
+        let changed = sqlx::query(sql)
+            .bind(home)
+            .bind(author)
+            .execute(&pool)
+            .await
+            .expect("change the home membership");
+        assert_eq!(changed.rows_affected(), 1, "{case}");
+        for path in [INLINE, SPINE] {
+            let doi = format!("10.9999/wt-home-{case}");
+            let args = body(path, &doi, json!({ "visibility": "private" }));
+            let refused = tool(&s.server, path, author, &args)
+                .await
+                .expect_err("the tool refuses");
+            let (status, answer) = post(&s.router, path, Some(&writer(author)), &args).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{case} {path}: {answer}");
+            let text = refusal_text(&answer);
+            assert_eq!(text, without_correlation_id(&refused), "{case} {path}");
+            assert!(text.contains(says), "{case} {path}: {text}");
+            assert_nothing_written(&pool, &doi, &format!("{case} {path}")).await;
+        }
+    }
+}

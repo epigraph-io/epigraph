@@ -606,7 +606,7 @@ impl IngestTx<'_> {
                 author = %agent_id,
                 "{why}"
             );
-            crate::errors::internal_error_text(format!("{tool_name}: {why}"))
+            ServiceError::NoWriteAuthority(format!("{tool_name}: {why}"))
         };
         // 1. The claims trigger's first question, asked of EVERY author: is it
         //    bound to a registered human operator? OPL01 by name once armed.
