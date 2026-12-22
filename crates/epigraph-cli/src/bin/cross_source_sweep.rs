@@ -171,8 +171,8 @@ async fn main() -> anyhow::Result<()> {
         // still reaches it.
         select_recent_seeds(&pool, args.window, args.limit, &cfg.eligibility).await?
     } else {
-        // Claims never scanned, or scanned more than 7 days ago, newest
-        // first; never a structural claim (backlog 642a3c93).
+        // Embedded claims never scanned, or scanned more than 7 days ago,
+        // newest first; never a structural claim (backlog 642a3c93).
         select_due_seeds(&pool, args.limit).await?
     };
 
