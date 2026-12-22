@@ -28,9 +28,11 @@
 //!
 //! Each line also prints whether the row is its lineage's head
 //! (`WorkflowRepository::head_by_canonical`), its owner group and its
-//! visibility. Authority over a lineage follows the HEAD's submitter, so a
-//! run that writes a lineage's rows but not its head prints a `WARN` line
-//! naming the head: that write does not change who may act on the lineage.
+//! visibility. The submitter is provenance and grants nothing: a live writer
+//! of the workflow's owner group may act on it, whoever submitted it. A new
+//! generation inherits the HEAD's submitter, so a run that writes a lineage's
+//! rows but not its head prints a `WARN` line naming the head: later
+//! generations keep the submitter that row records.
 //!
 //! # The run
 //!
@@ -178,8 +180,8 @@ struct Row {
     owner_group: Option<Uuid>,
     visibility: Option<String>,
     /// The lineage's head as `WorkflowRepository::head_by_canonical` picks
-    /// it (latest generation): the row whose submitter decides authority
-    /// over the lineage.
+    /// it (latest generation): the row whose submitter the next
+    /// generation inherits.
     head_id: Uuid,
 }
 
@@ -441,8 +443,8 @@ pub async fn run(
         }
     }
     report.eligible = to_write.len();
-    // Authority over a lineage follows its HEAD's submitter, so a write that
-    // leaves the head alone does not change who may act on the lineage.
+    // The next generation inherits its HEAD's submitter, so a write that
+    // leaves the head alone does not change what later generations record.
     let written_ids: BTreeSet<Uuid> = to_write.iter().map(|r| r.id).collect();
     let mut warned = BTreeSet::new();
     for r in &to_write {

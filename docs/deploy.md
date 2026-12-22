@@ -3073,8 +3073,9 @@ has a live attachment is refused `ROL01` unless, for every live attachment,
 the role has a live human holder and the agent's live-linked human is that
 holder. That also refuses an agent still linked to the previous holder after
 a handover: grant the role back to its human, or detach the agent and attach
-an identity linked to the new holder (not for a curator; see "A curator is
-re-linked, never replaced" below). `epigraph-mcp-full` asks the same question
+an identity linked to the new holder. An agent that publishes workflow lineages
+is replaced by a new one that joins the owner group instead; see "Handing a
+curated role over" below. `epigraph-mcp-full` asks the same question
 at boot, on every transport, and refuses to start on `may_run = false`.
 Attachments are written by a maintenance session
 (`epigraph-operator role-attach` / `role-detach`, dry run by default, over
@@ -3096,25 +3097,101 @@ enforces the rule against a writer that does not choose its own principal
 application DSN directly can stamp another identity of the same human; the
 migration's header states that limit in full.
 
-**A curator is re-linked, never replaced** (backlog `ee290133`). For an
-attached agent that submitted workflow lineages (a curator), detaching it and
-attaching an identity linked to the new holder is the wrong remedy: keep the
-same agent across holders and re-link it to the new holder. A new generation
-of a lineage inherits the lineage's recorded submitter, and only that
-submitter, its operator, a delegate (an agent live-linked to either), a live
-writer of the lineage's owner group, or the audited admin path over HTTP may
-add one (`crates/epigraph-mcp/src/tools/workflow_authority.rs`). A replacement
-identity linked to the new holder is none of the first three, so it can extend
-only the lineages owned by a group it writes; a lineage the curator published
-into any other group (its first holder's personal group, for example) stops at
-its last generation. No verb performs that re-link yet: an agent is linked to
-one operator, ever (`epigraph_link_operator` refuses a second with `55000`),
-and `crates/epigraph-api/tests/role_handover_curator.rs` (backlog `6a1825ef`)
-pins that a handover today cuts the curator off. Until a re-link path lands,
-the only remedy that keeps a curator's lineages extensible by the curator is
-granting the role back to its human. The `ROL01` hint the database returns
-(migration 166) still names only the two generic remedies; for a curator,
-this paragraph overrides it. The handover plan is backlog `cdfc586a`.
+#### Handing a curated role over
+
+A curator is an agent that publishes a team's workflow lineages. When the role
+it works for passes to another human, the new holder brings a NEW curator,
+admitted because it is a writer of the group that owns the lineages (backlogs
+`f5d657dd`, `cdfc586a`). The old curator is not carried across: an agent is
+linked to one operator, ever (`epigraph_link_operator` refuses a second with
+`55000`), and an attached agent derives the group, and writes at all, only
+while its own human holds the role (`ROL01`).
+
+Nothing about the lineages has to move. A workflow's owner group controls it:
+any live writer of that group may `add_step`, `evolve_step` and publish the
+next generation. The recorded submitter is provenance: a new generation still
+inherits it, and it admits nobody.
+
+Run the steps in this order, on the maintenance DSN. Every command is a dry
+run until `--apply`.
+
+The role grant (step 2) and the end (step 5) carry the custodian's flags once
+a live custodian exists: without them the database refuses the grant (`CUS03`
+without `--granted-by`, `ELV10` without `--act` when that grantor holds a
+passkey) and the end (`ELV10` without `--act` while any live custodian holds
+one). "`grant-role`: measure, then pick the variant" below and "Pending admin
+acts (migration 130)" say which apply. Establish which before step 2, and
+that a custodian will be there to confirm the `role.end` act when step 5 is
+reached: until it is applied the old side keeps its write access. Do not
+confirm that act early, because an act expires after 30 minutes.
+
+1. **Check that the team owns every lineage** the curator publishes. One owned
+   by the old holder's personal group admits only that group's writers; move
+   it first with `epigraph-operator reown-workflows` (its own section below).
+2. **Seat the new holder.** Grant the role, and add the human to the group as
+   an explicit writer. The database admits an operated agent to a roster only
+   where its human holds an explicit writer or admin row (`GRP03`); holding
+   the role is not enough.
+
+   ```bash
+   epigraph-operator grant-role --role role:<key> --holder <new holder> \
+       (--valid-to <RFC3339> | --open-ended) --reason "<why>" \
+       [--granted-by <live custodian>] [--act <id>] [--apply]
+   epigraph-operator group-member add --group <group id> --agent <new holder> \
+       --role writer --reason "<why>" [--apply]
+   ```
+
+3. **Provision the new curator and add it as a writer.** Start the identity
+   under its host once, so that it is registered, then link it to the new
+   holder. Do not reuse the old curator's key, and do not attach the new
+   curator to the role: its roster row is what admits it.
+
+   ```bash
+   epigraph-operator link --operator <new holder> --agent <new curator> [--apply]
+   epigraph-operator group-member add --group <group id> --agent <new curator> \
+       --role writer --reason "<why>" [--apply]
+   ```
+
+4. **Verify while the old curator still works.** `epigraph-operator
+   group-roster --group <group id>` prints a `DIRECT` writer line for the new
+   holder and for the new curator. Then have the new curator make one real
+   edit of each lineage, such as its next generation. Stop here if any is
+   refused: nothing has been taken away yet.
+5. **End the old side.** End the old holder's assignment (`epigraph-operator
+   list-role-assignments --role role:<key>` prints its id). That cuts off the
+   old holder and every agent that reached the group through the role.
+
+   ```bash
+   epigraph-operator end-role-assignment --assignment <old assignment> \
+       --reason "<why>" [--act <id>] [--apply]
+   ```
+
+   A roster row does NOT end with the assignment. If the old curator or the
+   old holder has a `DIRECT` line, which is so for every pair seated by steps
+   2 and 3 of an earlier handover, remove the curator's row first and then the
+   human's (the human's is refused `GRP03` while its agent is a member):
+
+   ```bash
+   epigraph-operator group-member remove --group <group id> --agent <old curator> \
+       --reason "<why>" [--apply]
+   epigraph-operator group-member remove --group <group id> --agent <old holder> \
+       --reason "<why>" [--apply]
+   ```
+
+6. **Check.** `group-roster` lists neither the old holder nor the old curator,
+   unless one of them keeps the group for another reason.
+
+Between handovers, a prompt or model change gives the curator's job a NEW
+identity, and a roster row does not pass to it (an attachment does): repeat
+step 3 for that identity, and remove the old identity's row.
+
+`delete_step` and `deprecate_workflow` need an ADMIN of the owner group, and an
+operated agent is never one (`GRP01`), so a human admin of the group makes
+those retirements before and after a handover.
+`crates/epigraph-api/tests/role_handover_curator.rs` runs steps 2 to 5 on the
+application role.
+
+#### Role bindings and legacy parents (migrations 179, 180)
 
 **Group bindings that admit only attached agents (migration 179).**
 `define-group-role` and `bind-group-role` take

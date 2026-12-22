@@ -1039,10 +1039,10 @@ async fn a_roster_row_team_writer_works_through_rest(pool: PgPool) {
 }
 
 /// A team writer cannot touch the operator's workflows: the lineage gate's
-/// arms are the submitter, its operator, a writer of the workflow's OWNER
-/// GROUP and the audited admin arm, and a writer of another group (its team)
-/// is none of those, so it is refused on every write tool, the legacy
-/// (unrecorded) workflow in the operator's group included.
+/// arms are a writer of the workflow's OWNER GROUP and the audited admin arm,
+/// and a writer of another group (its team) is neither, so it is refused on
+/// every write tool, the legacy (unrecorded) workflow in the operator's group
+/// included.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_lineage_gate_still_refuses_a_team_writer_on_another_submitters_workflow(pool: PgPool) {
     let w = world(&pool).await;
@@ -1899,7 +1899,7 @@ async fn an_allowlisted_agent_of_a_human_gains_no_edit_over_its_workflows(pool: 
     // client: its id, the client row's (unset) owner, the client's agent. The
     // binding to `h` is found from that agent, so the call below is the bound
     // agent's own, and the refusal must be the gate's final one, after every
-    // arm (submitter, operator, owner-group writer, admin) declined.
+    // arm (owner-group writer, admin) declined.
     let mut auth = http_auth(agent);
     auth.client_id = client;
     auth.owner_id = None;

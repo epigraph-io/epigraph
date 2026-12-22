@@ -2,22 +2,20 @@
 //! workflow that executes the step's lineage (the REST half; the MCP half is
 //! `epigraph-mcp/tests/evolve_step_lineage_authority.rs`).
 //!
-//! `add_step`, `delete_step` and `deprecate_workflow` require the workflow
-//! authority (the submitter, its operator, a live writer of the workflow's
-//! owner group, or the audited `claims:admin` path); `evolve_step` requires
-//! the same over each workflow with an `executes` edge into ANY member of the
-//! parent's `step_lineage_id`, so:
+//! `add_step` requires a live writer of the workflow's owner group, or the
+//! audited `claims:admin` path; `evolve_step` requires the same over each
+//! workflow with an `executes` edge into ANY member of the parent's
+//! `step_lineage_id`. The recorded submitter grants nothing (ownership P1), so:
 //!
 //! * a READER of the group (it reads the plan, it does not write the group)
-//!   who is not the submitter is refused by the gate, with nothing written;
-//! * the submitter, its operator and a writer of the workflow's owner group
-//!   are admitted, each write recorded as a `workflows.caller_write` row
-//!   naming its arm;
+//!   is refused by the gate, with nothing written;
+//! * a writer of the workflow's owner group is admitted, whoever submitted the
+//!   workflow, each write recorded as a `workflows.caller_write` row naming its
+//!   arm; the submitter's operator is refused until it is such a writer;
 //! * an agent bound to the submitting human gains nothing through the binding
 //!   (the operator ruling of 2026-10-13: the shared host credential gains no
 //!   edit rights over a human's workflows through it); only a membership of
-//!   its own, or a live operator link with a live delegated run token (the
-//!   delegate arm, operator ruling R-183), would admit it;
+//!   its own would admit it;
 //! * an already-evolved head that no workflow executes directly (the
 //!   `executes` edge stays on the frozen step) is still gated, because the
 //!   gate reads the whole lineage, not the parent's own edges;

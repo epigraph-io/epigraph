@@ -45,9 +45,10 @@
 //!   and neither application role may UPDATE or DELETE `operator_links`). So
 //!   the test characterizes the refusal: after the curator's acting link is
 //!   ended the documented way (its writer row in the operator group revoked),
-//!   `operator_of_author` still names the FIRST operator, who keeps the
-//!   operator arm over the curator's workflows on REST and on MCP, and the
-//!   second human never gains it. A linked curator cannot publish over REST:
+//!   `operator_of_author` still names the FIRST operator. Neither human gains
+//!   any authority over the curator's workflows from the link, on REST or on
+//!   MCP: only a writer of the owner group has it. So a handover brings a new
+//!   curator (`role_handover_curator.rs`). A linked curator cannot publish over REST:
 //!   the ingest route refuses its token, before and after the acting link
 //!   ends.
 //! * (f) Who can publish once operator binding is ARMED, with the ingest
@@ -1085,7 +1086,8 @@ async fn workflow_authority_keeps_the_first_operator_because_a_relink_is_refused
     let (s, b) = api.add_step(&o2_t, name, "second operator, before").await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
 
-    // The re-link the handover needs is refused through every shipped path.
+    // A re-link is refused through every shipped path, so a handover brings a
+    // new curator instead (`role_handover_curator.rs`).
     assert_relink_refused(&pool, curator, o2).await;
     // End the acting link the documented way, then try the re-link again.
     revoke_membership(&pool, og1, curator).await;

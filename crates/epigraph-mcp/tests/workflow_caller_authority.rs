@@ -1,16 +1,14 @@
 //! Batch H-b, H3 (backlog 84b2a98d): a system-stamped workflow mutation checks
 //! the CALLER's authority over the workflow it names.
 //!
-//! These arms pin both halves of the rule: a workflow CREATED through an
-//! ingest records its submitter and is then mutable, over the authenticated
-//! transport, only by that submitter, its operator, or the audited
-//! `claims:admin` path; a workflow with NO record (every workflow written
-//! before batch H-b — nothing recorded who created them) is platform corpus
-//! (U005, default decision A) and is mutable over that transport ONLY through
-//! the audited `claims:admin` path. Over stdio (backlog 222289f3) a submitted
-//! workflow admits only its submitter or the submitter's operator, and a
-//! legacy one a stdio caller that reads and writes it. See
-//! `src/tools/workflow_authority.rs` for the measurement.
+//! CONTROL IS THE OWNER GROUP (ownership P1): on every transport an edit needs
+//! a live WRITER of the workflow's owner group and a retirement a live ADMIN of
+//! it. An ingest still records its submitter and a new generation inherits it,
+//! but that record is provenance and admits nobody. A workflow with NO record
+//! (every one written before batch H-b) follows the same rule. The audited
+//! `claims:admin` path is the only other arm; it exists over the authenticated
+//! transport and never on stdio (backlog 222289f3). See
+//! `src/tools/workflow_authority.rs` for the rule and the measurement.
 //!
 //! The decision is Rust-side and data-driven (`workflows.metadata`), so this
 //! superuser harness observes it faithfully.
@@ -22,7 +20,7 @@
 //! unconditionally (dropping the `creating` guard) fails
 //! `a_reingest_by_another_caller_does_not_take_the_workflow_over`; restoring
 //! the WARN-and-allow arm for a workflow with no record fails
-//! `a_legacy_workflow_with_no_record_is_refused_to_a_non_admin_http_caller` and
+//! `a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller` and
 //! `a_legacy_workflow_is_mutable_only_through_the_audited_admin_arm`.
 
 #[path = "viewer_fixture.rs"]
@@ -823,11 +821,11 @@ async fn an_ingest_with_null_metadata_still_records_its_caller(pool: PgPool) {
     );
 }
 
-/// stdio is checked against the recorded submitter (backlog 222289f3,
+/// stdio is checked against the workflow's owner group (backlog 222289f3,
 /// reversing the batch H-b bar): the stdio agent is refused on a workflow an
-/// HTTP caller submitted, with nothing written. A stdio ingest records the
-/// stdio agent as the submitter, so an HTTP stranger cannot take that one over,
-/// and the stdio agent itself still adds to it.
+/// HTTP caller's group owns, with nothing written. A stdio ingest lands in a
+/// group the stdio agent writes and records it as the submitter, so an HTTP
+/// stranger cannot take that one over, and the stdio agent still adds to it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn stdio_is_checked_and_a_stdio_ingest_is_still_owned(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -858,7 +856,7 @@ async fn stdio_is_checked_and_a_stdio_ingest_is_still_owned(pool: PgPool) {
     .expect_err("a stdio caller that did not submit the workflow is refused");
     assert!(
         err.message.contains("of the workflow's owner group"),
-        "refused by the submitter rule: {}",
+        "refused by the owner-group rule: {}",
         err.message
     );
     assert_eq!(

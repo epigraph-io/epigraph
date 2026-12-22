@@ -9,14 +9,16 @@
 //! agent was made a writer of. So a stdio agent that could not even READ a
 //! group-private lineage (every read of it answered "not found") could add a
 //! step to it, soft-delete its steps, mint its next generation, or deprecate
-//! it; the REST twins refused the same outsider (it is not the submitter).
+//! it; the REST twins refused the same outsider.
 //!
 //! The rule on stdio, decided on the stdio identity (this server's agent):
 //!
-//! * the caller must READ the row on its OWN stamp, and for a group row WRITE
-//!   its owner group; a row it cannot read is refused without its id;
-//! * a row with a recorded submitter admits only the submitter or the
-//!   submitter's operator (there is no admin arm without a token);
+//! * the caller must READ the row on its OWN stamp; a row it cannot read is
+//!   refused without its id;
+//! * it must be a live writer of the row's OWNER GROUP to edit, and a live
+//!   admin of it to retire (`delete_step`, `deprecate_workflow`), on public and
+//!   group rows alike. The recorded submitter and its operator are no arm
+//!   (ownership P1), and there is no admin arm without a token;
 //! * every admitted write records one `workflows.caller_write` row naming the
 //!   acting agent, with `transport = "stdio"` and no token.
 //!
@@ -537,8 +539,8 @@ async fn a_stdio_outsider_cannot_mutate_a_group_private_lineage(pool: PgPool) {
 }
 
 /// A PUBLIC lineage submitted by another stdio agent: the outsider reads it,
-/// but is neither its submitter nor the submitter's operator, so every stdio
-/// mutation tool refuses it, as the REST twins refuse a non-submitter.
+/// but is no member of its owner group, so every stdio mutation tool refuses
+/// it, as the REST twins do.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stdio_non_submitter_cannot_mutate_a_public_lineage(pool: PgPool) {
     let member_server = app_role_server(&pool, MEMBER_SEED).await;
@@ -586,7 +588,7 @@ async fn a_stdio_non_submitter_cannot_mutate_a_public_lineage(pool: PgPool) {
         };
         assert!(
             message.contains("of the workflow's owner group"),
-            "{tool}: refused by the submitter rule, not for another reason: {message}"
+            "{tool}: refused by the owner-group rule, not for another reason: {message}"
         );
     }
     assert_eq!(snapshot(&pool, name).await, before, "nothing written");
@@ -1011,7 +1013,7 @@ async fn rung0_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
 /// * every stdio mutation tool (`add_step`, `delete_step`,
 ///   `improve_workflow_hierarchy`, `evolve_step`, `deprecate_workflow`) is
 ///   admitted on that lineage, each recorded as one `workflows.caller_write`
-///   row with `arm = "submitter"`, `transport = "stdio"` and the identity
+///   row with `arm = "owner_group_writer"`, `transport = "stdio"` and the identity
 ///   agent as `acting_agent`. FAILS if the gate refuses this server: every
 ///   tool answers with the declared-signer refusal.
 ///

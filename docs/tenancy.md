@@ -2060,6 +2060,10 @@ What to know before relying on it:
   refusal). Attach the identity to `role:platform-operations` only. If it is
   ALSO attached to another role (the custodian role, say), its human must
   hold every role it is attached to before it may write at all.
+* The attachment does not follow the role to its next holder: an attached
+  identity counts only while its OWN human holds the role. If the identity
+  publishes workflow lineages, follow `docs/deploy.md`, "Handing a curated
+  role over", when the role changes hands.
 * The job's later identities (a prompt or model change in the same folder)
   inherit the attachment and keep the group with no operator act. Moving the
   job to another folder, or running the same identity in a second folder,
