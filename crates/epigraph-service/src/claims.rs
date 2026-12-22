@@ -1,29 +1,33 @@
-//! The claim write path's transport-neutral helpers (backlog 371bd58a, split
-//! 3 of 93e01896): the best-effort verb-edge emit a submission's transaction
-//! runs, and the post-commit, author-stamped embedding store.
+//! The claim write path's transport-neutral core (backlog 371bd58a, split 3
+//! of 93e01896): the idempotent claim INSERT with its best-effort verb-edge,
+//! the tenancy it landed in and its DS wiring, all on the caller's
+//! transaction, and the post-commit, author-stamped embedding store.
 //!
 //! They were the MCP server's `claim_helper` functions and moved here
 //! verbatim; `epigraph-mcp`'s `claim_helper` re-exports them, so every call
 //! site there is unchanged. The embed helpers are generic over a
 //! [`ServiceHost`] that can also generate an embedding ([`EmbeddingSource`]):
-//! the MCP server is one, and answers through its own embedder. The edge
-//! helper takes a bare connection and answers a [`ServiceError`], which a
-//! front end maps into its own error (the MCP server's `from_service` answers
-//! a SAVEPOINT failure exactly as its `internal_error` did).
+//! the MCP server is one, and answers through its own embedder. The others
+//! take a bare connection and answer a [`ServiceError`] that keeps the typed
+//! cause, which a front end maps into its own error (the MCP server's
+//! `from_service` answers each exactly as its own mapping did).
 //!
-//! The claim INSERT itself (`create_claim_idempotent`) and `submit_claim`'s
-//! write core are still in `epigraph-mcp`: they take a bare connection and
-//! are called with `?` inside functions that answer the MCP server's error,
-//! which a service function cannot name. See the backlog item's remaining part.
+//! What decides WHETHER a claim is written stays in the MCP server: the
+//! exact-resubmit probe, the novelty gate and the truth seeding (the REST
+//! write is deliberately raw and does not call this module).
 
 use std::future::Future;
 
+use epigraph_core::Claim;
 use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::{ClaimRepository, EdgeRepository};
+use serde_json::json;
 use sqlx::{Acquire, PgConnection};
 
 use crate::ctx::{author_write_authority, ServiceHost};
-use crate::errors::{Fault, ServiceError};
+use crate::errors::{
+    internal_error, internal_error_logged, internal_error_text, Fault, ServiceError,
+};
 
 /// A host that can turn a claim's text into an embedding vector: the MCP
 /// server, through its own embedder. A failure is the provider's text, for
@@ -393,4 +397,253 @@ pub async fn emit_verb_edge_best_effort(
             sp.rollback().await.map_err(fault)
         }
     }
+}
+
+/// Idempotently create a claim by `(content_hash, agent_id)` and emit one
+/// verb-edge marking the submission lifecycle event.
+///
+/// Mirrors the API handler's pattern at routes/claims.rs: dedup via
+/// `ClaimRepository::create_or_get`, then the verb-edge. Each submission
+/// emits exactly one edge: `AUTHORED` when it created the claim
+/// (`was_created`), and `CORROBORATED` on a content-hash dedup hit, which
+/// re-asserts the agent's own claim without writing it (ownership spec P4:
+/// `AUTHORED` means only "wrote or restated").
+///
+/// # This takes a connection, not a pool, and that is the fix
+///
+/// It used to take `&PgPool`, acquire its own checkout for the claim, drop it,
+/// and then emit AUTHORED on a second checkout. Three consequences, all
+/// observed in production:
+///
+/// 1. **The claim committed on its own.** A caller whose trace INSERT was then
+///    refused (`42501` on `reasoning_traces`, the unstamped-connection defect
+///    `epigraph-db/tests/rls_enforcement.rs` pins) got an error with no claim
+///    id, while the claim row survived with no trace, no evidence and no
+///    AUTHORED edge. The log line this function used to carry said so in as
+///    many words: *"claim row persisted as orphan"*.
+/// 2. **The connection could not be the stamped one.** Only
+///    `ScopedPool::begin_as` stamps the tenancy GUCs the 077 policies read, and
+///    it yields a transaction. A pool parameter cannot accept one.
+/// 3. **Each checkout was a separate tenancy context**, so which statements were
+///    admitted depended on which pooled connection each one happened to get.
+///
+/// The caller now owns the transaction — see
+/// `tools::claims::submit_claim` and `tools::memory::memorize` — and passes
+/// `&mut *tx`.
+///
+/// `viewer` is the CALLER's read authority, deliberately distinct from the
+/// author's authority that stamped the connection: the spliced predicate on the
+/// dedup read asks "may this caller see this row", while the session GUCs ask
+/// "may the author write into this group". Both must hold; neither substitutes
+/// for the other.
+///
+/// # Errors
+/// Returns [`ServiceError::Fault`] if `default_decl_for_author` or
+/// `ClaimRepository::create_or_get` fail. A verb-edge failure is not returned
+/// (logged + rolled back to a savepoint, see
+/// [`emit_verb_edge_best_effort`]).
+pub async fn create_claim_idempotent(
+    conn: &mut PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim: &Claim,
+    signer_agent_id: Option<uuid::Uuid>,
+    tool_name: &'static str,
+    edge_key: Option<EdgeSigningKey<'_>>,
+    decl: epigraph_core::TenancyDecl,
+) -> Result<(Claim, bool), ServiceError> {
+    create_claim_idempotent_gated(
+        conn,
+        viewer,
+        claim,
+        signer_agent_id,
+        tool_name,
+        edge_key,
+        decl,
+        None,
+    )
+    .await
+}
+
+/// [`create_claim_idempotent`], recording the novelty gate's outcome for
+/// this submission on its verb-edge (`gate`: the front end's rendered
+/// telemetry, the MCP server's `novelty_gate::GateTelemetry::properties`,
+/// backlog c9e81bb0), so `memory_health_stats` can aggregate the write path's
+/// classifications without a table of its own. `None` writes the edge as
+/// [`create_claim_idempotent`] does.
+///
+/// # Errors
+/// As [`create_claim_idempotent`].
+#[allow(clippy::too_many_arguments)]
+pub async fn create_claim_idempotent_gated(
+    conn: &mut PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim: &Claim,
+    signer_agent_id: Option<uuid::Uuid>,
+    tool_name: &'static str,
+    edge_key: Option<EdgeSigningKey<'_>>,
+    decl: epigraph_core::TenancyDecl,
+    gate: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<(Claim, bool), ServiceError> {
+    // Tenancy declaration. Every MCP writer that reaches this helper
+    // (`submit_claim`, `memorize`, `batch_submit_claims`) resolves it from the
+    // caller's `visibility` / `group_id` through
+    // `ClaimRepository::resolve_write_decl` (team by default, private and public
+    // on request; docs/tenancy/claim-visibility-controls.md) BEFORE the
+    // transaction opens, because a team the author writes only through its human
+    // must be stamped into the transaction (`begin_author_stamped_tx_for`).
+    // `resolve_write_decl` calls `default_decl_for_author` first, so its
+    // refusals (OPL01, OPL02, RVK01) still fire for every visibility.
+    // The signature is persisted with its SIGNER (batch H-b, D1-sig): the author
+    // is `claim.agent_id`, the signer is `signer_agent_id`, and since D1 they
+    // differ for every authenticated caller. `verify_claim` checks the stored
+    // signature against the signer's key. `None` stores no signature, as before.
+    let (claim, was_created) =
+        ClaimRepository::create_or_get_signed(&mut *conn, viewer, claim, decl, signer_agent_id)
+            .await
+            .map_err(internal_error)?;
+
+    let mut properties = json!({"tool": tool_name, "was_created": was_created});
+    if let (Some(gate), Some(props)) = (gate, properties.as_object_mut()) {
+        props.extend(gate);
+    }
+    // A creation is authorship; a dedup hit re-asserts the agent's own claim
+    // and is recorded as a corroboration (ownership spec P4).
+    let relationship = if was_created {
+        epigraph_db::AUTHORED_RELATIONSHIP
+    } else {
+        epigraph_db::CORROBORATED_RELATIONSHIP
+    };
+    emit_verb_edge_best_effort(
+        &mut *conn,
+        claim.agent_id.as_uuid(),
+        "agent",
+        claim.id.as_uuid(),
+        "claim",
+        relationship,
+        Some(properties),
+        tool_name,
+        edge_key,
+    )
+    .await?;
+
+    // Note: the durable `claim.created` event for this submission is emitted
+    // inside `ClaimRepository::create_strict` (which `create_or_get` calls on
+    // the success branch). Centralizing the emit at the repository boundary
+    // ensures all writers — submit_claim, ingest_paper, ingest_workflow,
+    // batch ingestion, API conventions — produce the event, not just the
+    // MCP submit_claim path. See claim.rs::create_strict for the emit site
+    // and crates/epigraph-db/src/repos/event.rs::publish_or_log_conn for
+    // the transactional sink.
+
+    Ok((claim, was_created))
+}
+
+/// The tenancy the claim landed in, read on the write's own transaction
+/// (`ClaimRepository::write_tenancy_report`, D-V4 note included).
+///
+/// # Errors
+/// [`ServiceError::Fault`] if the read fails.
+pub async fn claim_tenancy_report(
+    conn: &mut PgConnection,
+    claim_id: uuid::Uuid,
+    resolved: &epigraph_db::ResolvedWriteDecl,
+    was_created: bool,
+) -> Result<epigraph_db::WriteTenancyReport, ServiceError> {
+    ClaimRepository::write_tenancy_report(conn, claim_id, resolved, was_created)
+        .await
+        .map_err(internal_error)
+}
+
+/// Run `ds_auto::auto_wire_ds_for_claim` INSIDE the submission's own
+/// author-stamped transaction, before COMMIT. A failure is RETURNED.
+///
+/// # Why the DS wiring joined the write transaction
+///
+/// It used to run post-commit on its own stamped transaction and be warn-only.
+/// On failure the tool reported success with `belief: null` over a claim that
+/// had committed without the BBA every consumer's belief read is derived from.
+/// That is the partial-state-behind-a-success-response shape the R3 gate
+/// forbids. The reason it stayed outside was that the wiring was refused
+/// outright on the unstamped pool (`claim_frames` carries no orphan
+/// `*_privacy` policy), and folding a refusal into the write would have
+/// converted a WARN into a total `submit_claim` outage. That reason is gone.
+/// The wiring now runs on the same stamp as the claim, and the rows it writes
+/// (`claim_frames`, `mass_functions`, the cached-belief `UPDATE claims`) take
+/// their tenancy from that claim. If the claim may be written, so may its
+/// wiring. What is left is a genuine failure, and a genuine failure should fail
+/// the submission.
+///
+/// Retrying is safe: nothing committed, `create_claim_idempotent` dedupes on
+/// `(content_hash, agent_id)`, and the Evidence / Trace rows the failed attempt
+/// built were in the rolled-back transaction, so no orphan is left behind.
+///
+/// # THE `was_created` GATE IS THE CALLER'S AND MUST NOT MOVE
+///
+/// Both callers gate this on `was_created` alone, and the asymmetry with the
+/// embed gate (which was deliberately widened) is not an oversight — the two
+/// have OPPOSITE safety properties. Re-running the embed overwrites one vector
+/// with an equivalent one; re-running this COMBINES the same mass a second time
+/// and inflates the claim's belief. This helper therefore takes no view on when
+/// it should run: it is called inside the caller's `if was_created` and that is
+/// where the decision stays.
+///
+/// `persist_truth_from_pignistic` folds the caller's follow-up
+/// `UPDATE claims SET truth_value` into the SAME transaction. `submit_claim`
+/// needs it and `memorize` does not. The UPDATE writes a value DERIVED from the
+/// BBA this wiring just stored, so the two are one fact.
+///
+/// # Errors
+/// An internal [`ServiceError`] naming the step, when the wiring or the
+/// `truth_value` update fails. The caller propagates it and never reaches
+/// COMMIT, so nothing is written.
+pub async fn wire_ds_for_new_claim_in_tx(
+    conn: &mut PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    author_agent_id: uuid::Uuid,
+    claim_id: uuid::Uuid,
+    input: crate::ds_auto::DsAutoInput<'_>,
+    persist_truth_from_pignistic: bool,
+    tool_name: &'static str,
+) -> Result<crate::ds_auto::DsAutoResult, ServiceError> {
+    let result = crate::ds_auto::auto_wire_ds_for_claim(
+        &mut *conn,
+        viewer,
+        claim_id,
+        author_agent_id,
+        input,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(
+            claim_id = %claim_id,
+            tool = tool_name,
+            "ds auto-wire failed inside the submission transaction: {e}. Rolling back the \
+             whole submission; nothing was written"
+        );
+        internal_error_text(format!(
+            "{tool_name}: the claim's Dempster-Shafer belief could not be wired. The \
+             submission was rolled back and nothing was written; retrying is safe."
+        ))
+    })?;
+
+    if persist_truth_from_pignistic {
+        let ds_truth = epigraph_core::TruthValue::clamped(result.pignistic_prob);
+        ClaimRepository::update_truth_value_conn(
+            &mut *conn,
+            epigraph_core::ClaimId::from_uuid(claim_id),
+            ds_truth,
+        )
+        .await
+        .map_err(|e| {
+            internal_error_logged(
+                format!(
+                    "{tool_name}: the truth value derived from the claim's belief could not \
+                     be stored. The submission was rolled back and nothing was written."
+                ),
+                e,
+            )
+        })?;
+    }
+
+    Ok(result)
 }

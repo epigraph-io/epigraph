@@ -1,5 +1,6 @@
 //! The claim write path's helpers in `epigraph_service::claims` (backlog
-//! 371bd58a): defined there and nowhere else, the verb-edge emit keeps its
+//! 371bd58a): defined there and nowhere else (the claim INSERT core
+//! included), the verb-edge emit keeps its
 //! SAVEPOINT semantics, and the post-commit embed stores through the author's
 //! stamp with the host's own embedder, reusing a vector the caller already has.
 
@@ -17,11 +18,15 @@ use uuid::Uuid;
 
 /// The functions only `crates/epigraph-service/src/claims.rs` may define.
 const CLAIMS_ONLY: &[&str] = &[
+    "claim_tenancy_report",
+    "create_claim_idempotent",
+    "create_claim_idempotent_gated",
     "embed_claim_author_stamped",
     "embed_claim_author_stamped_for",
     "emit_verb_edge_best_effort",
     "store_embedding_author_stamped",
     "store_embedding_author_stamped_for",
+    "wire_ds_for_new_claim_in_tx",
 ];
 
 fn crates_root() -> PathBuf {

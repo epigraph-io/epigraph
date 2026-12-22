@@ -820,9 +820,10 @@ async fn write_submission(
         tool_name,
         Some(edge_key),
         sub.tenancy.decl,
-        Some(&sub.gate),
+        Some(sub.gate.properties()),
     )
-    .await?;
+    .await
+    .map_err(from_service)?;
     let claim_uuid = claim.id.as_uuid();
     let tenancy = crate::claim_helper::claim_tenancy_report(
         &mut *conn,
@@ -830,7 +831,8 @@ async fn write_submission(
         &sub.tenancy,
         was_created,
     )
-    .await?;
+    .await
+    .map_err(from_service)?;
 
     // Already validated above, before the claim write. This call can now only
     // fail for server-side reasons; `db_caller_error` keeps those
@@ -1009,7 +1011,8 @@ async fn write_submission(
                 /* persist_truth_from_pignistic */ true,
                 tool_name,
             )
-            .await?,
+            .await
+            .map_err(from_service)?,
         )
     } else {
         // Resubmit (Option B): verb-edges already emitted above, and the canonical

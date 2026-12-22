@@ -1922,15 +1922,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `emit_verb_edge_best_effort` (the AUTHORED edge, with the novelty
     // gate's telemetry since backlog c9e81bb0; `create_claim_idempotent` now
-    // delegates here).
+    // delegates here). (This entry and the next are keyed by their
+    // service-crate path since backlog 371bd58a moved them.)
     (
-        "src/claim_helper.rs",
+        "epigraph-service/src/claims.rs",
         "create_claim_idempotent_gated",
         &["emit_verb_edge_best_effort"],
     ),
     // write: `ClaimRepository::update_truth_value_conn`.
     (
-        "src/claim_helper.rs",
+        "epigraph-service/src/claims.rs",
         "wire_ds_for_new_claim_in_tx",
         &["ClaimRepository::update_truth_value_conn"],
     ),
