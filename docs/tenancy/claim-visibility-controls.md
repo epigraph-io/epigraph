@@ -387,14 +387,18 @@ nothing is changed and the classification is returned as it stands. The repo wra
 (`ClaimRepository::publicize_conn`) answers `not_found` as a missing claim and any refusal as a
 designed refusal, so a caller never sees a partial act.
 
-**The claim's provenance history turns public only in part** (migration 441). Its `provenance_log`
-rows that carry no payload (create, update) become public with it. A row that carries a
-`patch_payload` written while the claim was a group's (a patch's before and after values, a
-`mark_duplicate` reason) keeps its tenancy: that group still reads it, and nobody else does. A patch
-made after the publish is public. So a reader outside the group cannot tell from the ledger that
-earlier patches exist, and must not read it as complete. Narrowing the claim again re-stamps every
-row, and publishing it a second time leaves every payload row then on it with the group. The rows
-about the claim's edges, evidence and traces follow their own record, patches included.
+**The provenance history turns public only in part** (migration 441). The `provenance_log` rows
+about the claim, and about each edge that turns public with it, that carry no payload (create,
+update) become public. A row that carries a `patch_payload` written while the record was a group's
+(a patch's before and after values, a `mark_duplicate` reason) keeps its tenancy: that group still
+reads it, and nobody else does. On an edge two groups co-owned, it stays with members of both. A
+patch made after the publish is public. So a reader outside the group cannot tell from the ledger
+that earlier patches exist, and must not read it as complete.
+
+Narrowing the record again re-stamps its public rows. A row that stayed behind stays with the group
+that wrote it, also when the record is narrowed into a different group. Publishing a second time
+leaves every payload row then on the record with its group. A record moved between groups without
+being published takes all its rows along.
 
 ### 4.3 `epigraph_share_claims_with_team(p_claim_ids uuid[], p_group_id uuid, p_reason text)`
 

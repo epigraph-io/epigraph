@@ -1,22 +1,28 @@
 -- Undo migration 441 (provenance_patch_rows_keep_tenancy, backlog 4e88eb1c):
--- restore 421's `epigraph_provenance_log_follow()` body, under which a claim's
+-- restore 421's `epigraph_provenance_log_follow()` body, under which a record's
 -- patch rows follow it to public.
 --
 -- WHAT IT LEAVES, on purpose:
---   * every ledger row as it is. A payload row 441 kept with its group stays
---     group-visible: the undo publishes nothing. BUT under 421's body the next
---     owner change of its public claim re-stamps it public. List those rows
+--   * every ledger row as it is. A payload row 441 left behind stays with its
+--     group: the undo publishes nothing. BUT under 421's body the next tenancy
+--     change of its record re-stamps it to the record's pair. List those rows
 --     first:
---       SELECT p.id, p.record_id, p.owner_group_id FROM provenance_log p
---         JOIN claims c ON c.id = p.record_id
---        WHERE p.record_type = 'claim' AND p.visibility = 'group'
---          AND c.visibility = 'public';
+--       SELECT p.id, p.record_type, p.record_id, p.owner_group_id
+--         FROM provenance_log p
+--         LEFT JOIN claims c ON p.record_type = 'claim' AND c.id = p.record_id
+--         LEFT JOIN edges  e ON p.record_type = 'edge'  AND e.id = p.record_id
+--        WHERE p.visibility = 'group' AND p.patch_payload IS NOT NULL
+--          AND p.tenancy_basis = 'record'
+--          AND (p.owner_group_id, p.visibility, p.co_owner_group_id)
+--              IS DISTINCT FROM (COALESCE(c.owner_group_id, e.owner_group_id),
+--                                COALESCE(c.visibility, e.visibility),
+--                                e.co_owner_group_id);
 --   * 441's `_sqlx_migrations` row; re-introducing the rule is a NEW migration,
 --     never a re-run of 441.
 --
 -- No binary has to be rolled back first: the operator CLI built with 441
--- accepts both behaviours. An OLDER CLI refuses a batch that touches a public
--- claim with a kept row.
+-- accepts both behaviours. An OLDER CLI refuses a batch that touches a
+-- record with a kept row.
 --
 -- Run on the migration (superuser) DSN. One transaction, idempotent. CREATE OR
 -- REPLACE keeps the function's owner and ACL. To take 421 out as well, run
@@ -34,7 +40,7 @@ DECLARE
 BEGIN
     SELECT md5(p.prosrc) INTO v_got FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_provenance_log_follow()');
-    IF v_got IS DISTINCT FROM '40fcdc24505283003698a5d90954fba5'
+    IF v_got IS DISTINCT FROM '8e0f650704f0576ce615cc5d42fb07e2'
        AND v_got IS DISTINCT FROM '3c5dd9c7235bb6cfc14e20adacf6d961' THEN
         RAISE EXCEPTION '441-undo: epigraph_provenance_log_follow (prosrc md5 %) is neither '
                         '441''s body nor 421''s: a later migration re-stated it. Undo that '

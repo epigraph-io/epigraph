@@ -19,9 +19,9 @@
 //!   about its evidence, edges and reasoning traces (which the claim's
 //!   propagation re-stamps); narrowing a frame or scoping an agent hides
 //!   theirs.
-//! * Except that a claim's patch row is never WIDENED (migration 441, backlog
-//!   4e88eb1c): publishing a claim leaves its earlier patch rows with the group
-//!   that wrote them.
+//! * Except that a patch row is never WIDENED (migration 441, backlog 4e88eb1c):
+//!   publishing a record leaves its earlier patch rows with the group that wrote
+//!   them, and a group the record moves to afterwards does not get them.
 //! * A row whose record does not exist is an ORPHAN: no application session
 //!   reads it, and the backfill classifies existing rows the same way.
 //! * A session records provenance only about a record it reads, and no
@@ -37,9 +37,12 @@
 //! fail on the stranger's first read (it reads the private patch).
 //!
 //! With 421's follow body in force (what `docs/runbooks/441-undo.sql`
-//! restores), `publishing_a_claim_leaves_its_earlier_patch_rows_with_the_group`
-//! and `an_owner_change_of_a_public_claim_does_not_widen_a_kept_patch_row` fail
-//! on the stranger's read of the pre-publish patch.
+//! restores) every `publish...` test and
+//! `an_owner_change_of_a_public_claim_does_not_widen_a_kept_patch_row` fail on
+//! a read of the pre-publish patch. Each arm of 441's condition has a test that
+//! fails without it: (a) those; (b)
+//! `publishing_one_end_of_a_co_owned_edge_keeps_its_patch_with_both_groups`;
+//! (c) `a_group_the_claim_moves_to_later_does_not_get_the_kept_patches`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -943,19 +946,26 @@ async fn a_live_patch_and_the_migration_do_not_deadlock(pool: PgPool) {
     );
 }
 
-/// One claim row written as `ProvenanceRepository::append` writes it, with
+/// One row about `(kind, record)` written as `ProvenanceRepository::append` writes it, with
 /// `action` and no payload; its id.
-async fn payload_free_row(pool: &PgPool, client: Uuid, claim: Uuid, action: &str) -> Uuid {
+async fn payload_free_row(
+    pool: &PgPool,
+    client: Uuid,
+    kind: &str,
+    record: Uuid,
+    action: &str,
+) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO provenance_log \
            (record_type, record_id, action, submitted_by, principal_id, authorization_chain, \
             authorization_type, content_hash, provenance_sig, token_jti, scopes_used) \
-         VALUES ('claim', $1, $2, $3, $3, ARRAY[$3], 'auto_policy', '\\x00', '\\x', \
+         VALUES ($4, $1, $2, $3, $3, ARRAY[$3], 'auto_policy', '\\x00', '\\x', \
                  gen_random_uuid(), ARRAY['claims:write']) RETURNING id",
     )
-    .bind(claim)
+    .bind(record)
     .bind(action)
     .bind(client)
+    .bind(kind)
     .fetch_one(pool)
     .await
     .expect("a payload-free row")
@@ -1010,7 +1020,7 @@ async fn publishable(pool: &PgPool) -> (World, Viewer, Uuid, Uuid) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn publishing_a_claim_leaves_its_earlier_patch_rows_with_the_group(pool: PgPool) {
     let (w, member, home, claim) = publishable(&pool).await;
-    payload_free_row(&pool, w.client, claim, "create").await;
+    payload_free_row(&pool, w.client, "claim", claim, "create").await;
     seeded_row(&pool, w.client, "claim", claim, "before-publish").await;
     // The other claim row the API writes with a payload (a free-text reason).
     sqlx::query(APPEND_SQL)
@@ -1064,42 +1074,89 @@ async fn publishing_a_claim_leaves_its_earlier_patch_rows_with_the_group(pool: P
         "the row keeps the pair it was written with"
     );
 
-    // Narrowing still re-stamps every row, a kept one included: here to a
-    // different group than the one that wrote it.
-    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
-        .bind(claim)
-        .bind(w.group)
-        .execute(&pool)
-        .await
-        .expect("narrow the claim");
+    // Narrowed back to its own group, every row is hidden and none is lost.
+    retenant(&pool, claim, "group", home).await;
     assert!(
         history_as(&w, &w.stranger, claim).await.is_empty(),
         "narrowing hides every row"
     );
     assert_eq!(
-        history_as(&w, &w.member, claim).await,
+        history_as(&w, &member, claim).await,
         all,
-        "every row follows the claim to the group it narrowed to"
+        "the group reads every row of the claim it narrowed"
     );
 
     // Widened again, the row written while public stays with the group too:
     // the ledger does not record that it was once public, and it fails closed.
-    let mut tx = pool.begin().await.expect("tx");
-    sqlx::query("SELECT set_config('epigraph.allow_declassify', 'yes', true)")
-        .execute(&mut *tx)
-        .await
-        .expect("arm the widening");
-    sqlx::query("UPDATE claims SET visibility = 'public' WHERE id = $1")
-        .bind(claim)
-        .execute(&mut *tx)
-        .await
-        .expect("widen again");
-    tx.commit().await.expect("commit");
+    retenant(&pool, claim, "public", home).await;
     assert_eq!(
         history_as(&w, &w.stranger, claim).await,
         strings(&["create"]),
         "after a second widening no payload row is public"
     );
+}
+
+/// A maintenance re-tenant of `claim` to `(visibility, owner)`.
+async fn retenant(pool: &PgPool, claim: Uuid, visibility: &str, owner: Uuid) {
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SELECT set_config('epigraph.allow_declassify', 'yes', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("arm the widening");
+    sqlx::query("UPDATE claims SET visibility = $2, owner_group_id = $3 WHERE id = $1")
+        .bind(claim)
+        .bind(visibility)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await
+        .expect("re-tenant the claim");
+    tx.commit().await.expect("commit");
+}
+
+/// Group A, public, then group B, then group C: B and C read what was public
+/// when they got the claim, never A's private-era patches, which A keeps
+/// reading. The second hop matters: by then the claim's previous tenancy is a
+/// group's again, so a rule that only looked for "was public" would hand them
+/// to C.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_group_the_claim_moves_to_later_does_not_get_the_kept_patches(pool: PgPool) {
+    let (w, member, home, claim) = publishable(&pool).await;
+    let (c_agent, c_group) = fixture::seed_agent_with_group(&pool, "prov-third").await;
+    let third = Viewer::resolve(&pool, c_agent).await.expect("third viewer");
+    payload_free_row(&pool, w.client, "claim", claim, "create").await;
+    seeded_row(&pool, w.client, "claim", claim, "before-publish").await;
+    publish(&w, &member, claim).await;
+    seeded_row(&pool, w.client, "claim", claim, "while-public").await;
+
+    let inherited = strings(&["create", "patch:while-public"]);
+    for (to, reader, hop) in [(w.group, &w.member, "first"), (c_group, &third, "second")] {
+        retenant(&pool, claim, "group", to).await;
+        assert_eq!(
+            history_as(&w, reader, claim).await,
+            inherited,
+            "the {hop} group after the publish read the earlier group's patch"
+        );
+        assert_eq!(
+            history_as(&w, &member, claim).await,
+            strings(&["patch:before-publish"]),
+            "the group that wrote the patch still reads it, and nothing newer"
+        );
+    }
+    assert_eq!(pair_of(&pool, "before-publish").await.1, home);
+}
+
+/// A claim that moves between groups WITHOUT being published takes every row
+/// along, payload or not, as 421 does: the new group has the claim's history.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_move_between_groups_still_takes_the_patches_along(pool: PgPool) {
+    let (w, member, _, claim) = publishable(&pool).await;
+    seeded_row(&pool, w.client, "claim", claim, "moved-patch").await;
+    retenant(&pool, claim, "group", w.group).await;
+    assert_eq!(
+        history_as(&w, &w.member, claim).await,
+        strings(&["patch:moved-patch"])
+    );
+    assert!(history_as(&w, &member, claim).await.is_empty());
 }
 
 /// 441's condition reads where the claim now is, not where it was: an owner
@@ -1108,7 +1165,7 @@ async fn publishing_a_claim_leaves_its_earlier_patch_rows_with_the_group(pool: P
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_owner_change_of_a_public_claim_does_not_widen_a_kept_patch_row(pool: PgPool) {
     let (w, member, home, claim) = publishable(&pool).await;
-    let create = payload_free_row(&pool, w.client, claim, "create").await;
+    let create = payload_free_row(&pool, w.client, "claim", claim, "create").await;
     seeded_row(&pool, w.client, "claim", claim, "before-publish").await;
     publish(&w, &member, claim).await;
 
@@ -1142,24 +1199,86 @@ async fn an_owner_change_of_a_public_claim_does_not_widen_a_kept_patch_row(pool:
     );
 }
 
-/// 441 touches a claim's rows only: evidence, trace and edge rows follow their
-/// record in both directions, as 421 left them.
+/// Publishing a claim publishes its edges to public claims. An edge's patch
+/// rows carry a payload too, and stay with the group; the edge's and the
+/// evidence's payload-free rows are published with them.
 #[sqlx::test(migrations = "../../migrations")]
-async fn publishing_a_claim_still_widens_the_rows_of_its_derived_records(pool: PgPool) {
-    let (w, member, _, claim) = publishable(&pool).await;
+async fn publishing_an_edge_leaves_its_earlier_patch_rows_with_the_group(pool: PgPool) {
+    let (w, member, home, claim) = publishable(&pool).await;
     let evidence = fixture::seed_evidence(&pool, claim, "document").await;
     let other = fixture::seed_public_claim(&pool, w.member_agent, "prov other end").await;
     let edge = fixture::seed_edge(&pool, claim, other).await;
-    seeded_row(&pool, w.client, "evidence", evidence, "evidence-row").await;
-    seeded_row(&pool, w.client, "edge", edge, "edge-row").await;
+    payload_free_row(&pool, w.client, "evidence", evidence, "create").await;
+    payload_free_row(&pool, w.client, "edge", edge, "create").await;
+    seeded_row(&pool, w.client, "edge", edge, "edge-before").await;
     assert!(
-        markers_as(&w, &w.stranger).await.is_empty(),
-        "calibration: both records start private"
+        history_as(&w, &w.stranger, edge).await.is_empty(),
+        "calibration: the edge starts private"
     );
+
+    publish(&w, &member, claim).await;
+    seeded_row(&pool, w.client, "edge", edge, "edge-after").await;
+
+    assert_eq!(
+        history_as(&w, &w.stranger, evidence).await,
+        strings(&["create"])
+    );
+    assert_eq!(
+        history_as(&w, &w.stranger, edge).await,
+        strings(&["create", "patch:edge-after"]),
+        "a stranger reads the published edge's rows, and no earlier payload"
+    );
+    assert_eq!(
+        history_as(&w, &member, edge).await,
+        strings(&["create", "patch:edge-after", "patch:edge-before"]),
+        "the group that wrote the patch still reads it"
+    );
+    assert_eq!(
+        pair_of(&pool, "edge-before").await,
+        ("group".to_string(), home, None, "record".to_string())
+    );
+}
+
+/// An edge between two groups' claims is read by members of BOTH. When one end
+/// is published the edge becomes the other group's alone, which is wider: a
+/// member of only that group reads the edge and its payload-free rows, and not
+/// the patch written while both were needed. A member of both still reads it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publishing_one_end_of_a_co_owned_edge_keeps_its_patch_with_both_groups(pool: PgPool) {
+    let (w, member, home, claim) = publishable(&pool).await;
+    let edge = fixture::seed_edge(&pool, claim, w.private_claim).await;
+    payload_free_row(&pool, w.client, "edge", edge, "create").await;
+    seeded_row(&pool, w.client, "edge", edge, "co-owned-patch").await;
+    let (_, owner, co, _) = pair_of(&pool, "co-owned-patch").await;
+    assert_eq!(
+        std::collections::BTreeSet::from([Some(owner), co]),
+        std::collections::BTreeSet::from([Some(home), Some(w.group)]),
+        "calibration: the edge is co-owned"
+    );
+    assert!(history_as(&w, &w.member, edge).await.is_empty());
+
     publish(&w, &member, claim).await;
     assert_eq!(
-        markers_as(&w, &w.stranger).await,
-        strings(&["edge-row", "evidence-row"]),
+        history_as(&w, &w.member, edge).await,
+        strings(&["create"]),
+        "a member of one group reads the edge's history without the co-owned patch"
+    );
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'reader')",
+    )
+    .bind(home)
+    .bind(w.member_agent)
+    .execute(&pool)
+    .await
+    .expect("the member joins the publisher's group");
+    let both = Viewer::resolve(&pool, w.member_agent)
+        .await
+        .expect("both viewer");
+    assert_eq!(
+        history_as(&w, &both, edge).await,
+        strings(&["create", "patch:co-owned-patch"]),
+        "a member of both groups still reads it"
     );
 }
 

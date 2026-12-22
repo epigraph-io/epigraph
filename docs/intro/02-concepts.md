@@ -93,8 +93,8 @@ Three rules fall out of this pattern:
    create*, not what the audit log records.
 
    Who may *read* a row follows its record, with one exception: when a
-   claim is published, patches recorded while it was private stay
-   readable only by the group that wrote them. The history a public
+   claim or edge is published, patches recorded while it was private
+   stay readable only by the group that wrote them. The history a public
    reader sees can therefore be partial.
 
 A useful mental check when modelling new data: ask "does this thing
