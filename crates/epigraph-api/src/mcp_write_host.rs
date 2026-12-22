@@ -62,17 +62,18 @@ impl McpWriteHost {
     /// [`ApiError::ServiceUnavailable`] when the API has no signing key
     /// ([`NO_SIGNING_KEY`]) or no `ScopedPool` ([`NO_SCOPED_POOL`]).
     pub fn from_state(state: &AppState) -> Result<Self, ApiError> {
-        let unavailable = |service: &str| ApiError::ServiceUnavailable {
-            service: service.to_string(),
-        };
         let signer = state
             .edge_signer
             .as_ref()
-            .ok_or_else(|| unavailable(NO_SIGNING_KEY))?;
+            .ok_or_else(|| ApiError::ServiceUnavailable {
+                service: NO_SIGNING_KEY.to_string(),
+            })?;
         let scoped = state
             .scoped
             .clone()
-            .ok_or_else(|| unavailable(NO_SCOPED_POOL))?;
+            .ok_or_else(|| ApiError::ServiceUnavailable {
+                service: NO_SCOPED_POOL.to_string(),
+            })?;
         Ok(Self {
             ctx: Ctx::for_attesting_signer(
                 state.db_pool.clone(),
