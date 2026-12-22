@@ -126,6 +126,8 @@ DECLARE t text;
           -- ---- agent identity lineage (161) -----------------------------
           -- FORCEd by 161 at creation, same precedent and reason.
           'agent_prompt_blobs','agent_prompt_snapshots','agent_succession',
+          -- FORCEd by 444 at creation, the same kind.
+          'agent_prompt_snapshot_parts',
           -- ---- role-to-group bindings (165) ------------------------------
           -- FORCEd by 165 at creation, same precedent and reason.
           'group_role_bindings',
