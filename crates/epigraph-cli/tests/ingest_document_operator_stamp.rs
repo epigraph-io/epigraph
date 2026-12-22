@@ -182,7 +182,10 @@ async fn ingest(pool: &PgPool, login: Login, signer: &Signer, extra: &[&str]) ->
         .env("EPIGRAPH_INGEST_AGENT_KEY", &signer.key_hex)
         .env("DATABASE_URL", &dsn)
         .env("MAINTENANCE_DATABASE_URL", &dsn)
-        .env("RUST_LOG", "warn")
+        // The default log filter is part of what is pinned: no RUST_LOG, and
+        // no `.env` found from the working directory to set one.
+        .env_remove("RUST_LOG")
+        .current_dir(std::env::temp_dir())
         .env_remove("OPENAI_API_KEY")
         .output()
         .expect("spawn ingest-document");

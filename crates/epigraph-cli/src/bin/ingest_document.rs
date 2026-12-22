@@ -92,7 +92,10 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "epigraph_cli=info,epigraph_mcp=info,epigraph_service=info"
+                // `tenancy=warn` carries the walk's `tenancy.scoped_write` lines:
+                // an ingest that names no principal, and each claim the
+                // document's `labels` were withheld from.
+                "epigraph_cli=info,epigraph_mcp=info,epigraph_service=info,tenancy=warn"
                     .parse()
                     .unwrap()
             }),

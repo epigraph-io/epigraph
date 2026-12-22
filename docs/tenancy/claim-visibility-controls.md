@@ -136,7 +136,8 @@ Added to:
   withheld ones are counted in `converged_claims_caller_labels_withheld`), and the edges' recorded
   writer, so an edge between two public claims belongs to the agent's home group, not the world
   (docs/tenancy.md, "Edges between public claims are their writer's (120)"). An agent whose groups
-  cannot be read is not stamped: labels are withheld and stderr says so.
+  cannot be read is not stamped: labels are withheld and stderr says so (a `tenancy` warning, which
+  the default log filter shows).
   `do_ingest_document` / `do_ingest_document_spine`, the core the tools and the CLI share, take the
   choice as a required argument and have no defaulted wrapper. A test harness that needs a public
   paper passes `VisibilityChoice::Public` explicitly.
