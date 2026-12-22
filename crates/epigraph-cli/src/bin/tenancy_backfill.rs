@@ -1966,6 +1966,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // CLOSED — its UPDATE of the FORCEd `claims` is RLS-filtered and it raises
     // "not found" — so the stake is the admin path silently OFF.
     ("epigraph_admin_patch_claim", 111),
+    // 443, the scope-gated signature revocation. Deferred for 111's reason and
+    // fails CLOSED the same way: under a non-bypassing owner its writes are
+    // refused by the tenancy policies, so the stake is revocation silently OFF.
+    ("epigraph_revoke_claim_signature", 443),
     // 112, the admin audit row for a write that needs no definer of its own
     // (batch H-b review, the workflow admin arm). Under a non-bypassing owner it
     // fails CLOSED: `security_events_append` refuses the row and the admin
@@ -3814,6 +3818,13 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
 /// checked. Module scope so the tests can hold it against
 /// [`DEFERRED_DEFINER_FUNCTIONS`] (backlog a2b079a1).
 const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
+    // 443: called by the request path on the caller's own stamp; it re-checks
+    // the grant on the token's client record itself.
+    (
+        "epigraph_revoke_claim_signature",
+        "public.epigraph_revoke_claim_signature(uuid, uuid, uuid, text, uuid, bytea)",
+        true,
+    ),
     // 413: the source-end ownership predicate. Read by the tenancy trigger and
     // the publicize definer as their (maintenance) owner; the application
     // role never calls it.

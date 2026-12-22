@@ -43,6 +43,7 @@ pub mod claim_ingest;
 pub mod claim_retraction;
 pub mod claim_role;
 pub mod claim_shift;
+pub mod claim_signature_revocation;
 pub mod claim_theme;
 pub mod claim_version;
 pub mod claim_visibility;
@@ -231,6 +232,9 @@ pub use claim_retraction::{
     Retraction, RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
 };
 pub use claim_shift::ShiftedPair;
+pub use claim_signature_revocation::{
+    ClaimSignatureRevocationRepository, PriorRevocation, RevokeSignature, SignatureRevocation,
+};
 pub use claim_theme::{
     centroid_columns_for_dim, BoundaryClaimRow, ClaimThemeRepository, ClaimThemeRow,
     DistantClaimsRow, NeighbourhoodThemeCoverage, RecomputedThemeRow, SplitCandidateRow,

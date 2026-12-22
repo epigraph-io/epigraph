@@ -108,6 +108,12 @@ pub const CUS04: &str = "CUS04";
 /// `claims:admin`, but its client record grants no live `claims:admin` to the
 /// principal. The agent-key routes answer it on the admin audit write.
 pub const ADM02: &str = "ADM02";
+
+/// `SGR02: ` as `42501` (migration 443): the token carries
+/// `claims:revoke-signature`, but its client record holds no live grant of it
+/// for the session's principal.
+pub const REVOKE_SIGNATURE_GRANT_REFUSED: &str = "SGR02";
+
 /// `AK02: ` as `42501` (migrations 161, 162, 163, 239): a `signing` (or
 /// `identity-legacy`) agent key is attested state, changed only by the host's
 /// identity registration or a maintenance session.
@@ -377,6 +383,9 @@ pub const REGISTRY: &[RefusalCode] = &[
     // the admin grant check (111, 112, 237, 252), all as 42501.
     in_42501(AK02, Answer::Route), in_42501(AK03, Answer::Route),
     in_42501(ADM02, Answer::Route),
+    // Migration 443: the claim-signature revocation's grant check, answered
+    // by its one route.
+    in_42501(REVOKE_SIGNATURE_GRANT_REFUSED, Answer::Route),
     // Migrations 161, 268 and 276: the prompt history's reader.
     sqlstate(PROMPT_HISTORY_REFUSED, Answer::Route),
     // Migration 120's cascade-deferral definer, answered by the supersede
@@ -741,6 +750,10 @@ mod tests {
         assert_eq!(route_code(&q("42501", "AK02: x")), Some(AK02));
         assert_eq!(route_code(&q("42501", "AK03: x")), Some(AK03));
         assert_eq!(route_code(&q("42501", "ADM02: x")), Some(ADM02));
+        assert_eq!(
+            route_code(&q("42501", "SGR02: x")),
+            Some(REVOKE_SIGNATURE_GRANT_REFUSED)
+        );
         assert_eq!(route_code(&q("42501", "CX03: x")), Some("CX03"));
         assert_eq!(
             route_code(&q("AID06", "AID06: x")),

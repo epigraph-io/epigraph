@@ -7399,6 +7399,26 @@ the commit that closes it. No block is open.
   edges WHERE upper(relationship) = 'CORROBORATED' GROUP BY 1, 2, 3`. Undo:
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
+- **443**: `revoke_claim_signature` (backlog 02962931).
+  `POST /api/v1/claims/:id/revoke-signature` cleared the signature on an unstamped application
+  transaction, which `claims_tenancy` refuses, so on the application role it revoked nothing. Adds
+  `epigraph_revoke_claim_signature(client, jti, claim, reason, superseded_by, expected_prefix)`,
+  111's template (SECURITY DEFINER, OWNER `epigraph_maintenance`, `pg_catalog, pg_temp`, EXECUTE to
+  `epigraph_app`, none to PUBLIC). The revoker is the session principal (`SGR01`, 42501, when absent
+  or elevated); the `claims:revoke-signature` grant is re-checked on the token's client record
+  (`SGR02`, 42501); a claim, or a `superseded_by`, the session does not read is answered as a missing
+  id. It locks the claim, writes the `claim_signature_revocations` row, nulls `signature` and
+  `signer_id`, and appends a `claims.revoke_signature` security event, all or nothing. The act stays
+  a scope act: it does not ask for write authority over the claim's owning group. **Residual:** the
+  principal is a session setting, as for every rule keyed on it. No table, policy or existing
+  function changes. Pinned by `epigraph-api/tests/revoke_signature_app_role.rs`,
+  `epigraph-db/tests/revoke_claim_signature_443.rs` and
+  `schema_contract.rs::migration_443_revoke_signature_definer_is_owned_and_granted`. Undo:
+  `docs/runbooks/443-undo.sql` (roll the binary back FIRST). **Deploy order:** migrate, then the
+  binary; the binary on a database below 443 fails each revocation (42883), nothing written.
+  **Predeploy check** (who gains a working revocation): count the active `oauth_clients` whose
+  `granted_scopes` hold `claims:revoke-signature`; 014 gave it to every human client that could write
+  claims. **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations
 

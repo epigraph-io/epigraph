@@ -2754,6 +2754,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `bba_retract.rs`.",
     ),
     (
+        "claim_signature_revocation.rs",
+        "revoke_conn",
+        "WRITE through migration 443's SECURITY DEFINER `epigraph_revoke_claim_signature` \
+         (backlog 02962931). The function takes the revoker from the session's \
+         `epigraph.principal_id`, re-checks the token's `oauth_clients` grant and applies the \
+         read control itself, from the same session GUCs a Viewer is stamped from: a claim that \
+         is neither public nor in `epigraph_session_groups()` is `not_found`, the answer a \
+         random id gets. No FROM is left for a viewer splice. Pinned by \
+         `revoke_signature_app_role.rs`.",
+    ),
+    (
         "claim.rs",
         "admin_patch_claim_conn",
         "WRITE through migration 111's SECURITY DEFINER `epigraph_admin_patch_claim` (batch H-b, \

@@ -1,0 +1,173 @@
+//! Migration 443's `epigraph_revoke_claim_signature` (backlog 02962931), the
+//! arms the HTTP suite (`epigraph-api/tests/revoke_signature_app_role.rs`)
+//! cannot reach: a session with no principal, two concurrent revocations, and
+//! the undo.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const CALL: &str = "SELECT public.epigraph_revoke_claim_signature($1, gen_random_uuid(), $2, \
+                    'drifted', NULL, NULL) ->> 'status'";
+
+/// A public signed claim of another agent, and a revoker with a live grant.
+async fn seed(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
+    let (author, _) = fixture::seed_agent_with_group(pool, "author").await;
+    let (revoker, _) = fixture::seed_agent_with_group(pool, "revoker").await;
+    let claim = fixture::seed_public_claim(pool, author, "a signed claim").await;
+    sqlx::query(
+        "UPDATE claims SET signature = decode(repeat('ab', 64), 'hex'), signer_id = $2 \
+          WHERE id = $1",
+    )
+    .bind(claim)
+    .bind(author)
+    .execute(pool)
+    .await
+    .expect("sign the claim");
+    let client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, agent_id) \
+         VALUES ($1, $1::text, 'revoker client', 'human', ARRAY['claims:revoke-signature'], \
+                 ARRAY['claims:revoke-signature'], 'active', $2)",
+    )
+    .bind(client)
+    .bind(revoker)
+    .execute(pool)
+    .await
+    .expect("seed the client");
+    (revoker, client, claim)
+}
+
+/// `(claim is signed, audit rows)`.
+async fn outcome(pool: &PgPool, claim: Uuid) -> (bool, i64) {
+    sqlx::query_as(
+        "SELECT signature IS NOT NULL, \
+                (SELECT count(*) FROM claim_signature_revocations r WHERE r.claim_id = c.id) \
+           FROM claims c WHERE id = $1",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("outcome")
+}
+
+/// Revoke as `principal` on the application role; the status or the refusal.
+async fn revoke(pool: PgPool, principal: Option<Uuid>, client: Uuid, claim: Uuid) -> String {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL ROLE epigraph_app")
+        .execute(&mut *tx)
+        .await
+        .expect("the application role");
+    sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+        .bind(principal.map(|p| p.to_string()).unwrap_or_default())
+        .execute(&mut *tx)
+        .await
+        .expect("stamp");
+    match sqlx::query_scalar::<_, String>(CALL)
+        .bind(client)
+        .bind(claim)
+        .fetch_one(&mut *tx)
+        .await
+    {
+        Ok(status) => {
+            tx.commit().await.expect("commit");
+            status
+        }
+        Err(e) => {
+            let db = e.as_database_error().expect("a database refusal");
+            format!(
+                "{} {}",
+                db.code().unwrap_or_default(),
+                db.message().split(':').next().unwrap_or_default()
+            )
+        }
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_session_with_no_principal_is_refused(pool: PgPool) {
+    let (_, client, claim) = seed(&pool).await;
+    assert_eq!(
+        revoke(pool.clone(), None, client, claim).await,
+        "42501 SGR01"
+    );
+    assert_eq!(outcome(&pool, claim).await, (true, 0), "nothing written");
+}
+
+/// The row lock is taken before the signature is judged, so the loser of a
+/// race finds the claim unsigned instead of auditing the same signature twice.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_concurrent_revocations_write_one_audit_row(pool: PgPool) {
+    let (revoker, client, claim) = seed(&pool).await;
+    // Hold the claim's row so both callers are waiting before either decides.
+    let mut hold = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(claim)
+        .execute(&mut *hold)
+        .await
+        .expect("hold the row");
+    let calls: Vec<_> = (0..2)
+        .map(|_| tokio::spawn(revoke(pool.clone(), Some(revoker), client, claim)))
+        .collect();
+    // Read on the pool: inside `hold` the activity view is cached at first read.
+    let mut waiting = 0_i64;
+    for _ in 0..200 {
+        waiting = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND query LIKE '%epigraph_revoke_claim_signature%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("waiters");
+        if waiting == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(waiting, 2, "CALIBRATION: both callers wait on the row");
+    hold.commit().await.expect("release");
+
+    let mut statuses = Vec::new();
+    for call in calls {
+        statuses.push(call.await.expect("join"));
+    }
+    statuses.sort();
+    assert_eq!(statuses, ["not_signed", "revoked"]);
+    assert_eq!(outcome(&pool, claim).await, (false, 1));
+}
+
+/// The undo, run twice, drops the function and keeps the records; 443
+/// re-applies.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_443_undo_drops_only_the_function(pool: PgPool) {
+    let (revoker, client, claim) = seed(&pool).await;
+    assert_eq!(
+        revoke(pool.clone(), Some(revoker), client, claim).await,
+        "revoked"
+    );
+    for _ in 0..2 {
+        sqlx::raw_sql(include_str!("../../../docs/runbooks/443-undo.sql"))
+            .execute(&pool)
+            .await
+            .expect("the undo");
+    }
+    let gone = revoke(pool.clone(), Some(revoker), client, claim).await;
+    assert!(gone.starts_with("42883"), "the function is gone: {gone}");
+    assert_eq!(outcome(&pool, claim).await, (false, 1), "the record stays");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/443_revoke_claim_signature.sql"
+    ))
+    .execute(&mut *tx)
+    .await
+    .expect("443 re-applies");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        revoke(pool.clone(), Some(revoker), client, claim).await,
+        "not_signed"
+    );
+}
