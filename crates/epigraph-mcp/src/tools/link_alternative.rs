@@ -265,6 +265,7 @@ async fn rival_workflows_gate(
             viewer,
             id,
             "link_alternative",
+            epigraph_db::Control::Writer,
             &not_found,
         )
         .await?;

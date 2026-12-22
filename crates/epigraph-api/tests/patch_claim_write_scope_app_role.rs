@@ -21,8 +21,10 @@
 //!
 //! The refused claim is the shape `update_labels` pins over MCP: PUBLIC (so the
 //! caller can read it, and the 404 for an unreadable claim does not fire),
-//! AUTHORED by the caller (so the Rust ownership gate admits it), and OWNED by
-//! another group (so only the database can refuse it).
+//! AUTHORED by the caller, and OWNED by another group. Since ownership P1 the
+//! route's own gate keys on the owning group, not the author, so it refuses
+//! that caller first (coded `not_claim_writer`), on both shapes; the database
+//! WITH CHECK on the stamp stays behind it.
 #![cfg(feature = "db")]
 
 mod viewer_fixture;
@@ -206,10 +208,17 @@ async fn assert_unwritable_group_is_refused(pool: PgPool, state: AppState, label
     )
     .await;
     match res {
-        Err(ApiError::Forbidden { ref reason }) => assert!(
-            reason.contains("nothing was written") && !reason.contains(&other_group.to_string()),
-            "{label}: the 403 says nothing was written and does not name the group: {reason}"
-        ),
+        Err(ApiError::ClaimNotWritable {
+            claim_id,
+            ref message,
+        }) => {
+            assert_eq!(claim_id, claim, "{label}: the refusal names the claim");
+            assert!(
+                message.contains("nothing was written")
+                    && !message.contains(&other_group.to_string()),
+                "{label}: the 403 says nothing was written and does not name the group: {message}"
+            );
+        }
         other => panic!(
             "{label}: an author without write authority over the owning group must get 403, \
              got {other:?}"

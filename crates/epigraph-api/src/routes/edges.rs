@@ -122,6 +122,11 @@ use epigraph_db::EdgeRepository;
 /// is written only by the act that does (`epigraph_db::authored_act`), and
 /// `create_edge` refuses it by name (`epigraph_db::AUTHORED_ACT_ONLY_REFUSAL`).
 ///
+/// `CORROBORATED` is not here in any spelling (ownership spec P4): the record
+/// of an agent re-asserting a claim is written only by the re-assertion act
+/// (`epigraph_db::corroborated_act`), and `create_edge` refuses it by name
+/// (`epigraph_db::CORROBORATED_ACT_ONLY_REFUSAL`).
+///
 /// The equivalence pair (backlog c64875db): `SAME_MEANING_AS` is the
 /// belief-neutral identity link and the lower-case `equivalent_to` is evidence
 /// of equivalence (the `edges_auto_factor` trigger gives it an
@@ -775,6 +780,9 @@ pub struct NeighborhoodResponse {
 /// - `AUTHORED`, in any spelling but the lower-case `authored`, is refused by
 ///   name: only the act that writes or restates a claim writes it
 ///   (`epigraph_db::AUTHORED_ACT_ONLY_REFUSAL`, AUT01, 400)
+/// - `CORROBORATED`, in every spelling, is refused by name: only the act that
+///   re-asserts a claim writes it (`epigraph_db::CORROBORATED_ACT_ONLY_REFUSAL`,
+///   COR01, 400)
 /// - an edge that credits an agent with content, in either direction
 ///   (`epigraph_db::credited_agent_end`: `asserts` / `authored` /
 ///   `generated` FROM an agent, in any case, though every spelling of
@@ -888,6 +896,16 @@ pub async fn create_edge(
     // body names (backlog 5fb527c4). After the ingest-only check, so an
     // `AUTHORED` edge into or out of a paper keeps that check's refusal.
     if let Some(reason) = epigraph_db::authored_act_only_refusal(&request.relationship) {
+        return Err(ApiError::ValidationError {
+            field: "relationship".to_string(),
+            reason: reason.to_string(),
+        });
+    }
+    // The re-assertion record (ownership spec P4), in EVERY spelling: that an
+    // agent said again what a claim says is written by the re-assertion act
+    // alone (a dedup hit, a novelty-gate attach, an author's re-submit),
+    // never here, whatever the source.
+    if let Some(reason) = epigraph_db::corroborated_act_only_refusal(&request.relationship) {
         return Err(ApiError::ValidationError {
             field: "relationship".to_string(),
             reason: reason.to_string(),
@@ -1308,8 +1326,10 @@ pub async fn create_edge(
 /// already retracted), and 403 `not_owner` when the caller can see it but it is
 /// another writer's or an administrative edge (migration 120, D8). A public
 /// `executes` edge of a PUBLIC workflow is refused 403 `WEX01` whoever owns it
-/// (migration 413's guard, in `EdgeRepository::retract_by_id`): a public
-/// plan's membership changes only through `delete_step`.
+/// (in `EdgeRepository::retract_by_id`): a public plan's membership changes
+/// only through `delete_step`. Any other `executes` edge of a workflow needs a
+/// live admin of the WORKFLOW's owner group (403 `WEX02`; 404 when the caller
+/// cannot read the workflow).
 #[cfg(feature = "db")]
 pub async fn delete_edge(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1620,8 +1640,10 @@ pub async fn create_hierarchical_edge(
 /// overwritten by the patch, new keys are added.
 ///
 /// A public `executes` edge of a PUBLIC workflow is refused 403 `WEX01` whoever owns
-/// it (migration 413's guard, in
-/// `EdgeRepository::update_valid_to_and_properties`), with nothing written.
+/// it (in `EdgeRepository::update_valid_to_and_properties`), with nothing
+/// written. Any other `executes` edge of a workflow needs a live admin of the
+/// WORKFLOW's owner group (403 `WEX02`; 404 when the caller cannot read the
+/// workflow).
 ///
 /// Edges previously had no in-place lifecycle update path — retiring an
 /// edge required DELETE + POST, which loses audit. PATCH closes that gap.
@@ -3423,6 +3445,26 @@ mod tests {
         }
         for r in ["AUTHORED", "Authored", "authored"] {
             assert!(!is_valid_relationship(r), "{r}");
+        }
+    }
+
+    /// `CORROBORATED` is the re-assertion act's alone (ownership spec P4): no
+    /// spelling of it is in the allow-list, so the coded refusal in
+    /// `create_edge` is the only answer a caller gets for it, while the
+    /// evidence relationship `corroborates` stays allowed in both spellings.
+    #[test]
+    fn the_act_only_corroborated_is_not_in_the_allow_list() {
+        for r in VALID_RELATIONSHIPS {
+            assert!(
+                !epigraph_db::is_act_only_corroborated(r),
+                "{r} is the act-only CORROBORATED"
+            );
+        }
+        for r in ["CORROBORATED", "Corroborated", "corroborated"] {
+            assert!(!is_valid_relationship(r), "{r}");
+        }
+        for r in ["corroborates", "CORROBORATES"] {
+            assert!(is_valid_relationship(r), "{r}");
         }
     }
 

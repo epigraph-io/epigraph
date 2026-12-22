@@ -1,16 +1,13 @@
 //! `deprecate_workflow` answers a ROW-SECURITY refusal of its write as a
 //! designed refusal, not an opaque internal error (backlog ab353d54).
 //!
-//! Since the delegate arm was added, the workflow authority gate admits a
-//! DELEGATE: an agent whose live operator link names the workflow's submitter, acting
-//! on a live delegated run token. That delegate writes the groups of its own
-//! stamp (its own, and its operator's personal group through the link), not
-//! necessarily the group that owns the workflow's claims. On a PUBLIC plan
-//! those claims pass row security's read side, so the deprecation UPDATE is
-//! refused at the claims tenancy policy's WITH CHECK (`42501`, `new row
-//! violates row-level security policy`), the transaction aborted and nothing
-//! written. The flat path, which has no gate, reaches the same refusal for
-//! any caller that reads a public flat workflow claim it does not write.
+//! A caller the workflow authority gate ADMITS (a live admin of the plan row's
+//! owner group) may still write no group of a CLAIM the plan executes: the row
+//! and the claims are owned separately. A public claim passes row security's
+//! read side, so the write is refused at the tenancy policy's WITH CHECK and
+//! the transaction aborted, nothing written. (A delegate of the submitter, and
+//! since ruling 99bf36ee a `claims:admin` token, are refused by the gate,
+//! which the tests pin too.)
 //!
 //! Both arms run on the APPLICATION ROLE (`epigraph_app`, no BYPASSRLS), the
 //! only place the refusal exists; seeding runs on the superuser harness.
@@ -161,12 +158,12 @@ async fn public_plan(pool: &PgPool, canonical: &str, submitter: Uuid) -> (Uuid, 
     (wf, claims)
 }
 
-async fn truth(pool: &PgPool, wf: Uuid) -> f64 {
-    sqlx::query_scalar("SELECT truth_value FROM workflows WHERE id = $1")
+async fn retired(pool: &PgPool, wf: Uuid) -> bool {
+    sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM workflows WHERE id = $1")
         .bind(wf)
         .fetch_one(pool)
         .await
-        .expect("truth_value")
+        .expect("retired_at")
 }
 
 async fn is_current(pool: &PgPool, claim: Uuid) -> bool {
@@ -185,20 +182,17 @@ fn params(id: Uuid) -> DeprecateWorkflowParams {
     }
 }
 
-/// A delegate the gate admits (its live link names the submitter, on a live
-/// delegated run token) but that does not write the group owning the
-/// workflow gets a designed refusal naming the missing group write, and
-/// nothing is written. The refusal is not the gate's: the gate's own text is
-/// absent, so the gate admitted the delegate and the write was refused.
+/// A caller the gate ADMITS but whose stamp does not write the group of the
+/// plan's claims gets a designed refusal, never the redacted internal error,
+/// and nothing is written: here an admin of the row's owner group, after the
+/// row moved to that group while its claims stayed with their author. The
+/// refusal is row security's: the gate's own text is absent.
 ///
-/// On the hierarchical path the refusal now comes from the ROW, before any
-/// claim is touched: since migration 237 a `workflows` UPDATE reaches only a
-/// row whose owner group the caller writes, so the row write matches nothing
-/// and `refuse_a_live_row_left_behind` answers INVALID_PARAMS by name. The
-/// claims' row-security refusal (INVALID_REQUEST, this file's subject) is
-/// what the flat path below still reaches.
+/// A delegate of the submitter and a live `claims:admin` grant are refused BY
+/// the gate: neither administers the owner group (ruling 99bf36ee removed the
+/// admin arm from retirements; it used to be this test's admitted caller).
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_gate_admitted_delegate_without_group_write_gets_a_designed_refusal(pool: PgPool) {
+async fn a_gate_admitted_caller_without_group_write_gets_a_designed_refusal(pool: PgPool) {
     let d = delegation::live_delegation(&pool, "deprecate-rls").await;
     let (wf, claims) = public_plan(&pool, "ab353d54-delegate-plan", d.operator).await;
     let server = app_role_http_session(&pool, 0x71).await;
@@ -213,38 +207,75 @@ async fn a_gate_admitted_delegate_without_group_write_gets_a_designed_refusal(po
         Some(&delegate_token(&d)),
     )
     .await
-    .expect_err("row security refuses the delegate's deprecation");
+    .expect_err("the gate refuses the delegate");
+    let msg = err.message.to_string();
+    assert!(
+        msg.contains("of the workflow's owner group") && msg.contains(NOTHING_WRITTEN),
+        "the delegate is refused by the owner-group gate: {msg}"
+    );
+
+    let (admin_token, admin_viewer) = common::granted_server_admin(&server, &pool).await;
+    let err = tools::workflows::deprecate_workflow(
+        &server,
+        &admin_viewer,
+        params(wf),
+        Some(&admin_token),
+    )
+    .await
+    .expect_err("the gate refuses a claims:admin token");
+    let msg = err.message.to_string();
+    assert!(
+        msg.contains("is not a live admin of the workflow's owner group")
+            && !msg.contains("claims:admin"),
+        "claims:admin is no arm of a retirement: {msg}"
+    );
+
+    let (admin, admin_token, _) = seed_caller(&pool, &["claims:write"]).await;
+    let group = common::personal_group_of(&pool, admin).await;
+    sqlx::query("UPDATE workflows SET owner_group_id = $2 WHERE id = $1")
+        .bind(wf)
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("move the row to the admitted caller's group");
+    let admin_viewer = epigraph_db::Viewer::resolve(&pool, admin)
+        .await
+        .expect("viewer");
+    let err = tools::workflows::deprecate_workflow(
+        &server,
+        &admin_viewer,
+        params(wf),
+        Some(&admin_token),
+    )
+    .await
+    .expect_err("row security refuses the retirement of claims in another group");
     let msg = err.message.to_string();
     assert_ne!(
         err.code,
         ErrorCode::INTERNAL_ERROR,
         "a row-security refusal is the caller's, not a server fault: {msg}"
     );
-    assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{msg}");
     assert!(
-        msg.contains("was not deprecated")
-            && msg.contains("owner group")
-            && msg.contains(NOTHING_WRITTEN),
+        msg.contains(REFUSAL) && msg.contains(NOTHING_WRITTEN),
         "names the missing group write: {msg}"
     );
     assert!(
-        !msg.contains("was submitted by agent"),
-        "the gate admitted the delegate; the refusal is row security's: {msg}"
+        !msg.contains("of the workflow's owner group"),
+        "the gate admitted the caller; the refusal is row security's: {msg}"
     );
-    assert!(
-        (truth(&pool, wf).await - 1.0).abs() < 1e-9,
-        "the workflow row is unchanged"
-    );
+    assert!(!retired(&pool, wf).await, "the workflow row is unchanged");
     for c in &claims {
         assert!(is_current(&pool, *c).await, "claim {c} is still current");
     }
 }
 
-/// The flat path (no gate): a caller that reads a public flat workflow claim
-/// but does not write its owner group gets the same designed refusal, and the
-/// claim stays current.
+/// The flat path: a caller that reads a public flat workflow claim but
+/// administers no group owning it is refused by the flat path's ADMIN gate
+/// (ownership P1) with the coded owner-group refusal, before any write, and
+/// the claim stays current. Before P1 this path had no gate and the refusal
+/// was row security's ([`REFUSAL`]), which therefore no longer appears.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_flat_deprecation_refused_by_row_security_is_a_designed_refusal(pool: PgPool) {
+async fn a_flat_deprecation_by_a_non_admin_is_the_gates_coded_refusal(pool: PgPool) {
     let (author, author_g) = fixture::seed_agent_with_group(&pool, "flat-author").await;
     let flat = Uuid::new_v4();
     let hash: Vec<u8> = flat.as_bytes().iter().copied().cycle().take(32).collect();
@@ -274,13 +305,15 @@ async fn a_flat_deprecation_refused_by_row_security_is_a_designed_refusal(pool: 
         Some(&delegate_token(&d)),
     )
     .await
-    .expect_err("row security refuses the flat deprecation");
+    .expect_err("the flat path's admin gate refuses the deprecation");
     let msg = err.message.to_string();
-    assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{msg}");
-    assert!(
-        msg.contains(REFUSAL) && msg.contains(NOTHING_WRITTEN),
-        "names the missing group write: {msg}"
-    );
+    assert_ne!(err.code, ErrorCode::INTERNAL_ERROR, "{msg}");
+    let data = err
+        .data
+        .as_ref()
+        .unwrap_or_else(|| panic!("a coded refusal: {msg}"));
+    assert_eq!(data["error"], "not_owner", "{msg}");
+    assert!(!msg.contains(REFUSAL), "the gate, not row security: {msg}");
     assert!(
         is_current(&pool, flat).await,
         "the flat claim is still current"

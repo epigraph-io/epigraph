@@ -59,6 +59,7 @@
 
 pub mod authored_act;
 pub mod bba_write_outcome;
+pub mod corroborated_act;
 pub mod errors;
 pub mod label_validation;
 pub mod operator_binding;
@@ -81,6 +82,10 @@ pub use authored_act::{
     authored_act_only_refusal, is_act_only_authored, AUTHORED_ACT_ONLY_CODE,
     AUTHORED_ACT_ONLY_REFUSAL, AUTHORED_RELATIONSHIP,
 };
+pub use corroborated_act::{
+    corroborated_act_only_refusal, is_act_only_corroborated, CORROBORATED_ACT_ONLY_CODE,
+    CORROBORATED_ACT_ONLY_REFUSAL, CORROBORATED_RELATIONSHIP,
+};
 pub use errors::{
     DbError, RefusalKind, OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED,
     PERSONAL_GROUP_NOT_OWNED, PERSONAL_MEMBERSHIP_REVOKED, ROLE_HOLDER_REQUIRED,
@@ -93,9 +98,9 @@ pub use pool::{
     create_pool_with_options, maintenance_database_url, maintenance_verdict,
     probe_maintenance_privilege, probe_maintenance_privilege_conn,
     request_unit_maintenance_dsn_check, resolve_maintenance_url, stamp_borrow_actor,
-    MaintenanceConn, MaintenanceDsnSource, MaintenancePrivilege, MaintenanceSession,
-    MaintenanceVerdict, ScopedConn, ScopedPool, ScopedPoolOptions, ScopedRead, ScopedTx,
-    SessionGucMode, ACCESS_RECORDER_GUC, BORROW_ACTOR_GUC, MAINTENANCE_DATABASE_URL,
+    stamp_transaction_as, MaintenanceConn, MaintenanceDsnSource, MaintenancePrivilege,
+    MaintenanceSession, MaintenanceVerdict, ScopedConn, ScopedPool, ScopedPoolOptions, ScopedRead,
+    ScopedTx, SessionGucMode, ACCESS_RECORDER_GUC, BORROW_ACTOR_GUC, MAINTENANCE_DATABASE_URL,
     MAINTENANCE_SURFACE_NOT_SERVED, REQUEST_UNIT_HOLDS_MAINTENANCE_DSN,
 };
 pub use refusal_codes::{
@@ -140,15 +145,15 @@ pub use repos::{
     ClaimNeighborBetpRow, ClaimRepository, ClaimSortField, ClaimSortOrder, ClaimSummary,
     ClaimThemeRepository, ClaimThemeRow, ClaimVersionRepository, ClaimVersionRow,
     CommunityRepository, ConsolidateEdgeMigration, ConsolidateMode, ConsolidateResult,
-    ContextRepository, CorpusCounts, CorpusStatsRepository, CounterfactualRepository,
-    CounterfactualRow, CreatedWindow, DatasetEvidence, DecideOutcome, DedupRepair, DedupReversal,
-    DedupRevert, DerivationEvidence, DeviationReasonSummary, DivergenceRepository,
-    DuplicateProvenance, EdgeEncryptionRepository, EdgeEncryptionRow, EdgeRepository, EdgeTenancy,
-    EmbeddingSeedScope, EntityRepository, EntityRow, EntityTypeEntry, EntityTypeRepository,
-    EpistemicEdgePairRow, EventCursor, EventQuery, EventRepository, EventRow, EvidenceAtTimeRow,
-    EvidenceClaimLink, EvidenceDetailRow, EvidenceDirection, EvidenceEdge, EvidenceEdgeRow,
-    EvidenceEncryptionRepository, EvidenceEncryptionRow, EvidenceListFilter, EvidenceListRow,
-    EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, EvolveStepResult,
+    ContextRepository, Control, ControlVerb, CorpusCounts, CorpusStatsRepository,
+    CounterfactualRepository, CounterfactualRow, CreatedWindow, DatasetEvidence, DecideOutcome,
+    DedupRepair, DedupReversal, DedupRevert, DerivationEvidence, DeviationReasonSummary,
+    DivergenceRepository, DuplicateProvenance, EdgeEncryptionRepository, EdgeEncryptionRow,
+    EdgeRepository, EdgeTenancy, EmbeddingSeedScope, EntityRepository, EntityRow, EntityTypeEntry,
+    EntityTypeRepository, EpistemicEdgePairRow, EventCursor, EventQuery, EventRepository, EventRow,
+    EvidenceAtTimeRow, EvidenceClaimLink, EvidenceDetailRow, EvidenceDirection, EvidenceEdge,
+    EvidenceEdgeRow, EvidenceEncryptionRepository, EvidenceEncryptionRow, EvidenceListFilter,
+    EvidenceListRow, EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, EvolveStepResult,
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
     FactorRepository, FigureClaimSearchResult, FlatPage, FlatRanking, FlatWorkflowClaim,
     FrameClaimBeliefHit, FrameRepository, GapAnalysisResult, GapChallengeRow, GapRecord,
@@ -173,16 +178,17 @@ pub use repos::{
     RevokedAccessTokenRepository, RoleAgentRunGate, RotateOutcome, ScopedBeliefRepository,
     ScoredHierarchicalWorkflowRow, SecurityEventRepository, SecurityEventRow, SemanticFlatPage,
     SemanticSelectedClaim, SheafRepository, SortDirection, StructuralRepository, SupersedeActor,
-    SupersedeEdgeMigration, SupersedeTool, SweepCandidate, TaskRepository, TaskRow,
-    TenancyPrecondition, ThemeMemberRow, ThemeSummaryRow, TraceProvenanceStep, TripleRepository,
-    TripleRow, UnmarkedDuplicate, WebhookSubscriptionRepository, WebhookSubscriptionRow,
-    WorkflowExecutionRepository, WorkflowExecutionRow, WorkflowGoalEmbeddingHit, WorkflowListRow,
-    WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository, WorkflowRunRepository,
-    WorkflowRunRow, DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING,
-    DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS,
-    NOT_EMBED_OPTED_OUT_PLAN_CLAIM, PRUNABLE_EVENT_TYPES, RESERVED_EDGE_PROPERTIES,
-    RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
-    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
+    SupersedeEdgeMigration, SupersedeTool, SweepCandidate, TaskRepository, TaskRow, TeamAuthority,
+    TeamAuthorityOutcome, TenancyPrecondition, ThemeMemberRow, ThemeSummaryRow,
+    TraceProvenanceStep, TripleRepository, TripleRow, UnmarkedDuplicate,
+    WebhookSubscriptionRepository, WebhookSubscriptionRow, WorkflowExecutionRepository,
+    WorkflowExecutionRow, WorkflowGoalEmbeddingHit, WorkflowListRow, WorkflowRecallResult,
+    WorkflowReferenceRow, WorkflowRepository, WorkflowRunRepository, WorkflowRunRow,
+    DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY,
+    DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM,
+    PRUNABLE_EVENT_TYPES, RESERVED_EDGE_PROPERTIES, RETIRED_KIND_RETRACTION,
+    RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY, SUPERSEDE_ACT_KEY_RESERVED,
+    SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
 };
 pub use repos::{
     create_ingest_written_edge_if_absent_conn, credited_agent_end, ingest_only_edge_refusal,
@@ -223,6 +229,7 @@ pub use repos::{
     AUTHORED_EXPLICIT_KEY, AUTHORED_INGESTED_BY_KEY, AUTHORED_NAME_KEY, AUTHORED_PENDING_KEY,
     AUTHORED_REPLACES_KEY, AUTHORED_REPLACES_KEY_RESERVED,
 };
+pub use repos::{PortabilityFilter, PortabilityMarker, StoredPortability};
 pub use repos::{RoleAssignmentRepository, RoleAssignmentRow};
 pub use repos::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole};
 pub use repos::{CLIENT_ALLOWLIST_BINDING, HUMAN_OPERATOR_BINDING, LIVE_LINK_BINDING};

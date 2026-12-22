@@ -261,6 +261,8 @@ async fn update_labels_tool_rejects_unexpanded_add_and_changes_nothing(pool: PgP
         seed_claim_with_labels(&pool, "update_labels tool guard subject", &["keeper"]).await;
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    own_by_stdio_agent(&pool, &server, claim_id).await;
 
     let err = epigraph_mcp::tools::claims::update_labels(
         &server,

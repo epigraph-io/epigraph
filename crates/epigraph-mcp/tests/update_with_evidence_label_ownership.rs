@@ -1,41 +1,33 @@
-//! `update_with_evidence`'s label merge takes the same ownership gates as
-//! `update_labels` (drain unit U004, review finding I253).
+//! `update_with_evidence`'s label merge takes `update_labels`' gate (drain unit
+//! U004, review finding I253). Since ownership P1 (backlog 2e2c3ec3, "teams
+//! own, writers get credit") that gate is CONTROL OF THE CLAIM'S OWNER GROUP,
+//! on every transport: a live writer of the group that owns the claim may
+//! merge labels into it, `resolved` included (a backlog `resolved` needs a
+//! WRITER), whoever authored it. Authorship, a declared or a generated stdio
+//! signer, and a token's `sub` / `owner_id` admit nothing of their own.
 //!
-//! `update_with_evidence` decides "foreign" only through
-//! `foreign_attach::is_foreign_public_claim`, which is a GROUP test: is the
-//! claim's owner group in the caller's writable set? A caller that WRITES the
-//! owning group but did not AUTHOR the claim is therefore not foreign, and
-//! before this file's fix it reached the additive label merge with no
-//! ownership question asked. Two holes followed:
+//! What is pinned:
 //!
-//! * the retirement label: `labels: ["resolved"]` retired a colleague's claim
-//!   with no #374 gate, on every transport (over stdio too, where
-//!   `update_labels` / `patch_claim` refuse a declared signer that is neither
-//!   the author nor under the author's operator);
-//! * over HTTP, any free label: `update_labels` gates the WHOLE mutation with
-//!   `require_owner_or_admin` (batch H-b review, measured on config A: a team
-//!   group writer relabelled a colleague's claim), and `update_with_evidence`
-//!   was the same hole one tool over.
-//!
-//! What stays allowed, and is pinned here as calibration so the refusals above
-//! cannot be passed by a blanket gate:
-//!
-//! * the author adds `resolved` to its own claim;
-//! * on stdio, free labels on a claim the server's agent can write stay ungated
-//!   (the batch H-b bar, the same as `update_labels`);
-//! * a group writer's evidence WITHOUT labels still lands and still moves
-//!   `truth_value`: the same-team evidence rule (backlog a984d3ad, the
-//!   operator's ruling to keep this behaviour; stated on
-//!   `tools::claims::update_with_evidence`). A writer of the claim's owner
-//!   group moves it whether or not it authored the claim; a writer of
-//!   ANOTHER team never does (refused as not found on a group-private claim;
-//!   on a public one its evidence attaches and `truth_value` stays the
-//!   owner's), pinned below too.
+//! * a writer of the owning group that did NOT author the claim retires it and
+//!   labels it: over HTTP, and over stdio with a declared and with a generated
+//!   signer. Before P1 each of these was refused by the author rule (the old
+//!   arms of this file pinned those refusals);
+//! * a caller OUTSIDE the owning group is refused by the gate's coded
+//!   `not_claim_writer` refusal, with nothing written, also when its token's
+//!   `sub` or `owner_id` names the claim's author (backlog 8d878778);
+//! * the same-team evidence rule (backlog a984d3ad, the operator's ruling to
+//!   keep this behaviour; stated on `tools::claims::update_with_evidence`): a
+//!   group writer's evidence WITHOUT labels lands and moves `truth_value`; a
+//!   writer of ANOTHER team never moves it (refused as not found on a
+//!   group-private claim; on a public one its evidence attaches and
+//!   `truth_value` stays the owner's);
+//! * `update_with_evidence` has no admin path: `claims:admin` does not lift
+//!   the foreign-public label refusal.
 //!
 //! Both of the server's pools are downgraded to `epigraph_app` so
-//! `is_foreign_public_claim` and RLS answer as in production (see
-//! `writer_owned_attach_app_role.rs` for why a superuser pool proves nothing).
-//! Seeding and `Viewer::resolve` run on the superuser pool.
+//! `is_foreign_public_claim`, the owner-group answer and RLS answer as in
+//! production (see `writer_owned_attach_app_role.rs` for why a superuser pool
+//! proves nothing). Seeding and `Viewer::resolve` run on the superuser pool.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -61,9 +53,8 @@ async fn app_role_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
 /// The same app-role server with a per-process GENERATED signer: no declared
 /// signer identity (`--agent-key` / `--agent-model` absent), the configuration
 /// `common::build_test_server_generated_signer` documents as the one epiclaw
-/// agent containers run. `require_owner_or_admin` answers
-/// `OwnershipGrant::UndeclaredSigner` for a claim it did not author there, and
-/// only `gate_retirement_label` turns that into a refusal for `resolved`.
+/// agent containers run. Since ownership P1 the signer's provenance is no arm:
+/// its agent's owner-group membership is what the gate asks.
 async fn app_role_server_undeclared(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
     let (plain, scoped) = app_role_pools(pool).await;
     let server = build_scoped_test_server_generated_signer(plain, scoped);
@@ -231,149 +222,161 @@ async fn team(pool: &PgPool) -> TeamFixture {
     TeamFixture { h, w, c }
 }
 
-// ── 2a: the retirement label, HTTP ──────────────────────────────────────────
+/// The merge landed: `label` added, `backlog` kept (the merge is additive),
+/// and exactly one evidence row.
+async fn assert_merged(pool: &PgPool, claim: Uuid, label: &str, who: &str) {
+    let labels = labels_of(pool, claim).await;
+    assert!(labels.contains(&label.to_string()), "{who}: {labels:?}");
+    assert!(labels.contains(&"backlog".to_string()), "{who}: {labels:?}");
+    assert_eq!(
+        evidence_rows(pool, claim).await,
+        1,
+        "{who}: one evidence row"
+    );
+}
 
-/// FAILS before the fix: `w` writes `hg`, so `c` is not foreign, and nothing
-/// asked whether `w` authored it — the call returned `Ok`, `c` carried
-/// `resolved`, and one evidence row existed.
+/// `err` is the gate's coded `not_claim_writer` refusal for `claim`.
+fn assert_not_claim_writer(err: &epigraph_mcp::errors::McpError, claim: Uuid, who: &str) {
+    let data = err
+        .data
+        .as_ref()
+        .unwrap_or_else(|| panic!("{who}: a coded refusal carries data: {err:?}"));
+    assert_eq!(data["error"], "not_owner", "{who}: {err:?}");
+    assert_eq!(data["rule"], "not_claim_writer", "{who}: {err:?}");
+    assert_eq!(data["claim_id"], claim.to_string(), "{who}: {err:?}");
+}
+
+// ── a writer of the owning group: retirement label and free labels ─────────
+
+/// Ownership P1 (a backlog `resolved` needs a WRITER of the owning group): `w`
+/// writes `hg` and did not author `c`, and retires it. Before P1 this was
+/// `a_group_writer_cannot_retire_a_colleagues_claim_through_update_with_evidence`,
+/// refused by the author rule.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_group_writer_cannot_retire_a_colleagues_claim_through_update_with_evidence(
-    pool: PgPool,
-) {
+async fn a_group_writer_retires_a_colleagues_claim_through_update_with_evidence(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
     let TeamFixture { w, c, .. } = team(&pool).await;
 
-    let err = epigraph_mcp::tools::claims::update_with_evidence(
+    epigraph_mcp::tools::claims::update_with_evidence(
         &server,
         &viewer(&pool, w).await,
         params(c, "closing this", &["resolved"]),
         Some(&human(w, &["claims:write"])),
     )
     .await
-    .expect_err("a non-author group writer must not add `resolved` via update_with_evidence");
-    assert!(
-        err.message.contains("ownership"),
-        "the refusal must be the ownership rule's: {}",
-        err.message
-    );
-    assert_nothing_written(&pool, c, "resolved").await;
+    .expect("a writer of the owning group may add `resolved` via update_with_evidence");
+    assert_merged(&pool, c, "resolved", "HTTP group writer").await;
 }
 
-// ── 2a: the retirement label, stdio ─────────────────────────────────────────
-
-/// FAILS before the fix. A declared stdio signer (this server's own agent)
-/// writes the group that owns another agent's PUBLIC claim — so the claim is
-/// not foreign — and shares no operator with its author. `update_labels`
-/// refuses it `resolved`; `update_with_evidence` added it.
+/// The same over stdio, with a declared signer and with a generated one: this
+/// server's own agent writes the group that owns another agent's PUBLIC
+/// claim. Before P1 both were refused (the declared-signer rule and the
+/// generated-signer refusal); the signer's provenance is no arm now.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_stdio_signer_cannot_retire_another_agents_claim_in_its_own_group(pool: PgPool) {
-    let (server, me) = app_role_server(&pool).await;
-    let sg = personal_group_of(&pool, me).await;
-    let (other, _) = fixture::seed_agent_with_group(&pool, "uwe-other-author").await;
-    let c = claim_of(
-        &pool,
-        other,
-        sg,
-        "public",
-        "another agent's item in my group",
-    )
-    .await;
+async fn a_stdio_signer_retires_another_agents_claim_in_its_own_group(pool: PgPool) {
+    for (posture, (server, me)) in [
+        ("declared signer", app_role_server(&pool).await),
+        ("generated signer", app_role_server_undeclared(&pool).await),
+    ] {
+        let sg = personal_group_of(&pool, me).await;
+        let (other, _) =
+            fixture::seed_agent_with_group(&pool, &format!("uwe-other-author-{posture}")).await;
+        let c = claim_of(
+            &pool,
+            other,
+            sg,
+            "public",
+            &format!("another agent's item in my group ({posture})"),
+        )
+        .await;
 
-    let err = epigraph_mcp::tools::claims::update_with_evidence(
-        &server,
-        &viewer(&pool, me).await,
-        params(c, "closing this over stdio", &["resolved"]),
-        None,
-    )
-    .await
-    .expect_err("a declared stdio signer must not retire a claim it did not author");
-    // The DECLARED arm's text (`require_owner_or_admin`), not the
-    // undeclared-signer refusal ("has no declared signer identity", from
-    // `gate_retirement_label`), which the next test pins: both mention a
-    // "declared signer identity", so each test names the arm it reached.
-    assert!(
-        err.message
-            .contains("is this server's declared signer identity")
-            && !err.message.contains("no declared signer"),
-        "the refusal must be the declared stdio signer's ownership rule: {}",
-        err.message
-    );
-    assert_nothing_written(&pool, c, "resolved").await;
+        epigraph_mcp::tools::claims::update_with_evidence(
+            &server,
+            &viewer(&pool, me).await,
+            params(
+                c,
+                &format!("closing this over stdio ({posture})"),
+                &["resolved"],
+            ),
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{posture}: a writer of the owning group retires: {e:?}"));
+        assert_merged(&pool, c, "resolved", posture).await;
+    }
 }
 
-/// FAILS before the fix. The production stdio population: a server with NO
-/// declared signer (a per-process generated key) writes the group owning
-/// another agent's PUBLIC claim. `require_owner_or_admin` cannot decide
-/// ownership there and answers `UndeclaredSigner` (an allow), so a bare
-/// ownership call would let `resolved` through; `gate_retirement_label`
-/// refuses that arm for the retirement label, as `update_labels` does
-/// (`retirement_label_ownership.rs::an_undeclared_stdio_signer_cannot_retire_a_claim_it_did_not_author`).
+/// Any label over HTTP: the group writer run-tags a colleague's claim. Before
+/// P1 this was `a_group_writer_cannot_label_a_colleagues_claim_over_http`.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_undeclared_stdio_signer_cannot_retire_another_agents_claim_in_its_own_group(
-    pool: PgPool,
-) {
-    let (server, me) = app_role_server_undeclared(&pool).await;
-    let sg = personal_group_of(&pool, me).await;
-    let (other, _) = fixture::seed_agent_with_group(&pool, "uwe-undeclared-other").await;
-    let c = claim_of(
-        &pool,
-        other,
-        sg,
-        "public",
-        "another agent's item in the undeclared signer's group",
-    )
-    .await;
-
-    let err = epigraph_mcp::tools::claims::update_with_evidence(
-        &server,
-        &viewer(&pool, me).await,
-        params(c, "closing this with no declared signer", &["resolved"]),
-        None,
-    )
-    .await
-    .expect_err("undecidable ownership must not retire another agent's claim");
-    assert!(
-        err.message.contains("no declared signer"),
-        "the refusal must be the undeclared-signer arm's: {}",
-        err.message
-    );
-    assert_nothing_written(&pool, c, "resolved").await;
-}
-
-// ── 2b: any label over HTTP ─────────────────────────────────────────────────
-
-/// FAILS before the fix: the same hole `update_labels` closed in batch H-b, one
-/// tool over — a team writer run-tagged a colleague's claim.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_group_writer_cannot_label_a_colleagues_claim_over_http(pool: PgPool) {
+async fn a_group_writer_labels_a_colleagues_claim_over_http(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
     let TeamFixture { w, c, .. } = team(&pool).await;
 
-    let err = epigraph_mcp::tools::claims::update_with_evidence(
+    epigraph_mcp::tools::claims::update_with_evidence(
         &server,
         &viewer(&pool, w).await,
         params(c, "run-tagging a colleague's claim", &["topic-x"]),
         Some(&human(w, &["claims:write"])),
     )
     .await
-    .expect_err("over HTTP a label merge needs ownership of the claim");
-    assert!(
-        err.message.contains("ownership"),
-        "the refusal must be the ownership rule's: {}",
-        err.message
-    );
-    assert_nothing_written(&pool, c, "topic-x").await;
+    .expect("a writer of the owning group may merge a label");
+    assert_merged(&pool, c, "topic-x", "HTTP group writer").await;
+}
+
+// ── a caller outside the owning group ───────────────────────────────────────
+
+/// A writer of ANOTHER group adding `resolved` to a PUBLIC claim is refused
+/// by the gate's coded refusal, before the foreign-public rule, with nothing
+/// written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_outsider_cannot_retire_a_public_claim_through_update_with_evidence(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let (h, hg) = fixture::seed_agent_with_group(&pool, "uwe-outsider-author").await;
+    let (o, _) = fixture::seed_agent_with_group(&pool, "uwe-outsider").await;
+    let c = claim_of(&pool, h, hg, "public", "a team's public item").await;
+
+    let err = epigraph_mcp::tools::claims::update_with_evidence(
+        &server,
+        &viewer(&pool, o).await,
+        params(c, "closing someone else's item", &["resolved"]),
+        Some(&human(o, &["claims:write"])),
+    )
+    .await
+    .expect_err("a caller outside the owning group must not add `resolved`");
+    assert_not_claim_writer(&err, c, "HTTP outsider");
+    assert_nothing_written(&pool, c, "resolved").await;
 }
 
 // ── calibrations: the arms that stay allowed (green before AND after) ──────
 
-/// The author retires its own claim over HTTP: proves the app-role DS wiring
-/// works on this fixture, so the refusals above fail on `Ok`, not on an
-/// unrelated DS/RLS error. The merge is additive: `backlog` survives.
+/// The live role `agent` holds in the group that owns `claim` (a premise:
+/// control is that membership, never authorship).
+async fn owner_group_role(pool: &PgPool, claim: Uuid, agent: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT m.role FROM group_memberships m JOIN claims c ON c.owner_group_id = m.group_id \
+          WHERE c.id = $1 AND m.agent_id = $2",
+    )
+    .bind(claim)
+    .bind(agent)
+    .fetch_optional(pool)
+    .await
+    .expect("owner-group role")
+}
+
+/// A member of the claim's owner group (here its admin, who is also the
+/// author) retires it over HTTP: proves the app-role DS wiring works on this
+/// fixture, so the refusals above fail on `Ok`, not on an unrelated DS/RLS
+/// error. The merge is additive: `backlog` survives.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_author_retires_its_own_claim_through_update_with_evidence(pool: PgPool) {
+async fn an_owner_group_admin_retires_a_claim_through_update_with_evidence(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
     let TeamFixture { h, c, .. } = team(&pool).await;
+    assert_eq!(
+        owner_group_role(&pool, c, h).await.as_deref(),
+        Some("admin"),
+        "PREMISE: the membership, not the authorship, admits h"
+    );
 
     epigraph_mcp::tools::claims::update_with_evidence(
         &server,
@@ -382,7 +385,7 @@ async fn the_author_retires_its_own_claim_through_update_with_evidence(pool: PgP
         Some(&human(h, &["claims:write"])),
     )
     .await
-    .expect("the author may retire its own claim");
+    .expect("an owner-group member may retire the claim");
     let labels = labels_of(&pool, c).await;
     assert!(labels.contains(&"resolved".to_string()), "{labels:?}");
     assert!(labels.contains(&"backlog".to_string()), "{labels:?}");
@@ -482,13 +485,11 @@ async fn an_other_team_writers_evidence_on_a_public_claim_leaves_truth_value_alo
     assert_eq!(labels_of(&pool, c).await, vec!["backlog".to_string()]);
 }
 
-/// `claims:admin` over HTTP passes both label gates on a claim its group
-/// writes but it did not author: the group writer `w`, holding the admin
-/// scope, retires its colleague's claim. Rules out an over-narrow ownership
-/// predicate (`caller == claim.agent_id`), which every refusal arm above would
-/// also accept. No `seed_admin_grant`: that record is re-checked only by
-/// `update_labels`' audited admin path, which `update_with_evidence` does not
-/// have, so seeding it would hide what this calibrates.
+/// `claims:admin` over HTTP does not get in the way of the owner-group arm: the
+/// group writer `w`, holding the admin scope as well, retires its colleague's
+/// claim on its own stamp. No `seed_admin_grant`: that record is re-checked
+/// only by `update_labels`' audited admin path, which `update_with_evidence`
+/// does not have, so seeding it would hide what this calibrates.
 #[sqlx::test(migrations = "../../migrations")]
 async fn claims_admin_retires_a_colleagues_claim_its_group_writes(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
@@ -501,7 +502,7 @@ async fn claims_admin_retires_a_colleagues_claim_its_group_writes(pool: PgPool) 
         Some(&human(w, &["claims:write", "claims:admin"])),
     )
     .await
-    .expect("claims:admin passes require_owner_or_admin and the retirement gate");
+    .expect("a writer of the owning group holding claims:admin passes the label gate");
     let labels = labels_of(&pool, c).await;
     assert!(labels.contains(&"resolved".to_string()), "{labels:?}");
     assert!(labels.contains(&"backlog".to_string()), "{labels:?}");
@@ -544,10 +545,11 @@ async fn claims_admin_cannot_label_a_public_claim_its_group_cannot_write(pool: P
     assert_nothing_written(&pool, c, "topic-x").await;
 }
 
-/// On stdio, free labels on a claim this server's agent can write stay ungated
-/// (the batch H-b bar, as on `update_labels`); only `resolved` is gated there.
+/// On stdio the label merge is gated like any transport: free labels on a
+/// claim whose owning group this server's agent writes are admitted, whoever
+/// authored it (ownership P1, as on `update_labels`).
 #[sqlx::test(migrations = "../../migrations")]
-async fn stdio_free_labels_stay_ungated_on_a_claim_the_signer_can_write(pool: PgPool) {
+async fn stdio_free_labels_are_admitted_for_an_owner_group_writer(pool: PgPool) {
     let (server, me) = app_role_server(&pool).await;
     let sg = personal_group_of(&pool, me).await;
     let (other, _) = fixture::seed_agent_with_group(&pool, "uwe-other-author").await;
@@ -559,6 +561,14 @@ async fn stdio_free_labels_stay_ungated_on_a_claim_the_signer_can_write(pool: Pg
         "another agent's item in my group",
     )
     .await;
+    assert!(
+        matches!(
+            owner_group_role(&pool, c, me).await.as_deref(),
+            Some("admin" | "writer")
+        ),
+        "PREMISE: the server agent writes the claim's owner group"
+    );
+    assert_ne!(other, me, "PREMISE: someone else authored it");
 
     epigraph_mcp::tools::claims::update_with_evidence(
         &server,
@@ -567,7 +577,7 @@ async fn stdio_free_labels_stay_ungated_on_a_claim_the_signer_can_write(pool: Pg
         None,
     )
     .await
-    .expect("stdio free labels stay ungated");
+    .expect("a writer of the owning group merges a free label over stdio");
     let labels = labels_of(&pool, c).await;
     assert!(labels.contains(&"topic-x".to_string()), "{labels:?}");
     assert!(labels.contains(&"backlog".to_string()), "{labels:?}");
@@ -578,12 +588,12 @@ async fn stdio_free_labels_stay_ungated_on_a_claim_the_signer_can_write(pool: Pg
 
 /// A token shaped the way the `scripts/e2e` probes hand-mint one: `sub`
 /// (`client_id`), `owner_id` and `agent_id` are all the SAME `agents.id`, a
-/// `service` client. Green before and after 8d878778: such a token is admitted
-/// by the author arm, which compares `auth.agent_id` (the write identity) with
-/// the claim's author, so it never needed the `owner_id`/`client_id`
-/// comparison that arm used to keep "for the e2e probes".
+/// `service` client. Green before and after 8d878778 and P1: such a token's
+/// write identity is `auth.agent_id`, which writes the claim's owning group
+/// (its personal group), so it never needed the `owner_id`/`client_id`
+/// comparison the old author arm kept "for the e2e probes".
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_probe_shaped_token_labels_its_own_claim_through_the_author_arm(pool: PgPool) {
+async fn a_probe_shaped_token_labels_a_claim_its_agents_group_owns(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
     let TeamFixture { h, c, .. } = team(&pool).await;
 
@@ -601,69 +611,66 @@ async fn a_probe_shaped_token_labels_its_own_claim_through_the_author_arm(pool: 
         Some(&probe_token),
     )
     .await
-    .expect("a probe-shaped token is the claim's author through `auth.agent_id`");
+    .expect("a probe-shaped token writes the owning group through `auth.agent_id`");
     let labels = labels_of(&pool, c).await;
     assert!(labels.contains(&"topic-x".to_string()), "{labels:?}");
     assert!(labels.contains(&"backlog".to_string()), "{labels:?}");
     assert_eq!(evidence_rows(&pool, c).await, 1);
 }
 
-/// FAILS before 8d878778. The group writer `w` presents a token whose
+/// The outsider `o` (it writes its own group, not `hg`) presents a token whose
 /// `owner_id` (an `oauth_clients.id` on every token `/oauth/token` issues)
-/// happens to equal the AUTHOR's `agents.id`. The removed arm compared
-/// `owner_id.unwrap_or(client_id)` with the claim's author, so it admitted `w`
-/// as the author and the label landed on a colleague's claim. Ownership is
-/// `auth.agent_id`'s alone now.
+/// happens to equal the AUTHOR's `agents.id`, on the author's PUBLIC claim.
+/// An arm comparing `owner_id.unwrap_or(client_id)` with the claim's author
+/// (removed by 8d878778) would admit it; authorship is no arm at all since
+/// ownership P1, so the gate refuses it by code. Before P1 this test used the
+/// group writer `w`, which P1 admits as a writer of the owning group.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_token_whose_owner_id_names_the_author_does_not_make_a_writer_its_owner(pool: PgPool) {
+async fn a_token_whose_owner_id_names_the_author_does_not_make_an_outsider_its_owner(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
-    let TeamFixture { h, w, c } = team(&pool).await;
+    let (h, hg) = fixture::seed_agent_with_group(&pool, "uwe-token-author").await;
+    let (o, _) = fixture::seed_agent_with_group(&pool, "uwe-token-outsider").await;
+    let c = claim_of(&pool, h, hg, "public", "the author's public item").await;
 
     let token = AuthContext {
         owner_id: Some(h),
-        ..human(w, &["claims:write"])
+        ..human(o, &["claims:write"])
     };
     let err = epigraph_mcp::tools::claims::update_with_evidence(
         &server,
-        &viewer(&pool, w).await,
+        &viewer(&pool, o).await,
         params(c, "labelling through the token's owner_id", &["topic-x"]),
         Some(&token),
     )
     .await
     .expect_err("a token's owner_id is not an ownership arm");
-    assert!(
-        err.message.contains("ownership"),
-        "the refusal must be the ownership rule's: {}",
-        err.message
-    );
+    assert_not_claim_writer(&err, c, "owner_id names the author");
     assert_nothing_written(&pool, c, "topic-x").await;
 }
 
-/// FAILS before 8d878778: the same, through the `client_id` (`sub`) the
-/// removed arm fell back to when the token carried no `owner_id`.
+/// The same, through the `client_id` (`sub`) the removed arm fell back to
+/// when the token carried no `owner_id`.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_token_whose_sub_names_the_author_does_not_make_a_writer_its_owner(pool: PgPool) {
+async fn a_token_whose_sub_names_the_author_does_not_make_an_outsider_its_owner(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
-    let TeamFixture { h, w, c } = team(&pool).await;
+    let (h, hg) = fixture::seed_agent_with_group(&pool, "uwe-sub-author").await;
+    let (o, _) = fixture::seed_agent_with_group(&pool, "uwe-sub-outsider").await;
+    let c = claim_of(&pool, h, hg, "public", "the author's public item").await;
 
     let token = AuthContext {
         client_id: h,
         owner_id: None,
-        ..human(w, &["claims:write"])
+        ..human(o, &["claims:write"])
     };
     let err = epigraph_mcp::tools::claims::update_with_evidence(
         &server,
-        &viewer(&pool, w).await,
+        &viewer(&pool, o).await,
         params(c, "labelling through the token's sub", &["topic-x"]),
         Some(&token),
     )
     .await
     .expect_err("a token's sub is not an ownership arm");
-    assert!(
-        err.message.contains("ownership"),
-        "the refusal must be the ownership rule's: {}",
-        err.message
-    );
+    assert_not_claim_writer(&err, c, "sub names the author");
     assert_nothing_written(&pool, c, "topic-x").await;
 }
 
@@ -672,8 +679,9 @@ async fn a_token_whose_sub_names_the_author_does_not_make_a_writer_its_owner(poo
 /// The tool description is what a calling agent plans from, and before this
 /// change it said only "On a claim you can write, … truth_written=true", which
 /// a team writer could read as licence to label a colleague's claim. Pins the
-/// new label-ownership sentence positively, and that it states the stdio
-/// carve-out rather than a blanket rule.
+/// label-ownership sentence positively: since ownership P1 it is the owner
+/// group's rule on every transport (a group writer labels a colleague's
+/// claim; an author outside the group is refused).
 #[test]
 fn the_tool_description_states_the_label_ownership_rule() {
     let tools = epigraph_mcp::EpiGraphMcpFull::all_tools_json();
@@ -686,9 +694,9 @@ fn the_tool_description_states_the_label_ownership_rule() {
         .expect("update_with_evidence is registered with a description")
         .to_string();
     for needle in [
-        "LABELS take update_labels' ownership rule even on a claim you can write",
-        "a writer of the owning group who did not author the claim is refused with nothing written",
-        "on stdio only the 'resolved' label is gated",
+        "LABELS take update_labels' ownership rule on every transport",
+        "a writer of the owning group labels a colleague's claim",
+        "an author outside that group is refused",
     ] {
         assert!(
             description.contains(needle),

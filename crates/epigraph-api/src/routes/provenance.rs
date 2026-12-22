@@ -13,9 +13,12 @@
 //! on ONE transaction stamped with the caller's viewer, and before anything
 //! is written:
 //!
-//! * the caller needs `claims:write` and `edges:write`, and must be the
-//!   claim's filer or the human operating it through a live binding
-//!   (`AgentRepository::speaks_for`);
+//! * the caller needs `claims:write` and `edges:write`, and must be a live
+//!   writer of the claim's OWNING GROUP
+//!   (`GroupMembershipRepository::owner_group_control_conn`, ownership P1:
+//!   teams own, writers get credit), whoever filed the claim. A filer that no
+//!   longer writes the group is refused like anyone else. There is no
+//!   `claims:admin` arm here, as there was none before;
 //! * each author must resolve to an agent the caller is or operates. A third
 //!   party's authorship is not written here: there is no document to hang
 //!   it on, so it cannot be recorded the way the document ingest records a
@@ -34,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use epigraph_core::{Agent, ClaimId};
+use epigraph_core::Agent;
 use epigraph_crypto::did_key::{did_key_for_author, normalize_author_name};
 use epigraph_db::{AgentRepository, ClaimRepository, EdgeRepository};
 
@@ -119,9 +122,10 @@ fn db_error(e: impl std::fmt::Display) -> ApiError {
 ///
 /// `POST /api/v1/claims/:id/provenance`
 ///
-/// Refuses (403, nothing written) a caller that is not the claim's filer or
-/// its operator, an author the caller is not and does not operate, and an
-/// ingestion agent the caller does not speak for; see the module doc. On
+/// Refuses (403, nothing written) a caller that does not write the claim's
+/// owning group (`not_owner`, rule `not_claim_writer`), an author the caller
+/// is not and does not operate, and an ingestion agent the caller does not
+/// speak for; see the module doc. On
 /// success writes ATTRIBUTED_TO and AUTHORED for each author, AFFILIATED_WITH
 /// for each author's affiliation (creating the organization agent when it is
 /// absent) and the ingestion agent's WAS_ASSOCIATED_WITH, all or nothing.
@@ -148,18 +152,16 @@ pub async fn set_provenance(
     // authority check, the agent lookups and every write.
     let mut tx = state.write_as(&viewer, "set_provenance").await?;
 
-    // ── 1. The claim, as the caller sees it, and its filer ───────────────
-    let Some(claim) =
-        ClaimRepository::get_by_id_conn(&mut tx, &viewer, ClaimId::from_uuid(claim_id))
-            .await
-            .map_err(db_error)?
+    // ── 1. The claim, as the caller sees it, and its owning group ────────
+    let Some((_, owner_group)) = ClaimRepository::write_target_of(&mut *tx, &viewer, claim_id)
+        .await
+        .map_err(db_error)?
     else {
         return Err(ApiError::NotFound {
             entity: "claim".to_string(),
             id: claim_id.to_string(),
         });
     };
-    let filer: Uuid = claim.agent_id.into();
 
     // ── 1b. A system identity is never an author (migration 148) ─────────
     // Refused: the legacy public-constant key of a system role, and any
@@ -195,20 +197,44 @@ pub async fn set_provenance(
         resolved.push((existing, did.to_string()));
     }
 
-    // ── 1c. Who the caller may speak for ─────────────────────────────────
-    let mut asked: Vec<Uuid> = vec![filer];
-    asked.extend(resolved.iter().filter_map(|(id, _)| *id));
+    // ── 1b2. Control of the claim is control of its owning group ─────────
+    // Asked on THIS transaction, for the viewer's principal: a live writer of
+    // the owning group that the stamp also writes. Authorship admits nothing
+    // (ownership P1), and the answer does not depend on the database login.
+    // It runs after the request's own validation (1b, a 400), where the filer
+    // check it replaces ran.
+    let held = match viewer.principal() {
+        Some(principal) => epigraph_db::GroupMembershipRepository::owner_group_control_conn(
+            &mut tx,
+            principal,
+            owner_group,
+            epigraph_db::ControlVerb::Content,
+        )
+        .await
+        .map_err(db_error)?,
+        None => None,
+    };
+    if !epigraph_db::Control::Writer.admits(held) {
+        // Not the shared `not_claim_writer_message`: that one offers
+        // `claims:admin` as a way in, and this route has no admin arm.
+        return Err(ApiError::ClaimNotWritable {
+            claim_id,
+            message: format!(
+                "cannot attach provenance to claim {claim_id}: the caller holds no admin or \
+                 writer membership in the group that owns it (authorship alone is not write \
+                 authority); nothing was written"
+            ),
+        });
+    }
+
+    // ── 1c. Who the caller may speak for (credit integrity) ──────────────
+    // Write control came from the owning group above; WHOSE NAME the edges
+    // put on the claim is still the caller's own or an agent it operates.
+    let mut asked: Vec<Uuid> = resolved.iter().filter_map(|(id, _)| *id).collect();
     asked.extend(request.ingestion_agent_id);
     let speaks = AgentRepository::speaks_for(&mut *tx, caller, &asked)
         .await
         .map_err(db_error)?;
-    if !speaks.contains_key(&filer) {
-        return Err(ApiError::Forbidden {
-            reason: "only the claim's filer, or the human operating it through a live \
-                     binding, may attach its provenance; nothing was written"
-                .into(),
-        });
-    }
     for (author, (id, _)) in request.authors.iter().zip(&resolved) {
         if !id.is_some_and(|id| speaks.contains_key(&id)) {
             return Err(ApiError::Forbidden {

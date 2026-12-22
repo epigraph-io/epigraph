@@ -720,6 +720,31 @@ pub async fn stdio_agent(server: &epigraph_mcp::server::EpiGraphMcpFull) -> Uuid
         .expect("the stdio agent")
 }
 
+/// Re-own `claim` (its visibility kept) by the stdio server agent's personal
+/// group, of which that agent is a live admin, and return the group.
+///
+/// For a test of something OTHER than claim control (a label guard, a DS
+/// wire, a resolution's edges) that calls a claim-control tool over stdio on a
+/// seeded claim: the gate admits the caller only through owner-group control,
+/// whatever the database login, so the fixture makes the caller control the
+/// claim instead of relying on a login that bypasses row security.
+pub async fn own_by_stdio_agent(
+    pool: &PgPool,
+    server: &epigraph_mcp::server::EpiGraphMcpFull,
+    claim: Uuid,
+) -> Uuid {
+    let group = personal_group_of(pool, stdio_agent(server).await).await;
+    let moved = sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("re-own the claim by the stdio agent's personal group")
+        .rows_affected();
+    assert_eq!(moved, 1, "fixture: claim {claim} exists");
+    group
+}
+
 /// [`public_tenancy`] in the ONE group `viewer` writes (a fixture caller's
 /// personal group).
 pub fn public_tenancy_for(

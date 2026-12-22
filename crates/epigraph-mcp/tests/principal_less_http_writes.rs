@@ -34,6 +34,7 @@ mod common;
 use common::build_scoped_test_server;
 use epigraph_auth::{AuthContext, ClientType};
 use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_mcp::auth::unauthenticated_context;
 use epigraph_mcp::tools;
 use epigraph_mcp::types::{
@@ -315,21 +316,41 @@ async fn a_principal_less_caller_cannot_retire_a_humans_item(pool: PgPool) {
     }
 }
 
-/// The payoff of goal 2: a FORMER shared signer's backlog item becomes its
-/// human's to retire over HTTP once the signer is link-retired to the human
-/// through migration 116's attested retire. Before the link the human is
-/// neither author nor operator and is refused; after it the ownership gate's
-/// operator arm admits the human and the resolution is the human's.
+/// The payoff of goal 2, under ownership P1: a FORMER shared signer's backlog
+/// item becomes its human's to retire over HTTP once the item is owned by a
+/// group the human writes, which is what `epigraph-operator reown-claims`
+/// does after migration 116's attested link-retire. The link alone is no
+/// control: P1 deleted the operator arm that used to admit the author's
+/// operator, so between the link and the reown the human is still refused by
+/// the gate's coded refusal, nothing written.
 ///
-/// Superuser harness: this pins the GATE. On a clean schema (config A) the
-/// label write itself also needs the item's owner group to be writable by the
-/// human, which `epigraph-operator reown-claims` provides; the probe
-/// (`probe-httpid.sh retired`, with `E2E_OPERATOR_BIN`) measures that half.
+/// Application role (`epigraph_app`, row security on): on the superuser
+/// harness the owner-group predicate answers every caller Admin.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_human_retires_a_former_signers_item_after_the_attested_link(pool: PgPool) {
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+async fn a_human_retires_a_former_signers_item_once_its_group_owns_it(pool: PgPool) {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(&pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: the refusals are vacuous"
+    );
+    let scoped = ScopedPool::connect_downgraded_for_tests(
+        &fixture::database_url_for(&pool).await,
+        SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
+    let server = build_scoped_test_server(
+        fixture::downgraded_pool(&pool, "epigraph_app").await,
+        scoped,
+    );
     let (human, human_group) = fixture::seed_human_operator(&pool, "httpid-operator").await;
-    let (former_signer, _) = fixture::seed_agent_with_group(&pool, "httpid-old-signer").await;
+    let (former_signer, signer_group) =
+        fixture::seed_agent_with_group(&pool, "httpid-old-signer").await;
     let (other, _) = fixture::seed_agent_with_group(&pool, "httpid-other-principal").await;
     for principal in [human, other] {
         sqlx::query(
@@ -343,22 +364,36 @@ async fn a_human_retires_a_former_signers_item_after_the_attested_link(pool: PgP
         .expect("auth-lineage edge");
     }
     let item: Uuid = sqlx::query_scalar(
-        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, labels) \
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, labels, \
+                             visibility, owner_group_id) \
          VALUES (gen_random_uuid(), 'HTTP-id: an item the old signer wrote', \
                  decode(md5(random()::text) || md5(random()::text), 'hex'), 0.6, $1, \
-                 ARRAY['backlog']) RETURNING id",
+                 ARRAY['backlog'], 'public', $2) RETURNING id",
     )
     .bind(former_signer)
+    .bind(signer_group)
     .fetch_one(&pool)
     .await
-    .expect("the former signer's item");
-    let viewer = Viewer::resolve(&pool, human).await.expect("viewer");
+    .expect("the former signer's item, owned by its personal group");
     let token = human_token(human);
+    let refused = |e: rmcp::ErrorData, when: &str| {
+        let rule = e
+            .data
+            .as_ref()
+            .and_then(|d| d["rule"].as_str().map(str::to_owned));
+        assert_eq!(rule.as_deref(), Some("not_claim_writer"), "{when}: {e:?}");
+    };
 
-    tools::claims::resolve_backlog_item(&server, &viewer, resolve(item, "not yet"), Some(&token))
-        .await
-        .expect_err("before the link the human neither wrote it nor operates its author");
-    assert!(!has_label(&pool, item, "resolved").await);
+    let viewer = Viewer::resolve(&pool, human).await.expect("viewer");
+    let err = tools::claims::resolve_backlog_item(
+        &server,
+        &viewer,
+        resolve(item, "not yet"),
+        Some(&token),
+    )
+    .await
+    .expect_err("before the link the human holds nothing in the owner group");
+    refused(err, "before the link");
 
     let linked: bool = sqlx::query_scalar(
         "SELECT link_retired FROM public.epigraph_link_retired_shared_signer($1, $2, $3)",
@@ -371,9 +406,33 @@ async fn a_human_retires_a_former_signers_item_after_the_attested_link(pool: PgP
     .expect("the attested retire");
     assert!(linked);
 
+    let viewer = Viewer::resolve(&pool, human).await.expect("viewer");
+    let err = tools::claims::resolve_backlog_item(
+        &server,
+        &viewer,
+        resolve(item, "operator now"),
+        Some(&token),
+    )
+    .await
+    .expect_err("the link is no control of the item's owner group");
+    refused(err, "after the link, before the reown");
+    assert!(!has_label(&pool, item, "resolved").await, "still open");
+    assert!(
+        resolutions_of(&pool, item).await.is_empty(),
+        "no resolution"
+    );
+
+    // What `reown-claims` does: the item moves into the human's group.
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(item)
+        .bind(human_group)
+        .execute(&pool)
+        .await
+        .expect("reown the item");
+    let viewer = Viewer::resolve(&pool, human).await.expect("viewer");
     tools::claims::resolve_backlog_item(&server, &viewer, resolve(item, "mine"), Some(&token))
         .await
-        .expect("after the link the human is the author's operator");
+        .expect("once its group owns the item the human retires it");
     assert!(has_label(&pool, item, "resolved").await);
     assert_eq!(
         resolutions_of(&pool, item).await,

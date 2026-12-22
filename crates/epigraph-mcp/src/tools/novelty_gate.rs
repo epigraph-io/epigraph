@@ -67,7 +67,7 @@
 //!
 //! - **corroborate**: `dist < novelty_threshold` and the caller may attach to
 //!   the match in the audience it asked for. No claim row is written; the
-//!   submission's evidence row, its BBA and an `AUTHORED` edge marked
+//!   submission's evidence row, its BBA and a `CORROBORATED` edge marked
 //!   `corroboration: true` land on the existing claim ([`corroborate`]), and
 //!   the response carries `deduplicated.by = "novelty_gate"` and
 //!   `corroboration {claim_id, evidence_id}`. The matched claim's
@@ -183,11 +183,12 @@ pub enum GateSkip {
     NearestQueryFailed,
 }
 
-/// How the write path classified one submission, as its AUTHORED edge records
-/// it under `properties.novelty_band` (backlog c9e81bb0). `memory_health_stats`
+/// How the write path classified one submission, as its verb-edge records it
+/// under `properties.novelty_band` (backlog c9e81bb0). `memory_health_stats`
 /// aggregates these per agent and window, so no table of its own is needed:
 /// every `submit_claim` / `memorize` submission already writes exactly one
-/// AUTHORED edge.
+/// edge, `AUTHORED` for an insertion and `CORROBORATED` for a corroboration or
+/// an exact resubmit.
 ///
 /// The three gated insert bands are measured against the nearest claim the
 /// EDGE'S READERS can read, not the caller's nearest
@@ -210,11 +211,12 @@ pub enum NoveltyBand {
     /// ([`CorroborationOutcome::Refused`]).
     DuplicateInserted,
     /// The gate matched a semantic duplicate and the submission corroborated
-    /// it: no claim was inserted. Written on the corroboration's AUTHORED
-    /// edge by [`corroborate`].
+    /// it: no claim was inserted. Written on the corroboration's
+    /// `CORROBORATED` edge by [`corroborate`].
     Corroborated,
     /// The content-hash probe found the caller's own claim with this exact
-    /// content, so the gate did not run.
+    /// content, so the gate did not run. Written on the dedup hit's
+    /// `CORROBORATED` edge.
     ExactResubmit,
     /// The gate could not run ([`GateSkip`]): inserted unchecked.
     Skipped,
@@ -235,7 +237,7 @@ impl NoveltyBand {
     }
 }
 
-/// One submission's gate outcome, recorded on its AUTHORED edge
+/// One submission's gate outcome, recorded on its verb-edge
 /// ([`Self::properties`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GateTelemetry {
@@ -316,7 +318,7 @@ impl GateTelemetry {
         }
     }
 
-    /// The AUTHORED-edge properties that carry this outcome: `novelty_band`,
+    /// The verb-edge properties that carry this outcome: `novelty_band`,
     /// `nearest_distance` (`null` when there is none) and, for a skip,
     /// `gate_skipped`.
     #[must_use]
@@ -587,9 +589,10 @@ pub struct CorroboratingEvidence<'a> {
     pub strength: f64,
     /// Where the submission asked to be written.
     pub tenancy: &'a epigraph_db::ResolvedWriteDecl,
-    /// The cosine distance the gate measured, recorded on the AUTHORED edge.
+    /// The cosine distance the gate measured, recorded on the `CORROBORATED`
+    /// edge.
     pub distance: Option<f64>,
-    /// The tool, for the AUTHORED edge and the logs.
+    /// The tool, for the `CORROBORATED` edge and the logs.
     pub tool: &'static str,
 }
 
@@ -597,7 +600,7 @@ pub struct CorroboratingEvidence<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorroborationOutcome {
     /// The evidence row `evidence_id` was attached, its BBA combined, and the
-    /// AUTHORED edge written. `None`: the caller's group had already attached
+    /// `CORROBORATED` edge written. `None`: the caller's group had already attached
     /// the same evidence body to this claim, and nothing was written.
     Attached { evidence_id: Option<Uuid> },
     /// Nothing was written; the caller inserts its own claim. `reason` is
@@ -689,8 +692,11 @@ pub fn neighbour_covers_write(
 ///    `update_with_evidence` combines one
 ///    (`tools::claims::wire_attached_evidence_in_tx`), WITHOUT seeding the
 ///    claim's authored `truth_value` as a BBA: the caller is not its author;
-/// 3. an `AUTHORED` edge from the caller to the claim records the event
+/// 3. a `CORROBORATED` edge from the caller to the claim records the event
 ///    (`was_created: false`, `corroboration: true`, the measured `distance`).
+///    Not `AUTHORED`: the caller re-asserted the claim, it did not write or
+///    restate it (ownership spec P4), and the edge carries no belief mass of
+///    its own (the evidence row's BBA is what counts).
 ///
 /// The claim ROW (`truth_value`, `labels`, `content`) is never written.
 ///
@@ -877,10 +883,12 @@ pub async fn corroborate(
         "agent",
         existing_id,
         "claim",
-        "AUTHORED",
+        epigraph_db::CORROBORATED_RELATIONSHIP,
         // `novelty_band` / `nearest_distance` are the write telemetry every
-        // gated submission's AUTHORED edge carries ([`GateTelemetry`]);
-        // `distance` is kept for readers of the older spelling.
+        // gated submission's verb-edge carries ([`GateTelemetry`]);
+        // `distance` is kept for readers of the older spelling, and
+        // `was_created` / `corroboration` classify it as the pre-P4
+        // `AUTHORED` corroborations are classified (`memory_health_stats`).
         Some(serde_json::json!({
             "tool": ev.tool,
             "was_created": false,

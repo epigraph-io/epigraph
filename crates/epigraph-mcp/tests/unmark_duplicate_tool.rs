@@ -456,30 +456,28 @@ async fn an_application_edge_patch_cannot_set_the_dedup_key(pool: PgPool) {
 }
 
 /// A `claims:write` caller that writes neither claim is refused with nothing
-/// written (the gate is mark_duplicate's).
+/// written (the gate is mark_duplicate's). On the application role: the
+/// caller's pools are `epigraph_app`, the administrative connection the
+/// harness's privileged one, as in production, so the gate and row security
+/// both decide as they do there.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_caller_who_writes_neither_claim_cannot_unmark(pool: PgPool) {
-    let server = build_scoped_test_server(
-        pool.clone(),
-        fixture::scoped_pool(&pool)
-            .await
-            .with_maintenance_pool(pool.clone()),
-    );
-    let canonical = seed_claim(&pool, "canonical claim", 0.5).await;
-    let dup = seed_claim(&pool, "duplicate claim", 0.5).await;
-    let (auth, admin_viewer) = common::granted_server_admin(&server, &pool).await;
+    let server = app_role_server_with_maintenance(&pool).await;
+    let (a, a_auth, a_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
+    let canonical = owned_public_claim(&pool, a, "canonical claim").await;
+    let dup = owned_public_claim(&pool, a, "duplicate claim").await;
     mark_duplicate(
         &server,
-        &admin_viewer,
+        &a_viewer,
         MarkDuplicateParams {
             claim_id: dup.to_string(),
             canonical_id: canonical.to_string(),
             reason: None,
         },
-        Some(&auth),
+        Some(&a_auth),
     )
     .await
-    .expect("mark");
+    .expect("the owner marks its own duplicate");
     let (_, stranger_auth, stranger) = common::seed_caller(&pool, &["claims:write"]).await;
     let err = unmark_duplicate(
         &server,
@@ -496,7 +494,28 @@ async fn a_caller_who_writes_neither_claim_cannot_unmark(pool: PgPool) {
         "{}",
         err.message
     );
+    assert_eq!(
+        err.data.as_ref().map(|d| d["rule"].clone()),
+        Some(serde_json::json!("not_claim_writer")),
+        "the gate's coded refusal: {err:?}"
+    );
     assert_eq!(state(&pool, dup).await, (Some(canonical), false, 1));
+}
+
+/// A server whose request pools are `epigraph_app` and whose administrative
+/// (maintenance) connection is the harness's privileged pool: the production
+/// shape of an un-mark, whose gate runs on the caller's stamped transaction
+/// and whose act commits on the administrative connection.
+async fn app_role_server_with_maintenance(pool: &PgPool) -> epigraph_mcp::EpiGraphMcpFull {
+    use epigraph_db::{ScopedPool, SessionGucMode};
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool")
+            .with_maintenance_pool(pool.clone());
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    build_scoped_test_server(plain, scoped)
 }
 
 /// The semantic sweep's collapse records its own provenance on the identity
@@ -615,12 +634,9 @@ async fn owned_public_claim(pool: &PgPool, agent: Uuid, tag: &str) -> Uuid {
 /// naming the merged claim, and nothing is written.
 #[sqlx::test(migrations = "../../migrations")]
 async fn unmarking_onto_a_merged_canonical_needs_authority_over_the_merged_claim(pool: PgPool) {
-    let server = build_scoped_test_server(
-        pool.clone(),
-        fixture::scoped_pool(&pool)
-            .await
-            .with_maintenance_pool(pool.clone()),
-    );
+    // On the application role (see `app_role_server_with_maintenance`), so the
+    // gate and row security both decide as in production.
+    let server = app_role_server_with_maintenance(&pool).await;
     let (a, a_auth, a_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
     let (b, _, _) = common::seed_caller(&pool, &["claims:write"]).await;
     let canonical = owned_public_claim(&pool, a, "r11 canonical").await;

@@ -213,6 +213,10 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
     // Supersede SPEC K12a: a `supersedes` relationship is the act's alone.
     epigraph_ingest::common::schema::refuse_lineage_relationships(&extraction.relationships)
         .map_err(invalid_params)?;
+    // Ownership spec P4: a `CORROBORATED` relationship is the re-assertion
+    // acts' alone.
+    epigraph_ingest::common::schema::refuse_corroborated_relationships(&extraction.relationships)
+        .map_err(invalid_params)?;
     // A relationship path that names no phase, step or operation would be
     // skipped by the plan builder without a word (backlog cb063a98).
     epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(
@@ -301,6 +305,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
                 viewer,
                 anchor,
                 "workflow_ingest",
+                epigraph_db::Control::Writer,
                 &not_found,
             )
             .await?;
@@ -353,6 +358,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
                         viewer,
                         existing,
                         "workflow_ingest",
+                        epigraph_db::Control::Writer,
                         &not_found,
                     )
                     .await?;
@@ -957,6 +963,10 @@ async fn ingest_goal_match(
         return Ok((None, None));
     }
     epigraph_ingest::common::schema::refuse_lineage_relationships(&extraction.relationships)
+        .map_err(invalid_params)?;
+    // Ownership spec P4: a `CORROBORATED` relationship is the re-assertion
+    // acts' alone.
+    epigraph_ingest::common::schema::refuse_corroborated_relationships(&extraction.relationships)
         .map_err(invalid_params)?;
     epigraph_ingest::common::schema::refuse_author_agent_ids(&extraction.source.authors)
         .map_err(invalid_params)?;

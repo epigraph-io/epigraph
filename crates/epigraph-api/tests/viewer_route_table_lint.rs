@@ -665,6 +665,167 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
     // system-agent-stamped transaction (`embed_inserted_workflow_claims`).
 ];
 
+/// How each route-layer `UPDATE`/`DELETE` against `claims` that
+/// [`ROUTE_LAYER_WRITES`] counts stands under the ownership rule (P1: control
+/// of a claim is control of its OWNER GROUP, never authorship), keyed
+/// `(file, enclosing fn, sites)`.
+///
+/// The class says why the write needs no claim-control gate of its own, or
+/// which gate it has. Every application and MCP database login on prod is
+/// non-superuser, has no BYPASSRLS and is not a maintenance-role member, so
+/// each of these statements runs as the application role under row security
+/// (`claims_tenancy`'s WITH CHECK on the session's stamp) as well:
+///
+/// * [`CREATED_IN_REQUEST`]: the row was created by this same request, on the
+///   same transaction (guarded on `was_created`, or written right after the
+///   `INSERT`). No existing claim is controlled.
+/// * [`OWNER_GROUP_GATED`]: an existing claim, written on the caller-stamped
+///   transaction after the owner-group gate (`scopes::require_owner_or_admin`,
+///   or for `promote_hypothesis` `promotion_standing_of`, which asks the
+///   viewer's writable set, the rule REST supersede and dedup ask).
+/// * [`DOCUMENTED_EXCEPTION`]: an existing claim written without a claim
+///   control gate, by design, with the reason in the row's comment.
+/// * [`TEST_CODE`]: inside the file's `#[cfg(test)]` module.
+///
+/// [`every_route_layer_claim_write_is_classified`] keeps this exact: a new
+/// site, a moved one, or a stale row reddens the build.
+const ROUTE_LAYER_CLAIM_WRITE_CLASSES: &[(&str, &str, usize, &str)] = &[
+    // `properties` and `labels` on the row this request created
+    // (`if was_created`), on its own transaction.
+    ("claims.rs", "create_claim_core", 2, CREATED_IN_REQUEST),
+    // `PUT /api/v1/claims/:id` `properties`, after the owner-group gate on the
+    // same caller-stamped transaction.
+    ("claims.rs", "update_claim", 1, OWNER_GROUP_GATED),
+    // BP's belief CACHE (`pignistic_prob`, `belief`, `plausibility`), a
+    // derived value, not a claim edit: it is written on the caller-stamped
+    // transaction to claims the caller can see, and `claims_tenancy`'s WITH
+    // CHECK on that stamp (the owner-group writer rule) refuses any claim
+    // whose owning group the caller does not write (counted, not raised).
+    (
+        "computation.rs",
+        "apply_bp_updates",
+        2,
+        DOCUMENTED_EXCEPTION,
+    ),
+    // The labels of the workflow claim `share_skill` just created as the
+    // system agent.
+    ("conventions.rs", "share_skill", 1, CREATED_IN_REQUEST),
+    // The VOI score on the hypothesis this request just created.
+    ("hypothesis.rs", "create_hypothesis", 1, CREATED_IN_REQUEST),
+    // The status flip, after `promotion_standing_of` on the same stamped
+    // transaction refused a caller that does not write the owning group.
+    ("hypothesis.rs", "promote_hypothesis", 1, OWNER_GROUP_GATED),
+    ("reasoning.rs", "cleanup", 1, TEST_CODE),
+    // Clearing a claim's signature is an operator scope act
+    // (`claims:revoke-signature`), audited in `claim_signature_revocations`,
+    // and deliberately not a claim-control act: the revoker is not asked to
+    // write the owning group. It runs on an unstamped transaction on the
+    // application pool, so row security, not the route, decides which rows it
+    // reaches (unverified on the application role; see the module doc).
+    (
+        "revoke_signature.rs",
+        "revoke_claim_signature",
+        1,
+        DOCUMENTED_EXCEPTION,
+    ),
+    // `properties` and `labels` on the claim this packet created
+    // (`if was_created`). The uncounted `sqlx::query!` macro write in the same
+    // function (`UPDATE claims SET trace_id`, see the note on
+    // ROUTE_LAYER_WRITES) is inside an `if was_created` block too.
+    ("submit.rs", "persist_packet", 2, CREATED_IN_REQUEST),
+];
+
+/// The row was created by the same request: no existing claim is controlled.
+const CREATED_IN_REQUEST: &str = "created in the same request";
+/// An existing claim, written after the owner-group gate on the stamped
+/// transaction.
+const OWNER_GROUP_GATED: &str = "owner-group gated";
+/// An existing claim written without a claim-control gate, by design.
+const DOCUMENTED_EXCEPTION: &str = "documented exception";
+/// Test code.
+const TEST_CODE: &str = "test code";
+
+/// Does `region` issue an `UPDATE`/`DELETE` against `claims` itself?
+fn writes_claims(region: &str) -> bool {
+    for verb in [
+        "UPDATE claims",
+        "UPDATE public.claims",
+        "DELETE FROM claims",
+        "DELETE FROM public.claims",
+    ] {
+        let mut from = 0usize;
+        while let Some(rel) = region[from..].find(verb) {
+            let at = from + rel;
+            from = at + verb.len();
+            let tail = region[at + verb.len()..].chars().next();
+            if tail.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// The name of the last `fn` declared before `at` in `src`.
+fn enclosing_fn(src: &str, at: usize) -> String {
+    let head = &src[..at];
+    let mut from = 0usize;
+    let mut name = String::new();
+    while let Some(rel) = head[from..].find("fn ") {
+        let start = from + rel;
+        from = start + 3;
+        let before = head[..start].chars().next_back();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let ident: String = head[start + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !ident.is_empty() {
+            name = ident;
+        }
+    }
+    name
+}
+
+#[test]
+fn every_route_layer_claim_write_is_classified() {
+    let mut actual: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (file, src) in route_files() {
+        for at in sqlx_call_offsets(&src) {
+            if writes_claims(&resolved_region(&src, at)) {
+                *actual
+                    .entry((file.clone(), enclosing_fn(&src, at)))
+                    .or_default() += 1;
+            }
+        }
+    }
+    let want: BTreeMap<(String, String), usize> = ROUTE_LAYER_CLAIM_WRITE_CLASSES
+        .iter()
+        .map(|(f, func, n, _)| (((*f).to_string(), (*func).to_string()), *n))
+        .collect();
+    assert_eq!(
+        actual, want,
+        "\n\nA route-layer `UPDATE`/`DELETE` against `claims` is not classified \
+         under the ownership rule (or a row is stale). Add the site to \
+         ROUTE_LAYER_CLAIM_WRITE_CLASSES with its class: created in the same \
+         request, gated on the claim's owner group on the stamped transaction \
+         (`scopes::require_owner_or_admin`), or a documented exception with \
+         its reason. Authorship is never the gate.\n"
+    );
+    // Every claims write the register counts sits in a file that register
+    // carries, so the two cannot drift apart.
+    let counted = expected(ROUTE_LAYER_WRITES);
+    for (file, _) in actual.keys() {
+        assert!(
+            counted.contains_key(file),
+            "{file}: a classified claims write in a file ROUTE_LAYER_WRITES does not count"
+        );
+    }
+}
+
 /// Tenancy-scoped tables whose route-layer writes this lint counts.
 ///
 /// Duplicated from `write_gate_lint.rs::WRITE_GATED_TABLES` because an

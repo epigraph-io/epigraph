@@ -45,7 +45,7 @@ const ENGINE: Surface = Surface {
     state_types: &[],
     pool_fields: &[],
     state_db_methods: &[],
-    viewer_ctors: &["Viewer::resolve("],
+    viewer_ctors: &["Viewer::resolve(", "Viewer::resolve_conn("],
     conn_ctors: &[],
     // The cascade's repair closures run on the transaction the macro opens.
     conn_closure_macros: &["repair_with_audit!"],

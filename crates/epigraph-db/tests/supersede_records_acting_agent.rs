@@ -1,11 +1,13 @@
 //! A supersession records the agent that PERFORMED it (backlog 73085534,
 //! operator ruling R-23).
 //!
-//! `ClaimRepository::supersede_act_conn` restates the retired claim under the
-//! retired claim's author (`claims.agent_id`), the documented contract the
-//! ruling keeps. Until this fix the acting agent appeared nowhere in the graph
-//! (only in the cascade's `security_events` rows), so a successor written by
-//! agent B read as agent A's work. The act now also writes ONE `AUTHORED` edge
+//! `ClaimRepository::supersede_act_conn` restated the retired claim under the
+//! retired claim's author (`claims.agent_id`) before P3; since
+//! ownership P3 (backlog 3d02368f) it credits the successor to the acting
+//! agent instead. Before this fix the acting agent appeared nowhere in the
+//! graph (only in the cascade's `security_events` rows), so a successor
+//! written by agent B read as agent A's work. The act also writes ONE
+//! `AUTHORED` edge
 //! from the acting agent to the successor, in the act's own transaction, with
 //! the properties the workflow writes use for the same purpose (#600,
 //! `epigraph_ingest_executor::record_caller_authorship`).
@@ -52,11 +54,12 @@ async fn authored_into(pool: &PgPool, claim: Uuid) -> Vec<(Uuid, String, serde_j
     .expect("read AUTHORED edges")
 }
 
-/// Agent B supersedes agent A's claim: the successor keeps A as its author
-/// (the contract R-23 keeps) AND carries exactly one `AUTHORED` edge, from B,
-/// with the #600 properties. A gets no edge from the act.
+/// Agent B supersedes agent A's claim: the successor is credited to B
+/// (ownership P3: the writer is the author), A keeps its own claim, AND the
+/// successor carries exactly one `AUTHORED` edge, from B, with the #600
+/// properties. A gets no edge from the act.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_successor_keeps_its_author_and_records_the_acting_agent(pool: PgPool) {
+async fn the_successor_is_credited_to_and_records_the_acting_agent(pool: PgPool) {
     let a = seed_agent(&pool, "author-a").await;
     let b = seed_agent(&pool, "actor-b").await;
     let old = seed_claim(&pool, a).await;
@@ -81,7 +84,13 @@ async fn the_successor_keeps_its_author_and_records_the_acting_agent(pool: PgPoo
         .fetch_one(&pool)
         .await
         .expect("the successor");
-    assert_eq!(author, a, "the successor inherits the predecessor's author");
+    assert_eq!(author, b, "the successor is credited to the acting agent");
+    let predecessor: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(old)
+        .fetch_one(&pool)
+        .await
+        .expect("the predecessor");
+    assert_eq!(predecessor, a, "the predecessor keeps its author");
 
     assert_eq!(
         authored_into(&pool, new).await,
@@ -212,7 +221,7 @@ async fn a_second_supersession_leaves_the_first_actors_edge_on_the_claim_it_wrot
         .fetch_one(&pool)
         .await
         .expect("v2");
-    assert_eq!(author, a, "v2 still inherits the chain's author");
+    assert_eq!(author, c, "v2 is credited to C, who wrote it");
 }
 
 /// The act's reserved marker (`supersede_act`) is what tells an act edge

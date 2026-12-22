@@ -777,6 +777,7 @@ const TOOLS: Surface = Surface {
         "caller_viewer(",
         "maintenance_viewer(",
         "Viewer::resolve(",
+        "Viewer::resolve_conn(",
         "Viewer::resolve_elevated(",
     ],
     // The maintenance session a cascade runs on, opened directly or through
@@ -864,8 +865,8 @@ fn call_spends_viewer(region: &str) -> bool {
 ///   deferral, after the act's gate; the cascade runs there by design.
 ///   "maintenance (counts only)" is a cascade run on that session without the
 ///   caller's viewer whose result reaches the response only as counts.
-/// * **resolves** — `Viewer::resolve`, the membership read that builds the
-///   viewer itself.
+/// * **resolves** — `Viewer::resolve` (or its connection form,
+///   `Viewer::resolve_conn`), the membership read that builds the viewer itself.
 /// * **no SQL** — handed the server for something that is not a tenancy read:
 ///   an embedding stored on the author's stamp, the label-dedup profile and
 ///   its limits, the evidence-type vocabulary.
@@ -980,12 +981,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "claims.rs",
         "finish_submission",
         &["claim_helper::embed_claim_author_stamped"],
-    ),
-    // authority: `require_owner_or_admin`.
-    (
-        "claims.rs",
-        "gate_retirement_label",
-        &["require_owner_or_admin"],
     ),
     // write: `ClaimRepository::patch_claim_atomic_conn`, `admin_write::admin_patch`; opener:
     // `claim_helper::begin_author_stamped_tx`; authority:
@@ -1508,6 +1503,28 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "write_decomposition_edge",
         ],
     ),
+    // control check on the walk's own stamped transaction:
+    // `GroupMembershipRepository::owner_group_control_conn` (does the ingesting
+    // agent, the session principal, live-write the resolved claim's owning
+    // group, for a label write; ownership P1). The claim and its owner group
+    // are read through the viewer (`write_target_of`); the answer is a
+    // control level, never a row.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "labels_for_resolved_claim",
+        &["GroupMembershipRepository::owner_group_control_conn"],
+    ),
+    // resolves: `Viewer::resolve_conn`, the acting agent's live memberships, read
+    // on the operator CLI's privileged ingest transaction, in a savepoint that is
+    // always rolled back, to stamp that transaction with its principal
+    // (`stamp_transaction_as`, which spends the viewer). The agent is the signer
+    // the ingest already credits, never an argument; a failed read stamps
+    // nothing and warns. It returns no row.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "stamp_privileged_ingest",
+        &["Viewer::resolve_conn"],
+    ),
     // no SQL: `spawn_ingest_embeds` queues the walk's embeddings on the host's
     // background tasks after `walk_document` returned (backlog 15f37caf split the
     // walk on `&Ctx` from this host-generic shell); it returns a count.
@@ -1553,22 +1570,28 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "maintenance::admin_cascade_session",
         ],
     ),
-    // authority: `owner_of`.
-    ("label_dedup.rs", "cross_owner", &["owner_of"]),
-    // authority: `is_foreign_duplicate`.
+    // authority: `claims::require_owner_or_admin`, each member's owner-group
+    // gate on the caller's stamped transaction (ownership P1).
     (
         "label_dedup.rs",
-        "label_dedup_index_view",
-        &["is_foreign_duplicate"],
-    ),
-    // authority: `claims::require_owner_or_admin`.
-    (
-        "label_dedup.rs",
-        "member_not_owned",
+        "claim_control",
         &["claims::require_owner_or_admin"],
     ),
-    // authority: `is_foreign_duplicate`.
-    ("label_dedup.rs", "read_family", &["is_foreign_duplicate"]),
+    // authority: flat `deprecate_workflow`'s retirement gate over the target and each cascaded
+    // descendant, on the deprecation's own transaction (`begin_author_stamped_tx`, stamped from
+    // the caller; ownership P1): `admins_group` (twice), whether the caller is a live admin of a
+    // group (`GroupMembershipRepository::owner_group_control_conn` at `ControlVerb::Content` for
+    // the caller's agent id and the stamp's writable groups, never the login's; one boolean);
+    // `live_row_group_other_than`, the owner group of a live `workflows` row sharing the claim's
+    // id when it differs from the claim's group (`WorkflowRepository::tenancy_of` and
+    // `WorkflowRepository::retired_at_of` on the same stamped transaction, row security on
+    // `workflows`, the reach `retire_if_live` then writes with). The group id only adds a
+    // required admin check: it never admits, and no refusal names it.
+    (
+        "workflows.rs",
+        "flat_workflow_admin",
+        &["admins_group", "admins_group", "live_row_group_other_than"],
+    ),
     // opener: `claim_helper::begin_author_stamped_tx`; maintenance:
     // `maintenance::admin_cascade_session`.
     (
@@ -1579,16 +1602,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "maintenance::admin_cascade_session",
         ],
     ),
-    // opener: `claim_helper::begin_author_stamped_tx`; authority:
-    // `claims::require_owner_or_admin`, `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
+    // opener: `claim_helper::begin_author_stamped_tx` (the gates it then runs
+    // take the viewer, through `claim_control`).
     (
         "label_dedup.rs",
         "write_check",
-        &[
-            "claim_helper::begin_author_stamped_tx",
-            "claims::require_owner_or_admin",
-            "must_own",
-        ],
+        &["claim_helper::begin_author_stamped_tx"],
     ),
     // write: `EdgeRepository::create_symmetric_if_absent_returning_signed_conn`; opener:
     // `claim_helper::begin_author_stamped_tx`; audit: `workflow_authority::record_workflow_write`
@@ -1673,7 +1692,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `related_to`, backlog 41d7b27a); opener:
     // `claim_helper::begin_author_stamped_tx`; authority: `AgentRepository::speaks_for` (the
     // `asserts` verb's source-agent rule, an allow or refuse over untenanted `agents` and operator
-    // links), `EdgeRepository::owned_by_session`, `WorkflowRepository::submitter_of`; stamped:
+    // links), `EdgeRepository::owned_by_session`,
+    // `GroupMembershipRepository::owner_group_control_conn` (ownership P1: an `executes`
+    // adoption needs a live writer of the step claim's owner group, asked of the caller on the
+    // stamped transaction, one control level, no row); stamped:
     // `EdgeRepository::reaches_in_force_conn` (migration 254's cycle-walk definer, which answers a
     // boolean), `WorkflowRepository::canonical_names_of`, `WorkflowRepository::head_by_canonical`,
     // `WorkflowRepository::workflows_executing_step_lineage`; untenanted:
@@ -1694,12 +1716,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::owned_by_session",
             "EdgeRepository::reaches_in_force_conn",
             "EntityTypeRepository::get_by_name_conn",
+            "GroupMembershipRepository::owner_group_control_conn",
             "GroupMembershipRepository::session_can_write_group_conn",
             "GroupMembershipRepository::session_can_write_group_conn",
             "WorkflowRepository::canonical_names_of",
             "WorkflowRepository::canonical_names_of",
             "WorkflowRepository::head_by_canonical",
-            "WorkflowRepository::submitter_of",
             "WorkflowRepository::workflows_executing_step_lineage",
             "WorkflowRepository::workflows_executing_step_lineage",
             "claim_helper::begin_author_stamped_tx",
@@ -1775,7 +1797,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["host.audit_scoped"],
     ),
     // write: `EvidenceRepository::create_with_source_url` (the caller's corroborating evidence
-    // on the matched claim), `claim_helper::emit_verb_edge_best_effort` (its AUTHORED edge), both
+    // on the matched claim), `claim_helper::emit_verb_edge_best_effort` (its CORROBORATED edge), both
     // on the author-stamped transaction, after the claim's tenancy was read through the viewer
     // (`ClaimRepository::tenancy_of_conn`); opener: `claim_helper::begin_author_stamped_tx_for`;
     // authority: `ClaimRepository::claims_not_writable_on_session` (may the session write the
@@ -1811,14 +1833,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `PerspectiveRepository::set_source_reliability_conn`; opener:
     // `claim_helper::begin_author_stamped_tx`; authority:
-    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
+    // `require_perspective_owner_or_admin` (over HTTP the perspective's owning agent, its
+    // operator or a live delegate, or `claims:admin`; perspectives are agent-owned).
     (
         "perspectives.rs",
         "set_source_reliability",
         &[
             "PerspectiveRepository::set_source_reliability_conn",
             "claim_helper::begin_author_stamped_tx",
-            "must_own",
+            "require_perspective_owner_or_admin",
         ],
     ),
     // no SQL: `record_iri_base` reads the server's configured public base URL
@@ -1961,7 +1984,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // opener: `claim_helper::begin_author_stamped_tx`, and on the `claims:admin` borrow
     // `epigraph_db::stamp_borrow_actor`, which names the caller on the borrowed transaction it
     // just opened (a transaction-local setting; it reads back only that setting, no content);
-    // authority: `admin_borrowed_server_identity`, `claims::require_owner_or_admin`.
+    // authority: `admin_borrowed_server_identity`, `require_owner_or_admin` (the act's claim,
+    // and for a mark the canonical it is marked onto: ownership P1's owner-group gate).
     (
         "supersede.rs",
         "begin_claim_act",
@@ -1969,9 +1993,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "admin_borrowed_server_identity",
             "claim_helper::begin_author_stamped_tx",
             "claim_helper::begin_author_stamped_tx",
-            "claim_helper::begin_author_stamped_tx",
-            "claims::require_owner_or_admin",
             "epigraph_db::stamp_borrow_actor",
+            "require_owner_or_admin",
+            "require_owner_or_admin",
         ],
     ),
     // write: `ClaimRepository::retract_act_conn`, on the act's stamped transaction, whose row
@@ -1998,10 +2022,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `ClaimRepository::lock_dedup_sources_conn` (row locks),
     // `ClaimRepository::mark_duplicate_act_attributed_conn`, each on the one transaction
-    // `begin_claim_act` (viewer) opened; authority: `claims::require_owner_or_admin`, every link
-    // grant the gates made decided again on that transaction under the link lock (backlog
-    // 9a5bc055); maintenance: `maintenance::admin_cascade_session`,
-    // `admin_cascade::record_deferral`, after the acts' gates.
+    // `begin_claim_act` (viewer) opened, whose owner-group gates decided the acts;
+    // maintenance: `maintenance::admin_cascade_session`, `admin_cascade::record_deferral`, after
+    // the acts' gates.
     (
         "supersede.rs",
         "mark_duplicates_onto",
@@ -2009,7 +2032,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::lock_dedup_sources_conn",
             "ClaimRepository::mark_duplicate_act_attributed_conn",
             "admin_cascade::record_deferral",
-            "claims::require_owner_or_admin",
             "maintenance::admin_cascade_session",
         ],
     ),
@@ -2131,9 +2153,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "share_claims_with_team",
         &["claim_helper::begin_author_stamped_tx"],
     ),
-    // authority: the workflow authority rule's arms (`admin_arm`, `claims::operator_arm_allows`,
-    // `delegate_arm`, `owner_group_arm`, `unrecorded_row_owner_group_arm`,
-    // `viewer::live_delegation_on`), each an allow or refuse on `conn`; stamped:
+    // authority: the workflow authority rule's two arms (`owner_group_arm`, the caller's
+    // owner-group control; `admin_arm`, the audited claims:admin path), each an allow or refuse
+    // on `conn` (ownership P1 removed the submitter, operator and delegate arms); stamped:
     // `WorkflowRepository::submitter_of`, the `workflows` row on the caller's connection under
     // its forced row security. (`caller_view_of` is handed the viewer since backlog bdc96181,
     // and reads through it on `conn` instead of resolving one on `server.pool`.)
@@ -2143,27 +2165,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "WorkflowRepository::submitter_of",
             "admin_arm",
-            "admin_arm",
-            "claims::operator_arm_allows",
-            "delegate_arm",
             "owner_group_arm",
-            "unrecorded_row_owner_group_arm",
-            "viewer::live_delegation_on",
         ],
     ),
-    // authority: `claims::operator_arm_allows`, `delegate_arm`, `owner_group_arm`,
-    // `unrecorded_row_owner_group_arm`; resolves: `Viewer::resolve`. Raw pool:
+    // authority: `owner_group_arm` (the stdio agent's owner-group control; ownership P1 removed
+    // the operator and delegate arms); resolves: `Viewer::resolve`. Raw pool:
     // `Viewer::resolve` reads memberships on `server.pool`.
     (
         "workflow_authority.rs",
         "stdio_workflow_authority",
-        &[
-            "Viewer::resolve",
-            "claims::operator_arm_allows",
-            "delegate_arm",
-            "owner_group_arm",
-            "unrecorded_row_owner_group_arm",
-        ],
+        &["Viewer::resolve", "owner_group_arm"],
     ),
     // audit: `audit_admin_workflow_write`, the admin arm's `workflows.admin_write`
     // row for a report that counts toward promotion, written through migration
@@ -2216,6 +2227,36 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "workflow_hierarchical.rs",
         "list_workflows",
         &["WorkflowRepository::list_hierarchical_lineage_heads"],
+    ),
+    // write: `WorkflowRepository::set_portability` (the row's two portability `metadata` keys only, on the
+    // caller's transaction; migration 237's owner-scoped UPDATE policy matches only a writer of
+    // the owner group, and a zero count is refused); opener:
+    // `claim_helper::begin_caller_workflow_tx`; stamped: `WorkflowRepository::stored_portability`
+    // (under the `workflows` forced row security, an unreadable row is not found) and
+    // `WorkflowRepository::lock_stored_portability` (after the gate; the locking read is
+    // owner-scoped by 237 as the UPDATE is); authority: `WorkflowRepository::tenancy_of` (the
+    // locked row's owner group, on the caller-stamped transaction) and
+    // `epigraph_ingest_executor::caller_writes_group_now` (whether the caller writes it now; one
+    // boolean, no row); audit: `workflow_authority::record_workflow_write`.
+    (
+        "workflow_hierarchical.rs",
+        "set_workflow_portability",
+        &[
+            "WorkflowRepository::tenancy_of",
+            "WorkflowRepository::set_portability",
+            "epigraph_ingest_executor::caller_writes_group_now",
+            "WorkflowRepository::stored_portability",
+            "WorkflowRepository::lock_stored_portability",
+            "claim_helper::begin_caller_workflow_tx",
+            "workflow_authority::record_workflow_write",
+        ],
+    ),
+    // stamped: `WorkflowRepository::stored_portability`, on the run's own viewer-stamped
+    // transaction (`begin_as`) under the `workflows` forced row security.
+    (
+        "workflow_run.rs",
+        "start_workflow_run",
+        &["WorkflowRepository::stored_portability"],
     ),
     // resolves: `Viewer::resolve`. Raw pool: `Viewer::resolve` reads memberships on
     // `server.pool`.
@@ -2295,7 +2336,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["WorkflowRepository::max_generation_by_canonical"],
     ),
     // write: `ClaimRepository::retire_for_workflow_deprecation`,
-    // `WorkflowRepository::admin_deprecate_row` (migration 237's audited admin definer),
     // `WorkflowRepository::lock_lineages_for_deprecation`,
     // `WorkflowRepository::retire_if_live`; opener:
     // `claim_helper::begin_caller_workflow_tx`; stamped: `WorkflowRepository::canonical_names_of`,
@@ -2309,7 +2349,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "deprecate_hierarchical_workflow",
         &[
             "ClaimRepository::retire_for_workflow_deprecation",
-            "WorkflowRepository::admin_deprecate_row",
             "WorkflowRepository::canonical_names_of",
             "WorkflowRepository::executed_structural_claims",
             "WorkflowRepository::lineage_descendants",
@@ -2326,14 +2365,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; stamped: `WorkflowRepository::exists`; authority:
     // `refuse_a_live_row_left_behind` (refuses unless the row now reads deprecated).
     // `deprecate_hierarchical_workflow` now takes the viewer (its own entry).
+    // no SQL: `EdgeRepository::db_now` (`SELECT now()`, the clock the flat
+    // cascade judges a withdrawn lineage link on; it reads no table).
     (
         "workflows.rs",
         "deprecate_workflow",
         &[
             "ClaimRepository::deprecate_claim_if_current",
-            "ClaimRepository::deprecate_claim_if_current",
+            "EdgeRepository::db_now",
             "WorkflowRepository::exists",
-            "WorkflowRepository::retire_if_live",
             "WorkflowRepository::retire_if_live",
             "claim_helper::begin_author_stamped_tx",
             "refuse_a_live_row_left_behind",
@@ -2369,14 +2409,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "workflows.rs",
         "matching_workflow",
         &["claim_helper::begin_caller_workflow_tx"],
-    ),
-    // write: `ClaimRepository::merge_properties`. Raw pool: `merge_properties` writes the
-    // `promotion` property on `server.pool` after the viewer-gated assessment (registered in
-    // `raw_pool_register.rs`; a write-authority question, not a read).
-    (
-        "workflows.rs",
-        "refresh_workflow_promotion",
-        &["ClaimRepository::merge_properties"],
     ),
     // write: `BehavioralExecutionRepository::create` (since migration 240 on the author's stamped
     // transaction, the second opener: the run carries its workflow's tenancy),

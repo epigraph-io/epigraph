@@ -127,7 +127,7 @@ extraction = {
 plan = ingest_plan(extraction)
 
 # The same items with the plan_index values of items 1 and 2 exchanged: what a
-# group writer's two `patch_edge` calls produce. Every id and every content is
+# group admin's two `patch_edge` calls produce. Every id and every content is
 # unchanged; only the order the digest walks moves.
 swapped = [dict(i) for i in plan]
 swapped[1]["plan_index"], swapped[2]["plan_index"] = 2, 1

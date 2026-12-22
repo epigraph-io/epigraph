@@ -548,7 +548,8 @@ struct Submission {
     /// 8482b8fc). Reported on the response.
     gate_skipped: Option<crate::tools::novelty_gate::GateSkip>,
     /// How the write path classified this submission, recorded on its
-    /// AUTHORED edge for `memory_health_stats` (backlog c9e81bb0).
+    /// verb-edge (`AUTHORED` or `CORROBORATED`) for `memory_health_stats`
+    /// (backlog c9e81bb0).
     gate: crate::tools::novelty_gate::GateTelemetry,
     /// Why a near-duplicate was inserted instead of corroborating the claim the
     /// gate matched (backlogs 5578f693, fef24216). Reported on the response.
@@ -687,7 +688,7 @@ async fn prepare_submission(
             }
             Ok(verdict) => {
                 // Measured against the neighbours the claim's own audience can
-                // read: the AUTHORED edge carrying it has that audience.
+                // read: the verb-edge carrying it has that audience.
                 gate = crate::tools::novelty_gate::GateTelemetry::of_verdict(&verdict, &tenancy);
                 let crate::tools::novelty_gate::GateVerdict {
                     decision,
@@ -806,8 +807,9 @@ async fn write_submission(
     // policy (best-effort, post-commit, warn on failure, never block the write),
     // and a provider round trip must not hold a transaction open.
 
-    // Idempotent canonical claim create + AUTHORED verb-edge.
-    // The AUTHORED / DERIVED_FROM / HAS_TRACE verb-edges are attested at
+    // Idempotent canonical claim create + its verb-edge (AUTHORED on a
+    // creation, CORROBORATED on a dedup hit).
+    // The AUTHORED / CORROBORATED / DERIVED_FROM / HAS_TRACE verb-edges are attested at
     // INSERT by this server's key (R-49/R-50); the signer is not their author.
     let edge_key = server.edge_signing_key().await?;
     let (claim, was_created) = crate::claim_helper::create_claim_idempotent_gated(
@@ -1872,6 +1874,41 @@ pub async fn update_with_evidence(
         .map_err(internal_error)?
         .ok_or_else(|| invalid_params(format!("claim {claim_id} not found")))?;
 
+    // ── A LABEL MERGE NEEDS CONTROL OF THE CLAIM'S OWNER GROUP ─────────────
+    //
+    // The same gate `update_labels` and `patch_claim` take, on every transport:
+    // a writer of the owning group (or, over HTTP, `claims:admin`), whoever
+    // authored the claim, `resolved` included. Only when labels are present:
+    // the evidence itself, and the truth write it drives, follow the
+    // same-team evidence rule in this function's doc (a writer of the claim's
+    // owner group moves truth_value; backlog a984d3ad).
+    //
+    // Before `EvidenceRepository::create`, on THIS stamped tx, so a refusal
+    // writes nothing: `tx` is dropped and rolls back. Asked BEFORE the
+    // foreign-public rule below, so a caller with no control of the owner
+    // group gets the gate's coded refusal (`not_claim_writer`) rather than
+    // that rule's. No admin path: a `claims:admin` caller on a group it cannot
+    // write is either foreign-public (labels refused below) or refused by
+    // `claims_tenancy`, and on a group it can write the plain merge under its
+    // own stamp is the right write.
+    if !params.labels.is_empty() {
+        let owner_group =
+            crate::tools::admin_write::owner_group_of(&mut tx, viewer, claim_id).await?;
+        CallerAuthority::of(auth)
+            .must_own(
+                &mut tx,
+                author,
+                ControlAsk {
+                    claim: claim_id,
+                    owner_group,
+                    verb: epigraph_db::ControlVerb::Label,
+                    need: epigraph_db::Control::Writer,
+                    action: "relabel",
+                },
+            )
+            .await?;
+    }
+
     // ── MIGRATION 114: A NON-OWNER ATTACHING TO A PUBLIC CLAIM ──────────
     //
     // Asked on THIS stamped transaction, so "can read" and "can write" are the
@@ -1893,53 +1930,6 @@ pub async fn update_with_evidence(
              belong to the claim's owner. Resubmit without `labels`; nothing was written."
         )));
     }
-
-    // ── OVER HTTP A LABEL MERGE NEEDS OWNERSHIP OF THE CLAIM (drain U004) ──
-    //
-    // The same bar `update_labels` set in batch H-b, one tool over: measured on
-    // config A, a writer of the team group owning a colleague's claim
-    // relabelled it, because D1 gives its stamp that reach and the group test
-    // above does not ask who authored the claim. Only when labels are present:
-    // the evidence itself, and the truth write it drives, follow the
-    // same-team evidence rule in this function's doc (a writer of the claim's
-    // owner group moves truth_value whether or not it authored the claim;
-    // backlog a984d3ad). On stdio free labels stay ungated, the batch H-b
-    // bar; the retirement label is gated on every transport below.
-    // `claim` was read on THIS stamped tx; a refusal drops `tx` and rolls back.
-    if !params.labels.is_empty() {
-        CallerAuthority::of(auth)
-            .must_own(server, &mut tx, author, claim.agent_id.as_uuid())
-            .await?;
-    }
-
-    // ── THE RETIREMENT LABEL TAKES #374's GATE HERE TOO (drain U004, I253) ──
-    //
-    // `is_foreign_public_claim` is a GROUP test, so a caller that WRITES the
-    // owning group without having AUTHORED the claim (a team writer; on stdio,
-    // a server agent whose group owns another agent's claim) is not foreign and
-    // reaches the label merge below. Without this, `labels: ["resolved"]`
-    // retired a colleague's claim on every transport while `update_labels` and
-    // `patch_claim` refused the identical label. Same gate, same arms: the
-    // author or the author's operator (stdio: an agent under the same
-    // operator), `claims:admin` over HTTP, and never the undeclared-signer arm.
-    //
-    // Before `EvidenceRepository::create`, so a refusal writes nothing: `tx` is
-    // dropped and rolls back. No admin path is needed: a `claims:admin` caller
-    // on a group it cannot write is either foreign-public (labels refused
-    // above) or refused by `claims_tenancy`, and on a group it can write the
-    // plain merge under its own stamp is the right write.
-    gate_retirement_label(
-        server,
-        &mut tx,
-        viewer,
-        auth,
-        author,
-        claim_id,
-        &params.labels,
-        &[],
-        &[],
-    )
-    .await?;
 
     // As in `write_submission`: the column holds the caller's URL for every
     // evidence type, including `empirical` (backlog 43ab8c73). It is the
@@ -2211,312 +2201,129 @@ pub async fn update_with_evidence(
     })
 }
 
-/// Per-row authorization for MCP tools that mutate an existing claim.
+/// One claim-control question: may the caller perform `action` on `claim`,
+/// owned by `owner_group`, whose verb class is `verb`, at level `need`?
 ///
-/// The MCP counterpart of `epigraph_api::middleware::scopes::require_owner_or_admin`
-/// (the HTTP layer's check on PATCH `/api/v1/claims/:id/labels`), but it no
-/// longer mirrors it: since backlog a2d3e945 the REST gate admits only
-/// `claims:admin` or `auth.agent_id` authorship, and since backlog 8d878778
-/// this gate's token arms are the same two, while the arms below keep the
-/// operator and delegate arms (whose reach is an open ruling). Two callers,
-/// two policies:
+/// `owner_group` is the claim's `owner_group_id` as the CALLER's viewer read it
+/// (`ClaimRepository::write_target_of`), so a claim the caller cannot read was
+/// already answered "not found" and a refusal here concerns a visible claim.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ControlAsk<'a> {
+    /// The claim acted on (named in the refusal).
+    pub claim: Uuid,
+    /// Its owning group.
+    pub owner_group: Uuid,
+    /// `Label` for a write of labels only, `Content` for anything else.
+    pub verb: epigraph_db::ControlVerb,
+    /// `Writer` for an edit, a supersede or a dedup; `Admin` to retract.
+    pub need: epigraph_db::Control,
+    /// The verb the refusal names ("relabel", "patch", "retract", ...).
+    pub action: &'a str,
+}
+
+/// Per-claim authorization for every MCP tool that controls an existing claim
+/// (ownership P1, backlog 2e2c3ec3: teams own, writers get credit).
 ///
-/// `caller` is the request's [`crate::write_identity::WriteIdentity`] — the
-/// same principal the write that follows authors and stamps as (batch H-b,
-/// D1), so the gate and the stamp cannot name two different agents.
+/// Control of a claim is control of its OWNER GROUP, never authorship. The
+/// caller is admitted when
 ///
-/// - **HTTP (`auth = Some(_)`):** allow if the token carries
-///   `claims:admin`, OR `caller` (= `auth.agent_id`) authored the claim, OR
-///   the operator arm below admits `caller`. The token's `owner_id` and
-///   `client_id` are `oauth_clients.id` values and decide nothing here.
-///   The `claims:admin` arm is the path that unblocks cross-agent backlog
-///   retirement for admin-scope holders (backlog item `a4cc08a6`).
-/// - **stdio (`auth = None`):** the MCP server has no per-request
-///   identity, so `caller` is the server's own signer agent and the claim's
-///   author is compared against it. Preserves the legacy behavior for
-///   non-HTTP callers without re-opening the cross-agent abuse vector —
-///   *provided* that signer agent is a stable identity. When it is not,
-///   see the `signer_identity_declared` arm below.
+/// 1. `epigraph_db::GroupMembershipRepository::owner_group_control_conn`, asked
+///    for the caller on `conn`, answers at least `ask.need`: a live `writer`
+///    (direct or role-derived) or `admin` (direct) of the owning group that the
+///    transaction's stamp also writes, and for a `Label` verb also a writer
+///    through the operator-team grant of migration 392 (an operated agent
+///    whose live operator writes the group); answered
+///    [`OwnershipGrant::OwnerGroup`]; or
+/// 2. over HTTP, the token holds `claims:admin`: answered
+///    [`OwnershipGrant::ClaimsAdmin`], which writes a group the caller cannot
+///    write only through the audited admin path
+///    (`tools::admin_write::takes_admin_path`).
 ///
-/// Returns WHICH arm admitted the caller ([`OwnershipGrant`]), because the
-/// admin arm alone carries no write authority of its own.
+/// Otherwise the coded refusal, with nothing written:
+/// [`crate::errors::claim_not_admin`] (`not_claim_admin`) for a writer asked
+/// for an admin act, [`crate::errors::claim_not_writer`] (`not_claim_writer`)
+/// for every other caller. The same rule holds on both transports; on stdio
+/// the caller is the server's own agent. An author that no longer writes the
+/// group, and an operator or delegate of the author with no membership, hold
+/// nothing (no link arm exists).
 ///
-/// ## The undeclared-signer arm
+/// `caller` is the request's [`crate::write_identity::WriteIdentity`], the
+/// principal the write that follows is stamped as, and `conn` MUST be a
+/// transaction stamped as that caller (the predicate answers only for the
+/// session principal). Decide it on the transaction the act commits on, before
+/// any `claims:admin` borrow of another stamp. The answer does not depend on
+/// the database login: on a session that bypasses row security (a server run
+/// on a superuser DSN) the caller is admitted exactly as on the application
+/// role, and this gate is then the only owner-group check the act meets.
 ///
-/// The stdio comparison presumes the server HAS an identity worth
-/// comparing against. `main::select_signer` rung 4 (`--agent-key` and
-/// `--agent-model` both absent) hands back `AgentSigner::generate()` — a
-/// fresh random keypair per process, which `agent_id()` then registers as
-/// a brand-new `agents` row that has authored nothing. Against such a
-/// signer `caller_agent == target_agent_id` cannot hold for any claim not
-/// written during this same process lifetime: the check is not "owner
-/// only", it is deny-always, and the message it emitted pointed at a
-/// remedy (`claims:admin` over HTTP) the caller had no way to reach.
-///
-/// This is the configuration epiclaw agent containers run — the
-/// agent-runner spawns `epigraph-mcp --database-url <url>` over stdio with
-/// no key — so cross-agent supersede/retire was permanently unreachable
-/// for every agent in the fleet.
-///
-/// Granting the operation there does not widen the trust boundary:
-///
-/// - A stdio server is spoken to only by the process that spawned it, and
-///   that process supplied `--database-url`, so it already holds
-///   unmediated write access to every row this gate protects.
-/// - `patch_claim` and `update_labels` (`crate::tools::claims`) take no
-///   `AuthContext` and perform no ownership check at all, so arbitrary
-///   cross-agent label/property mutation is already available on this
-///   transport.
-/// - (Historical, before batch HTTP-id.) A `--listen unix:…
-///   --allow-unauthenticated-http` listener got `auth::unauthenticated_context()`
-///   with every scope in `SCOPE_MAP`, `claims:admin` included, so refusing
-///   stdio while allowing that socket inverted the two postures. Since batch
-///   HTTP-id that context is read-only (backlog 1646c653 removed its write
-///   opt-in), and the author resolver refuses any principal-less context.
-/// - No remotely reachable path arrives here with `auth = None`:
-///   `main::check_listen_auth_mode` refuses a TCP listener that has
-///   neither `--jwt-secret` nor (unix-only) `--allow-unauthenticated-http`.
-///
-/// A server WITH a declared signer keeps the strict behavior unchanged.
-///
-/// ## The operator arm (migration 107)
-///
-/// Added BESIDE every branch above, never in place of one. It asks two
-/// DIFFERENT questions, one per side, and uses a different definer read for
-/// each (`migrations/107_operator_link.sql` section 5):
-///
-/// - `author_op(target)` = `AgentRepository::operator_of_author` — "whose are
-///   this author's claims?", from the `operator_links` record alone, RETIRED
-///   links included, no membership consulted. Used ONLY for the target.
-/// - `actor_op(caller)` = `AgentRepository::operator_actor` — "may this agent
-///   act for an operator?": a not-retired record, a live `writer`/`admin`
-///   membership, the operator's own personal group. Used ONLY for the caller.
-///
-/// With `caller` = the server's own agent on stdio and `auth.agent_id` over
-/// HTTP, the arm allows exactly:
-///
-/// - `caller == author_op(target)` — the operator acting on its linked agents'
-///   claims, retired ones included (over HTTP this is the operator's own
-///   `auth.agent_id`);
-/// - `actor_op(caller) == author_op(target)`, both present — an agent acting
-///   for the operator on another of its agents' claims, e.g. a job whose model
-///   was bumped and so runs under a new identity, over its retired
-///   predecessor's claims. **stdio only.** Operated agents are stdio-only
-///   (token issuance refuses them), but that is enforced at MINT, so a token
-///   minted BEFORE the agent was linked would otherwise carry the actor arm
-///   onto HTTP until it expired (stage-2 review). Over HTTP only the operator
-///   acting directly is admitted.
-///
-/// A retired identity is never an actor, so it owns nothing through this arm
-/// (its key may be exposed).
-///
-/// ## The delegate arm (operator ruling R-183)
-///
-/// "Agents acting for me should inherit my authority": `actor_op(caller) ==
-/// target` — an agent whose ACTING link names the claim's author owns the
-/// author's own claims, exactly where the author itself would be admitted by
-/// authorship. It is the third arm stage-2 brief A1 had left out (an
-/// operator's directly authored claims were not reachable from its agents,
-/// since `author_op(operator)` is `None`). It reads the same caller-side
-/// definer as the actor arm, so it is one hop (the read names the caller's
-/// direct operator only), a retired link grants nothing, and a revoked
-/// membership ends it; and it runs where the actor arm runs: always on stdio,
-/// over HTTP only for a delegated run token whose delegation is live NOW.
-/// Recorded as [`OwnershipGrant::Delegate`]. Tenancy is unchanged: the write
-/// that follows runs on the caller's own stamp, so it lands only where the
-/// caller writes (a live link makes it a writer of the operator's personal
-/// group, and of nothing else).
-///
-/// ### What this arm does NOT reach: claims written through a shared HTTP signer
-///
-/// The rule is keyed on the claim's AUTHOR (`claims.agent_id`). Claims an
-/// operator writes through the shared HTTP MCP servers (`epigraph-mcp-auth` /
-/// `-http`) are authored by that server's ONE signer agent, not by the
-/// operator's own agent id, so they are outside it: no link names the signer
-/// as operated (an HTTP listener refuses to start, and refuses every call, while
-/// its signer has any link — `operator::refuse_operated_http_signer`,
-/// `operator::refuse_linked_http_signer`). Do NOT close that gap by walking the
-/// signer's `OPERATED_BY` auth-lineage edges: `record_auth_lineage` writes one
-/// for every OAuth caller and REST `create_edge` accepts `OPERATED_BY` from any
-/// `edges:write` caller, so those edges are forgeable and would make every
-/// caller an owner of every HTTP-authored claim. Extending ownership to
-/// HTTP-authored claims needs its own design.
-///
-/// It is keyed on AUTHORS, never on the claim's owner group. "The owner group is
-/// writable by the caller" would be the wrong generalisation: most pre-tenancy
-/// claims are world-owned, and an agent's writable set would make it an owner
-/// of everything. `None == None` never matches — an unlinked caller and an
-/// unlinked target share no operator.
-///
-/// ## `conn` is the act's own transaction (backlog 9a5bc055)
-///
-/// The link arms read the operator link on `conn`, and the caller-side
-/// (acting) read takes migration 107's link advisory lock in shared mode
-/// first (`AgentRepository::operator_actor_for_act`). 191's retire verb takes
-/// that lock exclusively, so the act and a retire of the caller's link are
-/// serialised. Either the act waits for the retire and is refused here, or
-/// the retire waits for the act to commit. Before, the arms read on the
-/// server's pool, outside the act's transaction, and an act admitted on a
-/// link the operator retired before the act committed still landed.
-///
-/// So `conn` must be the transaction the act COMMITS on, and this must run
-/// before the act's first write on it (the lock-order note on
-/// `operator_actor_for_act`). A gate decided on a different transaction must
-/// be decided again on the write transaction when it admitted the caller
-/// through a link ([`OwnershipGrant::is_link`]), as `resolve_backlog_item`
-/// does. The author and admin arms read nothing, so they take no lock.
+/// # Errors
+/// The coded refusal above, or an internal error when the predicate's read
+/// fails (the gate does not decide on an answer it did not get).
 pub(crate) async fn require_owner_or_admin(
-    server: &EpiGraphMcpFull,
     conn: &mut sqlx::PgConnection,
     auth: Option<&epigraph_auth::AuthContext>,
     caller: crate::write_identity::WriteIdentity,
-    target_agent_id: uuid::Uuid,
+    ask: ControlAsk<'_>,
 ) -> Result<OwnershipGrant, McpError> {
-    let caller_agent = caller.agent_id();
-    if let CallerAuthority::Http(auth) = CallerAuthority::of(auth) {
-        if auth.has_scope("claims:admin") {
-            return Ok(OwnershipGrant::Admin);
-        }
-        // THE AUTHOR ARM, keyed on `agents.id` (batch H-b, D1). Since D1 an
-        // authenticated caller's claims are authored as `auth.agent_id`, which
-        // `caller` carries (it is the request viewer's principal). Before, this
-        // branch compared only `owner_id` / `client_id`, which are
-        // `oauth_clients.id` values (`tools::viewer`'s module doc), so a caller
-        // could not own the claims it had just written.
-        //
-        // The ONLY token-derived author arm (backlog 8d878778). The token's
-        // `sub` (`client_id`) and `owner_id` are `oauth_clients.id` values
-        // (`oauth_clients.owner_id` references `oauth_clients(id)`), so they
-        // name no claim author. The arm that compared them here matched an
-        // issued token only by collision, but it admitted two callers it
-        // should not have: a token whose `owner_id` or `sub` was hand-set to
-        // another agent's id, and the principal-less context
-        // (`auth::unauthenticated_context`: nil `client_id`, no `owner_id`)
-        // against a nil target, which is how `set_source_reliability` sends an
-        // OWNERLESS perspective (tests/set_source_reliability_authority.rs).
-        // The e2e probes' hand-minted tokens carry their agent in `agent_id`
-        // too, and pass above.
-        if caller_agent == target_agent_id {
-            return Ok(OwnershipGrant::Author);
-        }
-        // Between the author check and the denial, deliberately: the operator
-        // and delegate arms below are consulted only once the admin and
-        // author arms above have not admitted the caller. On the DENY path, a
-        // failed operator lookup (e.g. a database without migration 107) now
-        // returns an internal error instead of the ownership denial text — the
-        // gate does not decide on an answer it did not get.
-        // `allow_actor = false`: operated agents are stdio-only, except
-        // through a delegated run token whose delegation is live NOW, which
-        // gets the stdio actor arm (re-checked here, on the deny path only).
-        let allow_actor = crate::tools::viewer::live_delegation(server, Some(auth), caller_agent)
-            .await?
-            .is_some();
-        if operator_arm_allows(&mut *conn, caller_agent, target_agent_id, allow_actor).await? {
-            return Ok(OwnershipGrant::Operator);
-        }
-        if allow_actor && delegate_arm_allows(&mut *conn, caller_agent, target_agent_id).await? {
-            return Ok(OwnershipGrant::Delegate);
-        }
-        // INVALID_PARAMS as it always was; the kind says what it is, a
-        // denial of authority (backlog 63e7fa8d).
-        return Err(crate::errors::mcp_error(
-            rmcp::model::ErrorCode::INVALID_PARAMS,
-            crate::errors::McpErrorKind::Forbidden,
-            format!(
-                "claim is owned by agent {target_agent_id}; \
-                 caller agent {caller_agent} (client {client}) cannot retire it \
-                 (requires claims:admin scope or ownership: authorship, being the author's \
-                 operator, or, through a live delegated run token, acting for the author or \
-                 its operator through a live operator link)",
-                client = auth.client_id,
-            ),
+    let held = epigraph_db::GroupMembershipRepository::owner_group_control_conn(
+        conn,
+        caller.agent_id(),
+        ask.owner_group,
+        ask.verb,
+    )
+    .await
+    .map_err(internal_error)?;
+    if ask.need.admits(held) {
+        return Ok(OwnershipGrant::OwnerGroup(
+            held.expect("admits() holds only for a present control"),
         ));
     }
-
-    if caller_agent == target_agent_id {
-        return Ok(OwnershipGrant::Author);
+    if let CallerAuthority::Http(auth) = CallerAuthority::of(auth) {
+        if auth.has_scope("claims:admin") {
+            return Ok(OwnershipGrant::ClaimsAdmin);
+        }
     }
-
-    if !server.signer_identity_declared {
-        // Undecidable, not denied — see the doc comment. Warned rather than
-        // silent: this is the one arm that mutates another agent's claim with
-        // no credential presented, so the journal must be able to show which
-        // pairs it covered.
-        tracing::warn!(
-            target_agent = %target_agent_id,
-            caller_agent = %caller_agent,
-            "cross-agent claim mutation allowed on an unauthenticated transport: this server \
-             has no declared signer identity (--agent-key / --agent-model absent), so the \
-             owner-equality fallback is undecidable. Pass --agent-key to restore strict \
-             ownership enforcement."
-        );
-        return Ok(OwnershipGrant::UndeclaredSigner);
-    }
-
-    // The operator arm runs AFTER the undeclared-signer arm, so that arm is
-    // byte-for-byte the pre-107 behaviour — including when the operator lookup
-    // fails (e.g. a database without migration 107), where it still warns and
-    // allows instead of returning an internal error. The order changes no
-    // decision: an undeclared (random, per-process) signer can be neither
-    // operated (`operator::check_operator_transport` refuses it) nor anyone's
-    // operator.
-    if operator_arm_allows(&mut *conn, caller_agent, target_agent_id, true).await? {
-        return Ok(OwnershipGrant::Operator);
-    }
-    if delegate_arm_allows(&mut *conn, caller_agent, target_agent_id).await? {
-        return Ok(OwnershipGrant::Delegate);
-    }
-
-    Err(crate::errors::mcp_error(
-        rmcp::model::ErrorCode::INVALID_PARAMS,
-        crate::errors::McpErrorKind::Forbidden,
-        format!(
-            "claim is owned by agent {target_agent_id}; \
-             caller agent {caller_agent} cannot retire it. This transport carries no \
-             AuthContext, and {caller_agent} is this server's declared signer identity \
-             (--agent-key / --agent-model), so ownership is enforced against it: only the \
-             author, the author's operator, or an agent acting for the author or for the \
-             author's operator through a live operator link, may. Use an \
-             authenticated HTTP listener with a claims:admin token, or run this server \
-             under the owning agent's key."
-        ),
-    ))
+    tracing::info!(
+        claim = %ask.claim,
+        owner_group = %ask.owner_group,
+        caller = %caller.agent_id(),
+        verb = ?ask.verb,
+        need = ask.need.as_str(),
+        held = held.map(epigraph_db::Control::as_str),
+        "claim control refused"
+    );
+    Err(
+        if ask.need == epigraph_db::Control::Admin && held.is_some() {
+            crate::errors::claim_not_admin(ask.claim, ask.action)
+        } else {
+            crate::errors::claim_not_writer(ask.claim, ask.action)
+        },
+    )
 }
 
 /// Which arm of [`require_owner_or_admin`] admitted a caller.
 ///
 /// Returned rather than discarded because ONE arm changes how the write must be
-/// made. `Admin` is the only grant that carries no write authority of its own:
-/// the other arms admit a caller whose own stamp can normally write the claim's
-/// owner group (the author's personal group, or its operator's, which an acting
-/// agent is a writer of). An `Admin` caller that cannot write the owner group
-/// must not borrow anyone's stamp (batch H-b, D2).
+/// made: `ClaimsAdmin` carries no write authority of its own, so its write into
+/// a group the caller cannot write goes through the audited admin path and
+/// never borrows anyone's stamp (batch H-b, D2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnershipGrant {
-    /// The caller authored the claim.
-    Author,
-    /// The caller is (or acts for) the operator of the claim's author (#503).
-    Operator,
-    /// The caller acts for the claim's author itself: its live operator link
-    /// names the author (operator ruling R-183, one hop).
-    Delegate,
-    /// stdio, with a per-process random signer: undecidable, allowed.
-    UndeclaredSigner,
-    /// An authenticated `claims:admin` caller.
-    Admin,
+    /// The caller controls the claim's owning group at this level.
+    OwnerGroup(epigraph_db::Control),
+    /// An authenticated `claims:admin` caller that does not control it.
+    ClaimsAdmin,
 }
 
-impl OwnershipGrant {
-    /// Whether this grant rests on an operator link that can be retired
-    /// while the act is in flight (`Operator`, `Delegate`). Such a grant
-    /// binds only on the transaction it was decided on; see
-    /// [`require_owner_or_admin`]'s "`conn` is the act's own transaction".
-    pub(crate) fn is_link(self) -> bool {
-        matches!(self, Self::Operator | Self::Delegate)
-    }
-}
-
-/// The operator arm of [`require_owner_or_admin`]; see its doc for the rule.
+/// The operator arm of the AGENT-keyed ownership rules that still compare a
+/// row's owning agent with the caller (`perspectives::
+/// require_perspective_owner_or_admin`, `tools::workflow_authority`); claims
+/// are not among them (they are controlled by their owner group,
+/// [`require_owner_or_admin`]).
+///
+/// It allows `caller == author_op(target)` (the operator itself, over its
+/// linked agents' rows, retired links included) and, with `allow_actor`,
+/// `actor_op(caller) == author_op(target)` (an agent acting for that operator).
 ///
 /// The TARGET side reads `AgentRepository::operator_of_author` and the CALLER
 /// side `AgentRepository::operator_actor` (migration 107's two definer reads).
@@ -2572,8 +2379,8 @@ pub(crate) async fn operator_arm_allows(
     Ok(true)
 }
 
-/// The delegate arm of [`require_owner_or_admin`] (operator ruling R-183; see
-/// its doc): `true` when the caller's ACTING operator link
+/// The delegate arm of the agent-keyed ownership rules (operator ruling R-183;
+/// see [`operator_arm_allows`]): `true` when the caller's ACTING operator link
 /// (`AgentRepository::operator_actor`, the caller-side definer read) names
 /// `target`, the claim's author. Never the author read on the caller side: a
 /// retired identity's key may be exposed. A lookup failure is an error, not a
@@ -2638,7 +2445,6 @@ pub async fn resolve_backlog_item(
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     let original_id = parse_uuid(&params.original_id)?;
-    let original_claim_id = ClaimId::from_uuid(original_id);
 
     // THE GATE READS RUN ON A STAMPED TRANSACTION, not the unstamped pool, and
     // it is a separate one from the write transaction below. The transaction is
@@ -2657,22 +2463,23 @@ pub async fn resolve_backlog_item(
     // Confirm the target exists; we do NOT require the "backlog" label —
     // a stricter precondition belongs to the call site (HTTP filters /
     // operator UI) rather than the verb.
-    let original = ClaimRepository::get_by_id(&mut *gate_tx, viewer, original_claim_id)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| invalid_params(format!("claim {original_id} not found")))?;
 
-    // Authorization: mirror PATCH /api/v1/claims/:id/labels'
-    // `require_owner_or_admin` middleware. With an HTTP `AuthContext`
-    // available (propagated into rmcp's `RequestContext::extensions` by
-    // `server::call_tool`), allow when the caller has `claims:admin` or
-    // when their agent principal (`auth.agent_id`, the write identity)
-    // authored the claim. With no auth (stdio transport),
-    // fall back to the legacy agent-equality check against the server's
-    // own signer agent — preserves backward compat for non-HTTP callers.
-    let target_agent = original.agent_id.as_uuid();
-    let mut grant =
-        require_owner_or_admin(server, &mut gate_tx, auth, caller, target_agent).await?;
+    // Authorization: retiring an item is a LABEL write on it, so the caller
+    // must be a writer of the item's owner group (`resolved` needs a writer,
+    // not an admin), through the operator-team grant included, or hold
+    // `claims:admin` over HTTP. Asked here, before the provider call, so a
+    // refused caller costs nothing; asked again on the write transaction.
+    // `owner_group_of` answers an unreadable or missing id "not found".
+    let owner_group =
+        crate::tools::admin_write::owner_group_of(&mut gate_tx, viewer, original_id).await?;
+    let retire_ask = |owner_group| ControlAsk {
+        claim: original_id,
+        owner_group,
+        verb: epigraph_db::ControlVerb::Label,
+        need: epigraph_db::Control::Writer,
+        action: "resolve",
+    };
+    require_owner_or_admin(&mut gate_tx, auth, caller, retire_ask(owner_group)).await?;
 
     // The resolution claim takes the ORIGINAL's visibility
     // (docs/tenancy/claim-visibility-controls.md section 3.3), not the default
@@ -2795,35 +2602,22 @@ pub async fn resolve_backlog_item(
     // provider round trip since. An original reassigned, or a basis privatized
     // or deleted, inside that window would otherwise still be written against.
     // So the original and every basis are read again through the caller's
-    // viewer, on the transaction the writes run on, and the ownership check is
-    // re-run against the author read HERE (review finding, atomicity-authz).
+    // viewer, on the transaction the writes run on, and the control check is
+    // re-run HERE against the owner group read on it (review finding,
+    // atomicity-authz): a membership revoked, or the item moved to another
+    // group, inside that window refuses the write.
     // Both reads are cheap point lookups; the gate above stays, because it is
     // what refuses a bad request BEFORE the provider call.
-    let original_now = ClaimRepository::get_by_id(&mut *tx, viewer, original_claim_id)
+    let owner_group = ClaimRepository::write_target_of(&mut *tx, viewer, original_id)
         .await
         .map_err(internal_error)?
+        .map(|(_, group)| group)
         .ok_or_else(|| {
             invalid_params(format!(
                 "claim {original_id} is no longer visible; nothing was written"
             ))
         })?;
-    //
-    // A LINK grant is decided again here even when the author is unchanged:
-    // it rests on the caller's operator link, and the first decision's link
-    // lock went with `gate_tx`. Decided on THIS transaction, under the link
-    // lock, a retire of the link is serialised against the write (backlog
-    // 9a5bc055; `require_owner_or_admin`'s "`conn` is the act's own
-    // transaction").
-    if original_now.agent_id.as_uuid() != target_agent || grant.is_link() {
-        grant = require_owner_or_admin(
-            server,
-            &mut tx,
-            auth,
-            caller,
-            original_now.agent_id.as_uuid(),
-        )
-        .await?;
-    }
+    let grant = require_owner_or_admin(&mut tx, auth, caller, retire_ask(owner_group)).await?;
     for basis_uuid in &basis_ids {
         ClaimRepository::get_by_id(&mut *tx, viewer, ClaimId::from_uuid(*basis_uuid))
             .await
@@ -2919,36 +2713,33 @@ pub async fn resolve_backlog_item(
     //    way (`update_labels`, the HTTP labels route) gets no `scan-pending`,
     //    so `resolved` alone does not prove an item was queued for a check.
     let retire_labels = [RETIREMENT_LABEL.to_string(), SCAN_PENDING_LABEL.to_string()];
-    let owner_group =
-        crate::tools::admin_write::owner_group_of(&mut tx, viewer, original_id).await?;
-    let after_labels =
-        if crate::tools::admin_write::takes_admin_path(Some(grant), viewer, owner_group) {
-            crate::tools::admin_write::admin_patch(
-                &mut tx,
-                auth,
-                original_id,
-                epigraph_db::AdminClaimAction::ResolveBacklogItem,
-                &retire_labels,
-                &[],
-                None,
-                None,
-            )
-            .await?
-            .labels
-        } else {
-            ClaimRepository::update_labels_conn(&mut tx, original_id, &retire_labels, &[])
-                .await
-                .map_err(|e| {
-                    crate::errors::internal_error_logged(
-                        format!(
+    let after_labels = if crate::tools::admin_write::takes_admin_path(grant, viewer, owner_group) {
+        crate::tools::admin_write::admin_patch(
+            &mut tx,
+            auth,
+            original_id,
+            epigraph_db::AdminClaimAction::ResolveBacklogItem,
+            &retire_labels,
+            &[],
+            None,
+            None,
+        )
+        .await?
+        .labels
+    } else {
+        ClaimRepository::update_labels_conn(&mut tx, original_id, &retire_labels, &[])
+            .await
+            .map_err(|e| {
+                crate::errors::internal_error_logged(
+                    format!(
                         "resolve_backlog_item: could not label {original_id} resolved. Nothing \
                          was written: the resolution claim and its basis edges were rolled back \
                          with it."
                     ),
-                        e,
-                    )
-                })?
-        };
+                    e,
+                )
+            })?
+    };
 
     tx.commit().await.map_err(internal_error)?;
 
@@ -2991,131 +2782,6 @@ pub(crate) const RETIREMENT_LABEL: &str = "resolved";
 /// open-backlog query is unchanged. Only the backlog item carries it, never
 /// the resolution claim.
 pub const SCAN_PENDING_LABEL: &str = "scan-pending";
-
-/// Apply `resolve_backlog_item`'s ownership gate to a free-form label mutation,
-/// but ONLY when it touches [`RETIREMENT_LABEL`] (issue #374). On EVERY
-/// transport since batch H-b.
-///
-/// ## The asymmetry this closes
-///
-/// `resolve_backlog_item`, `supersede_claim` and `mark_duplicate` all call
-/// [`require_owner_or_admin`]; `update_labels` and `patch_claim` called nothing,
-/// while being able to achieve the same *observable* effect — adding `resolved`
-/// to a claim removes it from every open-backlog query, without the resolution
-/// claim or the `Resolves <id>: ` trail the gated verb exists to create. A
-/// caller refused by the gated path was nudged toward the unaudited one. The
-/// reporter's own session relabelled 161 claims it did not own over the same
-/// token that `resolve_backlog_item` then refused.
-///
-/// ## Why only the `resolved` label
-///
-/// A blanket `require_owner_or_admin` on these two tools would gate cross-agent
-/// taxonomy maintenance, which is legitimate and high-volume. `resolved` is the
-/// one label with retirement semantics; the rest are free-form vocabulary.
-/// Both directions are gated: *removing* `resolved` un-retires a claim, which is
-/// the same authority as retiring it.
-///
-/// ## The stdio half (#374), closed in batch H-b
-///
-/// This gate used to return `Ok` whenever `auth` was `None`, so any stdio
-/// caller could add `resolved` to a claim it did not own. It was left open
-/// because the sanctioned path was unreachable for the fleet: epiclaw's
-/// scheduled agents run with a DECLARED signer (`EPIGRAPH_AGENT_MODEL`,
-/// `main::select_signer` rung 1), and `require_owner_or_admin`'s stdio arm
-/// compared the claim's author against that one agent, so a model bump (a new
-/// identity) could not retire its predecessor's items at all. #503's operator
-/// arms are what make it reachable: agents linked to the same operator are
-/// co-owners, so a new identity may retire the items of every other agent
-/// under its operator. With that in place the stdio half takes the normal
-/// ownership rule — the author, or an agent acting for the author's operator.
-/// The undeclared-signer arm (a per-process random signer, no `--agent-key` /
-/// `--agent-model`) is REFUSED here: it admits on UNDECIDABLE ownership, and
-/// the batch H-b review measured it adding `resolved` to a foreign claim on
-/// config B. Everyone else is refused; an admin retiring across operators uses
-/// the audited admin path, which needs an authenticated `claims:admin` token
-/// (batch H-b, D2).
-///
-/// The populations this newly refuses: a stdio agent retiring a claim by an
-/// agent it shares no operator with (unlinked fleet agents included) — the
-/// agent fleet's retirement procedure, which relabels cross-agent items with
-/// `update_labels`, now works only between agents linked to one operator — and
-/// an undeclared-signer stdio server retiring anything it did not author.
-///
-/// Removing `backlog` also takes an item out of the open-backlog query and is
-/// NOT gated here: it is free vocabulary on stdio (the batch H-b bar freezes
-/// stdio free labels), and over HTTP the whole label mutation is gated anyway.
-/// Whether `backlog` removal is a retirement is an open operator decision
-/// (scripts/e2e/README.md, R3 checklist).
-#[allow(clippy::too_many_arguments)]
-async fn gate_retirement_label(
-    server: &EpiGraphMcpFull,
-    conn: &mut sqlx::PgConnection,
-    viewer: &epigraph_db::visibility::Viewer,
-    auth: Option<&epigraph_auth::AuthContext>,
-    caller: crate::write_identity::WriteIdentity,
-    claim_id: Uuid,
-    add: &[String],
-    remove: &[String],
-    extra_retirement_labels: &[String],
-) -> Result<Option<OwnershipGrant>, McpError> {
-    // `extra_retirement_labels`: further labels the CALLER declares carry
-    // retirement semantics for this write (a label-dedup profile's closed
-    // label). Empty for every single-claim tool, so their gate is unchanged.
-    let touches_retirement = add
-        .iter()
-        .chain(remove.iter())
-        .any(|l| l == RETIREMENT_LABEL || extra_retirement_labels.contains(l));
-    if !touches_retirement {
-        return Ok(None);
-    }
-
-    // Only fetched on the gated path, so the common label mutation keeps its
-    // single round-trip. This also means a `resolved` mutation now reports
-    // "claim not found" for a missing id where it previously fell through to a
-    // repo-layer no-op — deliberate: the gate cannot decide ownership of a row
-    // it cannot read.
-    //
-    // Read with the CALLER's own authority, not a maintenance viewer: this is
-    // an ownership gate, and a principal who cannot see the row cannot own it.
-    // A viewer-invisible claim therefore takes the same "not found" branch as a
-    // nonexistent one, which is the behaviour the paragraph above describes.
-    // Viewer is supplied by the caller (acquired in server.rs). Acquiring it
-    // here instead would break `tool_viewer_coverage`'s location ratchet, which
-    // asserts `request_viewer(` appears under src/tools/ only in viewer.rs.
-    //
-    // On the caller's STAMPED connection, not the unstamped pool. An unstamped
-    // session's `claims_tenancy` USING admits only public rows, so a
-    // group-private claim read "not found" here even for its own author. The
-    // gate then refused the one population the stamp below exists to admit.
-    let claim = ClaimRepository::get_by_id(&mut *conn, viewer, ClaimId::from_uuid(claim_id))
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| invalid_params(format!("claim {claim_id} not found")))?;
-
-    let grant =
-        require_owner_or_admin(server, &mut *conn, auth, caller, claim.agent_id.as_uuid()).await?;
-    // THE UNDECLARED-SIGNER ARM DOES NOT RETIRE (batch H-b review). That arm
-    // admits a cross-agent mutation because ownership is UNDECIDABLE on a stdio
-    // server with a per-process random signer, not because it is decided in
-    // the caller's favour. For the retirement label that is exactly #374's
-    // hole: measured on config B, such a server added `resolved` to a FOREIGN
-    // claim through `update_labels`. Its own claims are unaffected (they pass
-    // the author arm first), and `resolve_backlog_item`, which leaves the
-    // `Resolves <id>:` trail this gate exists to protect, keeps the arm.
-    if grant == OwnershipGrant::UndeclaredSigner {
-        return Err(invalid_params(format!(
-            "claim {claim_id} is owned by agent {}; this stdio server has no declared signer \
-             identity (--agent-key / --agent-model absent), so whether caller agent {} owns it \
-             cannot be decided, and adding or removing '{RETIREMENT_LABEL}' needs a decided \
-             owner. Run the server under the owning agent's key (or one linked to the same \
-             operator), use resolve_backlog_item, or use the audited admin path over HTTP. \
-             Nothing was written.",
-            claim.agent_id.as_uuid(),
-            caller.agent_id()
-        )));
-    }
-    Ok(Some(grant))
-}
 
 /// Whether `e` is the database's UNCODED row-security refusal of a write to
 /// `table` (`42501`, "new row violates row-level security policy ... for table
@@ -3340,7 +3006,6 @@ pub async fn update_labels(
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, caller, "update_labels").await?;
     let out = relabel_claim(
-        server,
         &mut tx,
         viewer,
         auth,
@@ -3348,7 +3013,6 @@ pub async fn update_labels(
         id,
         &params.add,
         &params.remove,
-        &[],
     )
     .await?;
     tx.commit().await.map_err(internal_error)?;
@@ -3374,14 +3038,10 @@ pub(crate) struct RelabelOutcome {
 ///
 /// Shared so a tool that writes several claims in ONE transaction
 /// (`apply_label_dedup`'s write units) takes exactly `update_labels`' path per
-/// claim and adds no ungated label path of its own. `extra_retirement_labels`
-/// widens the retirement-label gate to further labels the caller treats as
-/// retirement (empty for `update_labels`). A refusal returns before
+/// claim and adds no ungated label path of its own. A refusal returns before
 /// the write; the caller drops `tx`, which rolls back everything the
 /// transaction wrote, earlier claims included.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn relabel_claim(
-    server: &EpiGraphMcpFull,
     tx: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     auth: Option<&epigraph_auth::AuthContext>,
@@ -3389,54 +3049,33 @@ pub(crate) async fn relabel_claim(
     id: Uuid,
     add: &[String],
     remove: &[String],
-    extra_retirement_labels: &[String],
 ) -> Result<RelabelOutcome, McpError> {
     // `db_caller_error`, not `internal_error`: a label refused by
     // `reject_unexpanded_labels` is the caller's input, not a server fault. The
     // repo layer refuses it inside the same statement that would have written
     // it, so nothing is persisted — only the reported code was wrong here.
     //
-    // OWNERSHIP OF THE WHOLE MUTATION on the authenticated transport, exactly as
-    // `patch_claim` and the HTTP twin (`PATCH /api/v1/claims/:id/labels`,
-    // `require_owner_or_admin`) require. Batch H-b review, measured on config A:
-    // with only the retirement label gated here, a teammate that is a writer of
-    // the team group owning a colleague's claim relabelled it through
-    // `update_labels` (D1 gave its stamp that reach) while `patch_claim` with
-    // the identical labels refused it. On stdio free labels stay ungated, the
-    // batch H-b bar (stdio changes only for #374); the retirement label is
-    // gated on every transport below. The read is on the SAME stamped
-    // transaction; a refusal drops `tx`, which rolls back, so nothing is
-    // written.
-    let authority = CallerAuthority::of(auth);
-    let grant = if authority.is_http() {
-        let target = ClaimRepository::get_by_id(&mut *tx, viewer, ClaimId::from_uuid(id))
-            .await
-            .map_err(internal_error)?
-            .ok_or_else(|| invalid_params(format!("claim {id} not found")))?;
-        authority
-            .must_own(server, &mut *tx, caller, target.agent_id.as_uuid())
-            .await?
-    } else {
-        None
-    };
-    let retirement_grant = gate_retirement_label(
-        server,
-        tx,
-        viewer,
-        auth,
-        caller,
-        id,
-        add,
-        remove,
-        extra_retirement_labels,
-    )
-    .await?;
+    // CONTROL OF THE CLAIM'S OWNER GROUP for the whole mutation, on every
+    // transport, whatever the labels (ownership P1): a writer of the owning
+    // group, whoever authored the claim, through the operator-team grant
+    // included (a LABEL verb), or `claims:admin` over HTTP. Read on the SAME
+    // stamped transaction; a refusal drops `tx`, which rolls back, so nothing
+    // is written. `owner_group_of` answers an unreadable claim "not found".
     let owner_group = crate::tools::admin_write::owner_group_of(tx, viewer, id).await?;
-    let admin_path = crate::tools::admin_write::takes_admin_path(
-        grant.or(retirement_grant),
-        viewer,
-        owner_group,
-    );
+    let grant = CallerAuthority::of(auth)
+        .must_own(
+            &mut *tx,
+            caller,
+            ControlAsk {
+                claim: id,
+                owner_group,
+                verb: epigraph_db::ControlVerb::Label,
+                need: epigraph_db::Control::Writer,
+                action: "relabel",
+            },
+        )
+        .await?;
+    let admin_path = crate::tools::admin_write::takes_admin_path(grant, viewer, owner_group);
     let labels = if admin_path {
         crate::tools::admin_write::admin_patch(
             tx,
@@ -3499,52 +3138,34 @@ pub async fn patch_claim(
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, caller, "patch_claim").await?;
 
-    // The CALLER's read authority, on the same transaction. Before this,
-    // `patch_claim` checked caller visibility only on the retirement-label path
-    // below. A caller could patch the trace or properties of a claim it could not
-    // read, as long as it named the id. That is the MCP twin of the HTTP
-    // write-path gap (backlog 30c29c52). An invisible claim is reported as not
-    // found, exactly like a missing one.
-    let target = ClaimRepository::get_by_id(&mut *tx, viewer, ClaimId::from_uuid(id))
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| invalid_params(format!("claim {id} not found")))?;
-
-    // OWNERSHIP OF THE WHOLE PATCH on the authenticated transport, as the HTTP
-    // twin (`PATCH /api/v1/claims/:id`, `require_owner_or_admin`) requires. The
-    // write runs under the SERVER agent's stamp, so without this an HTTP caller
-    // who could merely READ a server-authored claim could rewrite its trace and
-    // properties with the server's write authority (batch H-a review,
-    // atomicity-authz). Only when `auth` is present: on stdio the caller IS the
-    // process that holds the DSN, and a cross-agent patch of trace/properties
-    // there stays ungated (batch H-b left stdio unchanged except for the
-    // retirement label, which `gate_retirement_label` below now gates on every
-    // transport, #374).
-    let grant = CallerAuthority::of(auth)
-        .must_own(server, &mut tx, caller, target.agent_id.as_uuid())
-        .await?;
-
-    // Same gate as `update_labels`: `patch_claim` also accepts
-    // `add_labels`/`remove_labels`, so leaving it ungated would just move the
-    // bypass one tool over (issue #374).
-    let retirement_grant = gate_retirement_label(
-        server,
-        &mut tx,
-        viewer,
-        auth,
-        caller,
-        id,
-        &params.add_labels,
-        &params.remove_labels,
-        &[],
-    )
-    .await?;
+    // The CALLER's read authority, on the same transaction: an invisible claim
+    // is reported as not found, exactly like a missing one (backlog 30c29c52).
     let owner_group = crate::tools::admin_write::owner_group_of(&mut tx, viewer, id).await?;
-    let admin_path = crate::tools::admin_write::takes_admin_path(
-        grant.or(retirement_grant),
-        viewer,
-        owner_group,
-    );
+
+    // CONTROL OF THE CLAIM'S OWNER GROUP for the whole patch, on every
+    // transport (ownership P1): a writer of the owning group, whoever authored
+    // the claim, or `claims:admin` over HTTP. A patch of labels only is a LABEL
+    // verb (the operator-team grant also admits it, as the database does); a
+    // trace or properties change is CONTENT.
+    let verb = if trace.is_none() && params.properties.is_none() {
+        epigraph_db::ControlVerb::Label
+    } else {
+        epigraph_db::ControlVerb::Content
+    };
+    let grant = CallerAuthority::of(auth)
+        .must_own(
+            &mut tx,
+            caller,
+            ControlAsk {
+                claim: id,
+                owner_group,
+                verb,
+                need: epigraph_db::Control::Writer,
+                action: "patch",
+            },
+        )
+        .await?;
+    let admin_path = crate::tools::admin_write::takes_admin_path(grant, viewer, owner_group);
     let (after_labels, after_props, after_trace) = if admin_path {
         let w = crate::tools::admin_write::admin_patch(
             &mut tx,

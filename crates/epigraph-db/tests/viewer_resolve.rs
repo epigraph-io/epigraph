@@ -156,3 +156,40 @@ async fn list_live_for_agent_projects_group_id_and_role(pool: PgPool) {
 
     assert_eq!(rows, vec![(live, "reader".to_string())]);
 }
+
+/// `resolve_conn` in the savepoint its doc asks for: the viewer `resolve`
+/// answers, and nothing left on the transaction once the savepoint is rolled
+/// back. The read DOES stamp its principal until then (asserted, or the last
+/// check would hold of a read that never stamped).
+#[sqlx::test(migrations = "../../migrations")]
+async fn resolve_conn_in_a_rolled_back_savepoint_leaves_no_principal(pool: PgPool) {
+    use sqlx::Acquire;
+
+    async fn principal(conn: &mut sqlx::PgConnection) -> String {
+        sqlx::query_scalar("SELECT COALESCE(current_setting('epigraph.principal_id', true), '')")
+            .fetch_one(conn)
+            .await
+            .expect("read the principal")
+    }
+
+    let agent = seed_agent(&pool).await;
+    let writer_group = seed_group(&pool).await;
+    let reader_group = seed_group(&pool).await;
+    seed_membership(&pool, writer_group, agent, "writer", false).await;
+    seed_membership(&pool, reader_group, agent, "reader", false).await;
+    let want = Viewer::resolve(&pool, agent).await.expect("resolve");
+    assert_eq!(want.group_bind().map(<[Uuid]>::len), Some(2), "PREMISE");
+
+    let mut tx = pool.begin().await.expect("begin");
+    let mut sp = tx.begin().await.expect("savepoint");
+    let got = Viewer::resolve_conn(&mut sp, agent)
+        .await
+        .expect("resolve_conn");
+    assert_eq!(principal(&mut sp).await, agent.to_string(), "PREMISE");
+    sp.rollback().await.expect("roll the savepoint back");
+
+    assert_eq!(got.principal(), want.principal());
+    assert_eq!(got.group_bind(), want.group_bind());
+    assert_eq!(got.writable_groups(), want.writable_groups());
+    assert_eq!(principal(&mut tx).await, "");
+}

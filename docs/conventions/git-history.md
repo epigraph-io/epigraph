@@ -26,4 +26,5 @@ merge that is broken only because its resolution was completed in the next
 commit is not the PR's fault, so `git bisect skip` it. The bisect then names
 the feature PR's merge (or a staging fix-up commit). Only then bisect inside
 that PR, skipping (`git bisect skip`) a test-first commit whose fix is the next
-commit.
+commit. A commit inside a PR may also fail to compile (for example a signature
+change whose callers follow in a later commit); skip it the same way.

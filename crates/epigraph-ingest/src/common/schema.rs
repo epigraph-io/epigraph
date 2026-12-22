@@ -216,6 +216,37 @@ pub fn refuse_lineage_relationships(relationships: &[ClaimRelationship]) -> Resu
     }
 }
 
+/// Refuse an extraction whose `relationships` name `CORROBORATED`, in any
+/// spelling (ownership spec P4).
+///
+/// `agent -CORROBORATED-> claim` is the record of an agent re-asserting a
+/// claim, written only by the re-assertion acts; the plan builders copy a
+/// relationship verbatim, so without this an ingest would write one between
+/// two claims. Every ingest entry point calls this, beside
+/// [`refuse_lineage_relationships`], BEFORE any write and refuses the whole
+/// ingest. The error names the offending entry and carries the shared refusal
+/// (`epigraph_core::edge::relationships::CORROBORATED_ACT_ONLY`). The evidence
+/// relationship `corroborates` is not refused.
+///
+/// # Errors
+/// The first entry whose relationship is `CORROBORATED` in any ASCII case.
+pub fn refuse_corroborated_relationships(
+    relationships: &[ClaimRelationship],
+) -> Result<(), String> {
+    use epigraph_core::edge::relationships::{is_act_only_corroborated, CORROBORATED_ACT_ONLY};
+    match relationships
+        .iter()
+        .enumerate()
+        .find(|(_, r)| is_act_only_corroborated(&r.relationship))
+    {
+        Some((i, r)) => Err(format!(
+            "relationships[{i}].relationship {:?}: {CORROBORATED_ACT_ONLY}",
+            r.relationship
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Whether the thesis was derived top-down or bottom-up.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -261,6 +292,28 @@ mod tests {
         ])
         .expect("no lineage relationship");
         refuse_lineage_relationships(&[]).expect("no relationships");
+    }
+
+    #[test]
+    fn a_corroborated_relationship_is_refused_in_any_spelling_and_named_by_index() {
+        for spelling in ["CORROBORATED", "Corroborated", "corroborated"] {
+            let err = refuse_corroborated_relationships(&[rel("supports"), rel(spelling)])
+                .expect_err(spelling);
+            assert!(
+                err.starts_with(&format!(
+                    "relationships[1].relationship {spelling:?}: COR01: "
+                )),
+                "{spelling}: names the entry and the code: {err}"
+            );
+        }
+        refuse_corroborated_relationships(&[
+            rel("corroborates"),
+            rel("CORROBORATES"),
+            rel("supports"),
+            rel("corroborated_by"),
+        ])
+        .expect("no CORROBORATED relationship");
+        refuse_corroborated_relationships(&[]).expect("no relationships");
     }
 
     #[test]

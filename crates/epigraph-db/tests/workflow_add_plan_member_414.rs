@@ -1,5 +1,6 @@
 //! Migration 414's plan membership definer, `epigraph_add_plan_member`
-//! (operator ruling 2026-12-06, option 1; backlog 0239f852), called the way
+//! (backlog 0239f852; re-bodied by 435 to the owner group's writers and the
+//! audited `claims:admin` act, backlog ee290133), called the way
 //! `add_step` calls it (`EdgeRepository::create_plan_member_by_definer_signed_conn`)
 //! on an APPLICATION-ROLE transaction stamped from each principal, so the
 //! database's own authority check is what is measured, not the Rust gate in
@@ -7,6 +8,7 @@
 //!
 //! * `the_414_definer_admits_each_live_workflow_authority_arm_and_stamps_the_plan_group`
 //! * `the_414_definer_refuses_every_caller_without_live_workflow_authority`
+//!   (since 435 the plan's submitter, its operator and their delegates too)
 //! * `the_414_definer_refuses_what_is_not_a_public_plan_heads_membership`
 //! * `the_414_definer_writes_a_membership_once`
 //! * `the_414_definer_refills_a_planless_older_generation_once`
@@ -182,8 +184,6 @@ struct World {
     g: Uuid,
     s: Uuid,
     o: Uuid,
-    /// `o`'s own group, which its linked agents (`s`, `d`) write.
-    o_g: Uuid,
     d: Uuid,
     h: Uuid,
     dh: Uuid,
@@ -206,7 +206,7 @@ async fn world(pool: &PgPool) -> World {
     let g = fixture::verb_team_group(pool, "m414-team", m).await;
     let (w, _) = fixture::seed_human_operator(pool, "m414-team-writer").await;
     fixture::verb_team_group_add(pool, g, w, "writer").await;
-    let (o, o_g) = delegation::human_operator(pool, "m414-operator").await;
+    let (o, _) = delegation::human_operator(pool, "m414-operator").await;
     let s = delegation::linked_principal(pool, o, "m414-submitter").await;
     let d = delegation::linked_principal(pool, o, "m414-delegate").await;
     let (h, _) = delegation::human_operator(pool, "m414-human-submitter").await;
@@ -226,7 +226,6 @@ async fn world(pool: &PgPool) -> World {
         g,
         s,
         o,
-        o_g,
         d,
         h,
         dh,
@@ -276,11 +275,9 @@ async fn the_414_definer_admits_each_live_workflow_authority_arm_and_stamps_the_
         signer: &signer,
         signer_id,
     };
-    let cases: [ArmCase; 6] = [
-        ("submitter", w.s, w.wf, None, None),
-        ("operator", w.o, w.wf, None, Some(w.o)),
-        ("delegate", w.d, w.wf, None, Some(w.o)),
-        ("delegate", w.dh, w.hwf, None, Some(w.h)),
+    // Since 435 the two arms left: the plan's owner group's writer, and the
+    // audited claims:admin act (the identity arms are refused below).
+    let cases: [ArmCase; 2] = [
         ("owner_group_writer", w.w, w.wf, None, None),
         ("admin", w.z, w.wf, admin_act(w.z_client), None),
     ];
@@ -335,7 +332,9 @@ async fn the_414_definer_admits_each_live_workflow_authority_arm_and_stamps_the_
 }
 
 /// A caller with no live workflow authority over the plan is refused WFO07
-/// (42501) by the DATABASE, with nothing written: an agent with no link, a
+/// (42501) by the DATABASE, with nothing written: since 435 the plan's
+/// recorded submitter, the submitter's operator and a delegate of either
+/// (none of them writes the plan's group), an agent with no link, a
 /// delegate of another human, that human, an agent whose link to the
 /// submitter's operator is retired, an admin whose client record grants no
 /// `claims:admin`, and an admin with a granted client that does not pass it
@@ -357,16 +356,22 @@ async fn the_414_definer_refuses_every_caller_without_live_workflow_authority(po
     .fetch_one(&pool)
     .await
     .expect("audit count");
-    for (label, principal, admin) in [
-        ("no link", w.n, None),
-        ("another human's delegate", w.e, None),
-        ("another human", w.q, None),
-        ("a retired link to the operator", w.r, None),
-        ("an ungranted admin client", w.z, admin_act(w.z_bare)),
-        ("an admin passing no client", w.z, None),
+    for (label, principal, wf, admin) in [
+        ("the recorded submitter", w.s, w.wf, None),
+        ("the submitter's operator", w.o, w.wf, None),
+        ("a delegate of the submitter's operator", w.d, w.wf, None),
+        ("a human submitter", w.h, w.hwf, None),
+        ("a delegate of a human submitter", w.dh, w.hwf, None),
+        ("no link", w.n, w.wf, None),
+        ("another human's delegate", w.e, w.wf, None),
+        ("another human", w.q, w.wf, None),
+        ("a retired link to the operator", w.r, w.wf, None),
+        ("an ungranted admin client", w.z, w.wf, admin_act(w.z_bare)),
+        ("an admin passing no client", w.z, w.wf, None),
         (
             "another principal's admin client",
             w.n,
+            w.wf,
             admin_act(w.z_client),
         ),
     ] {
@@ -375,7 +380,7 @@ async fn the_414_definer_refuses_every_caller_without_live_workflow_authority(po
             &scoped,
             principal,
             key,
-            w.wf,
+            wf,
             step,
             serde_json::json!({"level": 2}),
             admin,
@@ -385,7 +390,7 @@ async fn the_414_definer_refuses_every_caller_without_live_workflow_authority(po
         assert_eq!(code, "42501", "{label}: {message}");
         assert!(message.starts_with("WFO07:"), "{label}: {message}");
         assert!(
-            members(&pool, w.wf).await.is_empty(),
+            members(&pool, wf).await.is_empty(),
             "{label}: nothing written"
         );
     }
@@ -396,12 +401,12 @@ async fn the_414_definer_refuses_every_caller_without_live_workflow_authority(po
     .await
     .expect("audit count");
     assert_eq!(audit_after, audit_before, "a refusal records nothing");
-    // PREMISE: the submitter is admitted on the same plan and step, so each
-    // refusal above is the caller's, not the plan's.
+    // PREMISE: the owner group's writer is admitted on the same plan and
+    // step, so each refusal above is the caller's, not the plan's.
     add_member_as(
         &pool,
         &scoped,
-        w.s,
+        w.w,
         key,
         w.wf,
         step,
@@ -409,14 +414,14 @@ async fn the_414_definer_refuses_every_caller_without_live_workflow_authority(po
         None,
     )
     .await
-    .expect("the submitter is admitted");
+    .expect("the owner group's writer is admitted");
 }
 
-/// An admitted caller (the submitter) is refused WFO08 (22023), with nothing
+/// An admitted caller (the owner group's writer) is refused WFO08 (22023), with nothing
 /// written, for anything but a public plan head's membership of a public
 /// claim in a real group: a group-private plan, an older generation, a
-/// world-owned plan, a private step, and a property key other than `level` /
-/// `plan_index`.
+/// private step, and a property key other than `level` / `plan_index`. A
+/// world-owned plan is refused earlier, by the authority check (WFO07).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_414_definer_refuses_what_is_not_a_public_plan_heads_membership(pool: PgPool) {
     let w = world(&pool).await;
@@ -437,9 +442,9 @@ async fn the_414_definer_refuses_what_is_not_a_public_plan_heads_membership(pool
     harness_executes(&pool, old_plan, old_step).await;
     let world_plan = plan(&pool, "m414-world", 0, "public", world_group, Some(w.s)).await;
     let step = fixture::seed_public_claim(&pool, w.author, "m414 shape step").await;
-    // Private to a group the submitter reads (its operator's), so the
-    // refusal is the definer's, not a hidden row's.
-    let private_step = fixture::seed_group_claim(&pool, w.author, w.o_g, "m414 private step").await;
+    // Private to a group the caller reads (the plan's own), so the refusal
+    // is the definer's, not a hidden row's.
+    let private_step = fixture::seed_group_claim(&pool, w.author, w.g, "m414 private step").await;
     for (label, wf, target, props) in [
         (
             "a group-private plan",
@@ -450,12 +455,6 @@ async fn the_414_definer_refuses_what_is_not_a_public_plan_heads_membership(pool
         (
             "an older generation",
             old_plan,
-            step,
-            serde_json::json!({"level": 2}),
-        ),
-        (
-            "a world-owned plan",
-            world_plan,
             step,
             serde_json::json!({"level": 2}),
         ),
@@ -473,12 +472,38 @@ async fn the_414_definer_refuses_what_is_not_a_public_plan_heads_membership(pool
         ),
     ] {
         let before = members(&pool, wf).await;
-        let refused = add_member_as(&pool, &scoped, w.s, key, wf, target, props, None).await;
+        let refused = add_member_as(&pool, &scoped, w.w, key, wf, target, props, None).await;
         let (code, message) = refused.expect_err(label);
         assert_eq!(code, "22023", "{label}: {message}");
         assert!(message.starts_with("WFO08:"), "{label}: {message}");
         assert_eq!(members(&pool, wf).await, before, "{label}: nothing written");
     }
+    // A world-owned plan has an owner group no session writes, so since 435
+    // the authority check (which runs first) refuses it, WFO07 (42501),
+    // before its shape is read; its recorded submitter admits nothing.
+    let before = members(&pool, world_plan).await;
+    let refused = add_member_as(
+        &pool,
+        &scoped,
+        w.w,
+        key,
+        world_plan,
+        step,
+        serde_json::json!({"level": 2}),
+        None,
+    )
+    .await;
+    let (code, message) = refused.expect_err("a world-owned plan");
+    assert_eq!(code, "42501", "a world-owned plan: {message}");
+    assert!(
+        message.starts_with("WFO07:"),
+        "a world-owned plan: {message}"
+    );
+    assert_eq!(
+        members(&pool, world_plan).await,
+        before,
+        "a world-owned plan: nothing written"
+    );
 }
 
 /// An `executes` edge written on the harness's privileged session.
@@ -515,7 +540,7 @@ async fn the_414_definer_refills_a_planless_older_generation_once(pool: PgPool) 
     let a = fixture::seed_public_claim(&pool, w.author, "m414 refill a").await;
     let b = fixture::seed_public_claim(&pool, w.author, "m414 refill b").await;
     let late = fixture::seed_public_claim(&pool, w.author, "m414 refill late").await;
-    let viewer = Viewer::resolve(&pool, w.o).await.expect("resolve");
+    let viewer = Viewer::resolve(&pool, w.w).await.expect("resolve");
     let mut tx = scoped.begin_as(&viewer).await.expect("begin_as");
     let out = EdgeRepository::create_plan_members_by_definer_signed_conn(
         &mut tx,
@@ -529,7 +554,7 @@ async fn the_414_definer_refills_a_planless_older_generation_once(pool: PgPool) 
         true,
     )
     .await
-    .expect("the submitter's operator refills the planless older generation");
+    .expect("the owner group's writer refills the planless older generation");
     tx.commit().await.expect("commit");
     assert_eq!(
         out.iter()
@@ -547,7 +572,7 @@ async fn the_414_definer_refills_a_planless_older_generation_once(pool: PgPool) 
     let refused = add_member_as(
         &pool,
         &scoped,
-        w.o,
+        w.w,
         key,
         old,
         late,
@@ -575,13 +600,22 @@ async fn the_414_definer_writes_a_membership_once(pool: PgPool) {
     };
     let step = fixture::seed_public_claim(&pool, w.author, "m414 once").await;
     let props = serde_json::json!({"level": 2, "plan_index": 0});
-    let (first, created) = add_member_as(&pool, &scoped, w.o, key, w.wf, step, props.clone(), None)
+    let (first, created) = add_member_as(&pool, &scoped, w.w, key, w.wf, step, props.clone(), None)
         .await
         .expect("first");
     assert!(created);
-    let (second, created) = add_member_as(&pool, &scoped, w.d, key, w.wf, step, props, None)
-        .await
-        .expect("second");
+    let (second, created) = add_member_as(
+        &pool,
+        &scoped,
+        w.z,
+        key,
+        w.wf,
+        step,
+        props,
+        admin_act(w.z_client),
+    )
+    .await
+    .expect("second");
     assert_eq!((second, created), (first, false));
     assert_eq!(members(&pool, w.wf).await.len(), 1);
 }

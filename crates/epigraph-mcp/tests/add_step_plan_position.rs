@@ -124,6 +124,7 @@ async fn an_inserted_step_is_at_its_position_for_every_plan_order_reader(pool: P
         &server,
         &viewer,
         FindWorkflowParams {
+            portability: None,
             goal: goal.clone(),
             limit: Some(5),
             min_truth: Some(0.0),
@@ -152,6 +153,7 @@ async fn an_inserted_step_is_at_its_position_for_every_plan_order_reader(pool: P
         &server,
         &viewer,
         FindWorkflowHierarchicalParams {
+            portability: None,
             query: goal.clone(),
             limit: Some(5),
             resolve_to_latest: Some(true),
@@ -245,9 +247,15 @@ async fn an_inserted_step_is_at_its_position_for_every_plan_order_reader(pool: P
             deviation_reason: None,
         })
         .collect();
+    // The report runs as the stdio agent, a writer of the plan's owner group
+    // (ownership P1: the recorded submitter is no reporter standing), so its
+    // rows keep the plan's tenancy.
+    let stdio_viewer = epigraph_mcp::tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("the stdio agent's viewer");
     epigraph_mcp::tools::workflows::report_workflow_outcome(
         &server,
-        &viewer,
+        &stdio_viewer,
         ReportWorkflowOutcomeParams {
             metrics: None,
             idempotency_key: None,

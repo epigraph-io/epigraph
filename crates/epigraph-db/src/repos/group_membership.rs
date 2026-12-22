@@ -34,6 +34,76 @@ pub enum RevokeOutcome {
     LastAdmin,
 }
 
+/// Which kind of write a claim-control gate is asked about
+/// ([`GroupMembershipRepository::owner_group_control_conn`]).
+///
+/// The two differ by exactly one source of authority: migration 392's
+/// operated-agent grant, which the database admits for a claim's LABELS and
+/// belief and refuses (`OPW01`) for every other column. A gate must not admit
+/// what the database refuses, nor refuse what it admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlVerb {
+    /// The claim's content: its properties, trace, or an act that retires it
+    /// (supersede, dedup, retract). Direct and role-derived memberships only.
+    Content,
+    /// The claim's labels (`update_labels`, a label merge, the `resolved`
+    /// label). Also admitted through migration 392's operator-team grant.
+    Label,
+}
+
+/// The control a principal holds over a claim's owner group: "teams own"
+/// (ownership P1). Ordered: an [`Control::Admin`] also holds
+/// [`Control::Writer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Control {
+    /// A live writer of the owner group: may patch, relabel, supersede, dedup.
+    Writer,
+    /// A live admin of the owner group: may also retire (withdraw) its claims.
+    Admin,
+}
+
+impl Control {
+    /// Whether `held` satisfies a gate that requires `self`.
+    #[must_use]
+    pub fn admits(self, held: Option<Self>) -> bool {
+        held.is_some_and(|h| h >= self)
+    }
+
+    /// A stable label for logs and refusal texts.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Writer => "writer",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+/// The team-scoped authority answer of
+/// [`GroupMembershipRepository::team_authority_conn`]: one agent's live
+/// standing in one group, as migration 431's `epigraph_team_authority`
+/// answers it to an admitted caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamAuthority {
+    /// The agent holds a live `writer` or `admin` role in the group.
+    pub writer: bool,
+    /// The agent holds a live `admin` role in the group.
+    pub admin: bool,
+    /// The agent's live human operator, for a member only (`None` for a
+    /// registered human, an unlinked agent and every non-member).
+    pub live_operator: Option<Uuid>,
+}
+
+/// Outcome of [`GroupMembershipRepository::team_authority_conn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamAuthorityOutcome {
+    /// The caller is admitted; the answer for the asked pair.
+    Answered(TeamAuthority),
+    /// The caller is neither a registered team-authority reader nor a live
+    /// admin of the group. The refusal is audited by the database.
+    Refused,
+}
+
 /// Repository for GroupMembership operations
 pub struct GroupMembershipRepository;
 
@@ -836,9 +906,12 @@ impl GroupMembershipRepository {
     /// as `epigraph.principal_id` itself, transaction-locally
     /// (`set_config(..., true)`), and passes the stamped value to the definer.
     /// The definer's argument IS the `set_config` result, so the stamp is in
-    /// place before the call; and the statement is its own implicit
-    /// transaction on a pool connection, so the stamp ends with it. Against a
-    /// database below 236 the stamp changes nothing.
+    /// place before the call. On a pool, or on a connection outside a
+    /// transaction, the statement is its own implicit transaction, so the
+    /// stamp ends with it. **Inside a caller's transaction it does not**: it
+    /// lasts until that transaction or an enclosing savepoint rolls back, so
+    /// `Viewer::resolve_conn` tells such a caller to run it in a savepoint it
+    /// rolls back. Against a database below 236 the stamp changes nothing.
     ///
     /// The stamp is not an authority (any holder of the application DSN can
     /// set it); what 236 removes is the ambient answer for an agent the
@@ -846,9 +919,9 @@ impl GroupMembershipRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(pool))]
-    pub async fn list_live_for_agent(
-        pool: &PgPool,
+    #[instrument(skip(executor))]
+    pub async fn list_live_for_agent<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         agent_id: Uuid,
     ) -> Result<Vec<(Uuid, String)>, DbError> {
         let rows: Vec<(Uuid, String)> = sqlx::query_as(
@@ -858,7 +931,7 @@ impl GroupMembershipRepository {
               CROSS JOIN LATERAL public.epigraph_live_memberships(s.principal) m",
         )
         .bind(agent_id)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await?;
 
         Ok(rows)
@@ -872,7 +945,10 @@ impl GroupMembershipRepository {
     /// On a database without migration 234 (SQLSTATE 42883, the function does
     /// not exist) this answers EMPTY and logs once per call: it never adds
     /// authority it cannot verify, and it never breaks every read of a binary
-    /// deployed one step ahead of its migration.
+    /// deployed one step ahead of its migration. Inside a caller's transaction
+    /// that EMPTY answer leaves the transaction (or its innermost savepoint)
+    /// ABORTED: the caller must roll back to a savepoint before its next
+    /// statement, whatever this returned.
     ///
     /// # The statement stamps `agent_id` as its own principal (migration 346)
     ///
@@ -881,14 +957,15 @@ impl GroupMembershipRepository {
     /// runs inside `Viewer::resolve`, before any stamp exists, so it stamps
     /// `agent_id` for its one statement exactly as
     /// [`Self::list_live_for_agent`] does (`set_config(..., true)`, passed
-    /// to the definer as its argument, gone at the statement's end). Against
-    /// a database below 346 the stamp changes nothing. Callers pass the
-    /// principal they are resolving.
+    /// to the definer as its argument; gone at the statement's end outside a
+    /// transaction, and only at a rollback inside one). Against a database
+    /// below 346 the stamp changes nothing. Callers pass the principal they
+    /// are resolving.
     ///
     /// # Errors
     /// Returns `DbError` if the query fails for any other reason.
-    pub async fn list_operator_readable_teams(
-        pool: &PgPool,
+    pub async fn list_operator_readable_teams<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         agent_id: Uuid,
     ) -> Result<Vec<Uuid>, DbError> {
         let rows: Result<Vec<Uuid>, sqlx::Error> = sqlx::query_scalar(
@@ -899,7 +976,7 @@ impl GroupMembershipRepository {
               WHERE t.via = 'operator'",
         )
         .bind(agent_id)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await;
         match rows {
             Ok(v) => Ok(v),
@@ -944,6 +1021,133 @@ impl GroupMembershipRepository {
         .bind(group_id)
         .fetch_one(&mut *conn)
         .await?)
+    }
+
+    /// Whether `agent_id` holds a live `admin` membership of `group_id`, on
+    /// `conn`: [`Self::get_member_role_conn`]'s strongest live role is
+    /// `admin`. A member derived from a role binding (migration 165) is never
+    /// an admin (`middleware::group_authz::require_group_admin_conn` in the
+    /// API reads the same answer), so a role-bound team's admins are its direct
+    /// admin rows.
+    ///
+    /// As for [`Self::agent_writes_group_conn`], `conn` must be stamped with
+    /// `agent_id` as its principal (migration 236); for any other agent the
+    /// answer is `false`.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn agent_admins_group_conn(
+        conn: &mut sqlx::PgConnection,
+        agent_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<bool, DbError> {
+        Ok(Self::get_member_role_conn(&mut *conn, group_id, agent_id)
+            .await?
+            .as_deref()
+            == Some("admin"))
+    }
+
+    /// The control `agent_id` holds over `owner_group`, a claim's owner group,
+    /// for a write of kind `verb`: the ONE membership answer every claim-control
+    /// gate asks ("teams own, writers get credit"; authorship confers nothing).
+    /// Read on `conn`, which must be the act's own transaction, stamped from
+    /// `agent_id`'s viewer (`agent_id` is the session principal), so the gate
+    /// and the write the database then checks see the same state.
+    ///
+    /// * [`Control::Admin`]: a live `admin` membership
+    ///   ([`Self::agent_admins_group_conn`]'s answer) AND the session's stamp
+    ///   writes the group ([`Self::session_can_write_group_conn`]), so an admin
+    ///   is always also a writer, and a membership granted after the stamp is
+    ///   not counted (the write would be refused by row security).
+    /// * [`Control::Writer`] for [`ControlVerb::Content`]: a live `admin` or
+    ///   `writer` membership, direct or role-derived
+    ///   ([`Self::agent_writes_group_conn`]), AND the stamp writes the group:
+    ///   exactly what `claims_tenancy`'s `WITH CHECK` admits.
+    /// * [`Control::Writer`] for [`ControlVerb::Label`]: the above, OR the
+    ///   group is one of the session principal's operator's teams that
+    ///   migration 392 admits a label write in
+    ///   (`epigraph_session_operator_teams(NULL)`, the classes its claims
+    ///   UPDATE policy passes). Asked only when `agent_id` IS the session
+    ///   principal, since that definer answers for the principal alone.
+    /// * `None` otherwise. The world and seed groups are memberless, so their
+    ///   claims give `None` to every caller.
+    ///
+    /// The answer is the CALLER's, never the login's: a session that bypasses
+    /// row security (`epigraph_bypass()`: the maintenance login, or a server
+    /// run on a superuser DSN as the single-machine quickstart does) gets the
+    /// same answer as the application role. On such a session this gate is
+    /// the only owner-group check the act meets, since row security admits
+    /// every write there.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn owner_group_control_conn(
+        conn: &mut sqlx::PgConnection,
+        agent_id: Uuid,
+        owner_group: Uuid,
+        verb: ControlVerb,
+    ) -> Result<Option<Control>, DbError> {
+        let (role, stamp_writes, operator_team): (Option<String>, bool, bool) = sqlx::query_as(
+            "SELECT (SELECT m.role FROM public.epigraph_live_memberships($1) m \
+                          WHERE m.group_id = $2 \
+                          ORDER BY CASE m.role WHEN 'admin' THEN 0 WHEN 'writer' THEN 1 \
+                                   ELSE 2 END \
+                          LIMIT 1), \
+                        $2 = ANY(public.epigraph_writable_groups()::uuid[]), \
+                        CASE WHEN $3 AND $1 = public.epigraph_principal_id() \
+                             THEN $2 = ANY(public.epigraph_session_operator_teams(NULL::text[])) \
+                             ELSE false END",
+        )
+        .bind(agent_id)
+        .bind(owner_group)
+        .bind(verb == ControlVerb::Label)
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(control_from(role.as_deref(), stamp_writes, operator_team))
+    }
+
+    /// The team-scoped authority answer for ONE `(group_id, agent_id)` pair,
+    /// on `conn` (migration 431's `epigraph_team_authority`): whether the
+    /// agent is a live writer or admin of the group and who its live operator
+    /// is. Answered only when `conn`'s session principal is a registered
+    /// team-authority reader (the host resolver) or a live admin of
+    /// `group_id`; anyone else gets [`TeamAuthorityOutcome::Refused`].
+    ///
+    /// Every call writes one `team_authority.read` audit row on `conn`, the
+    /// refusal included, so the CALLER must commit the transaction on both
+    /// outcomes: a dropped transaction rolls the audit back.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails, or if the definer answers a role
+    /// this build does not know.
+    pub async fn team_authority_conn(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+        agent_id: Uuid,
+    ) -> Result<TeamAuthorityOutcome, DbError> {
+        let (role, live_operator): (String, Option<Uuid>) = sqlx::query_as(
+            "SELECT role, live_operator FROM public.epigraph_team_authority($1, $2)",
+        )
+        .bind(group_id)
+        .bind(agent_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let (writer, admin) = match role.as_str() {
+            "refused" => return Ok(TeamAuthorityOutcome::Refused),
+            "admin" => (true, true),
+            "writer" => (true, false),
+            "reader" | "none" => (false, false),
+            other => {
+                return Err(DbError::InvalidData {
+                    reason: format!("epigraph_team_authority answered an unknown role {other:?}"),
+                })
+            }
+        };
+        Ok(TeamAuthorityOutcome::Answered(TeamAuthority {
+            writer,
+            admin,
+            live_operator,
+        }))
     }
 
     /// The TEAM groups `agent_id` writes right now, on `conn`: every group of
@@ -1131,5 +1335,54 @@ impl GroupMembershipRepository {
         .fetch_one(&mut *conn)
         .await?;
         Ok(admits)
+    }
+}
+
+/// [`GroupMembershipRepository::owner_group_control_conn`]'s decision over the
+/// three facts its one statement reads (kept pure so the rule is unit-tested).
+/// No fact about the session's login enters it.
+fn control_from(role: Option<&str>, stamp_writes: bool, operator_team: bool) -> Option<Control> {
+    match role {
+        Some("admin") if stamp_writes => Some(Control::Admin),
+        Some("admin" | "writer") if stamp_writes => Some(Control::Writer),
+        _ if operator_team => Some(Control::Writer),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::{control_from, Control};
+
+    #[test]
+    fn control_follows_the_live_role_and_the_stamp() {
+        assert_eq!(
+            control_from(Some("admin"), true, false),
+            Some(Control::Admin)
+        );
+        assert_eq!(
+            control_from(Some("writer"), true, false),
+            Some(Control::Writer)
+        );
+        assert_eq!(control_from(Some("reader"), true, false), None);
+        assert_eq!(control_from(None, true, false), None);
+        // A live membership the stamp does not carry is no control.
+        assert_eq!(control_from(Some("admin"), false, false), None);
+        assert_eq!(control_from(Some("writer"), false, false), None);
+        // 392's operator-team grant: a writer for labels, never an admin.
+        assert_eq!(control_from(None, false, true), Some(Control::Writer));
+        assert_eq!(
+            control_from(Some("reader"), false, true),
+            Some(Control::Writer)
+        );
+    }
+
+    #[test]
+    fn an_admin_also_holds_writer() {
+        assert!(Control::Writer.admits(Some(Control::Admin)));
+        assert!(Control::Writer.admits(Some(Control::Writer)));
+        assert!(!Control::Admin.admits(Some(Control::Writer)));
+        assert!(!Control::Writer.admits(None));
+        assert!(Control::Admin.admits(Some(Control::Admin)));
     }
 }

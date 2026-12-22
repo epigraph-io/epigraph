@@ -1,16 +1,14 @@
 //! Batch H-b, H3 (backlog 84b2a98d): a system-stamped workflow mutation checks
 //! the CALLER's authority over the workflow it names.
 //!
-//! These arms pin both halves of the rule: a workflow CREATED through an
-//! ingest records its submitter and is then mutable, over the authenticated
-//! transport, only by that submitter, its operator, or the audited
-//! `claims:admin` path; a workflow with NO record (every workflow written
-//! before batch H-b — nothing recorded who created them) is platform corpus
-//! (U005, default decision A) and is mutable over that transport ONLY through
-//! the audited `claims:admin` path. Over stdio (backlog 222289f3) a submitted
-//! workflow admits only its submitter or the submitter's operator, and a
-//! legacy one a stdio caller that reads and writes it. See
-//! `src/tools/workflow_authority.rs` for the measurement.
+//! CONTROL IS THE OWNER GROUP (ownership P1): on every transport an edit needs
+//! a live WRITER of the workflow's owner group and a retirement a live ADMIN of
+//! it. An ingest still records its submitter and a new generation inherits it,
+//! but that record is provenance and admits nobody. A workflow with NO record
+//! (every one written before batch H-b) follows the same rule. The audited
+//! `claims:admin` path is the only other arm; it exists over the authenticated
+//! transport and never on stdio (backlog 222289f3). See
+//! `src/tools/workflow_authority.rs` for the rule and the measurement.
 //!
 //! The decision is Rust-side and data-driven (`workflows.metadata`), so this
 //! superuser harness observes it faithfully.
@@ -22,7 +20,7 @@
 //! unconditionally (dropping the `creating` guard) fails
 //! `a_reingest_by_another_caller_does_not_take_the_workflow_over`; restoring
 //! the WARN-and-allow arm for a workflow with no record fails
-//! `a_legacy_workflow_with_no_record_is_refused_to_a_non_admin_http_caller` and
+//! `a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller` and
 //! `a_legacy_workflow_is_mutable_only_through_the_audited_admin_arm`.
 
 #[path = "viewer_fixture.rs"]
@@ -169,7 +167,7 @@ async fn a_stranger_cannot_add_or_delete_steps_on_a_submitted_workflow(pool: PgP
     .await
     .expect_err("a stranger must not add a step to another caller's workflow");
     assert!(
-        err.message.contains("was submitted by agent"),
+        err.message.contains("of the workflow's owner group"),
         "{}",
         err.message
     );
@@ -289,6 +287,12 @@ async fn a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller
     let lineage = legacy_workflow(&pool, &server, &owner_viewer, &owner_token, "h3-legacy").await;
     let before = steps(&pool, "h3-legacy").await;
     let members = lineage_members(&pool, lineage).await;
+    let owner_group: Uuid = sqlx::query_scalar(
+        "SELECT owner_group_id FROM workflows WHERE canonical_name = 'h3-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the legacy row's owner group");
 
     let err = tools::step_ops::add_step(
         &server,
@@ -299,16 +303,21 @@ async fn a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller
     .await
     .expect_err("a legacy workflow is platform corpus: claims:write alone may not mutate it");
     assert!(
-        err.message.contains("no recorded submitter"),
+        err.message.contains("of the workflow's owner group"),
         "the refusal names the legacy rule: {}",
         err.message
     );
-    // The positive twin of `workflow_hidden_id_masking.rs`'s group-row pin: a
-    // PUBLIC row with no record IS the platform corpus, and is called that
-    // (PR #738 test-lens follow-up (a)).
+    // A row with no recorded submitter is governed by its owner group like
+    // any other: the refusal names that group and no submitter rule.
     assert!(
-        err.message.contains("legacy platform workflow"),
-        "a public row with no record is called a legacy platform workflow: {}",
+        err.message
+            .contains(&format!("(owner group {owner_group})")),
+        "the refusal names the owner group: {}",
+        err.message
+    );
+    assert!(
+        !err.message.contains("legacy platform workflow"),
+        "no submitter-based legacy rule remains: {}",
         err.message
     );
     assert!(
@@ -330,7 +339,7 @@ async fn a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller
     .await
     .expect_err("a stranger must not soft-delete a legacy workflow's step");
     assert!(
-        err.message.contains("no recorded submitter"),
+        err.message.contains("of the workflow's owner group"),
         "refused by the legacy rule, not for another reason: {}",
         err.message
     );
@@ -356,7 +365,7 @@ async fn a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller
     .await
     .expect_err("a stranger must not add a generation to a legacy lineage");
     assert!(
-        err.message.contains("no recorded submitter"),
+        err.message.contains("of the workflow's owner group"),
         "refused by the legacy rule, not for another reason: {}",
         err.message
     );
@@ -381,7 +390,7 @@ async fn a_legacy_workflow_with_no_record_is_refused_to_a_non_writer_http_caller
     .await
     .expect_err("stdio may not soft-delete a step of a legacy row it only reads");
     assert!(
-        err.message.contains("no recorded submitter"),
+        err.message.contains("of the workflow's owner group"),
         "refused by the legacy rule on stdio too: {}",
         err.message
     );
@@ -467,7 +476,7 @@ async fn a_legacy_workflow_is_mutable_only_through_the_audited_admin_arm(pool: P
     .expect_err("claims:admin in the token alone does not admit a legacy workflow either");
     assert!(err.message.contains("ADM02"), "{}", err.message);
     assert!(
-        err.message.contains("no recorded submitter"),
+        err.message.contains("of the workflow's owner group"),
         "{}",
         err.message
     );
@@ -570,7 +579,8 @@ async fn stdio_mutates_a_legacy_workflow_only_as_a_writer_of_its_owner_group(poo
     .await
     .expect_err("a stdio caller that only reads a public legacy row is refused");
     assert!(
-        err.message.contains("no recorded submitter") && err.message.contains("owner group"),
+        err.message.contains("of the workflow's owner group")
+            && err.message.contains("owner group"),
         "the refusal names the rule: {}",
         err.message
     );
@@ -811,11 +821,11 @@ async fn an_ingest_with_null_metadata_still_records_its_caller(pool: PgPool) {
     );
 }
 
-/// stdio is checked against the recorded submitter (backlog 222289f3,
+/// stdio is checked against the workflow's owner group (backlog 222289f3,
 /// reversing the batch H-b bar): the stdio agent is refused on a workflow an
-/// HTTP caller submitted, with nothing written. A stdio ingest records the
-/// stdio agent as the submitter, so an HTTP stranger cannot take that one over,
-/// and the stdio agent itself still adds to it.
+/// HTTP caller's group owns, with nothing written. A stdio ingest lands in a
+/// group the stdio agent writes and records it as the submitter, so an HTTP
+/// stranger cannot take that one over, and the stdio agent still adds to it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn stdio_is_checked_and_a_stdio_ingest_is_still_owned(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
@@ -845,8 +855,8 @@ async fn stdio_is_checked_and_a_stdio_ingest_is_still_owned(pool: PgPool) {
     .await
     .expect_err("a stdio caller that did not submit the workflow is refused");
     assert!(
-        err.message.contains("was submitted by agent"),
-        "refused by the submitter rule: {}",
+        err.message.contains("of the workflow's owner group"),
+        "refused by the owner-group rule: {}",
         err.message
     );
     assert_eq!(
@@ -958,7 +968,7 @@ async fn a_new_generation_cannot_take_a_lineage_over_without_naming_a_parent(poo
         .await
         .expect_err("a stranger must not add a generation to another agent's lineage");
         assert!(
-            err.message.contains("was submitted by agent"),
+            err.message.contains("of the workflow's owner group"),
             "a workflow-specific refusal, not the claim gate's: {}",
             err.message
         );

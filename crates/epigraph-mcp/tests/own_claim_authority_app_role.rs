@@ -7,7 +7,9 @@
 //! claim over OAuth. D1 says the act is the caller's own write and only the
 //! cascade is administrative; these tests pin that split end to end:
 //!
-//! * the author retires its own claim with `claims:write` (the act lands on a
+//! * a member of the claim's owner group (here the author, who administers its
+//!   own personal group: the MEMBERSHIP admits it, never the authorship)
+//!   retires the claim with `claims:write` (the act lands on a
 //!   transaction stamped with the CALLER's authority, the cascade defers with a
 //!   `cascade.deferred` row naming the caller, and the replay applies it on the
 //!   maintenance connection);
@@ -286,10 +288,13 @@ fn assert_same_as_missing(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// The author
+// The author, as a member of its own claim's owner group
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The author supersedes its own claim with `claims:write` alone: the act lands
+/// The author supersedes its own claim with `claims:write` alone, admitted as
+/// an admin of the claim's owner group (its personal group; authorship alone
+/// grants nothing, see `an_author_who_no_longer_writes_the_owning_group_is_refused`):
+/// the act lands
 /// under the CALLER's stamp (the deferral row names the human, not the server
 /// agent), the cascade defers, and the replay moves another writer's edge onto
 /// the replacement.
@@ -347,8 +352,9 @@ async fn the_author_supersedes_its_own_claim_with_claims_write(pool: PgPool) {
 }
 
 /// The author marks its own claim a duplicate of another claim it writes, with
-/// `claims:write` alone; the replay re-points another writer's edge onto the
-/// canonical.
+/// `claims:write` alone, admitted as an admin of both claims' owner group (its
+/// personal group), not as their author; the replay re-points another writer's
+/// edge onto the canonical.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_author_dedups_its_own_claim_with_claims_write(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
@@ -598,10 +604,10 @@ async fn successor_of(pool: &PgPool, r: &rmcp::model::CallToolResult) -> (Uuid, 
     (new, author)
 }
 
-/// Backlog 73085534 (ruling R-23) over MCP on the application role: a group
-/// writer W supersedes the human H's claim. The successor keeps H as its
-/// author; W, the agent that performed the act, is recorded by exactly one
-/// `AUTHORED` edge to the successor.
+/// Backlog 73085534 over MCP on the application role: a group writer W
+/// supersedes the human H's claim. The successor is credited to W (ownership
+/// P3: the writer is the author), and W, the agent that performed the act, is
+/// recorded by exactly one `AUTHORED` edge to the successor.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_writers_supersede_records_the_writer_as_the_successors_author_edge(pool: PgPool) {
     let (server, _) = app_role_server(&pool).await;
@@ -619,7 +625,10 @@ async fn a_writers_supersede_records_the_writer_as_the_successors_author_edge(po
     .await
     .expect("a writer of the owning group retires its claim");
     let (new, author) = successor_of(&pool, &r).await;
-    assert_eq!(author, h, "the successor inherits the predecessor's author");
+    assert_eq!(
+        author, w,
+        "the successor is credited to its writer W, not H"
+    );
     assert_eq!(
         authored_into(&pool, new).await,
         vec![(
@@ -705,8 +714,9 @@ async fn mcp_supersede(
     .await
 }
 
-/// The supersede `r` landed: its successor keeps `author`, its one act edge
-/// names `caller`, and `old` is retired.
+/// The supersede `r` landed: its successor is credited to `caller` (ownership
+/// P3: the writer is the author; a borrow credits the caller), its one act
+/// edge names `caller`, and `old` is retired and keeps `author`.
 async fn assert_landed_for(
     pool: &PgPool,
     r: &rmcp::model::CallToolResult,
@@ -714,8 +724,14 @@ async fn assert_landed_for(
     author: Uuid,
     caller: Uuid,
 ) {
-    let (new, inherited) = successor_of(pool, r).await;
-    assert_eq!(inherited, author, "the successor inherits the author");
+    let (new, credited) = successor_of(pool, r).await;
+    assert_eq!(credited, caller, "the successor is credited to the caller");
+    let predecessor: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(old)
+        .fetch_one(pool)
+        .await
+        .expect("the predecessor");
+    assert_eq!(predecessor, author, "the predecessor keeps its author");
     let actors: Vec<Uuid> = authored_into(pool, new)
         .await
         .into_iter()
@@ -726,7 +742,8 @@ async fn assert_landed_for(
 }
 
 /// R-85 (a) over MCP, armed: B's agent Y restates A's agent X's claim. It
-/// lands; the successor keeps X and its act edge names Y.
+/// lands; the successor is credited to Y (X keeps its claim) and its act edge
+/// names Y.
 ///
 /// Red before migration 185: the database refuses the act (OPL02: X belongs
 /// to A, not to Y's human).
@@ -740,8 +757,8 @@ async fn an_armed_supersede_of_another_humans_agent_is_bound_on_the_caller(pool:
 }
 
 /// R-85 (a) over MCP, armed: A's agent X restates the unlinked legacy
-/// identity L's claim. It lands; the successor keeps L and its act edge names
-/// X.
+/// identity L's claim. It lands; the successor is credited to X (L keeps its
+/// claim) and its act edge names X.
 ///
 /// Red before migration 185: the database refuses the act (OPL01: L is bound
 /// to no human).
@@ -758,7 +775,7 @@ async fn an_armed_supersede_of_an_unbound_legacy_author_is_bound_on_the_caller(p
 /// holds a `writer` membership of A's group, so the tool's act authority
 /// admits it (the refusal is not the named `not_claim_writer` one), but U is
 /// bound to no human: the database refuses its supersede of X's claim, and
-/// nothing is written. A transport that stamped the act as the inherited
+/// nothing is written. A transport that stamped the act as the predecessor's
 /// author, or ran it on a privileged session, would land it.
 ///
 /// CONTROL: once U is linked to A (X's own human), the same supersede lands
@@ -794,9 +811,9 @@ async fn an_armed_supersede_by_an_unbound_caller_is_refused_on_the_caller(pool: 
 
 /// The `claims:admin` borrow: the act runs on the SERVER agent's stamp (the
 /// caller cannot write the group), but the agent that performed it is the
-/// CALLER, so the `AUTHORED` edge names the caller, never the borrowed stamp
-/// (crediting the server agent would misattribute the act exactly as the
-/// inherited author did).
+/// CALLER, so the successor is credited to the caller (ownership P3: a borrow
+/// credits the calling admin) and the `AUTHORED` edge names the caller, never
+/// the borrowed stamp.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_admin_borrowed_supersede_records_the_caller_not_the_server_agent(pool: PgPool) {
     let (server, server_agent) = app_role_server(&pool).await;
@@ -822,7 +839,10 @@ async fn an_admin_borrowed_supersede_records_the_caller_not_the_server_agent(poo
         "calibration: the stamp was borrowed"
     );
     let (new, author) = successor_of(&pool, &r).await;
-    assert_eq!(author, x, "the successor inherits the predecessor's author");
+    assert_eq!(
+        author, a,
+        "the successor is credited to the calling admin, not the server stamp"
+    );
     assert_eq!(
         authored_into(&pool, new).await,
         vec![(
@@ -846,8 +866,8 @@ async fn an_admin_borrowed_supersede_records_the_caller_not_the_server_agent(poo
 /// * The caller linked to a human H who does not write the group is refused
 ///   `OPL02`, and nothing is written.
 /// * Once H writes the group (the caller itself still does not, so the act
-///   still borrows), it lands: the successor keeps X as its author and its
-///   act edge names the caller.
+///   still borrows), it lands: the successor is credited to the caller
+///   (ownership P3) and its act edge names the caller; X keeps its claim.
 ///
 /// Each refusal is the caller's coded denial (`INVALID_REQUEST`), not the
 /// act authority's `not_claim_writer`, not the borrow's
@@ -1413,4 +1433,167 @@ async fn an_identity_consolidation_refused_by_an_acts_authority_rule_marks_nothi
         "a denial, not a server fault: {err:?}"
     );
     assert!(err.message.contains("no source was marked"), "{err:?}");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The writer is the author (ownership P3, backlog 3d02368f): a supersede
+// successor is credited to the agent that wrote it; ownership stays with the
+// predecessor's owning group.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The owning group of `claim`.
+async fn owner_group_of(pool: &PgPool, claim: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("the claim")
+}
+
+/// Over MCP on the application role: a group writer W supersedes the human
+/// H's claim. The successor is AUTHORED by W, the agent that wrote it; H's
+/// claim keeps H; the act edge names W, agreeing with the author; the
+/// successor stays in H's group (ownership is not credit).
+///
+/// Red at the pre-P3 contract: the successor inherits H.
+#[sqlx::test(migrations = "../../migrations")]
+async fn writer_is_author_a_group_writers_mcp_successor_is_authored_by_the_writer(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let (h, hg) = fixture::seed_agent_with_group(&pool, "wia-human").await;
+    let (w, _) = fixture::seed_agent_with_group(&pool, "wia-group-writer").await;
+    add_member(&pool, hg, w, "writer").await;
+    let c = claim_of(&pool, h, hg, "group", "the group's claim").await;
+
+    let r = supersede_claim(
+        &server,
+        &viewer(&pool, w).await,
+        supersede_params(c),
+        Some(&human(w, &["claims:write"])),
+    )
+    .await
+    .expect("a writer of the owning group supersedes");
+    let (new, author) = successor_of(&pool, &r).await;
+    assert_eq!(
+        author, w,
+        "the successor is authored by its writer W, not H"
+    );
+    let predecessor: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+        .bind(c)
+        .fetch_one(&pool)
+        .await
+        .expect("the predecessor");
+    assert_eq!(predecessor, h, "the predecessor keeps its own author");
+    let actors: Vec<Uuid> = authored_into(&pool, new)
+        .await
+        .into_iter()
+        .map(|(source, _, _)| source)
+        .collect();
+    assert_eq!(actors, vec![w], "the act edge names W");
+    assert_eq!(
+        owner_group_of(&pool, new).await,
+        hg,
+        "the successor stays in the predecessor's owning group, not W's"
+    );
+}
+
+/// The `claims:admin` borrow, unarmed: the act runs on the SERVER agent's
+/// stamp (the caller does not write the group), but the successor is authored
+/// by the CALLER (a borrow credits the calling admin), never by
+/// the borrowed stamp and never by the predecessor's author X.
+///
+/// Red at the pre-P3 contract: the successor inherits X.
+#[sqlx::test(migrations = "../../migrations")]
+async fn writer_is_author_an_admin_borrow_successor_is_authored_by_the_caller(pool: PgPool) {
+    let (server, server_agent) = app_role_server(&pool).await;
+    let server_group = personal_group_of(&pool, server_agent).await;
+    let (x, _) = fixture::seed_agent_with_group(&pool, "wia-author-x").await;
+    let (a, _) = fixture::seed_agent_with_group(&pool, "wia-admin").await;
+    let c = claim_of(&pool, x, server_group, "public", "X's claim, server group").await;
+    let token = human(a, &["claims:write", "claims:admin"]);
+    seed_admin_grant(&pool, &token).await;
+
+    let r = supersede_claim(
+        &server,
+        &viewer(&pool, a).await,
+        supersede_params(c),
+        Some(&token),
+    )
+    .await
+    .expect("claims:admin admits it");
+    let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(
+        who,
+        Some(server_agent),
+        "calibration: the stamp was borrowed"
+    );
+    let (new, author) = successor_of(&pool, &r).await;
+    assert_eq!(
+        author, a,
+        "the successor is authored by the calling admin, not the server stamp \
+         ({server_agent}) nor X ({x})"
+    );
+    let actors: Vec<Uuid> = authored_into(&pool, new)
+        .await
+        .into_iter()
+        .map(|(source, _, _)| source)
+        .collect();
+    assert_eq!(actors, vec![a], "the act edge names the caller");
+    assert_eq!(
+        owner_group_of(&pool, new).await,
+        server_group,
+        "the successor stays in the predecessor's owning group"
+    );
+}
+
+/// The `claims:admin` borrow, ARMED, where the calling admin and the server
+/// identity belong to the SAME human S (who writes the server's group): the
+/// borrow lands and the successor is authored by the caller.
+///
+/// Red at the pre-P3 contract: the successor inherits X.
+#[sqlx::test(migrations = "../../migrations")]
+async fn writer_is_author_an_armed_same_human_borrow_is_authored_by_the_caller(pool: PgPool) {
+    let (server, server_agent) = app_role_server(&pool).await;
+    let server_group = personal_group_of(&pool, server_agent).await;
+    let (s_human, _) = fixture::seed_human_operator(&pool, "wia-borrow-server-human").await;
+    let (x, _) = fixture::seed_agent_with_group(&pool, "wia-borrow-author-x").await;
+    let (admin, _) = fixture::seed_agent_with_group(&pool, "wia-borrow-admin").await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, server_agent, s_human)
+            .await
+            .expect("the server identity's live link to S");
+        epigraph_db::AgentRepository::link_operator(&mut conn, admin, s_human)
+            .await
+            .expect("the admin's live link to S");
+    }
+    add_member(&pool, server_group, s_human, "writer").await;
+    let c = claim_of(&pool, x, server_group, "public", "X's claim, server group").await;
+    let token = human(admin, &["claims:write", "claims:admin"]);
+    seed_admin_grant(&pool, &token).await;
+    arm_for_test(&pool).await;
+
+    let r = supersede_claim(
+        &server,
+        &viewer(&pool, admin).await,
+        supersede_params(c),
+        Some(&token),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the same human's borrow lands: {e:?}"));
+    let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(
+        who,
+        Some(server_agent),
+        "calibration: the stamp was borrowed"
+    );
+    let (new, author) = successor_of(&pool, &r).await;
+    assert_eq!(
+        author, admin,
+        "the successor is authored by the calling admin"
+    );
+    assert_eq!(
+        owner_group_of(&pool, new).await,
+        server_group,
+        "the successor stays in the predecessor's owning group"
+    );
 }

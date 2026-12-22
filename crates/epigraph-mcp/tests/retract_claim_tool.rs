@@ -149,18 +149,39 @@ fn the_tool_is_dispatched_at_claims_write() {
     );
 }
 
-/// The author retracts its claim with `claims:write`: the typed record names
-/// it, no `supersedes` and no claim is written, one `retracted_by` edge
+/// A retraction retires the claim, so it needs an ADMIN of the claim's owner
+/// group. An owner-group admin retracts with `claims:write`: the typed record
+/// names it, no `supersedes` and no claim is written, one `retracted_by` edge
 /// records the tool and the reason, and the cascade is deferred under the
 /// caller with cause `retraction`. A reader of the owning group is refused
-/// by name first, with nothing written; a retracting claim that is not
-/// current is refused after.
+/// (`not_claim_writer`) and a plain WRITER of it is refused (`not_claim_admin`)
+/// first, each with nothing written; a retracting claim that is not current is
+/// refused after.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_author_retracts_and_a_reader_or_a_retired_target_is_refused(pool: PgPool) {
+async fn an_owner_group_admin_retracts_and_a_reader_a_writer_or_a_retired_target_is_refused(
+    pool: PgPool,
+) {
     let server = app_role_server(&pool).await;
     let (h, hg) = fixture::seed_agent_with_group(&pool, "retract-mcp-human").await;
     let (rd, _) = fixture::seed_agent_with_group(&pool, "retract-mcp-reader").await;
+    let (wr, _) = fixture::seed_agent_with_group(&pool, "retract-mcp-writer").await;
     add_member(&pool, hg, rd, "reader").await;
+    add_member(&pool, hg, wr, "writer").await;
+    let role_of = |agent: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT role FROM group_memberships WHERE group_id = $1 AND agent_id = $2",
+            )
+            .bind(hg)
+            .bind(agent)
+            .fetch_one(&pool)
+            .await
+            .expect("membership")
+        }
+    };
+    assert_eq!(role_of(h).await, "admin", "PREMISE: h administers hg");
+    assert_eq!(role_of(wr).await, "writer", "PREMISE: wr only writes hg");
     let x = claim_of(&pool, h, hg, "group", "the finding").await;
     let y = claim_of(&pool, h, hg, "group", "the retraction").await;
     let stale = claim_of(&pool, h, hg, "group", "an earlier retraction").await;
@@ -185,6 +206,20 @@ async fn the_author_retracts_and_a_reader_or_a_retired_target_is_refused(pool: P
 
     let err = retract_claim(
         &server,
+        &viewer(&pool, wr).await,
+        params(x, y),
+        Some(&human(wr, &["claims:write"])),
+    )
+    .await
+    .expect_err("a plain owner-group writer may not retract");
+    let data = err.data.as_ref().unwrap_or_else(|| panic!("{err:?}"));
+    assert_eq!(data["error"], "not_owner", "{err:?}");
+    assert_eq!(data["rule"], "not_claim_admin", "{err:?}");
+    assert_eq!(record(&pool, x).await, (true, None, None, None, None));
+    assert!(retracted_by_edges(&pool, x).await.is_empty());
+
+    let err = retract_claim(
+        &server,
         &viewer(&pool, h).await,
         params(x, stale),
         Some(&human(h, &["claims:write"])),
@@ -206,7 +241,7 @@ async fn the_author_retracts_and_a_reader_or_a_retired_target_is_refused(pool: P
         Some(&human(h, &["claims:write"])),
     )
     .await
-    .expect("the author retracts at claims:write");
+    .expect("an owner-group admin retracts at claims:write");
     let body = first_text(&r);
     assert_eq!(body["mode"], "retraction", "{body}");
     assert_eq!(
@@ -370,7 +405,7 @@ async fn get_claim_shows_the_retraction_and_names_the_retracting_claim_only_to_i
         Some(&human(h, &["claims:write"])),
     )
     .await
-    .expect("the author retracts");
+    .expect("the author, an admin of its own group, retracts");
 
     let author = get_claim_as(&server, &pool, h, x).await;
     assert_eq!(author["is_current"], false, "{author}");

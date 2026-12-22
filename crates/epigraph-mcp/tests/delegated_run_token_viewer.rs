@@ -7,9 +7,10 @@
 //! * `tools::viewer::request_viewer` admits an OPERATED principal only through
 //!   a live delegation, and then the viewer is the principal's own membership
 //!   set, which carries the operator's group;
-//! * `require_owner_or_admin` gives a live delegation the ACTOR arm (stdio
-//!   parity: an agent acting for its operator over another of the operator's
-//!   agents' claims), which a plain HTTP token never gets;
+//! * the claim-control gate (ownership P1) asks only whether the principal
+//!   writes the claim's owning group: a delegation lends no ACTOR arm over a
+//!   sibling agent's claims (the arm was deleted), and never the
+//!   `claims:admin` arm;
 //! * every FEDERATED tool refuses a `dlg` token, so a delegated bearer is never
 //!   forwarded to an extension.
 //!
@@ -214,7 +215,7 @@ async fn resolve(
     pool: &PgPool,
     target: Uuid,
     ctx: &AuthContext,
-) -> Result<(), String> {
+) -> Result<(), epigraph_mcp::errors::McpError> {
     let viewer = epigraph_db::Viewer::resolve(pool, ctx.agent_id.expect("principal"))
         .await
         .expect("the principal's viewer");
@@ -231,7 +232,45 @@ async fn resolve(
     )
     .await
     .map(|_| ())
-    .map_err(|e| e.message.to_string())
+}
+
+/// `err` is the gate's coded `not_claim_writer` refusal for `claim`.
+fn assert_not_claim_writer(err: &epigraph_mcp::errors::McpError, claim: Uuid, who: &str) {
+    let data = err
+        .data
+        .as_ref()
+        .unwrap_or_else(|| panic!("{who}: a coded refusal carries data: {err:?}"));
+    assert_eq!(data["rule"], "not_claim_writer", "{who}: {err:?}");
+    assert_eq!(data["claim_id"], claim.to_string(), "{who}: {err:?}");
+}
+
+/// [`session`] with both pools downgraded to `epigraph_app`: the gate and row
+/// security both decide as in production there (a superuser session bypasses
+/// row security, so only the gate would refuse).
+async fn app_session(pool: &PgPool, seed: u8, run_tokens: RunTokens) -> EpiGraphMcpFull {
+    let url = fixture::database_url_for(pool).await;
+    let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
+        &url,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let signer = AgentSigner::from_bytes(&[seed; 32]).expect("signer");
+    let embedder = McpEmbedder::new(plain.clone(), None).with_scoped_pool(scoped.clone());
+    let template = EpiGraphMcpFull::new(plain, signer, embedder, false)
+        .with_scoped_pool(scoped)
+        .with_run_tokens(run_tokens);
+    SessionFactory::new(template).session()
+}
+
+async fn personal_group(pool: &PgPool, agent: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM groups WHERE did_key = 'did:epigraph:personal:' || $1::text")
+        .bind(agent)
+        .fetch_one(pool)
+        .await
+        .expect("personal group")
 }
 
 async fn labels(pool: &PgPool, claim: Uuid) -> Vec<String> {
@@ -242,88 +281,96 @@ async fn labels(pool: &PgPool, claim: Uuid) -> Vec<String> {
         .expect("labels")
 }
 
-/// The ACTOR arm over HTTP. A delegated principal acts for its operator over a
-/// SIBLING agent's claim (both linked to the same operator), as it would over
-/// stdio; a plain HTTP context for the same principal never does (operated
-/// agents are refused the actor arm over HTTP). Once the delegation stops
-/// being live (the delegator suspended), the actor arm closes again.
+/// No ACTOR arm over HTTP (ownership P1 deleted it): a delegated principal is
+/// refused a SIBLING agent's claim that the sibling's own group owns (both
+/// agents linked to the same operator), by the gate's coded refusal, with
+/// nothing written. Before P1 this test was
+/// `the_actor_arm_is_admitted_for_a_dlg_token_and_not_for_a_plain_one`.
+/// CALIBRATION: the same token retires the sibling's claim that the
+/// OPERATOR's group owns, which the principal writes through its link's
+/// membership row.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_actor_arm_is_admitted_for_a_dlg_token_and_not_for_a_plain_one(pool: PgPool) {
+async fn a_dlg_token_has_no_actor_arm_over_a_siblings_claims(pool: PgPool) {
     let d = delegation::live_delegation(&pool, "mcp-actor").await;
     let sibling = delegation::linked_principal(&pool, d.operator, "mcp-actor-sibling").await;
-    let server = session(&pool, 0x75, RunTokens::On).await;
+    let server = app_session(&pool, 0x75, RunTokens::On).await;
     let scopes = ["claims:read", "claims:write"];
 
-    let first = backlog_claim(&pool, sibling, d.operator_group).await;
-    resolve(&server, &pool, first, &dlg(&d, &scopes))
+    let theirs = backlog_claim(&pool, sibling, personal_group(&pool, sibling).await).await;
+    let err = resolve(&server, &pool, theirs, &dlg(&d, &scopes))
         .await
-        .expect("a live delegation must act for its operator over a sibling's claim");
+        .expect_err("a delegation is no control of a sibling's own group");
+    assert_not_claim_writer(&err, theirs, "dlg on a sibling's claim");
     assert!(
-        labels(&pool, first).await.contains(&"resolved".to_string()),
-        "the admitted retirement must land"
-    );
-
-    let second = backlog_claim(&pool, sibling, d.operator_group).await;
-    let plain = auth(d.delegator_client, d.principal, None, &scopes);
-    let err = resolve(&server, &pool, second, &plain)
-        .await
-        .expect_err("CALIBRATION: a plain HTTP token is never an actor");
-    assert!(
-        err.contains("claims:admin"),
-        "the ownership gate refused: {err}"
-    );
-
-    delegation::set_client_status(&pool, d.delegator_client, "suspended").await;
-    let err = resolve(&server, &pool, second, &dlg(&d, &scopes))
-        .await
-        .expect_err("the delegator suspended: the next call must not act");
-    assert!(
-        err.contains("claims:admin"),
-        "the ownership gate refused: {err}"
-    );
-    assert!(
-        !labels(&pool, second)
+        !labels(&pool, theirs)
             .await
             .contains(&"resolved".to_string()),
         "a refused retirement wrote"
+    );
+
+    let shared = backlog_claim(&pool, sibling, d.operator_group).await;
+    resolve(&server, &pool, shared, &dlg(&d, &scopes))
+        .await
+        .unwrap_or_else(|e| panic!("CALIBRATION: the principal writes the operator group: {e:?}"));
+    assert!(
+        labels(&pool, shared)
+            .await
+            .contains(&"resolved".to_string()),
+        "the admitted retirement must land"
     );
 }
 
 /// The `claims:admin` arm of the ownership gate never runs for a delegated
 /// token, whatever it carries and with the admin-scope switch UNARMED (the
 /// switch state in which a standing `claims:admin` is honoured). The target is
-/// authored by an UNRELATED agent but owned by the operator's group, so only
-/// the admin arm could admit it. Calibration: the same principal's context
-/// without `dlg` and with the same scopes is admitted through that arm.
+/// authored and owned by an UNRELATED agent's group, which the principal does
+/// not write, so only the admin arm could admit it. On the application role.
+/// Calibration: the same principal's context without `dlg`, with the same
+/// scopes and a client record that grants `claims:admin` (the audited admin
+/// path re-checks it), is admitted through that arm.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_claims_admin_arm_never_runs_for_a_dlg_token(pool: PgPool) {
     let d = delegation::live_delegation(&pool, "mcp-admin-arm").await;
-    let (stranger, _) = delegation::agent_with_group(&pool, "mcp-admin-arm-stranger").await;
-    let server = session(&pool, 0x77, RunTokens::On).await;
+    let (stranger, stranger_group) =
+        delegation::agent_with_group(&pool, "mcp-admin-arm-stranger").await;
+    let server = app_session(&pool, 0x77, RunTokens::On).await;
     let scopes = ["claims:read", "claims:write", "claims:admin"];
     let unarmed = |mut ctx: AuthContext| {
         ctx.admin_scopes = epigraph_auth::AdminScopePosture::Unarmed;
         ctx
     };
 
-    let first = backlog_claim(&pool, stranger, d.operator_group).await;
+    let admin_client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, agent_id) \
+         VALUES ($1, $2, 'test admin', 'human', ARRAY['claims:admin'], ARRAY['claims:admin'], \
+                 'active', $3)",
+    )
+    .bind(admin_client)
+    .bind(format!("test-admin-{admin_client}"))
+    .bind(d.principal)
+    .execute(&pool)
+    .await
+    .expect("a client record granting claims:admin to the principal");
+    let first = backlog_claim(&pool, stranger, stranger_group).await;
     resolve(
         &server,
         &pool,
         first,
-        &unarmed(auth(d.delegator_client, d.principal, None, &scopes)),
+        &unarmed(auth(admin_client, d.principal, None, &scopes)),
     )
     .await
-    .expect("CALIBRATION: a plain context with claims:admin passes the admin arm");
+    .unwrap_or_else(|e| {
+        panic!("CALIBRATION: a plain context with claims:admin passes the admin arm: {e:?}")
+    });
+    assert!(labels(&pool, first).await.contains(&"resolved".to_string()));
 
-    let second = backlog_claim(&pool, stranger, d.operator_group).await;
+    let second = backlog_claim(&pool, stranger, stranger_group).await;
     let err = resolve(&server, &pool, second, &unarmed(dlg(&d, &scopes)))
         .await
         .expect_err("a delegated token must never pass the claims:admin arm");
-    assert!(
-        err.contains("requires claims:admin scope or ownership"),
-        "the ownership gate refused: {err}"
-    );
+    assert_not_claim_writer(&err, second, "dlg with claims:admin");
     assert!(
         !labels(&pool, second)
             .await
