@@ -56,9 +56,12 @@
 --     application login can stamp any principal, for this as for every rule
 --     keyed on the principal.
 --
--- COR02 is raised as 42501 and names only the principal and the source, both
--- the caller's own words; the target is never read. `refusal_codes.rs`
--- registers it as a guard refusal (REST 403, MCP the coded text).
+-- COR02 is raised as 42501 and names the principal, the edge's source, its
+-- relationship and the target's type, never the target's id. On an INSERT all
+-- are the caller's own words; on an UPDATE those it does not set come from the
+-- stored row, which row security already lets the caller update. No node is
+-- looked up. `refusal_codes.rs` registers it as a guard refusal (REST 403, MCP
+-- the coded text).
 --
 -- Shape: 391's (plpgsql, SECURITY INVOKER, `pg_catalog, pg_temp`, every name
 -- schema-qualified, EXECUTE revoked from PUBLIC, not re-owned).
