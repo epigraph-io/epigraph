@@ -500,10 +500,13 @@ const HIGH_WATER: usize = 57;
 /// (`agent_id`, the author-stamped transaction, the write-time visibility
 /// resolution) moved there from this crate with `Ctx`, and the MCP server
 /// delegates to them, so they are still this crate's raw-pool sites.
+/// `epigraph-atlas/src` holds `atlas_flow`, scanned here while it was in
+/// `epigraph-engine/src` (backlog f5b980b5).
 const SCAN_ROOTS: &[&str] = &[
     "epigraph-mcp/src",
     "epigraph-engine/src",
     "epigraph-service/src",
+    "epigraph-atlas/src",
 ];
 
 fn crates_root() -> PathBuf {

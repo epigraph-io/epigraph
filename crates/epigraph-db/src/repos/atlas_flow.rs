@@ -1,6 +1,6 @@
 //! The rows behind one Atlas leaf's flow weights (Atlas W7, backlog
 //! 7a03f5e4): the read half. The weighting itself is pure and lives in
-//! `epigraph_engine::atlas_flow`, beside the belief engine's per-relationship
+//! `epigraph_atlas::atlas_flow`, beside the belief engine's per-relationship
 //! factor it falls back to.
 //!
 //! Given a leaf W3 assembled ([`LeafNodeSet`]), [`AtlasFlowRepository::read_flow_inputs`]

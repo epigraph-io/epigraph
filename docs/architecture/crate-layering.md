@@ -37,11 +37,19 @@ lives, not which scopes guard it.
 | `epigraph-mcp` | Front end: the MCP server (`#[tool_router]` tools; `SCOPE_MAP` is re-exported from `epigraph_service::catalog`). |
 | `epigraph-cli` | Front end: the operator binaries under `src/bin/` and the library code only they use. |
 | `epigraph-service` | The service crate. The first steps of the 93e01896 wave create it, with the shared error type (`ServiceError`, `HttpClass`) and the tenancy context (`Ctx`). Later steps move the shared operations into it. |
+| `epigraph-atlas` | Feature crate: the Atlas map pipeline's computation (`atlas_flow`), over `epigraph-engine` and `epigraph-db`. |
+| `epigraph-atlas-contract` | Feature crate: the Atlas level payload contract (serde types and checker). |
 
 Every other crate (`epigraph-core`, `epigraph-db`, `epigraph-engine`,
 `epigraph-events`, `epigraph-jobs`, ...) is a kernel crate. Any crate may
 depend on a kernel crate, and a kernel crate depends on no front end and not
 on `epigraph-service`.
+
+The Atlas crates are a feature over the kernel, not part of it (backlog
+f5b980b5). Only `epigraph-api` (the routes that serve the maps) and
+`epigraph-cli` (the binaries that build them) may depend on them, besides
+`epigraph-atlas` on its own contract; a kernel crate never does. The Atlas
+repositories (`epigraph-db/src/repos/atlas_*.rs`) are still in `epigraph-db`.
 
 Today's front-end edges, all due to be removed by the wave:
 
@@ -114,6 +122,8 @@ fails when:
    excluded). `epigraph-service/src` has a ceiling of zero.
 3. **A front-end dependency is renamed, or a front end's crate is aliased in
    source**, which would hide references from the count.
+4. **A crate other than the ones section 2 names depends on an Atlas crate**,
+   in any dependency table, dev-dependencies included.
 
 A count below its ceiling prints "lower the ceiling", so the step that removes
 a reference lowers the number in the same change. The last step of the wave
