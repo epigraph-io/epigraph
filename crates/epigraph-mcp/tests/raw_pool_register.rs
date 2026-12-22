@@ -28,8 +28,9 @@
 //!
 //! Over production source (comments, string literals and every `#[cfg(test)]`
 //! item blanked out first), in `crates/epigraph-mcp/src`,
-//! `crates/epigraph-engine/src` and `crates/epigraph-service/src` (where the
-//! MCP server's tenancy entry points live since backlog 30133ca8):
+//! `crates/epigraph-engine/src`, `crates/epigraph-service/src` (where the MCP
+//! server's tenancy entry points live since backlog 30133ca8) and
+//! `crates/epigraph-atlas/src` (`atlas_flow`, moved out of the engine):
 //!
 //! 1. a field access `<expr>.pool` (`server.pool`, `self.pool`, `srv.pool`,
 //!    `x.pool.clone()`), once per occurrence;
@@ -500,10 +501,13 @@ const HIGH_WATER: usize = 57;
 /// (`agent_id`, the author-stamped transaction, the write-time visibility
 /// resolution) moved there from this crate with `Ctx`, and the MCP server
 /// delegates to them, so they are still this crate's raw-pool sites.
+/// `epigraph-atlas/src` holds `atlas_flow`, scanned here while it was in
+/// `epigraph-engine/src` (backlog f5b980b5).
 const SCAN_ROOTS: &[&str] = &[
     "epigraph-mcp/src",
     "epigraph-engine/src",
     "epigraph-service/src",
+    "epigraph-atlas/src",
 ];
 
 fn crates_root() -> PathBuf {

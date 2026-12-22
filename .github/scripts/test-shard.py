@@ -136,7 +136,7 @@ LIGHT_BRANCHES = ("fix/triage-*",)
 # What the light plan runs, in the `source-scans` shard: the ratchets and
 # registers that a parallel burndown PR most often breaks (the ones the staging
 # runs of 2026-11-23..27 had to re-derive or fix), all source scans or catalog
-# checks that run in seconds once built. Their cost is compiling five
+# checks that run in seconds once built. Their cost is compiling six
 # packages' test targets, not running them. A name here that is not a test
 # target of its package fails `check`, so a renamed ratchet fails `plan`
 # instead of the shard.
@@ -147,6 +147,7 @@ LIGHT_TARGETS = {
         "viewer_route_table_lint",
         "viewer_spend_lint",
     ),
+    "epigraph-atlas": ("viewer_calls_register",),
     "epigraph-db": (
         "bba_retract_read_lint",
         "definer_search_path_ratchet",

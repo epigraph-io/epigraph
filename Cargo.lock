@@ -1416,6 +1416,7 @@ dependencies = [
  "ciborium",
  "dotenvy",
  "ed25519-dalek",
+ "epigraph-atlas",
  "epigraph-atlas-contract",
  "epigraph-auth",
  "epigraph-core",
@@ -1474,6 +1475,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "epigraph-atlas"
+version = "0.3.0"
+dependencies = [
+ "epigraph-atlas-contract",
+ "epigraph-db",
+ "epigraph-engine",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "epigraph-atlas-contract"
 version = "0.3.0"
 dependencies = [
@@ -1514,6 +1528,7 @@ dependencies = [
  "dotenvy",
  "ed25519-dalek",
  "epigraph-api",
+ "epigraph-atlas",
  "epigraph-atlas-contract",
  "epigraph-auth",
  "epigraph-core",
@@ -1658,7 +1673,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "criterion",
- "epigraph-atlas-contract",
  "epigraph-auth",
  "epigraph-core",
  "epigraph-crypto",
