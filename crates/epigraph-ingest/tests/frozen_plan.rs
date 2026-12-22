@@ -243,6 +243,7 @@ fn input(edges: Vec<ExecutesEdge>) -> FrozenPlanInput {
         truth_value: 1.0,
         retired: false,
         submitter: Some(Uuid::from_u128(0xa1)),
+        owner_group_id: Uuid::from_u128(0xc3),
         edges,
         chain_order: Vec::new(),
     }
@@ -500,4 +501,43 @@ fn an_empty_plan_has_no_digest_echo() {
     let p = plan_json(Vec::new());
     assert_eq!(flags(&p), (0, 0, 0, 0, 0));
     assert_eq!(p["digest_echo"], Value::Null);
+}
+
+/// The `workflows` row's owner group is passed through as the row carries it,
+/// distinct from the items' own owner groups, and it is OUTSIDE the digest:
+/// two plans that differ only in it have byte-identical `digest_echo` values,
+/// both equal to the independently computed vector, and every other byte of
+/// the two bodies is the same. A pinned digest therefore survives the field.
+#[test]
+fn the_row_owner_group_is_passed_through_outside_the_digest() {
+    let v = vectors();
+    let (a, b) = (Uuid::from_u128(0xc3), Uuid::from_u128(0xd4));
+    let with = |owner: Uuid| {
+        let mut i = input(readable_edges());
+        i.owner_group_id = owner;
+        serde_json::to_value(assemble(i)).expect("serialize")
+    };
+    let (pa, pb) = (with(a), with(b));
+
+    assert_eq!(pa["owner_group_id"], json!(a.to_string()), "{pa}");
+    assert_eq!(pb["owner_group_id"], json!(b.to_string()), "{pb}");
+    for item in pa["items"].as_array().unwrap() {
+        assert_eq!(
+            item["owner_group_id"],
+            json!(Uuid::from_u128(0xb2).to_string()),
+            "calibration: the items keep their own owner group: {item}"
+        );
+    }
+
+    assert_eq!(pa["digest_echo"], v["ingest"]["wfd1"], "{pa}");
+    assert_eq!(pb["digest_echo"], pa["digest_echo"]);
+    let without = |p: &Value| {
+        let mut p = p.clone();
+        p.as_object_mut()
+            .expect("a plan object")
+            .remove("owner_group_id")
+            .expect("the plan carries owner_group_id");
+        serde_json::to_vec(&p).expect("serialize")
+    };
+    assert_eq!(without(&pa), without(&pb));
 }

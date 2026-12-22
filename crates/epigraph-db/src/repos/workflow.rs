@@ -3444,7 +3444,7 @@ impl WorkflowRepository {
     ) -> Result<Option<FrozenPlanRow>, DbError> {
         let sql = viewer.splice(
             "SELECT w.id, w.canonical_name, w.generation, w.goal, w.parent_id, \
-                    w.truth_value, w.retired_at, w.metadata \
+                    w.truth_value, w.retired_at, w.metadata, w.owner_group_id \
                FROM workflows w WHERE w.id = $1 /* {VISIBILITY:w} */",
             2,
         );
@@ -3863,7 +3863,7 @@ impl WorkflowRepository {
     ) -> Result<Option<FrozenPlanRead>, DbError> {
         let row: Option<FrozenPlanRow> = sqlx::query_as(
             "SELECT id, canonical_name, generation, goal, parent_id, truth_value, retired_at, \
-                    metadata \
+                    metadata, owner_group_id \
                FROM workflows WHERE id = $1",
         )
         .bind(workflow_id)
@@ -4003,6 +4003,8 @@ pub struct FrozenPlanRow {
     /// When the row was retired; `None` while it is live.
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
     pub metadata: serde_json::Value,
+    /// The row's owner group (migration 183: NOT NULL).
+    pub owner_group_id: Uuid,
 }
 
 /// One visible `executes` edge of [`WorkflowRepository::frozen_plan`]. Every

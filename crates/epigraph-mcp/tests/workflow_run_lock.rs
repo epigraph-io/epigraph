@@ -6,8 +6,9 @@
 //! * `a_run_locks_the_live_head_and_returns_its_plan`: by canonical_name the
 //!   run locks the live head (a newer retired generation is skipped), and its
 //!   `plan` is exactly `get_workflow_plan`'s payload for that generation, with
-//!   `wfd1` its `digest_echo`; by workflow_id it locks that generation; a
-//!   request naming both, or neither, is refused.
+//!   `wfd1` its `digest_echo` and `owner_group_id` the locked row's owner
+//!   group; by workflow_id it locks that generation; a request naming both,
+//!   or neither, is refused.
 //! * `a_report_is_held_to_the_locked_generation`: a report under the run that
 //!   names another generation is refused and writes NOTHING (counters, step
 //!   rows, report rows); the locked generation's report is recorded with the
@@ -225,6 +226,16 @@ async fn a_run_locks_the_live_head_and_returns_its_plan(pool: PgPool) {
         "CALIBRATION: the fixture plan has a digest: {plan}"
     );
     assert_eq!(run["wfd1"], plan["digest_echo"]);
+    let row_owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM workflows WHERE id = $1")
+        .bind(g1)
+        .fetch_one(&pool)
+        .await
+        .expect("harness: the locked row's owner group");
+    assert_eq!(
+        run["plan"]["owner_group_id"],
+        serde_json::json!(row_owner.to_string()),
+        "the run's plan carries the locked row's owner group: {run}"
+    );
     let stored: (Uuid, i32, Option<String>) = sqlx::query_as(
         "SELECT workflow_id, generation, wfd1 FROM workflow_runs WHERE id = $1::text::uuid",
     )
