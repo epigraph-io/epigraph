@@ -245,37 +245,28 @@ async fn create(
     .execute(&mut *tx)
     .await?;
 
-    // 4. Compute VOI
-    #[allow(clippy::type_complexity)]
-    let neighbors: Vec<(Uuid, Option<f64>, Option<f64>, Option<f64>)> = sqlx::query_as(
-        r#"
-        SELECT c.id, c.belief, c.plausibility,
-               1 - (c.embedding <=> $1::vector) AS similarity
-        FROM claims c
-        WHERE c.embedding IS NOT NULL
-          AND c.id != $2
-          AND 1 - (c.embedding <=> $1::vector) >= $3
-          AND EXISTS (
-              SELECT 1 FROM edges e
-              WHERE e.target_id = c.id AND e.target_type = 'claim'
-                AND e.source_type IN ('paper', 'evidence', 'analysis')
-                AND e.relationship IN ('asserts', 'SUPPORTS', 'supports', 'concludes', 'provides_evidence')
-          )
-        ORDER BY similarity DESC LIMIT 50
-        "#,
+    // 4. Compute VOI from the same neighborhood the HTTP route reads. The
+    //    score is stored on the hypothesis, so a neighbour counts only when
+    //    everyone who may read the hypothesis may read it: public claims, plus
+    //    the `--group`'s own for a group hypothesis (backlog 2e64b8a2). The
+    //    maintenance viewer carries no predicate of its own.
+    let neighbors = epigraph_db::ClaimRepository::grounded_neighborhood(
+        &mut *tx,
+        viewer,
+        &embedding_str,
+        claim_id.0,
+        search_radius,
+        50,
+        decl.audience_group(),
     )
-    .bind(&embedding_str)
-    .bind(claim_id.0)
-    .bind(search_radius)
-    .fetch_all(&mut *tx)
     .await?;
 
     let voi_neighbors: Vec<epigraph_engine::Neighbor> = neighbors
         .iter()
-        .map(|(_, b, p, s)| epigraph_engine::Neighbor {
-            belief: b.unwrap_or(0.0),
-            plausibility: p.unwrap_or(1.0),
-            similarity: s.unwrap_or(0.0),
+        .map(|n| epigraph_engine::Neighbor {
+            belief: n.belief.unwrap_or(0.0),
+            plausibility: n.plausibility.unwrap_or(1.0),
+            similarity: n.similarity.unwrap_or(0.0),
         })
         .collect();
 
@@ -664,6 +655,16 @@ mod tests {
         statement: &str,
         tenancy: TenancyChoice,
     ) -> Result<(), String> {
+        run_create_within(pool, agent, statement, tenancy, 0.3).await
+    }
+
+    async fn run_create_within(
+        pool: &PgPool,
+        agent: Uuid,
+        statement: &str,
+        tenancy: TenancyChoice,
+        search_radius: f64,
+    ) -> Result<(), String> {
         let (_scoped, viewer) = viewer_fixture::bypass(pool).await;
         create(
             pool,
@@ -671,7 +672,7 @@ mod tests {
             &embedder(),
             statement,
             tenancy,
-            0.3,
+            search_radius,
             agent,
             None,
         )
@@ -826,5 +827,104 @@ mod tests {
             (0, 0, 0),
             "a failed create writes nothing"
         );
+    }
+
+    /// A grounded neighbour (public `asserts` edge from a paper) carrying
+    /// `statement`'s own vector, with the interval `[belief, plausibility]`,
+    /// so it adds `plausibility - belief` to the mean. The edge is public so
+    /// that only the claim's own scope can keep it out.
+    async fn seed_neighbour(
+        pool: &PgPool,
+        statement: &str,
+        agent: Uuid,
+        group: Option<Uuid>,
+        (belief, plausibility): (f64, f64),
+    ) {
+        let content = format!("{statement} neighbour {}", Uuid::new_v4());
+        let claim = match group {
+            Some(g) => viewer_fixture::seed_group_claim(pool, agent, g, &content).await,
+            None => viewer_fixture::seed_public_claim(pool, agent, &content).await,
+        };
+        let vector = embedder().generate(statement).await.expect("embed");
+        viewer_fixture::set_claim_embedding(pool, claim, &epigraph_db::pgvector_literal(&vector))
+            .await;
+        sqlx::query("UPDATE claims SET belief = $2, plausibility = $3 WHERE id = $1")
+            .bind(claim)
+            .bind(belief)
+            .bind(plausibility)
+            .execute(pool)
+            .await
+            .expect("set the neighbour's interval");
+        let edge: Uuid = sqlx::query_scalar(
+            "WITH p AS (INSERT INTO papers (id, doi, title) \
+                        VALUES (gen_random_uuid(), '10.voi/' || gen_random_uuid()::text, 'voi') \
+                        RETURNING id) \
+             INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             SELECT p.id, 'paper', $1, 'claim', 'asserts' FROM p RETURNING id",
+        )
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("ground the neighbour");
+        sqlx::query(
+            "UPDATE edges SET visibility = 'public', \
+                    owner_group_id = '00000000-0000-0000-0000-000000000000' WHERE id = $1",
+        )
+        .bind(edge)
+        .execute(pool)
+        .await
+        .expect("force the grounding edge public");
+    }
+
+    async fn cached_voi(pool: &PgPool, statement: &str) -> f64 {
+        sqlx::query_scalar(
+            "SELECT (properties->>'voi_score')::float8 FROM claims WHERE content = $1",
+        )
+        .bind(statement)
+        .fetch_one(pool)
+        .await
+        .expect("read the cached score")
+    }
+
+    /// The cached score is read by everyone who reads the hypothesis, so it is
+    /// computed from neighbours they may all read (backlog 2e64b8a2): a public
+    /// hypothesis counts public neighbours only, a `--group` one also its own
+    /// group's, and never another group's. Each neighbour adds a different gap,
+    /// so the mean says which were counted.
+    ///
+    /// Verified to fail: with the unscoped inline read, or with `audience`
+    /// dropped from `grounded_neighborhood`, both scores are the mean of all
+    /// three gaps.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_cached_voi_counts_only_neighbours_the_hypothesis_readers_may_read(pool: PgPool) {
+        let (agent, own) = viewer_fixture::seed_agent_with_group(&pool, "voi-own").await;
+        let (other_agent, other) = viewer_fixture::seed_agent_with_group(&pool, "voi-other").await;
+        hypothesis_frame(&pool).await;
+
+        for (statement, tenancy, expected) in [
+            (
+                "2e64b8a2 public hypothesis",
+                TenancyChoice::Public,
+                0.2, // the public neighbour alone
+            ),
+            (
+                "2e64b8a2 group hypothesis",
+                TenancyChoice::Group(own),
+                0.3, // mean of the public (0.2) and its own group's (0.4)
+            ),
+        ] {
+            seed_neighbour(&pool, statement, agent, None, (0.5, 0.7)).await;
+            seed_neighbour(&pool, statement, agent, Some(own), (0.5, 0.9)).await;
+            seed_neighbour(&pool, statement, other_agent, Some(other), (0.0, 1.0)).await;
+            // A radius only this statement's own neighbours are inside.
+            run_create_within(&pool, agent, statement, tenancy, 0.99)
+                .await
+                .expect("create succeeds");
+            let score = cached_voi(&pool, statement).await;
+            assert!(
+                (score - expected).abs() < 1e-6,
+                "{statement}: cached VOI {score}, expected {expected}"
+            );
+        }
     }
 }

@@ -4,7 +4,11 @@
 //! - GET  /api/v1/hypothesis/:id/status — Belief, evidence chains, promotion readiness
 //! - POST /api/v1/hypothesis/:id/promote — Promote to research_validity
 //!
-//! # Tenancy: two raw-pool sites remain, both in `create_hypothesis`
+//! # Tenancy: one raw-pool site remains, in `create_hypothesis`
+//!
+//! It is the lookup of the caller's personal group (the tenancy declaration),
+//! which mints the group when it is missing; the neighborhood read moved onto
+//! the claim's stamped transaction (backlog 2e64b8a2).
 //!
 //! Conversion shard 6 converted the six sites of `hypothesis_status`;
 //! backlog b9c4e809 then moved `promote_hypothesis` off the raw pool (below).
@@ -240,18 +244,20 @@ pub async fn create_hypothesis(
     //    function for why the grounding subquery's `edges` needs the predicate
     //    as much as `claims` does.
     //
-    //    BEHAVIOUR: on a wholly public corpus the result set is byte-identical
-    //    (`visibility = 'public'` is the leading disjunct of both fragments).
-    //    Where private claims exist, a caller outside their groups now gets a
-    //    smaller neighborhood and therefore a different VOI score — which is
-    //    the intended effect, and is written up in `docs/deploy.md`.
+    //    SCOPED TO THE HYPOTHESIS'S READERS AS WELL (backlog 2e64b8a2): the
+    //    score is stored on the claim in step 5, so whoever reads the claim
+    //    reads it. This claim is public, so only public neighbours count and
+    //    the caller's own group claims do not move a public number
+    //    (`audience` = `None`). Read on the claim's stamped transaction, not a
+    //    second unstamped checkout. Written up in `docs/deploy.md`.
     let neighbors = epigraph_db::ClaimRepository::grounded_neighborhood(
-        &state.db_pool,
+        &mut *tx,
         &viewer,
         &epigraph_db::pgvector_literal(&embedding),
         claim_id.0,
         search_radius,
         50,
+        decl.audience_group(),
     )
     .await
     .map_err(|e| ApiError::InternalError {

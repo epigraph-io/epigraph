@@ -153,13 +153,20 @@ async fn grounded_neighborhood_ignores_derivation_and_memorize_edges(pool: PgPoo
     let fx = seed(&pool, "grounding-nbhd").await;
     let probe = public_claim(&pool, fx.agent, "the probe").await;
     let viewer = fixture::public_viewer(&pool).await;
-    let near: BTreeSet<Uuid> =
-        ClaimRepository::grounded_neighborhood(&pool, &viewer, &vec_literal(0.5), probe, 0.5, 50)
-            .await
-            .expect("grounded_neighborhood")
-            .into_iter()
-            .map(|n| n.id)
-            .collect();
+    let near: BTreeSet<Uuid> = ClaimRepository::grounded_neighborhood(
+        &pool,
+        &viewer,
+        &vec_literal(0.5),
+        probe,
+        0.5,
+        50,
+        None,
+    )
+    .await
+    .expect("grounded_neighborhood")
+    .into_iter()
+    .map(|n| n.id)
+    .collect();
     assert_eq!(
         near,
         BTreeSet::from([fx.grounded]),

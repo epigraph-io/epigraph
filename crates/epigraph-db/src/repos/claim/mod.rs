@@ -2516,6 +2516,17 @@ impl ClaimRepository {
     /// forces the grounding edge public, leaving the `claims` predicate as the
     /// only thing that can exclude the row.
     ///
+    /// # The audience, as well as the viewer
+    ///
+    /// The score computed from these rows is stored on the hypothesis, so
+    /// everyone who reads the hypothesis reads it. A neighbour therefore counts
+    /// only when the hypothesis's readers may read it too: `audience` is the
+    /// hypothesis's own scope, `None` for a public one (public neighbours and
+    /// public grounding edges only) and `Some(group)` for one private to
+    /// `group` (public, or that group's). It narrows what `viewer` admits and
+    /// never widens it, and it is what narrows an operator's maintenance
+    /// viewer, whose own predicate is empty (backlog 2e64b8a2).
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     pub async fn grounded_neighborhood<'e, E: sqlx::PgExecutor<'e>>(
@@ -2525,6 +2536,7 @@ impl ClaimRepository {
         exclude: Uuid,
         min_similarity: f64,
         limit: i64,
+        audience: Option<Uuid>,
     ) -> Result<Vec<GroundedNeighbor>, DbError> {
         let sql = viewer.splice(
             r#"
@@ -2541,6 +2553,10 @@ impl ClaimRepository {
                     AND e.source_type IN ('paper', 'evidence', 'analysis')
                     AND e.relationship IN ('asserts', 'SUPPORTS', 'supports', 'concludes', 'provides_evidence')
                     /* {EDGE_VISIBILITY:e} */
+                    AND (e.visibility = 'public'
+                         OR (e.owner_group_id = $5
+                             AND (e.co_owner_group_id IS NULL
+                                  OR e.co_owner_group_id = $5)))
                     AND NOT EXISTS (
                         SELECT 1 FROM evidence pe
                         WHERE e.source_type = 'evidence'
@@ -2549,17 +2565,19 @@ impl ClaimRepository {
                                OR pe.properties->>'source' = 'mcp-memorize')
                     )
               )
+              AND (c.visibility = 'public' OR c.owner_group_id = $5)
               /* {VISIBILITY:c} */
             ORDER BY similarity DESC
             LIMIT $4
             "#,
-            5,
+            6,
         );
         let mut q = sqlx::query_as::<_, GroundedNeighbor>(&sql)
             .bind(query_vector)
             .bind(exclude)
             .bind(min_similarity)
-            .bind(limit);
+            .bind(limit)
+            .bind(audience);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

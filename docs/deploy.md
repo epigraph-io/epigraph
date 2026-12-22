@@ -1571,16 +1571,16 @@ receives nothing.
   writes rows authored by B and owned by A's personal group. That is
   deliberate: `agent_id` records who said it, and `owner_group_id` records
   who is accountable for the row.
-- **The VOI score is viewer-scoped.** `voi.score`, `voi.neighbor_count`,
-  `voi.avg_belief_gap` and `neighborhood_size` aggregate an
-  embedding-neighbourhood scan of `claims`, and that scan (and the `edges`
-  subquery that decides which neighbours count as grounded) is filtered by
-  the caller's viewer. On a wholly public corpus every caller sees the same
-  number. Once private claims exist, a caller outside their groups gets a
-  smaller neighbourhood and so a **different VOI score for the same
-  statement**. The number is cached in the claim's
-  `properties->>'voi_score'`, so dashboards that compare scores across
-  callers see them diverge.
+- **The VOI score is scoped to the hypothesis's readers.** `voi.score`,
+  `voi.neighbor_count`, `voi.avg_belief_gap` and `neighborhood_size`
+  aggregate an embedding-neighbourhood scan of `claims`, and the score is
+  cached in the claim's `properties->>'voi_score'`, where every reader of the
+  hypothesis sees it. A neighbour (and the edge that grounds it) therefore
+  counts only when those readers may read it. A hypothesis created over HTTP
+  is public, so only public neighbours count and every caller gets the same
+  number for the same statement. The `hypothesis create` command follows the
+  same rule: `--public` counts public neighbours, `--group <uuid>` also counts
+  that group's. Scores cached before this rule are not recomputed.
 
 ### MCP `get_recall_events` is self-scoped
 
