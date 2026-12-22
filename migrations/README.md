@@ -7469,7 +7469,8 @@ the commit that closes it. No block is open.
   role, the maintenance role and the superuser changes nothing; the toggle forge is AUT02; the
   record names the retirer on every retiring act; no function in the database and no source file
   names the setting; the md5 preconditions and the undo). Undo: `docs/runbooks/440-undo.sql`
-  (roll the binary back FIRST; run it before `439-undo.sql`, `432-undo.sql`, `398-undo.sql` and
+  (roll the binaries back FIRST, but an HTTP MCP server that does not record its borrows starts
+  only after it has run; run it before `439-undo.sql`, `432-undo.sql`, `398-undo.sql` and
   `389-undo.sql`; it refuses over a later body of any of the three). **Deploy order:** (1) 439 is
   applied, the server agent registered, and the binary that records every borrow live, or, when
   one build holds both migrations (the migrator applies both in one run), every HTTP MCP server

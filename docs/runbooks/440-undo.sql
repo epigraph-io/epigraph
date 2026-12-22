@@ -9,6 +9,12 @@
 -- a claim, which this script drops: on an undone database every retirement by
 -- that binary fails (42883) and writes nothing.
 --
+-- An HTTP MCP server OLDER than 439 does not record its borrows and must not
+-- serve while 440 is in place. When that is the one going back (439 and 440
+-- were released together), stop every HTTP MCP server, roll the other
+-- binaries back, run this script, and only then start it: `docs/deploy.md`,
+-- "Releasing 439 and 440".
+--
 -- READ FIRST. Once undone, the three functions trust a value any holder of
 -- the application DSN can set: a session can again name any agent as a
 -- claim's retirer and credit it with a supersession it never made (migration
