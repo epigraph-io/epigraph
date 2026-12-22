@@ -890,13 +890,11 @@ pub(crate) async fn create_claim_core(
     // author signed this content". With no key the row stays unsigned, as
     // before (no fail-closed boot), and `system_stats` counts it in
     // `claims_unsigned`.
-    let attest = state.edge_signing_key();
-    let row_key = attest.map_or(public_key, |k| k.signer.public_key());
     let mut claim = if let Some(trace_uuid) = request.trace_id {
         Claim::new_with_trace(
             content_for_db,
             AgentId::from_uuid(request.agent_id),
-            row_key,
+            public_key,
             TraceId::from_uuid(trace_uuid),
             truth_value,
         )
@@ -904,26 +902,19 @@ pub(crate) async fn create_claim_core(
         Claim::new(
             content_for_db,
             AgentId::from_uuid(request.agent_id),
-            row_key,
+            public_key,
             truth_value,
         )
     };
     // BLAKE3 of the STORED content (`content_for_db`), computed ONCE and
-    // reused by the attestation below, the provenance row, the
-    // (content_hash, agent_id) duplicate check and the `content_hash`
-    // override check (backlog 90e994f0). It is NOT written to
+    // reused by the provenance row, the (content_hash, agent_id) duplicate
+    // check and the `content_hash` override check (backlog 90e994f0;
+    // `attest_claim` takes the same digest itself). It is NOT written to
     // `claim.content_hash` here: `Claim::new` leaves that [0u8; 32] and only
     // the attest path fills it, so the override must be compared against this
     // digest, never against `claim.content_hash` (which would accept 64 zeros).
     let content_digest = epigraph_crypto::ContentHasher::hash(claim.content.as_bytes());
-    let attest_signer_id = attest.map(|k| {
-        claim.content_hash = content_digest;
-        claim.signature = Some(
-            k.signer
-                .sign_entity(epigraph_crypto::SignedEntity::Claim, &content_digest),
-        );
-        k.signer_id
-    });
+    let attest_signer_id = crate::edge_signer::attest_claim(state.edge_signing_key(), &mut claim);
 
     // Use a transaction for the claim and its labels and properties, STAMPED
     // with the authenticated viewer: migration 122's claims trigger binds the
