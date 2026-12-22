@@ -5,6 +5,9 @@
 //!
 //! Each night ([`build::run_night`]):
 //!
+//! 0. settles the themes a privatization seal left with no centroid
+//!    (`ClaimThemeRepository::settle_seal_emptied_themes`): re-seeds one that
+//!    has an embedded member again, retires the rest;
 //! 1. assigns unthemed embedded claims to their nearest theme (the existing
 //!    `ClaimThemeRepository::assign_unthemed_batch`) and REPORTS the themes
 //!    over W1's member cap; with the off-box hook configured ([`offbox`])

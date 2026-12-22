@@ -1076,6 +1076,25 @@ fn offbox_failed(report: &Value) -> bool {
     report["offbox"]["status"] == "failed"
 }
 
+/// The themes a seal left with no centroid, re-seeded or retired
+/// ([`ClaimThemeRepository::settle_seal_emptied_themes`]), or without `apply`
+/// only listed. A failure is reported and wrote nothing; the maps do not
+/// depend on it.
+async fn settle_emptied(conn: &mut PgConnection, apply: bool) -> Value {
+    let settled = if apply {
+        ClaimThemeRepository::settle_seal_emptied_themes(conn).await
+    } else {
+        ClaimThemeRepository::seal_emptied_themes(conn).await
+    };
+    match settled {
+        Ok(t) if apply => json!({"status": "applied", "reseeded": t.reseed, "retired": t.retire,
+                                 "unrecorded": t.unrecorded}),
+        Ok(t) => json!({"status": "dry_run", "would_reseed": t.reseed, "would_retire": t.retire,
+                        "unrecorded": t.unrecorded}),
+        Err(e) => json!({"status": "failed", "error": format!("{e:#}")}),
+    }
+}
+
 /// The whole night: the theme assignment (and, with the off-box hook, W1's
 /// split of the themes over the cap), then every map. Returns the summary
 /// and whether every map succeeded and every configured off-box call worked
@@ -1097,6 +1116,12 @@ pub async fn run_night(
         opts.assign_batch >= 1,
         "the assignment batch must be at least 1"
     );
+    let mut ok = true;
+    // 0. The themes a seal left with no centroid (backlog 288801f8), before
+    //    the assignment, so a re-seeded one takes claims tonight, and before
+    //    the maps are read, so no map is built over a retired one.
+    let emptied = settle_emptied(conn, opts.apply).await;
+    ok &= emptied["status"] != "failed";
     // 1. Themes: assign new claims to the nearest existing theme, each batch
     //    committed before any build snapshot is taken.
     let unthemed = AtlasMeaningRepository::unthemed_embedded_count(conn, viewer).await?;
@@ -1119,8 +1144,8 @@ pub async fn run_night(
             .map(|(t, n)| json!({"theme_id": t, "members": n}))
             .collect::<Vec<_>>()
     };
-    let mut ok = true;
     let mut themes = json!({
+        "seal_emptied": emptied,
         "unthemed_embedded": unthemed,
         "assigned": assigned,
         "over_cap": listed(&over_cap),

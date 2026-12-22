@@ -226,6 +226,20 @@ is over the cap): `status` `applied` or `nothing to split` (the script's own
 status; its `report`, with `skipped_changed`, and `still_over_cap` after it),
 `failed` (with `error`) or `dry_run` (`would_split`).
 
+`themes.seal_emptied` (every night) (backlog 288801f8): the themes with no centroid, which
+take no claims. A privatization seal leaves one when it seals a theme's last
+embedded member. `--apply` re-seeds those that hold an embedded member again
+(`reseeded`) and RETIRES the rest (`retired`): the theme row is deleted,
+with its layout, map-level and neighbourhood rows, and its members, none of
+which has an embedding, become unthemed until they are embedded. Only a
+theme named by a seal's own record is touched; any other theme with no
+centroid is listed under `unrecorded` and left alone. A dry run lists
+`would_reseed` and `would_retire`. `status` `failed` (with `error`) wrote
+nothing, and the exit status is 1. A retired theme does not come back with
+an unseal; the unsealed claim is themed by the next assignment. If a retired
+theme was a part of a theme-cap split, `theme_cap_split.py reverse` refuses
+that split's manifest (a part is missing).
+
 A theme whose update FAILS does not fail the night. A leaf over the edge
 limit no longer fails one (above: several claims are split, one claim is
 capped), and neither does a stored relationship name the contract refuses
@@ -243,7 +257,8 @@ operator build does not clear (it would store the same leaf again), so file
 it (it names the level) and do not rebuild.
 
 Exit codes: 0 when every map was written, unchanged, skipped or a dry run;
-1 when a map failed, a configured off-box call failed, or the night refused
+1 when a map failed, a configured off-box call failed, the emptied themes could not be settled
+(`themes.seal_emptied`), or the night refused
 to start (the timer's alert fires);
 2 for an argument error; 75 when another copy (the timer's, or an
 operator's) holds the nightly lock: NOTHING ran, it prints `{"locked": true}`

@@ -8,7 +8,8 @@
 //!                [--theme-cap-split scripts/theme_cap_split.py [--python PY]]]
 //! ```
 //!
-//! One night: assign unthemed embedded claims to their nearest theme, report
+//! One night: re-seed or retire the themes a privatization seal emptied,
+//! assign unthemed embedded claims to their nearest theme, report
 //! the themes over W1's member cap, then for every map with a finished run
 //! (or each `--map`): update both hierarchies incrementally, build real
 //! leaves, lay out the changed levels, name the changed groups, and write ONE
@@ -44,6 +45,7 @@
 //! Exit 0: every map built, unchanged or skipped (a dry run included).
 //! Exit 1: a map failed, a configured off-box call failed (`themes.split`
 //! or a map's `offbox` says `failed`; the night still built what it could),
+//! the emptied themes could not be settled (`themes.seal_emptied`),
 //! or a refusal before any map ran (the timer's `OnFailure=` alert fires). Exit 2: an argument error. Exit 75: another
 //! copy holds the lock; nothing ran (retry once it has finished).
 
@@ -255,8 +257,8 @@ async fn main() -> anyhow::Result<()> {
     );
     if !ok {
         bail!(
-            "at least one map or configured off-box call failed; see \"maps\" and \
-             \"themes.split\" in the summary"
+            "at least one map, configured off-box call or theme step failed; see \"maps\" and \
+             \"themes\" in the summary"
         );
     }
     Ok(())

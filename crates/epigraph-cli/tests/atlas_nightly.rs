@@ -2623,6 +2623,89 @@ async fn a_dry_run_never_calls_the_offbox_command(pool: PgPool) {
     }
 }
 
+/// Backlog 288801f8: a theme a seal emptied (no centroid, no embedded member,
+/// named by the seal's record) is retired by the night, before the maps are
+/// read: team A's map, which drew it, is written without it, and its waiting
+/// members are unthemed. A dry run only lists it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_theme_a_seal_emptied_is_retired_and_leaves_the_map(pool: PgPool) {
+    use epigraph_db::repos::privatization::{
+        SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
+    };
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    build_all(&pool, &viewer, &c).await;
+    let a_map = AtlasMap::Team(c.a_team);
+    let t2_root = ("meaning".to_string(), root_id(a_map, M, c.t2));
+    assert!(
+        levels(&pool, latest(&pool, a_map).await)
+            .await
+            .contains_key(&t2_root),
+        "CALIBRATION: the map draws the theme before the seal"
+    );
+    // What a seal of t2's embedded members leaves (the seal itself is tested
+    // in epigraph-db's seal_side_channels).
+    for sql in [
+        "UPDATE claims SET embedding = NULL WHERE theme_id = $1",
+        "UPDATE claim_themes SET centroid = NULL, claim_count = 0 WHERE id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(c.t2)
+            .execute(&pool)
+            .await
+            .expect("empty the theme");
+    }
+    let mut details = serde_json::Map::new();
+    details.insert(
+        SEAL_TOUCHED_THEME_IDS_KEY.to_string(),
+        serde_json::json!([c.t2]),
+    );
+    sqlx::query("INSERT INTO security_events (event_type, success, details) VALUES ($1, true, $2)")
+        .bind(SEAL_THEMES_TOUCHED_EVENT)
+        .bind(Value::Object(details))
+        .execute(&pool)
+        .await
+        .expect("record the seal");
+    let exists = || async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM claim_themes WHERE id = $1)")
+            .bind(c.t2)
+            .fetch_one(&pool)
+            .await
+            .expect("look the theme up")
+    };
+
+    let dry = NightOptions {
+        apply: false,
+        ..opts()
+    };
+    let s = night(&pool, &viewer, &namer(), &dry).await;
+    let e = &s["themes"]["seal_emptied"];
+    assert_eq!(e["status"], "dry_run", "{s:#}");
+    assert_eq!(e["would_retire"], serde_json::json!([c.t2]), "{s:#}");
+    assert!(exists().await, "a dry run deletes nothing");
+
+    let s = night(&pool, &viewer, &namer(), &opts()).await;
+    let e = &s["themes"]["seal_emptied"];
+    assert_eq!(e["status"], "applied", "{s:#}");
+    assert_eq!(e["retired"], serde_json::json!([c.t2]), "{s:#}");
+    assert!(!exists().await, "the emptied theme is retired");
+    let themed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM claims WHERE id = ANY($1) AND theme_id IS NOT NULL",
+    )
+    .bind(&c.t2c)
+    .fetch_one(&pool)
+    .await
+    .expect("count the themed members");
+    assert_eq!(themed, 0, "its waiting members are unthemed");
+    assert_eq!(map_report(&s, a_map)["status"], "written", "{s:#}");
+    let after = levels(&pool, latest(&pool, a_map).await).await;
+    assert!(!after.contains_key(&t2_root));
+    assert!(
+        after.contains_key(&("meaning".to_string(), root_id(a_map, M, c.t1))),
+        "the map's other theme is still drawn"
+    );
+}
+
 /// With `--theme-cap-split`, the themes over the cap are split through W1's
 /// `theme_cap_split.py offbox` (export, the command, apply) before the maps
 /// are built: called with exactly those themes, the cap, the command and a
