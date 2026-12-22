@@ -11,10 +11,10 @@
 //! # `plan_index` is a mutable edge property
 //!
 //! The ingest executor records `{"level", "plan_index"}` on each `executes`
-//! edge. Any writer of the plan's group can rewrite those properties with
-//! `patch_edge`, or retract the edge, and nothing in the edge mutation paths
-//! looks at `relationship` (measured; see the read-contract tests). So this
-//! module never REPAIRS an order:
+//! edge. A live admin of a group-private plan's group can rewrite those
+//! properties with `patch_edge`, or retract the edge (anyone else is refused
+//! `WEX02`; see the read-contract tests). So this module never REPAIRS an
+//! order:
 //!
 //! * an index or level that is not a JSON integer `>= 0` fitting `u32` makes
 //!   the edge UNINDEXED: counted, not an item, never given a synthetic index;

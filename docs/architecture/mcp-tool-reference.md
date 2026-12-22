@@ -2210,6 +2210,24 @@ refused with nothing written.
 
 ## patch_edge
 
+**Who may patch.** The edge's owner: the calling agent must write the group
+that owns it (`not_owner` when the caller reads the edge but does not write
+its group; "not found" when it cannot read it). The older text below says the
+patch also asks for ownership of the edge's source claim, or `claims:admin`;
+no such check runs, and the served description no longer says it.
+
+An `executes` edge from a workflow is the plan's, not the edge owner's, because
+rewriting or withdrawing it changes the plan's membership. The same rule covers
+`delete_edge` and `PATCH` / `DELETE /api/v1/edges/:id`:
+
+* a public edge of a public workflow is refused to everyone (`WEX01`): the
+  step is taken out with `delete_step`;
+* any other (a group-private workflow, or a public one whose step was
+  restricted into a group) needs a live admin of the workflow row's owner
+  group (`WEX02`), whichever group owns the edge. No token scope replaces it;
+* a workflow the caller cannot read answers "not found", as an edge it cannot
+  see does.
+
 **Before the 2026-12-14 trim.** The 2026-12-14 trim (backlog a4fd4332)
 shortened the served description; its usage detail is back in the
 description (backlog 979ff4dd), which leaves out only how a mislabelled edge

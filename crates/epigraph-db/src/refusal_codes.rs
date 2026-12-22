@@ -173,6 +173,16 @@ pub const AGENT_SCOPE_GUARD_REFUSED: &str = "AGS02";
 /// coded `INVALID_REQUEST` (`data.code` = `WEX01`). Nothing is written.
 pub const PUBLIC_PLAN_EXECUTES_REFUSED: &str = "WEX01";
 
+/// `WEX02: ` (no SQLSTATE; raised by the repo layer, not by a migration):
+/// `patch_edge` / `delete_edge` (HTTP and MCP) on an `executes` edge of a
+/// workflow that `WEX01` does not refuse outright (a group-private plan, or a
+/// public plan whose step was restricted into a group), by a caller that is
+/// not a live ADMIN of the WORKFLOW row's owner group (ruling a0d4b610): the
+/// edge's own group decides nothing. Built where `WEX01` is, as
+/// `DbError::Refused` of kind authority: HTTP 403, MCP a coded
+/// `INVALID_REQUEST` (`data.code` = `WEX02`). Nothing is written.
+pub const PLAN_EXECUTES_NEEDS_ADMIN: &str = "WEX02";
+
 /// `WSE01: ` (no SQLSTATE; raised by the repo layer, not by a migration): the
 /// generic `POST /api/v1/edges` asked to write an edge whose SOURCE is a
 /// workflow (operator ruling 2026-12-07, option a). Since migration 413 such

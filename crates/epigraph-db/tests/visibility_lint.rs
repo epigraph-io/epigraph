@@ -3614,7 +3614,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "retract_by_id",
         "WRITE. `UPDATE edges SET valid_to = now()` on one edge by primary key, on the caller's \
          stamped connection (the MCP `delete_edge` tool, the HTTP DELETE route), after \
-         `refuse_public_plan_executes`. Authority is edges_tenancy on that connection: its USING \
+         `refuse_plan_executes`. Authority is edges_tenancy on that connection: its USING \
          decides whether the row is reachable at all (an unreachable edge is `false`, i.e. not \
          found), and its WITH CHECK decides whether it may be kept.",
     ),
@@ -3622,16 +3622,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "edge.rs",
         "update_valid_to_and_properties",
         "WRITE. One `UPDATE edges` by primary key, on the caller's stamped connection (`patch_edge`, \
-         the HTTP PATCH route), after `refuse_public_plan_executes`. edges_tenancy on that \
+         the HTTP PATCH route), after `refuse_plan_executes`. edges_tenancy on that \
          connection authorises the row; an unreachable edge is `DbError::NotFound`.",
     ),
     (
         "edge.rs",
-        "refuse_public_plan_executes",
-        "WRITE GUARD (backlog 526f35fd). Reads one `edges` row by primary key, joined to its source \
-         `workflows` row, on the caller's own stamped connection, before the generic patch or \
-         retraction: refuses (WEX01) a public `executes` edge of a public plan. The read is bounded \
-         by the caller's own row security and answers a refusal, not data.",
+        "refuse_plan_executes",
+        "WRITE GUARD (backlog 526f35fd, 8aa55f85). Reads one `edges` row by primary key, joined to \
+         its source `workflows` row where the session stamp reads that row, on the caller's own \
+         stamped connection, before the generic patch or retraction: refuses (WEX01) a public \
+         `executes` edge of a public plan, and (WEX02) any other `executes` edge of a workflow to a \
+         caller that is no live admin of the workflow's owner group. An unreadable plan row \
+         answers not found. The read answers a refusal, not data.",
     ),
     (
         "edge.rs",
