@@ -16,14 +16,16 @@ import os
 import pathlib
 import subprocess
 import sys
+import urllib.parse
 import uuid
 
+import psycopg2
 import pytest
 
 from scripts import label_themes_llm as L
 from scripts import theme_cap_core as core
 from scripts import theme_cap_split as S
-from tests.theme.conftest import make_embedding, script_dsn
+from tests.theme.conftest import TEST_DSN, make_embedding, script_dsn
 from tests import db_roles
 from tests.theme.test_theme_cap_core import _blobs
 
@@ -706,6 +708,58 @@ def test_the_maintenance_login_passes_the_guard_by_epigraph_bypass(script_db):
     if db_roles.REQUIRE_DB:
         assert not privileged, "CI must run the scripts as the maintenance login"
     S.require_maintenance_session(script_db)
+
+
+@pytest.fixture
+def bypassrls_login(db):
+    """A DSN for a throwaway BYPASSRLS login that may SET ROLE epigraph_app.
+    Roles are cluster-wide, so only on CI's disposable cluster; the password is
+    random, the login expires within the hour and is dropped with the test."""
+    if not db_roles.REQUIRE_DB:
+        pytest.skip("creates a cluster-wide login; only with EPIGRAPH_PYTEST_REQUIRE_DB=1")
+    name, password = f"epigraph_test_bypassrls_{uuid.uuid4().hex[:12]}", uuid.uuid4().hex
+    with db.cursor() as cur:
+        cur.execute("SELECT (now() + interval '1 hour')::text")
+        until = cur.fetchone()[0]
+        cur.execute(f"CREATE ROLE {name} LOGIN BYPASSRLS PASSWORD %s VALID UNTIL %s",
+                    (password, until))
+        cur.execute(f"GRANT epigraph_app TO {name}")
+    db.commit()
+    parts = urllib.parse.urlsplit(TEST_DSN)
+    host = parts.netloc.rpartition("@")[2]
+    yield urllib.parse.urlunsplit(parts._replace(netloc=f"{name}:{password}@{host}"))
+    db.rollback()
+    with db.cursor() as cur:
+        cur.execute(f"DROP ROLE {name}")
+    db.commit()
+
+
+def _session(dsn, **kwargs):
+    return contextlib.closing(psycopg2.connect(dsn, **kwargs))
+
+
+def test_a_bypassrls_login_with_an_ordinary_role_set_is_refused(bypassrls_login):
+    """PostgreSQL applies BYPASSRLS to the current role, so this session's
+    DELETEs are narrowed although its login has the attribute."""
+    with _session(bypassrls_login) as conn:
+        S.require_maintenance_session(conn)  # with no role set it sees everything
+    with _session(bypassrls_login, options="-c role=epigraph_app") as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_user, row_security_active('public.claims')")
+            assert cur.fetchone() == ("epigraph_app", True), "the premise"
+        conn.rollback()
+        with pytest.raises(SystemExit, match="does not bypass row-level security"):
+            S.require_maintenance_session(conn)
+
+
+def test_a_superuser_with_a_role_set_still_passes_by_epigraph_bypass(db):
+    with db.cursor() as cur:
+        cur.execute("SELECT rolsuper FROM pg_roles WHERE rolname = session_user")
+        if not cur.fetchone()[0]:
+            pytest.skip("the fixture login is not a superuser")
+    db.rollback()
+    with _session(TEST_DSN, options="-c role=epigraph_app") as conn:
+        S.require_maintenance_session(conn)
 
 
 # ── DB-free: the off-box compute step, names, the role guard ──

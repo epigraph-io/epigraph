@@ -111,7 +111,11 @@ import sys
 
 import psycopg2
 
-from maintenance_dsn import maintenance_dsn, require_maintenance_session
+from maintenance_dsn import (
+    maintenance_dsn,
+    require_maintenance_session,
+    warn_unless_maintenance_session,
+)
 
 
 # Migration guard: both the FK column (046) and the slot columns (267).
@@ -453,6 +457,8 @@ def main() -> int:
     conn.autocommit = False
     if args.execute:
         require_maintenance_session(conn)
+    else:
+        warn_unless_maintenance_session(conn)
     try:
         missing = missing_columns(conn)
         if missing:

@@ -50,7 +50,11 @@ import sys
 
 import psycopg2
 
-from maintenance_dsn import maintenance_dsn, require_maintenance_session
+from maintenance_dsn import (
+    maintenance_dsn,
+    require_maintenance_session,
+    warn_unless_maintenance_session,
+)
 
 
 
@@ -208,6 +212,8 @@ def main() -> int:
     conn.autocommit = False
     if args.execute:
         require_maintenance_session(conn)
+    else:
+        warn_unless_maintenance_session(conn)
 
     # Migration guard — fail fast with a clear message if Phase 1a hasn't
     # landed against this DB yet. Otherwise the COUNT queries below would

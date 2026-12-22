@@ -1264,16 +1264,21 @@ not numpy do not acquire a numpy dependency.
 `scripts/theme_lib.py::maintenance_dsn` re-exports it for the theme scripts.
 
 **A script that writes refuses a login that sees a subset** (backlog
-62bdae04). On its connection, before any other statement, it calls
+62bdae04). On its connection, before it reads or writes any data, it calls
 `maintenance_dsn.require_maintenance_session`, which asks the database's own
 `epigraph_bypass()`. A login that is not a member of `epigraph_maintenance`
-(nor a superuser or BYPASSRLS role) is refused with `does not bypass row-level
-security on claims`, a `NotMaintenanceSession` error and a non-zero exit;
-earlier releases updated the visible subset and exited 0. So every scheduled
-job that runs one of these scripts to write needs the maintenance login.
-Not checked, so they can still see a subset without saying so: a dry run (a
-read-only login still works for it), a read-only script, a script that writes
-only through the API (`classify_paper_document_type.py`,
+(and whose current role is neither a superuser nor BYPASSRLS; a role set on
+the connection is what counts there) is refused with `does not bypass
+row-level security on claims`, a `NotMaintenanceSession` error and a non-zero
+exit; in earlier releases a DELETE hit only the visible rows and the script
+exited 0, while an UPDATE did the same or failed part-way on a row-security
+error. So every scheduled job that runs one of these scripts to write needs
+the maintenance login.
+
+A dry run of one of them is not refused, so a read-only login still works for
+it; it prints a WARNING that its counts cover only what that login reads. Not
+checked, so they can still see a subset without saying so: a read-only script,
+a script that writes only through the API (`classify_paper_document_type.py`,
 `fuzzy_dedup_claims.py`, `update_theme_workflow_steps.py`),
 `audit_claims_content_hash_agent.py --apply-constraint` (DDL, which needs the
 owner of `claims`), and `run_assessment_worker.py`, whose only write is to

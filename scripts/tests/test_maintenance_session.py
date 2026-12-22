@@ -8,14 +8,16 @@ before any other statement. Three layers:
 * the probe's verdict table, on a scripted cursor;
 * each writing script, run in its writing mode on a connection whose probe
   answers "not bypassing": it exits non-zero with the refusal and issues NO
-  statement but the probe's. A dry run issues its ordinary reads instead (the
-  probe is not asked, so a read-only login still works);
+  statement but the probe's. A dry run warns that it sees a subset and goes
+  on to its ordinary reads (so a read-only login still works);
 * a ratchet: a script holding a SQL write either calls the probe or is listed
-  below with the reason it does not.
+  below with the reason it does not. It cannot see a write done by a database
+  function the SQL merely SELECTs, nor whether the probe's call is reached and
+  comes first: that is what the runs are for, so it also requires a run.
 
 The probe against a real database, on the application role and on the
 maintenance login, is tests/theme/test_theme_cap_split.py
-(`test_a_session_under_row_security_is_refused` and the one after it).
+(`test_a_session_under_row_security_is_refused` and the ones after it).
 """
 from __future__ import annotations
 
@@ -63,6 +65,8 @@ class _Conn:
             self.answer = (self.bypass,)
         else:
             assert "relrowsecurity" in sql, sql
+            # BYPASSRLS and superuser apply to the current role, not the login.
+            assert "rolname = current_user" in sql, sql
             self.answer = self.first
 
     def fetchone(self):
@@ -89,6 +93,27 @@ def test_the_verdict_is_the_databases(rls, privileged, has_fn, bypass, refused):
         md.require_maintenance_session(conn)
     assert conn.asked_bypass is (bypass is not None)
     assert conn.rolled_back, "the probe must not leave its transaction open"
+
+
+def test_a_run_that_writes_nothing_is_warned(capsys):
+    md.warn_unless_maintenance_session(_Conn(True, False, True, False))
+    err = capsys.readouterr().err
+    assert err.startswith("WARNING") and REFUSAL in err, err
+    md.warn_unless_maintenance_session(_Conn(True, False, True, True))
+    assert capsys.readouterr().err == "", "a session that sees everything is not warned"
+
+
+def test_a_probe_that_fails_does_not_stop_a_run_that_writes_nothing(capsys):
+    class Broken(_Conn):
+        def execute(self, sql, params=None):
+            raise RuntimeError("permission denied for function epigraph_bypass")
+
+    conn = Broken(True, False, True)
+    md.warn_unless_maintenance_session(conn)
+    assert "could not tell" in capsys.readouterr().err
+    assert conn.rolled_back, "a failed probe must not leave an aborted transaction"
+    with pytest.raises(RuntimeError, match="permission denied"):
+        md.require_maintenance_session(conn)  # a writing run still stops
 
 
 # --- the scripts, on a session the probe refuses -----------------------------
@@ -168,6 +193,8 @@ _WRITERS = [
     ("seed_themes_from_textbooks.py", [], ["--dry-run"]),
     ("split_theme.py", ["--theme-id", _UUID], ["--theme-id", _UUID, "--dry-run"]),
     ("theme_pipeline.py", ["grow"], ["discover"]),
+    ("theme_pipeline.py", ["grow", "--from-run-id", _UUID],
+     ["grow", "--dry-run", "--from-run-id", _UUID]),
     ("theme_pipeline.py", ["project", "--dry-run"], None),  # project ignores --dry-run
 ]
 
@@ -184,17 +211,101 @@ def test_a_writing_run_refuses_before_any_other_statement(script, argv, tmp_path
 
 @pytest.mark.parametrize("script,argv", [(w[0], w[2]) for w in _WRITERS if w[2] is not None],
                          ids=[w[0] for w in _WRITERS if w[2] is not None])
-def test_a_run_that_writes_nothing_is_not_refused(script, argv, tmp_path):
+def test_a_run_that_writes_nothing_warns_and_goes_on(script, argv, tmp_path):
     proc = _run(script, argv, tmp_path)
-    assert REFUSAL not in proc.stderr, proc.stderr[-2000:]
+    assert proc.stderr.count(REFUSAL) == 1, proc.stderr[-2000:]
+    assert f"WARNING: this session {REFUSAL}" in proc.stderr, proc.stderr[-2000:]
     assert proc.returncode == _OTHER_SQL, (  # it went on to its reads
         f"{script} exited {proc.returncode}:\n{proc.stderr[-2000:]}")
 
 
 # --- the ratchet -------------------------------------------------------------
 
+# A table: a name, quoted or not, or a slot a format fills in ({}, {name}, %s).
+_TABLE = r"(?:ONLY\s+)?[\w.{}%\"]+"
+_WRITE = (
+    r"(?:INSERT\s+INTO|DELETE\s+FROM|MERGE\s+INTO|TRUNCATE(?:\s+TABLE)?)\s+" + _TABLE
+    + r"|COPY\s+" + _TABLE + r"\s*(?:\([^)]*\)\s*)?FROM\b"
+    + r"|UPDATE\s+" + _TABLE + r"\s*(?:\*\s*)?(?:(?:AS\s+)?\w+\s+)?SET\b"
+    # The table is concatenated on and SET comes in a later piece.
+    + r"|UPDATE\s+(?:ONLY\s+)?\{\}"
+)
+# In capitals, anywhere in a string. In any case, only where a statement can
+# begin: "to update the set" in a help text is not SQL.
 _SQL_WRITE = re.compile(
-    r"\bINSERT\s+INTO\s+\w|\bDELETE\s+FROM\s+\w|\bUPDATE\s+[\w.{}]+\s+(?:(?:AS\s+)?\w+\s+)?SET\b")
+    r"\b(?:" + _WRITE + r")|(?im:(?:^|[;()])\s*(?:EXPLAIN\s+ANALYZE\s+)?(?:" + _WRITE + r"))")
+# psycopg2's COPY ... FROM, which holds no SQL text.
+_WRITING_CALLS = {"copy_from"}
+
+
+def _text(node):
+    """A string expression as text, `{}` for each part only known at run time;
+    None when `node` is not a string expression."""
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.JoinedStr):
+        return "".join(_text(v) if isinstance(v, ast.Constant) else "{}" for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _text(node.left), _text(node.right)
+        if left is None and right is None:
+            return None
+        return ("{}" if left is None else left) + ("{}" if right is None else right)
+    return None
+
+
+def _writes(tree):
+    """Whether a script's source holds a SQL write."""
+    prose = {id(n.value) for n in ast.walk(tree)
+             if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and getattr(n.func, "attr", None) in _WRITING_CALLS:
+            return True
+        text = None if id(n) in prose else _text(n)
+        if text and _SQL_WRITE.search(text):
+            return True
+    return False
+
+
+@pytest.mark.parametrize("source", [
+    'cur.execute("UPDATE claims SET x = 1")',
+    'cur.execute("UPDATE claims AS c SET x = 1")',
+    'cur.execute("update claims set x = 1")',
+    'cur.execute("""\n    with d as (select 1)\n    delete from claims""")',
+    'cur.execute("with d as (delete from claims returning id) select 1")',
+    'cur.execute(\'UPDATE "claims" SET x = 1\')',
+    'cur.execute(\'INSERT INTO "claims" (id) VALUES (1)\')',
+    'cur.execute("UPDATE ONLY public.claims SET x = 1")',
+    'cur.execute(f"UPDATE {t} SET x = 1")',
+    'cur.execute(f"INSERT INTO {t} (id) VALUES (1)")',
+    'cur.execute(f"DELETE FROM {t}")',
+    'cur.execute(f"DELETE FROM {schema}.{t}")',
+    'cur.execute("UPDATE " + t + " SET x = 1")',
+    'cur.execute("UPDATE " + t)',
+    'cur.execute("DELETE FROM " + t)',
+    'cur.execute("DELETE FROM %s" % t)',
+    'cur.execute("INSERT INTO {}".format(t))',
+    'cur.execute(sql.SQL("INSERT INTO {} VALUES (1)").format(sql.Identifier(t)))',
+    'cur.execute("MERGE INTO claims USING s ON true WHEN MATCHED THEN DELETE")',
+    'cur.execute("TRUNCATE claims")',
+    'cur.execute("truncate table claims")',
+    'cur.copy_expert("COPY claims (id, content) FROM STDIN", f)',
+    'cur.copy_from(f, "claims")',
+])
+def test_the_ratchet_sees_each_way_to_write(source):
+    assert _writes(ast.parse(source)), source
+
+
+@pytest.mark.parametrize("source", [
+    '"""UPDATE claims SET x = 1"""',  # a docstring
+    'cur.execute("SELECT id FROM claims FOR UPDATE")',
+    'cur.execute("SELECT updated_at FROM claims")',
+    'cur.copy_expert("COPY claims (id) TO STDOUT", f)',
+    'p.add_argument("--x", help="also update the label set of each theme")',
+    'print("nothing to delete from " + t)',
+])
+def test_the_ratchet_does_not_see_a_read_as_a_write(source):
+    assert not _writes(ast.parse(source)), source
+
 
 # script -> why it holds a SQL write and does not call the probe.
 _EXEMPT = {
@@ -210,12 +321,7 @@ def _sql_writers():
         if "__pycache__" in path.parts or "tests" in path.parts:
             continue
         tree = ast.parse(path.read_text(), filename=str(path))
-        prose = {id(n.value) for n in ast.walk(tree)
-                 if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
-        writes = any(isinstance(n, ast.Constant) and isinstance(n.value, str)
-                     and id(n) not in prose and _SQL_WRITE.search(n.value)
-                     for n in ast.walk(tree))
-        if writes:
+        if _writes(tree):
             out[str(path.relative_to(SCRIPTS))] = any(
                 isinstance(n, ast.Call)
                 and getattr(n.func, "id", getattr(n.func, "attr", None)) == "require_maintenance_session"

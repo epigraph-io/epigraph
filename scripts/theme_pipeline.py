@@ -28,7 +28,7 @@ import subprocess
 import sys
 
 import theme_lib
-from maintenance_dsn import require_maintenance_session
+from maintenance_dsn import require_maintenance_session, warn_unless_maintenance_session
 import cluster_claims
 import refine_clusters
 import project_to_themes
@@ -284,9 +284,11 @@ def main():
     args.database_url = args.database_url or theme_lib.maintenance_dsn()
     conn = theme_lib.connect(args.database_url)
     # `project` writes whatever --dry-run says; `discover` never does; `label`
-    # checks its own connection, in its subprocess.
+    # checks its own connection, in its subprocess. The others warn.
     if args.command == "project" or (args.command == "grow" and not args.dry_run):
         require_maintenance_session(conn)
+    elif args.command != "label":
+        warn_unless_maintenance_session(conn)
     theme_lib.set_statement_timeout(conn, ms=900000)
 
     try:

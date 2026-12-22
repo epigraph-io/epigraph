@@ -98,6 +98,7 @@ from maintenance_dsn import (
     NotMaintenanceSession,
     maintenance_dsn,
     require_maintenance_session,
+    warn_unless_maintenance_session,
 )
 
 psycopg2.extras.register_uuid()
@@ -677,6 +678,8 @@ def main():
             print(f"ERROR: {e}", file=sys.stderr)
             conn.close()
             return EXIT_NOT_MAINTENANCE
+    else:
+        warn_unless_maintenance_session(conn)
     os.makedirs(RESULT_DIR, exist_ok=True)
 
     if args.neighborhoods:

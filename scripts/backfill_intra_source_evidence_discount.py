@@ -107,7 +107,11 @@ except ModuleNotFoundError:  # pragma: no cover - fallback for older interpreter
 import psycopg2
 
 from calibration_source import resolve_calibration
-from maintenance_dsn import maintenance_dsn, require_maintenance_session
+from maintenance_dsn import (
+    maintenance_dsn,
+    require_maintenance_session,
+    warn_unless_maintenance_session,
+)
 
 
 DEFAULT_CALIBRATION = Path(__file__).resolve().parent.parent / "calibration.toml"
@@ -450,6 +454,8 @@ def main() -> int:
     conn.autocommit = False
     if args.execute:
         require_maintenance_session(conn)
+    else:
+        warn_unless_maintenance_session(conn)
 
     n_rows, _n_claims = preview_distribution(conn, scope_tiers, intra_factor)
 
