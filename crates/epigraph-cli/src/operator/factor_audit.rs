@@ -164,6 +164,12 @@
 //! reversal at once, before writers resume. `bp_messages` are not restored (BP
 //! re-derives them). One `security_events` row
 //! (`operator.factors_audit_reversed`); a dry run writes and rolls back.
+//!
+//! Under `--apply` it takes the locks an apply takes (`edges`, the claims,
+//! the factors), and it has the same two timeouts. Removing a minted factor
+//! can uncouple an edge, one written since the run included: the reversal
+//! goes ahead and names each (`UNCOUPLED-NEW`), saying which had no factor
+//! before the run either.
 
 use super::factor_rekey::{self, ReaderChange, Rekey};
 use anyhow::{anyhow, bail, Context};
@@ -473,6 +479,30 @@ async fn take_lock(conn: &mut PgConnection) -> anyhow::Result<()> {
     if !locked {
         bail!("another factor-audit run holds the lock; nothing was written");
     }
+    Ok(())
+}
+
+/// Bound each wait for a lock and each statement of the transaction. `SET
+/// LOCAL`, not `set_config()`: a SELECT would take the snapshot.
+async fn set_timeouts(conn: &mut PgConnection, lock: &str, statement: &str) -> anyhow::Result<()> {
+    for (name, value) in [("lock_timeout", lock), ("statement_timeout", statement)] {
+        sqlx::query(&format!(
+            "SET LOCAL {name} = '{}'",
+            value.replace('\'', "''")
+        ))
+        .execute(&mut *conn)
+        .await
+        .with_context(|| format!("setting {name} to {value:?}"))?;
+    }
+    Ok(())
+}
+
+/// Wait for every open edge write, then keep new ones out until the commit.
+async fn lock_edges(conn: &mut PgConnection) -> anyhow::Result<()> {
+    sqlx::query("LOCK TABLE public.edges IN SHARE MODE")
+        .execute(&mut *conn)
+        .await
+        .context("locking edges against concurrent writes; nothing was written")?;
     Ok(())
 }
 
@@ -1086,29 +1116,13 @@ pub async fn run(
     })
     .execute(&mut *tx)
     .await?;
-    // `SET LOCAL`, not `set_config()`: a SELECT would take the transaction's
-    // snapshot here.
-    for (name, value) in [
-        ("lock_timeout", &opts.lock_timeout),
-        ("statement_timeout", &opts.statement_timeout),
-    ] {
-        sqlx::query(&format!(
-            "SET LOCAL {name} = '{}'",
-            value.replace('\'', "''")
-        ))
-        .execute(&mut *tx)
-        .await
-        .with_context(|| format!("setting {name} to {value:?}"))?;
-    }
+    set_timeouts(&mut tx, &opts.lock_timeout, &opts.statement_timeout).await?;
     if opts.apply && opts.classes.iter().any(|c| !c.rekeys()) {
         // Before the first SELECT, which takes the snapshot: an edge written
         // by a transaction still open would be in no count, its trigger
         // having minted nothing while the row to delete holds its slot. This
         // waits for such writers, then keeps new ones out until the commit.
-        sqlx::query("LOCK TABLE public.edges IN SHARE MODE")
-            .execute(&mut *tx)
-            .await
-            .context("locking edges against concurrent writes; nothing was written")?;
+        lock_edges(&mut tx).await?;
     }
     require_bypass(&mut tx).await?;
     if let Some(r) = &reviewed {
@@ -1488,6 +1502,9 @@ pub struct ReverseOptions {
     pub apply: bool,
     pub operator: Uuid,
     pub reason: String,
+    /// `lock_timeout` and `statement_timeout` of the reversal's transaction.
+    pub lock_timeout: String,
+    pub statement_timeout: String,
 }
 
 /// What a reversal restored (or, on a dry run, would).
@@ -1542,13 +1559,29 @@ pub async fn reverse(
         new_rows.push(str_of(l, "row")?.to_string());
     }
     let mut report = ReverseReport::default();
+    // Uncoupled before the run: the reversal leaves them so again.
+    let known: BTreeSet<Uuid> = m
+        .header
+        .get("uncoupled_edge_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str()?.parse().ok())
+        .collect();
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    set_timeouts(&mut tx, &opts.lock_timeout, &opts.statement_timeout).await?;
+    if opts.apply {
+        // As in an apply: removing a minted factor frees its slot.
+        lock_edges(&mut tx).await?;
+    }
     require_bypass(&mut tx).await?;
     take_lock(&mut tx).await?;
+    lock_claims(&mut tx, &new_ids).await?;
     sqlx::query("SELECT id FROM factors WHERE id = ANY($1) ORDER BY id FOR UPDATE")
         .bind(&new_ids)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .context("locking the factors the run minted; nothing was written")?;
     let exact = exact_rows(&mut tx, &new_ids, &new_rows).await?;
     if exact != new_ids.len() as i64 {
         bail!(
@@ -1558,6 +1591,7 @@ pub async fn reverse(
             new_ids.len()
         );
     }
+    let uncoupled = factor_rekey::uncoupled_edges(&mut tx).await?;
     report.removed_minted = sqlx::query(
         "-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
          DELETE FROM factors WHERE id = ANY($1)",
@@ -1603,6 +1637,8 @@ pub async fn reverse(
             "DRY-RUN (rolled back)"
         }
     )?;
+    let uncoupled_after = factor_rekey::uncoupled_edges(&mut tx).await?;
+    print_uncoupled_change(out, &uncoupled, &uncoupled_after, &known)?;
     if !opts.apply {
         tx.rollback().await?;
         return Ok(report);
@@ -1623,6 +1659,8 @@ pub async fn reverse(
             "manifest_sha256": super::restrict::sha256_file(&opts.manifest).unwrap_or_default(),
             "restored": report.restored,
             "removed_minted": report.removed_minted,
+            "uncoupled_edges_before": uncoupled.len(),
+            "uncoupled_edges_after": uncoupled_after.len(),
         }),
     )
     .await?;

@@ -133,6 +133,11 @@ fn audit_with(
 }
 
 fn reverse(dsn: &str, operator: Uuid, manifest: &Path, apply: bool) -> Run {
+    reverse_with(dsn, operator, manifest, apply, &[])
+}
+
+/// [`reverse`] with more options.
+fn reverse_with(dsn: &str, operator: Uuid, manifest: &Path, apply: bool, extra: &[&str]) -> Run {
     let op = operator.to_string();
     let mut args = vec![
         "factor-audit-reverse",
@@ -146,6 +151,7 @@ fn reverse(dsn: &str, operator: Uuid, manifest: &Path, apply: bool) -> Run {
     if apply {
         args.push("--apply");
     }
+    args.extend(extra);
     run_op(dsn, &args)
 }
 
@@ -1544,4 +1550,91 @@ async fn factor_audit_waits_for_a_claim_being_made_current(pool: PgPool) {
     assert_eq!(factors(&pool).await, before, "nothing is written");
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;
+}
+
+/// Re-check of #1422, finding D: a reversal waits for an open edge writer and
+/// for a locked factor only as long as its bounds, writing nothing past them,
+/// and names the edges it leaves with no factor: the regenerated one, which
+/// had none before the run either, and one written since on its slot.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_reverse_is_bounded_and_names_the_edges_it_uncouples(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let original = factors(&pool).await;
+    let dir = scratch_dir();
+    let (dry, out) = (dir.join("dry.jsonl"), dir.join("apply.jsonl"));
+    assert_eq!(audit(&fx.dsn, fx.operator, "C1", &dry, None).code, 0);
+    let r = audit(&fx.dsn, fx.operator, "C1", &out, Some(&dry));
+    assert_eq!(r.code, 0, "{}", r.show());
+    let regenerated = fx.regen[0].0;
+    let minted = factor_of(&pool, regenerated).await.0;
+    let applied = factors(&pool).await;
+    let (source, target): (Uuid, Uuid) =
+        sqlx::query_as("SELECT source_id, target_id FROM edges WHERE id = $1")
+            .bind(regenerated)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let bound = ["--lock-timeout", "300ms"];
+    let mut writer = pool.begin().await.unwrap();
+    let late: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'contradicts') RETURNING id",
+    )
+    .bind(target)
+    .bind(source)
+    .fetch_one(&mut *writer)
+    .await
+    .unwrap();
+    let r = reverse_with(&fx.dsn, fx.operator, &out, true, &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking edges"),
+        "{}",
+        r.show()
+    );
+    writer.commit().await.unwrap();
+
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM factors WHERE id = $1 FOR UPDATE")
+        .bind(minted)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let r = reverse_with(&fx.dsn, fx.operator, &out, true, &bound);
+    assert!(
+        r.code == 1 && r.stderr.contains("locking the factors the run minted"),
+        "{}",
+        r.show()
+    );
+    holder.rollback().await.unwrap();
+    let r = reverse_with(
+        &fx.dsn,
+        fx.operator,
+        &out,
+        true,
+        &["--statement-timeout", "1ms"],
+    );
+    assert!(
+        r.code == 1 && r.stderr.contains("statement timeout"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, applied, "nothing is written");
+
+    let r = reverse(&fx.dsn, fx.operator, &out, true);
+    assert!(
+        r.code == 0
+            && r.stdout.contains(&format!(
+                "UNCOUPLED-NEW\t{regenerated}\t(left with no factor, as before the reversed run)"
+            ))
+            && r.stdout.contains(&format!(
+                "UNCOUPLED-NEW\t{late}\t(left with no factor by these writes)"
+            ))
+            && r.stdout.matches("UNCOUPLED-NEW").count() == 2,
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, original, "restored byte-for-byte");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &fx.role).await;
 }

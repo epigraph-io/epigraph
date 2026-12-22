@@ -1326,6 +1326,12 @@ enum Command {
         /// Perform the reversal (otherwise it runs and rolls back).
         #[arg(long)]
         apply: bool,
+        /// `lock_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the transaction (a PostgreSQL interval).
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
     },
     /// Move listed workflow LINEAGES (every generation, the plan claims they
     /// execute, the rows those carry, and their plan edges) out of the source
@@ -4908,12 +4914,16 @@ async fn main_inner() -> anyhow::Result<i32> {
             operator: op,
             reason,
             apply,
+            lock_timeout,
+            statement_timeout,
         } => {
             let opts = factor_audit::ReverseOptions {
                 manifest,
                 apply,
                 operator: op,
                 reason,
+                lock_timeout,
+                statement_timeout,
             };
             factor_audit::reverse(&mut conn, &opts, &mut stdout).await?;
             Ok(0)
