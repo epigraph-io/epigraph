@@ -65,6 +65,31 @@ pub fn is_principal_less(auth: &epigraph_auth::AuthContext) -> bool {
     auth.client_id.is_nil() && auth.jti.is_nil()
 }
 
+/// Who a write is recorded as (`epigraph_db::WriteRecord`), for both front
+/// ends: `agent_id` is what its events name, `auth` the token its
+/// `provenance_log` row does (the client, and as principal the client's owner,
+/// or the client itself when it has none).
+///
+/// No credential without a token: `auth` is `None` over stdio, and the context
+/// an unauthenticated listener injects names no client.
+#[must_use]
+pub fn write_actor(
+    agent_id: Option<Uuid>,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> epigraph_db::WriteActor<'_> {
+    epigraph_db::WriteActor {
+        agent_id,
+        credential: auth
+            .filter(|a| !is_principal_less(a))
+            .map(|a| epigraph_db::WriteCredential {
+                client_id: a.client_id,
+                principal_id: a.owner_id.unwrap_or(a.client_id),
+                token_jti: a.jti,
+                scopes: &a.scopes,
+            }),
+    }
+}
+
 /// A token that carries no `agents.id` has no author, as it has no reader (the
 /// MCP server's `request_viewer` refuses it the same way).
 #[must_use]

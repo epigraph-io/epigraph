@@ -125,6 +125,7 @@ pub mod workflow_execution;
 pub mod workflow_outcome_metrics;
 pub mod workflow_portability;
 pub mod workflow_run;
+pub mod write_record;
 
 // Re-export all repositories for convenience
 pub use activity::ActivityRepository;
