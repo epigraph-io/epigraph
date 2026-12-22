@@ -285,7 +285,7 @@ edits below land will destroy the current 209 themes exactly the same way. A pau
 not a fix.
 
 The 4 AM task is `theme-maintenance` in `/var/lib/epiclaw/data/scheduler.db`
-(`scheduled_tasks`), cron `0 0 4 * * *`, model `claude-haiku-4-5`, `context_mode=isolated`.
+(`scheduled_tasks`), cron `0 0 4 * * *`, model `claude-haiku-5-5`, `context_mode=isolated`.
 Its prompt says only "find_workflow(goal: 'Run k-means theme maintenance on knowledge
 graph claims'), follow the best-matching workflow steps."
 
@@ -324,7 +324,7 @@ Both edits are needed, or the old chain stays reachable:
 2. rewrite the `theme-maintenance` prompt to name that workflow explicitly rather than
    resolving it by semantic search.
 
-Also reconsider `claude-haiku-4-5` for this task now that the chain includes judgement
+Also reconsider `claude-haiku-5-5` for this task now that the chain includes judgement
 about split candidates.
 
 ## Step 3 — confirm diverse recall lights up (DONE 2026-08-19)
