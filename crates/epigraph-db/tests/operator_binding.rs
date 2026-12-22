@@ -1077,6 +1077,31 @@ async fn pose_successor(
     .await
 }
 
+/// Restate `pred` under its own (retired) `author` on `writer`'s application
+/// session: retire it, then write its one successor. This is the row shape the
+/// supersede act wrote before ownership P3 (backlog 3d02368f). The act now
+/// credits its writer, so it no longer produces an inherited author, but the
+/// rows it wrote before exist and the database still admits the shape. The
+/// tests of the inherited-author rules therefore write it directly.
+async fn restate_inherited(
+    pool: &PgPool,
+    writer: Uuid,
+    groups: &[Uuid],
+    author: Uuid,
+    owner: Uuid,
+    pred: Uuid,
+) -> Result<Uuid, sqlx::Error> {
+    update_as(
+        pool,
+        writer,
+        groups,
+        "UPDATE claims SET is_current = false WHERE id = $1",
+        pred,
+    )
+    .await?;
+    pose_successor(pool, writer, groups, author, owner, pred).await
+}
+
 /// Delta review round 2 SEC-R2-2 / DIS-R2-5: the inherited-author admission is
 /// what the supersede act writes and nothing a writer can pose. A live agent of
 /// the retired identity's own human may not mint fresh claims under that
@@ -1320,14 +1345,10 @@ async fn a_claim_that_becomes_current_again_is_checked_as_an_insert(pool: PgPool
     const RETIRE: &str = "UPDATE claims SET is_current = false WHERE id = $1";
     const REOPEN: &str = "UPDATE claims SET is_current = true WHERE id = $1";
 
-    // The real supersede act restates l1 under the retired identity: S1.
-    let s1 = as_app_stamped(&pool, x, &ga, |mut conn| async move {
-        let r = supersede_on(&mut conn, l1).await;
-        (conn, r)
-    })
-    .await
-    .expect("X supersedes its human's retired identity's claim")
-    .0;
+    // l1 restated once under the retired identity: S1.
+    let s1 = restate_inherited(&pool, x, &ga, legacy, a_group, l1)
+        .await
+        .expect("X restates its human's retired identity's claim");
 
     // The toggle: retire S1, add a second successor S2, re-open S1. Since
     // 123 (SEC-R4-1) X itself may not add S2 (l1 was already restated once),
@@ -2658,13 +2679,9 @@ async fn a_custodian_reopen_is_checked_as_an_insert(pool: PgPool) {
 
     // X restates P once (S1), then retires S1; a PRIVILEGED session restates
     // P again (S2), as a custodial revision on the maintenance DSN would.
-    let s1 = as_app_stamped(&pool, x, &[a_group], |mut conn| async move {
-        let r = supersede_on(&mut conn, p).await;
-        (conn, r)
-    })
-    .await
-    .expect("S1")
-    .0;
+    let s1 = restate_inherited(&pool, x, &[a_group], legacy, a_group, p)
+        .await
+        .expect("S1");
     update_as(
         &pool,
         x,
@@ -3047,13 +3064,9 @@ async fn a_retired_identity_is_restated_at_most_once(pool: PgPool) {
     };
 
     // The fork, on X's application session.
-    let s1 = as_app_stamped(&pool, x, &ga, |mut conn| async move {
-        let r = supersede_on(&mut conn, p).await;
-        (conn, r)
-    })
-    .await
-    .expect("step 1: the real supersede act restates P")
-    .0;
+    let s1 = restate_inherited(&pool, x, &ga, legacy, a_group, p)
+        .await
+        .expect("step 1: P is restated once under the retired identity");
     update_as(
         &pool,
         x,
@@ -3078,13 +3091,9 @@ async fn a_retired_identity_is_restated_at_most_once(pool: PgPool) {
 
     // A privileged session keeps 122's rule: Q, restated and retired, is
     // restated again by the maintenance DSN.
-    let r1 = as_app_stamped(&pool, x, &ga, |mut conn| async move {
-        let r = supersede_on(&mut conn, q).await;
-        (conn, r)
-    })
-    .await
-    .expect("X restates Q")
-    .0;
+    let r1 = restate_inherited(&pool, x, &ga, legacy, a_group, q)
+        .await
+        .expect("X restates Q");
     sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
         .bind(r1)
         .execute(&pool)
@@ -3162,13 +3171,9 @@ async fn a_reopen_never_resurrects_a_superseded_restatement(pool: PgPool) {
     let mut chain = vec![p];
     for step in 1..=3 {
         let prev = *chain.last().expect("chain");
-        let next = as_app_stamped(&pool, x, &ga, |mut conn| async move {
-            let r = supersede_on(&mut conn, prev).await;
-            (conn, r)
-        })
-        .await
-        .unwrap_or_else(|e| panic!("step {step}: X restates the chain's head: {e}"))
-        .0;
+        let next = restate_inherited(&pool, x, &ga, legacy, a_group, prev)
+            .await
+            .unwrap_or_else(|e| panic!("step {step}: X restates the chain's head: {e}"));
         chain.push(next);
     }
     let (s1, s2, s3) = (chain[1], chain[2], chain[3]);
