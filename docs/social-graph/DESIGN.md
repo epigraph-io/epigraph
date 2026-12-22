@@ -109,7 +109,7 @@ of K1 are the exception: they are the feature's, and are in the kernel's registr
 |---|---|---|---|
 | K1 | `relation_registry` and `REGISTRY` gain the neutral columns of 5.1, and rows for the relationship types | symmetry is a second hand-kept list today; readers cannot ask a relation's inverse | mostly: symmetry, inverse and `reserved` do; the social rows and the last three flags serve this feature first |
 | K2 | a declared group on an edge is always recorded, and never widened by a re-meet or a plain UPDATE; a registered relation can require a declaration | 260's promise that a declared edge is not widened fails when an endpoint is scoped (section 1) | yes. A fix for the recorded declaration is under way as a separate change; the requirement flag is not part of it |
-| K3 | `edge_evidence`, and a read rule: an edge must not reveal evidence the viewer cannot read (6.2) | an edge can cite its evidence only in free-form `properties` today, and nothing bounds it by that evidence | as a neutral guard for any edge that cites evidence; ties would be its first user |
+| K3 | `edge_evidence`, and a read rule: an edge must not reveal evidence the viewer cannot read (6.2). With it go two kernel functions, because the rule hides these rows from the extension's own session: an owning-group admin lists and withdraws the group's hidden edges by id, and a repeated write replaces a hidden row (4.5) | an edge can cite its evidence only in free-form `properties` today, and nothing bounds it by that evidence | as a neutral guard for any edge that cites evidence; ties would be its first user |
 | K4 | `agents.subject_kind`, with 405's CHECK restated (3.2) | the provenance route already creates organisations that no reader can tell from people | partly: see below |
 | K5 | `external_identifiers` gains the kind `agent`; `find_agent` takes an external id (7.1) | `agents.orcid` and `ror_id` are not in the crosswalk, so authors are matched by name | yes: 34864fb5 needs a strong identifier |
 | K6-merge | agent merge and revert over kernel rows (7.2) | duplicate author nodes exist now | yes: 34864fb5 needs it |
@@ -223,10 +223,10 @@ second way to learn a registered human's name or that an account is a human, so:
 | `candidate_state` | 417's, unchanged |
 
 `properties.tie` holds `holds_from`, `holds_to` (dates; absent means unknown or open), `precision`
-(`day`, `month`, `year`), `role` (from the type's list), `confidence` (the writer's own, 0 to 1), and
-the allow-listed keys of 6.5. It is JSON and not new `edges` columns because every edge would carry
-the columns and only ties would use them; the edge's signature covers `properties`, so the interval
-is signed; and the social reads filter on it after the indexed endpoint lookup. The cost is that the
+(`day`, `month`, `year`), `role` (from the type's list), and `confidence` (the writer's own, 0 to
+1), and nothing else. It is JSON and not new `edges` columns because every edge would carry the
+columns and only ties would use them; the edge's signature covers `properties`, so the interval is
+signed; and the social reads filter on it after the indexed endpoint lookup. The cost is that the
 database does not type it: the extension's writer validates it, including `holds_to >= holds_from`.
 
 The evidence is in `edge_evidence (edge_id, claim_id, added_at)`, a kernel table (K3): `edge_id`
@@ -248,7 +248,8 @@ that follows a tie's endpoints covers everyone the tie mentions.
   generic routes record.
 - The database does not rely on that refusal. For a relation the registry marks so, a trigger on
   `edges` refuses an insert with no declared group (K2), and a deferred constraint trigger refuses a
-  commit that leaves the edge with no evidence row (K3), whoever the writer is.
+  commit that leaves a current edge with no evidence row (K3; a retired one may have none, 4.5),
+  whoever the writer is.
 - The writer reads the stored row back and rolls back unless it is exactly `('group', H)` with no
   co-owner. An endpoint scoped to another group would otherwise re-home or co-own the row (section
   1), and 6.2 refuses that case before the insert.
@@ -273,7 +274,8 @@ changed. Adding evidence is the one in-place change: it can only narrow who read
 Who may do what follows the rulings on claims, workflows and their edges (9d35d59c, 26a16b6a): an
 edit needs a writer of the owning group, a retirement needs its admin. Ending or correcting a tie
 writes a successor, so it is an edit. Withdrawing a tie leaves nothing in its place, so it is a
-retirement. Neither ruling names ties; the sign-off confirms the reading.
+retirement. Neither ruling names ties, so the operator confirms the reading (section 12, open
+question 2).
 
 ### 4.4 Belief
 
@@ -302,8 +304,9 @@ the tie cites. The group must still be able to clean up:
 - An admin of the owning group can list the ids of that group's own hidden ties, and nothing else
   about them, and withdraw them.
 - A repeated write that meets a hidden row retires that row and writes the new tie with the new
-  evidence, in one transaction. The answer is the one a first write gets, so it neither duplicates
-  the tie nor reveals that a hidden one existed.
+  evidence, in one transaction. The kernel function that finds the hidden row tells the writer
+  nothing about it. The answer is the one a first write gets, so it neither duplicates the tie nor
+  reveals that a hidden one existed.
 
 ## 5. The relationship types
 
@@ -459,9 +462,10 @@ two rules together; neither alone is enough.
    is refused with one answer, the same whether the item does not exist or the caller cannot see it.
    So one owner is always enough, no tie is co-owned, and a tie never starts wider than its inputs.
 2. **On read**, a restrictive SELECT policy on `edges` (K3) admits a row that has evidence only when
-   the viewer may also read both endpoint rows and every evidence claim, each asked under its own
-   table's row security. A later narrowing of an endpoint or an evidence claim therefore hides the tie
-   at once, with no copied visibility to go stale and no re-meet job.
+   the viewer may also read both endpoint rows and every evidence claim, by the same rules that
+   decide whether that viewer may read those rows directly. A later narrowing of an endpoint or an
+   evidence claim therefore hides the tie at once, with no copied visibility to go stale and no
+   re-meet job.
 
 Because the rule is on `edges` itself, the kernel's readers get it too. Five things about it are
 requirements on the implementation, not assumptions:
@@ -472,7 +476,9 @@ requirements on the implementation, not assumptions:
 - **Failing closed.** A row marked `evidence_bound` is hidden unless it has at least one link and
   the viewer may read every linked claim. The viewer must not need to see a link to be refused
   because of it, so the policy asks one kernel function that answers yes or no, and answers no for
-  an edge that does not exist.
+  an edge that does not exist. That function reads the links itself, but it decides whether a claim
+  or an agent is readable with the session viewer's own predicates, never with its owner's rights,
+  and a test holds its answer equal to a direct read by the same viewer.
 - **The links themselves.** Reading `edge_evidence` must reveal nothing about an edge the viewer
   cannot read: not the edge id, not a claim id, not a count. The application role gets no direct
   read of the table; links are read through a function that applies the edge's rule first.
@@ -749,7 +755,7 @@ placement ruling changes that.
 | find a person's nodes across groups, and erase | extension | `find_agent_records`, `erase_agent` (admin) | `POST <ext>/admin/agents/find`, `POST <ext>/admin/agents/erase` |
 | erase the kernel's rows of an agent | kernel | `erase_agent_records` (admin) | `POST /api/v1/admin/agents/erase` |
 | look up a node by email | extension | `find_agent_by_email` | `POST <ext>/agents/by-email` |
-| list and withdraw a group's hidden ties | extension | `list_hidden_ties` (group admin) | `GET <ext>/groups/:id/hidden-ties` |
+| list and withdraw a group's hidden ties, by id | extension, over the kernel functions of K3 | `list_hidden_ties`, `withdraw_hidden_tie` (group admin) | `GET <ext>/groups/:id/hidden-ties`, `DELETE <ext>/groups/:id/hidden-ties/:tie` |
 | list the relationship types, with labels, kinds and roles | extension | `list_relationship_types` | `GET <ext>/relationship-types` |
 | list relations, with the columns of 5.1 | kernel | `list_relation_types` | `GET /api/v1/relation-types` |
 | find by external id | kernel | `find_agent` (new filter) | `GET /api/v1/agents/search` (new filter) |
@@ -804,9 +810,9 @@ kernel test (it names no social type, using a test relation with the same flags)
 |---|---|---|
 | K | an agent-to-agent edge of a `declared_group_required` relation with no declared group is refused, by any writer, raw SQL included | 4.2, 6.1 |
 | K | an edge declared to G on a node scoped to G stays `('group', G)` when that node is widened; a plain UPDATE to public is refused | 6.1, K2 |
-| K | an `evidence_required` edge with no evidence row fails at commit | 4.2 |
+| K | a current `evidence_required` edge with no evidence row fails at commit; a retired one does not | 4.2, 4.5 |
 | K | narrowing an evidence claim or an endpoint hides the edge at once from a reader who loses it, through `traverse`, `get_neighborhood`, the edge list and every listed definer | 6.2, 9.3 |
-| K | reading `edge_evidence`, and the function behind the read rule, reveal nothing about an edge the viewer cannot read; the answer for its id is the one for an unknown id | 6.2 |
+| K | reading `edge_evidence`, and the function behind the read rule, reveal nothing about an edge the viewer cannot read; the answer for its id is the one for an unknown id; the function agrees with a direct read of the same claims and agents by the same viewer | 6.2 |
 | K | sealing a cited claim hides the edge from every viewer until it is unsealed; deleting the last evidence claim retires the edge in the same transaction | 4.5 |
 | K | the plans of the main edge reads are unchanged for an edge with no evidence | 6.2 |
 | K | every generic writer, PATCH and DELETE refuses a `reserved` relation | 4.2 |
@@ -911,7 +917,10 @@ an answer, it assumes the recommended one.
    finish as written. Recommended: (a).
 2. **Do 12.6, 12.8, 12.9, 12.13 and 12.14 stand, now that ties are edges?** (table above) (a)
    Confirm all, as applied there. (b) Reopen the ones named. Recommended: (a). Only 12.6 and 12.8
-   change in substance, and both keep what was ruled at the cost of a kernel item.
+   change in substance, and both keep what was ruled at the cost of a kernel item. With it, confirm
+   one reading of two later rulings (9d35d59c, 26a16b6a), which name claims, workflows and their
+   edges but not ties: withdrawing a tie needs an admin of the owning group, while ending or
+   correcting one needs a writer (4.3). Recommended: yes.
 3. **How does 34864fb5's widening treat a match?** (7.2, 7.3) For a name-only match: (a) the kernel
    merges nothing and reports the collision, and 34864fb5's DONE text is amended to say so; (b) the
    candidate table moves to the kernel, against the note on 12.14; (c) the extension's table is
@@ -925,9 +934,10 @@ an answer, it assumes the recommended one.
    person node to refuse to publish it, and to report its kind.
 5. **May a user build a graph of their own, outside a team?** (6.1) 12.4 rules only the default. (a)
    Yes, by naming their personal group on the call, never by default; the existing resolution must
-   then accept it for these verbs. (b) No: they first create a team, which a signed-in person can do
-   and an agent cannot. Recommended: (a), since the feature is meant for every user. It is an
-   exception to the rule that ownership goes to teams, so it needs the operator's word.
+   then accept it for these verbs. (b) No: they first create a team. `POST /api/v1/groups/team` lets
+   a person signed in as themselves do that; it refuses an agent. Recommended: (a), since the
+   feature is meant for every user. It is an exception to the rule that ownership goes to teams, so
+   it needs the operator's word.
 6. **The seed, the role lists, and sensitive organisations.** (5.2, 5.3, 6.5) First, confirm or edit
    the sixteen types and the role lists of 5.2. Second, a tie to a religious body, party, union or
    clinic states a sensitive fact: (a) a node can be marked sensitive, and a tie to it then needs
