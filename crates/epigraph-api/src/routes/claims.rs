@@ -267,15 +267,20 @@ pub struct ClaimResponse {
 /// `get_claim` answers as `retirement`.
 #[derive(Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
 pub struct RetirementView {
-    /// Why the claim was retired: `retraction`, `revision`, `identity` (a
-    /// duplicate), `merge` or `withdrawal`.
+    /// Why the claim was retired: `retraction`, `revision`, `replaced` (an
+    /// older retirement known only from another claim's `supersedes` edge),
+    /// `identity` (a duplicate), `merge` or `withdrawal`.
     pub kind: String,
-    /// The claim the retirement points at (the retracting claim, the
-    /// successor, the canonical). Omitted when the retirement names none and
-    /// when the caller may not read the claim it names; the two look the same.
+    /// The claim the retirement points at: the retracting claim, the
+    /// successor, the canonical or the merged claim. Read an omission with
+    /// `kind`. For `withdrawal` it means no such claim is recorded (an older
+    /// retirement whose reason was not recorded is also typed `withdrawal`).
+    /// Every other kind is recorded with one, so there it means the caller may
+    /// not read that claim, or it has since been deleted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retired_into: Option<Uuid>,
-    /// When the claim was retired.
+    /// When the claim was retired. Omitted when no exact time is recorded, as
+    /// for some claims retired before typed records existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
 }
