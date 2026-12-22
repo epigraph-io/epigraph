@@ -87,8 +87,12 @@
 //!   ([`factor_rekey`]: which edge, and what is re-stated, the potential
 //!   included). Its id, frame and `bp_messages` stay. The dry run counts the
 //!   re-keys by relationship (`REKEY <old> -> <new>`), with how many change
-//!   the potential; the manifest carries the target edge and the whole new
-//!   row, and an apply that would write any other refuses.
+//!   the potential, and by who may read them after (`REKEY-READERS`: BP
+//!   serves a factor only to a viewer who can read its source edge, so the
+//!   factor's readers become the in-force edge's), naming up to `--sample` of
+//!   each change. The manifest carries, per row, the target edge, the whole
+//!   new row, and both edges' visibility and groups; an apply that would write
+//!   any other row, or whose edges have other readers since, refuses.
 //!
 //! `bp_messages` of a deleted factor go with it (`ON DELETE CASCADE`); the
 //! manifest counts them. Deleting a factor that holds a `(type, pair)` slot
@@ -136,7 +140,7 @@
 //! re-derives them). One `security_events` row
 //! (`operator.factors_audit_reversed`); a dry run writes and rolls back.
 
-use super::factor_rekey::{self, Rekey};
+use super::factor_rekey::{self, ReaderChange, Rekey};
 use anyhow::{anyhow, bail, Context};
 use epigraph_db::repos::factor::bp_readable_factor_sql;
 use serde_json::{json, Value};
@@ -740,6 +744,7 @@ fn deleted_line(s: &Selected) -> Value {
     if let Some(k) = &s.rekey {
         v["rekey_to"] = json!(k.to_edge);
         v["rekeyed_row"] = json!(k.after);
+        v["readers"] = k.readers_json();
     }
     v
 }
@@ -770,6 +775,7 @@ fn print_selection(
     let mut samples: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
     // (old relationship, new) -> (rows, of which the potential changes).
     let mut rekeys: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
+    let mut readers: BTreeMap<ReaderChange, Vec<&Rekey>> = BTreeMap::new();
     for s in sel {
         *report.by_class.entry(s.c.class.clone()).or_default() += 1;
         *shapes
@@ -795,6 +801,7 @@ fn print_selection(
             let n = rekeys.entry((old_rel, new_rel)).or_default();
             n.0 += 1;
             n.1 += usize::from(old_pot != new_pot);
+            readers.entry(k.reader_change()).or_default().push(k);
         } else {
             report.bp_messages += s.bp_messages;
         }
@@ -843,6 +850,29 @@ fn print_selection(
             "REKEY\t{old} -> {new}\t{n}\t{changed} with another potential (the new edge's own)"
         )?;
     }
+    if !readers.is_empty() {
+        // Every change, a zero too: "narrower 0" is what the reviewer needs.
+        for change in ReaderChange::ALL {
+            let ks = readers.get(&change).map_or(&[][..], Vec::as_slice);
+            writeln!(
+                out,
+                "REKEY-READERS\t{}\t{}\t(who may read the factor after the re-key, against before)",
+                change.label(),
+                ks.len()
+            )?;
+            if change != ReaderChange::Same {
+                for k in ks.iter().take(sample) {
+                    writeln!(
+                        out,
+                        "REKEY-READERS-SAMPLE\t{}\t{}\tto edge {}",
+                        change.label(),
+                        k.factor,
+                        k.to_edge
+                    )?;
+                }
+            }
+        }
+    }
     for (kit, n) in x_from {
         writeln!(
             out,
@@ -878,6 +908,8 @@ struct ReviewedRow {
     row: String,
     /// D2: the whole row the re-key leaves.
     rekeyed_row: Option<String>,
+    /// D2: both edges' visibility and groups ([`Rekey::readers_json`]).
+    readers: Option<Value>,
 }
 
 /// Classify, and on `--apply` repair: see the module doc.
@@ -925,6 +957,7 @@ pub async fn run(
                             .get("rekeyed_row")
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        readers: l.get("readers").cloned(),
                     },
                 );
             }
@@ -1032,7 +1065,12 @@ pub async fn run(
         // edge may be the slot's target since, or the same one may carry
         // another score.
         let mut moved = 0;
+        let mut other_readers = 0;
         for s in &sel {
+            other_readers += usize::from(
+                r.get(&s.c.id).and_then(|v| v.readers.clone())
+                    != s.rekey.as_ref().map(Rekey::readers_json),
+            );
             let was = r.get(&s.c.id).and_then(|v| v.rekeyed_row.as_deref());
             let now = s.rekey.as_ref().map(|k| k.after.as_str());
             let parse = |t: Option<&str>| t.map(serde_json::from_str::<Value>).transpose();
@@ -1042,6 +1080,13 @@ pub async fn run(
             bail!(
                 "{moved} reviewed factor(s) would be re-keyed to another edge or potential than \
                  the review shows; nothing was written: run a new dry run and review it"
+            );
+        }
+        if other_readers != 0 {
+            bail!(
+                "the visibility or groups of an edge {other_readers} reviewed factor(s) are \
+                 re-keyed from or to are not the review's; nothing was written: run a new dry \
+                 run and review it"
             );
         }
     }

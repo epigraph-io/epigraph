@@ -1193,6 +1193,7 @@ async fn apply_batch<'c>(
                     "to_edge_id": k.to_edge,
                     "row": k.before,
                     "rekeyed_row": k.after,
+                    "readers": k.readers_json(),
                 }));
             }
             factors_rekeyed += 1;

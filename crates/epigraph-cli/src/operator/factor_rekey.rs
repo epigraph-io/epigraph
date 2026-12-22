@@ -15,7 +15,9 @@
 //! potential (with the cross-source matcher's score override), so the row
 //! classifies `OK` against its new edge.
 
+use super::reciprocal_edges::EdgeTenancy;
 use anyhow::{anyhow, Context};
+use serde_json::{json, Value};
 use sqlx::PgConnection;
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -106,7 +108,84 @@ pub struct Rekey {
     pub to_edge: Uuid,
     pub before: String,
     pub after: String,
+    /// The tenancy of the edge the factor is keyed on, and of `to_edge`. BP
+    /// serves a factor only to a viewer who can read its source edge, so a
+    /// re-key moves the factor's readers from the first's to the second's.
+    pub from_tenancy: EdgeTenancy,
+    pub to_tenancy: EdgeTenancy,
 }
+
+/// Who reads a factor after a re-key, against before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReaderChange {
+    Same,
+    Wider,
+    Narrower,
+    /// Some readers lose the factor and others gain it.
+    Different,
+}
+
+impl ReaderChange {
+    pub const ALL: [Self; 4] = [Self::Same, Self::Wider, Self::Narrower, Self::Different];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::Wider => "wider",
+            Self::Narrower => "narrower",
+            Self::Different => "different",
+        }
+    }
+}
+
+impl Rekey {
+    /// Compared by the groups the edges name (`public` holds every reader).
+    #[must_use]
+    pub fn reader_change(&self) -> ReaderChange {
+        match (self.from_tenancy.readers(), self.to_tenancy.readers()) {
+            (from, to) if from == to => ReaderChange::Same,
+            (Some(_), None) => ReaderChange::Wider,
+            (None, _) => ReaderChange::Narrower,
+            (Some(from), Some(to)) if from.is_subset(&to) => ReaderChange::Wider,
+            (Some(from), Some(to)) if to.is_subset(&from) => ReaderChange::Narrower,
+            _ => ReaderChange::Different,
+        }
+    }
+
+    /// The manifest's record of it: the change, and both edges' visibility
+    /// and groups.
+    #[must_use]
+    pub fn readers_json(&self) -> Value {
+        let t = |t: &EdgeTenancy| {
+            json!({
+                "visibility": t.visibility,
+                "owner_group_id": t.owner_group_id,
+                "co_owner_group_id": t.co_owner_group_id,
+            })
+        };
+        json!({
+            "change": self.reader_change().label(),
+            "from": t(&self.from_tenancy),
+            "to": t(&self.to_tenancy),
+        })
+    }
+}
+
+/// `(factor, target edge, row before, row after)`, then the visibility, owner
+/// and co-owner group of the edge the factor is keyed on and of the target.
+type PlanRow = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    String,
+    Uuid,
+    Option<Uuid>,
+    String,
+    Uuid,
+    Option<Uuid>,
+);
 
 /// The before and after rows of each `(factor, target edge)`, by factor id.
 ///
@@ -120,7 +199,7 @@ pub(super) async fn plan(
         return Ok(BTreeMap::new());
     }
     let (factors, edges): (Vec<Uuid>, Vec<Uuid>) = targets.iter().copied().unzip();
-    let rows: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(&format!(
+    let rows: Vec<PlanRow> = sqlx::query_as(&format!(
         "-- VISIBILITY-EXEMPT: maintenance read; factor re-keys run on the privileged connection.
          SELECT f.id, e.id, to_jsonb(f)::text,
                 (to_jsonb(f) || jsonb_build_object(
@@ -128,10 +207,13 @@ pub(super) async fn plan(
                     'description', format('Auto-generated from %s edge %s', e.relationship, e.id),
                     'properties', f.properties || jsonb_build_object(
                         'source_edge_id', e.id, 'relationship', e.relationship,
-                        'edge_source_id', e.source_id, 'edge_target_id', e.target_id)))::text
+                        'edge_source_id', e.source_id, 'edge_target_id', e.target_id)))::text,
+                o.visibility::text, o.owner_group_id, o.co_owner_group_id,
+                e.visibility::text, e.owner_group_id, e.co_owner_group_id
            FROM unnest($1::uuid[], $2::uuid[]) AS p(factor_id, edge_id)
            JOIN factors f ON f.id = p.factor_id
            JOIN edges e ON e.id = p.edge_id
+           JOIN edges o ON o.id::text = lower(f.properties->>'source_edge_id')
           CROSS JOIN LATERAL {EDGE_MAPPING_SQL} m
           WHERE m.ft = f.factor_type"
     ))
@@ -149,7 +231,12 @@ pub(super) async fn plan(
     }
     Ok(rows
         .into_iter()
-        .map(|(factor, to_edge, before, after)| {
+        .map(|(factor, to_edge, before, after, fv, fo, fc, tv, to, tc)| {
+            let tenancy = |visibility, owner_group_id, co_owner_group_id| EdgeTenancy {
+                visibility,
+                owner_group_id,
+                co_owner_group_id,
+            };
             (
                 factor,
                 Rekey {
@@ -157,6 +244,8 @@ pub(super) async fn plan(
                     to_edge,
                     before,
                     after,
+                    from_tenancy: tenancy(fv, fo, fc),
+                    to_tenancy: tenancy(tv, to, tc),
                 },
             )
         })
@@ -292,4 +381,39 @@ pub(super) async fn stranded_by(
     .fetch_all(&mut *conn)
     .await
     .context("reading the factors keyed on retracted edges")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reader_change_compares_the_edges_groups() {
+        let t = |visibility: &str, owner: u128, co: Option<u128>| EdgeTenancy {
+            visibility: visibility.into(),
+            owner_group_id: Uuid::from_u128(owner),
+            co_owner_group_id: co.map(Uuid::from_u128),
+        };
+        for (from, to, want) in [
+            (t("public", 1, None), t("public", 2, None), "same"),
+            (t("group", 1, Some(2)), t("group", 2, Some(1)), "same"),
+            (t("group", 1, None), t("public", 1, None), "wider"),
+            (t("group", 1, None), t("group", 2, Some(1)), "wider"),
+            (t("public", 1, None), t("group", 1, None), "narrower"),
+            (t("group", 1, Some(2)), t("group", 2, None), "narrower"),
+            (t("group", 1, None), t("group", 2, None), "different"),
+            (t("group", 1, Some(2)), t("group", 1, Some(3)), "different"),
+        ] {
+            let k = Rekey {
+                factor: Uuid::nil(),
+                to_edge: Uuid::nil(),
+                before: String::new(),
+                after: String::new(),
+                from_tenancy: from,
+                to_tenancy: to,
+            };
+            assert_eq!(k.reader_change().label(), want, "{k:?}");
+            assert_eq!(k.readers_json()["change"], want);
+        }
+    }
 }

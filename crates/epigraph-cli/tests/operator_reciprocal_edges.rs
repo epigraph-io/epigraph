@@ -898,9 +898,9 @@ async fn the_pair_factor_is_rekeyed_to_the_kept_edge_and_back(pool: PgPool) {
     assert!(
         rev.code == 0
             && rev.stdout.contains("3 recorded edge(s); 2 restored")
-            && rev
-                .stdout
-                .contains("on their restored edge: 1; deleted since the run and inserted again: 0;")
+            && rev.stdout.contains(
+                "on their restored edge: 1; deleted since the run and inserted again: 0;"
+            )
             && rev.stdout.contains("changed since the run (left alone): 1"),
         "{}",
         rev.show()

@@ -1132,3 +1132,103 @@ async fn factor_audit_never_rekeys_to_an_uncommitted_edge_or_endpoint(pool: PgPo
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;
 }
+
+/// Review of #1422, finding 2: a re-key hands the factor to the in-force
+/// edge's readers. The dry run counts and names the wider and the narrower
+/// ones, the manifest records both edges' visibility and groups, and an apply
+/// refuses, writing nothing, when the target's readers changed since the
+/// review, whichever way.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_shows_who_reads_a_rekeyed_factor_and_refuses_a_change(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, group) = fixture::seed_agent_with_group(&pool, "author").await;
+    let mut rows = Vec::new();
+    for (change, from, to) in [
+        ("same", "public", "public"),
+        ("wider", "group", "public"),
+        ("narrower", "public", "group"),
+    ] {
+        let a = fixture::seed_public_claim(&pool, author, &format!("{change} a")).await;
+        let b = fixture::seed_public_claim(&pool, author, &format!("{change} b")).await;
+        let old = edge(&pool, a, b, "corroborates", "{}").await;
+        let live = edge(&pool, b, a, "corroborates", "{}").await;
+        let factor = factor_of(&pool, old).await.0;
+        set_readers(&pool, old, from, group).await;
+        set_readers(&pool, live, to, group).await;
+        retract(&pool, old).await;
+        rows.push((change, factor, live, to));
+    }
+    let before = factors(&pool).await;
+    let dir = scratch_dir();
+    let dry = dir.join("dry.jsonl");
+    let r = audit(&dsn, operator, "D2", &dry, None);
+    assert_eq!(r.code, 0, "{}", r.show());
+    for (change, factor, live, to) in &rows {
+        assert!(
+            r.stdout.contains(&format!("REKEY-READERS\t{change}\t1\t")),
+            "{change}: {}",
+            r.show()
+        );
+        assert_eq!(
+            r.stdout.contains(&format!(
+                "REKEY-READERS-SAMPLE\t{change}\t{factor}\tto edge {live}"
+            )),
+            *change != "same",
+            "{}",
+            r.show()
+        );
+        let line = manifest_line(&dry, *factor);
+        assert_eq!(line["readers"]["change"], *change);
+        assert_eq!(line["readers"]["to"]["visibility"], *to);
+        assert_eq!(line["readers"]["to"]["owner_group_id"], group.to_string());
+    }
+    assert!(
+        r.stdout.contains("REKEY-READERS\tdifferent\t0\t"),
+        "{}",
+        r.show()
+    );
+
+    // The target of the first narrows, of the third widens, since the review.
+    for (live, since) in [(rows[0].2, "group"), (rows[2].2, "public")] {
+        let was = if since == "group" { "public" } else { "group" };
+        set_readers(&pool, live, since, group).await;
+        let refused = dir.join("refused.jsonl");
+        let r = audit(&dsn, operator, "D2", &refused, Some(&dry));
+        assert!(
+            r.code == 1
+                && r.stderr
+                    .contains("the visibility or groups of an edge 1 reviewed")
+                && !refused.exists(),
+            "{since}: {}",
+            r.show()
+        );
+        assert_eq!(factors(&pool).await, before, "nothing is written");
+        set_readers(&pool, live, was, group).await;
+    }
+
+    let r = audit(&dsn, operator, "D2", &dir.join("apply.jsonl"), Some(&dry));
+    assert!(
+        r.code == 0 && r.stdout.contains("re-keyed: 3"),
+        "the review's own readers apply: {}",
+        r.show()
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+async fn set_readers(pool: &PgPool, edge: Uuid, visibility: &str, group: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE edges SET visibility = $2, owner_group_id = $3 WHERE id = $1")
+        .bind(edge)
+        .bind(visibility)
+        .bind(group)
+        .execute(&mut *tx)
+        .await
+        .expect("edge tenancy");
+    tx.commit().await.unwrap();
+}
