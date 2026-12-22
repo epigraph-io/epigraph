@@ -1,13 +1,18 @@
-//! `epigraph-operator hallucination-screen orphans` (backlog a784836c, check
-//! 5), driven through the real binary against a `#[sqlx::test]` database
+//! `epigraph-operator hallucination-screen orphans` and `snowballs` (backlog
+//! a784836c, checks 5 and 4), driven through the real binary against a `#[sqlx::test]` database
 //! migrated 001 -> head, on a REAL `NOSUPERUSER` maintenance login.
 //!
-//! Pinned: exactly the current claims with BetP above 0.8 and no in-force
+//! Pinned for `orphans`: exactly the current claims with BetP above 0.8 and no in-force
 //! `corroborates` edge (either spelling, either direction) the VIEWER may
 //! read are listed, in BetP-then-id order; a claim the viewer cannot read is
 //! never listed, and an edge it cannot read does not corroborate for it; two
 //! runs on an unchanged corpus on one run date are byte-identical, even after
 //! a qualifying row's tuple moved; the run writes nothing.
+//!
+//! Pinned for `snowballs`: a chain is listed only when ignorance rises at
+//! every step over three or more current, assessed, non-compound claims joined
+//! by in-force derivation edges the VIEWER may read; the same determinism and
+//! no-write rules.
 
 mod viewer_fixture;
 
@@ -253,11 +258,226 @@ async fn orphans_lists_exactly_the_uncorroborated_confident_claims_the_viewer_re
 async fn an_unknown_viewer_is_refused(pool: PgPool) {
     let (login, dsn) = maintenance_login(&pool).await;
     let nobody = Uuid::new_v4().to_string();
-    let run = run_with(
-        &["hallucination-screen", "orphans", "--viewer", &nobody],
-        &dsn,
+    for check in ["orphans", "snowballs"] {
+        let run = run_with(&["hallucination-screen", check, "--viewer", &nobody], &dsn);
+        assert_eq!(run.code, 1, "{check}: {}", run.show());
+        assert!(run.stdout.is_empty(), "{check}: {}", run.show());
+    }
+    drop_login(&pool, &login).await;
+}
+
+async fn interval(pool: &PgPool, claim: Uuid, bel: f64, pl: f64) {
+    sqlx::query("UPDATE claims SET belief = $2, plausibility = $3 WHERE id = $1")
+        .bind(claim)
+        .bind(bel)
+        .bind(pl)
+        .execute(pool)
+        .await
+        .expect("set the interval");
+}
+
+/// Public claims whose ignorance is each of `widths` (belief 0.2), joined in
+/// order by `rel` edges, ancestor -> descendant.
+async fn chain(pool: &PgPool, author: Uuid, name: &str, widths: &[f64], rel: &str) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    for (i, w) in widths.iter().enumerate() {
+        let c = fixture::seed_public_claim(pool, author, &format!("snowball {name} {i}")).await;
+        interval(pool, c, 0.2, 0.2 + w).await;
+        if let Some(prev) = ids.last() {
+            corroborates(pool, *prev, c, rel).await;
+        }
+        ids.push(c);
+    }
+    ids
+}
+
+/// The listed chains as claim ids, in output order.
+fn chains(stdout: &str) -> Vec<Vec<Uuid>> {
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON document");
+    v["chains"]
+        .as_array()
+        .expect("chains")
+        .iter()
+        .map(|c| {
+            c["claims"]
+                .as_array()
+                .expect("claims")
+                .iter()
+                .map(|m| m["claim_id"].as_str().unwrap().parse().unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn snowballs_lists_exactly_the_rising_chains_the_viewer_reads(pool: PgPool) {
+    let (login, dsn) = maintenance_login(&pool).await;
+    let (viewer, _mine) = fixture::seed_agent_with_group(&pool, "snow-viewer").await;
+    let (stranger, theirs) = fixture::seed_agent_with_group(&pool, "snow-stranger").await;
+    let rising = [0.1, 0.3, 0.5];
+
+    // Listed, by total rise: 0.6, 0.5, then two of 0.4 (by end id).
+    let long = chain(&pool, stranger, "long", &[0.1, 0.2, 0.4, 0.7], "supports").await;
+    let vacuous = chain(&pool, stranger, "vacuous", &[0.5, 0.7, 0.8], "SUPPORTS").await;
+    interval(&pool, vacuous[2], 0.0, 1.0).await;
+    let derived = chain(&pool, stranger, "derived", &rising, "derived_from").await;
+    let elaborated = chain(&pool, stranger, "elaborated", &rising, "elaborates").await;
+    // A step back to the start of `long` closes a cycle: ignorance falls
+    // along it, so it is no step.
+    corroborates(&pool, long[3], long[0], "supports").await;
+
+    // Not listed.
+    chain(&pool, stranger, "two claims", &[0.1, 0.5], "supports").await;
+    chain(&pool, stranger, "dips", &[0.1, 0.3, 0.2, 0.4], "supports").await;
+    chain(&pool, stranger, "noise", &[0.1, 0.3, 0.305], "supports").await;
+    chain(&pool, stranger, "falls", &[0.5, 0.3, 0.1], "supports").await;
+    for rel in ["refutes", "corroborates", "decomposes_to", "DERIVED_FROM"] {
+        chain(&pool, stranger, rel, &rising, rel).await;
+    }
+    let unassessed = chain(&pool, stranger, "unassessed", &rising, "supports").await;
+    sqlx::query("UPDATE claims SET belief = NULL, plausibility = NULL WHERE id = $1")
+        .bind(unassessed[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let retired = chain(&pool, stranger, "retired", &rising, "supports").await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(retired[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let lapsed = chain(&pool, stranger, "lapsed", &rising, "supports").await;
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 day' WHERE target_id = $1")
+        .bind(lapsed[2])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let compound = chain(&pool, stranger, "compound", &rising, "supports").await;
+    let atom = fixture::seed_public_claim(&pool, stranger, "snowball compound atom").await;
+    corroborates(&pool, compound[1], atom, "decomposes_to").await;
+    // A rule is not compound even when decomposed, so only the step's own
+    // relationship keeps its `decomposes_to` out of a chain.
+    let rule = chain(&pool, stranger, "rule", &rising[..2], "supports").await;
+    let conclusion = fixture::seed_public_claim(&pool, stranger, "snowball conclusion").await;
+    sqlx::query("UPDATE claims SET labels = ARRAY['rule'] WHERE id = $1")
+        .bind(rule[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    corroborates(&pool, rule[1], conclusion, "rule_conclusion").await;
+    let part = fixture::seed_public_claim(&pool, stranger, "snowball rule part").await;
+    interval(&pool, part, 0.2, 0.7).await;
+    corroborates(&pool, rule[1], part, "decomposes_to").await;
+    // Hidden from the viewer: a chain through a private claim, and one
+    // through a private edge.
+    let private = chain(&pool, stranger, "private claim", &rising[..1], "supports").await;
+    let secret = fixture::seed_group_claim(&pool, stranger, theirs, "snowball secret").await;
+    interval(&pool, secret, 0.2, 0.5).await;
+    let tail = fixture::seed_public_claim(&pool, stranger, "snowball secret tail").await;
+    interval(&pool, tail, 0.2, 0.7).await;
+    corroborates(&pool, private[0], secret, "supports").await;
+    corroborates(&pool, secret, tail, "supports").await;
+    let hidden = chain(&pool, stranger, "private edge", &rising, "supports").await;
+    sqlx::query(
+        "UPDATE edges SET visibility = 'group', owner_group_id = $2, co_owner_group_id = NULL \
+          WHERE target_id = $1",
+    )
+    .bind(hidden[1])
+    .bind(theirs)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A private claim at either end of still-PUBLIC edges (the edge trigger
+    // would have made them private): only the claim filters hide these, the
+    // source's for the first and the target's for the second.
+    let private_start = chain(&pool, stranger, "private start", &rising, "supports").await;
+    let private_end = chain(&pool, stranger, "private end", &rising, "supports").await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = ANY($1::uuid[])",
+    )
+    .bind(vec![private_start[0], private_end[2]])
+    .bind(theirs)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let public_edges: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE visibility = 'public' \
+            AND (source_id = $1 OR target_id = $2)",
+    )
+    .bind(private_start[0])
+    .bind(private_end[2])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(public_edges, 2, "calibration: the edges stayed public");
+
+    let v = viewer.to_string();
+    let args = [
+        "hallucination-screen",
+        "snowballs",
+        "--viewer",
+        v.as_str(),
+        "--run-date",
+        "2026-01-05",
+    ];
+    let before = write_counts(&pool).await;
+    let first = run_with(&args, &dsn);
+    assert_eq!(first.code, 0, "{}", first.show());
+    let mut tied = [derived.clone(), elaborated.clone()];
+    tied.sort_by_key(|c| c[2]);
+    let [t1, t2] = tied;
+    assert_eq!(
+        chains(&first.stdout),
+        vec![long.clone(), vacuous.clone(), t1, t2],
+        "{}",
+        first.show()
     );
-    assert_eq!(run.code, 1, "{}", run.show());
-    assert!(run.stdout.is_empty(), "{}", run.show());
+    let doc: serde_json::Value = serde_json::from_str(first.stdout.trim()).unwrap();
+    assert_eq!(doc["check"], "snowballs");
+    assert_eq!(doc["check_number"], 4);
+    assert_eq!(doc["run_date"], "2026-01-05");
+    assert_eq!(doc["viewer"], v.as_str());
+    assert_eq!(doc["count"], 4);
+    assert_eq!(doc["chains"][0]["end_is_vacuous"], false);
+    assert_eq!(doc["chains"][1]["end_is_vacuous"], true);
+    assert!(doc["chains"][0]["claims"][0]["via"].is_null());
+    assert_eq!(doc["chains"][1]["claims"][1]["via"], "SUPPORTS");
+
+    // Move rows' tuples (an unrelated column), then run again.
+    sqlx::query("UPDATE claims SET updated_at = now() + interval '1 hour' WHERE id = ANY($1)")
+        .bind(vec![long[0], derived[1]])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let second = run_with(&args, &dsn);
+    assert_eq!(first.stdout, second.stdout, "two runs are byte-identical");
+    assert_eq!(
+        write_counts(&pool).await,
+        before,
+        "the screen writes nothing"
+    );
+
+    // The stranger reads its private claims and edge, so all four chains are
+    // listed for it: the viewer filters alone hid them.
+    let s = stranger.to_string();
+    let run = run_with(&["hallucination-screen", "snowballs", "--viewer", &s], &dsn);
+    assert_eq!(run.code, 0, "{}", run.show());
+    let got = chains(&run.stdout);
+    assert!(
+        got.contains(&vec![private[0], secret, tail]),
+        "{}",
+        run.show()
+    );
+    for c in [&hidden, &private_start, &private_end] {
+        assert!(got.contains(c), "{}", run.show());
+    }
+    assert_eq!(got.len(), 8, "{}", run.show());
+
     drop_login(&pool, &login).await;
 }
