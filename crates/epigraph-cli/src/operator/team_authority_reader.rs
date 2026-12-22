@@ -24,8 +24,9 @@
 //!   client, linking its agent or minting it a second client ends the answer
 //!   at once without touching the registry row.
 //! * Revoking is FINAL for that client: mint a new client to register again.
-//! * The client also needs the `groups:authority` scope (granted at approval)
-//!   to reach the route at all.
+//! * The client also needs the `groups:authority` scope to reach the route at
+//!   all: at approval (`approve-client`), or on an active client through
+//!   `grant-authority-scope` (see [`super::authority_scope`]).
 
 use anyhow::Context;
 use sqlx::PgConnection;

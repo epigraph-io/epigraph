@@ -103,6 +103,14 @@
 //!   `allowed_scopes` and `granted_scopes`, with one `security_events` row per
 //!   `--apply` (see [`client_scope`]).
 //!
+//! And the scope of the team-authority read (migration 431, backlog b22dcead;
+//! see [`authority_scope`]), a dry run unless `--apply`:
+//!
+//! * `grant-authority-scope` / `revoke-authority-scope --client <id> --scope
+//!   groups:authority --reason TEXT` — add or remove EXACTLY that scope on a
+//!   `service` or `human` client (a grant: an active one), in both scope
+//!   arrays, with one `security_events` row per change.
+//!
 //! And the admin-scope arming switch (migration 128; see [`admin_scopes`]):
 //!
 //! * `arm-admin-scopes` / `disarm-admin-scopes --reason TEXT [--apply]` — turn
@@ -300,6 +308,7 @@ pub mod admin_scopes;
 pub mod agent_scopes;
 pub mod approve_client;
 pub mod arm;
+pub mod authority_scope;
 pub mod backfill_markers;
 pub mod bind;
 pub mod binding_client;

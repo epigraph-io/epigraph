@@ -58,20 +58,18 @@ three through three invoker helpers that return whatever is set:
 * `epigraph_definer_bypass()`: the CURRENT user is a member of it, true only
   while a maintenance-owned SECURITY DEFINER runs, whatever login called it.
 
-Every tenancy policy starts with these two arms; for example `claims_tenancy`
-reads `epigraph_bypass() OR epigraph_definer_bypass() OR visibility = 'public'
-OR owner_group_id = ANY (epigraph_session_groups())`, and its WITH CHECK
-replaces the last two terms with `epigraph_writable_groups()`. The
-exceptions: the per-table elevation arms (section 6); 12 registry write
-policies that admit a maintenance SESSION only, not even a definer an
-application session calls (`role_assignments_maintenance_insert`,
-`role_assignments_maintenance_update`, `platform_roles_maintenance_insert`,
-`instance_admins_maintenance_insert`, `privatization_audit_append`, ...); the
-world-readable catalogues (`agents_identity`, `platform_roles_read`); and the
-caller-only `submit_idempotency_records_read`, `submit_idempotency_records_insert`,
-`workflow_runs_read` and `workflow_runs_insert`. `epigraph_lockdown_privileged()`
-and `epigraph_session_is_privileged_writer()` widen the same idea to a superuser or
-a `BYPASSRLS` login for the triggers that must also recognise one.
+Every tenancy policy starts with these two arms; for example `claims_tenancy` reads
+`epigraph_bypass() OR epigraph_definer_bypass() OR visibility = 'public' OR owner_group_id = ANY
+(epigraph_session_groups())`, and its WITH CHECK replaces the last two terms with
+`epigraph_writable_groups()`. The exceptions: the per-table elevation arms (section 6); 12 registry
+write policies that admit a maintenance SESSION only, not even a definer an application session
+calls (`role_assignments_maintenance_insert`, `role_assignments_maintenance_update`,
+`platform_roles_maintenance_insert`, `instance_admins_maintenance_insert`,
+`privatization_audit_append`, ...); the world-readable catalogues (`agents_identity`,
+`platform_roles_read`); and the caller-only `submit_idempotency_records_read`,
+`submit_idempotency_records_insert`, `workflow_runs_read` and `workflow_runs_insert`.
+`epigraph_lockdown_privileged()` and `epigraph_session_is_privileged_writer()` widen the same idea
+to a superuser or a `BYPASSRLS` login for the triggers that must also recognise one.
 
 ## 4. Which definers bypass row security, and why
 
@@ -84,13 +82,15 @@ trigger that must see rows the session cannot (`epigraph_propagate_tenancy`,
 its mint `epigraph_mint_edge_factor`, shared with `epigraph_mint_factors_on_candidate_commit`), or a
 registry guard and its audit writer. What keeps that safe, all visible in the snapshot:
 
-* no SECURITY DEFINER is executable by PUBLIC (`public_execute=false` on every
-  definer row); each is granted by name (`grant | function |`);
-* every definer pins its search path (the `config=` field), pg_temp last;
-* the 6 definers NOT owned by `epigraph_maintenance` are the three purge
-  ledger functions, the link retirer and the frame purger (section 1), out
-  of every maintenance login's reach, and `epigraph_prune_telemetry_events`
-  (owned by the migrating login), which refuses all but a maintenance session.
+* no SECURITY DEFINER is executable by PUBLIC (`public_execute=false` on every definer row); each
+  is granted by name (`grant | function |`), and pins its search path (`config=`), pg_temp last;
+* the 6 definers NOT owned by `epigraph_maintenance` are the three purge ledger functions, the link
+  retirer and the frame purger (section 1), out of every maintenance login's reach, and
+  `epigraph_prune_telemetry_events` (migrating login), which refuses all but a maintenance session.
+
+Refusal codes: a definer raises (42501 or its own SQLSTATE) unless the refusal must be audited: a
+raise rolls the audit row back. `epigraph_team_authority` (431) RETURNS `('refused', NULL)`, a 403
+from the API; `epigraph_confirm_elevation` and `epigraph_confirm_admin_act` also return refusals.
 
 ## 5. Write authority on claims (`trigger | claims |`, `policy | claims |`)
 

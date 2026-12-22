@@ -2108,6 +2108,67 @@ writes (migrations 111 and 112) and the MCP server-stamp borrow below.
 While the admin-scope switch is armed (migration 128), `grant-client-scope`
 refuses; `revoke-client-scope` still works.
 
+### `epigraph-operator grant-authority-scope` / `revoke-authority-scope`
+
+```
+EPIGRAPH_OPERATOR_MAINTENANCE_DSN=... \
+  epigraph-operator grant-authority-scope --client <oauth_clients.id> --scope groups:authority --reason "..."
+EPIGRAPH_OPERATOR_MAINTENANCE_DSN=... \
+  epigraph-operator grant-authority-scope --client <oauth_clients.id> --scope groups:authority --reason "..." --apply
+```
+
+The audited way to give an ACTIVE client `groups:authority`, the scope of the
+team-authority read (`GET /api/v1/groups/:id/authority/:agent_id`, migration
+431). It is in no canonical role and not in `scopes_supported`, so nothing
+hands it out by itself; a new client can also be approved with it
+(`approve-client`).
+
+* `groups:authority` only. Every other scope is refused by name, before
+  connecting;
+* a GRANT needs an `active` `service` or `human` client; an `agent` client is
+  refused. A revoke works on any kind and any status (`approve-client` can
+  have given an `agent` client the scope);
+* the scope is added to, or removed from, BOTH `allowed_scopes` and
+  `granted_scopes`, and every other element of each array is kept in order;
+* a dry run unless `--apply`. Each change writes one `security_events` row
+  (`oauth.client_scope_granted` / `oauth.client_scope_revoked`, with the same
+  `details` as `grant-client-scope`). A repeat prints `UNCHANGED`, changes
+  nothing and records nothing;
+* the admin-scope switch (migration 128) does not concern it: the scope is
+  not admin-only.
+
+**The scope alone answers nothing.** The database answers a registered reader
+or a live admin of the group asked about; everyone else gets `403` and an
+audited refusal.
+
+**Before deploying a host build that calls the team-authority read**, its
+resolver's service client needs both, in this order:
+
+1. `grant-authority-scope` (above, with `--apply`).
+2. One token mint by that client, if it has never minted: registration pins
+   the agent its first mint creates.
+3. `epigraph-operator register-team-authority-reader --client
+   <oauth_clients.id> --reason "..." --apply`.
+4. A fresh token. One minted before step 1 does not carry the scope. A client
+   that names scopes in its token request must name `groups:authority` too.
+
+Without them the read answers `403` and such a host refuses every item whose
+writer it cannot verify.
+
+Limits:
+
+* A human's existing refresh chain does not gain the scope: the person signs
+  in again, as for `grant-client-scope` above, through a client that names no
+  scopes or names `groups:authority`. The scope is not advertised, so a client
+  that requests the advertised list never receives it.
+* After a revoke, an access token already minted keeps the scope until it
+  expires. To stop a registered reader at once, use
+  `revoke-team-authority-reader` (final for that client) or `suspend-client`:
+  the database checks both on every read.
+* `bootstrap_clients` resets a canonical client's scopes to its role's, so a
+  grant on one lasts until its next run (the verb warns). Use a client of its
+  own.
+
 ### The MCP server-stamp borrow re-checks the live grant (`ADM02`)
 
 The borrow above (MCP `supersede_claim` / `mark_duplicate` by a
@@ -3686,7 +3747,7 @@ the flags.
 | Roles and custodians | `grant-role`, `end-role-assignment`, `list-role-assignments`, `custodial-supersede`, `role-attach`, `role-detach` |
 | Groups | `create-group`, `group-member add\|remove\|set-role`, `define-group-role`, `bind-group-role`, `end-group-role-binding`, `group-roster` |
 | Passkeys and elevation | `passkey-enroll`, `list-passkeys`, `revoke-passkey`, `end-elevation`, `list-elevations`, `verify-confirmations` |
-| OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes` |
+| OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes` |
 | Data hygiene | `delete-frames` |
 
 **`grant-role`: measure, then pick the variant.** The database decides which
