@@ -498,8 +498,9 @@ fn the_workspace_scan_matches_every_spelling_of_the_server_agent() {
 /// just the spellings that name the context, and exempts only the receivers in
 /// [`NON_SERVER_AGENT_ID_RECEIVERS`], each a type that is not a context. It
 /// also refuses, outside the two crates: minting a write identity
-/// (`.write_identity(`), building a context (`Ctx::new(`), whose identity key
-/// decides the agent `write_identity(None, ..)` answers, and calling the
+/// (`.write_identity(`), building a context (`Ctx::new(` and
+/// `Ctx::for_attesting_signer(`), whose own agent is the one
+/// `write_identity(None, ..)` answers, and calling the
 /// service crate's author-authority helpers directly, including the
 /// author-stamped embed in `epigraph_service::claims` (backlog 371bd58a),
 /// which stamps a store as whatever author UUID its caller names.
@@ -508,17 +509,27 @@ fn the_workspace_scan_matches_every_spelling_of_the_server_agent() {
 /// already holds, which `epigraph_db::ScopedPool::read_as` (public) does too,
 /// and the API's own `AppState::read_as` would make the needle all noise.
 ///
+/// One reviewed exception, `epigraph-api`'s `mcp_write_host.rs`: the HTTP
+/// twins of the MCP write tools run the service crate's cores, which need a
+/// context. It is built in that file only, exactly once, through `Ctx::for_attesting_signer`, whose
+/// agent is the API's SIGNER; the author is always the request's token's
+/// (backlog fff61b9e). Every other needle still applies to that file.
+///
 /// Verified load-bearing by planting: a call to
 /// `admin_borrowed_server_identity(` in an `epigraph-cli` source file fails
-/// it, and so does `server.agent_id()` there.
+/// it, and so does `server.agent_id()` there; a second
+/// `Ctx::for_attesting_signer(` in the API write host fails it too.
 #[test]
 fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
+    const API_WRITE_HOST: &str = "epigraph-api/src/mcp_write_host.rs";
+    const FOR_ATTESTING_SIGNER: &str = "Ctx::for_attesting_signer(";
     const NEEDLES: &[&str] = &[
         "admin_borrowed_server_identity(",
         ".agent_id()",
         ".server_agent_id()",
         ".write_identity(",
         "Ctx::new(",
+        FOR_ATTESTING_SIGNER,
         "author_write_authority",
         "begin_author_stamped_tx",
         "store_embedding_author_stamped",
@@ -548,6 +559,7 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
     );
     let mut offenders = Vec::new();
     let mut scanned = 0usize;
+    let mut api_contexts = 0usize;
     while let Some(dir) = roots.pop() {
         for entry in std::fs::read_dir(&dir).expect("read dir") {
             let path = entry.expect("entry").path();
@@ -559,15 +571,27 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
                 continue;
             }
             scanned += 1;
+            let api_write_host = path.ends_with(API_WRITE_HOST);
             let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
             for (i, line) in text.lines().enumerate() {
-                if offending_line(line, NEEDLES) {
+                let reviewed = api_write_host && line.contains(FOR_ATTESTING_SIGNER);
+                api_contexts += usize::from(reviewed);
+                let needles: Vec<&str> = NEEDLES
+                    .iter()
+                    .copied()
+                    .filter(|n| !(reviewed && *n == FOR_ATTESTING_SIGNER))
+                    .collect();
+                if offending_line(line, &needles) {
                     offenders.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
                 }
             }
         }
     }
     assert!(scanned > 300, "the scan saw only {scanned} files");
+    assert_eq!(
+        api_contexts, 1,
+        "{API_WRITE_HOST} builds the API's one write context, once"
+    );
     assert!(
         offenders.is_empty(),
         "a crate other than epigraph-mcp / epigraph-service borrows the server agent's stamp or \

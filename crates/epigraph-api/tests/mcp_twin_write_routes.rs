@@ -1,0 +1,511 @@
+#![cfg(feature = "db")]
+//! The HTTP twins of MCP WRITE tools (backlog fff61b9e; Explorer spec
+//! 2026-09-15 section 8.2) write what the tool writes, author it as the
+//! token's agent, and refuse what the tool refuses.
+//!
+//! | route | MCP tool |
+//! |---|---|
+//! | `POST /api/v1/ingest/document` | `ingest_document_inline` |
+//! | `POST /api/v1/ingest/document/spine` | `ingest_document_spine` |
+//!
+//! Both surfaces run on ONE `epigraph_app` `ScopedPool`, so row security is
+//! live. The router carries an API signing key of its own, different from the
+//! MCP server's, so "signed by the API" and "authored by the caller" are each
+//! falsifiable. The harness superuser `pool` only seeds and reads state back.
+//! Every text here is synthetic.
+
+mod common;
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use epigraph_api::edge_signer::{self, ApiEdgeSigner};
+use epigraph_api::{create_router, ApiConfig, AppState};
+use epigraph_auth::AuthContext;
+use epigraph_crypto::AgentSigner;
+use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_mcp::{tools, EpiGraphMcpFull};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const INLINE: &str = "/api/v1/ingest/document";
+const SPINE: &str = "/api/v1/ingest/document/spine";
+
+struct Surfaces {
+    router: Router,
+    server: EpiGraphMcpFull,
+    /// The agent the API's own signing key signs for.
+    signer: Uuid,
+}
+
+/// The router (with a signing key when `keyed`) and the MCP server, both over
+/// one app-role `ScopedPool`.
+async fn surfaces_keyed(pool: &PgPool, keyed: bool) -> Surfaces {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: tests are vacuous"
+    );
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
+
+    // The key is an `agent_keys` SIGNING key of an agent whose own public key is
+    // another one, as after a rotation: a context that looked its signer up by
+    // identity key would name a different agent.
+    let key = AgentSigner::from_bytes(&[0x63u8; 32]).expect("API key");
+    let mut signer = Uuid::nil();
+    let mut edge_signer = None;
+    if keyed {
+        let (owner, _) = fixture::seed_agent_with_group(pool, "wt-api-signer").await;
+        sqlx::query(
+            "INSERT INTO agent_keys (agent_id, public_key, key_type, status, valid_from) \
+             VALUES ($1, $2, 'signing', 'active', now() - interval '1 minute')",
+        )
+        .bind(owner)
+        .bind(key.public_key().as_slice())
+        .execute(pool)
+        .await
+        .expect("register the API key as a signing key");
+        signer = edge_signer::resolve_signer_agent(pool, &key)
+            .await
+            .expect("the API signer agent");
+        assert_eq!(signer, owner, "boot names the key's registered agent");
+        edge_signer = Some(Arc::new(ApiEdgeSigner::new(key, signer)));
+    }
+    let mut state =
+        AppState::with_db(raw.clone(), ApiConfig::default()).with_edge_signer(edge_signer);
+    state.scoped = Some(scoped.clone());
+    state
+        .load_entity_type_cache()
+        .await
+        .expect("load the entity-type cache");
+
+    let mcp_key = AgentSigner::from_bytes(&[0x5Bu8; 32]).expect("MCP key");
+    let embedder =
+        epigraph_mcp::embed::McpEmbedder::new(raw.clone(), None).with_scoped_pool(scoped.clone());
+    Surfaces {
+        router: create_router(state),
+        server: EpiGraphMcpFull::new(raw, mcp_key, embedder, false).with_scoped_pool(scoped),
+        signer,
+    }
+}
+
+async fn surfaces(pool: &PgPool) -> Surfaces {
+    surfaces_keyed(pool, true).await
+}
+
+async fn post(
+    router: &Router,
+    path: &str,
+    token: Option<&str>,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let resp = router
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
+    )
+}
+
+fn writer(agent: Uuid) -> String {
+    common::mint_token_with_agent(&["claims:read", "claims:write"], agent)
+}
+
+/// The MCP request context of the token [`writer`] mints.
+fn mcp_auth(agent: Uuid) -> AuthContext {
+    AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: None,
+        client_type: epigraph_auth::ClientType::Agent,
+        scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+/// The MCP tool `path` is the twin of, called as `agent` with `args`: its
+/// JSON, or its error message.
+async fn tool(
+    server: &EpiGraphMcpFull,
+    path: &str,
+    agent: Uuid,
+    args: &Value,
+) -> Result<Value, String> {
+    let auth = mcp_auth(agent);
+    let viewer = tools::viewer::request_viewer(server, Some(&auth))
+        .await
+        .expect("the MCP viewer");
+    let out = if path == INLINE {
+        tools::ingestion::ingest_document_inline(
+            server,
+            &viewer,
+            serde_json::from_value(args.clone()).expect("inline params"),
+            Some(&auth),
+        )
+        .await
+    } else {
+        tools::ingestion::ingest_document_spine(
+            server,
+            &viewer,
+            serde_json::from_value(args.clone()).expect("spine params"),
+            Some(&auth),
+        )
+        .await
+    }
+    .map_err(|e| e.message.to_string())?;
+    let text = out.content[0].as_text().expect("a text block").text.clone();
+    Ok(serde_json::from_str(&text).expect("the tool's text is JSON"))
+}
+
+/// A request body: a one-paragraph document, with an atom when the route
+/// writes atoms, plus `extra`'s parameters.
+fn body(path: &str, doi: &str, extra: Value) -> Value {
+    let (atoms, generality) = if path == INLINE {
+        (json!([format!("Write twin atom {doi}")]), json!([3]))
+    } else {
+        (json!([]), json!([]))
+    };
+    let mut out = json!({ "extraction": {
+        "source": { "title": format!("Write twin {doi}"), "doi": doi,
+                    "source_type": "Paper", "authors": [] },
+        "thesis": format!("Write twin thesis {doi}"),
+        "thesis_derivation": "TopDown",
+        "sections": [{ "title": "S", "paragraphs": [{
+            "text": format!("Write twin paragraph {doi}"),
+            "atoms": atoms, "generality": generality, "confidence": 0.8
+        }]}],
+        "relationships": []
+    }});
+    for (k, v) in extra.as_object().expect("an object of parameters") {
+        out[k] = v.clone();
+    }
+    out
+}
+
+/// `(author, signer, owner group, visibility, signed)` of every claim of `doi`.
+async fn claims_of(pool: &PgPool, doi: &str) -> Vec<(Uuid, Option<Uuid>, Uuid, String, bool)> {
+    sqlx::query_as(
+        "SELECT agent_id, signer_id, owner_group_id, visibility::text, signature IS NOT NULL \
+           FROM claims WHERE $1 = ANY(labels)",
+    )
+    .bind(format!("doi:{doi}"))
+    .fetch_all(pool)
+    .await
+    .expect("claims of the document")
+}
+
+async fn papers_of(pool: &PgPool, doi: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM papers WHERE doi = $1")
+        .bind(doi)
+        .fetch_one(pool)
+        .await
+        .expect("papers")
+}
+
+async fn assert_nothing_written(pool: &PgPool, doi: &str, what: &str) {
+    assert_eq!(papers_of(pool, doi).await, 0, "{what}: a papers row");
+    assert_eq!(claims_of(pool, doi).await, vec![], "{what}: claims");
+}
+
+/// The text a refusal carries to the HTTP caller.
+fn refusal_text(body: &Value) -> String {
+    ["message", "reason"]
+        .iter()
+        .find_map(|k| body["details"][k].as_str())
+        .unwrap_or_else(|| panic!("a refusal carries its text: {body}"))
+        .to_string()
+}
+
+/// The tool's message without the correlation id its server adds to a database
+/// refusal, which is per call and names that server's own log.
+fn without_correlation_id(message: &str) -> String {
+    match message.split_once(" (correlation id ") {
+        Some((head, tail)) => {
+            let (_, rest) = tail.split_once(')').expect("the id's parenthesis closes");
+            format!("{head}{rest}")
+        }
+        None => message.to_string(),
+    }
+}
+
+/// An answer with the two fields that name the caller's own rows blanked.
+fn comparable(mut answer: Value) -> Value {
+    for field in ["paper_id", "ingested_by"] {
+        assert!(answer[field].is_string(), "{field} is reported: {answer}");
+        answer[field] = json!("*");
+    }
+    answer
+}
+
+/// A member's team ingest over HTTP: authored by the TOKEN's agent, signed by
+/// the API's key, owned by the team, unreadable to a stranger; and the answer
+/// is the tool's own for the same document ingested by another team's member.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_team_ingest_is_the_callers_signed_by_the_api_and_the_teams_only(pool: PgPool) {
+    let s = surfaces(&pool).await;
+    let (member, _) = fixture::seed_human_operator(&pool, "wt-member").await;
+    let (other, _) = fixture::seed_human_operator(&pool, "wt-other").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "wt-stranger").await;
+    let team = fixture::verb_team_group(&pool, "write twin team", member).await;
+    let other_team = fixture::verb_team_group(&pool, "write twin other team", other).await;
+
+    for (path, doi, claims) in [
+        (INLINE, "10.9999/wt-team-inline", 4),
+        (SPINE, "10.9999/wt-team-spine", 3),
+    ] {
+        let (status, answer) = post(
+            &s.router,
+            path,
+            Some(&writer(member)),
+            &body(path, doi, json!({ "visibility": "team", "group_id": team })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+        assert_eq!(answer["ingested_by"], member.to_string(), "{path}");
+
+        let rows = claims_of(&pool, doi).await;
+        assert_eq!(rows.len(), claims, "{path}: {rows:?}");
+        for row in &rows {
+            assert_eq!(
+                *row,
+                (member, Some(s.signer), team, "group".to_string(), true),
+                "{path}: authored by the token's agent, signed by the API, owned by the team"
+            );
+        }
+        // Every edge the ingest wrote is signed by the API's key too.
+        let foreign: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM edges e WHERE e.signer_id IS DISTINCT FROM $2 \
+               AND (e.source_id IN (SELECT id FROM claims WHERE $1 = ANY(labels)) \
+                 OR e.target_id IN (SELECT id FROM claims WHERE $1 = ANY(labels)))",
+        )
+        .bind(format!("doi:{doi}"))
+        .bind(s.signer)
+        .fetch_one(&pool)
+        .await
+        .expect("edges");
+        assert_eq!(foreign, 0, "{path}: edges not signed by the API");
+
+        // The stranger is answered as for a document nobody holds; a member is
+        // not, so the reading is not vacuous.
+        for (who, agent, sees) in [("member", member, true), ("stranger", stranger, false)] {
+            let id: Uuid =
+                sqlx::query_scalar("SELECT id FROM claims WHERE $1 = ANY(labels) LIMIT 1")
+                    .bind(format!("doi:{doi}"))
+                    .fetch_one(&pool)
+                    .await
+                    .expect("a claim");
+            let resp = s
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/claims/{id}/verify"))
+                        .header("authorization", format!("Bearer {}", writer(agent)))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let expected = if sees {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(resp.status(), expected, "{path}: {who}");
+        }
+
+        let by_tool = tool(
+            &s.server,
+            path,
+            other,
+            &body(
+                path,
+                doi,
+                json!({ "visibility": "team", "group_id": other_team }),
+            ),
+        )
+        .await
+        .expect("the tool ingests the same document for the other team");
+        assert_eq!(
+            comparable(answer),
+            comparable(by_tool),
+            "{path}: the route and the tool disagree"
+        );
+    }
+}
+
+/// The refusals a caller can meet, on both surfaces, with one text, and
+/// nothing written by either.
+#[sqlx::test(migrations = "../../migrations")]
+async fn refusals_carry_the_tools_text_and_write_nothing(pool: PgPool) {
+    let s = surfaces(&pool).await;
+    let (caller, _) = fixture::seed_human_operator(&pool, "wt-refused").await;
+    let (admin, _) = fixture::seed_human_operator(&pool, "wt-admin").await;
+    let foreign = fixture::verb_team_group(&pool, "not the caller's team", admin).await;
+    let read_only = fixture::verb_team_group(&pool, "caller only reads", admin).await;
+    fixture::verb_team_group_add(&pool, read_only, caller, "reader").await;
+
+    let bad = StatusCode::BAD_REQUEST;
+    for (case, extra, class) in [
+        ("visibility", json!({ "visibility": "everyone" }), Some(bad)),
+        (
+            "workflow",
+            json!({ "visibility": "private", "workflow_id": Uuid::new_v4() }),
+            None,
+        ),
+        (
+            "foreign",
+            json!({ "visibility": "team", "group_id": foreign }),
+            None,
+        ),
+        (
+            "reader",
+            json!({ "visibility": "team", "group_id": read_only }),
+            None,
+        ),
+        // No licence is recorded, so its text may not be republished (LIC05).
+        (
+            "licence",
+            json!({ "visibility": "public" }),
+            Some(StatusCode::FORBIDDEN),
+        ),
+    ] {
+        for path in [INLINE, SPINE] {
+            let doi = format!("10.9999/wt-refused-{case}");
+            let args = body(path, &doi, extra.clone());
+            let refused = tool(&s.server, path, caller, &args)
+                .await
+                .expect_err("the tool refuses");
+            let (status, answer) = post(&s.router, path, Some(&writer(caller)), &args).await;
+            match class {
+                Some(class) => assert_eq!(status, class, "{case} {path}: {answer}"),
+                None => assert!(
+                    [bad, StatusCode::FORBIDDEN].contains(&status),
+                    "{case} {path}: {status} {answer}"
+                ),
+            }
+            assert_eq!(
+                refusal_text(&answer),
+                without_correlation_id(&refused),
+                "{case} {path}"
+            );
+            assert_nothing_written(&pool, &doi, &format!("{case} {path}")).await;
+        }
+    }
+}
+
+/// No token is a 401, a token without `claims:write` a 403, and an API with no
+/// signing key a 503: each before anything is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_token_no_scope_and_no_key_write_nothing(pool: PgPool) {
+    let keyed = surfaces(&pool).await;
+    let keyless = surfaces_keyed(&pool, false).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "wt-gates").await;
+    let reader = common::mint_token_with_agent(&["claims:read"], agent);
+    let full = writer(agent);
+    for (path, doi) in [
+        (INLINE, "10.9999/wt-gates-inline"),
+        (SPINE, "10.9999/wt-gates-spine"),
+    ] {
+        let args = body(path, doi, json!({ "visibility": "private" }));
+        for (what, router, token, expected) in [
+            ("no token", &keyed.router, None, StatusCode::UNAUTHORIZED),
+            (
+                "read scope",
+                &keyed.router,
+                Some(&reader),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "no key",
+                &keyless.router,
+                Some(&full),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let (status, answer) = post(router, path, token.map(String::as_str), &args).await;
+            assert_eq!(status, expected, "{path} {what}: {answer}");
+            assert_nothing_written(&pool, doi, &format!("{path} {what}")).await;
+        }
+        // Control: the same body, keyed and scoped, is written.
+        let (status, answer) = post(&keyed.router, path, Some(&full), &args).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+        assert_eq!(papers_of(&pool, doi).await, 1, "{path}");
+    }
+}
+
+/// `wait: false` is a 202 with the tool's `queued` body, and the walk then
+/// lands under the announced id, still the caller's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_queued_ingest_is_accepted_and_lands_as_the_caller(pool: PgPool) {
+    let s = surfaces(&pool).await;
+    let (caller, home) = fixture::seed_agent_with_group(&pool, "wt-queued").await;
+    let doi = "10.9999/wt-queued";
+    let args = body(
+        INLINE,
+        doi,
+        json!({ "visibility": "private", "wait": false }),
+    );
+    let (status, answer) = post(&s.router, INLINE, Some(&writer(caller)), &args).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["status"], "queued", "{answer}");
+    assert_eq!(answer["document_key"], doi, "{answer}");
+
+    let mut rows = Vec::new();
+    for _ in 0..120 {
+        rows = claims_of(&pool, doi).await;
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(rows.len(), 4, "the detached walk landed whole: {rows:?}");
+    for row in &rows {
+        assert_eq!(
+            *row,
+            (caller, Some(s.signer), home, "group".to_string(), true)
+        );
+    }
+    let paper: Uuid = sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1")
+        .bind(doi)
+        .fetch_one(&pool)
+        .await
+        .expect("the paper");
+    assert_eq!(answer["paper_id"], paper.to_string());
+}

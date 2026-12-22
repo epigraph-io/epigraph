@@ -1409,6 +1409,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "recall_with_context",
         &["recall_with_context_query_embedding"],
     ),
+    // no SQL: `from_state` only gathers the pools and the signing key the
+    // write core runs on (backlog fff61b9e). The core then takes the viewer,
+    // and its writes run on a transaction stamped with the token's agent.
+    (
+        "mcp_write_twins.rs",
+        "ingest_document_inline",
+        &["McpWriteHost::from_state"],
+    ),
+    (
+        "mcp_write_twins.rs",
+        "ingest_document_spine",
+        &["McpWriteHost::from_state"],
+    ),
     // The Rulings Docket write path (backlog f717ae8c) left this directory
     // for `epigraph-service`'s `rulings_docket::record` (backlog 3ed8be55),
     // whose doc carries the reasons its gate's and write's unviewed calls had

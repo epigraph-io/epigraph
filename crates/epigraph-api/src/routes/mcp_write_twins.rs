@@ -1,0 +1,209 @@
+//! HTTP twins of MCP WRITE tools that had no `/api/v1` route (backlog
+//! fff61b9e; the Explorer spec, 2026-09-15, section 8.2):
+//!
+//! | route | MCP tool |
+//! |---|---|
+//! | `POST /api/v1/ingest/document` | `ingest_document_inline` |
+//! | `POST /api/v1/ingest/document/spine` | `ingest_document_spine` |
+//!
+//! # One implementation, two surfaces
+//!
+//! Each handler deserializes the tool's own parameter type, runs the request
+//! the tool runs (`epigraph_service::ingest::{prepare_ingest,
+//! ingest_document_spine_request}`) and serializes the tool's own answer. No
+//! query, validation or tenancy decision is made in this file.
+//!
+//! The caller is the author; the API's own key signs
+//! ([`crate::mcp_write_host`]). Each route takes the scope of its tool's entry
+//! in `epigraph_service::catalog::SCOPE_MAP` through the scope extractor, so a
+//! token without it is a 403 before the body is parsed. A token carrying an
+//! elevation claim is refused by the elevated-access layer, as the tools
+//! refuse one: elevation is read-only.
+//!
+//! # `/api/v1/ingest/document` is not `/ingest/paper`
+//!
+//! `POST /api/v1/ingest/paper` takes a PDF and queues an extraction job for an
+//! administrator. This takes an extraction that is already structured.
+//!
+//! # Waited for, or queued
+//!
+//! As for the tool, the walk runs in the request unless `wait` is `false`:
+//! then the answer is a 202 with the tool's `queued` body. The API does not
+//! drain detached tasks at shutdown, so a queued walk still running when the
+//! process stops is lost WHOLE (it is one transaction) and must be sent again.
+//!
+//! # Not routed
+//!
+//! `ingest_document` reads a path on the serving process's own disk, and
+//! `sweep_semantic_duplicates` runs on a privileged maintenance session as the
+//! server's own agent. Neither gets a route, by decision; the spec's section
+//! 8.2 records both.
+
+use axum::{extract::State, http::StatusCode, Json};
+
+use crate::errors::ApiError;
+use crate::mcp_write_host::McpWriteHost;
+use crate::middleware::bearer::{RequireScopeWrite, ViewerExtractor};
+use crate::state::AppState;
+use epigraph_db::DbError;
+use epigraph_service::errors::{Fault, ServiceError};
+use epigraph_service::ingest::{
+    IngestDocumentInlineParams, IngestDocumentSpineParams, IngestDocumentSpineResponse,
+};
+
+/// Every twin here: its route, and the MCP tool it answers for. Each handler
+/// takes [`RequireScopeWrite`], which must be the tool's scope (unit test
+/// `every_write_twin_requires_its_tools_scope`).
+pub const TWINS: &[(&str, &str)] = &[
+    ("POST /api/v1/ingest/document", "ingest_document_inline"),
+    (
+        "POST /api/v1/ingest/document/spine",
+        "ingest_document_spine",
+    ),
+];
+
+/// A write core's error over HTTP. A refusal with designed text is a 400 or a
+/// 403 carrying it verbatim, as the tool answers it. A repository error is
+/// answered as every HTTP write route answers one (`ApiError::from`: a coded
+/// refusal by its class, anything else redacted), except for the two whose MCP
+/// answer that mapping would change:
+///
+/// * `InvalidData` keeps the tool's text, as a plain 400;
+/// * `NotFound` is a fault, not a 404: a write core answers a row the CALLER
+///   named and cannot read with designed text of its own, so one that reaches
+///   here is a row the server expected, and its id stays in the log.
+fn from_service(e: ServiceError) -> ApiError {
+    match e {
+        ServiceError::InvalidParams(message) => ApiError::BadRequest { message },
+        ServiceError::Denied(reason) => ApiError::Forbidden { reason },
+        ServiceError::Internal(message) => ApiError::InternalError { message },
+        ServiceError::InternalLogged { message, cause } => ApiError::InternalError {
+            message: format!("{message}: {cause}"),
+        },
+        ServiceError::Repository(e)
+        | ServiceError::Write(e)
+        | ServiceError::Fault(Fault::Db(e)) => match e {
+            DbError::InvalidData { reason } => ApiError::BadRequest { message: reason },
+            e @ DbError::NotFound { .. } => ApiError::InternalError {
+                message: e.to_string(),
+            },
+            e => ApiError::from(e),
+        },
+        ServiceError::Fault(Fault::Sqlx(e)) => ApiError::from(DbError::from(e)),
+    }
+}
+
+/// `e` with `note` appended to the text its body carries; a redacted fault has
+/// a fixed body and is returned unchanged.
+fn with_note(e: ApiError, note: &str) -> ApiError {
+    match e {
+        ApiError::BadRequest { message } => ApiError::BadRequest {
+            message: format!("{message}. {note}"),
+        },
+        ApiError::Forbidden { reason } => ApiError::Forbidden {
+            reason: format!("{reason}. {note}"),
+        },
+        ApiError::Conflict { reason } => ApiError::Conflict {
+            reason: format!("{reason}. {note}"),
+        },
+        other => other,
+    }
+}
+
+/// `POST /api/v1/ingest/document`: MCP `ingest_document_inline`.
+pub async fn ingest_document_inline(
+    RequireScopeWrite(auth): RequireScopeWrite,
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    Json(params): Json<IngestDocumentInlineParams>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let host = McpWriteHost::from_state(&state)?;
+    let (extraction, options) = params.into_parts();
+    let (prepared, viewer) = epigraph_service::ingest::prepare_ingest(
+        &host,
+        &viewer,
+        "ingest_document_inline",
+        extraction,
+        options,
+        Some(&auth),
+    )
+    .await
+    .map_err(from_service)?;
+    if !prepared.waits() {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(prepared.queue(&host, viewer, Some(&auth))),
+        ));
+    }
+    let answer = prepared
+        .run(&host, &viewer, Some(&auth))
+        .await
+        .map_err(|e| with_note(from_service(e), &prepared.nothing_written_note()))?;
+    let answer = serde_json::to_value(answer).map_err(|e| ApiError::InternalError {
+        message: format!("serialize the ingest answer: {e}"),
+    })?;
+    Ok((StatusCode::OK, Json(answer)))
+}
+
+/// `POST /api/v1/ingest/document/spine`: MCP `ingest_document_spine`.
+pub async fn ingest_document_spine(
+    RequireScopeWrite(auth): RequireScopeWrite,
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    Json(params): Json<IngestDocumentSpineParams>,
+) -> Result<Json<IngestDocumentSpineResponse>, ApiError> {
+    let host = McpWriteHost::from_state(&state)?;
+    epigraph_service::ingest::ingest_document_spine_request(&host, &viewer, params, Some(&auth))
+        .await
+        .map(Json)
+        .map_err(from_service)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_write_twin_requires_its_tools_scope() {
+        for (route, tool) in TWINS {
+            assert_eq!(
+                epigraph_service::catalog::required_scope(tool),
+                Some("claims:write"),
+                "{route} takes RequireScopeWrite, which must be `{tool}`'s scope"
+            );
+        }
+    }
+
+    /// A row the server expected and did not find is a redacted fault, and a
+    /// driver error never reaches a body.
+    #[test]
+    fn a_fault_is_redacted_and_a_refusal_is_not() {
+        let missing = from_service(ServiceError::Write(DbError::NotFound {
+            entity: "claim".into(),
+            id: uuid::Uuid::nil(),
+        }));
+        assert!(
+            matches!(missing, ApiError::InternalError { .. }),
+            "{missing:?}"
+        );
+        let invalid = with_note(
+            from_service(ServiceError::Write(DbError::InvalidData {
+                reason: "bad axis".into(),
+            })),
+            "Nothing was written.",
+        );
+        assert!(
+            matches!(&invalid, ApiError::BadRequest { message }
+                if message == "bad axis. Nothing was written."),
+            "{invalid:?}"
+        );
+        let denied = from_service(ServiceError::Write(DbError::Refused {
+            kind: epigraph_db::RefusalKind::Authority,
+            message: "not yours".into(),
+        }));
+        assert!(
+            matches!(&denied, ApiError::Forbidden { reason } if reason == "not yours"),
+            "{denied:?}"
+        );
+    }
+}

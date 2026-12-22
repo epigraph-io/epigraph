@@ -246,6 +246,16 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
         "mcp_twins::recall_with_context",
         Via("claims:read", "require_claims_read"),
     ),
+    // The HTTP twins of the MCP document ingest writes (backlog fff61b9e),
+    // under those tools' scope.
+    (
+        "mcp_write_twins::ingest_document_inline",
+        Scope("claims:write"),
+    ),
+    (
+        "mcp_write_twins::ingest_document_spine",
+        Scope("claims:write"),
+    ),
     // Pure computation over the body, gated anyway: it is MCP
     // `structure_source`'s HTTP twin and carries that tool's scope.
     (

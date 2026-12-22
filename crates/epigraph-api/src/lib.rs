@@ -7,6 +7,8 @@ pub mod errors;
 #[cfg(feature = "db")]
 pub mod jobs_drain;
 pub mod llm_provider;
+#[cfg(feature = "db")]
+pub mod mcp_write_host;
 pub mod metrics;
 pub mod middleware;
 #[cfg(feature = "db")]

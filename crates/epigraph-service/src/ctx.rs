@@ -163,6 +163,34 @@ impl Ctx {
         }
     }
 
+    /// The context of a front end that authors NOTHING as itself (the HTTP
+    /// API, ruling becec449): every write it makes is the authenticated
+    /// caller's, and `signer` only attests it, as the agent `signer_id`.
+    ///
+    /// The resolved-agent cell is filled here, because that front end already
+    /// resolved which agent holds the key, by the edge verifier's admission
+    /// rule (`epigraph-api`'s `edge_signer::resolve_signer_agent`).
+    /// [`Self::agent_id`] would look the agent up by the key as an IDENTITY key
+    /// instead, and for a key registered as a separate `agent_keys` signing
+    /// key it would find no agent and create one, which would then sign under
+    /// the wrong id.
+    ///
+    /// `Self::write_identity(None, ..)` on this context names the SIGNER, so a
+    /// caller of this constructor must always pass the request's token. The
+    /// one caller outside this crate is pinned by the MCP crate's
+    /// `tests/write_identity_ratchet.rs`.
+    #[must_use]
+    pub fn for_attesting_signer(
+        pool: PgPool,
+        scoped: epigraph_db::ScopedPool,
+        signer: Arc<AgentSigner>,
+        signer_id: uuid::Uuid,
+    ) -> Self {
+        let mut ctx = Self::new(pool, signer, None).with_scoped_pool(scoped);
+        ctx.agent_db_id = Arc::new(Mutex::new(Some(signer_id)));
+        ctx
+    }
+
     /// Attach a [`epigraph_db::ScopedPool`]: the only way `self.scoped`
     /// becomes `Some`, and therefore the only way [`Self::read_as`] and
     /// [`begin_author_stamped_tx`] can stamp a connection.
@@ -201,7 +229,8 @@ impl Ctx {
 
     /// Fill the resolved-agent cell as a successful [`Self::agent_id`] would,
     /// without a database. Test builds only (`test-support`): production code
-    /// resolves the agent from its identity key, never from a caller's id.
+    /// resolves the agent from its identity key, or, for a front end that only
+    /// attests, names it at construction ([`Self::for_attesting_signer`]).
     #[cfg(feature = "test-support")]
     pub async fn seed_agent_id_for_tests(&self, id: uuid::Uuid) {
         *self.agent_db_id.lock().await = Some(id);

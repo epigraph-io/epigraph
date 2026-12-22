@@ -21,6 +21,17 @@ const INGEST: &[(&str, &str)] = &[
     ("paper_already_ingested_on", "ingest.rs"),
 ];
 
+/// As [`INGEST`], for the document-ingest request (backlog fff61b9e) that MCP
+/// `ingest_document_inline` / `POST /api/v1/ingest/document` and
+/// `ingest_document_spine` / `POST /api/v1/ingest/document/spine` run.
+const INGEST_REQUEST: &[(&str, &str)] = &[
+    ("prepare_ingest", "ingest_request.rs"),
+    ("ingest_document_spine_request", "ingest_request.rs"),
+    ("queued_response", "ingest_request.rs"),
+    ("extraction_atomicity", "ingest_request.rs"),
+    ("preflight_workflow", "ingest_request.rs"),
+];
+
 /// As [`INGEST`], for the claim reads and the alternative-set suggestions.
 const CLAIMS_READ_AND_ALTERNATIVE_SETS: &[(&str, &str)] = &[
     ("undecomposed_claims_page", "claims_read.rs"),
@@ -77,6 +88,12 @@ const IDENTIFIERS: &[(&str, &str)] = &[
 
 /// The HTTP twins of the MCP read tools.
 const TWINS: &str = "epigraph-api/src/routes/mcp_twins.rs";
+
+/// The HTTP twins of the MCP write tools, and the host their cores run on.
+const WRITE_TWINS: &[&str] = &[
+    "epigraph-api/src/routes/mcp_write_twins.rs",
+    "epigraph-api/src/mcp_write_host.rs",
+];
 
 fn crates_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -171,6 +188,22 @@ fn the_ingest_twin_cores_live_in_the_service_crate() {
         !twins_source().contains(concat!("epigraph", "_mcp::tools::ingestion")),
         "{TWINS} still calls the MCP crate's ingestion module"
     );
+}
+
+/// Backlog fff61b9e: the ingest request the write twins share with the MCP
+/// tools lives in `epigraph_service::ingest`, and the twins reach nothing
+/// through the MCP crate.
+#[test]
+fn the_ingest_request_core_lives_in_the_service_crate() {
+    let problems = misplaced(INGEST_REQUEST);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    for file in WRITE_TWINS {
+        let text = std::fs::read_to_string(crates_root().join(file)).expect("read a write twin");
+        assert!(
+            !text.contains(concat!("epigraph", "_mcp")),
+            "{file} names the MCP crate"
+        );
+    }
 }
 
 /// Backlog 36c354e5: the claim-read and alternative-set twins' cores live in
