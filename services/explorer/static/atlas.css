@@ -483,7 +483,11 @@
    the same --atlas-* tokens as the canvas, set as SVG attributes by atlas.js. */
 .atlas__views {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
+}
+.atlas__views[hidden] {
+  display: none;
 }
 .atlas__back {
   margin-bottom: 0.5rem;
@@ -496,6 +500,19 @@
 }
 .atlas__timeline-tick {
   font-size: 10px;
+}
+.atlas__timeline-lane {
+  font-size: 15px;
+}
+.atlas__views button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--bg);
+}
+.atlas__list li.atlas__source--here {
+  flex-wrap: wrap;
+  border-left: 3px solid var(--atlas-accent, #2d5f8a);
+  padding-left: 0.5rem;
 }
 .atlas__timeline-dot {
   cursor: pointer;
