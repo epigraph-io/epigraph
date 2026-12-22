@@ -315,6 +315,101 @@ async fn an_outside_group_decomposition_does_not_make_a_claim_compound(pool: PgP
     );
 }
 
+/// Migration 442, the PRINCIPAL path and the public-child case. A
+/// `decomposes_to` edge between two PUBLIC claims is owned by the WRITER's
+/// group (migration 120 case (i): `owner_group_id := COALESCE(writer_group,
+/// world)`; world only when there is no principal). So who writes the
+/// decomposition decides who owns the edge, and the role follows: a caller's
+/// OWN public decomposition is owned by its group and counts, while an
+/// OUTSIDER decomposing the same public claim — even into a PUBLIC child —
+/// writes an edge owned by the OUTSIDER's group, which does not match the
+/// claim's group and is inert. The outsider cannot flip the claim to compound,
+/// so belief is not frozen. (A world-owned edge, the one the world-group clause
+/// admits, arises only from a no-principal/system write, which is trusted.)
+/// This writes the edges through `begin_as`, exactly as a request does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_decomposition_counts_for_the_owner_but_not_for_an_outsider(pool: PgPool) {
+    let (owner, t) = fixture::seed_agent_with_group(&pool, "m442pub-owner").await;
+    let (outsider, _bg) = fixture::seed_agent_with_group(&pool, "m442pub-outsider").await;
+    // A team's PUBLIC claim (visibility public, owned by the team), and two
+    // public children — one each so the two decompositions are independent.
+    let parent = claim(&pool, owner, t, "public", "team public parent").await;
+    let outsider_child = claim(&pool, outsider, _bg, "public", "outsider public child").await;
+    let owner_child = claim(&pool, owner, t, "public", "owner public child").await;
+
+    let url = fixture::database_url_for(&pool).await;
+    async fn write_decomposition(
+        pool: &PgPool,
+        url: &str,
+        agent: Uuid,
+        parent: Uuid,
+        child: Uuid,
+    ) -> Uuid {
+        let viewer = Viewer::resolve(pool, agent).await.expect("resolve writer");
+        let scoped =
+            ScopedPool::connect_downgraded_for_tests(url, SessionGucMode::Session, "epigraph_app")
+                .await
+                .expect("writer ScopedPool");
+        let mut tx = scoped.begin_as(&viewer).await.expect("writer tx");
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                relationship, valid_from) \
+             VALUES ($1, 'claim', $2, 'claim', 'decomposes_to', now() - interval '1 day')",
+        )
+        .bind(parent)
+        .bind(child)
+        .execute(&mut *tx)
+        .await
+        .expect("writer inserts decomposition");
+        let edge_owner: Uuid = sqlx::query_scalar(
+            "SELECT owner_group_id FROM edges WHERE source_id = $1 AND target_id = $2",
+        )
+        .bind(parent)
+        .bind(child)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("edge owner");
+        tx.commit().await.expect("commit writer");
+        edge_owner
+    }
+
+    // 1) The OUTSIDER decomposes the public claim into a PUBLIC child.
+    let outsider_edge_owner =
+        write_decomposition(&pool, &url, outsider, parent, outsider_child).await;
+    let mut su = pool.acquire().await.expect("acquire");
+    let is_compound_after_outsider: bool =
+        sqlx::query_scalar("SELECT public.epigraph_claim_is_compound($1)")
+            .bind(parent)
+            .fetch_one(&mut *su)
+            .await
+            .expect("definer after outsider");
+    assert_ne!(
+        outsider_edge_owner, t,
+        "the outsider's public decomposition is owned by the outsider's group, not the claim's"
+    );
+    assert!(
+        !is_compound_after_outsider,
+        "an outsider's public->public decomposition does not make the claim a compound"
+    );
+
+    // 2) The OWNER decomposes the same public claim into its own public child.
+    let owner_edge_owner = write_decomposition(&pool, &url, owner, parent, owner_child).await;
+    let is_compound_after_owner: bool =
+        sqlx::query_scalar("SELECT public.epigraph_claim_is_compound($1)")
+            .bind(parent)
+            .fetch_one(&mut *su)
+            .await
+            .expect("definer after owner");
+    assert_eq!(
+        owner_edge_owner, t,
+        "the owner's public decomposition is owned by the claim's own group"
+    );
+    assert!(
+        is_compound_after_owner,
+        "the owner's own public decomposition makes the claim a compound"
+    );
+}
+
 /// Migration 193's definer, as the catalog holds it: maintenance-owned
 /// SECURITY DEFINER, STABLE, pinned to `pg_catalog, pg_temp` (172's form; no
 /// `public` on the path, `pg_temp` last), not EXECUTE-able by PUBLIC, and
