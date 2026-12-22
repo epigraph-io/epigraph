@@ -4,10 +4,11 @@
 //!
 //! * The foreign key: deferred, validated, no referential action.
 //! * `SR04`: a claim that is current after a statement carries no record.
-//! * A reopen that leaves the record behind has it cleared, and audited.
+//! * A reopen that leaves the record behind has it cleared, and every reopen
+//!   of a claim with a record is audited by the database alone.
 //! * `SR02`: a non-privileged session does not change the record of a claim
 //!   that was already retired, except to point a revision at its successor in
-//!   the transaction that retired it.
+//!   the transaction that retired it, and does not reopen a retraction.
 //! * The migration does not block reads of `claims`.
 //!
 //! The acts that write and clear the record are covered by
@@ -17,6 +18,8 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+use epigraph_core::ClaimId;
+use epigraph_db::ClaimRepository;
 use sqlx::{Connection, Executor, PgConnection, PgPool};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -35,6 +38,7 @@ async fn record(pool: &PgPool, claim: Uuid) -> Record {
     .expect("the claim's record")
 }
 
+const REOPEN: &str = "UPDATE claims SET is_current = true WHERE id = $1";
 const CLEARED: Record = (None, None, None, false, true);
 
 #[track_caller]
@@ -224,8 +228,8 @@ async fn a_claim_something_was_retired_into_is_not_deleted_alone(pool: PgPool) {
 }
 
 /// `SR04` on every session: no statement leaves a record on a current claim,
-/// by INSERT or by UPDATE, whichever column it names. A retraction is refused
-/// by 398's shape CHECK, as before.
+/// by INSERT or by UPDATE, whichever column it names. A privileged session's bare
+/// reopen of a retraction is refused by 398's shape CHECK, as before.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_current_claim_carries_no_record(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "rri-cur").await;
@@ -312,57 +316,216 @@ async fn a_current_claim_carries_no_record(pool: PgPool) {
     assert_eq!(record(&pool, z).await, CLEARED);
 }
 
-/// A reopen that does not name the record has it cleared and keeps the prior
-/// record in one audit row, on the application and on a privileged session. A
-/// reopen that clears the record itself adds no row.
+/// Every reopen of a retired claim keeps the prior record in one audit row, on
+/// the application and on a privileged session, whether the statement leaves
+/// the record (it is cleared) or clears it itself, and so does the workflow
+/// revival. A claim retired with no record has nothing to keep.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_reopen_that_leaves_the_record_clears_and_audits_it(pool: PgPool) {
-    const REOPEN: &str = "UPDATE claims SET is_current = true WHERE id = $1";
+async fn every_reopen_clears_the_record_and_is_audited(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "rri-reopen").await;
     let into = fixture::seed_group_claim(&pool, agent, group, "rri-reopen: into").await;
-    let [by_app, by_admin, explicit] = [
-        fixture::seed_group_claim(&pool, agent, group, "rri-reopen: app").await,
-        fixture::seed_group_claim(&pool, agent, group, "rri-reopen: admin").await,
-        fixture::seed_group_claim(&pool, agent, group, "rri-reopen: explicit").await,
-    ];
+    let clearing = format!(
+        "UPDATE claims SET is_current = true, {} WHERE id = $1",
+        epigraph_db::repos::claim::RETIREMENT_RECORD_CLEAR_SQL
+    );
     let mut conn = pool.acquire().await.expect("acquire");
-    for c in [by_app, by_admin, explicit] {
-        retire(&mut conn, c, "identity", Some(into), agent)
-            .await
-            .expect("retire");
+    for (form, sql) in [("bare", REOPEN), ("clearing", clearing.as_str())] {
+        for by_app in [true, false] {
+            let what = format!("{form}, by the application: {by_app}");
+            let c = fixture::seed_group_claim(&pool, agent, group, &what).await;
+            retire(&mut conn, c, "identity", Some(into), agent)
+                .await
+                .expect("retire");
+            let n = if by_app {
+                as_app(&pool, agent, group, |mut conn| async move {
+                    let n = run(&mut conn, sql, c).await;
+                    (conn, n)
+                })
+                .await
+            } else {
+                run(&mut conn, sql, c).await
+            };
+            assert_eq!(n.unwrap_or_else(|e| panic!("{what}: {e}")), 1);
+            assert_eq!(record(&pool, c).await, CLEARED, "{what}");
+            let audits = reopen_audits(&pool, c).await;
+            assert_eq!(audits.len(), 1, "{what}: one audit row: {audits:?}");
+            let (by, prior) = &audits[0];
+            assert_eq!(*by, by_app.then_some(agent), "{what}");
+            assert_eq!(prior["retired_kind"], "identity");
+            assert_eq!(prior["retired_into"], into.to_string());
+            assert_eq!(prior["retired_by"], agent.to_string());
+            assert!(prior["retired_at"].is_string(), "{prior}");
+        }
     }
 
-    assert_eq!(run(&mut conn, REOPEN, by_admin).await.expect("reopen"), 1);
-    let n = as_app(&pool, agent, group, |mut conn| async move {
-        let n = run(&mut conn, REOPEN, by_app).await;
-        (conn, n)
+    let step = fixture::seed_group_claim(&pool, agent, group, "rri-reopen: step").await;
+    let revived = as_app(&pool, agent, group, |mut conn| async move {
+        ClaimRepository::retire_for_workflow_deprecation(&mut *conn, ClaimId::from_uuid(step))
+            .await
+            .expect("the deprecation retires the step");
+        let r = ClaimRepository::revive_workflow_deprecation_retired(&mut *conn, step).await;
+        (conn, r)
     })
     .await;
-    assert_eq!(n.expect("the owner reopens its claim"), 1);
-    for (claim, actor) in [(by_admin, None), (by_app, Some(agent))] {
-        assert_eq!(record(&pool, claim).await, CLEARED);
-        let audits = reopen_audits(&pool, claim).await;
-        assert_eq!(audits.len(), 1, "one audit row: {audits:?}");
-        let (by, prior) = &audits[0];
-        assert_eq!(*by, actor);
-        assert_eq!(prior["retired_kind"], "identity");
-        assert_eq!(prior["retired_into"], into.to_string());
-        assert_eq!(prior["retired_by"], agent.to_string());
-        assert!(prior["retired_at"].is_string(), "{prior}");
-    }
+    assert!(revived.expect("the revival is not refused"));
+    let audits = reopen_audits(&pool, step).await;
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0].1["retired_kind"], "withdrawal");
 
-    run(
-        &mut conn,
-        &format!(
-            "UPDATE claims SET is_current = true, {} WHERE id = $1",
-            epigraph_db::repos::claim::RETIREMENT_RECORD_CLEAR_SQL
-        ),
-        explicit,
+    let bare = fixture::seed_group_claim(&pool, agent, group, "rri-reopen: untyped").await;
+    for sql in [
+        "UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL \
+          WHERE id = $1",
+        REOPEN,
+    ] {
+        assert_eq!(run(&mut conn, sql, bare).await.expect("flip"), 1);
+    }
+    assert_eq!(reopen_audits(&pool, bare).await, vec![]);
+}
+
+/// A non-privileged session does not reopen a retraction, whether the
+/// statement leaves the record or clears it (`SR02`). Other columns of the
+/// retracted claim stay writable.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retraction_is_not_reopened_by_the_application(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "rri-retract").await;
+    let y = fixture::seed_group_claim(&pool, agent, group, "rri-retract: y").await;
+    let x = fixture::seed_group_claim(&pool, agent, group, "rri-retract: x").await;
+    let clearing = format!(
+        "UPDATE claims SET is_current = true, {} WHERE id = $1",
+        epigraph_db::repos::claim::RETIREMENT_RECORD_CLEAR_SQL
+    );
+    let (bare, cleared, other) = as_app(&pool, agent, group, |mut conn| async move {
+        retire(&mut conn, x, "retraction", Some(y), agent)
+            .await
+            .expect("retract x");
+        let bare = run(&mut conn, REOPEN, x).await;
+        let cleared = run(&mut conn, &clearing, x).await;
+        let other = run(
+            &mut conn,
+            "UPDATE claims SET labels = ARRAY['rri'] WHERE id = $1",
+            x,
+        )
+        .await;
+        (conn, (bare, cleared, other))
+    })
+    .await;
+    assert_refused(bare, "42501", "SR02: ", "a bare reopen");
+    assert_refused(cleared, "42501", "SR02: ", "a clearing reopen");
+    assert_eq!(other.expect("another column"), 1);
+    assert_eq!(
+        record(&pool, x).await,
+        (Some("retraction".into()), Some(y), Some(agent), true, false)
+    );
+    assert_eq!(reopen_audits(&pool, x).await, vec![]);
+}
+
+/// The audit row is the database's word: the application role cannot write one
+/// by hand in any spelling, nor attach the audit function to a table of its
+/// own, and a maintenance session cannot back-date one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_the_reopen_writes_its_audit_row(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "rri-forge").await;
+    let row = |event: &str, by: &str, at: &str| {
+        format!(
+            "INSERT INTO security_events (event_type, agent_id, success, created_at) \
+             VALUES ('{event}', {by}, true, {at})"
+        )
+    };
+    let own = format!("'{agent}'");
+    let (forged, ordinary, attached) = as_app(&pool, agent, group, |mut conn| async move {
+        let mut forged = Vec::new();
+        for by in ["NULL", own.as_str()] {
+            for event in ["claim.reopen.transitional", " Claim.Reopen.Transitional "] {
+                forged.push(conn.execute(row(event, by, "now()").as_str()).await);
+            }
+        }
+        let ordinary = conn.execute(row("rri.other", &own, "now()").as_str()).await;
+        conn.execute("CREATE TEMP TABLE rri_claims (LIKE claims)")
+            .await
+            .expect("a table of its own");
+        let attached = conn
+            .execute(
+                "CREATE TRIGGER t AFTER UPDATE ON rri_claims FOR EACH ROW \
+                 EXECUTE FUNCTION public.epigraph_claims_reopen_audit()",
+            )
+            .await;
+        conn.execute("DROP TABLE rri_claims").await.expect("drop");
+        (conn, (forged, ordinary, attached))
+    })
+    .await;
+    assert_eq!(forged.len(), 4);
+    for r in forged {
+        assert_refused(r, "42501", "row-level security", "a hand-written row");
+    }
+    ordinary.expect("CALIBRATION: another event type of its own lands");
+    assert_refused(attached, "42501", "epigraph_claims_reopen_audit", "attach");
+
+    let dated = fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        let past = conn
+            .execute(
+                row(
+                    "claim.reopen.transitional",
+                    "NULL",
+                    "now() - interval '1 day'",
+                )
+                .as_str(),
+            )
+            .await;
+        let now = conn
+            .execute(row("claim.reopen.transitional", "NULL", "now()").as_str())
+            .await;
+        (conn, (past, now))
+    })
+    .await;
+    assert_refused(dated.0, "42501", "row-level security", "a back-dated row");
+    dated
+        .1
+        .expect("CALIBRATION: a maintenance row dated now lands");
+}
+
+/// Where the database records a `claims:admin` borrow's caller, the audit row
+/// names it beside the session principal; where it records none, it says
+/// nothing. The lookup is another migration's, so a stand-in is written here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_audit_names_a_recorded_borrow_caller(pool: PgPool) {
+    let (server, group) = fixture::seed_agent_with_group(&pool, "rri-server").await;
+    let (caller, _) = fixture::seed_agent_with_group(&pool, "rri-caller").await;
+    let borrowed = fixture::seed_group_claim(&pool, server, group, "rri-borrow: x").await;
+    let own = fixture::seed_group_claim(&pool, server, group, "rri-borrow: own").await;
+    pool.execute(
+        format!(
+            "CREATE OR REPLACE FUNCTION public.epigraph_admin_borrow_caller(p_claim uuid) \
+             RETURNS uuid LANGUAGE sql STABLE SECURITY DEFINER \
+             SET search_path = pg_catalog, pg_temp AS \
+             $$ SELECT '{caller}'::uuid WHERE p_claim = '{borrowed}'::uuid $$"
+        )
+        .as_str(),
     )
     .await
-    .expect("an act clears the record itself");
-    assert_eq!(record(&pool, explicit).await, CLEARED);
-    assert_eq!(reopen_audits(&pool, explicit).await, vec![]);
+    .expect("a stand-in for the recorded caller");
+    as_app(&pool, server, group, |mut conn| async move {
+        for c in [borrowed, own] {
+            retire(&mut conn, c, "withdrawal", None, server)
+                .await
+                .expect("retire");
+            run(&mut conn, REOPEN, c).await.expect("reopen");
+        }
+        (conn, ())
+    })
+    .await;
+    for (claim, expected) in [(borrowed, Some(caller.to_string())), (own, None)] {
+        let rows: Vec<(Option<Uuid>, bool, Option<String>)> = sqlx::query_as(
+            "SELECT agent_id, details ? 'borrow_caller', details ->> 'borrow_caller' \
+               FROM security_events \
+              WHERE event_type = 'claim.reopen.transitional' AND details ->> 'claim_id' = $1::text",
+        )
+        .bind(claim)
+        .fetch_all(&pool)
+        .await
+        .expect("audit rows");
+        assert_eq!(rows, vec![(Some(server), expected.is_some(), expected)]);
+    }
 }
 
 /// `SR02`: a co-writer of the group cannot, in a later transaction, re-type,
@@ -546,8 +709,8 @@ fn repo_file(rel: &str) -> String {
     .unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
-/// Every function and trigger of `public`, and `claims`' constraints and
-/// indexes.
+/// Every function, trigger and policy of `public`, and `claims`' constraints
+/// and indexes.
 async fn state(pool: &PgPool) -> BTreeSet<String> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT 'fn ' || p.oid::regprocedure::text || ' ' || md5(p.prosrc) || ' ' \
@@ -562,7 +725,11 @@ async fn state(pool: &PgPool) -> BTreeSet<String> {
            FROM pg_constraint WHERE conrelid = 'claims'::regclass \
          UNION ALL \
          SELECT 'idx ' || pg_get_indexdef(indexrelid) \
-           FROM pg_index WHERE indrelid = 'claims'::regclass",
+           FROM pg_index WHERE indrelid = 'claims'::regclass \
+         UNION ALL \
+         SELECT 'pol ' || tablename || ' ' || policyname || ' ' || permissive || ' ' || cmd || ' ' \
+                || COALESCE(qual, '-') || ' ' || COALESCE(with_check, '-') \
+           FROM pg_policies WHERE schemaname = 'public'",
     )
     .fetch_all(pool)
     .await
@@ -677,8 +844,8 @@ async fn it_refuses_a_dangling_pointer_and_its_undo_restores_the_state_below(poo
     let added: Vec<&String> = through.difference(&before).collect();
     assert_eq!(
         added.len(),
-        5,
-        "CALIBRATION: one function, two triggers, one key and one index: {added:?}"
+        8,
+        "CALIBRATION: two functions, three triggers, a key, an index and a policy: {added:?}"
     );
     assert!(
         before.is_subset(&through),

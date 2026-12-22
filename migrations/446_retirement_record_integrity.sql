@@ -43,24 +43,44 @@
 --       update trigger has no column list on purpose: its WHEN sees a column
 --       another BEFORE trigger changed. On every session:
 --         * REOPEN. A statement that makes a retired claim current and leaves
---           the record as it was has the record cleared, and the prior
---           record is kept in a `security_events` row
---           (`claim.reopen.transitional`). The un-mark, the workflow revival
---           and the withdrawal reversal clear the record themselves and
---           write their own audit; they add no row here.
+--           the record as it was has the record cleared.
 --         * SR04 (55000). A claim that is current after the statement carries
 --           none of the four columns.
 --         On a non-privileged session (398's test):
 --         * SR02 (42501). The record of a claim that was already retired is
---           not changed or cleared. The one change admitted is the second
---           half of a revision: `retired_into` going from NULL to the
---           successor, by the same retirer, in the transaction that retired
---           the claim (`retired_at = now()`).
+--           not changed or cleared while the claim stays retired. The one
+--           change admitted is the second half of a revision: `retired_into`
+--           going from NULL to the successor, by the same retirer, in the
+--           transaction that retired the claim (`retired_at = now()`).
+--         * SR02 also answers a reopen of a RETRACTION, however it is written.
+--           No act takes a retraction back, and its `retracted_by` edge would
+--           stay. (The un-mark needs a duplicate mark; the workflow revival
+--           needs the deprecation's marker; the retraction needs a current
+--           claim, so it never lands on either.)
 --       A privileged session may re-type a retired claim: the backfill
---       (`epigraph-operator type-retirements`) and its reverse do.
---       A RETRACTION on a current claim is left to 398's shape CHECK, which
---       refuses it (23514) as before: there is no act that takes a retraction
---       back, and its `retracted_by` edge would stay.
+--       (`epigraph-operator type-retirements`) and its reverse do. Its reopen
+--       of a retraction that leaves the record is 398's CHECK's to refuse
+--       (23514), as before.
+--   (4) THE AUDIT, `epigraph_claims_reopen_audit()`, AFTER UPDATE, on every
+--       session: a retired claim with a record that is made current leaves one
+--       `security_events` row (`claim.reopen.transitional`) with the record it
+--       had, whether the statement cleared the record or left it to (3).
+--         * `agent_id` is the session principal. On a claims:admin borrow that
+--           is the server agent, so the borrow's caller is in
+--           `details.borrow_caller` where the database records one
+--           (`epigraph_admin_borrow_caller(uuid)`, looked up at run time: a
+--           release without it writes no such key).
+--         * The un-mark and the withdrawal reversal also write a record of
+--           their own, so those acts leave two. Theirs says who asked and why;
+--           this one holds the four columns the reopen destroys, which theirs
+--           do not. It is not skipped for them: a skip would need a signal that
+--           any session could send. The workflow revival writes no other.
+--         * SECURITY DEFINER, so that (5) can reserve the event type. It takes
+--           no argument, writes only what the row held, and EXECUTE is revoked:
+--           the application role cannot call it or attach it to a table.
+--   (5) THE POLICY `security_events_claim_reopen_privileged`: a row of that
+--       type is a definer's or a maintenance session's, dated at its insert
+--       (396's shape), so the application role cannot write one by hand.
 --
 -- NOT DONE HERE. Existing rows are not judged (a retirement not yet typed is
 -- valid, and so is a raw flip that writes no kind). The shape of the pointer
@@ -80,7 +100,12 @@
 -- index first, by hand and outside a transaction:
 --   CREATE INDEX CONCURRENTLY claims_retired_into_idx ON public.claims
 --       USING btree (retired_into) WHERE retired_into IS NOT NULL;
--- and this file keeps it.
+-- and this file keeps it. `security_events`: ACCESS EXCLUSIVE from (5), the last
+-- statement, to COMMIT; no scan. `claims` comes first, as in the acts, which
+-- write the claim before its audit row.
+--
+-- A reopen on a session whose principal has no `agents` row fails (23503,
+-- `security_events_agent_id_fkey`): the reopen is not left without its audit.
 --
 -- Needs 398. Either order with a binary that writes the typed record on
 -- every retire path. Re-states no existing function.
@@ -199,21 +224,20 @@ BEGIN
     END IF;
 
     IF v_current THEN
+        IF TG_OP = 'UPDATE' AND OLD.retired_kind = 'retraction'
+           AND NOT COALESCE(OLD.is_current, true)
+           AND NOT public.epigraph_session_is_privileged_writer() THEN
+            RAISE EXCEPTION 'SR02: claim % is retracted, and a retraction is not taken back; '
+                            'nothing was written', NEW.id
+                USING ERRCODE = '42501',
+                      HINT = 'State the claim again as a new claim.';
+        END IF;
         -- A retraction on a current row is 398's CHECK's to refuse.
         IF NOT v_recorded OR NEW.retired_kind = 'retraction' THEN
             RETURN NEW;
         END IF;
         IF TG_OP = 'UPDATE' AND NOT v_changed AND NOT COALESCE(OLD.is_current, true) THEN
-            -- Reopened by a statement that did not name the record.
-            INSERT INTO public.security_events (event_type, agent_id, success, details)
-            VALUES ('claim.reopen.transitional', public.epigraph_principal_id(), true,
-                    pg_catalog.jsonb_build_object(
-                        'claim_id', NEW.id,
-                        'prior', pg_catalog.jsonb_build_object(
-                            'retired_kind', OLD.retired_kind,
-                            'retired_into', OLD.retired_into,
-                            'retired_at', OLD.retired_at,
-                            'retired_by', OLD.retired_by)));
+            -- Reopened by a statement that did not name the record; (4) audits it.
             NEW.retired_kind := NULL;
             NEW.retired_into := NULL;
             NEW.retired_at := NULL;
@@ -238,16 +262,15 @@ BEGIN
         RAISE EXCEPTION 'SR02: claim % is already retired, and its retirement record is not '
                         'changed or cleared by a later write; nothing was written', NEW.id
             USING ERRCODE = '42501',
-                  HINT = 'The record says who retired the claim, when and into what. An act that '
-                         'makes the claim current again clears it.';
+                  HINT = 'The record says who retired the claim, when and into what.';
     END IF;
     RETURN NEW;
 END $$;
 REVOKE ALL ON FUNCTION public.epigraph_claims_retirement_record_integrity() FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_claims_retirement_record_integrity() IS
     'Migration 446 (backlog de65d02f): a current claim carries no retirement record (SR04; a '
-    'reopen that leaves the record has it cleared and audited), and a non-privileged session '
-    'does not change the record of an already retired claim (SR02). See the header.';
+    'reopen that leaves the record has it cleared), and a non-privileged session does not '
+    'change the record of an already retired claim or reopen a retraction (SR02). See the header.';
 
 CREATE OR REPLACE TRIGGER claims_retirement_record_integrity_insert
     BEFORE INSERT ON public.claims
@@ -267,3 +290,69 @@ CREATE OR REPLACE TRIGGER claims_retirement_record_integrity_update
               AND (NEW.retired_kind IS NOT NULL OR NEW.retired_into IS NOT NULL
                    OR NEW.retired_at IS NOT NULL OR NEW.retired_by IS NOT NULL)))
     EXECUTE FUNCTION public.epigraph_claims_retirement_record_integrity();
+
+-- -------------------------------------------------------------------
+-- (4) THE AUDIT OF A REOPEN
+-- -------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.epigraph_claims_reopen_audit()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    v_caller  uuid;
+    v_details jsonb;
+BEGIN
+    v_details := pg_catalog.jsonb_build_object(
+        'claim_id', OLD.id,
+        'prior', pg_catalog.jsonb_build_object(
+            'retired_kind', OLD.retired_kind,
+            'retired_into', OLD.retired_into,
+            'retired_at', OLD.retired_at,
+            'retired_by', OLD.retired_by));
+    -- Another migration's function, which this one does not need.
+    IF pg_catalog.to_regprocedure('public.epigraph_admin_borrow_caller(uuid)') IS NOT NULL THEN
+        EXECUTE 'SELECT public.epigraph_admin_borrow_caller($1)' INTO v_caller USING OLD.id;
+        IF v_caller IS NOT NULL THEN
+            v_details := v_details || pg_catalog.jsonb_build_object('borrow_caller', v_caller);
+        END IF;
+    END IF;
+    INSERT INTO public.security_events (event_type, agent_id, success, details, created_at)
+    VALUES ('claim.reopen.transitional', public.epigraph_principal_id(), true, v_details,
+            pg_catalog.now());
+    RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION public.epigraph_claims_reopen_audit() FROM PUBLIC;
+COMMENT ON FUNCTION public.epigraph_claims_reopen_audit() IS
+    'Migration 446 (backlog de65d02f): one claim.reopen.transitional security_events row, with '
+    'the retirement record the claim had, for every retired claim made current again.';
+
+CREATE OR REPLACE TRIGGER claims_retirement_record_reopen_audit
+    AFTER UPDATE ON public.claims
+    FOR EACH ROW
+    WHEN (NOT COALESCE(OLD.is_current, true) AND COALESCE(NEW.is_current, true)
+          AND (OLD.retired_kind IS NOT NULL OR OLD.retired_into IS NOT NULL
+               OR OLD.retired_at IS NOT NULL OR OLD.retired_by IS NOT NULL))
+    EXECUTE FUNCTION public.epigraph_claims_reopen_audit();
+
+-- Ownership, guarded as every such block since 060 is. No grant: a trigger
+-- fires without EXECUTE.
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_maintenance') THEN
+        EXECUTE 'ALTER FUNCTION public.epigraph_claims_reopen_audit() '
+                'OWNER TO epigraph_maintenance';
+    ELSE
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 446 audit '
+                     'function is owned by the migrating role.';
+    END IF;
+END $$;
+
+-- -------------------------------------------------------------------
+-- (5) THE EVENT TYPE IS THE DEFINER'S. Last: it locks `security_events`.
+-- -------------------------------------------------------------------
+DROP POLICY IF EXISTS security_events_claim_reopen_privileged ON public.security_events;
+CREATE POLICY security_events_claim_reopen_privileged ON public.security_events
+    AS RESTRICTIVE FOR INSERT TO PUBLIC
+    WITH CHECK (
+        lower(btrim(event_type)) <> 'claim.reopen.transitional'
+        OR ((SELECT public.epigraph_bypass()) AND created_at = pg_catalog.now())
+        OR ((SELECT public.epigraph_definer_bypass()) AND created_at = pg_catalog.now()));
