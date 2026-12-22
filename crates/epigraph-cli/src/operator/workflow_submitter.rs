@@ -452,7 +452,7 @@ pub async fn run(
             writeln!(
                 out,
                 "WARN\tcanonical_name={}\thead={}\t(the lineage head is not written by this \
-                 run; authority over the lineage follows the head's submitter, which this run \
+                 run; the next generation inherits the head's recorded submitter, which this run \
                  leaves as it is)",
                 r.canonical_name, r.head_id
             )?;
