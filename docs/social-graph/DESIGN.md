@@ -1,10 +1,11 @@
 # Social graph: person and organisation agents, relationship ties, and their privacy
 
 **Status:** Design (backlog 7b766668), revised 2026-12-22 to apply the operator's rulings of
-2026-12-19 on all fourteen sign-off points (section 12). Not implemented, and the build is on hold.
-It binds no code until the sign-off ruling is recorded on 7b766668. Section 1 ("Today") describes
-the schema as it is on `main`. Every other section is a proposal, and every name in it (table,
-column, function, tool, route, refusal code) is provisional.
+2026-12-19 on all fourteen sign-off points (section 12), and again the same day after an independent
+review. Not implemented, and the build is on hold. It binds no code until the sign-off ruling is
+recorded on 7b766668. Section 1 ("Today") describes the schema as it is on `main`. Every other
+section is a proposal, and every name in it (table, column, function, tool, route, refusal code) is
+provisional.
 
 ## 0. What this note decides, and what it does not
 
@@ -86,8 +87,9 @@ assertion, HTTP server, and MCP server mounted through the gateway. It adds noth
 
 - the verbs: create a person or organisation, write, end, correct and retire a tie, find and decide
   match candidates, erase; and all their validation and refusal codes;
-- the tables that hold no kernel row: `agent_match_candidates` (7.3), and the per-group enablement
-  record for sensitive types (5.3);
+- the tables that hold no kernel row: `agent_match_candidates` (7.3), what each relationship type
+  means beyond the kernel's flags (5.1), and the per-group enablement record for sensitive types
+  (5.3);
 - the three social reads (section 9);
 - the email-identifier secret (7.1), and the acceptance fixture (37fe2d67).
 
@@ -96,29 +98,41 @@ caller's stamped connection, never by SQL of its own.
 
 ### 2.2 What the kernel needs
 
-Each item is a rule about kernel rows, stated without reference to the social graph. The third
-column is its reason if the extension is never built. By the operator's rule that the kernel is
-never gated on a feature, each lands (or not) on that reason alone; the extension waits for them,
-never the reverse. The one exception is the social rows of K1: they are the feature's, and are in
-the kernel's registry because ruling 12.5 puts them there.
+Each item is stated as a rule about kernel rows, without naming the social graph. By the operator's
+rule that the kernel is never gated on a feature (f90ae7fe), an item is kernel work only if it has a
+reason of its own, and the extension waits for the kernel, never the reverse. The third column is
+that reason, and the fourth says how well it stands if the extension is never built. The social rows
+of K1 are the exception: they are the feature's, and are in the kernel's registry because ruling
+12.5 puts them there.
 
-| | Kernel change | Reason without this feature |
-|---|---|---|
-| K1 | `relation_registry` and `REGISTRY` gain descriptive columns (5.1), and rows for the relationship types | symmetry is a second hand-kept list today; readers cannot ask a relation's inverse |
-| K2 | a declared group on an edge is always recorded, and never widened by a re-meet or a plain UPDATE; a registered relation can require a declaration | 260's promise that a declared edge is not widened fails when an endpoint is scoped (section 1) |
-| K3 | `edge_evidence`, and a read rule that hides an edge citing evidence the viewer cannot read (6.2) | an edge can cite its evidence only in free-form `properties` today, and nothing bounds it by that evidence |
-| K4 | `agents.subject_kind`, with 405's CHECK restated (3.2) | the provenance route already creates organisations that no reader can tell from people |
-| K5 | `external_identifiers` gains the kind `agent`; `find_agent` takes an external id (7.1) | `agents.orcid` and `ror_id` are not in the crosswalk, so authors are matched by name |
-| K6 | agent merge, revert and erase functions over kernel rows (7.2, section 8) | duplicate author nodes exist now, and nothing erases an agent |
-| K7 | 396's audience estimate leaves out scoped agents (6.3) | it already counts other groups' scoped author nodes |
-| K8 | an agent-to-agent edge event is listed only to a viewer who may read the edge | the event list already leaks private agent edges (section 1) |
+| | Kernel change | Reason without this feature | Stands alone? |
+|---|---|---|---|
+| K1 | `relation_registry` and `REGISTRY` gain the neutral columns of 5.1, and rows for the relationship types | symmetry is a second hand-kept list today; readers cannot ask a relation's inverse | mostly: symmetry, inverse and `reserved` do; the social rows and the last three flags serve this feature first |
+| K2 | a declared group on an edge is always recorded, and never widened by a re-meet or a plain UPDATE; a registered relation can require a declaration | 260's promise that a declared edge is not widened fails when an endpoint is scoped (section 1) | yes. A fix for the recorded declaration is under way as a separate change; the requirement flag is not part of it |
+| K3 | `edge_evidence`, and a read rule: an edge must not reveal evidence the viewer cannot read (6.2) | an edge can cite its evidence only in free-form `properties` today, and nothing bounds it by that evidence | as a neutral guard for any edge that cites evidence; ties would be its first user |
+| K4 | `agents.subject_kind`, with 405's CHECK restated (3.2) | the provenance route already creates organisations that no reader can tell from people | partly: see below |
+| K5 | `external_identifiers` gains the kind `agent`; `find_agent` takes an external id (7.1) | `agents.orcid` and `ror_id` are not in the crosswalk, so authors are matched by name | yes: 34864fb5 needs a strong identifier |
+| K6-merge | agent merge and revert over kernel rows (7.2) | duplicate author nodes exist now | yes: 34864fb5 needs it |
+| K6-erase | agent erase over kernel rows (section 8), driven by a neutral registry flag, with an administrator's route and tool of its own (10.1) | nothing erases an agent, and a document's author can ask for it too | yes for an ingest author; most of its rows serve this feature |
+| K7 | 396's audience estimate leaves out scoped agents (6.3) | it already counts other groups' scoped author nodes | yes |
+| K8 | an agent-to-agent edge event is listed only to a viewer who may read the edge | the event list already leaks private agent edges (section 1) | yes. A fix is under way as a separate change |
 
-K3 and K4 are the two whose independent reason is weakest: without the social graph, little would
-use them yet. If the operator judges either to be a kernel mechanism built for one feature, the
-fallbacks are: for K3, the extension enforces the evidence rule in its own reads only, and the
-kernel readers (`traverse`, `get_neighborhood`, the edge list) then show a tie to a group member
-who cannot read its evidence; for K4, the extension keeps the kind in a table of its own, and
-`get_agent` cannot report it. This note proposes the kernel form of both (section 12, open question 1).
+Whether each item may be built while the social graph is on hold is the operator's to say (section
+12, open question 1). Whether K1's feature flags, K3, K4 and K6-erase belong in the kernel at all is
+open question 4. If the answer there is no, the fallbacks are:
+
+- K1's flags (`declared_group_required`, `evidence_required`, `erase_with_agent`): only the
+  extension's writer checks the first two, so another writer of a social relation is stopped by
+  `reserved` alone.
+- K3: the extension enforces the evidence rule in its own reads only, and the kernel readers
+  (`traverse`, `get_neighborhood`, the edge list) then show a tie to a group member who cannot read
+  its evidence.
+- K4: the extension keeps the kind in a table of its own. Three kernel rules then have nothing to
+  stand on: the schema cannot tell a person node from a malformed scoped row (3.2), `find_agent` and
+  `get_agent` cannot report the kind that 4e093f21 asks for, and the kernel's widening cannot know
+  that it must not publish the node (6.1).
+- K6-erase: the extension deletes only its own rows, and an administrator erases kernel rows by a
+  maintenance runbook. The erase is then not one transaction.
 
 ## 3. Agent kinds
 
@@ -189,8 +203,9 @@ second way to learn a registered human's name or that an account is a human, so:
   may name them. Both are the writer's statement, visible only to readers of the tie; neither is a
   disclosure by the system. Ties are group-only in the first version (6.1), which bounds it to the
   owning group.
-- **Consent.** The principal is not asked, and is not told: a tie about them is a group's private
-  note, like a claim about them (section 12, open question 6). They may ask for its erasure (section 8).
+- **Notice.** This design does not yet say whether a person is told that a group holds ties about
+  them, or who may ask what is held. A person who never learns of a record cannot ask for its
+  erasure (section 8), whether or not they are a user of the instance (section 12, open question 7).
 
 ## 4. Ties as `edges` rows
 
@@ -271,8 +286,8 @@ function, and moving it to that measure later changes no stored row.
 
 ### 4.5 When the evidence changes
 
-A claim is cited at one moment and can change later. The tie follows it on read; no job rewrites
-ties.
+A claim is cited at one moment and can change later. The tie follows it on read, and only a
+delete touches the tie's row.
 
 | Evidence claim | Effect on the tie |
 |---|---|
@@ -295,25 +310,27 @@ the tie cites. The group must still be able to clean up:
 ### 5.1 In the kernel's relation registry
 
 By ruling 12.5 the types are rows of 416's `relation_registry` and entries of the Rust `REGISTRY`,
-with no second registry: a tie is an edge, so its type is an edge relation. Both gain these columns,
-kept equal by the existing test (`relation_registry_416.rs`):
+with no second registry: a tie is an edge, so its type is an edge relation. That ruling names
+direction, symmetry, inverse and category. Both gain these columns, kept equal by the existing test
+(`relation_registry_416.rs`):
 
 | Column | Meaning | Value for an existing relation |
 |---|---|---|
-| `label` | display text | its name |
-| `symmetric` | stored once in canonical order; the inverse is itself | true for `contradicts`, `corroborates` (replacing `SYMMETRIC_CLAIM_RELATIONSHIPS`) |
+| `symmetric` | stored once in canonical order; the inverse is itself. A relation that is not symmetric is directed | true for `contradicts`, `corroborates` (replacing `SYMMETRIC_CLAIM_RELATIONSHIPS`) |
 | `inverse_name` | for a directed type, the name a reader may ask from the other end; never stored as an edge | NULL |
-| `transitive` | whether a reader may infer through it | false |
-| `category` | `epistemic`, `structural`, `social` or `sensitive` | `epistemic` or `structural` |
-| `external_term` | the FOAF, W3C ORG or schema.org term, for export. `prov_term` stays PROV-O only | NULL |
-| `domain_kinds`, `range_kinds` | the `subject_kind` values admitted when set | NULL (unconstrained) |
-| `roles` | the allowed values of `role` | empty |
+| `category` | `epistemic`, `structural`, `social` or `sensitive`: a description, which no kernel rule reads | `epistemic` or `structural` |
 | `reserved` | generic edge writers refuse the name | true for `CORROBORATED` |
 | `declared_group_required`, `evidence_required` | the database rules of 4.2 | false |
+| `erase_with_agent` | the edge is deleted when the agent at either end is erased (section 8) | true for `AFFILIATED_WITH`, `EMPLOYED_BY`, `MEMBER_OF`; false otherwise |
 
-Every social row has endpoint types `agent` to `agent`, `moves_belief = false`,
-`enforced_on_write = true`, and the last three flags true. `prov_term` is NULL: a tie is not a PROV
-relation, and the PROV-O export does not reach it (9.3).
+What only the social graph uses stays in the extension, keyed by the relation's name: the display
+label, whether the type is transitive, the endpoint kinds it admits, its role list, and its FOAF,
+W3C ORG or schema.org term. The extension's own test keeps that table equal to the registry's social
+rows.
+
+Every social row has endpoint types `agent` to `agent`, `moves_belief = false`, `enforced_on_write =
+true`, and the last four flags true. `prov_term` is NULL: a tie is not a PROV relation, and the
+PROV-O export does not reach it (9.3).
 
 The registry describes a name; the behaviour behind it stays in the extension. Adding a type is a
 kernel migration, as for any relation (054 already seeds an entity type, `synthesis`, whose table
@@ -331,7 +348,8 @@ read it (12.13). A writer who wants the tie writes it, citing that claim as evid
 
 The seed of 3999198e, plus the organisation relations of c83605cc. The external terms are proposed
 mappings, checked against the vocabularies before the migration lands. "Person" and "organisation"
-are the kinds a set `subject_kind` must match; an agent with none is admitted (3.4).
+are the kinds a set `subject_kind` must match; an agent with none is admitted (3.4). The seed and the
+role lists below are for the operator to confirm (section 12, open question 6).
 
 | key | direction | inverse | source -> target | external term |
 |---|---|---|---|---|
@@ -352,20 +370,31 @@ are the kinds a set `subject_kind` must match; an agent with none is admitted (3
 | `subsidiary_of` | directed, transitive | `parent_of_org` | organisation -> organisation | `schema:parentOrganization` |
 | `acquired_by` | directed | `acquired` | organisation -> organisation | |
 
-`roles` for the person-to-organisation types carry the positions c83605cc names (founder, chief
-executive, board member, general partner, venture partner, and so on), so a status that changes over
-time is two ties with intervals, not a free-text caveat. `introduced_by` is really three-place (who
-was introduced to whom, by whom). The tie records the pair only. The third person is named in the
-evidence claim, never in the tie, because a person who is not an endpoint is covered by no read
-rule, merge or erasure.
+A tie may carry one `role` from its type's list, so a status that changes over time is two ties with
+intervals, not a free-text caveat. These are the proposed lists, in full. They hold the positions
+c83605cc names and the few each type needs beside them. A type not listed has no roles.
+
+| type | roles |
+|---|---|
+| `employed_by` | `chief_executive`, `executive`, `manager`, `staff`, `researcher`, `faculty`, `contractor` |
+| `board_member_of` | `chair`, `member`, `observer` |
+| `member_of` | `general_partner`, `venture_partner`, `member` |
+| `founded` | `founder`, `cofounder` |
+| `advisor_to` | `advisor`, `scientific_advisor` |
+| `studied_at` | `undergraduate`, `graduate`, `postdoctoral` |
+| `affiliated_with` | `visiting`, `fellow`, `affiliate` |
+
+`introduced_by` is really three-place (who was introduced to whom, by whom). The tie records the
+pair only. The third person is named in the evidence claim, never in the tie, because a person who
+is not an endpoint is covered by no read rule, merge or erasure.
 
 ### 5.3 Sensitive categories are excluded by default
 
 The seed holds no kinship or family relation and no relation that states a sensitive attribute
 (health, religion or belief, political opinion, trade-union membership, sexual life, ethnicity,
-immigration status). `category` makes the exclusion a checked rule rather than an absence: the tie
-writer refuses a `sensitive` type unless the owning group has been enabled for it by an operator act,
-recorded in the extension, and no migration enables a group (1c02326b (5)).
+immigration status). `category` makes the exclusion a checked rule rather than an absence: the
+extension's tie writer refuses a `sensitive` type unless the owning group has been enabled for it by
+an operator act, recorded in the extension, and no migration enables a group (1c02326b (5)).
 
 ### 5.4 Writes and reads
 
@@ -395,7 +424,9 @@ recorded in the extension, and no migration enables a group (1c02326b (5)).
   call is refused, naming the choice to make (12.4). This is the kernel's existing team resolution
   (`ClaimRepository::resolve_visibility_choice`, its team arm). It differs from the claim default on
   purpose: a claim may follow a private default into the writer's personal group, and a node or tie
-  never does.
+  never does. That is a rule about the default. Whether a caller may NAME their personal group, to
+  build a graph of their own, is open (section 12, open question 5); the existing resolution refuses
+  it.
 - **Nodes.** The create verbs make a scoped node. `visibility: public` is refused with its own code
   (12.2). A public person node exists only by widening, by the kernel function that 34864fb5 builds
   for author nodes, under two conditions. First, the act must name the node: publicizing or sharing
@@ -432,7 +463,7 @@ two rules together; neither alone is enough.
    table's row security. A later narrowing of an endpoint or an evidence claim therefore hides the tie
    at once, with no copied visibility to go stale and no re-meet job.
 
-Because the rule is on `edges` itself, the kernel's readers get it too. Four things about it are
+Because the rule is on `edges` itself, the kernel's readers get it too. Five things about it are
 requirements on the implementation, not assumptions:
 
 - **Cost.** `edges` is on every hot read path. The policy first tests a boolean column on the row
@@ -448,7 +479,7 @@ requirements on the implementation, not assumptions:
 - **Definers.** Row security does not bind a security-definer function or a maintenance session.
   Every definer that returns or counts edges is listed, and each either applies the same rule or is
   shown not to reach agent-to-agent edges. Aggregates and layouts precomputed by a maintenance role
-  exclude the `social` and `sensitive` categories.
+  exclude every `evidence_bound` edge.
 - **Recursion.** The policy reads `claims` and `agents`, so neither table's policies may read `edges`.
   This is checked when the policy is written.
 
@@ -465,8 +496,8 @@ nameless form of 3.4, identical to a nameless service principal.
 
 No count over `agents` may include scoped rows either. 396's audience estimate counts every `agents`
 row under its definer (section 1), so a group's private person nodes would move the estimate another
-group sees. K7 restates it to agents every reader can read (`scope_group_id IS NULL AND
-subject_kind IS NULL`), which also closes the same leak for 405's scoped author nodes.
+group sees. K7 restates it to the agents every reader can read (`scope_group_id IS NULL`), which
+also closes the same leak for 405's scoped author nodes and depends on no other K item.
 
 ### 6.4 Ingest-created author nodes
 
@@ -483,7 +514,8 @@ does not make it a person node, and no ingest writes a tie or a person node.
   religion or the other sensitive categories.
 - The allow-list does not stop a tie from implying one. A `member_of` tie to a religious body, a
   political party, a trade union or a clinic states a sensitive fact through its other end. Whether
-  such organisations are marked, and ties to them held to the rule of 5.3, is open (section 12).
+  such organisations are marked, and ties to them held to the rule of 5.3, is open (section 12, open
+  question 6).
 - A claim's content is the writer's: the design does not scan it. Claims about a person keep their
   own tenancy, and a tie citing them is bounded by it (6.2).
 
@@ -520,7 +552,7 @@ does not make it a person node, and no ingest writes a tie or a person node.
   normalised address, computed by the extension with a per-instance secret held outside the database.
   This overrides the email hash that 4e093f21 and 8bd5bca8 ask for. Rotating the secret orphans every
   stored value, because the addresses are not kept: custody and rotation are the operator's to set
-  (section 12, open question 4).
+  (section 12, open question 8).
 - **Email lookup** is a separate verb of the extension, because it can be used to test a guess. It
   is open only to a writer of the group it is asked for, it answers only from nodes that group owns,
   it is rate-limited, and each call is audited without the address. No read returns a stored
@@ -562,13 +594,14 @@ Who may merge, and when:
   unless both rows are marked verified (7.1). Across scopes (a group's node into the public node),
   the merge runs only as part of the widening of 6.1.
 - **Two ingest author nodes that share an ORCID** are 34864fb5's case, and its text asks for an
-  automatic merge. That item governs until it is amended (section 12).
+  automatic merge. That item governs until it is amended (section 12, open
+  question 3).
 - **Never on a name.** A name-only or otherwise ambiguous match is never merged by the system, since
   distinct people share names (34864fb5 (6)). It becomes a candidate (7.3).
-- A principal is never merged; it is linked (3.3). `merge_agents` refuses a principal pair and records
-  a "kept distinct" decision with its reason code in `agent_merges` (12.12), which 8bd5bca8's DONE accepts.
-  The ingest author rows of the set are linked to the principal through 371 or merged into a person
-  node.
+- A principal is never merged; it is linked (3.3). `merge_agents` refuses a principal pair and
+  records a "kept distinct" decision with its reason code in `agent_merges` (12.12), which
+  8bd5bca8's DONE accepts. The ingest author rows of the set are linked to the principal through 371
+  or merged into a person node.
 
 ### 7.3 Match candidates
 
@@ -581,10 +614,14 @@ public nodes, the group 6.1 resolves. A row is readable only to a viewer who may
 nodes, and a pair whose nodes the owning group cannot both read is never filed. Accepting a candidate
 calls the kernel's merge.
 
-The table is in the extension, and 34864fb5's widening is kernel work that lands first, so the kernel
-cannot file into it. When a widening meets a public node of the same name and no shared strong
-identifier, the kernel leaves both nodes as they are and says so in its answer. That is already the
-safe outcome. The extension's `find_agent_matches` finds such pairs later, from the nodes themselves.
+One conflict is left for the operator. The follow-up to 12.14 (a) says that 34864fb5's widening
+files its name-only candidates in this table, and 34864fb5's own DONE condition asks for a filed
+candidate. But the table is in the extension, and that widening is kernel work which must finish
+before the build starts, so the kernel has nowhere to file. The options are in section 12, open
+question 3. Under all of them, a widening that meets a public node of the same name and no shared
+strong identifier merges nothing. The text above and the test plan are written for the option
+recommended there: the kernel leaves both nodes as they are and says so in its answer, and the
+extension's `find_agent_matches` finds such pairs later, from the nodes themselves.
 
 ## 8. Erasure as a unit (1c02326b (6))
 
@@ -633,7 +670,7 @@ confirmed to the requester.
 identifiers and its provenance alone.
 
 **Backups** are outside the database and keep what they hold until they expire. Their retention rule
-is the operator's to set (section 12, open question 5). Whatever it is, a restore must not bring an
+is the operator's to set (section 12, open question 9). Whatever it is, a restore must not bring an
 erased person back. So each erasure is entered in a ledger kept outside the database and its
 backups: the ids of the erased rows and redacted events, and the date, with no name and no reason
 text. The entry is written before the erase commits, and voided if the erase fails. A restore, of
@@ -709,13 +746,17 @@ placement ruling changes that.
 | end, retire or correct a tie | extension | `patch_agent_tie` | `PATCH <ext>/agents/:id/ties/:tie` |
 | list and decide match candidates | extension | `find_agent_matches`, `decide_agent_match` | `GET <ext>/matches`, `POST <ext>/matches/:id/decision` |
 | neighbourhood, paths, mutuals | extension | the three reads of section 9 | `GET <ext>/agents/:id/neighborhood`, `GET <ext>/agents/:a/paths/:b`, `GET <ext>/agents/:a/mutual/:b` |
-| erase | extension | `erase_agent` (admin) | `POST <ext>/admin/agents/:id/erase` |
-| list relation types | kernel | `list_relation_types` | `GET /api/v1/relation-types` |
+| find a person's nodes across groups, and erase | extension | `find_agent_records`, `erase_agent` (admin) | `POST <ext>/admin/agents/find`, `POST <ext>/admin/agents/erase` |
+| erase the kernel's rows of an agent | kernel | `erase_agent_records` (admin) | `POST /api/v1/admin/agents/erase` |
+| look up a node by email | extension | `find_agent_by_email` | `POST <ext>/agents/by-email` |
+| list and withdraw a group's hidden ties | extension | `list_hidden_ties` (group admin) | `GET <ext>/groups/:id/hidden-ties` |
+| list the relationship types, with labels, kinds and roles | extension | `list_relationship_types` | `GET <ext>/relationship-types` |
+| list relations, with the columns of 5.1 | kernel | `list_relation_types` | `GET /api/v1/relation-types` |
 | find by external id | kernel | `find_agent` (new filter) | `GET /api/v1/agents/search` (new filter) |
 | merge, and revert a merge | kernel | `merge_agents`, `revert_agent_merge` | `POST /api/v1/agents/merges`, `POST /api/v1/agents/merges/:id/revert` |
 
-`get_agent` reports `kind` and is otherwise unchanged: a tie summary would make a kernel read depend
-on the feature.
+`get_agent` reports `kind` and is otherwise unchanged. 6607e20a asks it for a summary of a node's
+ties; that would make a kernel read depend on the feature, so `list_agent_ties` answers it instead.
 
 ### 10.2 Order
 
@@ -723,9 +764,16 @@ By ruling 12.11 no child of 4af84e07 starts until ALL of 34864fb5 is done: autho
 merging and narrowing, the two other writers of public author rows, and the earlier public author
 nodes (section 1). The build is also on hold as a whole.
 
-The kernel changes K2 to K8, and K1's columns, are not steps of this build. Each is kernel work of its
-own, scheduled (or declined) on its own reason (2.2), and neither the hold nor this order applies to
-it. The build consumes them. Once 34864fb5 is done and the hold is lifted:
+Two rulings pull against each other on the kernel changes of 2.2. The kernel is never gated on a
+feature, so a kernel change with its own reason should not wait for this one. But the follow-up to
+12.11 (b) keeps every child of 4af84e07 blocked, and K1's columns, K5, merge and erase are much of
+what 3999198e, 8bd5bca8 and 1c02326b ask for. Holding them all is not possible either: 34864fb5's
+widening itself needs an identifier crosswalk and a merge, so the build would wait for 34864fb5 and
+34864fb5 for the build. Which items may go ahead is open question 1 (section 12). The fixes under
+way for K2 and K8 are separate changes, approved on their own. Until the question is answered, no
+other K item starts on the strength of this note.
+
+Once 34864fb5 is done, the hold is lifted and the kernel items each step names have landed:
 
 1. **The relationship types**: K1's social rows (3999198e), after K1's columns, K2, K3 and the reader
    audits of 6.2 and 9.3, so no tie can be stored before its guards exist.
@@ -734,13 +782,16 @@ it. The build consumes them. Once 34864fb5 is done and the hold is lifted:
 3. **Person and organisation nodes** (4e093f21, c83605cc). Needs K4, K5, K7.
 4. **Ties** (6607e20a) with the privacy rules (1c02326b). Needs K1 to K3, K8. 1c02326b's
    DONE test (two application-role sessions; a private node, its ties and their paths invisible to the
-   second) lands here for reads that exist, and is extended in step 6.
+   second) lands here for reads that exist, and is extended in step 7.
 5. **Match candidates, merge and erasure** (8bd5bca8, 1c02326b (6)). Needs K6.
-6. **Traversal** (db724e4e).
-7. **Acceptance** (37fe2d67): a synthetic fixture in the extension's CI with the shape of the
+6. **The fixture** (37fe2d67): a synthetic graph in the extension's CI with the shape of the
    hand-built map (first- and second-degree ties, one second-degree node reachable by three paths,
-   unverified ties at lower confidence) and the four checks of 37fe2d67. Migrating the real map is an
-   operator step outside both repositories; its stand-in claim-to-claim edges are retired, not deleted.
+   unverified ties at lower confidence). It comes before traversal because the traversal bounds are
+   measured on it (9.2).
+7. **Traversal** (db724e4e).
+8. **Acceptance** (37fe2d67): the four checks of 37fe2d67 on that fixture. Migrating the real map is
+   an operator step outside both repositories; its stand-in claim-to-claim edges are retired, not
+   deleted.
 
 The discourse-graph children follow, per the approved order.
 
@@ -759,7 +810,7 @@ kernel test (it names no social type, using a test relation with the same flags)
 | K | sealing a cited claim hides the edge from every viewer until it is unsealed; deleting the last evidence claim retires the edge in the same transaction | 4.5 |
 | K | the plans of the main edge reads are unchanged for an edge with no evidence | 6.2 |
 | K | every generic writer, PATCH and DELETE refuses a `reserved` relation | 4.2 |
-| K | the registry and `REGISTRY` agree on every new column; `symmetric` agrees with today's constant; no `social` row moves belief | 5.1 |
+| K | the registry and `REGISTRY` agree on every new column; `symmetric` agrees with today's constant | 5.1 |
 | K | `employed_by` and `EMPLOYED_BY` stay two relations to every writer and reader; likewise the other two pairs | 5.1 |
 | K | an event about an agent-to-agent edge the viewer cannot read is not listed | K8 |
 | K | 396's audience estimate seen by group H is the same before and after group G creates scoped agents | 6.3 |
@@ -770,7 +821,7 @@ kernel test (it names no social type, using a test relation with the same flags)
 | K | a merge into a public node, or of a person node, on an asserted identifier is refused without an approval | 7.2 |
 | K | a merge re-points every agent-end edge, retires a would-be self-loop, keeps symmetric rows canonical, and reverts exactly | 7.2 |
 | K | a principal pair is refused by `merge_agents` and recorded as kept distinct with its reason | 7.2 |
-| K | a name collision on widening leaves both nodes and reports it, with no extension installed | 7.3 |
+| K | a name collision on widening merges nothing and reports it, with no extension installed | 7.3 |
 | K | erase deletes the listed relations and identifiers, keeps attribution, `OPERATED_BY` and role edges, and leaves a tombstone that `get_agent`, `find_agent` and the agent list answer as an unknown id | 8 |
 | K | erasing a node clears every row of its merge set, replaces its key, and revokes its identity link with the reason text redacted; an erased scoped row satisfies the CHECK | 3.2, 8 |
 | K | after a public author is erased, a later public ingest naming the same author succeeds and creates an unconnected node | 8 |
@@ -787,6 +838,7 @@ kernel test (it names no social type, using a test relation with the same flags)
 | X | a principal and an ingest author node are accepted as endpoints; no ingest path writes a tie or a person node | 3.4, 6.4 |
 | X | a public person node cannot be created directly | 6.1 |
 | X | an unregistered type, a contradicting kind, a role outside the list, a sensitive type and a key outside the allow-list are each refused with their own code, identically on REST and MCP | 3.4, 5.3, 5.4, 6.5 |
+| X | the extension's table of types equals the registry's social rows; no social row moves belief | 5.1 |
 | X | each type's direction, symmetry and inverse; a symmetric tie written from either end is one row; an inverse read returns the stored row | 5 |
 | X | two concurrent writes of one tie, dated or undated, leave one row | 4.2 |
 | X | an ended tie is current, a retired one is not; correcting a tie leaves the old row retired and both signatures matching; `as_of` answers each correctly | 4.3, 9.2 |
@@ -819,28 +871,86 @@ recommended before the ruling. The point numbers are those cited in the text as 
 | 12.13 | existing agent edges (10878631) | (a) `AFFILIATED_WITH` stays provenance; merge re-points, erase deletes it | | 5.1, 7.2, 8 |
 | 12.14 | match candidates (d6a9031c) | (a) a new tier-A table, in the extension | | 7.3 |
 
-12.1 (a) and 12.6 (a) constrain each other: the edge row cannot express evidence, so applying both
-needs the read rule of K3. 12.1 (a) and 12.11 (b) together also retire an earlier statement of this
-note, that the first build can have no public person node: widening will exist by then. Ties still have
-no public form (6.1).
+**What 12.1 reopened.** 12.1 was ruled last, after every other point, and it differs from what the
+others were written for: their options assumed ties in a table of their own, and 12.1's own dossier
+says that choosing edges reopens them. This note applies each to edges as follows, and asks the
+operator to confirm the reading (open question 2):
 
-Item texts this note overrides, to be amended when the items unblock: the email hash in 4e093f21 and
-8bd5bca8; "exactly one node" in 8bd5bca8; `valid_from` / `valid_to` as the tie's interval in 6607e20a;
-the `/api/v1` paths in 4af84e07's children.
+| Point | As ruled | On `edges` |
+|---|---|---|
+| 12.6 | one owner that can read every input, plus a read-time check | the edge row cannot express evidence, so the read-time check becomes a policy on `edges` itself, K3 (6.2) |
+| 12.8 | an administrator erases the node and its ties | the ties are kernel rows, so the kernel does that part, by a registry flag, K6-erase (section 8) |
+| 12.9 | the strongest readable evidence; a path is the product | unchanged: derived on read, no mass or factor on the edge (4.4) |
+| 12.13 | `AFFILIATED_WITH` stays provenance; merge moves it, erase deletes it | the relation and the tie type `affiliated_with` are now names in one registry, kept apart by exact spelling (5.1) |
+| 12.14 | a new tenant-scoped table, in the extension | unchanged, except that the kernel cannot file into it (7.3) |
+
+12.1 (a) and 12.11 (b) together also retire an earlier statement of this note, that the first build
+can have no public person node: widening will exist by then. Ties still have no public form (6.1).
+
+**Item texts this note overrides**, to be amended when the items unblock, or before in the case of
+34864fb5:
+
+| Item | Text overridden | By |
+|---|---|---|
+| 34864fb5 | a name-only match files a candidate; an ORCID match merges into a public node with no approval. Its widening must also leave nodes with `subject_kind` alone | 6.1, 7.2, 7.3; open question 3 |
+| 4e093f21, 8bd5bca8 | the email hash | 7.1 |
+| 8bd5bca8 | "exactly one node" | 7.1 |
+| 6607e20a | `valid_from` / `valid_to` as the tie's interval; the relationship summary on `get_agent` | 4.1, 10.1 |
+| 3999198e | runtime registration of types by an administrator (12.5 did not choose it) | 5.1 |
+| 4af84e07's children | the `/api/v1` paths | 10.1 |
 
 ### Still open for the operator
 
-1. **K3 and K4 in the kernel.** Is a kernel read rule for cited evidence, and a kernel
-   `subject_kind`, acceptable under the rule against kernel mechanisms for one feature? Proposed: yes;
-   2.2 gives the fallback and its cost.
-2. **The social names in the kernel's registry.** Ruling 12.5 puts them there, by kernel migration;
-   the alternative that keeps the kernel free of them (the extension registers its own rows) needs a
-   registration function the ruling did not ask for. Proposed: as ruled.
-3. **The seed list and role lists** (5.2): confirm them.
-4. **The email secret's** custody and rotation (7.1). Until set, `email-hmac` is not enabled.
-5. **Backup retention** for erased people (section 8).
-6. **Notice to a principal.** With any agent admitted as an endpoint, a group can record ties about a
-   registered user who is not told (3.4). Proposed: as stated there, the same as for claims.
+In the order they block work: 1 to 4 block kernel work, 5 to 7 block the first person node or tie,
+and 8 and 9 block one feature each. None is decided by this note; where the text above had to assume
+an answer, it assumes the recommended one.
+
+1. **Which kernel changes may go ahead during the hold?** (2.2, 10.2) (a) Those with a reason of
+   their own: K2, K7, K8, and the parts of K5 and K6-merge that 34864fb5 needs; K1, K3, K4 and
+   K6-erase wait. (b) All of them. (c) None but the fixes already approved; 34864fb5 then cannot
+   finish as written. Recommended: (a).
+2. **Do 12.6, 12.8, 12.9, 12.13 and 12.14 stand, now that ties are edges?** (table above) (a)
+   Confirm all, as applied there. (b) Reopen the ones named. Recommended: (a). Only 12.6 and 12.8
+   change in substance, and both keep what was ruled at the cost of a kernel item.
+3. **How does 34864fb5's widening treat a match?** (7.2, 7.3) For a name-only match: (a) the kernel
+   merges nothing and reports the collision, and 34864fb5's DONE text is amended to say so; (b) the
+   candidate table moves to the kernel, against the note on 12.14; (c) the extension's table is
+   built before that widening, against 12.11 (b). Recommended: (a). For an ORCID match into a public
+   node: (d) automatic, as that item says; (e) automatic only if the ORCID was verified, otherwise
+   with a person's approval. Recommended: (e).
+4. **Do K1's feature flags, K3, K4 and K6-erase belong in the kernel?** (2.2) For each: (a) in the
+   kernel, stated as a neutral rule; (b) in the extension, with the fallback and cost in 2.2.
+   Recommended: (a) for all four. K3 guards any edge that cites evidence. K6-erase also serves
+   ingest authors. K4 is the closest call: its use outside ties is that the kernel must recognise a
+   person node to refuse to publish it, and to report its kind.
+5. **May a user build a graph of their own, outside a team?** (6.1) 12.4 rules only the default. (a)
+   Yes, by naming their personal group on the call, never by default; the existing resolution must
+   then accept it for these verbs. (b) No: they first create a team, which a signed-in person can do
+   and an agent cannot. Recommended: (a), since the feature is meant for every user. It is an
+   exception to the rule that ownership goes to teams, so it needs the operator's word.
+6. **The seed, the role lists, and sensitive organisations.** (5.2, 5.3, 6.5) First, confirm or edit
+   the sixteen types and the role lists of 5.2. Second, a tie to a religious body, party, union or
+   clinic states a sensitive fact: (a) a node can be marked sensitive, and a tie to it then needs
+   the same operator act as a sensitive type; (b) accept it, since ties are readable only by the
+   owning group. Recommended: (a). The mark is the writer's own, so it catches the honest case and
+   not a careless one.
+7. **Who is told, and who may ask what is held?** (3.4, section 8) This covers registered users and
+   people who are not users. Asking: (a) an administrator can run a report of what is held about one
+   person, on that person's request, and decides what to release; (b) a registered user can also run
+   it on themselves, which shows them that some group holds a tie; (c) nobody. Telling: (d) nobody
+   is told; (e) a registered user is told that a tie exists, not whose. Recommended: at least (a)
+   before the first tie is written, with telling decided separately.
+8. **Custody and rotation of the email secret.** (7.1) Who holds it, and what happens on rotation,
+   since every stored value is then orphaned? Recommended: `email-hmac` and its lookup stay disabled
+   until both are set. Nothing else waits for them.
+9. **How long are backups kept?** (section 8) 12.8 leaves this to the operator. Recommended: a fixed
+   period, stated to a person who asks for erasure, with the restore replay of section 8 in place
+   before the first erasure. The replay is a requirement whatever the period.
+
+**Not asked again.** Whether the social names belong in the kernel's registry was a question in the
+previous revision. 12.5 (b) (d5ef8e87) answers it: runtime registration was offered there and not
+chosen. Because the later note on 12.1 places the feature outside the kernel, the sign-off should
+repeat in one line that the names are the exception.
 
 The sign-off is recorded as a ruling claim on 7b766668. The children of 4af84e07 are unblocked by that
 ruling and by the completion of 34864fb5, not by the merge of this note.
