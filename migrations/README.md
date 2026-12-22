@@ -7416,6 +7416,8 @@ the commit that closes it. No block is open.
   back the caller's own share or publicize of a claim someone else wrote (ruling R12), inside the
   undo window, until a later act of that kind replaces it and unless the claim was built on since.
   It refuses the sealed rows share refuses (`refused_sealed*`).
+  Taking back a share or a publicize asks for a registered person too (`refused_undo_not_human`;
+  a claim no act shared keeps the former rule), and the front ends for their own token.
   No row is rewritten; the audit rows keep `migration` 354. Pinned by
   `epigraph-db/tests/visibility_acts_person_gate_455.rs`. Undo: `docs/runbooks/455-undo.sql`
   (re-states the three predecessors; guarded; run it before 430-undo, 413-undo and 396-undo).
