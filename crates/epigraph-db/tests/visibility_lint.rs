@@ -5440,6 +5440,36 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "workflow.rs",
+        "set_portability",
+        "UPDATE `workflows` SET `metadata` (its portability marker and plan-digest keys only) by \
+         primary key (backlog 893cb6d6), for `set_workflow_portability` (MCP) on the act's own caller-stamped \
+         transaction, after the tool's workflow-authority gate. A write, so the control is 183's \
+         `workflows_update` and 237's owner-scoped `workflows_update_owner` against the \
+         connection's GUCs; `rows_affected` tells the caller a refused set, which it refuses. No \
+         read for a viewer to filter; no content leaves.",
+    ),
+    (
+        "workflow.rs",
+        "stored_portability",
+        "READ of `workflows` only: the `metadata` portability marker and its plan digest by \
+         primary key (backlog 893cb6d6), asked by `set_workflow_portability` and \
+         `start_workflow_run` (MCP) on the act's own caller-stamped transaction, so 183's \
+         `workflows_read` row security bounds it: a hidden row reads `None`, the same answer as a \
+         missing one (both answer not-found). A viewer predicate would restate the policy; no \
+         content leaves.",
+    ),
+    (
+        "workflow.rs",
+        "lock_stored_portability",
+        "LOCKING READ (`FOR UPDATE`) of `workflows` only: the portability marker and its plan \
+         digest by primary key (backlog 893cb6d6), asked by `set_workflow_portability` (MCP) \
+         after its workflow-authority gate on the act's own caller-stamped transaction. A \
+         locking read must pass 183's `workflows_read` and 237's owner-scoped \
+         `workflows_update_owner`, so only a writer of the owner group reads (and locks) the \
+         row; anyone else reads `None` and is refused. No content leaves.",
+    ),
+    (
+        "workflow.rs",
         "embed_opt_out_any",
         "READ of `workflows` only: whether any of the given ids has `embed_opt_out` set, or is \
          not readable (fail closed), by primary key (migration 382). Asked by `add_step` and \

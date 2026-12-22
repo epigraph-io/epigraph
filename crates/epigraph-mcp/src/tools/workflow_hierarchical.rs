@@ -13,6 +13,9 @@
 //! - `list_workflows` — keyset-paginated enumeration of every hierarchical
 //!   lineage head and flat workflow claim the caller reads, with no text
 //!   filter.
+//! - `set_workflow_portability` — the owning team's portability marker on one
+//!   generation (backlog 893cb6d6), which the finders' `portability` filter
+//!   reads.
 //! - `report_hierarchical_outcome` — updates `workflows.metadata` counters
 //!   and writes per-step `behavioral_executions` rows with `step_claim_id`
 //!   resolved from the workflow's `executes` edges in plan order.
@@ -28,7 +31,7 @@ use crate::errors::{internal_error, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::{
     FindWorkflowHierarchicalParams, HierarchicalStepExecution, ListWorkflowsParams,
-    ReportHierarchicalOutcomeParams,
+    ReportHierarchicalOutcomeParams, SetWorkflowPortabilityParams,
 };
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
@@ -53,6 +56,25 @@ fn not_found(workflow_id: Uuid) -> McpError {
     )
 }
 
+/// Parse a reader's optional portability filter (backlog 893cb6d6); blank is
+/// no filter.
+///
+/// # Errors
+/// `invalid_params` naming the accepted values.
+pub(crate) fn parse_portability(
+    value: Option<&str>,
+) -> Result<Option<epigraph_db::PortabilityFilter>, McpError> {
+    epigraph_db::PortabilityFilter::parse_opt(value).map_err(crate::errors::invalid_params)
+}
+
+/// A row's portability as a response field: its stored marker, or null when
+/// unmarked (host-bound).
+fn portability_field(stored: Option<&str>) -> serde_json::Value {
+    epigraph_db::PortabilityMarker::response_value(
+        epigraph_db::PortabilityMarker::of_stored(stored).as_ref(),
+    )
+}
+
 // ── find_workflow_hierarchical ─────────────────────────────────────────────
 
 pub async fn find_workflow_hierarchical(
@@ -62,6 +84,7 @@ pub async fn find_workflow_hierarchical(
 ) -> Result<CallToolResult, McpError> {
     let limit = params.limit.unwrap_or(10).clamp(1, 50);
     let resolve_to_latest = params.resolve_to_latest.unwrap_or(false);
+    let portability = parse_portability(params.portability.as_deref())?;
     // Default 0.3 is a belief floor. Retired rows (`retired_at`, set by
     // deprecate_workflow) are hidden unless min_truth is at or below 0.05
     // (`WorkflowRepository::min_truth_includes_retired`): callers can pass 0.0
@@ -108,6 +131,7 @@ pub async fn find_workflow_hierarchical(
                 min_truth,
                 limit,
                 resolve_to_latest,
+                portability.as_ref(),
             )
             .await;
             match found {
@@ -135,6 +159,7 @@ pub async fn find_workflow_hierarchical(
             limit,
             min_truth,
             resolve_to_latest,
+            portability.as_ref(),
         )
         .await
         .map_err(internal_error)?;
@@ -144,6 +169,13 @@ pub async fn find_workflow_hierarchical(
     // canonical_name (the row `improve_workflow_hierarchy` builds on), so the
     // highest generation per group in `rows` IS the lineage head.
     let heads = resolve_to_latest.then(|| epigraph_db::repos::workflow::lineage_heads_in(&rows));
+    // Both searches filter the MATCHED rows on portability, but not the heads
+    // `resolve_to_latest` adds, so the true head is known above. A head the
+    // filter does not admit is dropped only now: the rows that stay still say
+    // whether they are the head, and no returned row fails the filter.
+    if let Some(filter) = portability.as_ref() {
+        rows.retain(|r| filter.admits(&r.metadata));
+    }
 
     // The workflow references touching each row (backlog 41d7b27a), read in
     // one statement on the same viewer-stamped read: only references, steps
@@ -171,6 +203,11 @@ pub async fn find_workflow_hierarchical(
             "generation": r.generation,
             "goal": r.goal,
             "parent_id": r.parent_id,
+            "portability": portability_field(
+                r.metadata
+                    .get(epigraph_db::repos::workflow_portability::PORTABILITY_KEY)
+                    .and_then(serde_json::Value::as_str),
+            ),
             "metadata": r.metadata,
             "created_at": r.created_at,
             "truth_value": r.truth_value,
@@ -210,6 +247,7 @@ pub async fn find_workflow_hierarchical(
         "resolve_to_latest": resolve_to_latest,
         "min_truth": min_truth,
         "search_path": search_path,
+        "portability": portability.as_ref().map(epigraph_db::PortabilityFilter::as_sql_arg),
     }))
 }
 
@@ -288,6 +326,12 @@ pub async fn list_workflows(
     let limit = params.limit.unwrap_or(50).clamp(1, 200);
     let include_deprecated = params.include_deprecated.unwrap_or(false);
     let cursor = ListWorkflowsCursor::parse(params.cursor.as_deref())?;
+    // A flat workflow claim has no portability marker: host-bound (backlog
+    // 893cb6d6). A filter that does not admit host-bound rows lists none.
+    let portability = parse_portability(params.portability.as_deref())?;
+    let flat_admitted = portability
+        .as_ref()
+        .is_none_or(epigraph_db::PortabilityFilter::admits_flat);
 
     let mut read = server.read_as(viewer, "list_workflows").await?;
     let mut workflows: Vec<serde_json::Value> = Vec::new();
@@ -308,6 +352,7 @@ pub async fn list_workflows(
                 after,
                 include_deprecated,
                 limit + 1,
+                portability.as_ref(),
             )
             .await
             .map_err(internal_error)?;
@@ -335,6 +380,7 @@ pub async fn list_workflows(
                     "live_workflow_id": r.live_id,
                     "live_generation": r.live_generation,
                     "deprecated": r.live_id.is_none(),
+                    "portability": portability_field(r.portability.as_deref()),
                 }));
             }
             None
@@ -342,7 +388,7 @@ pub async fn list_workflows(
     };
 
     // ── 2. Flat workflow claims, with whatever room the page has left. ──
-    if next.is_none() {
+    if next.is_none() && flat_admitted {
         let room = limit - workflows.len() as i64;
         // A full page of lineages still needs to know whether flat rows
         // follow: probe one, so the last page is the one with a null cursor.
@@ -371,6 +417,7 @@ pub async fn list_workflows(
                 "labels": r.labels,
                 "is_current": r.is_current,
                 "deprecated": !r.is_current,
+                "portability": serde_json::Value::Null,
             }));
         }
     }
@@ -381,6 +428,154 @@ pub async fn list_workflows(
         "count": workflows.len(),
         "next_cursor": next.map(|c| c.encode()),
         "include_deprecated": include_deprecated,
+        "portability": portability.as_ref().map(epigraph_db::PortabilityFilter::as_sql_arg),
+    }))
+}
+
+// ── set_workflow_portability ───────────────────────────────────────────────
+
+/// Store or clear the portability marker of ONE workflow generation (backlog
+/// 893cb6d6), on one transaction stamped with the caller.
+///
+/// Settable by the OWNING TEAM: the caller must pass the workflow authority
+/// gate every workflow write passes (`require_workflow_authority`) AND write
+/// the row's owner group now: a live writer or admin membership of it plus the
+/// transaction's own stamp (`epigraph_ingest_executor::caller_writes_group_now`,
+/// never a fact about the login). A caller the gate admits on another arm (the
+/// submitter, its operator or delegate, the admin) who does not write that
+/// group is refused with nothing written, rather than told a marker was stored.
+/// The locking read and the UPDATE are owner-scoped as well (237's
+/// `workflows_update_owner`), which a row-security-exempt login skips; the
+/// explicit check is the one that holds on every login. The value it replaces
+/// is read under the row lock after the gate, so the audit row's
+/// `portability_before` is the value this UPDATE replaced.
+///
+/// A marker is stored with the `wfd1` digest of the frozen plan it marks, as
+/// the caller reads it on this transaction, and counts for a run only while
+/// the plan still has that digest (see `epigraph_db::StoredPortability`). A
+/// plan with no digest (an item the caller cannot read, an unindexed or
+/// retracted edge, a gap or a duplicate `plan_index`) cannot be marked.
+/// Clearing needs no digest.
+///
+/// # Errors
+/// `invalid_params` for a malformed id or marker, a workflow the caller
+/// cannot read (answered as not found), a refusal of the gate, a caller that
+/// does not write the owner group, and a plan with no digest to mark;
+/// `internal_error` for a database fault.
+pub async fn set_workflow_portability(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: SetWorkflowPortabilityParams,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<CallToolResult, McpError> {
+    const TOOL: &str = "set_workflow_portability";
+    let workflow_id = crate::errors::parse_uuid(&params.workflow_id)?;
+    let marker = params
+        .portability
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(epigraph_db::PortabilityMarker::parse)
+        .transpose()
+        .map_err(crate::errors::invalid_params)?;
+    let caller = server.write_identity(auth, viewer).await?;
+    let mut tx = crate::claim_helper::begin_caller_workflow_tx(server, caller, TOOL).await?;
+
+    let missing = move || not_found(workflow_id);
+    let missing_answer: &(dyn Fn() -> McpError + Send + Sync) = &missing;
+    // Read before the gate only to answer a row the caller cannot read as
+    // not found; the value the write replaces is read under the lock below.
+    epigraph_db::WorkflowRepository::stored_portability(&mut *tx, workflow_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(missing)?;
+    let grant = crate::tools::workflow_authority::require_workflow_authority(
+        server,
+        &mut tx,
+        auth,
+        caller,
+        viewer,
+        workflow_id,
+        TOOL,
+        missing_answer,
+    )
+    .await?;
+    let not_owner = || {
+        crate::errors::invalid_params(format!(
+            "{TOOL}: only a writer of workflow {workflow_id}'s owner group (its owning team) can \
+             set its portability. Nothing was written."
+        ))
+    };
+    // After the gate: the locking read is owner-scoped (237), so a caller
+    // that does not write the owner group reads nothing and takes no lock.
+    let before = epigraph_db::WorkflowRepository::lock_stored_portability(&mut *tx, workflow_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_owner)?;
+    // The owning-team rule itself, asked of the locked row's owner group: the
+    // row policy above is skipped by a login exempt from row security.
+    let (_, owner_group) = epigraph_db::WorkflowRepository::tenancy_of(&mut *tx, workflow_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_owner)?;
+    if !epigraph_ingest_executor::caller_writes_group_now(&mut tx, caller.agent_id(), owner_group)
+        .await
+        .map_err(internal_error)?
+    {
+        return Err(not_owner());
+    }
+    let digest = match marker.as_ref() {
+        None => None,
+        Some(_) => Some(
+            epigraph_ingest_executor::workflow_plan::frozen_plan(&mut tx, viewer, workflow_id)
+                .await
+                .map_err(internal_error)?
+                .and_then(|plan| plan.digest_echo)
+                .ok_or_else(|| {
+                    crate::errors::invalid_params(format!(
+                        "{TOOL}: workflow {workflow_id}'s plan has no wfd1 digest as you read it \
+                         (an item you cannot read, an unindexed or retracted executes edge, or \
+                         a gap or duplicate in its plan_index), so a marker could not be bound \
+                         to it. Nothing was written."
+                    ))
+                })?,
+        ),
+    };
+    let matched = epigraph_db::WorkflowRepository::set_portability(
+        &mut *tx,
+        workflow_id,
+        marker.as_ref().zip(digest.as_deref()),
+    )
+    .await
+    .map_err(internal_error)?;
+    if matched == 0 {
+        return Err(not_owner());
+    }
+    let after = marker
+        .as_ref()
+        .map(epigraph_db::PortabilityMarker::as_stored);
+    crate::tools::workflow_authority::record_workflow_write(
+        &mut tx,
+        auth,
+        caller,
+        TOOL,
+        workflow_id,
+        grant,
+        serde_json::json!({
+            "portability_before": before.marker,
+            "portability_wfd1_before": before.digest,
+            "portability_after": after,
+            "portability_wfd1_after": digest,
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(internal_error)?;
+
+    success_json(&serde_json::json!({
+        "workflow_id": workflow_id,
+        "portability": after,
+        "wfd1": digest,
+        "previous_portability": portability_field(before.marker.as_deref()),
     }))
 }
 

@@ -13,6 +13,9 @@ use crate::repos::claim::{ClaimRepository, LineageHead};
 use crate::repos::vector_scan::{
     begin_exact_vector_scan, begin_iterative_ivfflat, exact_retry_or_first_pass,
 };
+use crate::repos::workflow_portability::{
+    self, portability_predicate, PortabilityFilter, StoredPortability,
+};
 
 /// Workflow recall result (semantic or text search).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -120,6 +123,9 @@ pub struct HierarchicalLineageHeadRow {
     pub live_id: Option<Uuid>,
     /// [`Self::live_id`]'s generation.
     pub live_generation: Option<i32>,
+    /// The stored `portability` marker text of the live generation (the head
+    /// when none is live); `None` when unmarked (backlog 893cb6d6).
+    pub portability: Option<String>,
 }
 
 /// One row of [`WorkflowRepository::list_flat_page`].
@@ -620,6 +626,92 @@ impl WorkflowRepository {
             .bind(id)
             .execute(executor)
             .await?;
+        Ok(done.rows_affected())
+    }
+
+    /// The stored portability of workflow `id` (backlog 893cb6d6): its
+    /// marker text and the `wfd1` digest of the plan it was set on. `None`
+    /// when the connection's stamp reads no such row; a row that is unmarked
+    /// reads a [`StoredPortability`] with both fields `None`. Viewer-less:
+    /// `workflows` row security decides what the stamp reads, so run it on a
+    /// viewer-stamped transaction.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn stored_portability<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<Option<StoredPortability>, DbError> {
+        let row: Option<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT metadata->>$2, metadata->>$3 FROM workflows WHERE id = $1")
+                .bind(id)
+                .bind(workflow_portability::PORTABILITY_KEY)
+                .bind(workflow_portability::PORTABILITY_DIGEST_KEY)
+                .fetch_optional(executor)
+                .await?;
+        Ok(row.map(|(marker, digest)| StoredPortability { marker, digest }))
+    }
+
+    /// [`Self::stored_portability`] under a row lock (`FOR UPDATE`), for the
+    /// setter to read the value its UPDATE replaces. Owner-scoped: a locking
+    /// read must pass the table's UPDATE policy as well (237's
+    /// `workflows_update_owner`), so a session that does not WRITE the row's
+    /// owner group reads `None`, takes no lock, and must be refused.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn lock_stored_portability<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<Option<StoredPortability>, DbError> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT metadata->>$2, metadata->>$3 FROM workflows WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .bind(workflow_portability::PORTABILITY_KEY)
+        .bind(workflow_portability::PORTABILITY_DIGEST_KEY)
+        .fetch_optional(executor)
+        .await?;
+        Ok(row.map(|(marker, digest)| StoredPortability { marker, digest }))
+    }
+
+    /// Store (`Some((marker, wfd1))`) or clear (`None`) the portability marker
+    /// of workflow `id` and the `wfd1` digest of the plan it marks (backlog
+    /// 893cb6d6), touching no other `metadata` key. A `metadata` that is not a
+    /// JSON object becomes `{}` first, as in [`Self::record_submitter`].
+    ///
+    /// Returns the rows it matched. An UPDATE of a `workflows` row is
+    /// owner-scoped (237's `workflows_update_owner`): only a session that
+    /// WRITES the row's owner group matches it, so `0` means the stamp is not
+    /// a writer of the owning team (or no row has this id), and the caller
+    /// must refuse rather than report a marker it did not store.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the statement fails.
+    pub async fn set_portability<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+        marker: Option<(&crate::repos::workflow_portability::PortabilityMarker, &str)>,
+    ) -> Result<u64, DbError> {
+        let done = sqlx::query(
+            "UPDATE workflows \
+                SET metadata = CASE \
+                        WHEN $3::text IS NULL THEN \
+                            CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata - $2 - $4 \
+                                 ELSE '{}'::jsonb END \
+                        ELSE (CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata \
+                                   ELSE '{}'::jsonb END) \
+                             || jsonb_build_object($2, $3::text, $4, $5::text) \
+                    END \
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(workflow_portability::PORTABILITY_KEY)
+        .bind(marker.map(|(m, _)| m.as_stored()))
+        .bind(workflow_portability::PORTABILITY_DIGEST_KEY)
+        .bind(marker.map(|(_, digest)| digest))
+        .execute(executor)
+        .await?;
         Ok(done.rows_affected())
     }
 
@@ -2446,6 +2538,13 @@ impl WorkflowRepository {
     /// # Errors
     /// Returns `DbError` if the database query fails.
     ///
+    /// `portability` (backlog 893cb6d6) narrows the MATCHED rows
+    /// ([`workflow_portability::portability_predicate`]; `None` is no filter).
+    /// The lineage heads `resolve_to_latest` adds are NOT narrowed: they are
+    /// there so the caller can tell the true head, so a caller that filters
+    /// drops the injected heads its filter does not admit
+    /// ([`PortabilityFilter::admits`]) AFTER reading the heads.
+    ///
     /// Generic over the executor so `find_workflow_hierarchical` can run it on
     /// the stamped connection it acquires. It takes NO `&Viewer`; the reason is
     /// recorded in `visibility_lint.rs::EXECUTOR_WITHOUT_VIEWER`.
@@ -2455,6 +2554,7 @@ impl WorkflowRepository {
         limit: i64,
         min_truth: f64,
         resolve_to_latest: bool,
+        portability: Option<&PortabilityFilter>,
     ) -> Result<Vec<HierarchicalWorkflowRow>, DbError> {
         // Normalize hyphens to spaces on BOTH sides so `deploy-canary`
         // (slug form) and `deploy canary` (goal-text form) match each
@@ -2464,19 +2564,22 @@ impl WorkflowRepository {
         // shared lineage signal. Likewise, a caller that sends the slug
         // verbatim should still match a goal that wrote out the words.
         let pattern = format!("%{}%", query.trim().replace('-', " "));
+        let portable = portability_predicate("workflows", 5);
         let sql = if resolve_to_latest {
             // `matched` is the old statement, LIMIT included; `heads` adds the
             // highest generation of each matched canonical_name with no goal,
             // truth or lifecycle filter. Both read `workflows` alone. The union
             // is wrapped so the ORDER BY may sort on an expression: a retired
             // row trails the live rows of its group.
-            "WITH matched AS ( \
+            format!(
+                "WITH matched AS ( \
                  SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, \
                         truth_value, retired_at \
                  FROM workflows \
                  WHERE (replace(canonical_name, '-', ' ') || ' ' || replace(goal, '-', ' ')) ILIKE $1 \
                    AND truth_value >= $2 \
                    AND (retired_at IS NULL OR $4) \
+                   AND {portable} \
                  ORDER BY canonical_name ASC, generation DESC, created_at DESC, id ASC \
                  LIMIT $3 \
              ), heads AS ( \
@@ -2494,23 +2597,26 @@ impl WorkflowRepository {
              ) u \
              ORDER BY canonical_name ASC, (retired_at IS NOT NULL) ASC, generation DESC, \
                       created_at DESC, id ASC"
-                .to_string()
+            )
         } else {
-            "SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, \
+            format!(
+                "SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, \
                     truth_value, retired_at \
              FROM workflows \
              WHERE (replace(canonical_name, '-', ' ') || ' ' || replace(goal, '-', ' ')) ILIKE $1 \
                AND truth_value >= $2 \
                AND (retired_at IS NULL OR $4) \
+               AND {portable} \
              ORDER BY created_at DESC, id ASC \
              LIMIT $3"
-                .to_string()
+            )
         };
         sqlx::query_as::<_, HierarchicalWorkflowRow>(&sql)
             .bind(&pattern)
             .bind(min_truth)
             .bind(limit)
             .bind(Self::min_truth_includes_retired(min_truth))
+            .bind(workflow_portability::sql_arg(portability))
             .fetch_all(executor)
             .await
             .map_err(DbError::from)
@@ -2548,6 +2654,13 @@ impl WorkflowRepository {
     ///   count runs under the same row security as the head pick; a generation
     ///   the caller cannot read is neither counted nor picked as head.
     ///
+    /// * **`portability` tests the generation a run would lock** (backlog
+    ///   893cb6d6): the live generation (`live_id`, what `start_workflow_run`
+    ///   locks by canonical_name), or the head when no generation is live.
+    ///   The row's `portability` is that generation's stored marker text.
+    ///   The filter runs before the LIMIT, so a page is full and the cursor
+    ///   stays the last listed `canonical_name`.
+    ///
     /// Generic over the executor and viewer-less for the same reason as
     /// [`Self::search_hierarchical_by_text`] (recorded in
     /// `visibility_lint.rs::EXECUTOR_WITHOUT_VIEWER`): the statement reads
@@ -2562,12 +2675,13 @@ impl WorkflowRepository {
         after: Option<&str>,
         include_without_live: bool,
         limit: i64,
+        portability: Option<&PortabilityFilter>,
     ) -> Result<Vec<HierarchicalLineageHeadRow>, DbError> {
-        sqlx::query_as::<_, HierarchicalLineageHeadRow>(
+        let sql = format!(
             "WITH heads AS ( \
                  SELECT DISTINCT ON (canonical_name) \
                         id, canonical_name, generation, goal, parent_id, created_at, \
-                        truth_value, retired_at, \
+                        truth_value, retired_at, metadata, \
                         count(*) OVER (PARTITION BY canonical_name) AS generations \
                  FROM workflows \
                  WHERE ($1::text IS NULL OR canonical_name > $1::text) \
@@ -2575,26 +2689,36 @@ impl WorkflowRepository {
              ) \
              SELECT h.id, h.canonical_name, h.generation, h.goal, h.parent_id, h.created_at, \
                     h.truth_value, h.retired_at, h.generations, \
-                    live.id AS live_id, live.generation AS live_generation \
+                    live.id AS live_id, live.generation AS live_generation, \
+                    t.metadata->>'{key}' AS portability \
              FROM heads h \
              LEFT JOIN LATERAL ( \
-                 SELECT w.id, w.generation \
+                 SELECT w.id, w.generation, w.metadata \
                  FROM workflows w \
                  WHERE w.canonical_name = h.canonical_name \
                    AND w.retired_at IS NULL \
                  ORDER BY w.generation DESC, w.created_at DESC, w.id ASC \
                  LIMIT 1 \
              ) live ON true \
-             WHERE $2 OR live.id IS NOT NULL \
+             CROSS JOIN LATERAL ( \
+                 SELECT CASE WHEN live.id IS NOT NULL THEN live.metadata ELSE h.metadata END \
+                        AS metadata \
+             ) t \
+             WHERE ($2 OR live.id IS NOT NULL) \
+               AND {portable} \
              ORDER BY h.canonical_name \
              LIMIT $3",
-        )
-        .bind(after)
-        .bind(include_without_live)
-        .bind(limit)
-        .fetch_all(executor)
-        .await
-        .map_err(DbError::from)
+            key = workflow_portability::PORTABILITY_KEY,
+            portable = portability_predicate("t", 4),
+        );
+        sqlx::query_as::<_, HierarchicalLineageHeadRow>(&sql)
+            .bind(after)
+            .bind(include_without_live)
+            .bind(limit)
+            .bind(workflow_portability::sql_arg(portability))
+            .fetch_all(executor)
+            .await
+            .map_err(DbError::from)
     }
 
     /// One page of the FLAT workflow store: `workflow`-labelled claims the
@@ -2679,6 +2803,9 @@ impl WorkflowRepository {
     /// # Errors
     /// Returns `DbError` if the database query fails.
     ///
+    /// `portability` narrows the matched rows and not the injected heads,
+    /// exactly as in [`Self::search_hierarchical_by_text`].
+    ///
     /// Generic over the executor for the same reason as
     /// [`Self::search_hierarchical_by_text`], and viewer-less for the same
     /// reason, recorded in the same register.
@@ -2689,8 +2816,10 @@ impl WorkflowRepository {
         min_truth: f64,
         limit: i64,
         resolve_to_latest: bool,
+        portability: Option<&PortabilityFilter>,
     ) -> Result<Vec<HierarchicalWorkflowRow>, DbError> {
         let vec_str = crate::pgvector_literal(query_embedding);
+        let portable = portability_predicate("w", 6);
         // For embedding-based search, semantic distance is the primary signal —
         // sorting by canonical_name first (as the ILIKE path does for heads-walk
         // dedup) would defeat that. Always sort by distance first; when
@@ -2707,7 +2836,8 @@ impl WorkflowRepository {
             // (`retired_at` set) takes the group's worst distance and sorts
             // after it. When `min_truth` opts in to retired rows ($5) a matched
             // row can be retired too.
-            let sql = "WITH q AS (SELECT $1::vector AS v), \
+            let sql = format!(
+                "WITH q AS (SELECT $1::vector AS v), \
                  matched AS ( \
                      SELECT w.id, w.canonical_name, w.generation, w.goal, w.parent_id, w.metadata, \
                             w.created_at, w.truth_value, w.retired_at, \
@@ -2717,6 +2847,7 @@ impl WorkflowRepository {
                        AND w.truth_value >= $3 \
                        AND (w.retired_at IS NULL OR $5) \
                        AND (1 - (w.goal_embedding <=> q.v)) >= $2 \
+                       AND {portable} \
                      ORDER BY distance ASC, generation DESC, created_at DESC \
                      LIMIT $4 \
                  ), heads AS ( \
@@ -2743,13 +2874,15 @@ impl WorkflowRepository {
                  SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, \
                         truth_value, retired_at \
                  FROM ranked \
-                 ORDER BY sort_distance ASC, deprecated ASC, injected DESC, generation DESC, created_at DESC, id ASC";
-            return sqlx::query_as::<_, HierarchicalWorkflowRow>(sql)
+                 ORDER BY sort_distance ASC, deprecated ASC, injected DESC, generation DESC, created_at DESC, id ASC"
+            );
+            return sqlx::query_as::<_, HierarchicalWorkflowRow>(&sql)
                 .bind(&vec_str)
                 .bind(similarity_threshold)
                 .bind(min_truth)
                 .bind(limit)
                 .bind(Self::min_truth_includes_retired(min_truth))
+                .bind(workflow_portability::sql_arg(portability))
                 .fetch_all(executor)
                 .await
                 .map_err(DbError::from);
@@ -2764,6 +2897,7 @@ impl WorkflowRepository {
                AND w.truth_value >= $3 \
                AND (w.retired_at IS NULL OR $5) \
                AND (1 - (w.goal_embedding <=> q.v)) >= $2 \
+               AND {portable} \
              {order_clause} \
              LIMIT $4"
         );
@@ -2780,6 +2914,7 @@ impl WorkflowRepository {
             .bind(min_truth)
             .bind(limit)
             .bind(Self::min_truth_includes_retired(min_truth))
+            .bind(workflow_portability::sql_arg(portability))
             .fetch_all(executor)
             .await
             .map_err(DbError::from)
@@ -2944,9 +3079,11 @@ impl WorkflowRepository {
         query_embedding_pgvector: &str,
         min_truth: f64,
         limit: i64,
+        portability: Option<&PortabilityFilter>,
     ) -> Result<Vec<ScoredHierarchicalWorkflowRow>, DbError> {
         let sql = viewer.splice(
-            "WITH page AS MATERIALIZED ( \
+            &format!(
+                "WITH page AS MATERIALIZED ( \
                  SELECT w.id, w.canonical_name, w.generation, w.goal, w.parent_id, w.metadata, \
                         w.created_at, w.truth_value, w.retired_at, \
                         (w.goal_embedding <=> $1::vector)::float8 AS distance \
@@ -2954,15 +3091,19 @@ impl WorkflowRepository {
                   WHERE w.goal_embedding IS NOT NULL \
                     AND w.truth_value >= $2 \
                     AND (w.retired_at IS NULL OR $4) \
-                    /* {VISIBILITY:w} */ \
+                    AND {portable} \
+                    /* {{VISIBILITY:w}} */ \
                   ORDER BY w.goal_embedding <=> $1::vector \
                   LIMIT $3) \
              SELECT id, canonical_name, generation, goal, parent_id, metadata, created_at, \
                     truth_value, retired_at, (1 - distance)::float8 AS similarity \
                FROM page \
               ORDER BY distance, id",
-            5,
+                portable = portability_predicate("w", 5),
+            ),
+            6,
         );
+        let portability = workflow_portability::sql_arg(portability);
         // A macro, not a closure: see `search_by_goal_embedding_since`.
         macro_rules! build {
             () => {{
@@ -2970,7 +3111,8 @@ impl WorkflowRepository {
                     .bind(query_embedding_pgvector)
                     .bind(min_truth)
                     .bind(limit)
-                    .bind(Self::min_truth_includes_retired(min_truth));
+                    .bind(Self::min_truth_includes_retired(min_truth))
+                    .bind(portability.clone());
                 if let Some(g) = viewer.group_bind() {
                     q = q.bind(g);
                 }
@@ -5014,22 +5156,29 @@ mod tests {
         .await
         .unwrap();
 
-        let hits = WorkflowRepository::search_hierarchical_by_text(&pool, "sensor", 10, 0.0, false)
-            .await
-            .unwrap();
+        let hits =
+            WorkflowRepository::search_hierarchical_by_text(&pool, "sensor", 10, 0.0, false, None)
+                .await
+                .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].canonical_name, "data-pipeline-v1");
 
         // canonical_name match also works
-        let hits =
-            WorkflowRepository::search_hierarchical_by_text(&pool, "deploy-canary", 10, 0.0, false)
-                .await
-                .unwrap();
+        let hits = WorkflowRepository::search_hierarchical_by_text(
+            &pool,
+            "deploy-canary",
+            10,
+            0.0,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].canonical_name, "deploy-canary");
 
         // limit respected
-        let hits = WorkflowRepository::search_hierarchical_by_text(&pool, "%", 1, 0.0, false)
+        let hits = WorkflowRepository::search_hierarchical_by_text(&pool, "%", 1, 0.0, false, None)
             .await
             .unwrap();
         assert_eq!(hits.len(), 1);
@@ -5092,10 +5241,11 @@ mod tests {
         // as its lineage's head (see
         // `find_hierarchical_by_embedding_resolve_to_latest_includes_unembedded_head`),
         // so the ANN predicate itself is observed with it off.
-        let hits =
-            WorkflowRepository::find_hierarchical_by_embedding(&pool, &qvec, 0.0, 0.0, 10, false)
-                .await
-                .unwrap();
+        let hits = WorkflowRepository::find_hierarchical_by_embedding(
+            &pool, &qvec, 0.0, 0.0, 10, false, None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             hits.len(),
             1,
@@ -5110,10 +5260,11 @@ mod tests {
 
         // Both generations must now be visible, and with resolve_to_latest=true
         // (distance ASC then generation DESC) gen 1 surfaces first.
-        let hits =
-            WorkflowRepository::find_hierarchical_by_embedding(&pool, &qvec, 0.0, 0.0, 10, true)
-                .await
-                .unwrap();
+        let hits = WorkflowRepository::find_hierarchical_by_embedding(
+            &pool, &qvec, 0.0, 0.0, 10, true, None,
+        )
+        .await
+        .unwrap();
         assert_eq!(hits.len(), 2, "both gens visible after set_goal_embedding");
         assert_eq!(
             hits[0].generation, 1,
@@ -5179,10 +5330,11 @@ mod tests {
             .await
             .unwrap();
 
-        let hits =
-            WorkflowRepository::find_hierarchical_by_embedding(&pool, &qvec, 0.5, 0.0, 10, true)
-                .await
-                .unwrap();
+        let hits = WorkflowRepository::find_hierarchical_by_embedding(
+            &pool, &qvec, 0.5, 0.0, 10, true, None,
+        )
+        .await
+        .unwrap();
         let order: Vec<(String, i32)> = hits
             .iter()
             .map(|h| (h.canonical_name.clone(), h.generation))
@@ -5200,10 +5352,11 @@ mod tests {
         );
 
         // Default mode is unchanged: the unembedded head stays invisible.
-        let hits =
-            WorkflowRepository::find_hierarchical_by_embedding(&pool, &qvec, 0.5, 0.0, 10, false)
-                .await
-                .unwrap();
+        let hits = WorkflowRepository::find_hierarchical_by_embedding(
+            &pool, &qvec, 0.5, 0.0, 10, false, None,
+        )
+        .await
+        .unwrap();
         assert!(hits.iter().all(|h| h.id != ids[2]));
     }
 
@@ -5248,10 +5401,11 @@ mod tests {
             .await
             .unwrap();
 
-        let hits =
-            WorkflowRepository::find_hierarchical_by_embedding(&pool, &qvec, 0.5, 0.0, 1, true)
-                .await
-                .unwrap();
+        let hits = WorkflowRepository::find_hierarchical_by_embedding(
+            &pool, &qvec, 0.5, 0.0, 1, true, None,
+        )
+        .await
+        .unwrap();
         let order: Vec<uuid::Uuid> = hits.iter().map(|h| h.id).collect();
         assert_eq!(
             order,
@@ -5259,10 +5413,11 @@ mod tests {
             "the head cut by the LIMIT must be added, leading its group"
         );
 
-        let hits =
-            WorkflowRepository::find_hierarchical_by_embedding(&pool, &qvec, 0.5, 0.0, 1, false)
-                .await
-                .unwrap();
+        let hits = WorkflowRepository::find_hierarchical_by_embedding(
+            &pool, &qvec, 0.5, 0.0, 1, false, None,
+        )
+        .await
+        .unwrap();
         let order: Vec<uuid::Uuid> = hits.iter().map(|h| h.id).collect();
         assert_eq!(order, vec![ids[0]], "default mode keeps the plain LIMIT");
     }
@@ -5309,6 +5464,7 @@ mod tests {
             10,
             0.3,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -5327,6 +5483,7 @@ mod tests {
             10,
             0.3,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -5437,6 +5594,7 @@ mod tests {
                 10,
                 min_truth,
                 true,
+                None,
             )
         };
         assert_eq!(
@@ -5512,7 +5670,7 @@ mod tests {
 
         let (p, q) = (&pool, &qvec[..]);
         let at = move |min_truth: f64| {
-            WorkflowRepository::find_hierarchical_by_embedding(p, q, 0.5, min_truth, 10, true)
+            WorkflowRepository::find_hierarchical_by_embedding(p, q, 0.5, min_truth, 10, true, None)
         };
         assert_eq!(
             order(at(0.3).await.unwrap()),
