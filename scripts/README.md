@@ -225,7 +225,7 @@ whether recall's default route should change (backlog a47df8ed), and how far
 `/api/v1/search/semantic` and `/api/v1/recall` differ (backlog 29b93cd6).
 
 ```bash
-export EPIGRAPH_API_BASE=http://127.0.0.1:8080   # a STAGING server
+export EPIGRAPH_API_BASE=http://<staging-host>:<port>
 export EPIGRAPH_TOKEN=...                        # claims:read, not elevated
 
 # similarity against auto, over a stored query set
@@ -236,6 +236,9 @@ python3 scripts/recall_route_ab.py --queries stored.jsonl
 python3 scripts/recall_route_ab.py --queries scripts/recall_compare_queries.txt \
   --candidate semantic --min-truth 0
 ```
+
+Set `EPIGRAPH_API_BASE`: unset, it falls back to `http://127.0.0.1:8080`, which
+on a production host is the production API.
 
 Run it on staging: each recall call writes a `recall_events` row with the query
 text (two per recall arm and query), so a replay also skews any count taken
