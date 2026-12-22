@@ -13,8 +13,10 @@
 //! * BARE (the `ingest_literature` CLI): the passage alone, target `Page <n>`
 //!   or `Full document`. Nothing in such a body says who wrote it: any client
 //!   may have stored its own note under that target. So a bare row is stripped
-//!   only when its signer is one `--bare-signer` names, and the census lists
-//!   bare rows by signer with sample ids to choose from.
+//!   only when its signer is one `--bare-signer` names AND its old signature
+//!   verifies under a key of that agent: a `signer_id` alone is a claim, not
+//!   a proof. The census lists bare rows by signer with sample ids to choose
+//!   from.
 //!
 //! Both only when no paper row under the row's DOI (every stored spelling,
 //! every scope) has a licence that permits retention
@@ -458,6 +460,8 @@ struct Strip {
     basis: Basis,
     /// The paper rows [`Self::basis`] is about.
     answered_by: Vec<Uuid>,
+    /// Why the old signature does not prove the old signer, if it does not.
+    unproven: Option<&'static str>,
 }
 
 /// What says that no licence permits a row's passage.
@@ -550,6 +554,8 @@ const LEAVE_ASSERTER: &str =
     "licensed: its DOI names no paper, and a paper asserting its claim permits retention";
 const HELD_UNNAMED: &str =
     "a bare Page/Full document body whose signer --bare-signer does not name";
+const HELD_UNPROVEN: &str =
+    "a bare Page/Full document body the signer --bare-signer names did not provably sign";
 const HELD_UNSETTLED: &str =
     "placeholder DOI: the papers asserting its claim do not settle its licence";
 
@@ -630,12 +636,14 @@ async fn judge(
         .map(|r| r.claim_id)
         .collect();
     let asserters = read_asserters(conn, &unanswered).await?;
+    let signers: BTreeSet<Uuid> = rows.iter().filter_map(|r| r.signer_id).collect();
+    let keys = read_keys(conn, &signers).await?;
     Ok(rows
         .into_iter()
         .map(|r| {
             let under_doi = of_doi(&r).map_or(&[][..], Vec::as_slice);
             let asserting = asserters.get(&r.claim_id).map_or(&[][..], Vec::as_slice);
-            judge_row(r, under_doi, asserting, bare_signers)
+            judge_row(r, under_doi, asserting, bare_signers, &keys)
         })
         .collect())
 }
@@ -645,6 +653,7 @@ fn judge_row(
     papers: &[Paper],
     asserting: &[Asserter],
     bare_signers: &BTreeSet<Uuid>,
+    keys: &SignerKeys,
 ) -> Verdict {
     let Some(body) = r.raw_content.as_deref() else {
         return Verdict::Withheld;
@@ -752,6 +761,7 @@ fn judge_row(
         key,
         basis,
         answered_by: answering.iter().map(|p| p.id).collect(),
+        unproven: unproven(&r, keys),
         old_content_hash: r.content_hash,
         old_signature: r.signature,
         old_signer: r.signer_id,
@@ -766,6 +776,8 @@ fn judge_row(
         Verdict::Kept(strip.basis.label(), strip)
     } else if !named {
         Verdict::Kept(HELD_UNNAMED, strip)
+    } else if kind == "bare" && strip.unproven.is_some() {
+        Verdict::Kept(HELD_UNPROVEN, strip)
     } else {
         Verdict::Strip(strip)
     }
@@ -855,11 +867,11 @@ pub struct Bare {
     pub unproven: u64,
 }
 
+/// The public keys of each agent.
+type SignerKeys = HashMap<Uuid, Vec<[u8; 32]>>;
+
 /// Every public key each of `agents` has or had, in any state.
-async fn read_keys(
-    conn: &mut PgConnection,
-    agents: &BTreeSet<Uuid>,
-) -> anyhow::Result<HashMap<Uuid, Vec<[u8; 32]>>> {
+async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::Result<SignerKeys> {
     let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
         "SELECT a.id, a.public_key FROM public.agents a \
           WHERE a.id = ANY($1) AND a.public_key IS NOT NULL \
@@ -869,7 +881,7 @@ async fn read_keys(
     .bind(agents.iter().copied().collect::<Vec<_>>())
     .fetch_all(&mut *conn)
     .await?;
-    let mut out: HashMap<Uuid, Vec<[u8; 32]>> = HashMap::new();
+    let mut out = SignerKeys::new();
     for (agent, key) in rows {
         if let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) {
             out.entry(agent).or_default().push(key);
@@ -878,30 +890,28 @@ async fn read_keys(
     Ok(out)
 }
 
-impl Strip {
-    /// Why the old signature does not prove the old signer, if it does not.
-    fn unproven(&self, keys: &HashMap<Uuid, Vec<[u8; 32]>>) -> Option<&'static str> {
-        let (Some(signer), Some(signature)) = (self.old_signer, &self.old_signature) else {
-            return Some("unsigned");
-        };
-        let proven = <[u8; 32]>::try_from(self.old_content_hash.as_slice())
-            .ok()
-            .zip(<[u8; 64]>::try_from(signature.as_slice()).ok())
-            .is_some_and(|(hash, signature)| {
-                keys.get(&signer).into_iter().flatten().any(|key| {
-                    matches!(
-                        SignatureVerifier::verify_entity(
-                            key,
-                            SignedEntity::Evidence,
-                            &hash,
-                            &signature
-                        ),
-                        Ok(Some(_))
-                    )
-                })
-            });
-        (!proven).then_some("signed, but under no key of its signer")
-    }
+/// Why `r`'s signature does not prove its signer, if it does not.
+fn unproven(r: &EvidenceRow, keys: &SignerKeys) -> Option<&'static str> {
+    let (Some(signer), Some(signature)) = (r.signer_id, &r.signature) else {
+        return Some("unsigned");
+    };
+    let proven = <[u8; 32]>::try_from(r.content_hash.as_slice())
+        .ok()
+        .zip(<[u8; 64]>::try_from(signature.as_slice()).ok())
+        .is_some_and(|(hash, signature)| {
+            keys.get(&signer).into_iter().flatten().any(|key| {
+                matches!(
+                    SignatureVerifier::verify_entity(
+                        key,
+                        SignedEntity::Evidence,
+                        &hash,
+                        &signature
+                    ),
+                    Ok(Some(_))
+                )
+            })
+        });
+    (!proven).then_some("signed, but under no key of its signer")
 }
 
 impl Census {
@@ -918,11 +928,11 @@ impl Census {
         *a.keys.entry(s.key.clone()).or_default() += 1;
     }
 
-    fn add_bare(&mut self, named: bool, unproven: bool, s: &Strip) {
+    fn add_bare(&mut self, named: bool, s: &Strip) {
         let entry = self.bare.entry(s.signer()).or_default();
         entry.named = named;
         entry.rows.add(s.id);
-        entry.unproven += u64::from(unproven);
+        entry.unproven += u64::from(s.unproven.is_some());
     }
 }
 
@@ -961,14 +971,6 @@ pub async fn census(
         let Some(last) = rows.last() else { break };
         after = last.id;
         let verdicts = judge(&mut tx, &papers, bare_signers, rows).await?;
-        let signers: BTreeSet<Uuid> = verdicts
-            .iter()
-            .filter_map(|v| match v {
-                Verdict::Strip(s) | Verdict::Kept(_, s) => s.old_signer,
-                _ => None,
-            })
-            .collect();
-        let keys = read_keys(&mut tx, &signers).await?;
         for v in verdicts {
             match v {
                 Verdict::Withheld => c.withheld += 1,
@@ -978,18 +980,17 @@ pub async fn census(
                     c.held.entry(label).or_default().add(s.id);
                     if s.kind == "bare" {
                         let named = s.old_signer.is_some_and(|a| bare_signers.contains(&a));
-                        c.add_bare(named, s.unproven(&keys).is_some(), &s);
+                        c.add_bare(named, &s);
                     }
                     if s.basis.holds() {
                         c.answer(&s);
                     }
                 }
                 Verdict::Strip(s) => {
-                    let unproven = s.unproven(&keys);
                     if s.kind == "bare" {
-                        c.add_bare(true, unproven.is_some(), &s);
+                        c.add_bare(true, &s);
                     }
-                    if let Some(why) = unproven {
+                    if let Some(why) = s.unproven {
                         c.unproven.entry(why).or_default().add(s.id);
                     }
                     c.to_strip += 1;
@@ -1668,6 +1669,9 @@ mod tests {
     #[test]
     fn a_placeholder_rows_new_body_names_only_what_its_readers_may_read() {
         let (signer, group) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let key = AgentSigner::from_bytes(&[9; 32]).unwrap();
+        let keys = SignerKeys::from([(signer, vec![key.public_key()])]);
+        let hash = ContentHasher::hash(b"a passage");
         let paper = |title: &str, licence: Option<&str>, visibility: &str, owner| {
             let (title, licence) = (Some(title.to_string()), licence.map(str::to_string));
             Paper::new(
@@ -1689,8 +1693,8 @@ mod tests {
                 claim_id: Uuid::new_v4(),
                 evidence_type: "reference".to_string(),
                 raw_content: Some("a passage".to_string()),
-                content_hash: ContentHasher::hash(b"a passage").to_vec(),
-                signature: None,
+                content_hash: hash.to_vec(),
+                signature: Some(key.sign_entity(SignedEntity::Evidence, &hash).to_vec()),
                 signer_id: Some(signer),
                 visibility: "public".to_string(),
                 owner_group_id: world,
@@ -1707,7 +1711,7 @@ mod tests {
             };
             let merged = paper("Merged", None, "public", world);
             let named = BTreeSet::from([signer]);
-            let Verdict::Strip(s) = judge_row(row, &[merged], &[asserting], &named) else {
+            let Verdict::Strip(s) = judge_row(row, &[merged], &[asserting], &named, &keys) else {
                 panic!("not stripped");
             };
             let (title, licence) = if readable {

@@ -1153,3 +1153,30 @@ async fn a_licensed_work_asserting_the_claim_holds_a_row_nobody_licensed(pool: P
     let dry = run_op(&pool, &["strip-evidence-passages"]).await;
     assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
 }
+
+/// Another client's note under the named signer's id: the id is a claim, the
+/// signature is the proof, and this one is another key's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bare_body_the_named_signer_did_not_sign_is_held(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 68).await;
+    let (_, client_key, _) = signer(&pool, &dir, 69).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-unproven").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: unproven").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let ours = old_row(&pool, claim, (cli, &cli_key), CLOSED, "Page 1", PASSAGE).await;
+    let forged = old_row(&pool, claim, (cli, &client_key), CLOSED, "Page 1", PASSAGE).await;
+    guard(&pool, "ENABLE").await;
+    let cli = cli.to_string();
+    let dry = run_op(&pool, &["strip-evidence-passages", "--bare-signer", &cli]).await;
+    for text in [
+        "to_strip: 1\n".to_string(),
+        format!("did not provably sign: 1 (e.g. {forged})\n"),
+        format!("{cli} [named]: 2 "),
+    ] {
+        assert!(dry.stdout.contains(&text), "{text:?}: {}", dry.show());
+    }
+    let basis = format!("      rows, e.g. {ours}\n");
+    assert!(dry.stdout.contains(&basis), "{}", dry.show());
+}
