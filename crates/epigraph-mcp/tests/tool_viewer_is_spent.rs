@@ -402,7 +402,8 @@ struct ViewerFn {
 // `recall_context.rs`: `tools::recall`'s `recall_with_context` core with its
 // batched context read (backlog e4437f4d); `ingest_walk.rs` and
 // `ingest_authors.rs`: `tools::ingestion`'s document walk and its author
-// resolution (backlog 15f37caf); `rulings_docket/read.rs` and
+// resolution (backlog 15f37caf); `ingest_request.rs`: its request, preflight
+// and waited or queued answer (backlog fff61b9e); `rulings_docket/read.rs` and
 // `rulings_docket/record.rs`: the Rulings Docket cores `tools::docket` and the
 // API's docket routes share (backlog 3ed8be55).
 const MOVED_TOOL_MODULES: &[&str] = &[
@@ -417,6 +418,7 @@ const MOVED_TOOL_MODULES: &[&str] = &[
     "recall_context.rs",
     "ingest_walk.rs",
     "ingest_authors.rs",
+    "ingest_request.rs",
     "rulings_docket/read.rs",
     "rulings_docket/record.rs",
 ];
