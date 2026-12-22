@@ -7142,6 +7142,38 @@ the commit that closes it. No block is open.
   `docs/runbooks/425-undo.sql` (roll the binary back FIRST; drops the table, the index and both
   columns). **Deploy order:** migrate, then deploy the binary (it writes `run_id` on every
   hierarchical report row).
+- **426**: `experiments_tenancy` (backlog 75d6dd3c, first slice of the NRS T1 umbrella).
+  `experiments` and `experiment_results` had no tenancy and no row security, so every
+  application session read every experiment's protocol and every result's measurements,
+  a group-private hypothesis's included, and `epigraph_node_tenancy` met an `experiment` or
+  `experiment_result` edge endpoint as ('public', world). Adds `owner_group_id` and
+  `visibility` to both (062's tier-A shape and constraint names, NOT NULL, no default). The
+  backfill gives each experiment its hypothesis claim's pair and each result its experiment's;
+  it refuses (EXP01) a migrator that cannot read every row and (EXP02) any row it cannot derive.
+  BEFORE INSERT definers stamp the parent's pair over any declaration (a missing parent is
+  23503); AFTER UPDATE follows on `claims` and `experiments` re-stamp the children when the
+  parent's pair changes; a row guard refuses re-pointing a row to another parent (EXP03) and a
+  visibility change outside a privileged writer (EXP04); 115's owner guard is installed. Row
+  security ENABLEd and FORCEd in 077's tier-A shape (read: public or a session group; write:
+  a writable group), 115's owner-delete rule, 126's refusal-only elevated arms (class T-PLAN).
+  `epigraph_node_tenancy` (405's body, md5-guarded) gains `experiment` and
+  `experiment_result` arms, and a one-time re-meet (258 section 4's statement) narrows the
+  existing edges with a group-private experiment or result endpoint (held when they would need
+  three groups, skipped when an endpoint dangles; NOTICE with the counts). `entity_types`
+  marks both types `columns`; 069's `experiments` `tenancy_exempt` row is deleted.
+  `experiment_entities` is NOT changed (an instance-wide registry with no derivable owner; its
+  class needs a ruling with `entities`), nor is `epigraph_propagate_tenancy`; an experiment's
+  non-claim edges are not re-met when its hypothesis is later re-tenanted. Registered in
+  `state.rs` (`FORCE_PROTECTED_SET` and the marker-gated `TENANCY_TRIGGERS_426` boot check),
+  `docs/runbooks/079-undo.sql`, the tenancy ratchets, the tenancy backfill CLI's endpoint and
+  definer registers, and the operator CLI's `tables::RunsFollow` census (without it every
+  restrict, reown, regroup, hide or reverse batch over a hypothesis with an experiment rolls
+  back). Pinned by `epigraph-db/tests/experiments_tenancy.rs`. Undo: `docs/runbooks/426-undo.sql`
+  (roll the binary back FIRST; run it before 405's undo, since it restores 405's oracle body).
+  Before deploying, measure the live schema of both tables (023 was applied out of band) and
+  the count of rows whose parent is missing. **Deploy order:** migrate, then the binary (an
+  older operator binary refuses batches over hypotheses with experiments). **Applied to
+  throwaway databases only, NOT to any deployed database.**
 - **427**: `group_member_roster` (backlog a73da110). No agent-facing surface listed anyone else's
   membership: `GET /api/v1/groups/:id` counts explicit rows only, and the one roster with
   role-derived members (165's `epigraph_group_role_roster`) is maintenance-only. Adds the SECURITY
@@ -7172,6 +7204,22 @@ the commit that closes it. No block is open.
   MCP `list_group_members` and `GET /api/v1/groups/:id/members` (`groups:read`). Pinned by
   `epigraph-db/tests/group_member_roster_427.rs`. Undo: `docs/runbooks/427-undo.sql` (roll the
   binaries back first). **Deploy order:** migrate first (the binaries get 42883 without it).
+- **429**: `external_identifiers_definer_guard` (backlog 8d65c171). Under an owner that is not a
+  member of `epigraph_maintenance` (a tenancy backfill re-own under the wrong owner), 423's
+  `epigraph_sync_external_identifiers` was refused 42501 on every write of a declared record, but
+  its DELETE half matched no row of the FORCEd `external_identifiers` and raised nothing: a record
+  deleted, or updated to declare no identity (key removed, `null`, `[]`), committed with its
+  crosswalk rows left behind, still holding the identity's key in the owner group. Re-states the
+  function (md5 precondition on 423's body, 55000 otherwise; owner and ACL unchanged) with one
+  guard before any branch: while row security applies to the owner on the crosswalk and neither
+  `epigraph_bypass()` nor `epigraph_definer_bypass()` admits the session, the trigger refuses
+  42501 naming the function and its owner (never the record). A superuser or BYPASSRLS owner (423's
+  path when the maintenance role is absent) and the maintenance owner run as before. Pinned by
+  `epigraph-db/tests/external_identifiers_definer_429.rs` (a non-member owner holding every grant
+  is refused on a DELETE and on both declaration-dropping UPDATEs, the crosswalk unchanged; the
+  maintenance, superuser and BYPASSRLS owners still clear the rows; the precondition; the undo).
+  Undo: `docs/runbooks/429-undo.sql` (restores 423's body; md5 precondition, 55000 on a later
+  re-statement). **Deploy order:** migrate, then any binary (no binary depends on it).
   **Applied to throwaway databases only, NOT to any deployed database.**
 
 ## `-- no-transaction` migrations

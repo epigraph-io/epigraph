@@ -104,6 +104,7 @@ pub const ELEVATED_NON_GET_ALLOWLIST: &[(&str, &str)] = &[
     (UNELEVATED_ROUTES[1].0, UNELEVATED_ROUTES[1].1),
     (ELEVATED_PROPOSAL_ROUTE.0, ELEVATED_PROPOSAL_ROUTE.1),
     ("POST", "/api/v1/search/semantic"),
+    ("POST", "/api/v1/search/sketch"),
     ("POST", "/api/v1/graph/query"),
     ("POST", "/api/v1/triples/query"),
     ("POST", "/api/v1/embeddings/neighborhood-density"),

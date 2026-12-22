@@ -4541,9 +4541,10 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "experiment.rs",
         "update_status",
         "Writes `status` (and the experiment's start/completion times) on one `experiments` or \
-         `experiment_results` row by id. Neither relation carries a `visibility` or \
-         `owner_group_id` column (see `get_for_hypothesis` below), so a `&Viewer` would be a \
-         parameter the statement could not spend; the API's callers gate on the hypothesis first. \
+         `experiment_results` row by id. Since migration 426 (backlog 75d6dd3c) each row \
+         carries its parent's tenancy under FORCEd row security, and the UPDATE is admitted \
+         only for a session that writes the row's owner group, so a `&Viewer` would add nothing \
+         the policy does not already apply; the API's callers gate on the hypothesis first. \
          Widened from `&PgPool` so `bin/experiment.rs::analyze` marks the result and the \
          experiment complete on the transaction that files the analysis and its BBA \
          (backlog 2e64b8a2). The SQL is unchanged; every `&PgPool` caller is unchanged.",
@@ -4552,14 +4553,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "experiment.rs",
         "get_for_hypothesis",
         "Reads `experiments` by `hypothesis_id`, and the statement's FROM is `experiments` alone \
-         -- it joins nothing. `experiments` is one of the relations migration 062's `tier_a` \
-         roots do NOT reach: measured at migration head 92 it carries neither a `visibility` nor \
-         an `owner_group_id` column, and row-level security is off on it \
-         (`pg_class.relrowsecurity` and `relforcerowsecurity` both false, against `claims` which \
-         is true/true). So this site has no column to attach a predicate to and no policy for a \
-         session GUC to select, and a `&Viewer` here would be a parameter the statement could \
-         not spend. THE VISIBLE ROW SET IS UNCHANGED BY THE CONVERSION, which is the honest \
-         statement: its caller `routes/hypothesis.rs::hypothesis_status` reads this beside four \
+         -- it joins nothing. Measured at migration head 92, `experiments` carried neither a \
+         `visibility` nor an `owner_group_id` column and no row security, so this site had no \
+         column to attach a predicate to. Since migration 426 (backlog 75d6dd3c) each row \
+         carries its hypothesis's tenancy under FORCEd row security, so the session stamp's \
+         policy filters the read and a `&Viewer` would repeat it. THE VISIBLE ROW SET WAS \
+         UNCHANGED BY THE CONVERSION, which is the honest statement: its caller `routes/hypothesis.rs::hypothesis_status` reads this beside four \
          tenancy-carrying reads, and the reason it now shares their connection is that the \
          handler's answer should be assembled under ONE tenancy stamp, not that this read was \
          leaking. SCOPE: \
@@ -5366,10 +5365,10 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "experiment.rs",
         "create",
-        "INSERT of one `experiments` or `experiment_results` row. Neither relation carries a \
-         `visibility` or `owner_group_id` column (see `get_for_hypothesis`), so a `&Viewer` would \
-         be a parameter the statement could not spend; the API's callers gate on the hypothesis \
-         first. Widened so `routes/experiment_loop.rs` writes the row with its edge on ONE \
+        "INSERT of one `experiments` or `experiment_results` row, which takes its parent's \
+         tenancy at INSERT and is admitted only for a session that writes that group (migration \
+         426, backlog 75d6dd3c), so a `&Viewer` would have nothing to add; the API's callers gate \
+         on the hypothesis first. Widened so `routes/experiment_loop.rs` writes the row with its edge on ONE \
          stamped transaction. SCOPE: executor only; the SQL is unchanged.",
     ),
     // `ExperimentRepository::get` and `ExperimentResultRepository::get`.
@@ -5377,7 +5376,8 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "experiment.rs",
         "get",
         "READ of one `experiments` or `experiment_results` row by id; the FROM is that table \
-         alone and it joins nothing, and neither carries tenancy columns or row security. \
+         alone and it joins nothing. Since migration 426 (backlog 75d6dd3c) each row carries its \
+         parent's tenancy under FORCEd row security, so the session stamp's policy filters it. \
          `routes/experiment_loop.rs` reads the RESULT row (`ExperimentResultRepository::get`) on \
          the caller's stamped transaction after `require_experiment_hypothesis` has read the \
          hypothesis through the viewer and tied the result to the experiment. No API route reads \
@@ -5388,8 +5388,9 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "experiment.rs",
         "add_measurements",
-        "UPDATE of one `experiment_results` row by id (appends measurements). The relation \
-         carries no `visibility` or `owner_group_id` column and no row security; \
+        "UPDATE of one `experiment_results` row by id (appends measurements). The row carries \
+         its experiment's tenancy under FORCEd row security (migration 426, backlog 75d6dd3c), \
+         and the UPDATE is admitted only for a session that writes its owner group; \
          `routes/experiment_loop.rs::add_measurements` runs it after the hypothesis write gate, \
          on the caller's stamped transaction. SCOPE: executor only; the SQL is unchanged.",
     ),
@@ -6406,6 +6407,32 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Self::link_to_claims_signed_conn",
             "Self::same_tenancy_duplicate",
             "sqlx::query_scalar(INSERT).fetch_one",
+        ],
+    ),
+    // session: as `claim.rs::search_by_embedding_scoped`: the evidence kNN behind
+    // `GET /api/v1/search/evidence` (backlogs b00aa40e, 28b79b1e).
+    (
+        "evidence.rs",
+        "search_by_embedding",
+        &[
+            "?.fetch_all",
+            "?.fetch_all",
+            "begin_exact_vector_scan",
+            "begin_iterative_hnsw",
+        ],
+    ),
+    // session: as `claim.rs::search_by_embedding_scoped`: the figure-evidence kNN behind the
+    // image query route (backlog c5f3bf83). The two `?.fetch_all` are `build!()` runs of the
+    // viewer-spliced `sql` (`{VISIBILITY:c}` and `{VISIBILITY:e}`, `viewer.group_bind()` bound
+    // inside the macro); the scan helpers are named by path here, hence the `vector_scan::` prefix.
+    (
+        "evidence.rs",
+        "search_figure_claims_by_embedding",
+        &[
+            "?.fetch_all",
+            "?.fetch_all",
+            "vector_scan::begin_exact_vector_scan",
+            "vector_scan::begin_iterative_hnsw",
         ],
     ),
     // write: the `FOR UPDATE` row lock before the `{WRITABLE}` update; it returns nothing.

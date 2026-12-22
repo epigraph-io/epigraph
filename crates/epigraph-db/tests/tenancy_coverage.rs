@@ -200,8 +200,8 @@ async fn every_columns_tier_registry_row_has_both_not_null_columns(pool: PgPool)
 /// `claim_encryption`, `claim_version_encryption`, `behavioral_executions`,
 /// `counterfactual_scenarios`, `experiments`, `learning_events`,
 /// `match_candidates`. All nine are seeded into `tenancy_exempt` by migration
-/// 069. Migration 240 covers `behavioral_executions` (backlog 88cf603b), so
-/// eight remain, migration 272 registers one more
+/// 069. Migration 240 covers `behavioral_executions` (backlog 88cf603b) and
+/// migration 426 `experiments` (backlog 75d6dd3c), so seven remain, migration 272 registers one more
 /// (`bug_report_intake_marks`) and migration 395 another (`claim_withdrawals`). The plan's own three-row seed (claim_themes /
 /// agents / jobs) is found by NEITHER generator and would have left this test red on its first run with
 /// nine violations; 069 seeds twelve rows for that reason.
@@ -372,7 +372,8 @@ async fn tenancy_exempt_rows_state_a_residual(pool: PgPool) {
     // exemption does. The five content-bearing rows (`experiments`,
     // `counterfactual_scenarios`, `learning_events`, `match_candidates`,
     // `behavioral_executions`) are named in docs/tenancy/HANDOFF.md as a
-    // PR-16/PR-18 gate; that is where the obligation lives.
+    // PR-16/PR-18 gate; that is where the obligation lives. Migrations 240 and
+    // 426 cover `behavioral_executions` and `experiments` and drop their rows.
     let pending: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM tenancy_exempt WHERE reviewed_by = 'PENDING'",
     )
@@ -391,6 +392,7 @@ async fn tenancy_exempt_rows_state_a_residual(pool: PgPool) {
 /// registry to the generated protected set and seeded twelve rows. The
 /// harvester tables were covered by migrations 173 and 347 and carried no row
 /// (354 dropped them), migration 240 covers `behavioral_executions` (backlog 88cf603b) and
+/// drops its row, migration 426 covers `experiments` (backlog 75d6dd3c) and
 /// drops its row, migration 272 adds `bug_report_intake_marks` (backlog
 /// e690866c), and migration 395 adds `claim_withdrawals` (backlog 83f392fd). `the_generated_exemptions_are_exactly_the_measured` sees only
 /// generator-found tables, so without this pin a row for any OTHER table would pass
@@ -415,7 +417,6 @@ async fn the_registry_is_exactly_the_measured_rows(pool: PgPool) {
         // maintenance-only ledger with a `claim_id` and no tenancy columns.
         "claim_withdrawals",
         "counterfactual_scenarios",
-        "experiments",
         "jobs",
         "learning_events",
         "match_candidates",
@@ -432,7 +433,7 @@ async fn the_registry_is_exactly_the_measured_rows(pool: PgPool) {
 
 /// The relations the generators find but 062 did not widen are exactly the
 /// nine 069 seeds, less `behavioral_executions`, which migration 240 covers,
-/// plus `bug_report_intake_marks`, which migration 272 registers, and
+/// and `experiments`, which migration 426 covers, plus `bug_report_intake_marks`, which migration 272 registers, and
 /// `claim_withdrawals`, which migration 395 registers. Pinned so
 /// that "add a table, add an exemption" cannot become the reflex: a NEW unlisted exemption is a diff to this constant, which a
 /// reviewer reads.
@@ -452,7 +453,6 @@ async fn the_generated_exemptions_are_exactly_the_measured(pool: PgPool) {
         // Migration 395 (backlog 83f392fd), registered there with its residual.
         "claim_withdrawals",
         "counterfactual_scenarios",
-        "experiments",
         "learning_events",
         "match_candidates",
     ];
@@ -612,7 +612,7 @@ async fn tenancy_tier_has_no_default(pool: PgPool) {
     assert_eq!(default, None, "tenancy_tier must have no column_default");
 }
 
-/// Every seeded type is classified, and the split is the measured 6/1/17.
+/// Every seeded type is classified, and the split is the measured 8/1/15.
 ///
 /// # 16 -> 17 derived, and it is a claim about migration 101, not a slackening
 ///
@@ -631,6 +631,16 @@ async fn tenancy_tier_has_no_default(pool: PgPool) {
 /// of this edit.** Those are the two tiers that assert a table carries tenancy
 /// of its own; a bump there would be a new root, not a new leaf. Only the
 /// `derived` count moved.
+///
+/// # 6 -> 8 columns, 17 -> 15 derived: migration 426, a reviewed move
+///
+/// Migration 426 (backlog 75d6dd3c) gives `experiments` and
+/// `experiment_results` the NOT NULL pair and FORCEd row security, so
+/// `experiment` and `experiment_result` move from `derived` to `columns`
+/// (069's vocabulary: the backing table has the pair and RLS). Each row's pair
+/// is still its parent's (the hypothesis claim's), stamped and followed by
+/// that migration's triggers, so no new owner is invented; the move is the
+/// review this ratchet asks for, recorded with the migration.
 #[sqlx::test(migrations = "../../migrations")]
 async fn all_24_core_types_are_classified(pool: PgPool) {
     let unclassified: i64 = sqlx::query_scalar(
@@ -669,19 +679,21 @@ async fn all_24_core_types_are_classified(pool: PgPool) {
     assert_eq!(
         histogram,
         vec![
-            ("columns".to_string(), 6),
-            ("derived".to_string(), 17),
+            ("columns".to_string(), 8),
+            ("derived".to_string(), 15),
             ("identity".to_string(), 1),
         ],
         "the 23 types seeded by migration 054, plus `method` from migration 101, must \
-         split 6 columns / 17 derived / 1 identity. A new core type added by a later \
+         split 8 columns / 15 derived / 1 identity (since migration 426 moved \
+         `experiment` and `experiment_result` to columns). A new core type added by a later \
          migration must classify itself and bump this — and a bump in `columns` or \
          `identity` is a new tenancy ROOT and needs review, not a number change."
     );
 
-    // The six `columns` types are named, not merely counted: a migration that
+    // The eight `columns` types are named, not merely counted: a migration that
     // demoted `claim` to `derived` and promoted something else would keep the
-    // count at six.
+    // count at eight. (Six until migration 426 added `experiment` and
+    // `experiment_result`.)
     let columns_types: Vec<String> = sqlx::query_scalar(
         "SELECT type_name FROM entity_types \
           WHERE is_core = true AND tenancy_tier = 'columns' ORDER BY 1",
@@ -696,6 +708,8 @@ async fn all_24_core_types_are_classified(pool: PgPool) {
             "community",
             "context",
             "evidence",
+            "experiment",
+            "experiment_result",
             "frame",
             "perspective"
         ]
@@ -786,11 +800,12 @@ async fn migration_068_and_069_apply_twice(pool: PgPool) {
     assert_eq!(dupe_groups, 0);
 
     // Replaying 069's seed over a head database re-inserts the row of a table
-    // a LATER migration covered and removed (240: `behavioral_executions`):
+    // a LATER migration covered and removed (240: `behavioral_executions`;
+    // 426: `experiments`):
     // 069's seed is `ON CONFLICT DO NOTHING`, so it cannot know. That is the
     // replay restoring a frozen file's text, not the seed doubling, so the
     // covered tables are set aside before the count is compared.
-    const COVERED_AFTER_069: &[&str] = &["behavioral_executions"];
+    const COVERED_AFTER_069: &[&str] = &["behavioral_executions", "experiments"];
     let exempt: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM tenancy_exempt WHERE table_name <> ALL($1)",
     )
@@ -803,10 +818,11 @@ async fn migration_068_and_069_apply_twice(pool: PgPool) {
         "the 069 seed must not double on replay"
     );
     assert_eq!(
-        exempt, 14,
+        exempt, 13,
         "069 seeds twelve rows, 173 covers the two tables it once registered, 240 \
          covers behavioral_executions, 272 registers bug_report_intake_marks, 386 \
-         belief_recompute_queue and 395 registers claim_withdrawals; a new \
+         belief_recompute_queue, 395 registers claim_withdrawals and 426 covers \
+         experiments; a new \
          tenancy_exempt row anywhere is a visible diff to this number and to \
          the_registry_is_exactly_the_measured_rows"
     );
