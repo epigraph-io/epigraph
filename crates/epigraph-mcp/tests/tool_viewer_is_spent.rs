@@ -981,12 +981,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "finish_submission",
         &["claim_helper::embed_claim_author_stamped"],
     ),
-    // authority: `require_owner_or_admin`.
-    (
-        "claims.rs",
-        "gate_retirement_label",
-        &["require_owner_or_admin"],
-    ),
     // write: `ClaimRepository::patch_claim_atomic_conn`, `admin_write::admin_patch`; opener:
     // `claim_helper::begin_author_stamped_tx`; authority:
     // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
@@ -1553,22 +1547,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "maintenance::admin_cascade_session",
         ],
     ),
-    // authority: `owner_of`.
-    ("label_dedup.rs", "cross_owner", &["owner_of"]),
-    // authority: `is_foreign_duplicate`.
+    // authority: `claims::require_owner_or_admin`, each member's owner-group
+    // gate on the caller's stamped transaction (ownership P1).
     (
         "label_dedup.rs",
-        "label_dedup_index_view",
-        &["is_foreign_duplicate"],
-    ),
-    // authority: `claims::require_owner_or_admin`.
-    (
-        "label_dedup.rs",
-        "member_not_owned",
+        "claim_control",
         &["claims::require_owner_or_admin"],
     ),
-    // authority: `is_foreign_duplicate`.
-    ("label_dedup.rs", "read_family", &["is_foreign_duplicate"]),
     // opener: `claim_helper::begin_author_stamped_tx`; maintenance:
     // `maintenance::admin_cascade_session`.
     (
@@ -1579,16 +1564,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "maintenance::admin_cascade_session",
         ],
     ),
-    // opener: `claim_helper::begin_author_stamped_tx`; authority:
-    // `claims::require_owner_or_admin`, `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
+    // opener: `claim_helper::begin_author_stamped_tx` (the gates it then runs
+    // take the viewer, through `claim_control`).
     (
         "label_dedup.rs",
         "write_check",
-        &[
-            "claim_helper::begin_author_stamped_tx",
-            "claims::require_owner_or_admin",
-            "must_own",
-        ],
+        &["claim_helper::begin_author_stamped_tx"],
     ),
     // write: `EdgeRepository::create_symmetric_if_absent_returning_signed_conn`; opener:
     // `claim_helper::begin_author_stamped_tx`; audit: `workflow_authority::record_workflow_write`
@@ -1811,14 +1792,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `PerspectiveRepository::set_source_reliability_conn`; opener:
     // `claim_helper::begin_author_stamped_tx`; authority:
-    // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP).
+    // `require_perspective_owner_or_admin` (over HTTP the perspective's owning agent, its
+    // operator or a live delegate, or `claims:admin`; perspectives are agent-owned).
     (
         "perspectives.rs",
         "set_source_reliability",
         &[
             "PerspectiveRepository::set_source_reliability_conn",
             "claim_helper::begin_author_stamped_tx",
-            "must_own",
+            "require_perspective_owner_or_admin",
         ],
     ),
     // no SQL: `record_iri_base` reads the server's configured public base URL
@@ -1961,7 +1943,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // opener: `claim_helper::begin_author_stamped_tx`, and on the `claims:admin` borrow
     // `epigraph_db::stamp_borrow_actor`, which names the caller on the borrowed transaction it
     // just opened (a transaction-local setting; it reads back only that setting, no content);
-    // authority: `admin_borrowed_server_identity`, `claims::require_owner_or_admin`.
+    // authority: `admin_borrowed_server_identity`, `require_owner_or_admin` (the act's claim,
+    // and for a mark the canonical it is marked onto: ownership P1's owner-group gate).
     (
         "supersede.rs",
         "begin_claim_act",
@@ -1969,9 +1952,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "admin_borrowed_server_identity",
             "claim_helper::begin_author_stamped_tx",
             "claim_helper::begin_author_stamped_tx",
-            "claim_helper::begin_author_stamped_tx",
-            "claims::require_owner_or_admin",
             "epigraph_db::stamp_borrow_actor",
+            "require_owner_or_admin",
+            "require_owner_or_admin",
         ],
     ),
     // write: `ClaimRepository::retract_act_conn`, on the act's stamped transaction, whose row
@@ -1998,10 +1981,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `ClaimRepository::lock_dedup_sources_conn` (row locks),
     // `ClaimRepository::mark_duplicate_act_attributed_conn`, each on the one transaction
-    // `begin_claim_act` (viewer) opened; authority: `claims::require_owner_or_admin`, every link
-    // grant the gates made decided again on that transaction under the link lock (backlog
-    // 9a5bc055); maintenance: `maintenance::admin_cascade_session`,
-    // `admin_cascade::record_deferral`, after the acts' gates.
+    // `begin_claim_act` (viewer) opened, whose owner-group gates decided the acts;
+    // maintenance: `maintenance::admin_cascade_session`, `admin_cascade::record_deferral`, after
+    // the acts' gates.
     (
         "supersede.rs",
         "mark_duplicates_onto",
@@ -2009,7 +1991,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::lock_dedup_sources_conn",
             "ClaimRepository::mark_duplicate_act_attributed_conn",
             "admin_cascade::record_deferral",
-            "claims::require_owner_or_admin",
             "maintenance::admin_cascade_session",
         ],
     ),

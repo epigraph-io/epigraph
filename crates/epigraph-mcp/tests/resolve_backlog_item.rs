@@ -32,12 +32,15 @@ async fn resolve_backlog_item_creates_resolution_and_patches_original(pool: PgPo
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
 
-    // Author the backlog claim through the MCP server's own signer so the
-    // owner-or-admin check inside resolve_backlog_item succeeds. (The
-    // server's signer agent is registered as a side-effect of submit_claim;
-    // we then look up its UUID via the just-created claim.)
+    // Author the backlog claim as the MCP server's own signer agent
+    // (registered as a side-effect of submit_claim; its UUID is read back from
+    // the just-created claim). Authorship is not control: the owner-group
+    // check inside resolve_backlog_item admits it because the claim is
+    // re-owned below by that agent's personal group.
     let server_agent = bootstrap_server_agent(&server, &pool).await;
     let original = seed_claim(&pool, server_agent, &["backlog"], true, None).await;
+    // The stdio caller controls the claim through its owner group (ownership P1).
+    common::own_by_stdio_agent(&pool, &server, original.as_uuid()).await;
 
     let result = resolve_backlog_item(
         &server,

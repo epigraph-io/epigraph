@@ -453,9 +453,10 @@ pub(crate) async fn admit_delegated_call(
 /// with this listener's `EPIGRAPH_RUN_TOKENS` switch: `None` without a read
 /// while it is off).
 ///
-/// Read by [`request_viewer`] and by the ownership gate's actor arm
-/// (`tools::claims::require_owner_or_admin`), so both sites admit a delegated
-/// token on the same answer.
+/// Read by [`request_viewer`] and by the agent-keyed ownership rules that
+/// still have a delegate arm (`tools::claims::delegate_arm_allows`: perspectives,
+/// edges, workflows), so they admit a delegated token on the same answer.
+/// Claim control has no actor arm (ownership P1).
 ///
 /// # Errors
 /// An MCP internal error with a fixed message when the check cannot answer;

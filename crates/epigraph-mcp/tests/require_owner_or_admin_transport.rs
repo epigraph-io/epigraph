@@ -1,43 +1,42 @@
-//! Transport-parity tests for `require_owner_or_admin`'s no-`AuthContext` arm.
+//! Transport parity for the claim-control gate on the no-`AuthContext`
+//! (stdio) transport, on the APPLICATION ROLE.
 //!
-//! These call the ownership-gated tools themselves (`supersede_claim`,
-//! `mark_duplicate`) so the REAL gate runs. `tools::supersede`'s in-module
-//! `mod tests` deliberately does not: it reimplements the policy as a local
-//! `check_ownership` helper because it has no pool, so those tests would keep
-//! passing if the gate were deleted. Anything asserting the gate's actual
-//! behavior belongs here.
+//! These call the gated tools themselves (`supersede_claim`,
+//! `mark_duplicate`, `resolve_backlog_item`) so the REAL gate runs.
+//! `tools::supersede`'s in-module `mod tests` deliberately does not: it has no
+//! pool, so anything asserting the gate's actual behavior belongs here.
 //!
 //! ## What is under test
 //!
-//! Over a transport with no `AuthContext` (stdio), the gate falls back to
-//! comparing the claim's author against the server's own signer agent. That is
-//! a real ownership policy when the operator DECLARED the signer
-//! (`--agent-key` / `--agent-model`, `select_signer` rungs 1-3) and an
-//! undecidable comparison when they did not (rung 4: a fresh random keypair
-//! per process, registered as an `agents` row that has authored nothing).
+//! Since ownership P1 (backlog 2e2c3ec3, "teams own, writers get credit") the
+//! gate asks one question on both transports: does the caller's agent control
+//! the group that OWNS the claim (a live writer; an admin to retract), or,
+//! over HTTP only, does it hold `claims:admin`? Over stdio the caller is the
+//! server's own agent. How the signer was chosen (declared with
+//! `--agent-key` / `--agent-model`, `select_signer` rungs 1-3, or a fresh
+//! per-process keypair, rung 4) is no longer an arm:
 //!
-//! Observed in production before the fix — a stdio `supersede_claim` against a
-//! claim owned by another agent:
+//! * before P1 a declared signer was compared with the claim's AUTHOR and a
+//!   generated one was ADMITTED on every claim (its owner-equality check was
+//!   undecidable). The admission was the remedy for a production refusal
+//!   ("caller agent ... cannot retire it (no AuthContext on this transport)")
+//!   whose remedy was unreachable from stdio;
+//! * now both are refused a claim whose owning group their agent does not
+//!   write, by the coded `not_claim_writer` refusal, and admitted on a claim
+//!   whose owning group it writes, whoever authored it. The cross-agent work
+//!   the old arm unblocked is reached by membership of the owning group.
 //!
-//! ```text
-//! MCP error -32602: claim is owned by agent bfe4de51-…; caller agent
-//! b314df09-… cannot retire it (no AuthContext on this transport —
-//! claims:admin scope only honored over HTTP)
-//! ```
-//!
-//! `b314df09` was created at that process's start and authored nothing, so no
-//! claim could ever have satisfied the comparison, and the remedy the message
-//! named was unreachable from stdio.
-//!
-//! The two arms must stay distinguishable, which is why the declared-signer
-//! denial is asserted alongside the undeclared-signer grant: without it, this
-//! file could not tell a narrow fix from a blanket "stdio may do anything".
+//! Both of the server's pools are downgraded to `epigraph_app`, so the gate
+//! and row security both decide as in production (a `BYPASSRLS` session
+//! bypasses row security).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-use epigraph_core::ClaimId;
-use epigraph_db::ClaimRepository;
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_mcp::errors::McpError;
+use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools::claims::resolve_backlog_item;
 use epigraph_mcp::tools::supersede::{mark_duplicate, supersede_claim};
 use epigraph_mcp::types::{MarkDuplicateParams, ResolveBacklogItemParams, SupersedeClaimParams};
@@ -47,60 +46,182 @@ use uuid::Uuid;
 mod common;
 use common::{build_scoped_test_server, build_scoped_test_server_generated_signer};
 
-/// The reported defect. Rung-4 signer + no `AuthContext` + a claim owned by
-/// another agent: the supersede must go through, and must actually land
-/// (`is_current` flipped, `supersedes` populated) rather than merely returning
-/// Ok.
+/// A server on the application role, with a GENERATED signer or a declared
+/// one, and its agent.
+async fn app_role_server(pool: &PgPool, generated: bool) -> (EpiGraphMcpFull, Uuid) {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: every refusal here is vacuous"
+    );
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let server = if generated {
+        build_scoped_test_server_generated_signer(plain, scoped)
+    } else {
+        build_scoped_test_server(plain, scoped)
+    };
+    let agent = server.server_agent_id().await.expect("server agent");
+    (server, agent)
+}
+
+async fn server_viewer(pool: &PgPool, agent: Uuid) -> Viewer {
+    Viewer::resolve(pool, agent).await.expect("server viewer")
+}
+
+/// `err` is the gate's coded `not_claim_writer` refusal, for one of `claims`.
+fn assert_not_claim_writer(err: &McpError, claims: &[Uuid], who: &str) {
+    let data = err
+        .data
+        .as_ref()
+        .unwrap_or_else(|| panic!("{who}: a coded refusal carries data: {err:?}"));
+    assert_eq!(data["error"], "not_owner", "{who}: {err:?}");
+    assert_eq!(data["rule"], "not_claim_writer", "{who}: {err:?}");
+    assert!(
+        claims.iter().any(|c| data["claim_id"] == c.to_string()),
+        "{who}: the refusal names the claim: {err:?}"
+    );
+}
+
+async fn is_current(pool: &PgPool, claim: Uuid) -> bool {
+    sqlx::query_scalar("SELECT is_current FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("is_current")
+}
+
+async fn labels(pool: &PgPool, claim: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT labels FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("labels")
+}
+
+/// A PUBLIC claim authored by `author`, owned by `group`, with `labels`.
+async fn claim_in(pool: &PgPool, author: Uuid, group: Uuid, labels: &[&str]) -> Uuid {
+    let id = Uuid::new_v4();
+    let hash: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, labels) \
+         VALUES ($1, $2, $3, 0.5, $4, true, 'public', $5, $6)",
+    )
+    .bind(id)
+    .bind(format!("transport claim {id}"))
+    .bind(&hash)
+    .bind(author)
+    .bind(group)
+    .bind(labels.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
+/// A stranger and its personal group, which no server here writes.
+async fn stranger(pool: &PgPool) -> (Uuid, Uuid) {
+    fixture::seed_agent_with_group(pool, &format!("rooa-stranger-{}", Uuid::new_v4())).await
+}
+
+/// The generated (rung-4) signer is refused all three gated retirement verbs
+/// on claims whose owning group its agent does not write, each by the coded
+/// refusal and with nothing written. Before P1 this file pinned the opposite
+/// (`generated_signer_permits_cross_agent_{supersede,mark_duplicate,
+/// backlog_retirement}_without_auth`): the undeclared-signer arm admitted
+/// them. Each verb is asserted separately because each reaches the gate from
+/// its own call site.
 #[sqlx::test(migrations = "../../migrations")]
-async fn generated_signer_permits_cross_agent_supersede_without_auth(pool: PgPool) {
-    let server =
-        build_scoped_test_server_generated_signer(pool.clone(), fixture::scoped_pool(&pool).await);
+async fn a_generated_signer_is_refused_every_claim_act_outside_its_groups(pool: PgPool) {
+    let (server, me) = app_role_server(&pool, true).await;
+    let viewer = server_viewer(&pool, me).await;
+    let (author, group) = stranger(&pool).await;
 
-    let foreign_agent = seed_agent_row(&pool).await;
-    let foreign_claim = seed_claim(&pool, foreign_agent).await;
-
-    supersede_claim(
+    let c = claim_in(&pool, author, group, &[]).await;
+    let err = supersede_claim(
         &server,
-        &fixture::public_viewer(&pool).await,
+        &viewer,
         SupersedeClaimParams {
-            claim_id: foreign_claim.as_uuid().to_string(),
-            content: "replacement authored on an unauthenticated transport".to_string(),
+            claim_id: c.to_string(),
+            content: "must not be written".to_string(),
             truth_value: 0.7,
-            reason: "stale cross-agent claim retired by a stdio agent".to_string(),
+            reason: "should be refused".to_string(),
         },
         None,
     )
     .await
-    .expect("rung-4 signer must not be refused: its owner-equality check is undecidable");
+    .expect_err("supersede outside the server's groups");
+    assert_not_claim_writer(&err, &[c], "supersede");
+    assert!(is_current(&pool, c).await, "the refused supersede wrote");
 
-    let (is_current,): (bool,) = sqlx::query_as("SELECT is_current FROM claims WHERE id = $1")
-        .bind(foreign_claim.as_uuid())
-        .fetch_one(&pool)
-        .await
-        .expect("re-read superseded claim");
-    assert!(
-        !is_current,
-        "the supersede must have committed, not just passed the gate"
-    );
+    let duplicate = claim_in(&pool, author, group, &[]).await;
+    let canonical = claim_in(&pool, author, group, &[]).await;
+    let err = mark_duplicate(
+        &server,
+        &viewer,
+        MarkDuplicateParams {
+            claim_id: duplicate.to_string(),
+            canonical_id: canonical.to_string(),
+            reason: Some("cross-group dedup from a stdio agent".to_string()),
+        },
+        None,
+    )
+    .await
+    .expect_err("mark_duplicate outside the server's groups");
+    assert_not_claim_writer(&err, &[duplicate, canonical], "mark_duplicate");
+    assert!(is_current(&pool, duplicate).await, "the refused mark wrote");
+
+    let item = claim_in(&pool, author, group, &["backlog"]).await;
+    let err = resolve_backlog_item(
+        &server,
+        &viewer,
+        ResolveBacklogItemParams {
+            original_id: item.to_string(),
+            resolution_content: "must not be written".to_string(),
+            methodology: None,
+            basis_claim_ids: Vec::new(),
+        },
+        None,
+    )
+    .await
+    .expect_err("resolve_backlog_item outside the server's groups");
+    assert_not_claim_writer(&err, &[item], "resolve_backlog_item");
+    assert_eq!(labels(&pool, item).await, vec!["backlog".to_string()]);
 }
 
 /// Backlog 73085534 (ruling R-23) on the no-`AuthContext` (stdio) arm: the
 /// act runs as this server's write identity, so that agent is recorded as the
 /// successor's `AUTHORED` edge (exactly one, with the #600 properties), while
-/// the successor keeps the retired claim's author.
+/// the successor keeps the retired claim's author. The server's agent writes
+/// the claim's owning group and did not author the claim (ownership P1).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stdio_supersede_records_the_servers_write_identity_as_the_actor(pool: PgPool) {
-    let server =
-        build_scoped_test_server_generated_signer(pool.clone(), fixture::scoped_pool(&pool).await);
-    let server_agent = server.server_agent_id().await.expect("server agent");
-    let foreign_agent = seed_agent_row(&pool).await;
-    let foreign_claim = seed_claim(&pool, foreign_agent).await;
+    let (server, server_agent) = app_role_server(&pool, true).await;
+    let (foreign_agent, _) = fixture::seed_agent_with_group(&pool, "rooa-actor-author").await;
+    // Another agent's claim in a group the server's agent WRITES: a writer of
+    // the owning group, not the author, supersedes it.
+    let foreign_claim = claim_in(
+        &pool,
+        foreign_agent,
+        common::personal_group_of(&pool, server_agent).await,
+        &[],
+    )
+    .await;
 
     let r = supersede_claim(
         &server,
-        &fixture::public_viewer(&pool).await,
+        &server_viewer(&pool, server_agent).await,
         SupersedeClaimParams {
-            claim_id: foreign_claim.as_uuid().to_string(),
+            claim_id: foreign_claim.to_string(),
             content: "a replacement written over stdio".to_string(),
             truth_value: 0.7,
             reason: "stdio actor record".to_string(),
@@ -140,96 +261,20 @@ async fn a_stdio_supersede_records_the_servers_write_identity_as_the_actor(pool:
     );
 }
 
-/// `mark_duplicate` shares the gate, so it must move in lockstep. Asserted
-/// separately because the two tools call `require_owner_or_admin` from
-/// different call sites and a fix applied to only one would leave cross-agent
-/// dedup blocked while supersede worked.
-#[sqlx::test(migrations = "../../migrations")]
-async fn generated_signer_permits_cross_agent_mark_duplicate_without_auth(pool: PgPool) {
-    let server =
-        build_scoped_test_server_generated_signer(pool.clone(), fixture::scoped_pool(&pool).await);
-
-    let foreign_agent = seed_agent_row(&pool).await;
-    let duplicate = seed_claim(&pool, foreign_agent).await;
-    let canonical = seed_claim(&pool, foreign_agent).await;
-
-    mark_duplicate(
-        &server,
-        &fixture::public_viewer(&pool).await,
-        MarkDuplicateParams {
-            claim_id: duplicate.as_uuid().to_string(),
-            canonical_id: canonical.as_uuid().to_string(),
-            reason: Some("cross-agent dedup from a stdio agent".to_string()),
-        },
-        None,
-    )
-    .await
-    .expect("rung-4 signer must not be refused for mark_duplicate either");
-
-    let (is_current,): (bool,) = sqlx::query_as("SELECT is_current FROM claims WHERE id = $1")
-        .bind(duplicate.as_uuid())
-        .fetch_one(&pool)
-        .await
-        .expect("re-read duplicate");
-    assert!(!is_current, "the dedup must have committed");
-}
-
-/// The third caller of the gate, and the one agents hit most: the repo's
-/// backlog convention mandates `resolve_backlog_item` for retiring a backlog
-/// claim. Enumerated explicitly rather than assumed to follow from the other
-/// two — it reaches `require_owner_or_admin` from its own call site in
-/// `tools::claims`, and a fix applied at only two of three sites would leave
-/// the mandated verb blocked.
-#[sqlx::test(migrations = "../../migrations")]
-async fn generated_signer_permits_cross_agent_backlog_retirement_without_auth(pool: PgPool) {
-    let server =
-        build_scoped_test_server_generated_signer(pool.clone(), fixture::scoped_pool(&pool).await);
-
-    let foreign_agent = seed_agent_row(&pool).await;
-    let foreign_claim = seed_backlog_claim(&pool, foreign_agent).await;
-
-    resolve_backlog_item(
-        &server,
-        &fixture::public_viewer(&pool).await,
-        ResolveBacklogItemParams {
-            original_id: foreign_claim.as_uuid().to_string(),
-            resolution_content: "retired by a stdio agent with no declared signer".to_string(),
-            methodology: None,
-            basis_claim_ids: Vec::new(),
-        },
-        None,
-    )
-    .await
-    .expect("rung-4 signer must not be refused for resolve_backlog_item either");
-
-    // Assert against the DB, not the response body: retirement is label-side,
-    // and the point is that the ORIGINAL row was actually patched.
-    let labels =
-        ClaimRepository::get_labels(&pool, &fixture::public_viewer(&pool).await, foreign_claim)
-            .await
-            .expect("get_labels");
-    assert!(
-        labels.contains(&"resolved".to_string()),
-        "the original backlog claim must carry 'resolved' after retirement: {labels:?}"
-    );
-}
-
-/// The blast-radius bound. A server whose signer WAS declared keeps enforcing
-/// owner-equality on the same no-`AuthContext` transport — this is the
-/// behavior prod's `--agent-key`-carrying processes rely on, and its absence
-/// would make the change a blanket grant rather than a narrow one.
+/// A DECLARED signer is refused the same way: a claim whose owning group its
+/// agent does not write. Before P1 the refusal was the author comparison's
+/// ("declared signer identity").
 #[sqlx::test(migrations = "../../migrations")]
 async fn declared_signer_still_denies_cross_agent_supersede_without_auth(pool: PgPool) {
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
-
-    let foreign_agent = seed_agent_row(&pool).await;
-    let foreign_claim = seed_claim(&pool, foreign_agent).await;
+    let (server, me) = app_role_server(&pool, false).await;
+    let (author, group) = stranger(&pool).await;
+    let c = claim_in(&pool, author, group, &[]).await;
 
     let err = supersede_claim(
         &server,
-        &fixture::public_viewer(&pool).await,
+        &server_viewer(&pool, me).await,
         SupersedeClaimParams {
-            claim_id: foreign_claim.as_uuid().to_string(),
+            claim_id: c.to_string(),
             content: "must not be written".to_string(),
             truth_value: 0.7,
             reason: "should be refused".to_string(),
@@ -237,49 +282,28 @@ async fn declared_signer_still_denies_cross_agent_supersede_without_auth(pool: P
         None,
     )
     .await
-    .expect_err("a declared signer must still enforce owner-equality");
-
-    let msg = err.message.to_string();
-    assert!(
-        msg.contains("declared signer identity"),
-        "the denial must name the condition that produced it, so an operator can act on it \
-         (the old text pointed at claims:admin-over-HTTP, unreachable from stdio): {msg:?}"
-    );
-
-    let (is_current,): (bool,) = sqlx::query_as("SELECT is_current FROM claims WHERE id = $1")
-        .bind(foreign_claim.as_uuid())
-        .fetch_one(&pool)
-        .await
-        .expect("re-read refused claim");
-    assert!(
-        is_current,
-        "a refused supersede must not have written anything"
-    );
+    .expect_err("a declared signer must not supersede a foreign group's claim");
+    assert_not_claim_writer(&err, &[c], "declared signer");
+    assert!(is_current(&pool, c).await, "the refused supersede wrote");
 }
 
-/// A rung-4 server must still not become a general free-for-all elsewhere:
-/// when an `AuthContext` IS present, the admin/principal policy governs and
-/// the undeclared-signer arm is never reached. Without this, the grant could
-/// leak into the authenticated HTTP path, where a real principal exists and
-/// owner-equality is enforceable.
+/// A generated-signer server does not relax the AUTHENTICATED path: an HTTP
+/// caller outside the claim's owning group, without `claims:admin`, is refused
+/// by the coded refusal, which names the scope that would admit it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn generated_signer_does_not_relax_the_authenticated_path(pool: PgPool) {
-    let server =
-        build_scoped_test_server_generated_signer(pool.clone(), fixture::scoped_pool(&pool).await);
-
-    let foreign_agent = seed_agent_row(&pool).await;
-    let foreign_claim = seed_claim(&pool, foreign_agent).await;
-
-    // Authenticated, but neither admin nor the owner. A REAL agent principal
-    // (batch H-b, D1): a token with no `agent_id` is refused before the gate,
-    // for want of an author, which would not test the gate at all.
+    let (server, _) = app_role_server(&pool, true).await;
+    let (author, group) = stranger(&pool).await;
+    let c = claim_in(&pool, author, group, &[]).await;
+    // A REAL agent principal (batch H-b, D1): a token with no `agent_id` is
+    // refused before the gate, which would not test the gate at all.
     let (_caller, auth, caller_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
 
     let err = supersede_claim(
         &server,
         &caller_viewer,
         SupersedeClaimParams {
-            claim_id: foreign_claim.as_uuid().to_string(),
+            claim_id: c.to_string(),
             content: "must not be written".to_string(),
             truth_value: 0.7,
             reason: "should be refused".to_string(),
@@ -287,57 +311,12 @@ async fn generated_signer_does_not_relax_the_authenticated_path(pool: PgPool) {
         Some(&auth),
     )
     .await
-    .expect_err("an authenticated non-owner without claims:admin must still be denied");
-
+    .expect_err("an authenticated caller outside the owning group must be denied");
+    assert_not_claim_writer(&err, &[c], "HTTP caller");
     assert!(
-        err.message.to_string().contains("claims:admin"),
+        err.message.contains("claims:admin"),
         "the authenticated denial must keep citing the scope it needs: {:?}",
         err.message
     );
-}
-
-async fn seed_agent_row(pool: &PgPool) -> Uuid {
-    let id = Uuid::new_v4();
-    // Unique-per-id public key so it cannot collide with the server signer's.
-    let pk: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
-    sqlx::query("INSERT INTO agents (id, public_key) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING")
-        .bind(id)
-        .bind(&pk)
-        .execute(pool)
-        .await
-        .expect("seed foreign agent");
-    id
-}
-
-async fn seed_claim(pool: &PgPool, agent_id: Uuid) -> ClaimId {
-    seed_claim_with_labels(pool, agent_id, &[]).await
-}
-
-async fn seed_backlog_claim(pool: &PgPool, agent_id: Uuid) -> ClaimId {
-    seed_claim_with_labels(pool, agent_id, &["backlog"]).await
-}
-
-async fn seed_claim_with_labels(pool: &PgPool, agent_id: Uuid, labels: &[&str]) -> ClaimId {
-    let id = Uuid::new_v4();
-    let hash: Vec<u8> = id
-        .as_bytes()
-        .iter()
-        .copied()
-        .chain(std::iter::repeat_n(0, 16))
-        .take(32)
-        .collect();
-    sqlx::query(
-        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, \
-                             labels, is_current, supersedes) \
-         VALUES ($1, $2, $3, 0.5, $4, $5, true, NULL)",
-    )
-    .bind(id)
-    .bind(format!("foreign claim {id}"))
-    .bind(hash)
-    .bind(agent_id)
-    .bind(labels.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-    .execute(pool)
-    .await
-    .expect("seed foreign claim");
-    ClaimId::from_uuid(id)
+    assert!(is_current(&pool, c).await, "the refused supersede wrote");
 }

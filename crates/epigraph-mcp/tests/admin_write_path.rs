@@ -3,18 +3,19 @@
 //! as principal and writes a `security_events` audit row; everyone else stays
 //! on their own stamp.
 //!
-//! This harness is BYPASSRLS, so it cannot see the clean-schema refusal the
-//! admin path exists to get past — `epigraph-db/tests/admin_claim_write.rs`
-//! measures that as `epigraph_app`, and `scripts/e2e/probe-batch-h.sh
-//! caller_auth` through the real binary. What IS visible here is the ROUTING
-//! (which writes take the path) and its data: the audit row, and the refusal of
-//! a token whose client record holds no live grant, which the definer decides
-//! on data rather than on a policy.
+//! The server's pools are downgraded to `epigraph_app`, so the gate and row
+//! security both decide as in production. Since ownership P1 the routing is
+//! decided by the claim-control gate, which asks the owner group's membership
+//! on the caller's own session. What is pinned is the ROUTING (which writes take the path)
+//! and its data: the audit row, and the refusal of a token whose client record
+//! holds no live grant, which the definer decides on data rather than on a
+//! policy. `epigraph-db/tests/admin_claim_write.rs` measures the definer
+//! itself as `epigraph_app`.
 //!
 //! Load-bearing, verified by reverting: `admin_write::takes_admin_path`
-//! returning `false` fails the three "audited" arms (the write still lands on
-//! this superuser harness, but with no audit row); returning `true`
-//! unconditionally fails `an_admin_writing_a_group_it_can_write_keeps_its_own_stamp`.
+//! returning `false` fails the three "audited" arms (no audit row);
+//! returning `true` unconditionally fails
+//! `an_admin_writing_a_group_it_can_write_keeps_its_own_stamp`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -28,6 +29,19 @@ use epigraph_mcp::tools;
 use epigraph_mcp::types::{PatchClaimParams, ResolveBacklogItemParams, UpdateLabelsParams};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+/// A server whose pools are `epigraph_app` (see the module doc).
+async fn app_role_server(pool: &PgPool) -> epigraph_mcp::EpiGraphMcpFull {
+    let url = fixture::database_url_for(pool).await;
+    let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
+        &url,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
+    build_scoped_test_server(fixture::downgraded_pool(pool, "epigraph_app").await, scoped)
+}
 
 struct Admin {
     agent: Uuid,
@@ -122,7 +136,7 @@ fn retire(claim: Uuid) -> UpdateLabelsParams {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_admin_relabels_a_foreign_group_claim_through_the_audited_path(pool: PgPool) {
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let server = app_role_server(&pool).await;
     let a = admin(&pool, true).await;
     let claim = foreign_claim(&pool).await;
 
@@ -148,7 +162,7 @@ async fn an_admin_relabels_a_foreign_group_claim_through_the_audited_path(pool: 
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_admin_token_without_a_live_grant_is_refused_and_writes_nothing(pool: PgPool) {
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let server = app_role_server(&pool).await;
     let a = admin(&pool, false).await;
     let claim = foreign_claim(&pool).await;
 
@@ -166,7 +180,7 @@ async fn an_admin_token_without_a_live_grant_is_refused_and_writes_nothing(pool:
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_admin_writing_a_group_it_can_write_keeps_its_own_stamp(pool: PgPool) {
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let server = app_role_server(&pool).await;
     let a = admin(&pool, true).await;
     let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
     let claim = fixture::seed_public_claim(&pool, author, "an item in the admin's own group").await;
@@ -193,7 +207,7 @@ async fn an_admin_writing_a_group_it_can_write_keeps_its_own_stamp(pool: PgPool)
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_admin_patch_of_a_foreign_group_claim_is_audited(pool: PgPool) {
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let server = app_role_server(&pool).await;
     let a = admin(&pool, true).await;
     let claim = foreign_claim(&pool).await;
 
@@ -226,7 +240,7 @@ async fn an_admin_patch_of_a_foreign_group_claim_is_audited(pool: PgPool) {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_admin_resolves_a_foreign_backlog_item_in_one_audited_unit(pool: PgPool) {
-    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let server = app_role_server(&pool).await;
     let a = admin(&pool, true).await;
     let claim = foreign_claim(&pool).await;
 

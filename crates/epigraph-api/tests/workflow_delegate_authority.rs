@@ -2273,12 +2273,14 @@ async fn a_stdio_delegate_is_refused_unnamed_on_a_row_it_cannot_read(pool: PgPoo
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// The claim ownership gate's delegate arm: tenancy is unchanged
+// The claim control gate: the owner group, not the delegate's principal
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The ownership gate's refusals (stdio, HTTP), before and after R-183.
-const CLAIM_GATE_STDIO: &str = "cannot retire it";
-const CLAIM_GATE_HTTP: &str = "requires claims:admin scope or ownership";
+/// The claim control gate's coded refusal: `data.error` and `data.rule`, and
+/// the text every transport carries.
+const CLAIM_GATE_ERROR: &str = "not_owner";
+const CLAIM_GATE_WRITER_RULE: &str = "not_claim_writer";
+const CLAIM_GATE_TEXT: &str = "holds no admin or writer membership in the group that owns it";
 
 /// `(is_current, labels)` of a claim.
 async fn claim_state(pool: &PgPool, id: Uuid) -> (bool, Vec<String>) {
@@ -2289,7 +2291,7 @@ async fn claim_state(pool: &PgPool, id: Uuid) -> (bool, Vec<String>) {
         .expect("claim state")
 }
 
-/// The claim verbs a delegate now owns, by name.
+/// The claim verbs a delegate is asked to perform, by name.
 const CLAIM_VERBS: [&str; 4] = [
     "supersede (stdio)",
     "resolve (stdio)",
@@ -2301,7 +2303,8 @@ const CLAIM_VERBS: [&str; 4] = [
 /// `supersede_claim` (stdio), `resolve_backlog_item` (stdio, and HTTP with
 /// `d`'s live delegated context) or `update_labels` adding the retirement
 /// label (stdio).
-async fn d_claim_verb(w: &World, target: Uuid, verb: &str) -> Result<(), String> {
+/// A refusal comes back as its message and its `data`.
+async fn d_claim_verb(w: &World, target: Uuid, verb: &str) -> Result<(), (String, Option<Value>)> {
     let dl = &w.p_delegator;
     let ctx = mcp_auth(dl.delegator_client, w.d, Some(dl.delegator), WRITE_SCOPES);
     let (server, auth) = if verb.contains("mcp-http") {
@@ -2311,7 +2314,7 @@ async fn d_claim_verb(w: &World, target: Uuid, verb: &str) -> Result<(), String>
     };
     let viewer = epigraph_mcp::tools::viewer::request_viewer(server, auth)
         .await
-        .map_err(|e| format!("viewer: {}", e.message))?;
+        .map_err(|e| (format!("viewer: {}", e.message), e.data))?;
     let out = if verb.starts_with("supersede") {
         epigraph_mcp::tools::supersede::supersede_claim(
             server,
@@ -2352,27 +2355,27 @@ async fn d_claim_verb(w: &World, target: Uuid, verb: &str) -> Result<(), String>
         .await
     };
     match out {
-        Ok(r) if r.is_error == Some(true) => Err(format!("tool error: {r:?}")),
+        Ok(r) if r.is_error == Some(true) => Err((format!("tool error: {r:?}"), None)),
         Ok(_) => Ok(()),
-        Err(e) => Err(e.message.to_string()),
+        Err(e) => Err((e.message.to_string(), e.data)),
     }
 }
 
-/// R-183 widened the claim ownership gate: `d` now OWNS `p`'s own claims by
-/// authorship, wherever they live. Tenancy is the only barrier left for a
-/// `p`-authored claim owned by a group `d` does not write. Migration 392 then
-/// gave an operated agent its operator's team writer grant for labels and
-/// belief only, and `p` writes `t`. So on `PUB`'s step (public, authored by
-/// `p`, owned by `t`) the two rulings compose: the supersede (a content and
-/// lineage change) is refused by the database's operator-team guard (`OPW01`),
-/// not by the ownership gate, with nothing written; the label verbs (the two
-/// `resolve` transports and `update_labels resolved`) are admitted through the
-/// operator-team arm and change only the claim's labels (it stays current,
-/// `p`'s and `t`-owned).
+/// Claim control is the owner group's: authorship, and being the author's
+/// delegate, grant nothing. `d` holds no membership in `t`, so on `PUB`'s step
+/// (public, authored by `p`, owned by `t`) the supersede (a content and
+/// lineage change) is refused by the claim control gate itself, with its coded
+/// refusal (`not_owner` / `not_claim_writer`) and nothing written, before the
+/// database's operator-team guard is ever asked. Migration 392 gave an
+/// operated agent its operator's team writer grant for labels and belief only,
+/// and `p` writes `t`; the gate's label verb counts that grant, so the label
+/// verbs (the two `resolve` transports and `update_labels resolved`) are
+/// admitted and change only the claim's labels (it stays current, `p`'s and
+/// `t`-owned).
 /// CALIBRATION on the same app-role servers: the same verbs on `p`-authored
 /// claims owned by `p_g` (which `d` writes through its link) succeed.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_delegate_owns_but_cannot_write_its_operators_claim_in_a_group_it_does_not_write(
+async fn a_delegate_is_refused_content_but_admitted_labels_on_its_operators_team_claim(
     pool: PgPool,
 ) {
     let w = world(&pool).await;
@@ -2389,19 +2392,20 @@ async fn a_delegate_owns_but_cannot_write_its_operators_claim_in_a_group_it_does
     let state_before = claim_state(&pool, foreign).await;
     let counts_before = row_counts(&pool).await;
 
-    // The supersede: refused by the operator-team guard on the caller's
-    // stamp (the ownership gate had admitted it), nothing written.
+    // The supersede: refused by the claim control gate (d holds no content
+    // control of t), coded, nothing written; the database is never asked.
     let verb = CLAIM_VERBS[0];
-    let err = d_claim_verb(&w, foreign, verb)
+    let (err, data) = d_claim_verb(&w, foreign, verb)
         .await
         .expect_err(&format!("{verb}: refused on a t-owned claim"));
+    let data = data.unwrap_or_else(|| panic!("{verb}: a coded refusal: {err}"));
+    assert_eq!(data["error"], CLAIM_GATE_ERROR, "{verb}: {data}");
+    assert_eq!(data["rule"], CLAIM_GATE_WRITER_RULE, "{verb}: {data}");
     assert!(
-        !err.contains(CLAIM_GATE_STDIO)
-            && !err.contains(CLAIM_GATE_HTTP)
-            && err.contains("OPW01")
-            && err.contains("admits labels and belief only")
-            && err.contains("nothing was written"),
-        "{verb}: refused by the operator-team guard (OPW01), not by the ownership gate: {err}"
+        err.contains(CLAIM_GATE_TEXT)
+            && err.contains("nothing was written")
+            && !err.contains("OPW01"),
+        "{verb}: refused by the claim control gate, not by the operator-team guard: {err}"
     );
     assert_eq!(
         claim_state(&pool, foreign).await,
@@ -2418,7 +2422,7 @@ async fn a_delegate_owns_but_cannot_write_its_operators_claim_in_a_group_it_does
     // claim's labels move.
     for verb in &CLAIM_VERBS[1..] {
         d_claim_verb(&w, foreign, verb).await.unwrap_or_else(|e| {
-            panic!("{verb}: admitted on p's t-owned claim through the operator-team arm: {e}")
+            panic!("{verb}: admitted on p's t-owned claim through the operator-team arm: {e:?}")
         });
         let (current, labels) = claim_state(&pool, foreign).await;
         assert!(current, "{verb}: the claim stays current");
@@ -2457,7 +2461,7 @@ async fn a_delegate_owns_but_cannot_write_its_operators_claim_in_a_group_it_does
         let state = claim_state(&pool, target).await;
         d_claim_verb(&w, target, verb)
             .await
-            .unwrap_or_else(|e| panic!("CALIBRATION {verb}: admitted and written in p_g: {e}"));
+            .unwrap_or_else(|e| panic!("CALIBRATION {verb}: admitted and written in p_g: {e:?}"));
         assert_ne!(
             claim_state(&pool, target).await,
             state,
@@ -2743,7 +2747,8 @@ async fn a_delegate_fills_its_operators_planless_row_through_the_rerun_gate(pool
 // the operator's group (an acting link needs it). Either must stop a workflow
 // write that is in flight: the act must not commit after the end of the link
 // committed. The race is made deterministic as the claim gate's race test
-// (`epigraph-mcp/tests/owner_gate_link_retire_race_app_role.rs`) makes it: a
+// made it (`epigraph-mcp/tests/owner_gate_link_retire_race_app_role.rs`,
+// removed with ownership P1, which deleted the claim gates' link arms): a
 // second session (the harness superuser) ends the link and holds that
 // transaction OPEN, so the act's gate starts while the link still reads as
 // acting; the hold commits once the act has finished or is waiting on a lock;

@@ -116,28 +116,26 @@ Do NOT:
 - Reach for raw `update_labels` to add `["resolved"]` to a backlog item —
   that bypasses the canonical resolution-claim trail.
 
-**Enforcement (issue #374).** `resolved` is the one label with retirement
-semantics, so `update_labels`, `patch_claim` and `update_with_evidence`'s
-`labels` merge (drain U004) apply `resolve_backlog_item`'s
-`require_owner_or_admin` check when a call adds or removes it, on EVERY
-transport (the stdio half closed in batch H-b). Ownership is the claim's
-author, or an agent linked to the same operator as the author (stdio;
-migration 107's operator arms, which is what makes a model-bumped fleet agent
-able to retire its predecessor's items), an agent live-linked to the author
-itself (its delegate, operator ruling R-183: one hop, a retired link grants
-nothing; stdio, or over HTTP a live delegated run token), or the author's
-operator (HTTP).
-Over HTTP a `claims:admin` token also passes; its write into a group the admin
-cannot write goes through the audited admin path (batch H-b, D2) on
-`update_labels` / `patch_claim`; `update_with_evidence` has no admin path and
-refuses such a label merge instead. Over HTTP the
-WHOLE label mutation needs that ownership, whatever the labels (as
-`patch_claim` and `PATCH /api/v1/claims/:id/labels` do); on stdio every other
-label stays ungated. A stdio agent that shares no operator with the claim's
-author, and is not its delegate, is now refused, including through the agent fleet's
-`update_labels(original_id, add=["resolved"])` retirement procedure, and so is a stdio
-server with no declared signer (`--agent-key` or the separate signing key) on any claim it
-did not author. The deploy preconditions this sets for the fleet are in
+**Enforcement (issue #374; ownership P1).** `resolve_backlog_item`,
+`update_labels`, `patch_claim` and `update_with_evidence`'s `labels` merge are
+gated on EVERY transport and for every label, `resolved` included, by
+`require_owner_or_admin`: the calling agent (the token's agent over HTTP, the
+server's own agent on stdio) must hold writer or admin membership in the group
+that OWNS the claim, or that group's operator-team label grant (migration 392:
+label verbs only). Authorship alone is not write authority, and being the
+author's operator or delegate grants nothing. Over HTTP a `claims:admin` token
+also passes; its write into a group the admin cannot write goes through the
+audited admin path on `update_labels` / `patch_claim`; `update_with_evidence`
+has no admin path and refuses such a label merge instead. Over HTTP the WHOLE
+label mutation is gated, whatever the labels: the MCP tools by the rule above,
+`PATCH /api/v1/claims/:id/labels` (not re-keyed) by authorship or `claims:admin`,
+and any write off its audited admin path also by the database's owner-group
+writer check. A refusal carries
+`data.error = "not_owner"`, `data.rule = "not_claim_writer"`, nothing written.
+`retract_claim` retires the claim and needs ADMIN membership of the owning
+group (`data.rule = "not_claim_admin"` for a plain writer), or `claims:admin`.
+A fleet agent retires its predecessor's items when both write the group that
+owns them. The deploy preconditions this sets for the fleet are in
 `scripts/e2e/README.md` ("Deploy preconditions").
 
 **Querying open backlog:**
