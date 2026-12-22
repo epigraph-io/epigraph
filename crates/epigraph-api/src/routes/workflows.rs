@@ -2552,10 +2552,8 @@ pub async fn deprecate_workflow(
     // (`retire_if_live` below): a row in another group than its claim is
     // retired only by an admin of THAT group too, never on the strength of
     // the claim's group. One claim or row it does not administer refuses the
-    // whole request, nothing written. A `claims:admin` token is no arm here:
-    // these writes run on the caller's own stamp through no audited admin
-    // definer, so they would match nothing for a group the caller does not
-    // write.
+    // whole request, nothing written. A `claims:admin` token is no arm of a
+    // retirement (operator ruling 99bf36ee).
     let caller = viewer.principal().ok_or_else(|| ApiError::Unauthorized {
         reason: "deprecate_workflow requires a caller principal".into(),
     })?;
@@ -3284,8 +3282,8 @@ pub async fn ingest_workflow(
 /// caller writes into a group it does not write through any of these routes.
 ///
 /// The authority over an EXISTING workflow (a live writer of its owner group
-/// for an edit, a live admin of it for a retirement, or the audited admin
-/// arm; [`workflow_authority`]) is checked by every route on this
+/// for an edit, or the audited admin arm; a live admin of it for a retirement,
+/// which has no other arm; [`workflow_authority`]) is checked by every route on this
 /// transaction, before the write.
 ///
 /// # Errors
@@ -3773,10 +3771,11 @@ fn api_needs_text(need: epigraph_db::Control) -> &'static str {
 /// whose module doc records the rule). Refuse unless the caller holds `need`
 /// over workflow `workflow_id`'s OWNER GROUP (ownership P1, "teams own";
 /// backlog ee290133): a WRITER for an edit (`add_step`, `evolve_step`, a new
-/// generation), an ADMIN for a retirement (`delete_step` through
-/// [`DELETE_STEP_NEEDS`], `deprecate`), or the AUDITED admin arm:
-/// `claims:admin` in the token AND a live grant on the token's client record
-/// (migration 111's predicate), never the scope alone.
+/// generation), which the AUDITED admin arm also admits (`claims:admin` in the
+/// token AND a live grant on the token's client record, migration 111's
+/// predicate, never the scope alone); an ADMIN for a retirement (`delete_step`
+/// through [`DELETE_STEP_NEEDS`]), which has no admin arm: only a live admin of
+/// the owner group retires a workflow (operator ruling 99bf36ee).
 ///
 /// The owner-group arm: the caller reads the row and
 /// `GroupMembershipRepository::owner_group_control_conn` at
@@ -3826,20 +3825,30 @@ async fn workflow_authority(
             arm: ApiWorkflowArm::OwnerGroup(group, control),
         });
     }
-    let subject = format!("workflow {workflow_id}");
-    if api_admin_arm(conn, auth, caller, &subject, &refuse).await? {
-        return Ok(ApiWorkflowGrant {
-            owner,
-            arm: ApiWorkflowArm::Admin,
-        });
-    }
+    let (holds, admin) = match need {
+        epigraph_db::Control::Writer => {
+            let subject = format!("workflow {workflow_id}");
+            if api_admin_arm(conn, auth, caller, &subject, &refuse).await? {
+                return Ok(ApiWorkflowGrant {
+                    owner,
+                    arm: ApiWorkflowArm::Admin,
+                });
+            }
+            (
+                " and holds no live claims:admin",
+                ", or the audited claims:admin path",
+            )
+        }
+        // A retirement: the token's scope is not consulted, and the refusal
+        // offers no admin path (ruling 99bf36ee).
+        epigraph_db::Control::Admin => ("", ""),
+    };
     let group = view
         .as_ref()
         .map_or_else(String::new, |(_, g)| format!(" (owner group {g})"));
     Err(refuse(format!(
-        "workflow {workflow_id}{group}: the caller is not {} on this session and holds no live \
-         claims:admin. This route requires {}, whoever submitted the workflow, or the audited \
-         claims:admin path. Nothing was written.",
+        "workflow {workflow_id}{group}: the caller is not {} on this session{holds}. This route \
+         requires {}, whoever submitted the workflow{admin}. Nothing was written.",
         api_needs_text(need),
         api_needs_text(need),
     )))
@@ -3993,9 +4002,10 @@ async fn record_api_caller_workflow_write(
         })
 }
 
-/// The AUDITED admin arm of [`workflow_authority`], after the owner-group
-/// arm on every row (a legacy platform row's only arm): `claims:admin` in the token AND a live grant on the token's client
-/// record (migration 111's predicate), never the scope alone. `Ok(true)`:
+/// The AUDITED admin arm of [`workflow_authority`] for an EDIT, after the
+/// owner-group arm on every row (a legacy platform row's only arm):
+/// `claims:admin` in the token AND a live grant on the token's client record
+/// (migration 111's predicate), never the scope alone. `Ok(true)`:
 /// admitted. `Ok(false)`: no token, no principal, or no `claims:admin` scope.
 /// A `claims:admin` token whose client record grants none is refused ADM02,
 /// through `refuse`, with `subject` naming the workflow (masked by `refuse`
@@ -4763,29 +4773,17 @@ pub async fn delete_step(
             "step_lineage_id": r.step_lineage_id,
             "retired_edge_ids": r.retired_edge_ids,
         });
-        if grant.is_admin() {
-            audit_api_admin_workflow_write(
-                &mut tx,
-                &auth,
-                acting,
-                "delete_step",
-                head,
-                grant.owner,
-                details,
-            )
-            .await?;
-        } else {
-            record_api_caller_workflow_write(
-                &mut tx,
-                Some(&auth),
-                acting,
-                "delete_step",
-                head,
-                grant,
-                details,
-            )
-            .await?;
-        }
+        // Never the admin arm: a retirement has none (ruling 99bf36ee).
+        record_api_caller_workflow_write(
+            &mut tx,
+            Some(&auth),
+            acting,
+            "delete_step",
+            head,
+            grant,
+            details,
+        )
+        .await?;
     }
     tx.commit().await.map_err(|e| ApiError::InternalError {
         message: format!("delete_step: could not commit: {e}"),

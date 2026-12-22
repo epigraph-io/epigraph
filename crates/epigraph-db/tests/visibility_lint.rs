@@ -2593,14 +2593,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "workflow.rs",
         "admin_deprecate_row",
         "WRITE through migration 237's SECURITY DEFINER `epigraph_admin_deprecate_workflow_row` \
-         (re-bodied by 364), for the workflow authority gate's admin arm only (the \
+         (re-bodied by 364). No request path calls it since operator ruling 99bf36ee (a \
+         retirement has no admin arm); the binding serves the definer's own tests (the \
          `admin_patch_claim_conn` shape). The function takes the admin from the session's \
          `epigraph.principal_id`, re-checks the token's live `claims:admin` grant in \
          `oauth_clients` through `client_id`, and writes `workflows.retired_at` (now, where it \
          is NULL; nothing else) plus its `workflows.admin_write` \
          `security_events` audit row on the caller's transaction; it returns a changed-row \
-         count. There is no read to filter, and the target is the one row \
-         `require_workflow_authority`'s admin arm admitted.",
+         count. There is no read to filter.",
     ),
     (
         "workflow.rs",

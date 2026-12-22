@@ -17,7 +17,9 @@
 //!   promoted to admin of that group, the same caller deprecates both;
 //! * the hierarchical `workflows` row sharing the id is retired only by an
 //!   admin of ITS owner group: an admin of the claim's group who only writes
-//!   the row's group is refused, nothing written.
+//!   the row's group is refused, nothing written;
+//! * a `claims:admin` token that administers no owner group retires nothing
+//!   (this route and `delete_step`), its grant live or not (ruling 99bf36ee).
 //!
 //! MEASURED red: with the route's admin check weakened to `Control::Writer`,
 //! the writer and cascade cases fail on both harnesses; with the row-group
@@ -321,4 +323,209 @@ async fn flat_deprecate_needs_an_owner_group_admin_app_role(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn flat_deprecate_needs_an_owner_group_admin_superuser(pool: PgPool) {
     flat_deprecate_needs_an_owner_group_admin(pool, Harness::Superuser).await;
+}
+
+// ── `claims:admin` is no arm of a retirement (ruling 99bf36ee) ─────────────
+
+/// `method uri` with `body` under `token`; the status and the body text.
+async fn send(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: serde_json::Value,
+) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let resp = router.clone().oneshot(req).await.expect("router");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A token of OAuth client `client` naming `agent`, as `oauth/token.rs` mints.
+fn token_for_client(scopes: &[&str], client: Uuid, agent: Uuid) -> String {
+    let secret = std::env::var("EPIGRAPH_JWT_SECRET")
+        .unwrap_or_else(|_| "epigraph-dev-secret-change-in-production!!".to_string());
+    epigraph_api::oauth::JwtConfig::from_secret(secret.as_bytes())
+        .issue_access_token(
+            client,
+            scopes.iter().map(|s| (*s).to_string()).collect(),
+            "service",
+            None,
+            Some(agent),
+            chrono::Duration::minutes(60),
+            epigraph_auth::AccessTokenBinding::NONE,
+        )
+        .expect("test JWT")
+        .0
+}
+
+async fn admin_writes(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM security_events WHERE event_type = 'workflows.admin_write'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("audit rows")
+}
+
+/// A `claims:admin` token that administers no owner group retires nothing over
+/// REST, with a live grant on its client record and without one: `delete_step`
+/// and the flat deprecate are refused at the gate in words that offer no
+/// admin path, nothing is written and nothing is audited. The same live grant
+/// still edits (`add_step`), audited.
+async fn claims_admin_retires_nothing(pool: PgPool, harness: Harness) {
+    const ADMIN: &[&str] = &["claims:read", "claims:write", "claims:admin"];
+    let router = router(&pool, harness).await;
+    let (adm, _) = fixture::seed_human_operator(&pool, "wfoga-ca-admin").await;
+    let (z, _) = fixture::seed_human_operator(&pool, "wfoga-ca-outsider").await;
+    let team = fixture::verb_team_group(&pool, "Synthetic retirement team", adm).await;
+
+    // A public hierarchical plan of the team, with one step.
+    let name = "wfoga-claims-admin";
+    let adm_token = common::mint_token_with_agent(&["claims:read", "claims:write"], adm);
+    let (status, body) = send(
+        &router,
+        Method::POST,
+        "/api/v1/workflows/ingest",
+        &adm_token,
+        serde_json::json!({
+            "source": {"canonical_name": name, "goal": "a retirement goal",
+                       "generation": 0, "authors": []},
+            "thesis_derivation": "TopDown",
+            "phases": [{"title": "Body", "summary": "the only phase",
+                        "steps": [{"compound": "the team's step", "rationale": "r",
+                                   "operations": [], "generality": [], "confidence": 0.8}]}],
+            "relationships": [],
+            "tenancy": {"visibility": "public", "owner_group_id": team},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{harness:?}: PREMISE: {body}");
+    let (plan, lineage): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT w.id, c.step_lineage_id FROM workflows w JOIN edges e ON e.source_id = w.id \
+           JOIN claims c ON c.id = e.target_id \
+          WHERE w.canonical_name = $1 AND w.owner_group_id = $2 AND w.visibility = 'public' \
+            AND e.relationship = 'executes' AND c.step_lineage_id IS NOT NULL",
+    )
+    .bind(name)
+    .bind(team)
+    .fetch_one(&pool)
+    .await
+    .expect("the team's public plan and its step");
+    let live = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = 'executes' \
+                AND valid_to IS NULL",
+        )
+        .bind(plan)
+        .fetch_one(&pool)
+        .await
+        .expect("live executes")
+    };
+    let flat = claim(&pool, adm, team, &["workflow"]).await;
+    let flat_before = state_of(&pool, flat).await;
+    let before = live(pool.clone()).await;
+
+    let client = Uuid::new_v4();
+    let token = token_for_client(ADMIN, client, z);
+    for grant in ["grantless", "granted"] {
+        if grant == "granted" {
+            sqlx::query(
+                "INSERT INTO oauth_clients (id, client_id, client_name, client_type, \
+                                            allowed_scopes, granted_scopes, status, agent_id) \
+                 VALUES ($1, $2, 'test admin', 'human', ARRAY['claims:admin'], \
+                         ARRAY['claims:admin'], 'active', $3)",
+            )
+            .bind(client)
+            .bind(format!("test-admin-{client}"))
+            .bind(z)
+            .execute(&pool)
+            .await
+            .expect("the admin's client record");
+        }
+        let (s1, b1) = send(
+            &router,
+            Method::POST,
+            "/api/v1/workflows/steps/delete",
+            &token,
+            serde_json::json!({"canonical_name": name, "step_lineage_id": lineage}),
+        )
+        .await;
+        let (s2, b2) = send(
+            &router,
+            Method::DELETE,
+            &format!("/api/v1/workflows/{flat}?reason=claims-admin"),
+            &token,
+            serde_json::Value::Null,
+        )
+        .await;
+        for (route, status, body, needle) in [
+            (
+                "delete_step",
+                s1,
+                &b1,
+                "is not a live admin of the workflow's owner group",
+            ),
+            ("deprecate", s2, &b2, NOT_AN_ADMIN),
+        ] {
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{harness:?} {grant} {route}: {body}"
+            );
+            assert!(
+                body.contains(needle) && !body.contains("claims:admin") && !body.contains("ADM02"),
+                "{harness:?} {grant} {route}: refused at the gate, offering no admin path: {body}"
+            );
+        }
+        assert_eq!(live(pool.clone()).await, before, "{harness:?} {grant}");
+        assert_eq!(
+            state_of(&pool, flat).await,
+            flat_before,
+            "{harness:?} {grant}"
+        );
+        assert_eq!(
+            admin_writes(&pool).await,
+            0,
+            "{harness:?} {grant}: no audit"
+        );
+    }
+
+    // CALIBRATION: the grant is live, and the owner group's admin deletes.
+    let (status, body) = send(
+        &router,
+        Method::POST,
+        "/api/v1/workflows/steps",
+        &token,
+        serde_json::json!({"canonical_name": name, "step_text": "an audited admin's step"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{harness:?}: an edit: {body}");
+    assert_eq!(admin_writes(&pool).await, 1, "{harness:?}: audited");
+    let (status, body) = send(
+        &router,
+        Method::POST,
+        "/api/v1/workflows/steps/delete",
+        &adm_token,
+        serde_json::json!({"canonical_name": name, "step_lineage_id": lineage}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{harness:?}: the admin: {body}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_admin_retires_nothing_over_rest_app_role(pool: PgPool) {
+    claims_admin_retires_nothing(pool, Harness::AppRole).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_admin_retires_nothing_over_rest_superuser(pool: PgPool) {
+    claims_admin_retires_nothing(pool, Harness::Superuser).await;
 }

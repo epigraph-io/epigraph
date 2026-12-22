@@ -2301,7 +2301,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["WorkflowRepository::max_generation_by_canonical"],
     ),
     // write: `ClaimRepository::retire_for_workflow_deprecation`,
-    // `WorkflowRepository::admin_deprecate_row` (migration 237's audited admin definer),
     // `WorkflowRepository::lock_lineages_for_deprecation`,
     // `WorkflowRepository::retire_if_live`; opener:
     // `claim_helper::begin_caller_workflow_tx`; stamped: `WorkflowRepository::canonical_names_of`,
@@ -2315,7 +2314,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "deprecate_hierarchical_workflow",
         &[
             "ClaimRepository::retire_for_workflow_deprecation",
-            "WorkflowRepository::admin_deprecate_row",
             "WorkflowRepository::canonical_names_of",
             "WorkflowRepository::executed_structural_claims",
             "WorkflowRepository::lineage_descendants",

@@ -620,7 +620,10 @@ decision or conversion before the operator drops `claims_privacy`,
 8. **H3, hierarchical workflows: PARTLY closed by batch H-b, forward-only.**
    `add_step` / `delete_step` (MCP and HTTP) and every NEW GENERATION check the
    caller against the workflow's recorded submitter (the submitter, its
-   operator, or the audited admin arm; over HTTP only, stdio unchanged). A new
+   operator, or the audited admin arm; over HTTP only, stdio unchanged). (As
+   recorded then: ownership P1 replaced the submitter with the owner group, and
+   ruling 99bf36ee left `delete_step` and every other retirement to a live
+   ADMIN of that group, with no admin arm.) A new
    generation of a canonical name that already has rows is a generation of that
    lineage, parent or no parent (the review's takeover), and a named parent is
    checked on exactly the row the executor links. The admin arm re-checks the

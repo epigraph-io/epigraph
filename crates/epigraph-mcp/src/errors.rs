@@ -769,6 +769,28 @@ pub fn claim_not_admin(claim_id: uuid::Uuid, action: &str) -> McpError {
     }
 }
 
+/// `deprecate_workflow`'s refusal of a caller that is no live admin of an
+/// owner group a flat deprecation retires (`message` says which: the workflow
+/// claim's, or the hierarchical row's sharing its id). The same coded shape as
+/// [`claim_not_admin`], in words of its own: that helper's text offers
+/// `claims:admin`, which retires no workflow (operator ruling 99bf36ee).
+/// `workflow_id` names the workflow the caller does not administer, never one
+/// it cannot read.
+pub fn flat_workflow_not_admin(workflow_id: uuid::Uuid, message: String) -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: Cow::from(message),
+        data: Some(serde_json::json!({
+            "kind": McpErrorKind::Forbidden.as_str(),
+            "code": null,
+            "error": "not_owner",
+            "rule": epigraph_auth::claim_act::NOT_CLAIM_ADMIN_RULE,
+            "claim_id": workflow_id,
+            "retryable": false,
+        })),
+    }
+}
+
 /// Parse a caller-supplied UUID: `invalid_params` `invalid UUID: <reason>`
 /// for a malformed one. The text is `epigraph_service::errors::parse_uuid`'s,
 /// which the service-crate cores and the HTTP twins parse with.

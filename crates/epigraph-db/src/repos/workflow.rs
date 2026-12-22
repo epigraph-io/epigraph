@@ -3379,10 +3379,13 @@ impl WorkflowRepository {
     /// caller's stamped transaction. Returns the rows CHANGED (0 for a row
     /// already retired).
     ///
-    /// For the workflow authority gate's admin arm only: since 237 the
-    /// `workflows` UPDATE policy admits only a writer of the row's owner
-    /// group, and the admin arm admits a caller that writes none. The definer
-    /// re-checks the session principal's live `claims:admin` grant through
+    /// NO REQUEST PATH CALLS THIS. It served the workflow gate's admin arm of
+    /// `deprecate_workflow`, which operator ruling 99bf36ee removed: only a live
+    /// admin of the owner group retires a workflow. The binding stays while the
+    /// definer is in the schema (dropping it needs a migration), for the tests
+    /// that pin the definer's own checks. Do not wire it to a new caller.
+    ///
+    /// The definer re-checks the session principal's live `claims:admin` grant through
     /// `client_id` (111's predicate) and writes the `workflows.admin_write`
     /// audit row itself, with `details` under its own facts, on the same
     /// transaction. It writes `retired_at` only, and never clears it.

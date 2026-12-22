@@ -561,13 +561,12 @@ staging trim (backlog 52ede4f1), follow verbatim.
 **Authority (ownership P1).** Deleting a step is a retirement: on every
 transport only a live ADMIN of the workflow's OWNER GROUP may do it, whoever
 submitted the workflow (a plain writer of the group is refused). The recorded
-submitter, its operator and an agent acting for either hold no authority.
-Over HTTP a claims:admin token whose client record still grants it
-claims:admin also passes the gate (the audited admin path: recorded as a
-workflows.admin_write security event naming the admin; claims:admin in the
-token alone is refused). Anyone else is refused with nothing written, and the
-refusal names the workflow and its owner group, except that a workflow you
-cannot read is answered exactly as an unknown canonical_name. The database
+submitter, its operator and an agent acting for either hold no authority, and
+no token scope stands in for the membership (operator ruling 99bf36ee): a
+retirement has no admin path on any transport. Anyone else is refused with
+nothing written, and the refusal names the workflow and its owner group,
+except that a workflow you cannot read is answered exactly as an unknown
+canonical_name. The database
 re-checks the same rule (`epigraph_retire_plan_members`, migration 435): a
 session that is no admin of the owner group is refused there too.
 
@@ -591,11 +590,12 @@ staging trim (backlog 52ede4f1), follow verbatim.
 
 **Authority (ownership P1).** Deprecating is a retirement. A hierarchical
 workflow is deprecated, on every transport, only by a live ADMIN of its
-OWNER GROUP, whoever submitted it, or over HTTP by the audited claims:admin
-path. A flat workflow (a claim labelled `workflow`) is deprecated only by a
-live ADMIN of that claim's owner group; a claim without the `workflow` label
-is refused (deprecate_workflow retires workflows only). The recorded
-submitter, its operator and an agent acting for either hold no authority.
+OWNER GROUP, whoever submitted it. A flat workflow (a claim labelled
+`workflow`) is deprecated only by a live ADMIN of that claim's owner group; a
+claim without the `workflow` label is refused (deprecate_workflow retires
+workflows only). The recorded submitter, its operator and an agent acting for
+either hold no authority, and no token scope stands in for the membership
+(operator ruling 99bf36ee): a retirement has no admin path on any transport.
 Every refusal writes nothing.
 
 **Over stdio.** Over stdio (no token) this server's own agent is checked against the target workflow: it must read
@@ -610,10 +610,10 @@ agent, the submitter, the transport, the tool, the workflow and the token
 (the rows themselves are authored by the acting agent).
 
 **Before the 2026-12-05 trim.** The served description now carries the
-contract; the text it carried before that trim (backlog 12244c11) follows
-verbatim, history and mechanics included. Its authority rules (the submitter,
-operator and delegate arms, and the writer arm for a retirement) are
-superseded by "Authority (ownership P1)" above.
+contract; the text it carried before that trim (backlog 12244c11) follows,
+history and mechanics included, without its authority paragraph: every arm
+that paragraph listed besides the owner group's admin is gone, and "Authority
+(ownership P1)" above is the rule.
 
 Deprecate a workflow (and, with cascade, its lineage), all-or-nothing. With
 cascade, a hierarchical lineage that has a generation you cannot read (private
@@ -639,16 +639,6 @@ cannot read (private to a group you are not in; for a flat workflow claim, any
 variant you cannot read) belongs to its own group: the cascade neither
 deprecates it nor reports it, and it does not make the cascade refuse; that
 group's members deprecate it.
-
-Over HTTP a hierarchical workflow can be deprecated only by its submitter, the
-submitter's operator, an agent acting for the submitter or for the submitter's
-operator through a live operator link, a live writer of its owner group, or a
-claims:admin token whose client record still grants it claims:admin (the
-audited admin path, recorded as a workflows.admin_write security event); a
-workflow with no recorded submitter (created before batch H-b) only by a
-writer of its owner group or through that admin path; a refusal writes
-nothing. On stdio this server's own agent must read the workflow (and write a
-group workflow's group) and hold one of the same roles; no admin path.
 
 Admitted writes are audited. The response lists only what changed:
 deprecated_ids (workflow ids whose state changed; a re-run lists none) and
@@ -1445,7 +1435,7 @@ cascade.
 Authority: when any workflow executes the parent's step lineage (the parent or
 any claim sharing its step_lineage_id, retracted `executes` edges included),
 over HTTP the caller needs workflow authority over EVERY such workflow, as
-add_step and delete_step need over theirs: its recorded submitter, the
+add_step needs over its own: its recorded submitter, the
 submitter's operator, an agent acting for the submitter or for the submitter's
 operator through a live operator link, a live writer of its owner group, or a
 claims:admin token whose client record still grants it claims:admin (the

@@ -9,13 +9,17 @@
 //! No DB: asserted against the router-derived tool JSON `tools/list` serves.
 
 fn description() -> String {
+    description_of("deprecate_workflow")
+}
+
+fn description_of(tool: &str) -> String {
     epigraph_mcp::EpiGraphMcpFull::all_tools_json()
         .as_array()
         .expect("all_tools_json returns an array")
         .iter()
-        .find(|t| t["name"] == "deprecate_workflow")
+        .find(|t| t["name"] == tool)
         .and_then(|t| t["description"].as_str())
-        .expect("deprecate_workflow is registered with a description")
+        .unwrap_or_else(|| panic!("{tool} is registered with a description"))
         .to_string()
 }
 
@@ -31,5 +35,37 @@ fn deprecate_workflow_says_a_hidden_fork_under_another_name_is_left_alone() {
             d.contains(needle),
             "deprecate_workflow's description must say {needle:?}; got: {d}"
         );
+    }
+}
+
+/// No retirement text offers `claims:admin` (operator ruling 99bf36ee): neither
+/// the served description nor the reference section of `deprecate_workflow` and
+/// `delete_step` names the scope, and each names the owner group's admin.
+#[test]
+fn no_retirement_text_offers_claims_admin() {
+    let reference = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/architecture/mcp-tool-reference.md"
+    ))
+    .expect("the tool reference");
+    for tool in ["deprecate_workflow", "delete_step"] {
+        let section = reference
+            .split(&format!("\n## {tool}\n"))
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .unwrap_or_else(|| panic!("{tool} has a reference section"));
+        for (what, text) in [
+            ("description", description_of(tool)),
+            ("reference", section.to_string()),
+        ] {
+            assert!(
+                text.contains("live ADMIN"),
+                "{tool}'s {what} names the arm that admits: {text}"
+            );
+            assert!(
+                !text.contains("claims:admin"),
+                "{tool}'s {what} must not offer claims:admin: {text}"
+            );
+        }
     }
 }
