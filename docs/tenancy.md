@@ -2425,8 +2425,10 @@ protect.**
 
 The control is therefore not a `GRANT` here either. It is that **no code path
 interpolates untrusted input into a `SET`**: `apply_session_gucs` is private,
-takes the `&Viewer` itself, has exactly two callers (`acquire_as`, `begin_as`),
-and binds from `Viewer::resolve`'s output rather than from a request. That is a
+takes the `&Viewer` itself, is reached only through `ScopedPool` and
+`stamp_transaction_as` (the operator CLI's privileged ingest), each of which
+stamps the viewer it was handed, and binds from `Viewer::resolve`'s output rather
+than from a request. That is a
 structural convention, not a boundary, and it should be read as one.
 
 This is latent rather than live today — nothing in the tree sets those GUCs from
