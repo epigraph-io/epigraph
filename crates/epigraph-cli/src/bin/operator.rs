@@ -1573,9 +1573,9 @@ enum Command {
     /// papers whose licence does not permit keeping it with its locator and
     /// BLAKE3 hash, and re-sign each row with the server signer (backlog
     /// a27d2afa). The dry run (default) is a read-only census. `--apply`
-    /// needs --expect-count (its `to_strip`), --manifest-out (ids, hashes and
-    /// the replaced signatures only), --reason, --signing-key-file and
-    /// --signer. A bare `Page <n>` body is taken only from a --bare-signer.
+    /// needs --expect-count (its `to_strip`), --confirm-strip (its digest of
+    /// the rows), --manifest-out (ids, hashes and the replaced signatures
+    /// only), --reason, --signing-key-file and --signer. A bare `Page <n>` body is taken only from a --bare-signer.
     /// NOT REVERSIBLE from the graph: the text is read from the source again.
     /// Claims and figure rows are never touched.
     StripEvidencePassages {
@@ -1585,6 +1585,10 @@ enum Command {
         /// Under `--apply`, the dry run's `to_strip`, repeated back.
         #[arg(long)]
         expect_count: Option<u64>,
+        /// Under `--apply`, the digest the dry run prints over the rows to
+        /// strip, their texts and their new bodies.
+        #[arg(long)]
+        confirm_strip: Option<String>,
         /// Where to write the manifest (must not exist). Required under
         /// `--apply`; fsynced before each batch's commit.
         #[arg(long)]
@@ -3411,6 +3415,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     let evidence_strip_opts = if let Command::StripEvidencePassages {
         apply,
         expect_count,
+        confirm_strip,
         manifest_out,
         reason,
         signing_key_file,
@@ -3425,6 +3430,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         let o = evidence_strip::Options {
             apply: *apply,
             expect_count: *expect_count,
+            confirm_strip: confirm_strip.clone(),
             manifest_out: manifest_out.clone(),
             reason: reason.clone(),
             signing_key_file: signing_key_file.clone(),

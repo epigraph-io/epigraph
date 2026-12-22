@@ -86,13 +86,16 @@
 //! early, and a re-run (new count, new manifest) takes the rest. A run holds
 //! the advisory lock [`LOCK_NAME`]. One `security_events` row per run.
 //!
-//! The confirmed count binds the whole run: `--apply` takes its own census,
-//! refuses unless `to_strip` is the count, and then strips only rows of THAT
-//! census. A row that becomes strippable meanwhile (its licence withdrawn, or
-//! written since) is counted and left for the next run. In the other direction,
-//! each batch locks its rows, then the paper rows whose licence it relies on,
-//! and only then reads the licences it acts on: one recorded before that is
-//! honoured, and one being recorded is waited for.
+//! `--confirm-strip` takes the digest the dry run printed over every row to
+//! strip: its id, the hash of the body it holds and the hash of the body it
+//! would get ([`Census::digest`]). `--apply` takes its own census and refuses
+//! unless the count and the digest are the dry run's, so it runs on the rows
+//! and texts the operator was shown; then each batch strips only rows that
+//! still have both hashes. A row that becomes strippable or changes meanwhile
+//! is counted and left for the next run. In the other direction, each batch
+//! locks its rows, then the paper rows whose licence it relies on, and only
+//! then reads the licences it acts on: one recorded before that is honoured,
+//! and one being recorded is waited for.
 //!
 //! The manifest holds ids, hashes and signatures only, never a title or a
 //! passage.
@@ -146,6 +149,8 @@ const KEY_FILE_MAX_BYTES: u64 = 1024;
 pub struct Options {
     pub apply: bool,
     pub expect_count: Option<u64>,
+    /// The dry run's [`Census::digest`].
+    pub confirm_strip: Option<String>,
     pub manifest_out: Option<PathBuf>,
     pub reason: String,
     pub signing_key_file: Option<PathBuf>,
@@ -170,6 +175,9 @@ pub fn validate(o: &Options) -> anyhow::Result<()> {
     if o.apply {
         if o.expect_count.is_none() {
             bail!("--apply needs --expect-count <the dry run's to_strip>");
+        }
+        if o.confirm_strip.is_none() {
+            bail!("--apply needs --confirm-strip <the digest the dry run prints>");
         }
         let Some(path) = &o.manifest_out else {
             bail!("--apply needs --manifest-out <a new file>");
@@ -529,6 +537,18 @@ impl Basis {
 }
 
 impl Strip {
+    fn hashes(&self) -> (Vec<u8>, [u8; 32]) {
+        (
+            self.old_content_hash.clone(),
+            ContentHasher::hash(self.body.as_bytes()),
+        )
+    }
+
+    /// Whether this is what the census held for the row.
+    fn is_confirmed(&self, confirmed: &Confirmed) -> bool {
+        confirmed.get(&self.id) == Some(&self.hashes())
+    }
+
     fn signer(&self) -> String {
         self.old_signer
             .map_or_else(|| "no signer".to_string(), |a| a.to_string())
@@ -807,13 +827,17 @@ impl Tally {
     }
 }
 
+/// The rows a run may strip, each with the hash of the body it held and of the
+/// body it was to get.
+type Confirmed = BTreeMap<Uuid, (Vec<u8>, [u8; 32])>;
+
 /// The read-only census.
 #[derive(Debug, Default, Clone)]
 pub struct Census {
     /// Rows `--apply` strips.
     pub to_strip: u64,
     /// Those rows: an applied run strips no other.
-    ids: HashSet<Uuid>,
+    confirmed: Confirmed,
     pub by_kind: BTreeMap<&'static str, u64>,
     /// The rows of [`Self::to_strip`], and those a [`Basis`] holds, by basis.
     pub by_basis: BTreeMap<Basis, Answered>,
@@ -921,6 +945,21 @@ impl Census {
         self.held.values().map(|t| t.n).sum()
     }
 
+    /// Over every row to strip, in id order: its id, the hash of the body it
+    /// holds and the hash of the body it would get.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        for (id, (old, new)) in &self.confirmed {
+            h.update(id.as_bytes());
+            // The one field of a stored length.
+            h.update(&(old.len() as u64).to_le_bytes());
+            h.update(old);
+            h.update(new);
+        }
+        h.finalize().to_hex().to_string()
+    }
+
     fn answer(&mut self, s: &Strip) {
         let a = self.by_basis.entry(s.basis).or_default();
         a.rows.add(s.id);
@@ -994,7 +1033,7 @@ pub async fn census(
                         c.unproven.entry(why).or_default().add(s.id);
                     }
                     c.to_strip += 1;
-                    c.ids.insert(s.id);
+                    c.confirmed.insert(s.id, s.hashes());
                     *c.by_kind.entry(s.kind).or_default() += 1;
                     c.answer(&s);
                     *c.by_signer.entry(s.signer()).or_default() += 1;
@@ -1149,8 +1188,9 @@ pub struct Report {
     pub census: Census,
     pub batches_committed: usize,
     pub stripped: u64,
-    /// Rows left for another run: not in the opening census, or resting on a
-    /// paper row that appeared while their batch waited for its locks.
+    /// Rows left for another run: not in the opening census, not with the
+    /// hashes they had there, or resting on a paper row that appeared while
+    /// their batch waited for its locks.
     pub late: u64,
     /// A batch that failed (the run stops there; earlier batches stand).
     pub batch_failure: Option<String>,
@@ -1188,11 +1228,12 @@ pub async fn run(
         }
         writeln!(
             out,
-            "DRY RUN: read-only; nothing was written. --apply --expect-count {}{} --manifest-out \
+            "DRY RUN: read-only; nothing was written. --apply --expect-count {} --confirm-strip {}{} --manifest-out \
              <new file> --signing-key-file <file> --signer <agent> --reason <text> strips the \
              rows above. Read the sample bare rows before naming a signer with --bare-signer. \
              The graph cannot give a stripped passage back.",
             c.to_strip,
+            c.digest(),
             o.bare_signers
                 .iter()
                 .map(|a| format!(" --bare-signer {a}"))
@@ -1238,6 +1279,14 @@ async fn apply(
             c.to_strip
         );
     }
+    let digest = c.digest();
+    if o.confirm_strip.as_deref() != Some(digest.as_str()) {
+        bail!(
+            "refusing --apply: --confirm-strip is not the digest of the rows this run would \
+             strip: a row, its text or its new body is not what the dry run showed; re-run it. \
+             Nothing was written"
+        );
+    }
     let path = o
         .manifest_out
         .as_ref()
@@ -1251,6 +1300,7 @@ async fn apply(
             "session_user": session_user,
             "reason": o.reason,
             "census_to_strip": c.to_strip,
+            "census_digest": digest,
             "bare_signers": o.bare_signers,
             "signer_id": agent,
             "signer_public_key": hex::encode(key.public_key()),
@@ -1264,7 +1314,7 @@ async fn apply(
     while o.max_batches.is_none_or(|m| report.batches_committed < m) {
         let number = report.batches_committed + 1;
         let audit = (number == 1).then_some(session_user);
-        let confirmed = &report.census.ids;
+        let confirmed = &report.census.confirmed;
         match batch_from(conn, o, key, agent, after, confirmed, audit, &mut manifest).await {
             Ok(None) => break,
             Ok(Some(b)) => {
@@ -1293,7 +1343,7 @@ async fn apply(
     if report.late > 0 {
         writeln!(
             out,
-            "{} row(s) became strippable after the census --expect-count confirmed: left for \
+            "{} row(s) became strippable or changed after the confirmed census: left for \
              another run",
             report.late
         )?;
@@ -1323,7 +1373,7 @@ async fn batch_from(
     key: &AgentSigner,
     agent: Uuid,
     after: Uuid,
-    confirmed: &HashSet<Uuid>,
+    confirmed: &Confirmed,
     audit: Option<&str>,
     manifest: &mut Manifest,
 ) -> anyhow::Result<Option<Batch>> {
@@ -1346,7 +1396,7 @@ async fn batch_from(
     };
     let (found, late) = strips(judge(&mut tx, &papers, &o.bare_signers, rows).await?)
         .into_iter()
-        .partition::<Vec<_>, _>(|s| confirmed.contains(&s.id));
+        .partition::<Vec<_>, _>(|s| s.is_confirmed(confirmed));
     let mut done = Batch {
         last,
         stripped: 0,
@@ -1383,10 +1433,12 @@ async fn batch_from(
     .bind(&ids)
     .fetch_all(&mut *tx)
     .await?;
-    let (todo, unlocked) = strips(judge(&mut tx, &papers, &o.bare_signers, locked).await?)
+    let (todo, changed) = strips(judge(&mut tx, &papers, &o.bare_signers, locked).await?)
         .into_iter()
-        .partition::<Vec<_>, _>(|s| s.papers.iter().all(|p| relied_on.contains(p)));
-    done.late += unlocked.len() as u64;
+        .partition::<Vec<_>, _>(|s| {
+            s.is_confirmed(confirmed) && s.papers.iter().all(|p| relied_on.contains(p))
+        });
+    done.late += changed.len() as u64;
     if todo.is_empty() {
         return Ok(Some(done));
     }
@@ -1438,6 +1490,7 @@ async fn batch_from(
             "reason": o.reason,
             "session_user": session_user,
             "expect_count": o.expect_count,
+            "confirm_strip": o.confirm_strip,
             "bare_signers": o.bare_signers,
             "signer_id": agent,
             "manifest": manifest.path.display().to_string(),

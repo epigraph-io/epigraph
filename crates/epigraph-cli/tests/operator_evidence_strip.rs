@@ -58,6 +58,34 @@ async fn run_op(pool: &PgPool, args: &[&str]) -> Run {
     }
 }
 
+/// The digest a dry run printed.
+fn digest(dry: &Run) -> String {
+    dry.stdout
+        .split("--confirm-strip ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no digest: {}", dry.show()))
+        .to_string()
+}
+
+/// `args`, an applied run, with the digest of a dry run taken now.
+async fn confirm(pool: &PgPool, args: &[&str]) -> Vec<String> {
+    let mut dry = vec!["strip-evidence-passages"];
+    for pair in args.windows(2).filter(|w| w[0] == "--bare-signer") {
+        dry.extend(pair);
+    }
+    let digest = digest(&run_op(pool, &dry).await);
+    let mut args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    args.extend(["--confirm-strip".to_string(), digest]);
+    args
+}
+
+/// Apply what a dry run taken now shows.
+async fn apply_op(pool: &PgPool, args: &[&str]) -> Run {
+    let args = confirm(pool, args).await;
+    run_op(pool, &args.iter().map(String::as_str).collect::<Vec<_>>()).await
+}
+
 fn scratch() -> PathBuf {
     let d = std::env::temp_dir().join(format!("operator-evidence-strip-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&d).expect("scratch dir");
@@ -367,7 +395,7 @@ async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes
         let pool = &pool;
         async move {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            run_op(pool, &args).await
+            apply_op(pool, &args).await
         }
     };
     let wrong_agent = refuse(apply(&cli_arg, "5")).await;
@@ -545,7 +573,7 @@ async fn a_run_stopped_early_is_finished_by_the_next(pool: PgPool) {
             "2",
         ];
         args.extend(extra);
-        let r = run_op(&pool, &args).await;
+        let r = apply_op(&pool, &args).await;
         assert_eq!(r.code, 0, "{}", r.show());
         assert!(
             r.stdout.contains(&format!("APPLIED: {stripped} row(s)")),
@@ -795,7 +823,7 @@ async fn a_bare_body_is_stripped_only_from_a_signer_the_operator_names(pool: PgP
     }
 
     let manifest = dir.join("bare.jsonl");
-    let done = run_op(
+    let done = apply_op(
         &pool,
         &[
             "strip-evidence-passages",
@@ -943,6 +971,8 @@ async fn a_licence_recorded_while_a_run_waits_is_honoured(pool: PgPool) {
     let dir = scratch();
     let (closed, _, args) = two_rows(&pool, &dir, 50).await;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let args = confirm(&pool, &args).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let before = whole(&pool, closed).await;
 
     // Committed while the batch waits for the evidence row.
@@ -974,6 +1004,8 @@ async fn a_licence_recorded_while_a_run_waits_is_honoured(pool: PgPool) {
 async fn a_row_that_becomes_strippable_mid_run_waits_for_the_next(pool: PgPool) {
     let dir = scratch();
     let (closed, open, args) = two_rows(&pool, &dir, 52).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let args = confirm(&pool, &args).await;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let open_before = whole(&pool, open).await;
     let mut holder = pool.begin().await.unwrap();
@@ -1179,4 +1211,136 @@ async fn a_bare_body_the_named_signer_did_not_sign_is_held(pool: PgPool) {
     }
     let basis = format!("      rows, e.g. {ours}\n");
     assert!(dry.stdout.contains(&basis), "{}", dry.show());
+}
+
+/// The confirmation is of the rows the dry run showed, not of how many: one
+/// licensed and another no longer licensed since leaves the count as it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_on_other_rows_than_the_dry_run_showed_is_refused(pool: PgPool) {
+    let dir = scratch();
+    let (closed, open, args) = two_rows(&pool, &dir, 63).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let unconfirmed = run_op(&pool, &args).await;
+    assert_eq!(unconfirmed.code, 1, "{}", unconfirmed.show());
+    assert!(
+        unconfirmed.stderr.contains("needs --confirm-strip"),
+        "{}",
+        unconfirmed.show()
+    );
+    let args = confirm(&pool, &args).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let before = (whole(&pool, closed).await, whole(&pool, open).await);
+    licence(&pool, CLOSED, "CC-BY-4.0").await;
+    licence(&pool, OPEN, "CC-BY-NC-4.0").await;
+    let run = run_op(&pool, &args).await;
+    assert_eq!(run.code, 1, "{}", run.show());
+    assert!(run.stdout.contains("to_strip: 1\n"), "{}", run.show());
+    assert!(
+        run.stderr.contains("--confirm-strip is not"),
+        "{}",
+        run.show()
+    );
+    let after = (whole(&pool, closed).await, whole(&pool, open).await);
+    assert_eq!(after, before);
+    assert!(!dir.join("race.jsonl").exists());
+}
+
+/// Two rows of one text differ only in their ids, and the confirmation is of
+/// the one the dry run showed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_on_a_twin_of_the_row_the_dry_run_showed_is_refused(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 75).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 76).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-twin").await;
+    paper(&pool, CLOSED, "Closed", None, None).await;
+    paper(&pool, OPEN, "Work", Some("CC0"), None).await;
+    let mut twins = Vec::new();
+    guard(&pool, "DISABLE").await;
+    for n in 0..2 {
+        let claim = fixture::seed_public_claim(&pool, agent, &format!("strip: twin {n}")).await;
+        let body = marker("T", CLOSED);
+        let id = old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_3", &body).await;
+        twins.push((claim, id));
+    }
+    guard(&pool, "ENABLE").await;
+    // A licensed work asserting its claim holds the second.
+    asserts(&pool, twins[1].0, OPEN).await;
+    let (manifest, server) = (dir.join("twin.jsonl"), server.to_string());
+    let mut args = vec!["strip-evidence-passages", "--apply", "--expect-count", "1"];
+    args.extend(["--manifest-out", s(&manifest), "--reason", "test"]);
+    args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+    let args = confirm(&pool, &args).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Now it holds the first instead.
+    sqlx::query("DELETE FROM edges WHERE target_id = $1 AND relationship = 'asserts'")
+        .bind(twins[1].0)
+        .execute(&pool)
+        .await
+        .expect("drop the assertion");
+    asserts(&pool, twins[0].0, OPEN).await;
+    let before = whole(&pool, twins[1].1).await;
+    let run = run_op(&pool, &args).await;
+    assert_eq!(run.code, 1, "{}", run.show());
+    assert!(run.stdout.contains("to_strip: 1\n"), "{}", run.show());
+    assert!(
+        run.stderr.contains("--confirm-strip is not"),
+        "{}",
+        run.show()
+    );
+    assert_eq!(whole(&pool, twins[1].1).await, before);
+}
+
+async fn rewrite(db: impl sqlx::PgExecutor<'_>, id: Uuid, body: &str) {
+    sqlx::query("UPDATE evidence SET raw_content = $2, content_hash = $3 WHERE id = $1")
+        .bind(id)
+        .bind(body)
+        .bind(blake3::hash(body.as_bytes()).as_bytes().to_vec())
+        .execute(db)
+        .await
+        .expect("rewrite the body");
+}
+
+/// A confirmed row whose text is another by the time its batch has it, before
+/// or while the batch waits for its lock, keeps the text nobody confirmed. So
+/// does a text rewritten between the dry run and the apply.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_text_the_dry_run_did_not_show_is_kept(pool: PgPool) {
+    let dir = scratch();
+    let (first, second, args) = two_rows(&pool, &dir, 73).await;
+    licence(&pool, OPEN, "CC-BY-NC-4.0").await;
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let count = args.iter().position(|a| *a == "1").expect("the count");
+    args[count] = "2";
+    let args = confirm(&pool, &args).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let other = |doi| marker("T", doi).replace("prose", "PROSE");
+    // Rewriting a passage is what the live guard refuses, so it is off.
+    guard(&pool, "DISABLE").await;
+    let mut holder = pool.begin().await.unwrap();
+    rewrite(&mut *holder, first, &other(CLOSED)).await;
+    let done = run_op_blocked_by(&pool, &args, holder, async {
+        rewrite(&pool, second, &other(OPEN)).await;
+    })
+    .await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert!(done.stdout.contains("APPLIED: 0 row(s)"), "{}", done.show());
+    assert!(
+        done.stdout
+            .contains("2 row(s) became strippable or changed"),
+        "{}",
+        done.show()
+    );
+    for (id, doi) in [(first, CLOSED), (second, OPEN)] {
+        assert_eq!(whole(&pool, id).await["raw_content"], other(doi));
+    }
+    // The same digest against the rewritten texts.
+    std::fs::remove_file(dir.join("race.jsonl")).unwrap();
+    let stale = run_op(&pool, &args).await;
+    assert_eq!(stale.code, 1, "{}", stale.show());
+    assert!(
+        stale.stderr.contains("--confirm-strip is not"),
+        "{}",
+        stale.show()
+    );
 }
