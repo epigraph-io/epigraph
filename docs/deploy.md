@@ -3054,6 +3054,16 @@ inherits it, and it admits nobody.
 Run the steps in this order, on the maintenance DSN. Every command is a dry
 run until `--apply`.
 
+The role grant (step 2) and the end (step 5) carry the custodian's flags once
+a live custodian exists: without them the database refuses the grant (`CUS03`
+without `--granted-by`, `ELV10` without `--act` when that grantor holds a
+passkey) and the end (`ELV10` without `--act` while any live custodian holds
+one). "`grant-role`: measure, then pick the variant" below and "Pending admin
+acts (migration 130)" say which apply. Establish which before step 2, and
+that a custodian will be there to confirm the `role.end` act when step 5 is
+reached: until it is applied the old side keeps its write access. Do not
+confirm that act early, because an act expires after 30 minutes.
+
 1. **Check that the team owns every lineage** the curator publishes. One owned
    by the old holder's personal group admits only that group's writers; move
    it first with `epigraph-operator reown-workflows` (its own section below).
@@ -3064,7 +3074,8 @@ run until `--apply`.
 
    ```bash
    epigraph-operator grant-role --role role:<key> --holder <new holder> \
-       (--valid-to <RFC3339> | --open-ended) --reason "<why>" [--apply]
+       (--valid-to <RFC3339> | --open-ended) --reason "<why>" \
+       [--granted-by <live custodian>] [--act <id>] [--apply]
    epigraph-operator group-member add --group <group id> --agent <new holder> \
        --role writer --reason "<why>" [--apply]
    ```
@@ -3091,7 +3102,7 @@ run until `--apply`.
 
    ```bash
    epigraph-operator end-role-assignment --assignment <old assignment> \
-       --reason "<why>" [--apply]
+       --reason "<why>" [--act <id>] [--apply]
    ```
 
    A roster row does NOT end with the assignment. If the old curator or the
