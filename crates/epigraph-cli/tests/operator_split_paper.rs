@@ -1103,3 +1103,51 @@ async fn the_manifest_records_the_edges_as_the_locks_left_them(pool: PgPool) {
         assert_eq!(line["tenancy"]["visibility"], "group", "{line}");
     }
 }
+
+/// The works file is edited between the dry run and the apply: two theses swap
+/// works, and every count, title and tenancy stays as it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_that_assigns_theses_otherwise_than_the_dry_run_is_refused(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "split-paper-swap").await;
+    let merged = paper(&pool, "unknown").await;
+    let a = fixture::seed_public_claim(&pool, agent, "split thesis, swap a").await;
+    let b = fixture::seed_public_claim(&pool, agent, "split thesis, swap b").await;
+    for claim in [a, b] {
+        ingest_edges(&pool, merged, claim, agent).await;
+    }
+    let merged = merged.to_string();
+    let proposed = scratch("proposed.tsv");
+    let args = [
+        "split-paper",
+        "--paper",
+        &merged,
+        "--works-out",
+        p(&proposed),
+    ];
+    let out = run_op(&pool, &args).await;
+    let mode = std::fs::metadata(&proposed).unwrap_or_else(|e| panic!("{e}: {}", out.show()));
+    assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+
+    let (works, manifest) = (scratch("works.tsv"), scratch("split.jsonl"));
+    std::fs::write(&works, format!("{a}\twa\tTitle A\n{b}\twb\tTitle B\n")).unwrap();
+    let mut args = vec!["split-paper", "--paper", &merged, "--works", p(&works)];
+    let digest = confirmed(&run_op(&pool, &args).await);
+    args.extend([
+        "--apply",
+        "--confirm-count",
+        "4",
+        "--confirm-tenancy",
+        &digest,
+    ]);
+    args.extend(["--manifest-out", p(&manifest), "--reason", "test"]);
+    std::fs::write(&works, format!("{b}\twa\tTitle A\n{a}\twb\tTitle B\n")).unwrap();
+    let swapped = run_op(&pool, &args).await;
+    assert_eq!(swapped.code, 1, "{}", swapped.show());
+    assert!(
+        swapped.stderr.contains("--confirm-tenancy"),
+        "{}",
+        swapped.show()
+    );
+    assert!(!manifest.exists());
+}

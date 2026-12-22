@@ -763,6 +763,11 @@ pub fn tenancy_digest(plan: &Plan) -> String {
             h.update(field.as_bytes());
             h.update(b"\x1f");
         }
+        // Which work each thesis goes to: a row's claims follow its theses.
+        for thesis in &w.theses {
+            h.update(thesis.as_bytes());
+        }
+        h.update(b"\x1e");
     }
     h.finalize().to_hex()[..16].to_string()
 }
