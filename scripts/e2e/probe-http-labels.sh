@@ -75,6 +75,9 @@ PROVIDERS="$E2E/.hl.providers.$LABEL.toml"
 # -q: an INSERT ... RETURNING would otherwise print its command tag after the id.
 q() { PGPASSWORD="$E2E_SU_PW" psql -h "$E2E_SU_HOST" -p "$E2E_SU_PORT" -U "$E2E_SU_USER" -d "$E2E_DB" -X -qtA -c "$1"; }
 
+# shellcheck source=probe-lib.sh
+. "$E2E/probe-lib.sh"
+
 echo "### binary: $BIN"
 LOCKFIFO="$E2E/.hllock.$LABEL"
 rm -f "$LOCKFIFO"; mkfifo "$LOCKFIFO"
@@ -178,6 +181,12 @@ for A in "$ADMIN" "$RADMIN"; do
      VALUES ('$A', 'hl-admin-$A', 'hl admin', 'human', ARRAY['claims:read','claims:write','claims:admin'],
              ARRAY['claims:read','claims:write','claims:admin'], 'active', '$A')" >/dev/null
 done
+# The owner's client. A token's `sub` is always an oauth_clients row, and PATCH
+# /claims/:id records it in provenance_log (a foreign key): without the row the
+# owner's own patch answered 500 for that reason alone.
+q "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, granted_scopes, status, agent_id)
+   VALUES ('$OWNER', 'hl-owner-$OWNER', 'hl owner', 'human', ARRAY['claims:read','claims:write'],
+           ARRAY['claims:read','claims:write'], 'active', '$OWNER')" >/dev/null
 read -r NOGRANT _NOGRANT_G <<<"$(seed_agent nogrant)"
 T_OWNER="$(mint "$OWNER" claims:read,claims:write)"
 T_NOGRANT="$(mint "$NOGRANT" claims:read,claims:write,claims:admin)"
@@ -187,7 +196,7 @@ T_RADMIN="$(mint "$RADMIN" claims:read,claims:write,claims:admin)"
 
 # ── probe ──
 # One line per case: HTTP status, then whether the label landed on the row.
-case_() {  # $1 case name, $2 token, $3 claim
+case_() {  # $1 case name, $2 token, $3 claim, $4 expected "status landed audits"
   local tag="hl-$1" status landed
   status="$(curl -s -o "$E2E/.hl.body.$LABEL" -w '%{http_code}' -X PATCH \
     -H "Authorization: Bearer $2" -H 'Content-Type: application/json' \
@@ -196,16 +205,17 @@ case_() {  # $1 case name, $2 token, $3 claim
   audits="$(q "SELECT count(*) FROM security_events WHERE event_type = 'claims.admin_write' AND details->>'claim_id' = '$3'")"
   printf '%-36s status=%s label_on_row=%s audit=%s  %s\n' "$1" "$status" "$landed" "$audits" \
     "$(head -c 140 "$E2E/.hl.body.$LABEL" | tr '\n' ' ')"
+  e2e_check "PATCH labels $1" "$4" "$status $landed $audits"
 }
-case_ owner/own-public        "$T_OWNER" "$C_OWN_PUB"
-case_ owner/own-private       "$T_OWNER" "$C_OWN_PRIV"
-case_ admin/other-public      "$T_ADMIN" "$C_OTHER_PUB"
-case_ admin/foreign-private   "$T_ADMIN" "$C_FOREIGN_PRIV"
-case_ admin/world-public      "$T_ADMIN" "$C_WORLD_PUB"
-case_ reader-admin/team-private "$T_RADMIN" "$C_TEAM_PRIV"
-case_ reader-admin/team-public  "$T_RADMIN" "$C_TEAM_PUB"
-case_ peer/other-public       "$T_PEER"  "$C_OTHER_PUB"
-case_ nogrant-admin/team-public "$T_NOGRANT" "$C_TEAM_PUB"
+case_ owner/own-public        "$T_OWNER" "$C_OWN_PUB" "200 t 0"
+case_ owner/own-private       "$T_OWNER" "$C_OWN_PRIV" "200 t 0"
+case_ admin/other-public      "$T_ADMIN" "$C_OTHER_PUB" "200 t 1"
+case_ admin/foreign-private   "$T_ADMIN" "$C_FOREIGN_PRIV" "404 f 0"
+case_ admin/world-public      "$T_ADMIN" "$C_WORLD_PUB" "200 t 1"
+case_ reader-admin/team-private "$T_RADMIN" "$C_TEAM_PRIV" "200 t 1"
+case_ reader-admin/team-public  "$T_RADMIN" "$C_TEAM_PUB" "200 t 1"
+case_ peer/other-public       "$T_PEER"  "$C_OTHER_PUB" "403 f 1"
+case_ nogrant-admin/team-public "$T_NOGRANT" "$C_TEAM_PUB" "403 f 1"
 
 # PATCH /api/v1/claims/:id (batch H-b review, compat-and-R3 MEDIUM). The review
 # measured an admin's `add_labels: [tag, "resolved"]` here on config B landing on
@@ -216,7 +226,7 @@ case_ nogrant-admin/team-public "$T_NOGRANT" "$C_TEAM_PUB"
 C_P_WORLD="$(claim "$STRANGER" public "$WORLD_G" patch-world-public)"
 C_P_OTHER="$(claim "$STRANGER" public "$STRANGER_G" patch-other-public)"
 C_P_OWN="$(claim "$OWNER" public "$OWNER_G" patch-own-public)"
-pcase() {  # $1 case name, $2 token, $3 claim
+pcase() {  # $1 case name, $2 token, $3 claim, $4 expected "status landed audits principal"
   local tag="hlp-$1" status landed
   status="$(curl -s -o "$E2E/.hl.body.$LABEL" -w '%{http_code}' -X PATCH \
     -H "Authorization: Bearer $2" -H 'Content-Type: application/json' \
@@ -226,12 +236,13 @@ pcase() {  # $1 case name, $2 token, $3 claim
   principal="$(q "SELECT CASE details->>'admin_agent_id' WHEN '$ADMIN' THEN 'ADMIN' ELSE COALESCE(details->>'admin_agent_id','-') END FROM security_events WHERE event_type = 'claims.admin_write' AND details->>'claim_id' = '$3' ORDER BY created_at DESC LIMIT 1")"
   printf 'PATCH %-30s status=%s label_on_row=%s audit=%s principal=%s  %s\n' "$1" "$status" "$landed" "$audits" "${principal:--}" \
     "$(head -c 120 "$E2E/.hl.body.$LABEL" | tr '\n' ' ')"
+  e2e_check "PATCH claim $1" "$4" "$status $landed $audits ${principal:--}"
 }
-pcase owner/own-public        "$T_OWNER"   "$C_P_OWN"
-pcase admin/world-public      "$T_ADMIN"   "$C_P_WORLD"
-pcase admin/other-public      "$T_ADMIN"   "$C_P_OTHER"
-pcase nogrant-admin/other-public "$T_NOGRANT" "$C_P_OTHER"
-pcase peer/other-public       "$T_PEER"    "$C_P_OTHER"
+pcase owner/own-public        "$T_OWNER"   "$C_P_OWN" "200 t 0 -"
+pcase admin/world-public      "$T_ADMIN"   "$C_P_WORLD" "200 t 1 ADMIN"
+pcase admin/other-public      "$T_ADMIN"   "$C_P_OTHER" "200 t 1 ADMIN"
+pcase nogrant-admin/other-public "$T_NOGRANT" "$C_P_OTHER" "403 f 1 ADMIN"
+pcase peer/other-public       "$T_PEER"    "$C_P_OTHER" "403 f 1 ADMIN"
 
 # PUT /api/v1/claims/:id by claims:admin across groups: NOT on the audited path
 # (an open D2 gap; README R3 item 2). Printed so the gap stays measured: the
@@ -244,4 +255,9 @@ printf 'PUT   %-30s status=%s prop_on_row=%s audit=%s  %s\n' admin/other-public 
   "$(q "SELECT properties ? 'hlput' FROM claims WHERE id = '$C_PUT_OTHER'")" \
   "$(q "SELECT count(*) FROM security_events WHERE event_type = 'claims.admin_write' AND details->>'claim_id' = '$C_PUT_OTHER'")" \
   "$(head -c 100 "$E2E/.hl.body.$LABEL" | tr '\n' ' ')"
+# Config A has no orphan policy, so there the database refuses it outright.
+[ "$CFG" = a ] && e2e_check "PUT claim admin/other-public is refused on config A" "403 f" \
+  "$status $(q "SELECT properties ? 'hlput' FROM claims WHERE id = '$C_PUT_OTHER'")"
 rm -f "$E2E/.hl.body.$LABEL"
+
+e2e_finish

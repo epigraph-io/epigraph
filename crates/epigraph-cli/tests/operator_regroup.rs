@@ -2061,6 +2061,155 @@ async fn a_public_edge_from_a_moving_trace_holds_its_claim(pool: PgPool) {
     assert_eq!(row(&pool, "claims", c).await, grp(fx.src));
 }
 
+/// One experiment on `hypothesis` and one result of it, written as the
+/// experiment CLI writes them (no tenancy columns named: migration 426 stamps
+/// both from the hypothesis), with the CLI's `tests_hypothesis` edge
+/// (experiment -> claim) and `result_of` edge (result -> experiment).
+/// Returns `(experiment, result, tests_hypothesis edge, result_of edge)`.
+async fn seed_experiment(
+    pool: &PgPool,
+    hypothesis: Uuid,
+    author: Uuid,
+) -> (Uuid, Uuid, Uuid, Uuid) {
+    let x: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'regroup protocol') RETURNING id",
+    )
+    .bind(hypothesis)
+    .bind(author)
+    .fetch_one(pool)
+    .await
+    .expect("seed experiment");
+    let r: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(x)
+    .fetch_one(pool)
+    .await
+    .expect("seed experiment result");
+    let mut ids = [Uuid::nil(); 2];
+    for (i, (a, a_ty, b, b_ty, rel)) in [
+        (x, "experiment", hypothesis, "claim", "tests_hypothesis"),
+        (r, "experiment_result", x, "experiment", "result_of"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ids[i] = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        )
+        .bind(a)
+        .bind(a_ty)
+        .bind(b)
+        .bind(b_ty)
+        .bind(rel)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|e| panic!("seed {rel} edge: {e}"));
+    }
+    (x, r, ids[0], ids[1])
+}
+
+/// The experiments and their results, as text, for a byte-for-byte reversal
+/// check (they are not in `SNAP_TABLES`, which the other tests share).
+async fn experiment_rows(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT to_jsonb(t)::text FROM experiments t \
+         UNION ALL SELECT to_jsonb(t)::text FROM experiment_results t ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("experiment rows")
+}
+
+/// An experiment and its result FOLLOW their hypothesis (migration 426), as a
+/// reasoning trace follows its claim. Regrouping C carries C's experiment and
+/// result to the target, and the edges among C, its experiment and its result
+/// end on the target alone (every end moved; nothing is reported). The edge
+/// between the experiment and its result has no claim end, so no trigger
+/// re-meets it: the tool reaches it through the experiment, as it reaches a
+/// trace's edges through the trace. An edge to C from the experiment of S2,
+/// which stays in SRC, is co-owned and reported. The reversal puts every row
+/// back byte for byte: C's experiment comes back with C, so the recorded
+/// tuples are no wider than their endpoints.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_experiment_edge_takes_the_exact_meet(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let c = fixture::seed_group_claim(&pool, fx.operator, fx.src, "C: SRC, a hypothesis").await;
+    let s2 = fixture::seed_group_claim(&pool, fx.operator, fx.src, "S2: SRC, stays").await;
+    let (x, res, e_tests, e_result) = seed_experiment(&pool, c, fx.operator).await;
+    let (x2, _, _, _) = seed_experiment(&pool, s2, fx.operator).await;
+    let e_other = typed_edge(&pool, x2, "experiment", c, "claim").await;
+    for e in [e_tests, e_result, e_other] {
+        assert_eq!(edge(&pool, e).await, (fx.src, "group".to_string(), None));
+    }
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[c]);
+    let mf = dir.join("m.jsonl");
+    let before = snapshot(&pool, true).await;
+    let before_x = experiment_rows(&pool).await;
+    let r = regroup(
+        &pool,
+        Regroup {
+            ids: &ids,
+            src: fx.src,
+            dst: fx.dst,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(row(&pool, "experiments", x).await, grp(fx.dst));
+    assert_eq!(row(&pool, "experiment_results", res).await, grp(fx.dst));
+    assert_eq!(row(&pool, "experiments", x2).await, grp(fx.src));
+    for e in [e_tests, e_result] {
+        assert_eq!(
+            edge(&pool, e).await,
+            (fx.dst, "group".to_string(), None),
+            "edge {e} among C and its own experiment and result \
+             (tests_hypothesis {e_tests}, result_of {e_result}): {}",
+            r.show()
+        );
+        assert!(
+            !r.stdout.lines().any(|l| l.contains(&e.to_string())
+                && (l.starts_with("SOURCE-NODE-EDGE\t") || l.starts_with("CO-OWNED-EDGE\t"))),
+            "edge {e} is not co-owned: {}",
+            r.show()
+        );
+    }
+    assert_eq!(
+        edge(&pool, e_other).await,
+        (fx.src, "group".to_string(), Some(fx.dst))
+    );
+    assert!(
+        has_line(
+            &r.stdout,
+            "SOURCE-NODE-EDGE\t",
+            &[&e_other.to_string(), "experiment", &x2.to_string()]
+        ),
+        "{}",
+        r.show()
+    );
+    assert!(r.stdout.contains("source-node edges: 1"), "{}", r.show());
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_same(
+        &before,
+        &snapshot(&pool, true).await,
+        "experiment edges reversed",
+    );
+    assert_eq!(
+        before_x,
+        experiment_rows(&pool).await,
+        "experiments reversed"
+    );
+}
+
 /// The node types the tool meets by their own row are exactly the entity
 /// types (other than claim and evidence) whose table has tenancy columns at
 /// head, and every one of them has a test above. A type that gains tenancy
@@ -2087,7 +2236,8 @@ async fn the_node_types_are_every_tenanted_entity_type(pool: PgPool) {
     assert_eq!(r.code, 0, "{}", r.show());
     assert!(
         r.stdout.lines().any(|l| l.starts_with(
-            "NODE-TYPES\tcommunity=communities,context=contexts,frame=frames,\
+            "NODE-TYPES\tcommunity=communities,context=contexts,\
+             experiment=experiments,experiment_result=experiment_results,frame=frames,\
              paper=papers,perspective=perspectives,trace=reasoning_traces,\
              workflow=workflows\t"
         )),

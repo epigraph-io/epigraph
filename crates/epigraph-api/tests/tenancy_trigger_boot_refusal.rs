@@ -55,6 +55,16 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 430 undo applies at head");
+    // 426 re-states 405's `epigraph_node_tenancy` (the experiment arms),
+    // whose body 405's undo checks, so its undo runs before 405's.
+    let undo_426 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/426-undo.sql"),
+    )
+    .expect("426-undo.sql");
+    sqlx::raw_sql(&undo_426)
+        .execute(&pool)
+        .await
+        .expect("the 426 undo applies at head");
     // 421's `agents` follow trigger names 405's `scope_group_id`, which 405's
     // undo drops, so 421's undo runs first (its runbook's ORDER note).
     let undo_421 = std::fs::read_to_string(
@@ -443,5 +453,48 @@ async fn a_database_with_421_undone_still_boots(pool: PgPool) {
     assert!(
         state.assert_tenancy_triggers_armed().await.is_ok(),
         "421's triggers must be required only where 421's functions say 421 ran"
+    );
+}
+
+// ── migration 426: the experiment family's tenancy triggers ───────────────
+//
+// A dropped follow errors nowhere: the protocol and measurements of a
+// narrowed hypothesis stay readable to the hypothesis's old readers.
+
+/// Dropped, with 426's functions still installed: refused, and named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dropped_426_follow_trigger_is_refused(pool: PgPool) {
+    sqlx::query("DROP TRIGGER claims_experiments_inherit_tenancy ON public.claims")
+        .execute(&pool)
+        .await
+        .expect("drop the 426 claims follow trigger");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    let msg = state
+        .assert_tenancy_triggers_armed()
+        .await
+        .expect_err("a database at 426 without its claims follow trigger must not serve")
+        .to_string();
+    assert!(
+        msg.contains("claims.claims_experiments_inherit_tenancy"),
+        "the refusal must name claims.claims_experiments_inherit_tenancy; got: {msg}"
+    );
+}
+
+/// The discriminator: a database with 426 undone by its documented runbook is
+/// behind, not broken, and boots.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_database_with_426_undone_still_boots(pool: PgPool) {
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/426-undo.sql"),
+    )
+    .expect("426-undo.sql");
+    sqlx::raw_sql(&undo)
+        .execute(&pool)
+        .await
+        .expect("run 426's undo");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    assert!(
+        state.assert_tenancy_triggers_armed().await.is_ok(),
+        "426's triggers must be required only where 426's functions say 426 ran"
     );
 }
