@@ -231,6 +231,10 @@ enum Borrow {
     /// The setting names the caller; the record names `recorded` (not the
     /// caller the act credits).
     RecordedCaller { client: Uuid, recorded: Uuid },
+    /// The record alone (the setting unset), then the SAME transaction is
+    /// re-stamped as `to` before the supersede: the session principal is no
+    /// longer the server agent that recorded the borrow.
+    RecordOnlyThenRestamped { client: Uuid, to: Uuid },
 }
 
 /// The supersede act on `old`, credited to `caller` (ownership P3), on an
@@ -247,7 +251,10 @@ async fn borrowed_supersede(
     as_app_stamped(pool, Some(stamp), group, |mut conn| async move {
         let r = {
             let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-            if !matches!(borrow, Borrow::RecordOnly { .. }) {
+            if !matches!(
+                borrow,
+                Borrow::RecordOnly { .. } | Borrow::RecordOnlyThenRestamped { .. }
+            ) {
                 epigraph_db::stamp_borrow_actor(&mut tx, caller)
                     .await
                     .expect("the borrow names its caller");
@@ -268,6 +275,16 @@ async fn borrowed_supersede(
                     SecurityEventRepository::record_admin_borrow(&mut tx, recorded, client, old)
                         .await
                         .expect("the server agent records another caller's borrow");
+                }
+                Borrow::RecordOnlyThenRestamped { client, to } => {
+                    SecurityEventRepository::record_admin_borrow(&mut tx, caller, client, old)
+                        .await
+                        .expect("the server agent records the admin's borrow");
+                    sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+                        .bind(to.to_string())
+                        .execute(&mut *tx)
+                        .await
+                        .expect("re-stamp the transaction");
                 }
             }
             let r = epigraph_db::ClaimRepository::supersede_act_conn(
@@ -789,6 +806,52 @@ async fn a_recorded_borrow_still_needs_a_role_holder(pool: PgPool) {
     assert_eq!(author_of(&pool, new).await, w.a, "credited to the admin");
 }
 
+/// THE RECORD IS KEYED ON THE SERVER AGENT THAT WROTE IT. The server agent V
+/// records A's borrow, then the SAME transaction is re-stamped as X (S's
+/// agent, a writer of G): the record no longer matches, the stamp X is the
+/// writer, and X crediting A (another human's agent) is refused `OPL02`;
+/// nothing is written. CONTROL: the same record without the re-stamp lands.
+///
+/// Red with `AND b.server_agent = public.epigraph_principal_id()` removed
+/// from the trigger's record lookup.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_does_not_survive_a_restamp(pool: PgPool) {
+    let w = world(&pool).await;
+    let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
+    arm(&pool).await;
+
+    let r = borrowed_supersede(
+        &pool,
+        w.v,
+        w.g,
+        w.a,
+        Borrow::RecordOnlyThenRestamped {
+            client: w.a_client,
+            to: w.x,
+        },
+        old,
+    )
+    .await;
+    assert!(
+        matches!(r, Err(DbError::OperatorScopeRefused { .. })),
+        "a record read under another session principal: {r:?}"
+    );
+    assert!(is_current(&pool, old).await, "nothing retired");
+    assert_eq!(successors(&pool, old).await, 0, "no successor");
+
+    let new = borrowed_supersede(
+        &pool,
+        w.v,
+        w.g,
+        w.a,
+        Borrow::RecordOnly { client: w.a_client },
+        old,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("CONTROL: the same record, not re-stamped: {e:?}"));
+    assert_eq!(author_of(&pool, new).await, w.a, "credited to the admin");
+}
+
 /// The recorded arm keeps the binding: an admin bound to NO human is refused
 /// `OPL01` even on its recorded borrow, and nothing is written (the record is
 /// rolled back with it).
@@ -985,6 +1048,19 @@ async fn the_recorder_refuses_on_the_app_role_and_the_superuser_harness(pool: Pg
     let old = insert_claim(&pool, w.x, w.g).await.expect("claim");
     let revoked = seed_client(&pool, w.b, &["claims:admin"], "revoked").await;
     let unscoped = seed_client(&pool, w.b, &["claims:read"], "active").await;
+    // A registered system agent of ANOTHER role: only 'mcp-server' records.
+    let (ingest, _) = fixture::seed_agent_with_group(&pool, "workflow-ingest-w").await;
+    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query("SELECT registered_now FROM public.epigraph_register_system_agent($1, $2, $3)")
+            .bind("workflow-ingest")
+            .bind(ingest)
+            .bind("test fixture")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("the maintenance role registers a workflow-ingest system agent");
+        (conn, ())
+    })
+    .await;
 
     /// One recorder call on `conn` stamped as `principal`, in its own
     /// transaction, rolled back.
@@ -1023,6 +1099,12 @@ async fn the_recorder_refuses_on_the_app_role_and_the_superuser_harness(pool: Pg
         (
             "ABR02: the admin stamped as itself",
             Some(w.a),
+            vec![(w.a, w.a_client, old)],
+            "ABR02",
+        ),
+        (
+            "ABR02: a registered workflow-ingest agent's stamp",
+            Some(ingest),
             vec![(w.a, w.a_client, old)],
             "ABR02",
         ),
@@ -1261,4 +1343,107 @@ async fn migration_436_refuses_to_apply_over_another_body(pool: PgPool) {
     migrate(&pool, &up_to_below(437))
         .await
         .expect("POSITIVE CONTROL: over 389's body, 436 applies");
+}
+
+/// 436 re-states 208's role CHECK whole, so it refuses to apply over any other
+/// CHECK and changes nothing: a CHECK another migration widened keeps its
+/// role. POSITIVE CONTROL: restored to 208's CHECK, 436 applies.
+///
+/// Red with 436's CHECK comparison disabled (436 silently drops the widened
+/// CHECK and the extra role with it).
+#[sqlx::test(migrations = false)]
+async fn migration_436_refuses_to_apply_over_another_role_check(pool: PgPool) {
+    migrate(&pool, &up_to_below(436))
+        .await
+        .expect("migrate below 436");
+    let set_check = |roles: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::raw_sql(&format!(
+                "ALTER TABLE public.system_agents \
+                     DROP CONSTRAINT system_agents_role_known, \
+                     ADD CONSTRAINT system_agents_role_known CHECK (role IN ({roles}))"
+            ))
+            .execute(&pool)
+            .await
+            .expect("re-state the CHECK");
+        }
+    };
+    set_check("'workflow-ingest', 'legacy-ingest', 'another-role'").await;
+    let err = migrate(&pool, &up_to_below(437))
+        .await
+        .expect_err("436 over another CHECK");
+    assert!(
+        err.contains("is not the CHECK 436 re-states"),
+        "the refusal names the reason: {err}"
+    );
+    let applied: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 436)")
+            .fetch_one(&pool)
+            .await
+            .expect("probe");
+    assert!(!applied, "a refused 436 is not recorded");
+    assert_eq!(added_by_436(&pool).await, (false, false, false));
+    let check = what_436_changes(&pool).await.3;
+    assert!(
+        check.contains("another-role") && !check.contains("mcp-server"),
+        "the widened CHECK is untouched: {check}"
+    );
+
+    set_check("'workflow-ingest', 'legacy-ingest'").await;
+    migrate(&pool, &up_to_below(437))
+        .await
+        .expect("POSITIVE CONTROL: over 208's CHECK, 436 applies");
+}
+
+/// A registration is immutable (148), so with an 'mcp-server' row registered
+/// `docs/runbooks/436-undo.sql` keeps the CHECK widened (and NOTICEs) while
+/// still restoring 389's trigger body and dropping what 436 added; it applies
+/// twice.
+#[sqlx::test(migrations = false)]
+async fn the_436_rollback_keeps_the_role_while_a_server_agent_is_registered(pool: PgPool) {
+    migrate(&pool, &up_to_below(436))
+        .await
+        .expect("migrate below 436");
+    let before = what_436_changes(&pool).await;
+    migrate(&pool, &up_to_below(437))
+        .await
+        .expect("migrate to 436");
+    let (server, _) = fixture::seed_agent_with_group(&pool, "server-v").await;
+    register_mcp_server(&pool, server).await;
+
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/436-undo.sql"),
+    )
+    .expect("436-undo.sql");
+    for run in 1..=2 {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the undo script applies (run {run}): {e}"));
+    }
+    let after = what_436_changes(&pool).await;
+    assert_eq!(
+        (&after.0, &after.1, &after.2),
+        (&before.0, &before.1, &before.2),
+        "the trigger function is its pre-436 self after the undo"
+    );
+    assert!(
+        after.3.contains("mcp-server"),
+        "the CHECK stays widened while a registration needs it: {}",
+        after.3
+    );
+    assert_eq!(
+        added_by_436(&pool).await,
+        (false, false, false),
+        "the undo drops the table, the recorder and the policy"
+    );
+    let kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM system_agents WHERE agent_id = $1 AND role = 'mcp-server')",
+    )
+    .bind(server)
+    .fetch_one(&pool)
+    .await
+    .expect("probe");
+    assert!(kept, "the registration is kept");
 }
