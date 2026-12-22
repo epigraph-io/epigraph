@@ -14,12 +14,16 @@ role reads the row). This tests the script half:
   * a real run relabels exactly those themes, whatever their current label
     (a well-formed label is relabelled too: it may summarise sealed text), from
     their public members, and leaves every other theme's label alone;
+  * a complete run prints the next run's cutoff, and a seal in flight while it
+    read is selected from that cutoff; an incomplete run prints none;
   * the read refuses an application session (which row security narrows to
     no record) instead of returning an empty list a run would act on.
 """
 import sys
+import threading
 import uuid
 
+import psycopg2
 import pytest
 
 from scripts import label_themes_llm as L
@@ -60,10 +64,19 @@ def _record(cur, theme_ids, at):
 def _run(monkeypatch, capsys, *extra):
     """label_themes_llm.main against the test DB, the Claude CLI replaced by a
     recorder. Returns (the `sealed-theme` ids printed, the prompts sent)."""
+    listed, prompts, _ = _run_with_cutoff(monkeypatch, capsys, *extra)
+    return listed, prompts
+
+
+def _run_with_cutoff(monkeypatch, capsys, *extra, answers=True):
+    """As _run, plus the `next-cutoff` timestamps printed. With
+    answers=False the CLI gives no valid answer, so every theme fails."""
     prompts = []
 
     def fake_cli(prompt, result_path, cwd, timeout=120):
         prompts.append(prompt)
+        if not answers:
+            return None
         return {"label": "Relabelled after seal", "description": "From public members."}
 
     monkeypatch.setattr(L, "call_claude_cli", fake_cli)
@@ -72,10 +85,14 @@ def _run(monkeypatch, capsys, *extra):
         sys, "argv", ["label_themes_llm.py", "--database-url", script_dsn(), *extra]
     )
     capsys.readouterr()
-    assert L.main() == 0
+    status = L.main()
     out = capsys.readouterr().out
     listed = [line.split()[1] for line in out.splitlines() if line.startswith("sealed-theme ")]
-    return listed, prompts
+    cutoffs = [
+        line.split(" ", 1)[1] for line in out.splitlines() if line.startswith("next-cutoff ")
+    ]
+    assert status == (L.EXIT_SOME_FAILED if prompts and not answers else 0)
+    return listed, prompts, cutoffs
 
 
 def _labels(db, ids):
@@ -138,6 +155,92 @@ def test_relabel_sealed_since_takes_exactly_the_recorded_themes(
         db.commit()
 
 
+def test_only_a_complete_run_prints_the_next_cutoff(db, seed_agent, monkeypatch, capsys):
+    """A cutoff handed on after a dry run, a --limit cut or a failure would
+    skip the themes that run left with their old label for good."""
+    since = ("--relabel-sealed-since", "2026-12-01T00:00:00Z")
+    with db.cursor() as cur:
+        themes = [_theme(cur, "First recorded"), _theme(cur, "Second recorded")]
+        members = [_member(cur, seed_agent, t) for t in themes]
+        _record(cur, themes, "2026-12-02T00:00:00Z")
+    db.commit()
+    try:
+        assert _run_with_cutoff(monkeypatch, capsys, *since, "--dry-run")[2] == []
+        listed, prompts, cutoffs = _run_with_cutoff(monkeypatch, capsys, *since, "--limit", "1")
+        assert (len(listed), len(prompts), cutoffs) == (2, 1, [])
+        _, prompts, cutoffs = _run_with_cutoff(monkeypatch, capsys, *since, answers=False)
+        assert (len(prompts), cutoffs) == (2, [])
+        _, prompts, cutoffs = _run_with_cutoff(monkeypatch, capsys, *since, "--limit", "2")
+        assert (len(prompts), len(cutoffs)) == (2, 1), "a limit that cut nothing is complete"
+    finally:
+        db.rollback()
+        with db.cursor() as cur:
+            cur.execute("DELETE FROM claims WHERE id::text = ANY(%s)", (members,))
+            cur.execute("DELETE FROM claim_themes WHERE id::text = ANY(%s)", (themes,))
+        db.commit()
+
+
+def test_a_seal_in_flight_is_selected_by_this_read_or_from_its_cutoff(db):
+    """Two seals whose transactions both began before the read. One already
+    holds the privatization lock: the read waits for it and returns its theme.
+    The other takes the lock afterwards: the read misses it, and the cutoff the
+    read returned selects it. The lock is free once the read returns, so the
+    relabelling that follows blocks no seal.
+
+    Each stand-in seal writes its record as the Rust seal does, stamped with
+    the time of the INSERT, under the lock (seal_side_channels.rs pins that
+    side)."""
+    lock = "SELECT pg_advisory_xact_lock(hashtext(%s))"
+    record = (
+        "INSERT INTO security_events (event_type, agent_id, success, details, created_at) "
+        "VALUES (%s, NULL, true, jsonb_build_object(%s::text, to_jsonb(%s::uuid[])), "
+        "        GREATEST(now(), clock_timestamp()))"
+    )
+    with db.cursor() as cur:
+        first, second = _theme(cur, "Sealed first"), _theme(cur, "Sealed second")
+        cur.execute("SELECT clock_timestamp()::text")
+        since = cur.fetchone()[0]
+    db.commit()
+    seal_a, seal_b, reader = (psycopg2.connect(script_dsn()) for _ in range(3))
+    result = []
+    thread = threading.Thread(
+        target=lambda: result.append(L.sealed_theme_ids_since(reader, since)), daemon=True
+    )
+    try:
+        with seal_a.cursor() as a, seal_b.cursor() as b:
+            b.execute("SELECT now()")  # B's transaction starts here
+            a.execute(lock, (L.PRIVATIZATION_LOCK_KEY,))
+            a.execute(
+                record, (L.SEAL_THEMES_TOUCHED_EVENT, L.SEAL_TOUCHED_THEME_IDS_KEY, [first])
+            )
+            thread.start()
+            thread.join(1.0)
+            assert thread.is_alive(), "the read waits for the seal that holds the lock"
+            seal_a.commit()
+            thread.join(30)
+            assert result and result[0][0] == [first], result
+            cutoff = result[0][1]
+
+            b.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s))", (L.PRIVATIZATION_LOCK_KEY,))
+            assert b.fetchone()[0], "the read released the lock before returning"
+            b.execute(
+                record, (L.SEAL_THEMES_TOUCHED_EVENT, L.SEAL_TOUCHED_THEME_IDS_KEY, [second])
+            )
+            seal_b.commit()
+        assert L.sealed_theme_ids_since(reader, cutoff)[0] == [second], (
+            "the cutoff takes the seal the read missed, and not the one it returned"
+        )
+    finally:
+        for conn in (seal_a, seal_b):
+            conn.close()
+        thread.join(30)
+        reader.close()
+        db.rollback()
+        with db.cursor() as cur:
+            cur.execute("DELETE FROM claim_themes WHERE id::text = ANY(%s)", ([first, second],))
+        db.commit()
+
+
 def test_relabel_sealed_since_refuses_a_session_that_cannot_read_the_records(db):
     """An `epigraph_app` session reads none of the seal's records (row
     security), so the old read returned [] and the run relabelled nothing with
@@ -149,7 +252,7 @@ def test_relabel_sealed_since_refuses_a_session_that_cannot_read_the_records(db)
         _record(cur, [theme], "2026-12-02T00:00:00Z")
     db.commit()
     try:
-        assert L.sealed_theme_ids_since(db, "2026-12-01T00:00:00Z") == [theme], (
+        assert L.sealed_theme_ids_since(db, "2026-12-01T00:00:00Z")[0] == [theme], (
             "calibration: the fixture session reads the record"
         )
         db.rollback()

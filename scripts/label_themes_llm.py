@@ -48,8 +48,8 @@ Usage:
 Sealed themes: a seal leaves `claim_themes` alone (changing a label there would
 tell every reader that a member was just sealed) and records the ids of the
 themes it touched in an unattributed `security_events` row
-(SEAL_THEMES_TOUCHED_EVENT) that no group member's application session reads
-(an instance admin's does, as it reads every security event).
+(SEAL_THEMES_TOUCHED_EVENT) that no application session reads, an instance
+admin's included, nor writes (migration 445).
 --relabel-sealed-since reads those rows on the maintenance connection and
 relabels exactly those themes from their remaining public members, as every
 relabel does (a sealed claim is no longer public, and the seal also takes it
@@ -57,10 +57,14 @@ out of its theme). It refuses (exit 2) on a session that cannot read every
 record (anything but the maintenance login, a superuser or a BYPASSRLS role),
 rather than relabelling nothing on a narrowed read.
 
-The cutoff is compared with the record's `created_at`, which is the seal
-TRANSACTION's start: a seal that began before the cutoff and committed after
-it is not selected. When chaining runs, pass a cutoff earlier than the last
-run's start (by more than the longest seal); the overlap is harmless, as a
+Chaining runs: a run that relabelled every theme it listed prints
+`next-cutoff <timestamp>` on stdout. Pass that as the next run's
+--relabel-sealed-since and no seal is missed, one in flight during the run
+included (sealed_theme_ids_since). A dry run, a run cut by --limit and a run
+with a failure print none: repeat them with the same cutoff. Seals written by a
+build from before the record carried its own write time stamped the seal
+TRANSACTION's start instead, so the first cutoff after that build is replaced
+must be earlier than its last seal's start; the overlap is harmless, as a
 relabel of an already-relabelled theme only writes a fresh label.
 
 Neighbourhoods: the clustering job (epigraph-jobs cluster_graph) writes a fresh
@@ -123,6 +127,10 @@ EXIT_SOME_FAILED = 1
 # pins these two lines to.
 SEAL_THEMES_TOUCHED_EVENT = "privatization.seal_themes_touched"
 SEAL_TOUCHED_THEME_IDS_KEY = "touched_theme_ids"
+# The text hashed into the advisory lock every seal holds from before it
+# writes its record until it commits (the Rust constant
+# epigraph_db::repos::privatization::PRIVATIZATION_LOCK_KEY, pinned as above).
+PRIVATIZATION_LOCK_KEY = "epigraph.privatization"
 
 
 def exit_status(failed):
@@ -140,9 +148,10 @@ class NotMaintenanceSession(RuntimeError):
 
 
 def sealed_theme_ids_since(conn, since):
-    """The ids of the themes privatization seals took a member out of at or
-    after `since` (a timestamptz literal), oldest record first, each once,
-    and only those still in claim_themes.
+    """(ids, cutoff): the ids of the themes privatization seals took a member
+    out of at or after `since` (a timestamptz literal), oldest record first,
+    each once, and only those still in claim_themes; and the `since` a later
+    run passes to take exactly the seals this read did not see.
 
     Read from the seal's SEAL_THEMES_TOUCHED_EVENT rows, which no group
     member's application session can read. On such a session the read would
@@ -151,8 +160,17 @@ def sealed_theme_ids_since(conn, since):
     (the maintenance login) or be a superuser or BYPASSRLS role; otherwise
     NotMaintenanceSession is raised.
 
-    `since` is compared with the record's `created_at`, the seal
-    transaction's start (see the module notes on chaining runs)."""
+    `since` is compared with the record's `created_at`, the time the seal
+    wrote it, holding the privatization lock. This takes the same lock (it
+    waits for a seal in flight, up to the lock_timeout below), reads the clock
+    as the cutoff, then reads the records, each a statement of its own so the
+    read sees what committed before the lock was granted. The transaction is
+    ended before returning: the lock must not be held through the LLM calls,
+    where every seal would time out on it. So `conn` must have no work of the
+    caller's pending and must not be in autocommit, which would drop the lock
+    at once."""
+    if conn.autocommit:
+        raise ValueError("sealed_theme_ids_since needs a transaction to hold its lock")
     with conn.cursor() as cur:
         cur.execute(
             "SELECT public.epigraph_bypass() "
@@ -164,6 +182,11 @@ def sealed_theme_ids_since(conn, since):
                 "--relabel-sealed-since needs the maintenance login: this session "
                 "cannot read every seal record, so it would relabel nothing"
             )
+        # A privatization batch is bounded at 60 s per statement.
+        cur.execute("SET LOCAL lock_timeout = '120s'")
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (PRIVATIZATION_LOCK_KEY,))
+        cur.execute("SELECT clock_timestamp()::text")
+        cutoff = cur.fetchone()[0]
         cur.execute(
             """
             SELECT t.id
@@ -183,7 +206,9 @@ def sealed_theme_ids_since(conn, since):
             (SEAL_TOUCHED_THEME_IDS_KEY, SEAL_TOUCHED_THEME_IDS_KEY,
              SEAL_THEMES_TOUCHED_EVENT, since),
         )
-        return [str(r[0]) for r in cur.fetchall()]
+        ids = [str(r[0]) for r in cur.fetchall()]
+    conn.rollback()
+    return ids, cutoff
 
 
 def load_themes_with_samples(conn, limit=None, theme_ids=None):
@@ -655,10 +680,9 @@ def main():
         "--relabel-sealed-since", default=None, metavar="TS",
         help="Relabel exactly the themes privatization seals took a member out "
              "of at or after TS (a timestamp, e.g. 2026-12-01T00:00:00Z), "
-             "whatever their current label. TS is compared with each seal's "
-             "transaction START, so when chaining runs pass a cutoff earlier "
-             "than the last run's start. Needs the maintenance DSN (exit 2 "
-             "otherwise).",
+             "whatever their current label. A run that relabelled every one of "
+             "them prints `next-cutoff TS`: pass it to the next run. Needs the "
+             "maintenance DSN (exit 2 otherwise).",
     )
     args = parser.parse_args()
     if args.relabel_sealed_since and args.neighborhoods:
@@ -691,7 +715,9 @@ def main():
     sealed_ids = None
     if args.relabel_sealed_since:
         try:
-            sealed_ids = sealed_theme_ids_since(conn, args.relabel_sealed_since)
+            sealed_ids, next_cutoff = sealed_theme_ids_since(
+                conn, args.relabel_sealed_since
+            )
         except NotMaintenanceSession as e:
             print(f"ERROR: {e}", file=sys.stderr)
             conn.close()
@@ -704,6 +730,7 @@ def main():
         # The exact set, on stdout, one per line: what a dry run is for.
         for theme_id in sealed_ids:
             print(f"sealed-theme {theme_id}")
+        all_sealed = not args.limit or len(sealed_ids) <= args.limit
         if args.limit:
             sealed_ids = sealed_ids[: args.limit]
 
@@ -775,6 +802,15 @@ def main():
         f"{skipped} skipped, {failed} failed",
         file=sys.stderr,
     )
+    if sealed_ids is not None and not args.dry_run:
+        if failed or not all_sealed:
+            print(
+                "Not every sealed theme was relabelled: run again with the same "
+                f"--relabel-sealed-since {args.relabel_sealed_since}",
+                file=sys.stderr,
+            )
+        else:
+            print(f"next-cutoff {next_cutoff}")
     conn.close()
     return exit_status(failed)
 

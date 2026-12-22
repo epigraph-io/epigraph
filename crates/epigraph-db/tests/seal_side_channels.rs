@@ -2613,15 +2613,89 @@ async fn the_445_undo_restores_the_policies_below_445(pool: PgPool) {
     }
 }
 
-/// The relabel script reads the record the seal writes: its event type and
-/// details key are the Rust constants' text (backlog ab53f23d). The script's
+/// A seal stamps its record with the time it writes it, not with its
+/// transaction's start (backlog ab53f23d): a clock reading taken AFTER the
+/// seal's transaction began and before it took the privatization lock is
+/// earlier than the record. That is what lets a relabel run hand its own
+/// reading to the next run as the cutoff. The lock is the one the script
+/// takes: it is free before `begin_batch_conn` and held until the commit.
+///
+/// Verified to fail with the column default (`now()`) as the stamp.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_stamps_its_theme_record_when_it_writes_it(pool: PgPool) {
+    use epigraph_db::repos::privatization::{PRIVATIZATION_LOCK_KEY, SEAL_THEMES_TOUCHED_EVENT};
+
+    /// Whether another session could take the privatization lock now.
+    async fn lock_is_free(pool: &PgPool) -> bool {
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext($1))")
+            .bind(PRIVATIZATION_LOCK_KEY)
+            .fetch_one(pool)
+            .await
+            .expect("try the lock")
+    }
+
+    let world = seed_world(&pool).await;
+    let sealed = seed_sealable_claim(&pool, &world, "sealed by a slow transaction").await;
+    let touched = seed_theme(&pool, "seal-record-stamp").await;
+    place_in_theme(&pool, sealed, touched, 0).await;
+    recompute(&pool, touched).await;
+    let items = [seal_payload(&pool, sealed).await];
+
+    let mut tx = pool.begin().await.expect("begin the seal");
+    sqlx::query("SELECT now()")
+        .execute(&mut *tx)
+        .await
+        .expect("fix the seal transaction's start");
+    assert!(lock_is_free(&pool).await, "no batch holds the lock yet");
+    let cutoff: String = sqlx::query_scalar("SELECT clock_timestamp()::text")
+        .fetch_one(&pool)
+        .await
+        .expect("a relabel run's cutoff, on another connection");
+    PrivatizationRepository::begin_batch_conn(&mut tx)
+        .await
+        .expect("take the privatization lock");
+    PrivatizationRepository::seal_claims_conn(&mut tx, world.group, EPOCH, &items, None)
+        .await
+        .expect("seal");
+    assert!(
+        !lock_is_free(&pool).await,
+        "the seal holds the lock past the record's write"
+    );
+    let began_before: bool = sqlx::query_scalar("SELECT now() < $1::timestamptz")
+        .bind(&cutoff)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the seal's start");
+    tx.commit().await.expect("commit the seal");
+    assert!(
+        began_before,
+        "CALIBRATION: the seal's transaction began before the cutoff"
+    );
+
+    let selected: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events \
+          WHERE event_type = $1 AND created_at >= $2::timestamptz",
+    )
+    .bind(SEAL_THEMES_TOUCHED_EVENT)
+    .bind(&cutoff)
+    .fetch_one(&pool)
+    .await
+    .expect("read the record from the cutoff");
+    assert_eq!(
+        selected, 1,
+        "the next run's cutoff selects the seal's record"
+    );
+}
+
+/// The relabel script reads the record the seal writes: its event type,
+/// details key and lock are the Rust constants' text (backlog ab53f23d). The script's
 /// own test (`tests/theme/test_label_sealed_since.py`) seeds rows with the
 /// script's constants, so without this pin the two halves could each pass
 /// while naming different records.
 #[test]
 fn the_relabel_script_reads_the_record_the_seal_writes() {
     use epigraph_db::repos::privatization::{
-        SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
+        PRIVATIZATION_LOCK_KEY, SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
     };
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -2631,6 +2705,7 @@ fn the_relabel_script_reads_the_record_the_seal_writes() {
     for (name, want) in [
         ("SEAL_THEMES_TOUCHED_EVENT", SEAL_THEMES_TOUCHED_EVENT),
         ("SEAL_TOUCHED_THEME_IDS_KEY", SEAL_TOUCHED_THEME_IDS_KEY),
+        ("PRIVATIZATION_LOCK_KEY", PRIVATIZATION_LOCK_KEY),
     ] {
         let prefix = format!("{name} = \"");
         let line = text
