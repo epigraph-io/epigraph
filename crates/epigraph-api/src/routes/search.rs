@@ -1214,7 +1214,7 @@ pub async fn semantic_search(
 
     // Validate min_similarity. An explicit value must lie in [0, 1]. Absent,
     // it is 0.0, except under `theme_core`, where it is -1.0 (cosine's lower
-    // bound, the floor `voids.rs` passes) so a full walk enumerates every
+    // bound) so a full walk enumerates every
     // embedded member the viewer can read.
     if let Some(m) = request.min_similarity {
         if !(0.0..=1.0).contains(&m) {
@@ -1324,8 +1324,7 @@ pub async fn semantic_search(
         //   all runs before `generate_query_embedding` in the flat tail, so the
         //   handle is held idle across that network call. That is an
         //   unconditional cost accepted for the fall-through property above, not
-        //   one forced by this path; `voids.rs::embedding_density` shows the
-        //   acquire-after-embed alternative, which is not available here without
+        //   one forced by this path; acquiring after the embed is not available here without
         //   splitting the acquire the fall-through requires be single.
         //
         // The pool it is held against is the API request pool, whose size is
@@ -1336,8 +1335,7 @@ pub async fn semantic_search(
         // pool lives in `bin/drain_jobs.rs`, not in this process.) Bounded regardless: at most seven reads on one handle (plus, under
         // `SessionGucMode::Transaction`, the two-statement savepoint bracket
         // around the coverage probe), no
-        // per-node loop, no unbounded N. `detect_voids` in `routes/voids.rs` is
-        // the shape in this shard that is NOT bounded; its own doc says so.
+        // per-node loop, no unbounded N.
         // This shard does NOT discharge
         // `F-PR26-lineage-holds-one-connection-for-n-round-trips`.
         //

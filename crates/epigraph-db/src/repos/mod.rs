@@ -74,7 +74,6 @@ pub mod external_identity;
 pub mod factor;
 pub mod foreign_attach;
 pub mod frame;
-pub mod gap;
 pub mod graph_view;
 pub mod group;
 pub mod group_key_epoch;
@@ -110,7 +109,6 @@ pub mod seed_posture;
 pub mod semantic_link;
 pub mod sheaf;
 pub mod sources;
-pub mod structural;
 pub mod submit_idempotency;
 pub mod supersede_delta;
 pub mod system_agent;
@@ -278,7 +276,6 @@ pub use external_identity::{
 };
 pub use factor::FactorRepository;
 pub use frame::FrameRepository;
-pub use gap::{GapAnalysisResult, GapRecord, GapRepository};
 pub use graph_view::{
     AtomicNodeRow, CompoundGroupRow, CompoundNeighborRow, CompoundNodeRow, GqlColumn, GqlCondition,
     GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphNodeRow, GraphViewRepository,
@@ -325,7 +322,6 @@ pub use sources::{
     SourcePage, SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX,
     SOURCE_AUTHORS_MAX,
 };
-pub use structural::{BeliefIntervalRow, StructuralRepository};
 pub use submit_idempotency::SubmitIdempotencyRepository;
 pub use trace::{ReasoningTraceRepository, TraceProvenanceStep};
 pub use triple::{IndexCounts, MentionRow, TripleRepository, TripleRow};

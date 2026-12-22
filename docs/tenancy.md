@@ -2107,6 +2107,9 @@ only surviving record of what the dropped rows declared —
 and `encryption_key_id` are gone. `docs/runbooks/084-undo.sql` recreates the
 empty shape and says so plainly; it does not bring the rows back.
 
+The structural-features endpoint the next three paragraphs describe has since
+been deleted (backlog a9ef44ac); they stand as the record of what 084 changed.
+
 **What the endpoint census lost.** `GET /api/v1/structural-features/:owner_id`
 broke its node counts down by `ownership.node_type` across six tables. After 084
 only two tables name an owning agent — `claims.agent_id` and

@@ -86,8 +86,6 @@ pub mod experiment_loop;
 pub mod experiments;
 pub mod extensions;
 #[cfg(feature = "db")]
-pub mod gaps;
-#[cfg(feature = "db")]
 pub mod graph;
 /// The Atlas layout and its bundle drill-down (migration 197).
 #[cfg(feature = "db")]
@@ -156,7 +154,6 @@ pub mod sketch_search;
 pub mod sources;
 #[cfg(feature = "db")]
 pub mod stats;
-pub mod structural;
 pub mod submit;
 #[cfg(feature = "db")]
 /// Person-facing keyless team groups and consented invitations (migration 263).
@@ -167,8 +164,6 @@ pub(crate) mod text;
 #[cfg(feature = "db")]
 pub mod timeline;
 pub mod versioning;
-#[cfg(feature = "db")]
-pub mod voids;
 pub mod webhooks;
 #[cfg(feature = "db")]
 pub mod workflows;
@@ -780,9 +775,6 @@ pub fn create_router_with_extensions(
             "/api/v1/experiments/:eid/results/:rid/analyze",
             post(experiment_loop::analyze_result),
         )
-        .route("/api/v1/voids/detect", post(voids::detect_voids))
-        .route("/api/v1/gaps/surface", post(gaps::surface_gaps))
-        .route("/api/v1/gaps/analysis", post(gaps::gap_analysis))
         .route("/api/v1/bp/propagate", post(computation::propagate_beliefs))
         .route(
             "/api/v1/sheaf/reconcile",
@@ -1305,10 +1297,6 @@ pub fn create_router_with_extensions(
             get(belief::frame_refinements),
         )
         .route("/api/v1/frames/:id/ancestry", get(belief::frame_ancestry))
-        .route(
-            "/api/v1/structural-features/:owner_id",
-            get(structural::get_structural_features),
-        )
         .route("/api/v1/workflows", get(workflows::list_workflows))
         .route("/api/v1/workflows/search", get(workflows::search_workflows))
         .route(
@@ -1333,7 +1321,6 @@ pub fn create_router_with_extensions(
             "/api/v1/methods/gap-analysis",
             get(experiments::method_gap_analysis),
         )
-        .route("/api/v1/voids/density", get(voids::embedding_density))
         .route(
             "/api/v1/embeddings/neighborhood-density",
             post(embeddings::neighborhood_density),
@@ -1959,10 +1946,6 @@ pub fn create_router_with_extensions(
             get(belief::frame_refinements),
         )
         .route("/api/v1/frames/:id/ancestry", get(belief::frame_ancestry))
-        .route(
-            "/api/v1/structural-features/:owner_id",
-            get(structural::get_structural_features),
-        )
         // D4 admin privatization. Registered in BOTH `create_router` variants so
         // the two chains do not diverge on an admin surface; the handlers here
         // are the `#[cfg(not(feature = "db"))]` arms and answer 503.

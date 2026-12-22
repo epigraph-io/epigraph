@@ -956,7 +956,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 14 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
 /// 72 -> 68 (same backlog): the span routes were deleted; `routes/spans.rs`
 /// 4 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
-const HIGH_WATER: usize = 68;
+/// 68 -> 67 (same backlog): the gap routes were deleted; `routes/gaps.rs`
+/// 1 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
+const HIGH_WATER: usize = 67;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1037,7 +1039,7 @@ const HIGH_WATER: usize = 68;
 /// 29 -> 28 when `routes/political.rs` was deleted (backlog bd13e0e0).
 /// 28 -> 26 when `routes/edges.rs` and `routes/versioning.rs` reached zero
 /// (backlog 95c3f4fc).
-const HIGH_WATER_FILES: usize = 24;
+const HIGH_WATER_FILES: usize = 23;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1240,19 +1242,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // the HTTP public-only reads of 2026-11-05): `add_method` writes on
     // `AppState::write_as` and `find_methods` reads on `AppState::read_as`,
     // both now holding a `Viewer`.
-    // 5 -> 4 (backlog e21530f3): `gap_analysis`'s claim search now runs on
-    // the caller's stamped read. It was held at 5 (HTTP public-only reads,
-    // 2026-11-05) because the result fed claim TEXT into `gap_analyses`, a
-    // table with no tenancy that `surface_gaps` serves to any caller; the
-    // stored `GapRecord` now carries the claim id and fixed templates only,
-    // so stamping the read copies no group-private content there. Its
-    // `store_gap_analysis` stays on the pool: an append-only, untenanted row
-    // holding ids and scores.
-    // 4 -> 1 (backlog 07ef644c): `surface_gaps` loads the analysis by id,
-    // resolves each stored claim id through the caller's viewer, and files the
-    // challenges and their events, all on ONE `AppState::write_as`
-    // transaction. The 1 left is `gap_analysis`'s `store_gap_analysis`.
-    ("routes/gaps.rs", 1),
+    // `routes/gaps.rs` was 1 and is GONE: the gap routes were deleted
+    // (backlog a9ef44ac).
     // 4 before conversion shard 7, which moved `expand` onto
     // `AppState::read_as`. ONE register site spending its alias on FOUR
     // statements: two inline run/cluster-metadata probes, the viewer-spliced

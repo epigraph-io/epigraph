@@ -5038,16 +5038,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `get_intra_evidence_locality_factor`.",
     ),
     (
-        "gap.rs",
-        "get_gap_analysis",
-        "READ of one `gap_analyses` row by primary key. The table has no tenancy columns and no \
-         row security, and what it stores is claim ids, gap types and scores, not claim text \
-         (backlog e21530f3). The viewer is spent by the caller instead: \
-         `routes/gaps.rs::surface_gaps` resolves each stored claim id with \
-         `ChallengeRepository::admission_of` on the same stamped transaction before it names \
-         that claim. Generic so it rides that transaction.",
-    ),
-    (
         "mass_function.rs",
         "backfill_evidence_type_where_untyped",
         "WRITE: `UPDATE mass_functions SET evidence_type` for the legacy evidence-type backfill \
@@ -5755,7 +5745,7 @@ fn no_spliced_statement_binds_the_unconditional_group_array() {
 /// [`epigraph_db::visibility::VISIBILITY_MARKER_PREFIX`] and, since PR-13,
 /// [`epigraph_db::visibility::EDGE_VISIBILITY_MARKER_PREFIX`]. The second exists
 /// because the marker's alias is a text substitution and not a dispatch key —
-/// `e` names `edges` in `repos/structural.rs` and `evidence` in
+/// `e` names `edges` in `repos/atlas_leaf.rs` and `evidence` in
 /// `repos/evidence.rs`, so the `edges` co-ownership fragment cannot be selected
 /// by alias. See `visibility.rs`'s module docs.
 ///

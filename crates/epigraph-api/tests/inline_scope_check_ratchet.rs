@@ -99,7 +99,6 @@ const INLINE_CHECK_SCOPES: &[(&str, usize)] = &[
     ("reasoning.rs", 1),
     ("recall_events.rs", 1),
     ("revoke_signature.rs", 1),
-    ("structural.rs", 2),
     ("team_groups.rs", 1),
     ("versioning.rs", 3),
     ("webhooks.rs", 1),
