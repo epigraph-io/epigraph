@@ -131,7 +131,7 @@ macro_rules! claim_row_columns {
 /// both together: a write path that skipped less than this predicate would pay
 /// to embed claims the enumerator never would, and one that skipped more would
 /// leave a gap the enumerator then fills.
-const EMBEDDABLE_POPULATION: &str = "COALESCE(is_current, true) = true \
+pub(crate) const EMBEDDABLE_POPULATION: &str = "COALESCE(is_current, true) = true \
      AND NOT ('telemetry' = ANY(labels)) \
      AND (properties->>'event') IS NULL \
      AND NOT EXISTS ( \

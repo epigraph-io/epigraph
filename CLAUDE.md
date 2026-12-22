@@ -648,6 +648,14 @@ SELECT COUNT(*) FROM evidence e
    AND EXISTS (SELECT 1 FROM evidence_encryption ee WHERE ee.evidence_id = e.id);
 ```
 
+**Per space.** The statements above read the two columns. Vectors of any other
+registered embedding space are rows of `claim_embeddings`
+(`docs/architecture/embedding-spaces.md`), which they cannot see. `embedding_audit`
+(`epigraph-cli`, on the maintenance login; `--json`) reports `live_missing`,
+`stale_present`, `sealed_with_embedding` and the evidence count for each space
+on its own, and exits 3 when any sealed row carries a vector. Its
+`live_missing` for `openai-3-small-1536` is the number above.
+
 `live_missing` and `stale_present` should trend toward zero. `live_missing`
 growing means a write path is bypassing the embedder; `stale_present` growing
 means a cleanup path is missing the null. Track via `system_stats` if exposed;

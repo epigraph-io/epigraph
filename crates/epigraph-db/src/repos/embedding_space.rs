@@ -1,5 +1,6 @@
-//! Embedding spaces: the registry and the vectors stored per space (backlog
-//! e54da21d; design note `docs/architecture/embedding-spaces.md`).
+//! Embedding spaces: the registry, the vectors stored per space, and the
+//! embedding audits per space (backlog e54da21d; design note
+//! `docs/architecture/embedding-spaces.md`).
 //!
 //! Vectors of two spaces are never comparable, so a reader names the space it
 //! searches. The two spaces today's columns hold are registered beside the
@@ -18,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
+use super::claim::{EMBEDDABLE_POPULATION, NOT_EMBED_OPTED_OUT_PLAN_CLAIM};
 use crate::errors::DbError;
 
 /// The space `claims.embedding` holds.
@@ -133,6 +135,37 @@ impl<'a> VectorSource<'a> {
     }
 }
 
+/// The embedding audits of one space, over the whole corpus.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EmbeddingSpaceAudit {
+    pub space: String,
+    pub dimension: i32,
+    /// Where the space's vectors live: `claims.embedding`,
+    /// `claims.embedding_3072` or `claim_embeddings`.
+    pub store: String,
+    /// Current, embeddable claims with no vector in the space. `None` for a
+    /// retired space, which accepts no vector and so is owed none.
+    pub live_missing: Option<i64>,
+    /// Non-current claims that still carry a vector in the space.
+    pub stale_present: i64,
+    /// Sealed claims that still carry a vector in the space. Must be zero.
+    pub sealed_with_embedding: i64,
+    /// Evidence rows whose own content is sealed and that still carry a vector
+    /// in the space. Must be zero. `None` for a space stored in
+    /// `claim_embeddings`, which holds claims only.
+    pub sealed_evidence_with_embedding: Option<i64>,
+}
+
+/// An unseal's restoration is in flight for the claim: CLAUDE.md, "Auditing
+/// the gap". The job writes `claims.embedding`, so only that space's audit
+/// excuses it.
+const NO_RESTORATION_IN_FLIGHT: &str = "NOT EXISTS ( \
+     SELECT 1 FROM jobs j \
+      WHERE j.job_type = 'embedding_generation' \
+        AND j.state IN ('pending','running') \
+        AND j.created_at > now() - interval '24 hours' \
+        AND j.payload #>> '{EmbeddingGeneration,claim_id}' = claims.id::text)";
+
 /// Reads of `embedding_spaces` and per-space facts about claims.
 pub struct EmbeddingSpaceRepository;
 
@@ -209,6 +242,100 @@ impl EmbeddingSpaceRepository {
             q = q.bind(g);
         }
         Ok(q.fetch_all(executor).await?.into_iter().collect())
+    }
+
+    /// [`EmbeddingSpaceAudit`] for every registered space, by name.
+    ///
+    /// The default space's three numbers are CLAUDE.md's "Auditing the gap"
+    /// restricted to `claims.embedding`; `embed_backfill`'s population is the
+    /// same. A column space also counts rows its space id has in
+    /// `claim_embeddings` as stale or sealed, so a copy of the column cannot
+    /// hide there; it does not count them as filling the gap, because readers
+    /// of that space read the column.
+    ///
+    /// `live_missing` for a space other than the default counts EVERY
+    /// embeddable claim: which groups are configured for which space is not
+    /// recorded anywhere yet.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] if a query fails.
+    pub async fn audit(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+    ) -> Result<Vec<EmbeddingSpaceAudit>, DbError> {
+        debug_assert!(
+            viewer.is_bypass(),
+            "the embedding audits are corpus-wide; a Scoped viewer would report other \
+             tenants' gaps and sealed vectors as zero"
+        );
+        let mut audits = Vec::new();
+        for space in Self::list(&mut *conn).await? {
+            let row = format!(
+                "EXISTS (SELECT 1 FROM claim_embeddings sv \
+                          WHERE sv.claim_id = claims.id AND sv.space_id = '{}'::uuid)",
+                space.id
+            );
+            let (store, missing, present) = match space.column() {
+                Some(column) => (
+                    format!("claims.{column}"),
+                    format!("{column} IS NULL"),
+                    format!("({column} IS NOT NULL OR {row})"),
+                ),
+                None => (
+                    "claim_embeddings".to_string(),
+                    format!("NOT {row}"),
+                    row.clone(),
+                ),
+            };
+            let in_flight = if space.name == DEFAULT_EMBEDDING_SPACE {
+                NO_RESTORATION_IN_FLIGHT
+            } else {
+                "true"
+            };
+            let (live_missing, stale_present, sealed_with_embedding): (i64, i64, i64) =
+                sqlx::query_as(&format!(
+                    r#"
+                    -- VISIBILITY-EXEMPT: a corpus-wide audit on a maintenance
+                    -- connection (debug_assert above). It returns counts only.
+                    SELECT COUNT(*) FILTER (WHERE is_current AND {missing}
+                               AND {EMBEDDABLE_POPULATION}
+                               AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM}
+                               AND {in_flight}),
+                           COUNT(*) FILTER (WHERE NOT is_current AND {present}),
+                           COUNT(*) FILTER (WHERE {present}
+                               AND EXISTS (SELECT 1 FROM claim_encryption ce
+                                            WHERE ce.claim_id = claims.id))
+                      FROM claims
+                    "#
+                ))
+                .fetch_one(&mut *conn)
+                .await?;
+            // Keyed on the row's own ciphertext, not its claim's: a sealed claim
+            // can keep another group's plaintext evidence.
+            let sealed_evidence_with_embedding = match space.column() {
+                None => None,
+                Some(column) => Some(
+                    sqlx::query_scalar(&format!(
+                        "SELECT COUNT(*) FROM evidence e \
+                          WHERE e.{column} IS NOT NULL \
+                            AND EXISTS (SELECT 1 FROM evidence_encryption ee \
+                                         WHERE ee.evidence_id = e.id)"
+                    ))
+                    .fetch_one(&mut *conn)
+                    .await?,
+                ),
+            };
+            audits.push(EmbeddingSpaceAudit {
+                space: space.name,
+                dimension: space.dimension,
+                store,
+                live_missing: (!space.retired).then_some(live_missing),
+                stale_present,
+                sealed_with_embedding,
+                sealed_evidence_with_embedding,
+            });
+        }
+        Ok(audits)
     }
 }
 

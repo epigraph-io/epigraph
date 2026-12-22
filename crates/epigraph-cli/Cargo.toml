@@ -253,6 +253,11 @@ path = "src/bin/embed_backfill.rs"
 required-features = ["db"]
 
 [[bin]]
+name = "embedding_audit"
+path = "src/bin/embedding_audit.rs"
+required-features = ["db"]
+
+[[bin]]
 name = "cross_source_sweep"
 path = "src/bin/cross_source_sweep.rs"
 required-features = ["genai"]
@@ -398,6 +403,13 @@ required-features = ["db"]
 [[test]]
 name = "embed_backfill_opt_out"
 path = "tests/embed_backfill_opt_out.rs"
+required-features = ["db"]
+
+# Drives the `db`-gated `embedding_audit` bin and the repo audit under it
+# (backlog e54da21d).
+[[test]]
+name = "embedding_audit_per_space"
+path = "tests/embedding_audit_per_space.rs"
 required-features = ["db"]
 
 # Atlas W6: positions filled into a synthetic map and stored through W2's

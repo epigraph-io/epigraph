@@ -4,7 +4,8 @@
 
 - the registry and `claim_embeddings`, with their guards (migration 420, whose text is the
   authority on the schema);
-- the readers' `space` parameter (backlog e54da21d; "What the readers accept today" below).
+- the readers' `space` parameter and the audits per space (backlog e54da21d; "What the readers
+  accept today" and "Audits per space" below).
 
 Not in place: a local provider, writers of `claim_embeddings`, and the tables that would hold theme
 centroids, workflow goal vectors and evidence vectors per space. "Today" describes the columns,
@@ -211,6 +212,12 @@ have no semantic neighbourhoods, and recall over them is noise.
   for it;
 - `stale_present(space)`: rows of `space` whose claim is not current;
 - `sealed_with_embedding(space)`: rows of `space` whose claim is sealed. Must be zero, as today.
+
+`embedding_audit` (`epigraph-cli`) reports them (`EmbeddingSpaceRepository::audit`). Which groups are
+configured for which space is not recorded anywhere yet, so its `live_missing` for a space other
+than the default counts EVERY embeddable claim, and is null for a retired space. For the two column
+spaces, stale and sealed rows are counted in the column and in `claim_embeddings`; missing is
+counted in the column, which is what their readers read.
 
 ## Migration path from today's columns
 

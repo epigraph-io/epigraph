@@ -129,6 +129,9 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // there is nothing to filter on. Corpus cardinality, same category as
     // `triple.rs::index_counts`; one scalar leaves the function.
     ("corpus_stats.rs", "agent_count"),
+    // Backlog e54da21d: the embedding audits per space, corpus-wide on a
+    // maintenance connection. Counts per space leave the function.
+    ("embedding_space.rs", "audit"),
     ("evidence.rs", "delete"),
     // Backlog 16f30831 (K9 import), WRITE paths on the caller's stamped
     // transaction. `import_claim_conn`'s reads (the identity's current holder
@@ -6468,6 +6471,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // disclosure on the caller's stamped connection (a definer that applies
     // its own audience).
     ("ego.rs", "hydrate", &["AgentDisclosureRepository::names"]),
+    // untenanted: `Self::list` reads the space registry. exempt: the audit's counts, in
+    // EXPECTED_EXEMPTIONS.
+    (
+        "embedding_space.rs",
+        "audit",
+        &[
+            "Self::list",
+            "sqlx::query_as(dynamic).fetch_one",
+            "sqlx::query_scalar(SELECT).fetch_one",
+        ],
+    ),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     ("evidence.rs", "delete", &["sqlx::query!(WITH).fetch_one"]),
     // write: the evidence insert, its tenancy dedup probe and its link edge, all for a parent

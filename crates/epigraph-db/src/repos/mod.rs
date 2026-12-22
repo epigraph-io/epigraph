@@ -265,8 +265,8 @@ pub use elevation_ceremony::{
     EndReason, LiveElevation, Redemption, StandingCeremony, TicketMode, TicketPasskey,
 };
 pub use embedding_space::{
-    EmbeddingSpaceRepository, EmbeddingSpaceRow, StoredSpace, DEFAULT_EMBEDDING_SPACE,
-    OFFLINE_EMBEDDING_SPACE,
+    EmbeddingSpaceAudit, EmbeddingSpaceRepository, EmbeddingSpaceRow, StoredSpace,
+    DEFAULT_EMBEDDING_SPACE, OFFLINE_EMBEDDING_SPACE,
 };
 pub use entity::{EntityRepository, EntityRow};
 pub use entity_type::{EntityTypeEntry, EntityTypeRepository, TenancyPrecondition};
