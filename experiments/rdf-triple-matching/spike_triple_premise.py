@@ -12,13 +12,16 @@ No DB clone, no API: entities/triples aren't in the no-raw-SQL protected list an
 the premise is about extraction+canonicalization producing overlap, which is
 computable in-memory. Reads are prod read-only.
 
-Usage:
+Usage (TRIPLE_EXTRACTOR_LIB is the directory holding triple_extractor.py and
+llm_extractor.py, which are not in this repository):
   python3 spike_triple_premise.py --limit-per-source 5   # smoke (10 claims)
   python3 spike_triple_premise.py                        # full twin (111 claims)
 """
 from __future__ import annotations
-import sys, json, math, argparse, itertools, re
-sys.path.insert(0, "/home/jeremy/EpigraphV2/scripts/lib")
+import sys, json, math, argparse, itertools, os, re
+# The directory holding triple_extractor.py and llm_extractor.py, which are not in
+# this repository.
+sys.path.insert(0, os.environ["TRIPLE_EXTRACTOR_LIB"])
 import psycopg2, psycopg2.extras
 from triple_extractor import ClaimText, validate_result
 from llm_extractor import LLMExtractor
@@ -94,7 +97,7 @@ def canon_norm(name, type_top):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit-per-source", type=int, default=0)
-    ap.add_argument("--out", default="/home/jeremy/epigraph-wt-triples-exp/experiments/rdf-triple-matching/spike_results.json")
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "spike_results.json"))
     args = ap.parse_args()
 
     conn = psycopg2.connect(DB)
