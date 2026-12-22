@@ -25,6 +25,10 @@
 //! * [`every_exemption_says_why`]: a [`Gate::Exempt`] carries a reason.
 //! * [`no_source_builds_a_scope_extractor_unchecked`]: outside test modules, a
 //!   `RequireScope*` extractor is only extracted, or built with its `check`.
+//! * [`no_handler_makes_a_scope_extractor_optional`]: no `RequireScope*`
+//!   extractor sits inside an `Option<..>` or `Result<..>`, on any route. axum
+//!   turns the extractor's refusal into a `None` or an `Err` there and runs the
+//!   handler.
 //! * [`the_scope_evidence_scanner_is_not_vacuous`]: calibration. A handler
 //!   with no gate yields no evidence; each accepted spelling yields its scope.
 //!
@@ -454,16 +458,14 @@ fn db_fn<'a>(src: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
 
 /// The scopes a handler's own source shows it checking: a `RequireScope*`
 /// extractor in its signature, or a scope literal inside the argument list of
-/// a `check_scopes(` / `has_scope(` call in its body.
+/// a `check_scopes(` / `has_scope(` call in its body. An extractor that cannot
+/// refuse ([`is_optional`]) shows nothing.
 fn scope_evidence(signature: &str, body: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for (extractor, scope) in EXTRACTORS {
-        let hit = signature.match_indices(extractor).any(|(i, _)| {
-            !signature[i + extractor.len()..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_')
-        });
+        let hit = extractor_mentions(signature)
+            .into_iter()
+            .any(|(at, end)| &signature[at..end] == *extractor && !is_optional(signature, at));
         if hit {
             found.insert((*scope).to_string());
         }
@@ -865,6 +867,27 @@ fn is_checked_use(src: &str, at: usize, end: usize) -> bool {
     false
 }
 
+/// Whether the type named at `at` is inside an `Option<..>` or `Result<..>`,
+/// at any depth and under any path.
+fn is_optional(src: &str, at: usize) -> bool {
+    open_brackets(src, at).into_iter().any(|open| {
+        // `Option<..>`, and the turbofish spelling `Option::<..>`.
+        let head = src[..open].trim_end();
+        let head = head.strip_suffix("::").unwrap_or(head).trim_end();
+        let name = &head[head.trim_end_matches(is_ident).len()..];
+        src.as_bytes()[open] == b'<' && matches!(name, "Option" | "Result")
+    })
+}
+
+/// The lines of `src` that put an extractor inside an `Option` or `Result`.
+fn optional_extractors(src: &str) -> Vec<String> {
+    extractor_mentions(src)
+        .into_iter()
+        .filter(|(at, _)| is_optional(src, *at))
+        .map(|(at, _)| line_of(src, at))
+        .collect()
+}
+
 /// The lines of `src` that use an extractor any other way.
 fn unchecked_uses(src: &str) -> Vec<String> {
     extractor_mentions(src)
@@ -946,5 +969,58 @@ fn the_unchecked_use_scanner_is_not_vacuous() {
     assert_eq!(
         unchecked_uses(&without_test_modules(file)),
         vec!["fn g() { h(RequireScopeWrite(a)) }".to_string()]
+    );
+}
+
+#[test]
+fn no_handler_makes_a_scope_extractor_optional() {
+    let failures: Vec<String> = all_sources()
+        .iter()
+        .flat_map(|(path, src)| {
+            optional_extractors(src)
+                .into_iter()
+                .map(move |l| format!("{path}: {l}"))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "axum runs the handler when an extractor inside Option<..> or Result<..> refuses, so \
+         these check no scope. Take the extractor bare:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn the_optional_extractor_scanner_is_not_vacuous() {
+    for ty in [
+        "Option<RequireScopeWrite>",
+        "Option<crate::middleware::bearer::RequireScopeWrite>",
+        "Option < RequireScopeWrite >",
+        "std::option::Option<\n        RequireScopeWrite,\n    >",
+        "Result<RequireScopeWrite, ApiError>",
+        "Result<(State<AppState>, RequireScopeWrite), ApiError>",
+        "Option<Extension<RequireScopeWrite>>",
+        "Option::<RequireScopeWrite>",
+    ] {
+        let src = format!(
+            "pub async fn f(\n    State(s): State<AppState>,\n    scope: {ty},\n) -> R {{\n    \
+             Ok(())\n}}\n"
+        );
+        assert_eq!(optional_extractors(&src).len(), 1, "not refused: {ty}");
+        let (sig, body) = db_fn(&src, "f").unwrap();
+        assert!(
+            scope_evidence(sig, body).is_empty(),
+            "counted as a check: {ty}"
+        );
+    }
+    // An `Option` that has closed before the extractor does not enclose it.
+    let bare = "pub async fn f(\n    q: Option<Query<Q>>,\n    \
+                RequireScopeWrite(auth): RequireScopeWrite,\n    b: Option<Json<B>>,\n\
+                ) -> Result<(), ApiError> {\n    Ok(())\n}\n";
+    assert_eq!(optional_extractors(bare), Vec::<String>::new());
+    let (sig, body) = db_fn(bare, "f").unwrap();
+    assert_eq!(
+        scope_evidence(sig, body),
+        BTreeSet::from(["claims:write".to_string()])
     );
 }
