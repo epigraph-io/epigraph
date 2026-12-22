@@ -7433,11 +7433,12 @@ the commit that closes it. No block is open.
   inherited successor of another human's writer OPL02; the author and a custodial revision
   land; the application role cannot touch the record or forge its audit row; the recorder's
   refusals on the application role AND the superuser harness; the deferral that names only its
-  own transaction's recorded caller; the md5 preconditions and the undo). The binary records
+  own transaction's recorded caller; the md5 preconditions, the undo and its refusal over a
+  later body of either function). The binary records
   every borrow in `begin_claim_act`, and the further sources of a batch in `mark_duplicates_onto`
   (`crates/epigraph-mcp/src/tools/supersede.rs`). Undo: `docs/runbooks/439-undo.sql` (roll
   the binary back FIRST; restores 389's and 398's bodies, drops the recorder, the table and the policy, and
-  narrows the CHECK only while no 'mcp-server' row exists; run it before `398-undo.sql` and `389-undo.sql`). **Deploy order:** (1) the ownership
+  narrows the CHECK only while no 'mcp-server' row exists; refuses 55000 over a later body of either function; run it before `398-undo.sql` and `389-undo.sql`). **Deploy order:** (1) the ownership
   P3 binary is live; (2) measure the inherited-shape successors a non-author wrote in the last
   30 days (must be 0); (3) migrate; (4) an OPERATOR registers the HTTP MCP server's own agent
   on the maintenance DSN: `epigraph-operator register-system-agent --role mcp-server --agent

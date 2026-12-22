@@ -38,9 +38,12 @@
 -- ORDER: newest first. Run this BEFORE `398-undo.sql`, which restores 267's
 -- body of the deferral definer, and BEFORE `389-undo.sql`, which restores
 -- 185's body of the trigger function. Run it AFTER `440-undo.sql`: migration
--- 440's reader and trigger body read the table this script drops, so the
--- precondition below refuses (55000, nothing changed) unless the trigger body
--- is 439's (md5 fd2cf2d66fc80c82bad7c9e881c67c65) or already 389's (a re-run).
+-- 440's reader and trigger body read the table this script drops. The
+-- precondition below refuses (55000, nothing changed) unless BOTH functions
+-- carry the body 439 wrote, or already the one this script restores (a
+-- re-run): the trigger 439's (md5 fd2cf2d66fc80c82bad7c9e881c67c65) or 389's
+-- (9c575e0cd939487c9d866b234c962868), the deferral definer 439's
+-- (b54528fc125f2f9a706485397a404ccb) or 398's (7199c3168a4bcd884ac9edaeecb3fc82).
 --
 -- WHAT IT LEAVES: 439's `_sqlx_migrations` row, and every successor written
 -- while 439 was in force. Re-introducing the rule is a NEW migration, never a
@@ -49,9 +52,11 @@
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 
--- Precondition: the trigger body is 439's, or already 389's (a re-run). Any
--- other body means a LATER migration re-stated it, and restoring 389's would
--- silently drop that migration's delta: undo it first.
+-- Precondition, checked for both functions before either is touched: the
+-- trigger body is 439's or already 389's, and the deferral definer's is 439's
+-- or already 398's (a re-run). Any other body means a LATER migration
+-- re-stated it, and restoring the older one would silently drop that
+-- migration's delta: undo it first.
 DO $$
 DECLARE
     v_found text;
@@ -62,6 +67,16 @@ BEGIN
                                           '9c575e0cd939487c9d866b234c962868') THEN -- 389's
         RAISE EXCEPTION '439-undo: public.epigraph_claims_require_operator_binding() has md5 %, '
                         'neither 439''s body nor 389''s. A later migration re-stated it; undo '
+                        'that one first (nothing was changed)', COALESCE(v_found, '(absent)')
+            USING ERRCODE = '55000';
+    END IF;
+    SELECT md5(p.prosrc) INTO v_found FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('public.epigraph_record_cascade_deferral('
+                                   'text, uuid, uuid, uuid, uuid[], jsonb, text)');
+    IF v_found IS NULL OR v_found NOT IN ('b54528fc125f2f9a706485397a404ccb',   -- 439's
+                                          '7199c3168a4bcd884ac9edaeecb3fc82') THEN -- 398's
+        RAISE EXCEPTION '439-undo: public.epigraph_record_cascade_deferral(...) has md5 %, '
+                        'neither 439''s body nor 398''s. A later migration re-stated it; undo '
                         'that one first (nothing was changed)', COALESCE(v_found, '(absent)')
             USING ERRCODE = '55000';
     END IF;

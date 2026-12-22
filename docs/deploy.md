@@ -5572,7 +5572,7 @@ change is a new migration.
 | `079-undo.sql` | FORCE on every protected relation (the kill switch) | — | Run the copy from the tree you are rolling back to, and finish with its VERIFY query. A stale copy leaves a partially FORCEd set, and the API then refuses to boot. |
 | `084-undo.sql` | 084 (recreates the EMPTY shape of `ownership` only) | — | 084 is a one-way door. |
 | `440-undo.sql` | 440 (restores 439's claims trigger body, 398's retirement record guard and 432's act-edge guard; drops the reader of the borrow record) | `439-undo.sql`, `432-undo.sql`, `398-undo.sql`, `389-undo.sql` | Roll back the binary that calls the reader first. Refuses while a later body of any of the three is in place. |
-| `439-undo.sql` | 439 (restores 389's trigger body and 398's deferral definer; drops the borrow recorder, `admin_borrow_acts` and its audit policy) | `398-undo.sql`, `389-undo.sql` | Refuses while 440 is in place. Roll back the binary that records the `claims:admin` borrow first. Narrows `system_agents_role_known` back only while no 'mcp-server' row is registered. |
+| `439-undo.sql` | 439 (restores 389's trigger body and 398's deferral definer; drops the borrow recorder, `admin_borrow_acts` and its audit policy) | `398-undo.sql`, `389-undo.sql` | Refuses while 440 is in place, or while a later body of either function is. Roll back the binary that records the `claims:admin` borrow first. Narrows `system_agents_role_known` back only while no 'mcp-server' row is registered. |
 | `389-undo.sql` | 389 (restores 185's body) | `185-undo.sql` | |
 | `185-undo.sql` | 185 (restores 153's body) | `153-undo.sql` | |
 | `153-undo.sql` | 153 (restores 123's body) | `123-undo.sql` | |

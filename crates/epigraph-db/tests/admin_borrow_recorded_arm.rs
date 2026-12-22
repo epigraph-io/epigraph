@@ -1572,6 +1572,89 @@ async fn the_439_rollback_restores_389(pool: PgPool) {
     );
 }
 
+/// `docs/runbooks/439-undo.sql` re-states BOTH functions 439 re-bodied, so a
+/// later body of either is refused (55000, the function named) with nothing
+/// changed: neither body, nor the recorder, the table, the policy or the role
+/// CHECK. POSITIVE CONTROL: with 439's bodies back it applies.
+///
+/// Red with the undo's check of the deferral definer removed (it then drops
+/// the later body and everything 439 added).
+#[sqlx::test(migrations = false)]
+async fn the_439_rollback_refuses_over_a_later_body_of_either_function(pool: PgPool) {
+    migrate(&pool, &up_to_below(440))
+        .await
+        .expect("migrate to 439");
+    let trigger = what_439_changes(&pool).await;
+    let deferral = the_deferral_definer(&pool).await;
+    let undo = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/439-undo.sql"),
+    )
+    .expect("439-undo.sql");
+
+    for (name, original) in [
+        ("epigraph_claims_require_operator_binding", &trigger.0),
+        ("epigraph_record_cascade_deferral", &deferral.0),
+    ] {
+        let later = original.replacen(
+            "\nBEGIN\n",
+            "\nBEGIN\n    -- a later migration's delta\n",
+            1,
+        );
+        assert_ne!(&later, original, "CALIBRATION: {name} was altered");
+        sqlx::raw_sql(&later).execute(&pool).await.expect("re-body");
+        let at_later = (
+            what_439_changes(&pool).await,
+            the_deferral_definer(&pool).await,
+        );
+
+        // One connection: a refusal leaves the script's own BEGIN open.
+        let mut conn = pool.acquire().await.expect("acquire");
+        let refused = sqlx::raw_sql(&undo).execute(&mut *conn).await;
+        sqlx::query("ROLLBACK")
+            .execute(&mut *conn)
+            .await
+            .expect("ROLLBACK");
+        drop(conn);
+        let err = refused.expect_err("439-undo over a later body");
+        assert_eq!(
+            err.as_database_error()
+                .and_then(|e| e.code())
+                .as_deref()
+                .map(str::to_owned),
+            Some("55000".to_owned()),
+            "{name}: {err}"
+        );
+        let err = err.to_string();
+        assert!(
+            err.contains("439-undo: ") && err.contains(name),
+            "the refusal names {name}: {err}"
+        );
+        assert_eq!(
+            (
+                what_439_changes(&pool).await,
+                the_deferral_definer(&pool).await
+            ),
+            at_later,
+            "{name}: neither function nor the CHECK was changed"
+        );
+        assert_eq!(
+            added_by_439(&pool).await,
+            (true, true, true),
+            "{name}: what 439 added is kept"
+        );
+        sqlx::raw_sql(original)
+            .execute(&pool)
+            .await
+            .expect("restore 439's body");
+    }
+
+    sqlx::raw_sql(&undo)
+        .execute(&pool)
+        .await
+        .expect("POSITIVE CONTROL: over 439's bodies the undo applies");
+    assert_eq!(added_by_439(&pool).await, (false, false, false));
+}
+
 /// 439 re-states 389's body whole, so it refuses to apply over any other body
 /// and changes nothing. POSITIVE CONTROL: restored to 389's exact body, 439
 /// applies (which also proves the md5 and the CHECK text it pins are 389's
