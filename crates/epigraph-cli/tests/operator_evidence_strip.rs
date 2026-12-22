@@ -8,6 +8,7 @@
 
 mod viewer_fixture;
 
+use epigraph_cli::operator::evidence_strip::{is_withheld, WITHHELD_PATTERN};
 use epigraph_crypto::{AgentSigner, SignatureVerifier, SignedEntity};
 use serde_json::json;
 use sqlx::PgPool;
@@ -637,4 +638,98 @@ async fn a_placeholder_doi_is_answered_by_the_works_asserting_the_claim(pool: Pg
     ] {
         assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
     }
+}
+
+/// The strip calls a body "already without a passage" exactly when the live
+/// database guard admits it for an unlicensed DOI: a looser reading here would
+/// report a passage as gone, a stricter one would strip a locator.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_body_is_withheld_exactly_when_the_database_guard_says_so(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 46).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-parity").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: parity").await;
+    let h = "a".repeat(64);
+    let d = CLOSED;
+    let tail = "Passage not retained (licence unknown).";
+    let good = format!("Source: T (DOI: {d}). Locator: level_3. Passage BLAKE3: {h}. {tail}");
+    // (body, holds no passage)
+    let corpus = [
+        (good.clone(), true),
+        (
+            good.replace("licence unknown", "licence: CC-BY-NC-4.0"),
+            true,
+        ),
+        (
+            good.replace("Source: T", "Source: two\nlines (a) \u{e9}"),
+            true,
+        ),
+        (good.replace("licence unknown", "licence: a\nb"), true),
+        // Prose where the pattern has none.
+        (
+            format!("Source: C. Passage BLAKE3: {h} {PASSAGE}. {tail}"),
+            false,
+        ),
+        (format!("Source: C. Passage BLAKE3: {h}. {tail}"), false),
+        (
+            good.replace(". Passage not", &format!(". {PASSAGE}. Passage not")),
+            false,
+        ),
+        (good.replace(" (DOI: ", " (doi: "), false),
+        (good.replace("Locator: ", "At: "), false),
+        (format!("{good} {PASSAGE}"), false),
+        (format!("{good}\n"), false),
+        (format!("\n{good}"), false),
+        (good.replace(&h, &"A".repeat(64)), false),
+        (good.replace(&h, &"a".repeat(63)), false),
+        (good.replace(&h, &"a".repeat(65)), false),
+        (good.replace("licence unknown", "licence: "), false),
+        (
+            good.replace("Source: T", "Source: T. Passage: 'kept'"),
+            false,
+        ),
+        (PASSAGE.to_string(), false),
+    ];
+    for (body, holds_none) in &corpus {
+        assert_eq!(is_withheld(body), *holds_none, "Rust: {body:?}");
+        let hash = blake3::hash(body.as_bytes());
+        let admitted = sqlx::query(
+            "INSERT INTO evidence (claim_id, evidence_type, content_hash, raw_content, \
+                                   signature, signer_id, properties) \
+             VALUES ($1, 'reference', $2, $3, $4, $5, $6)",
+        )
+        .bind(claim)
+        .bind(hash.as_bytes().to_vec())
+        .bind(body)
+        .bind(
+            cli_key
+                .sign_entity(SignedEntity::Evidence, hash.as_bytes())
+                .to_vec(),
+        )
+        .bind(cli)
+        .bind(json!({"type": "literature", "doi": d, "extraction_target": "level_3"}))
+        .execute(&pool)
+        .await;
+        match admitted {
+            Ok(_) => assert!(holds_none, "the guard admits {body:?}"),
+            Err(e) => {
+                assert!(e.to_string().contains("EVP01"), "{e}");
+                assert!(!holds_none, "the guard refuses {body:?}");
+            }
+        }
+    }
+    let source: String = sqlx::query_scalar(
+        "SELECT prosrc FROM pg_proc \
+          WHERE oid = 'public.epigraph_evidence_passage_licence_guard()'::regprocedure",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the guard");
+    // The migration splits the literal over two lines.
+    let joined: String = source.split('\'').map(str::trim_start).collect();
+    let squeezed = |t: &str| t.split_whitespace().collect::<String>();
+    assert!(
+        squeezed(&joined).contains(&squeezed(WITHHELD_PATTERN)),
+        "WITHHELD_PATTERN is no longer the guard's"
+    );
 }

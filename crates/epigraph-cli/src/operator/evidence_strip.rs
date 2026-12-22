@@ -81,12 +81,14 @@ use epigraph_db::repos::paper::{canonical_document_key, is_placeholder_document_
 use epigraph_db::AgentKeyRepository;
 use epigraph_ingest::common::licence::{passage_retention_permitted, withheld_passage_body};
 use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
+use regex::Regex;
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, PgPool};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use uuid::Uuid;
 
 /// The manifest's `manifest` key.
@@ -221,14 +223,21 @@ pub enum Shape<'a> {
     Other(&'static str),
 }
 
-fn is_withheld(body: &str) -> bool {
-    let tail_ok = body.ends_with(". Passage not retained (licence unknown).")
-        || (body.contains(". Passage not retained (licence: ") && body.ends_with(")."));
-    let hashed = body.split("Passage BLAKE3: ").skip(1).any(|rest| {
-        rest.get(..64)
-            .is_some_and(|h| h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-    });
-    body.starts_with("Source: ") && tail_ok && hashed && !body.contains(PASSAGE_OPEN)
+/// Migration 349's pattern for a body that holds no passage, character for
+/// character (`epigraph_evidence_passage_licence_guard`; its `.` matches a
+/// newline and its anchors are the whole body's, hence `(?s)` in
+/// [`is_withheld`]).
+pub const WITHHELD_PATTERN: &str = r"^Source: .* \(DOI: .*\)\. Locator: .*\. Passage BLAKE3: [0-9a-f]{64}\. Passage not retained \((licence unknown|licence: .+)\)\.$";
+
+/// Whether migration 349's guard reads `body` as holding no passage.
+///
+/// # Panics
+/// Never: the pattern is a constant a test compiles.
+#[must_use]
+pub fn is_withheld(body: &str) -> bool {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!("(?s){WITHHELD_PATTERN}")).expect("a valid pattern"));
+    RE.is_match(body) && !body.contains(PASSAGE_OPEN)
 }
 
 /// `Page <n>` / `Full document`, the CLI's two targets, in the wording its
