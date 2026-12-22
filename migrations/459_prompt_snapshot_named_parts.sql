@@ -1,4 +1,4 @@
--- 444: a prompt snapshot names its parts instead of having four file columns
+-- 459: a prompt snapshot names its parts instead of having four file columns
 -- (backlog e869518f; design note `docs/architecture/prompt-snapshot-parts.md`).
 --
 -- ===================================================================
@@ -32,11 +32,11 @@
 --     Every row keeps its id, so `agent_succession.snapshot_id` and
 --     `paper_ingest_records` are untouched.
 -- (c) `epigraph_register_agent_identity` re-stated (signature, result shape,
---     owner and ACL unchanged; delta marked `-- 444`). The document is
+--     owner and ACL unchanged; delta marked `-- 459`). The document is
 --       {"parts": {"<name>": <file>, ...}, "host_meta": {...},
 --        "in_prompt": {...}, "group_id"?, "frames_reconciled"?}
 --     with <file> as before (null, {"refused": true}, or the stored blob).
---     THE PRE-444 DOCUMENT IS STILL ACCEPTED: the four files at the top level
+--     THE PRE-459 DOCUMENT IS STILL ACCEPTED: the four files at the top level
 --     with `runner_version` and `host_sha`. Both forms of the same files give
 --     the same snapshot. A document that mixes them is refused (22023).
 -- (d) The readers: `epigraph_agent_prompt_history` returns the parts as
@@ -69,8 +69,8 @@
 -- MEASURE FIRST, right before deploying, as a superuser:
 --   SELECT count(*) FROM agent_prompt_snapshots;
 -- Every changed prompt adds a row, so the number can move. If it is not 14,
--- 444 refuses: review the extra rows and correct the number HERE before
--- 444 has been applied anywhere it matters.
+-- 459 refuses: review the extra rows and correct the number HERE before
+-- 459 has been applied anywhere it matters.
 --
 -- ===================================================================
 -- 4. PRECONDITION, DEPLOY ORDER, UNDO
@@ -79,15 +79,15 @@
 -- from (md5 of `prosrc`), else 55000 naming it and nothing applied.
 --
 -- DEPLOY ORDER: this migration, then the kernel binaries, then the host.
---   * A host built before 444 keeps registering (the pre-444 document), and
---     an API built before 444 keeps listing (268's columns).
---   * A kernel binary built after 444 needs it (it reads the new columns).
+--   * A host built before 459 keeps registering (the pre-459 document), and
+--     an API built before 459 keeps listing (268's columns).
+--   * A kernel binary built after 459 needs it (it reads the new columns).
 --   * A host that sends `parts` needs it (22023 before).
 --   * The four file names in the registration and 268's derived columns are
 --     compatibility only; a later migration drops them once no deployed host
 --     or API uses them.
 --
--- UNDO: `docs/runbooks/444-undo.sql`.
+-- UNDO: `docs/runbooks/459-undo.sql`.
 SET LOCAL lock_timeout = '3s';
 
 DO $$
@@ -118,7 +118,7 @@ BEGIN
      WHERE (SELECT md5(p.prosrc) FROM pg_catalog.pg_proc p
              WHERE p.oid = to_regprocedure(f.sig)) IS DISTINCT FROM f.want;
     IF v_bad IS NOT NULL THEN
-        RAISE EXCEPTION '444: refusing to re-state %: not the body 444 was written from '
+        RAISE EXCEPTION '459: refusing to re-state %: not the body 459 was written from '
                         '(another migration re-stated it); reconcile by hand', v_bad
             USING ERRCODE = '55000';
     END IF;
@@ -138,7 +138,7 @@ DECLARE
 BEGIN
     IF NOT COALESCE((SELECT r.rolsuper OR r.rolbypassrls FROM pg_catalog.pg_roles r
                       WHERE r.rolname = current_user), false) THEN
-        RAISE EXCEPTION '444: role % cannot be shown to read every row of '
+        RAISE EXCEPTION '459: role % cannot be shown to read every row of '
                         'agent_prompt_snapshots (row security is forced on it), so the count '
                         'could pass over rows it cannot see. Nothing was changed. Run as a '
                         'superuser.', current_user
@@ -160,15 +160,15 @@ BEGIN
         IF cardinality(v_traces) = 0 THEN
             RETURN;  -- no identity was ever registered here
         END IF;
-        RAISE EXCEPTION '444: agent_prompt_snapshots is empty, but identities were registered '
+        RAISE EXCEPTION '459: agent_prompt_snapshots is empty, but identities were registered '
                         'here (rows in %): snapshots are missing. Nothing was changed.',
                         array_to_string(v_traces, ', ')
             USING ERRCODE = '55000';
     END IF;
-    RAISE EXCEPTION '444: agent_prompt_snapshots holds % rows, not the % this reshape was '
+    RAISE EXCEPTION '459: agent_prompt_snapshots holds % rows, not the % this reshape was '
                     'approved for. Nothing was changed.', v_found, c_expected
         USING ERRCODE = '55000',
-              HINT = 'Review the rows, then correct the expected count (section 3 of 444).';
+              HINT = 'Review the rows, then correct the expected count (section 3 of 459).';
 END $$;
 
 -- ===================================================================
@@ -184,7 +184,7 @@ SET search_path = pg_catalog, pg_temp AS $$
       FROM unnest(p_names, p_hashes) AS u(n, h)
 $$;
 COMMENT ON FUNCTION public.epigraph_prompt_parts_key(text[], bytea[]) IS
-    'The digest of a prompt snapshot''s part set (444): SHA-256 of its `name:blob_hash` lines '
+    'The digest of a prompt snapshot''s part set (459): SHA-256 of its `name:blob_hash` lines '
     'in name order. No parts: the digest of the empty string.';
 REVOKE EXECUTE ON FUNCTION public.epigraph_prompt_parts_key(text[], bytea[]) FROM PUBLIC;
 
@@ -196,7 +196,7 @@ CREATE TABLE public.agent_prompt_snapshot_parts (
     CONSTRAINT agent_prompt_snapshot_parts_name CHECK (part_name ~ '^[a-z][a-z0-9_]{0,62}$')
 );
 COMMENT ON TABLE public.agent_prompt_snapshot_parts IS
-    'The stored parts of a prompt snapshot, by the name the host gave them (444). Append-only.';
+    'The stored parts of a prompt snapshot, by the name the host gave them (459). Append-only.';
 
 -- ===================================================================
 -- (b) THE SNAPSHOT TABLE, ITS ROWS KEPT
@@ -253,13 +253,13 @@ ALTER TABLE public.agent_prompt_snapshots
     ADD CONSTRAINT agent_prompt_snapshots_one_per_state UNIQUE
         (agent_id, context_key, model, parts_key, in_prompt, blob_refused);
 COMMENT ON COLUMN public.agent_prompt_snapshots.context_key IS
-    'The key the host files this prompt under (444; 161''s group_folder). Opaque: compared, '
+    'The key the host files this prompt under (459; 161''s group_folder). Opaque: compared, '
     'never interpreted.';
 COMMENT ON COLUMN public.agent_prompt_snapshots.host_meta IS
-    'What the host says about itself at the FIRST start in this state (444), e.g. its versions. '
+    'What the host says about itself at the FIRST start in this state (459), e.g. its versions. '
     'Stored and shown; no decision reads it.';
 COMMENT ON COLUMN public.agent_prompt_snapshots.parts_key IS
-    'epigraph_prompt_parts_key of the snapshot''s rows in agent_prompt_snapshot_parts (444).';
+    'epigraph_prompt_parts_key of the snapshot''s rows in agent_prompt_snapshot_parts (459).';
 
 -- The child is closed once the backfill is in: append-only for every role, and
 -- a snapshot's parts are written whole, in one statement.
@@ -293,7 +293,7 @@ BEGIN
      LIMIT 1;
     IF v_bad IS NOT NULL THEN
         RAISE EXCEPTION 'agent_prompt_snapshot_parts: the parts of snapshot % are not the set '
-                        'its parts_key names, or name a refused part (migration 444)', v_bad
+                        'its parts_key names, or name a refused part (migration 459)', v_bad
             USING ERRCODE = '55000';
     END IF;
     RETURN NULL;
@@ -326,7 +326,7 @@ BEGIN
             USING ERRCODE = '55000';
     END IF;
     IF (NEW.id, NEW.agent_id, NEW.context_key, NEW.model, NEW.prompt_hash, NEW.parts_key,
-        NEW.in_prompt, NEW.blob_refused, NEW.host_meta, NEW.first_seen)  -- 444
+        NEW.in_prompt, NEW.blob_refused, NEW.host_meta, NEW.first_seen)  -- 459
        IS DISTINCT FROM
        (OLD.id, OLD.agent_id, OLD.context_key, OLD.model, OLD.prompt_hash, OLD.parts_key,
         OLD.in_prompt, OLD.blob_refused, OLD.host_meta, OLD.first_seen)
@@ -345,7 +345,7 @@ BEGIN
 END $$;
 
 -- ===================================================================
--- (c) THE REGISTRATION (424's body; delta marked `-- 444`)
+-- (c) THE REGISTRATION (424's body; delta marked `-- 459`)
 -- ===================================================================
 CREATE OR REPLACE FUNCTION public.epigraph_register_agent_identity(
     p_identity_pubkey bytea,
@@ -369,17 +369,17 @@ LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = public, pg_temp AS $$
 #variable_conflict use_column
 DECLARE
-    -- 444: the four part names of the pre-444 document, accepted at its top
+    -- 459: the four part names of the pre-459 document, accepted at its top
     -- level until every host sends `parts`.
     c_legacy     constant text[] := ARRAY['identity_md', 'global_claude_md',
                                           'group_claude_md', 'learned_md'];
-    v_legacy     boolean;  -- 444
-    v_parts      jsonb;  -- 444
-    v_host_meta  jsonb;  -- 444
-    v_name       text;  -- 444
-    v_names      text[] := '{}';  -- 444
-    v_hashes     bytea[] := '{}';  -- 444
-    v_parts_key  bytea;  -- 444
+    v_legacy     boolean;  -- 459
+    v_parts      jsonb;  -- 459
+    v_host_meta  jsonb;  -- 459
+    v_name       text;  -- 459
+    v_names      text[] := '{}';  -- 459
+    v_hashes     bytea[] := '{}';  -- 459
+    v_parts_key  bytea;  -- 459
     v_child      uuid;
     v_props      jsonb;
     v_parent     uuid := p_parent_agent;
@@ -451,7 +451,7 @@ BEGIN
         RAISE EXCEPTION 'epigraph_register_agent_identity: the snapshot must be a JSON object'
             USING ERRCODE = '22023';
     END IF;
-    -- 444: two forms, never mixed. `parts` + `host_meta`, or the pre-444 four
+    -- 459: two forms, never mixed. `parts` + `host_meta`, or the pre-459 four
     -- top-level files + `runner_version` + `host_sha`.
     v_legacy := NOT (p_snapshot ? 'parts' OR p_snapshot ? 'host_meta');
     SELECT array_agg(k ORDER BY k) INTO v_unknown
@@ -459,12 +459,12 @@ BEGIN
      WHERE k <> ALL (ARRAY['in_prompt', 'group_id', 'frames_reconciled']  -- 388, 424
                      || CASE WHEN v_legacy
                              THEN c_legacy || ARRAY['runner_version', 'host_sha']
-                             ELSE ARRAY['parts', 'host_meta'] END);  -- 444
+                             ELSE ARRAY['parts', 'host_meta'] END);  -- 459
     IF v_unknown IS NOT NULL THEN
         RAISE EXCEPTION 'epigraph_register_agent_identity: unknown snapshot keys %', v_unknown
             USING ERRCODE = '22023';
     END IF;
-    -- 444: both forms become one: the parts by name, and the host's metadata.
+    -- 459: both forms become one: the parts by name, and the host's metadata.
     IF v_legacy THEN
         SELECT COALESCE(jsonb_object_agg(k, p_snapshot -> k), '{}'::jsonb) INTO v_parts
           FROM unnest(c_legacy) AS k
@@ -686,7 +686,7 @@ BEGIN
     END IF;
 
     -- 2. The blobs, then the snapshot (D4).
-    -- 444: in name order, so one part set and one refused set have one form.
+    -- 459: in name order, so one part set and one refused set have one form.
     FOR v_name, v_entry IN
         SELECT p.key, p.value FROM jsonb_each(v_parts) AS p ORDER BY p.key COLLATE "C"
     LOOP
@@ -756,17 +756,17 @@ BEGIN
         v_hashes := v_hashes || v_hash;
     END LOOP;
 
-    v_parts_key := public.epigraph_prompt_parts_key(v_names, v_hashes);  -- 444
+    v_parts_key := public.epigraph_prompt_parts_key(v_names, v_hashes);  -- 459
     INSERT INTO public.agent_prompt_snapshots
            (agent_id, context_key, model, prompt_hash, parts_key, in_prompt, blob_refused,
-            host_meta, group_id)  -- 388, 444
+            host_meta, group_id)  -- 388, 459
     VALUES (v_child, p_group_folder, p_model, p_prompt_hash, v_parts_key, v_in_prompt,
             v_refused, v_host_meta, v_group)
     ON CONFLICT ON CONSTRAINT agent_prompt_snapshots_one_per_state DO NOTHING
     RETURNING id INTO v_snapshot;
     IF v_snapshot IS NOT NULL THEN
         v_snap_new := true;
-        -- 444: every part in ONE statement: the table's trigger checks the
+        -- 459: every part in ONE statement: the table's trigger checks the
         -- set against the snapshot's parts_key at its end.
         INSERT INTO public.agent_prompt_snapshot_parts (snapshot_id, part_name, blob_hash)
         SELECT v_snapshot, u.n, u.h FROM unnest(v_names, v_hashes) AS u(n, h);
@@ -775,7 +775,7 @@ BEGIN
         SELECT s.id, s.group_id INTO v_snapshot, v_prev_group  -- 388: and its group
           FROM public.agent_prompt_snapshots s
          WHERE s.agent_id = v_child AND s.context_key = p_group_folder AND s.model = p_model
-           AND s.parts_key = v_parts_key  -- 444
+           AND s.parts_key = v_parts_key  -- 459
            AND s.in_prompt = v_in_prompt AND s.blob_refused = v_refused;
         -- 388: a snapshot recorded with no group takes the first group the
         -- host names for it; a recorded group is never changed (the guard).
@@ -1142,7 +1142,7 @@ BEGIN
            g.ok,
            s.id, s.context_key, s.model, s.prompt_hash, s.in_prompt, s.blob_refused,
            s.host_meta, s.first_seen, s.last_seen,
-           -- 444: the parts, three aligned arrays in name order; NULL with
+           -- 459: the parts, three aligned arrays in name order; NULL with
            -- no snapshot, empty for a snapshot with no stored part.
            CASE WHEN s.id IS NOT NULL THEN COALESCE(pt.names, '{}'::text[]) END,
            CASE WHEN s.id IS NOT NULL THEN COALESCE(pt.hashes, '{}'::bytea[]) END,
@@ -1303,7 +1303,7 @@ BEGIN
                     AND (v_admin
                          OR public.epigraph_operator_writes_group(v_principal, s.group_id))
     ),
-    -- 444: the page first, so parts are read for its rows only.
+    -- 459: the page first, so parts are read for its rows only.
     page AS (
         SELECT c.*
           FROM cand c
@@ -1321,7 +1321,7 @@ BEGIN
                 ELSE 'descendant' END,
            c.depth,
            c.ok,
-           -- 444: 268's columns, derived, for a binary built before 444.
+           -- 459: 268's columns, derived, for a binary built before 459.
            c.sid, c.context_key, c.model, c.prompt_hash, c.in_prompt, c.blob_refused,
            c.host_meta ->> 'runner_version', c.host_meta ->> 'host_sha',
            c.first_seen, c.last_seen,
@@ -1330,7 +1330,7 @@ BEGIN
            pg_catalog.decode(pt.parts ->> 'group_claude_md', 'hex'),
            pg_catalog.decode(pt.parts ->> 'learned_md', 'hex'),
            e.lo, e.hi,
-           -- 444: the neutral columns.
+           -- 459: the neutral columns.
            c.context_key, c.host_meta,
            CASE WHEN c.sid IS NOT NULL THEN COALESCE(pt.parts, '{}'::jsonb) END
       FROM page c
@@ -1428,12 +1428,12 @@ BEGIN
         SELECT 1
           FROM admitted a
           JOIN public.agent_prompt_snapshots s ON s.agent_id = a.id
-          JOIN public.agent_prompt_snapshot_parts sp ON sp.snapshot_id = s.id  -- 444
+          JOIN public.agent_prompt_snapshot_parts sp ON sp.snapshot_id = s.id  -- 459
          WHERE a.ok
            -- 388: as the listing: a non-admin reads through a snapshot of a group
            -- it writes, never one with no group.
            AND (v_admin OR public.epigraph_operator_writes_group(v_principal, s.group_id))
-           AND sp.blob_hash = p_blob_hash)  -- 444
+           AND sp.blob_hash = p_blob_hash)  -- 459
       INTO v_named;
     IF NOT v_named THEN
         RETURN;

@@ -2584,7 +2584,7 @@ const AGENT_IDENTITY_TABLES: &[&str] = &[
     // Migration 371 (backlog 44146638): the admin-approved links from an
     // ingest author record to its human, FORCEd at creation, the same kind.
     "agent_identity_links",
-    // Migration 444 (backlog e869518f): a snapshot's named parts, FORCEd at
+    // Migration 459 (backlog e869518f): a snapshot's named parts, FORCEd at
     // creation, the same kind.
     "agent_prompt_snapshot_parts",
 ];

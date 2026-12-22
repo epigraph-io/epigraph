@@ -1,6 +1,6 @@
 # Prompt snapshots are named parts
 
-Status: implemented by migration 444 (backlog e869518f), kernel half. The host
+Status: implemented by migration 459 (backlog e869518f), kernel half. The host
 half (sending parts by name) is a separate change.
 
 ## Problem
@@ -49,7 +49,7 @@ is not recorded.
 The host passes its context key as the fifth argument of
 `epigraph_register_agent_identity`, where the folder went before.
 
-The document from before 444 (the four files, `runner_version` and `host_sha`
+The document from before 459 (the four files, `runner_version` and `host_sha`
 at the top level) is still accepted. The same files in either form are the same
 snapshot, so moving a host to `parts` creates no new row, provided it keeps the
 same four names. A document that mixes the forms is refused (22023).
@@ -79,17 +79,17 @@ zero. A registration leaves three other traces: `agent_succession` rows,
 snapshots is accepted only when all three are absent as well.
 
 Every changed prompt adds a row, so count again right before deploying. If the
-number moved, 444 refuses; review the new rows and correct the number in the
+number moved, 459 refuses; review the new rows and correct the number in the
 file before it is applied. An installation with another count is refused too and
 needs the same review.
 
 ## Deploy order
 
-1. Migration 444. Hosts and APIs from before it keep working.
-2. The kernel binaries. They read the new columns, so they need 444.
-3. The host that sends `parts`. A kernel without 444 refuses it (22023).
+1. Migration 459. Hosts and APIs from before it keep working.
+2. The kernel binaries. They read the new columns, so they need 459.
+3. The host that sends `parts`. A kernel without 459 refuses it (22023).
 
-Undo in the reverse order, ending with `docs/runbooks/444-undo.sql`. It refuses
+Undo in the reverse order, ending with `docs/runbooks/459-undo.sql`. It refuses
 once a snapshot exists that the four columns cannot hold.
 
 A later migration can drop the old document form and the derived columns once

@@ -1,26 +1,26 @@
--- Undo migration 444 (prompt_snapshot_named_parts): put the four file columns,
+-- Undo migration 459 (prompt_snapshot_named_parts): put the four file columns,
 -- `group_folder`, `runner_version` and `host_sha` back, drop
 -- `agent_prompt_snapshot_parts`, and restore the nine prior bodies.
 --
 -- READ FIRST. Roll back first, in this order:
 --   1. any host that sends the `parts` document (the restored registration
 --      refuses it 22023, so its registrations would fail);
---   2. every kernel binary built after 444 (it reads `context_key`, `parts`).
--- A host and an API built before 444 work on both sides of this file.
+--   2. every kernel binary built after 459 (it reads `context_key`, `parts`).
+-- A host and an API built before 459 work on both sides of this file.
 --
 -- WHAT IT REFUSES (55000, nothing changed): a snapshot the old shape cannot
 -- hold, i.e. a part or a refused name other than the four files, or host
 -- metadata other than a `runner_version` and `host_sha` string of at most 255
 -- characters. Such rows are append-only history; decide about them by hand.
 --
--- Every snapshot keeps its id. No row count is checked: 444's count was a
+-- Every snapshot keeps its id. No row count is checked: 459's count was a
 -- condition for the reshape, and rows recorded since are kept.
 --
--- Run on the migration (superuser) DSN, in one transaction. Idempotent. 444's
+-- Run on the migration (superuser) DSN, in one transaction. Idempotent. 459's
 -- `_sqlx_migrations` row stays; re-introducing the change is a NEW migration,
--- never a re-run of 444.
+-- never a re-run of 459.
 --
--- PRECONDITION: every body must be 444's (or already the prior one), else
+-- PRECONDITION: every body must be 459's (or already the prior one), else
 -- 55000: a later migration that re-stated one is undone first.
 BEGIN;
 SET LOCAL lock_timeout = '3s';
@@ -32,15 +32,15 @@ BEGIN
     SELECT array_agg(f.sig ORDER BY f.sig) INTO v_bad
       FROM (VALUES
               ('public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)',
-               '093ba248168fd1542650a0674b9eacc8', '5a7f1f4fb43469a77a76f43476aa1727'),
+               'b3b215c121566f05b1c1872fda0f873e', '5a7f1f4fb43469a77a76f43476aa1727'),
               ('public.epigraph_agent_prompt_history(uuid)',
-               '685eba807ef7dec265b6fece9154f621', '60d01670c08e08d2291927a148e1b520'),
+               'a1206ba3f0f994b4631da8ffef326513', '60d01670c08e08d2291927a148e1b520'),
               ('public.epigraph_agent_prompt_history_meta(uuid, integer, uuid, timestamptz, uuid, integer)',
-               '401ce02fb6409c65458bfaa1ef96fcbb', 'a0964727d63ac82ef48857c008c92d04'),
+               '5bcad80866d1ec50ea4d2b0133525dd0', 'a0964727d63ac82ef48857c008c92d04'),
               ('public.epigraph_agent_prompt_history_blob(uuid, bytea)',
-               '189f6908ee19beb9ed7eecea0a0af03e', '4b1384fab224e315970fd7cb342067bb'),
+               '0b94710cd054c5877e8eb63903f440f4', '4b1384fab224e315970fd7cb342067bb'),
               ('public.epigraph_agent_prompt_snapshots_guard()',
-               'f2702c1d8e5898eba70a6838df589a3e', '97c1987d457b09388cc6aecbd4370e06'),
+               '45585e76738b56f025d8e0f16b963af9', '97c1987d457b09388cc6aecbd4370e06'),
               ('public.epigraph_role_derived_memberships(uuid, timestamptz)',
                'c4371803ed4d3b21184f899ca4800118', '58caa9ae65e89485b4fac1bb26959fdd'),
               ('public.epigraph_role_agents_follow_lineage()',
@@ -49,11 +49,11 @@ BEGIN
                'a34642cbcb4bbca9fd7ee0af46221629', '244787aa8352468b2d2e6c0dd458965c'),
               ('public.epigraph_restore_role_successor(text, uuid, uuid, timestamptz, text)',
                '37f52ad39c99fe620786a5b7f19f2075', '2577cc73116e3770e52d2f959fc2ebfd')
-           ) AS f(sig, is_444, prior)
-     WHERE NOT COALESCE((SELECT md5(p.prosrc) IN (f.is_444, f.prior) FROM pg_catalog.pg_proc p
+           ) AS f(sig, is_459, prior)
+     WHERE NOT COALESCE((SELECT md5(p.prosrc) IN (f.is_459, f.prior) FROM pg_catalog.pg_proc p
                           WHERE p.oid = to_regprocedure(f.sig)), false);
     IF v_bad IS NOT NULL THEN
-        RAISE EXCEPTION '444-undo: % is neither 444''s body nor the one before it: a later '
+        RAISE EXCEPTION '459-undo: % is neither 459''s body nor the one before it: a later '
                         'migration re-stated it. Undo that migration first; nothing was changed',
                         v_bad
               USING ERRCODE = '55000';
@@ -73,7 +73,7 @@ BEGIN
     END IF;
     IF NOT COALESCE((SELECT r.rolsuper OR r.rolbypassrls FROM pg_catalog.pg_roles r
                       WHERE r.rolname = current_user), false) THEN
-        RAISE EXCEPTION '444-undo: role % cannot be shown to read every snapshot; run as a '
+        RAISE EXCEPTION '459-undo: role % cannot be shown to read every snapshot; run as a '
                         'superuser', current_user
             USING ERRCODE = '42501';
     END IF;
@@ -87,7 +87,7 @@ BEGIN
                        OR jsonb_typeof(m.value) <> 'string'
                        OR length(m.value #>> '{}') > 255);
     IF v_bad IS NOT NULL THEN
-        RAISE EXCEPTION '444-undo: snapshot(s) % hold parts or host metadata the four file '
+        RAISE EXCEPTION '459-undo: snapshot(s) % hold parts or host metadata the four file '
                         'columns cannot; nothing was changed', v_bad
             USING ERRCODE = '55000';
     END IF;

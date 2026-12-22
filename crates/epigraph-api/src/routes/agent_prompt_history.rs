@@ -220,7 +220,7 @@ pub struct SnapshotView {
     pub prompt_hash: String,
     /// Which files actually reached the prompt.
     pub in_prompt: Value,
-    /// The stored parts, by the name the host gave each (migration 444). A
+    /// The stored parts, by the name the host gave each (migration 459). A
     /// part the snapshot has no stored file for is not listed.
     pub files: BTreeMap<String, FileRef>,
     /// Files the host refused to store (its capture-time scan), by name.

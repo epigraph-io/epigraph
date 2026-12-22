@@ -276,21 +276,21 @@ const DELIBERATELY_UNCOVERED: &[(&str, &str, &str)] = &[
          DELETE policy default-denies every non-superuser role, and 130 grants DELETE to \
          nobody.",
     ),
-    // ---- Migration 444: a prompt snapshot's named parts. ---------------------
+    // ---- Migration 459: a prompt snapshot's named parts. ---------------------
     (
         "agent_prompt_snapshot_parts",
         "UPDATE",
-        "A prompt snapshot's part (444) is the record of what an agent ran; a changed prompt is \
+        "A prompt snapshot's part (459) is the record of what an agent ran; a changed prompt is \
          a new snapshot. Under FORCE the absent UPDATE policy default-denies every \
-         non-superuser role, 444 grants UPDATE to nobody, and its append-only guards refuse \
+         non-superuser role, 459 grants UPDATE to nobody, and its append-only guards refuse \
          UPDATE, DELETE and TRUNCATE for every role, a superuser included, short of disabling \
          triggers.",
     ),
     (
         "agent_prompt_snapshot_parts",
         "DELETE",
-        "A prompt snapshot's part (444) is never deleted, as its snapshot (161). Under FORCE \
-         the absent DELETE policy default-denies every non-superuser role, 444 grants DELETE to \
+        "A prompt snapshot's part (459) is never deleted, as its snapshot (161). Under FORCE \
+         the absent DELETE policy default-denies every non-superuser role, 459 grants DELETE to \
          nobody, and its append-only guards refuse UPDATE, DELETE and TRUNCATE for every role, \
          a superuser included, short of disabling triggers.",
     ),
@@ -533,7 +533,7 @@ const PROTECTED: &[&str] = &[
     "pending_admin_acts",
     "agent_prompt_blobs",
     "agent_prompt_snapshots",
-    // The parts of a snapshot (444), as 161's three.
+    // The parts of a snapshot (459), as 161's three.
     "agent_prompt_snapshot_parts",
     "agent_succession",
     "group_role_bindings",

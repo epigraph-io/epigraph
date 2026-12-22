@@ -1,14 +1,14 @@
-//! Migration 444: a prompt snapshot names its parts (backlog e869518f).
+//! Migration 459: a prompt snapshot names its parts (backlog e869518f).
 //!
 //! * the registration takes parts of any name and host metadata; the document
-//!   a host built before 444 sends still registers, and the same files in
+//!   a host built before 459 sends still registers, and the same files in
 //!   either form are ONE snapshot; a mixed or malformed document is refused
 //!   22023 and writes nothing;
 //! * the one-per-state key covers the part names and hashes, not the host's
 //!   metadata;
 //! * a recorded snapshot's part set is closed: no late, partial, changed or
 //!   deleted part, for a superuser included;
-//! * the listing keeps every column of 268, so an API built before 444 reads
+//! * the listing keeps every column of 268, so an API built before 459 reads
 //!   it unchanged;
 //! * the migration keeps every row and id, refuses any count but 14, and
 //!   tells a database that never registered an identity from one whose
@@ -27,9 +27,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
-const UNDO: &str = include_str!("../../../docs/runbooks/444-undo.sql");
+const UNDO: &str = include_str!("../../../docs/runbooks/459-undo.sql");
 const ATTESTOR: &str = "epigraph_identity_attestor";
-/// The row count 444 was approved for.
+/// The row count 459 was approved for.
 const APPROVED: usize = 14;
 
 const RESTATED: [&str; 9] = [
@@ -70,7 +70,7 @@ fn blob(raw: &str) -> Value {
     })
 }
 
-/// The document the host built before 444 sends.
+/// The document the host built before 459 sends.
 fn legacy(group: &str, learned: &str) -> Value {
     json!({
         "identity_md": null,
@@ -229,11 +229,11 @@ async fn parts_of_any_name_register_and_read_back(pool: PgPool) {
     );
 }
 
-/// The document of a host built before 444 and the same files sent as `parts`
+/// The document of a host built before 459 and the same files sent as `parts`
 /// are the same state: one snapshot, whichever comes first, refused files
 /// included. Every stored value is the same as if either had come alone.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_document_before_444_and_the_parts_document_are_one_snapshot(pool: PgPool) {
+async fn the_document_before_459_and_the_parts_document_are_one_snapshot(pool: PgPool) {
     let mut old = legacy("rules\n", "lesson\n");
     old["learned_md"] = json!({"refused": true});
     old["global_claude_md"] = json!({"refused": true});
@@ -474,7 +474,7 @@ async fn a_recorded_part_set_is_closed(pool: PgPool) {
     assert_eq!(run(plain, both).await, Ok(2), "CONTROL: the whole set");
 }
 
-/// What an API built before 444 selects from the listing, by name, for the
+/// What an API built before 459 selects from the listing, by name, for the
 /// four files it knows: the same values 268 returned.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_listing_still_answers_the_columns_of_268(pool: PgPool) {
@@ -554,10 +554,10 @@ async fn migrate_below(pool: &PgPool, version: i64) -> Result<(), String> {
     r
 }
 
-/// 444 is neither recorded nor half applied.
-async fn assert_444_absent(pool: &PgPool, why: &str) {
+/// 459 is neither recorded nor half applied.
+async fn assert_459_absent(pool: &PgPool, why: &str) {
     let (recorded, table, column): (bool, bool, bool) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 444), \
+        "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 459), \
                 to_regclass('public.agent_prompt_snapshot_parts') IS NOT NULL, \
                 EXISTS (SELECT 1 FROM information_schema.columns \
                          WHERE table_name = 'agent_prompt_snapshots' \
@@ -569,7 +569,7 @@ async fn assert_444_absent(pool: &PgPool, why: &str) {
     assert_eq!((recorded, table, column), (false, false, true), "{why}");
 }
 
-/// One registered state below 444, with what registering it again needs.
+/// One registered state below 459, with what registering it again needs.
 struct Seeded {
     key: [u8; 32],
     parent: Option<Uuid>,
@@ -578,7 +578,7 @@ struct Seeded {
     out: Registered,
 }
 
-/// Register `n` states on a database below 444: identities in a succession
+/// Register `n` states on a database below 459: identities in a succession
 /// chain, some with a file refused, absent or shared, one with no file at all,
 /// some with no host metadata.
 async fn seed(pool: &PgPool, n: usize) -> Vec<Seeded> {
@@ -607,7 +607,7 @@ async fn seed(pool: &PgPool, n: usize) -> Vec<Seeded> {
         let parent = (i % 2 == 1).then(|| out[i - 1].out.agent_id);
         let r = register_raw(pool, key, parent, &folder, doc.clone())
             .await
-            .expect("seed a registration below 444");
+            .expect("seed a registration below 459");
         out.push(Seeded {
             key,
             parent,
@@ -635,14 +635,14 @@ async fn rows(pool: &PgPool, table: &str) -> Vec<Value> {
 /// too.
 #[sqlx::test(migrations = false)]
 async fn the_approved_rows_keep_their_ids_and_values_and_the_undo_restores_them(pool: PgPool) {
-    migrate_below(&pool, 444).await.expect("migrate below 444");
+    migrate_below(&pool, 459).await.expect("migrate below 459");
     let seeded = seed(&pool, APPROVED).await;
     let before = rows(&pool, "agent_prompt_snapshots").await;
     let succession = rows(&pool, "agent_succession").await;
     assert_eq!(before.len(), APPROVED, "CALIBRATION");
     assert_eq!(succession.len(), APPROVED / 2, "CALIBRATION");
 
-    migrate_below(&pool, 445).await.expect("444 applies");
+    migrate_below(&pool, 460).await.expect("459 applies");
     assert_eq!(rows(&pool, "agent_succession").await, succession);
     let after: BTreeMap<String, Value> = rows(&pool, "agent_prompt_snapshots")
         .await
@@ -688,7 +688,7 @@ async fn the_approved_rows_keep_their_ids_and_values_and_the_undo_restores_them(
     for s in &seeded {
         let r = register_raw(&pool, s.key, s.parent, &s.folder, s.doc.clone())
             .await
-            .expect("the same host document registers after 444");
+            .expect("the same host document registers after 459");
         assert_eq!(r.snapshot_id, s.out.snapshot_id, "the migrated snapshot");
         assert!(!r.snapshot_created);
     }
@@ -723,22 +723,22 @@ async fn the_approved_rows_keep_their_ids_and_values_and_the_undo_restores_them(
 /// approved count the same database migrates past the guard.
 #[sqlx::test(migrations = false)]
 async fn a_count_other_than_the_approved_one_is_refused(pool: PgPool) {
-    migrate_below(&pool, 444).await.expect("migrate below 444");
+    migrate_below(&pool, 459).await.expect("migrate below 459");
     seed(&pool, APPROVED - 1).await;
-    let err = migrate_below(&pool, 445).await.expect_err("13 rows");
+    let err = migrate_below(&pool, 460).await.expect_err("13 rows");
     assert!(
         err.contains("55000") && err.contains("holds 13 rows"),
         "{err}"
     );
-    assert_444_absent(&pool, "13 rows").await;
+    assert_459_absent(&pool, "13 rows").await;
 
     seed(&pool, 2).await;
-    let err = migrate_below(&pool, 445).await.expect_err("15 rows");
+    let err = migrate_below(&pool, 460).await.expect_err("15 rows");
     assert!(
         err.contains("55000") && err.contains("holds 15 rows"),
         "{err}"
     );
-    assert_444_absent(&pool, "15 rows").await;
+    assert_459_absent(&pool, "15 rows").await;
 
     let mut tx = pool.begin().await.expect("begin");
     sqlx::raw_sql(
@@ -753,17 +753,17 @@ async fn a_count_other_than_the_approved_one_is_refused(pool: PgPool) {
     .await
     .expect("remove one row");
     tx.commit().await.expect("commit");
-    migrate_below(&pool, 445).await.expect("CONTROL: 14 rows");
+    migrate_below(&pool, 460).await.expect("CONTROL: 14 rows");
 }
 
 /// Zero rows is accepted only where no identity was ever registered. A
 /// database whose snapshots are gone is refused while ANY trace of a
 /// registration is left: here the succession, the blobs and the audit events
 /// are removed one by one. POSITIVE CONTROL: with the last trace gone it is
-/// indistinguishable from a fresh database, and 444 applies.
+/// indistinguishable from a fresh database, and 459 applies.
 #[sqlx::test(migrations = false)]
 async fn an_empty_table_is_accepted_only_where_nothing_was_ever_registered(pool: PgPool) {
-    migrate_below(&pool, 444).await.expect("migrate below 444");
+    migrate_below(&pool, 459).await.expect("migrate below 459");
     seed(&pool, 2).await;
     let wipe = |table: &'static str| {
         let pool = pool.clone();
@@ -783,17 +783,17 @@ async fn an_empty_table_is_accepted_only_where_nothing_was_ever_registered(pool:
         ("agent_prompt_blobs", "agent_prompt_blobs"),
         ("security_events", "agent.identity_registered"),
     ] {
-        let err = migrate_below(&pool, 445)
+        let err = migrate_below(&pool, 460)
             .await
             .expect_err("snapshots are missing");
         assert!(
             err.contains("55000") && err.contains("is empty, but") && err.contains(still),
             "{trace}: {err}"
         );
-        assert_444_absent(&pool, trace).await;
+        assert_459_absent(&pool, trace).await;
         wipe(trace).await;
     }
-    migrate_below(&pool, 445)
+    migrate_below(&pool, 460)
         .await
         .expect("CONTROL: no trace of a registration");
 }
@@ -848,22 +848,22 @@ async fn catalog(pool: &PgPool) -> Vec<String> {
     out
 }
 
-/// On a fresh database (no row: 444 applies), 444 keeps the owner and ACL of
+/// On a fresh database (no row: 459 applies), 459 keeps the owner and ACL of
 /// every body it re-states; the undo restores every body, column, constraint,
 /// trigger and grant, twice over. Over a snapshot the four columns cannot
 /// hold it refuses and changes nothing, and so does it over a body re-stated
 /// since.
 #[sqlx::test(migrations = false)]
 async fn the_undo_restores_the_catalog_and_refuses_what_it_cannot_hold(pool: PgPool) {
-    migrate_below(&pool, 444).await.expect("migrate below 444");
+    migrate_below(&pool, 459).await.expect("migrate below 459");
     let below = catalog(&pool).await;
-    migrate_below(&pool, 445).await.expect("a fresh database");
-    let at_444 = catalog(&pool).await;
+    migrate_below(&pool, 460).await.expect("a fresh database");
+    let at_459 = catalog(&pool).await;
     for (i, sig) in RESTATED.iter().enumerate() {
         let f = |s: &str| s.split(" | ").map(str::to_string).collect::<Vec<_>>();
-        let (b, a) = (f(&below[i]), f(&at_444[i]));
-        assert_ne!(a[1], b[1], "CALIBRATION: 444 re-states {sig}");
-        assert_eq!(a[2..=4], b[2..=4], "444 keeps {sig}'s owner, ACL and path");
+        let (b, a) = (f(&below[i]), f(&at_459[i]));
+        assert_ne!(a[1], b[1], "CALIBRATION: 459 re-states {sig}");
+        assert_eq!(a[2..=4], b[2..=4], "459 keeps {sig}'s owner, ACL and path");
     }
 
     let refused = |why: &'static str| {
@@ -931,11 +931,11 @@ async fn the_undo_restores_the_catalog_and_refuses_what_it_cannot_hold(pool: PgP
     }
 }
 
-/// Over a body it was not written from 444 refuses 55000 naming it and applies
+/// Over a body it was not written from 459 refuses 55000 naming it and applies
 /// nothing. POSITIVE CONTROL: over the exact body it applies.
 #[sqlx::test(migrations = false)]
-async fn migration_444_refuses_to_restate_a_body_it_was_not_written_from(pool: PgPool) {
-    migrate_below(&pool, 444).await.expect("migrate below 444");
+async fn migration_459_refuses_to_restate_a_body_it_was_not_written_from(pool: PgPool) {
+    migrate_below(&pool, 459).await.expect("migrate below 459");
     let def: String = sqlx::query_scalar("SELECT pg_get_functiondef(to_regprocedure($1))")
         .bind(RESTATED[5])
         .fetch_one(&pool)
@@ -947,12 +947,12 @@ async fn migration_444_refuses_to_restate_a_body_it_was_not_written_from(pool: P
         .execute(&pool)
         .await
         .expect("re-state");
-    let err = migrate_below(&pool, 445).await.expect_err("another body");
+    let err = migrate_below(&pool, 460).await.expect_err("another body");
     assert!(
         err.contains("55000") && err.contains("epigraph_role_derived_memberships"),
         "{err}"
     );
-    assert_444_absent(&pool, "another body").await;
+    assert_459_absent(&pool, "another body").await;
     sqlx::raw_sql(&def).execute(&pool).await.expect("restore");
-    migrate_below(&pool, 445).await.expect("CONTROL: the body");
+    migrate_below(&pool, 460).await.expect("CONTROL: the body");
 }

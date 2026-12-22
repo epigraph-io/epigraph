@@ -1,7 +1,7 @@
 //! Host-attested agent identity registration and prompt history (migration 161,
 //! agent identity lineage design D3/D4).
 //!
-//! A snapshot is a set of NAMED PARTS (migration 444): the host chooses the
+//! A snapshot is a set of NAMED PARTS (migration 459): the host chooses the
 //! names, the key it files the prompt under (`context_key`) and what it says
 //! about itself (`host_meta`); nothing here knows any of them.
 //!
@@ -378,7 +378,7 @@ struct HistoryRow {
     host_meta: Option<Value>,
     first_seen: Option<DateTime<Utc>>,
     last_seen: Option<DateTime<Utc>>,
-    /// Three aligned arrays (migration 444), in name order.
+    /// Three aligned arrays (migration 459), in name order.
     part_names: Option<Vec<String>>,
     part_hashes: Option<Vec<Vec<u8>>>,
     part_contents: Option<Vec<Option<Vec<u8>>>>,
@@ -388,7 +388,7 @@ struct HistoryRow {
 pub struct AgentIdentityRepository;
 
 impl AgentIdentityRepository {
-    /// The snapshot document the registration definer takes (migration 444's
+    /// The snapshot document the registration definer takes (migration 459's
     /// form): under `parts`, each file by name as `null`, `{"refused": true}`, or `{blob_hash, raw_size, codec, content}`
     /// with the BLAKE3 of the RAW bytes and the zstd frame, both hex.
     ///
@@ -446,7 +446,7 @@ impl AgentIdentityRepository {
     /// `raw_size` bytes whose BLAKE3 is `blob_hash`. `null` and
     /// `{"refused": true}` entries pass; any other shape is left to the
     /// definer, which refuses it. A document with no `parts` object (the form
-    /// before migration 444) is refused rather than passed unchecked.
+    /// before migration 459) is refused rather than passed unchecked.
     ///
     /// The definer cannot run zstd or BLAKE3, so it checks only the shape and,
     /// when the hash is already stored, the size: a frame under an existing
@@ -1100,7 +1100,7 @@ mod tests {
     }
 
     /// The check covers every part whatever its name, and a document whose
-    /// files it would not look at (the form before migration 444) is refused,
+    /// files it would not look at (the form before migration 459) is refused,
     /// not passed.
     #[test]
     fn a_part_of_any_name_is_checked_and_a_document_without_parts_is_refused() {
@@ -1114,7 +1114,7 @@ mod tests {
         let err = AgentIdentityRepository::verify_snapshot_document(
             &json!({"learned_md": bad, "in_prompt": {}}),
         )
-        .expect_err("the pre-444 form is not this repository's");
+        .expect_err("the pre-459 form is not this repository's");
         assert!(format!("{err:?}").contains("snapshot.parts"), "{err:?}");
     }
 

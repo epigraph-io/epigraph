@@ -297,8 +297,8 @@ async fn the_definer_is_owned_pinned_content_free_and_granted_to_the_request_rol
         full.iter().any(|c| c == "part_contents bytea[]"),
         "CALIBRATION: 161's read returns the contents: {full:?}"
     );
-    // 268's columns, in its order: an API built before 444 selects them by
-    // name. Then 444's.
+    // 268's columns, in its order: an API built before 459 selects them by
+    // name. Then 459's.
     let want = [
         "agent_id uuid",
         "relation text",

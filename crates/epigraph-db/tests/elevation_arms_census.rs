@@ -157,7 +157,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     (
         "agent_prompt_snapshot_parts",
-        "the parts of an agent prompt snapshot (444): written only by the attestor's \
+        "the parts of an agent prompt snapshot (459): written only by the attestor's \
          registration definer, read only through the prompt-history definers, which have their \
          own admin arm",
     ),

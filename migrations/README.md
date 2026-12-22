@@ -7400,7 +7400,7 @@ the commit that closes it. No block is open.
   `docs/runbooks/438-undo.sql`. **Deploy order:** either order with the binary, after the release
   that introduces the verb. **Applied to throwaway databases only, NOT to any deployed database.**
 
-- **444**: `prompt_snapshot_named_parts` (backlog e869518f; design note
+- **459**: `prompt_snapshot_named_parts` (backlog e869518f; design note
   `docs/architecture/prompt-snapshot-parts.md`). A prompt snapshot names its parts instead of having
   four file columns. New `agent_prompt_snapshot_parts (snapshot_id, part_name, blob_hash)`
   (append-only, FORCE RLS, no request-role policy; a statement trigger refuses a part set that does
@@ -7408,16 +7408,16 @@ the commit that closes it. No block is open.
   the four file columns go, `group_folder` becomes `context_key`, `runner_version` and `host_sha`
   become `host_meta jsonb`, and `..._one_per_state` is computed over `parts_key`
   (`epigraph_prompt_parts_key`). Every row keeps its id. `epigraph_register_agent_identity` takes
-  `parts` and `host_meta` and still takes the pre-444 document; both forms of the same files are one
+  `parts` and `host_meta` and still takes the pre-459 document; both forms of the same files are one
   snapshot, a mixed one is 22023. `epigraph_agent_prompt_history_meta` keeps 268's columns and
   appends three. **Count guard:** the table must hold exactly 14 rows, else 55000 and nothing
   applied; zero is accepted only where no identity was ever registered (no `agent_succession`, no
   `agent_prompt_blobs`, no `agent.identity_registered` event). md5 preconditions on the nine
   re-stated bodies. Pinned by `epigraph-db/tests/prompt_snapshot_parts.rs`. **Measure first**, as a
-  superuser: `SELECT count(*) FROM agent_prompt_snapshots`. Undo: `docs/runbooks/444-undo.sql`
-  (hosts sending `parts` and post-444 binaries back FIRST; refuses rows the four columns cannot
+  superuser: `SELECT count(*) FROM agent_prompt_snapshots`. Undo: `docs/runbooks/459-undo.sql`
+  (hosts sending `parts` and post-459 binaries back FIRST; refuses rows the four columns cannot
   hold). **Deploy order:** migrate, then the kernel binaries, then a host that sends `parts`; hosts
-  and APIs from before 444 keep working on it. **Applied to throwaway databases only, NOT to any
+  and APIs from before 459 keep working on it. **Applied to throwaway databases only, NOT to any
   deployed database.**
 
 ## `-- no-transaction` migrations

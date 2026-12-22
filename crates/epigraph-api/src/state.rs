@@ -848,7 +848,7 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // same precedent.
     "agent_prompt_blobs",
     "agent_prompt_snapshots",
-    // The named parts of a prompt snapshot (444), on the same precedent.
+    // The named parts of a prompt snapshot (459), on the same precedent.
     "agent_prompt_snapshot_parts",
     "agent_succession",
     // The role-to-group bindings (165), FORCEd by the migration that creates
