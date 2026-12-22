@@ -583,6 +583,7 @@ async fn a_dropped_request_does_not_cut_the_walk_short(pool: PgPool) {
             .clone()
             .with_embedding_service(Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)))),
     );
+    let limit = s.state.ingest_walks.available_permits();
     let (caller, _) = fixture::seed_agent_with_group(&pool, "wt-dropped").await;
     for (path, doi, held, claims, bbas) in [
         (INLINE, "10.9999/wt-dropped-inline", "mass_functions", 5, 2),
@@ -618,6 +619,11 @@ async fn a_dropped_request_does_not_cut_the_walk_short(pool: PgPool) {
             request.await.expect_err("aborted").is_cancelled(),
             "{path}: the request was still open"
         );
+        assert_eq!(
+            s.state.ingest_walks.available_permits(),
+            limit - 1,
+            "{path}: the walk still counts against the limit"
+        );
         lock.rollback().await.expect("release");
 
         eventually("the walk finishes and embeds", || async {
@@ -625,6 +631,7 @@ async fn a_dropped_request_does_not_cut_the_walk_short(pool: PgPool) {
         })
         .await;
         assert_eq!(claims_of(&pool, doi).await.len(), claims, "{path}");
+        assert_eq!(s.state.ingest_walks.available_permits(), limit, "{path}");
     }
 }
 
@@ -673,4 +680,86 @@ async fn an_author_who_cannot_write_its_home_group_is_told_so(pool: PgPool) {
             assert_nothing_written(&pool, &doi, &format!("{case} {path}")).await;
         }
     }
+}
+
+/// Queued walks take their permits and no more: past the limit both routes
+/// answer 503 with `Retry-After` and write nothing, a malformed request is
+/// still told what is wrong, another caller's read is still answered, and the
+/// permits come back when the walks end.
+#[sqlx::test(migrations = "../../migrations")]
+async fn walks_past_the_limit_are_refused_and_reads_still_answer(pool: PgPool) {
+    let s = surfaces(&pool).await;
+    let limit = s.state.ingest_walks.available_permits();
+    assert_eq!(
+        limit,
+        epigraph_api::state::ingest_walk_limit(s.state.db_pool.options().get_max_connections())
+    );
+    let (caller, _) = fixture::seed_agent_with_group(&pool, "wt-limit").await;
+    let (reader, _) = fixture::seed_agent_with_group(&pool, "wt-limit-reader").await;
+    let token = writer(caller);
+    let private = |wait: bool| json!({ "visibility": "private", "wait": wait });
+
+    let lock = hold_writes(&pool, "papers").await;
+    for i in 0..limit {
+        let args = body(INLINE, &format!("10.9999/wt-limit-{i}"), private(false));
+        let (status, answer) = post(&s.router, INLINE, Some(&token), &args).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "walk {i}: {answer}");
+    }
+    eventually("every queued walk is running", || async {
+        waiting_on(&pool, "papers").await == limit as i64
+    })
+    .await;
+
+    for (path, wait) in [(INLINE, false), (INLINE, true), (SPINE, true)] {
+        let doi = "10.9999/wt-limit-over";
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(body(path, doi, private(wait)).to_string()))
+            .unwrap();
+        let resp = s.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path} wait={wait}"
+        );
+        let after = resp.headers().get("retry-after").expect("Retry-After");
+        assert!(
+            after.to_str().unwrap().parse::<u32>().unwrap() > 0,
+            "{path}: {after:?}"
+        );
+        assert_nothing_written(&pool, doi, path).await;
+    }
+    let malformed = body(
+        INLINE,
+        "10.9999/wt-limit-bad",
+        json!({ "visibility": "everyone" }),
+    );
+    let (status, answer) = post(&s.router, INLINE, Some(&token), &malformed).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+
+    let read = Request::builder()
+        .uri("/api/v1/claims?limit=1")
+        .header("authorization", format!("Bearer {}", writer(reader)))
+        .body(Body::empty())
+        .unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(10), s.router.clone().oneshot(read))
+        .await
+        .expect("a read is answered while the walks run")
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+
+    lock.rollback().await.expect("release");
+    eventually("the permits come back", || async {
+        s.state.ingest_walks.available_permits() == limit
+    })
+    .await;
+    for i in 0..limit {
+        assert_eq!(papers_of(&pool, &format!("10.9999/wt-limit-{i}")).await, 1);
+    }
+    let after = body(SPINE, "10.9999/wt-limit-after", private(true));
+    let (status, answer) = post(&s.router, SPINE, Some(&token), &after).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
 }

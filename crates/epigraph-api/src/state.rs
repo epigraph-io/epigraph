@@ -356,6 +356,14 @@ pub struct AppState {
     /// `bin/server.rs` sets it from [`BP_MAX_CONCURRENT_ENV`] at boot.
     #[cfg(feature = "db")]
     pub bp_runs: Arc<tokio::sync::Semaphore>,
+    /// The permits that bound the document walks the write twins run at once
+    /// (`routes::mcp_write_twins`, backlog fff61b9e), waited for and queued
+    /// alike. A walk holds one request-pool connection from its first write to
+    /// its commit; past the limit a walk is refused (503 with `Retry-After`)
+    /// rather than queued. [`ingest_walk_limit`] of the pool in every
+    /// constructor.
+    #[cfg(feature = "db")]
+    pub ingest_walks: Arc<tokio::sync::Semaphore>,
     /// What a textless BBA write aimed at a compound does
     /// (`EPIGRAPH_COMPOUND_WRITE_GUARD`, `epigraph_engine::compound_write_guard`;
     /// read by `POST /api/v1/frames/:id/evidence` and
@@ -582,6 +590,30 @@ fn bp_runs_semaphore(limit: usize) -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(
         limit.min(tokio::sync::Semaphore::MAX_PERMITS),
     ))
+}
+
+/// How many document walks may run at once over a request pool of
+/// `pool_size` connections ([`AppState::ingest_walks`]): a quarter of it, and
+/// at least one, so 2 of the default 10.
+///
+/// A walk keeps one connection for its whole transaction, which for a large
+/// document is minutes, and the same pool answers every other request. A
+/// quarter leaves at least half of a default pool free even while each running
+/// walk briefly takes a second connection (its preflight reads, an embedding
+/// store). It follows the pool's size, so there is no second setting to keep
+/// in step with `EPIGRAPH_DB_MAX_CONNECTIONS`.
+#[cfg(feature = "db")]
+#[must_use]
+pub fn ingest_walk_limit(pool_size: u32) -> usize {
+    (pool_size / 4).max(1) as usize
+}
+
+/// The semaphore behind [`AppState::ingest_walks`] for `pool`.
+#[cfg(feature = "db")]
+fn ingest_walks_semaphore(pool: &PgPool) -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(ingest_walk_limit(
+        pool.options().get_max_connections(),
+    )))
 }
 
 /// The environment variable that switches the guest reads on:
@@ -1517,6 +1549,8 @@ impl AppState {
     #[cfg(feature = "db")]
     pub fn with_db(db_pool: PgPool, config: ApiConfig) -> Self {
         Self {
+            #[cfg(feature = "db")]
+            ingest_walks: ingest_walks_semaphore(&db_pool),
             db_pool,
             scoped: None,
             #[cfg(feature = "db")]
@@ -2162,6 +2196,8 @@ impl AppState {
         propagation_config: PropagationConfig,
     ) -> Self {
         Self {
+            #[cfg(feature = "db")]
+            ingest_walks: ingest_walks_semaphore(&db_pool),
             db_pool,
             scoped: None,
             #[cfg(feature = "db")]
@@ -3054,6 +3090,16 @@ impl Default for ApiConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quarter of the pool, so the walks never hold most of it, and never
+    /// zero, which would refuse every ingest.
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_walk_limit_is_a_quarter_of_the_pool_and_at_least_one() {
+        for (pool, walks) in [(1, 1), (3, 1), (5, 1), (10, 2), (40, 10)] {
+            assert_eq!(ingest_walk_limit(pool), walks, "a pool of {pool}");
+        }
+    }
 
     #[test]
     fn test_default_config() {

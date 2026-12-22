@@ -340,11 +340,15 @@ impl PreparedIngest {
     /// It is tracked ([`crate::background`]), so a front end that drains its
     /// tasks at shutdown waits for it; one that does not loses the walk whole
     /// (it is one transaction).
+    ///
+    /// `held` is dropped when the walk ends, whichever way it ends: a front end
+    /// that limits its walks passes the walk's permit, any other `()`.
     pub fn queue<H: IngestHost>(
         self,
         host: &H,
         viewer: epigraph_db::visibility::Viewer,
         auth: Option<&epigraph_auth::AuthContext>,
+        held: impl Send + 'static,
     ) -> serde_json::Value {
         use tracing::Instrument;
         let answer = queued_response(
@@ -367,6 +371,7 @@ impl PreparedIngest {
         );
         host.ctx().background.spawn(
             async move {
+                let _held = held;
                 let walk = ingest_document_walk(
                     &bg,
                     &viewer,

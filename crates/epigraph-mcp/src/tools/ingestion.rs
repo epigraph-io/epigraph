@@ -123,7 +123,7 @@ async fn ingest_answer(
         .await
         .map_err(from_service)?;
     if !prepared.waits() {
-        return success_json(&prepared.queue(server, viewer, auth));
+        return success_json(&prepared.queue(server, viewer, auth, ()));
     }
     let answer = crate::errors::with_correlation_id("ingest_document", async {
         prepared

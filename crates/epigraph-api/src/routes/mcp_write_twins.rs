@@ -30,6 +30,9 @@
 //! As for the tool, the walk runs in the request unless `wait` is `false`:
 //! then the answer is a 202 with the tool's `queued` body. A waited walk runs in
 //! a task of its own, so a request dropped while it runs does not cut it short.
+//! Both kinds count against [`AppState::ingest_walks`]; a walk past that limit is
+//! a 503 with `Retry-After`. The embeddings a walk leaves behind do not: they
+//! take a connection only to store each vector.
 //! The API does not
 //! drain detached tasks at shutdown, so a queued walk still running when the
 //! process stops is lost WHOLE (it is one transaction) and must be sent again.
@@ -42,6 +45,8 @@
 //! 8.2 records both.
 
 use axum::{extract::State, http::StatusCode, Json};
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument;
 
 use crate::errors::ApiError;
@@ -115,6 +120,27 @@ fn with_note(e: ApiError, note: &str) -> ApiError {
     }
 }
 
+/// The text of the 503 a walk past [`AppState::ingest_walks`] gets.
+pub const TOO_MANY_WALKS: &str =
+    "document ingest (as many documents are being ingested as this API runs at once; nothing was \
+     written, send the request again later)";
+
+/// The `Retry-After` of that 503, in seconds. A walk's length depends on its
+/// document, so this is a polling interval, not an estimate.
+pub const WALK_RETRY_AFTER_SECS: u32 = 15;
+
+/// A permit for one walk from [`AppState::ingest_walks`], or a 503 at once: a walk that waited for its turn
+/// would keep its caller, and its document in memory, waiting too.
+fn walk_permit(walks: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    walks.clone().try_acquire_owned().map_err(|_| {
+        tracing::warn!("document ingest refused: every walk permit is in use");
+        ApiError::Busy {
+            service: TOO_MANY_WALKS,
+            retry_after_secs: WALK_RETRY_AFTER_SECS,
+        }
+    })
+}
+
 /// Run a waited walk in a task of its own, in the request's span, and wait for
 /// its answer.
 ///
@@ -123,10 +149,19 @@ fn with_note(e: ApiError, note: &str) -> ApiError {
 /// had reached, and past the commit that leaves claims whose belief rows and
 /// embeddings were never written. Dropping a `JoinHandle` detaches the task
 /// instead, so a walk that started always finishes, as the tool's does.
+///
+/// The task keeps `permit`, so a walk whose request is gone still counts
+/// against the limit while it runs.
 async fn to_completion<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
     walk: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
-    tokio::spawn(walk.instrument(tracing::Span::current()))
+    let task = async move {
+        let answer = walk.await;
+        drop(permit);
+        answer
+    };
+    tokio::spawn(task.instrument(tracing::Span::current()))
         .await
         .map_err(|e| ApiError::InternalError {
             message: format!("the document-ingest task: {e}"),
@@ -152,13 +187,15 @@ pub async fn ingest_document_inline(
     )
     .await
     .map_err(from_service)?;
+    // After every refusal the preflight makes, so a 503 never hides one.
+    let permit = walk_permit(&state.ingest_walks)?;
     if !prepared.waits() {
         return Ok((
             StatusCode::ACCEPTED,
-            Json(prepared.queue(&host, viewer, Some(&auth))),
+            Json(prepared.queue(&host, viewer, Some(&auth), permit)),
         ));
     }
-    let answer = to_completion(async move {
+    let answer = to_completion(permit, async move {
         prepared
             .run(&host, &viewer, Some(&auth))
             .await
@@ -179,7 +216,9 @@ pub async fn ingest_document_spine(
     Json(params): Json<IngestDocumentSpineParams>,
 ) -> Result<Json<IngestDocumentSpineResponse>, ApiError> {
     let host = McpWriteHost::from_state(&state)?;
-    to_completion(async move {
+    // Its preflight is part of the walk, so a 503 can come before a 400 here.
+    let permit = walk_permit(&state.ingest_walks)?;
+    to_completion(permit, async move {
         epigraph_service::ingest::ingest_document_spine_request(&host, &viewer, params, Some(&auth))
             .await
             .map(Json)
