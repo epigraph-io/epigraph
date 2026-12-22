@@ -2280,7 +2280,11 @@ confidence appears in neither. A refused entry (an unknown methodology or
 evidence_type, a bad label, a refused write) writes nothing, and the other
 entries still land. When every entry is refused, the result is also marked
 isError (a tool result, not a JSON-RPC error) and carries the same body; with
-at least one entry written it is not. If an operator has revoked the personal-group membership
+at least one entry written it is not. An exact replay of a batch that already
+landed (a client that timed out and sent it again) is such a case: every
+entry's evidence_data is already on its claim, so nothing is written, and each
+error entry also carries refusal: 'duplicate_evidence' and the claim_id of the
+claim that holds it. Read those as "already recorded", not as a failure. If an operator has revoked the personal-group membership
 of the calling agent (your own OAuth agent over HTTP, where a caller with no
 authenticated principal cannot write; this server's own agent on stdio), or
 (HTTP) the caller's agent has no live writable membership at all, every

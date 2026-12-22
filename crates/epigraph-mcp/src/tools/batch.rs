@@ -29,8 +29,11 @@ use crate::types::*;
 ///
 /// When EVERY entry was refused the result is marked `is_error`, with the same
 /// body: the call wrote nothing, and a client that reads only the flag must not
-/// take it for a success. One landed entry makes it a success, because a client
-/// that retries a failed call whole would submit that entry again.
+/// take it for a success. That includes an exact replay of a batch that landed:
+/// each entry is refused as `duplicate_evidence` and carries that `refusal` and
+/// the existing `claim_id`, so a client can tell it from a failure. One landed
+/// entry makes it a success, because a client that retries a failed call whole
+/// would submit that entry again.
 pub async fn batch_submit_claims(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
@@ -107,7 +110,9 @@ pub async fn batch_submit_claims(
 /// (with `status: "error"`) in `results`: `{index, error, kind, code}`, the
 /// message the tool would have sent and the kind and refusal code its `data`
 /// names ([`crate::errors::with_kind`], so an error built without a helper
-/// is classified as the dispatcher would classify it).
+/// is classified as the dispatcher would classify it). An entry whose evidence
+/// the claim already holds also carries `refusal: "duplicate_evidence"` and the
+/// `claim_id`, both from that refusal's `data`.
 fn entry_error(index: usize, e: McpError) -> serde_json::Map<String, serde_json::Value> {
     let e = crate::errors::with_kind(e);
     let field = |key: &str| {
@@ -122,6 +127,10 @@ fn entry_error(index: usize, e: McpError) -> serde_json::Map<String, serde_json:
     out.insert("error".into(), serde_json::json!(e.message));
     out.insert("kind".into(), field("kind"));
     out.insert("code".into(), field("code"));
+    if field("error") == "duplicate_evidence" {
+        out.insert("refusal".into(), field("error"));
+        out.insert("claim_id".into(), field("claim_id"));
+    }
     out
 }
 

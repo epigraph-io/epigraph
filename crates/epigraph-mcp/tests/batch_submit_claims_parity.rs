@@ -341,3 +341,43 @@ async fn a_batch_whose_every_entry_is_refused_is_an_error_result(pool: PgPool) {
             .unwrap();
     assert_eq!(n, 0, "a refused entry was written");
 }
+
+/// An exact replay of a batch that landed writes nothing, so it is an
+/// `is_error` result; each entry says it is a duplicate and names the claim
+/// that holds it, so a client that timed out can tell the two apart.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replayed_batch_says_each_entry_is_already_recorded(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let batch = || {
+        batch_params(serde_json::json!({
+            "claims": [
+                {"content": "63e7 replay: the first landed entry", "visibility": "public",
+                 "evidence_data": "63e7 replay evidence one", "evidence_type": "logical"},
+                {"content": "63e7 replay: a second, unrelated landed entry", "visibility": "public",
+                 "evidence_data": "63e7 replay evidence two", "evidence_type": "logical"},
+            ]
+        }))
+    };
+    let first = epigraph_mcp::tools::batch::batch_submit_claims(&server, &viewer, batch(), None)
+        .await
+        .expect("first call");
+    assert_ne!(first.is_error, Some(true));
+    let first = first_text(&first);
+    assert_eq!(first["submitted"], 2, "payload: {first}");
+
+    let replay = epigraph_mcp::tools::batch::batch_submit_claims(&server, &viewer, batch(), None)
+        .await
+        .expect("replay");
+    assert_eq!(replay.is_error, Some(true), "nothing was written");
+    let replay = first_text(&replay);
+    for i in 0..2 {
+        for row in [&replay["results"][i], &replay["error_details"][i]] {
+            assert_eq!(row["refusal"], "duplicate_evidence", "payload: {replay}");
+            assert_eq!(
+                row["claim_id"], first["results"][i]["claim_id"],
+                "payload: {replay}"
+            );
+        }
+    }
+}
