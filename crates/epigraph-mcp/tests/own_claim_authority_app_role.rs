@@ -2003,3 +2003,147 @@ async fn a_borrowed_unmark_audits_its_borrow_with_the_reversal(pool: PgPool) {
         .expect("the writer un-marks it");
     assert_eq!(borrows(&pool).await.len(), 1, "no borrow, no row");
 }
+
+/// An administrative (maintenance) pool that opens no connection until one is
+/// asked for, and whose first connection REVOKES `client`'s `claims:admin`
+/// grant, committed through the superuser `pool`. The un-mark asks for that
+/// connection once, after its gate and before the transaction it commits on
+/// (`admin_cascade_session`), so the grant is gone exactly between the two.
+/// The counter says how many connections were opened.
+async fn maintenance_that_revokes(
+    pool: &PgPool,
+    client: Uuid,
+) -> (PgPool, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use sqlx::Executor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let opened = std::sync::Arc::new(AtomicUsize::new(0));
+    let url = fixture::database_url_for(pool).await;
+    let (superuser, count) = (pool.clone(), opened.clone());
+    let lazy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _meta| {
+            let (superuser, count) = (superuser.clone(), count.clone());
+            Box::pin(async move {
+                conn.execute("SET SESSION AUTHORIZATION epigraph_maintenance")
+                    .await?;
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    set_admin_grant(&superuser, client, false).await?;
+                }
+                Ok(())
+            })
+        })
+        .connect_lazy(&url)
+        .expect("lazy maintenance pool");
+    (lazy, opened)
+}
+
+/// Grant or withdraw `claims:admin` on the client's record.
+async fn set_admin_grant(pool: &PgPool, client: Uuid, granted: bool) -> Result<(), sqlx::Error> {
+    let scopes: &[&str] = if granted { &["claims:admin"] } else { &[] };
+    let done = sqlx::query("UPDATE oauth_clients SET granted_scopes = $2 WHERE id = $1")
+        .bind(client)
+        .bind(scopes)
+        .execute(pool)
+        .await?;
+    assert_eq!(done.rows_affected(), 1, "the client's record");
+    Ok(())
+}
+
+/// A borrowed un-mark whose caller loses `claims:admin` between the gate and
+/// the transaction the un-mark commits on is refused THERE
+/// (`BorrowedUnmarkAudit::check`): a denial, the claim still the duplicate it
+/// was, no audit row and no un-mark cascade row. POSITIVE CONTROL: the grant
+/// back, the same call on the same server lands with its one audit row, so
+/// nothing but the refused audit stopped the first.
+///
+/// Red when `check` answers Ok though the audit row was not written: the
+/// un-mark then commits with nothing recorded.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unmark_whose_borrow_audit_is_refused_leaves_the_duplicate(pool: PgPool) {
+    use std::sync::atomic::Ordering;
+    // This server holds no maintenance pool: the mark defers its cascade.
+    let (marker, server_agent) = app_role_server(&pool).await;
+    let w = borrow_cast(&pool, server_agent).await;
+    let (h, _) = fixture::seed_agent_with_group(&pool, "refused-audit-writer").await;
+    add_member(&pool, w.server_group, h, "writer").await;
+    let canonical = claim_of(&pool, w.x, w.server_group, "public", "the canonical").await;
+    let dup = claim_of(&pool, w.x, w.server_group, "public", "the duplicate").await;
+    mark_duplicate(
+        &marker,
+        &viewer(&pool, h).await,
+        dedup_params(dup, canonical),
+        Some(&human(h, &["claims:write"])),
+    )
+    .await
+    .expect("the writer marks it, no borrow");
+
+    let (maintenance, opened) = maintenance_that_revokes(&pool, w.token.client_id).await;
+    let url = fixture::database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool")
+            .with_maintenance_pool(maintenance);
+    let server = build_scoped_test_server(
+        fixture::downgraded_pool(&pool, "epigraph_app").await,
+        scoped,
+    );
+    assert_eq!(
+        server.server_agent_id().await.expect("server agent"),
+        w.server_agent,
+        "CALIBRATION: the registered server agent lends the stamp"
+    );
+    let mark = |pool: PgPool| async move {
+        sqlx::query_as::<_, (bool, Option<Uuid>, Option<String>, Option<Uuid>)>(
+            "SELECT is_current, supersedes, retired_kind, retired_into FROM claims WHERE id = $1",
+        )
+        .bind(dup)
+        .fetch_one(&pool)
+        .await
+        .expect("the duplicate")
+    };
+    let marked = mark(pool.clone()).await;
+    assert_eq!(
+        marked,
+        (
+            false,
+            Some(canonical),
+            Some("identity".to_string()),
+            Some(canonical)
+        ),
+        "CALIBRATION: a marked duplicate"
+    );
+    assert_eq!(
+        opened.load(Ordering::SeqCst),
+        0,
+        "CALIBRATION: the grant is live when the un-mark starts"
+    );
+
+    let err = unmark(&pool, &server, &w.token, dup)
+        .await
+        .expect_err("the grant is gone when the un-mark's audit is written");
+    assert_eq!(
+        opened.load(Ordering::SeqCst),
+        1,
+        "CALIBRATION: the gate passed; the refusal came after the administrative connection \
+         opened: {err:?}"
+    );
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert!(err.message.contains("ADM02"), "{err:?}");
+    assert_eq!(mark(pool.clone()).await, marked, "still the duplicate");
+    assert_eq!(borrows(&pool).await, vec![], "no audit row");
+    assert_eq!(
+        cascade_agents(&pool, "cascade.admin_applied", &[dup]).await,
+        vec![],
+        "no un-mark was applied"
+    );
+
+    set_admin_grant(&pool, w.token.client_id, true)
+        .await
+        .expect("grant again");
+    unmark(&pool, &server, &w.token, dup)
+        .await
+        .expect("POSITIVE CONTROL: with the grant live the un-mark lands");
+    assert!(is_current(&pool, dup).await, "current again");
+    assert_eq!(borrows(&pool).await, vec![(dup, w.a, w.server_agent)]);
+}
