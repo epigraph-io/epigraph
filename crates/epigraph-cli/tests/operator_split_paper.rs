@@ -779,3 +779,132 @@ async fn a_work_of_two_groups_fits_no_row_and_is_refused(pool: PgPool) {
     assert!(!manifest.exists());
     assert_eq!(edge_tenancies(&pool, &[t, x, y]).await, before);
 }
+
+/// Which end of a recorded edge the racing session narrows.
+#[derive(Clone, Copy)]
+enum End {
+    MergedPaper,
+    Claim,
+}
+
+/// Split narrowly, then narrow `end` in a session that has NOT committed when
+/// the reversal starts. The reversal must wait for that session and then
+/// leave the end's edges the group's.
+async fn a_reversal_waits_for_an_uncommitted_narrowing(pool: &PgPool, end: End) {
+    let (agent, group) = fixture::seed_agent_with_group(pool, "split-paper-race").await;
+    let merged = paper(pool, "unknown").await;
+    let t = fixture::seed_public_claim(pool, agent, "split thesis, raced").await;
+    let x = fixture::seed_group_claim(pool, agent, group, "split atom, raced").await;
+    decomposes(pool, t, x).await;
+    for claim in [t, x] {
+        ingest_edges(pool, merged, claim, agent).await;
+    }
+    let works = scratch("works.tsv");
+    std::fs::write(&works, format!("{t}\tmixed\n")).unwrap();
+    let manifest = scratch("split.jsonl");
+    let merged_arg = merged.to_string();
+    let mut args = vec!["split-paper", "--paper", &merged_arg, "--works", p(&works)];
+    args.extend(["--work-visibility", "narrowest", "--apply"]);
+    args.extend(["--confirm-count", "4", "--manifest-out", p(&manifest)]);
+    args.extend(["--reason", "test"]);
+    let apply = run_op(pool, &args).await;
+    assert_eq!(apply.code, 0, "{}", apply.show());
+
+    let (sql, id) = match end {
+        End::MergedPaper => (
+            "UPDATE papers SET visibility = 'group', owner_group_id = $2 WHERE id = $1",
+            merged,
+        ),
+        End::Claim => (
+            "UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1",
+            t,
+        ),
+    };
+    let mut narrowing = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *narrowing)
+        .await
+        .unwrap();
+    sqlx::query(sql)
+        .bind(id)
+        .bind(group)
+        .execute(&mut *narrowing)
+        .await
+        .expect("narrow the end");
+
+    let url = fixture::database_url_for(pool).await;
+    let mut child = Command::new(BIN)
+        .args(["reverse-split-paper", "--manifest", p(&manifest), "--apply"])
+        .args(["--lock-timeout", "60s"])
+        .env("RUST_LOG", "warn")
+        .env_remove("DATABASE_URL")
+        .env_remove("MAINTENANCE_DATABASE_URL")
+        .env(DSN_ENV, &url)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn epigraph-operator");
+    // Until the reversal waits on the narrowing session, or ends without
+    // having waited.
+    let mut waited = false;
+    for _ in 0..300 {
+        waited = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
+                             WHERE a.datname = current_database() \
+                               AND $1 = ANY(pg_blocking_pids(a.pid)))",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waited || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    narrowing.commit().await.expect("the narrowing commits");
+    let out = child.wait_with_output().expect("reversal output");
+    let shown = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{shown}");
+    let public: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_type = 'paper' AND source_id = $1 \
+            AND target_id = $2 AND visibility = 'public'",
+    )
+    .bind(merged)
+    .bind(t)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(public, 0, "an edge wider than its narrowed end: {shown}");
+    assert!(
+        waited,
+        "the reversal did not wait for the narrowing: {shown}"
+    );
+    assert_eq!(asserted_rows(pool, merged).await, 2, "moved back: {shown}");
+}
+
+/// Every `asserts` edge of `paper`, whoever may read it.
+async fn asserted_rows(pool: &PgPool, paper: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_type = 'paper' AND source_id = $1 \
+            AND relationship = 'asserts'",
+    )
+    .bind(paper)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_waits_for_the_merged_paper_being_narrowed(pool: PgPool) {
+    a_reversal_waits_for_an_uncommitted_narrowing(&pool, End::MergedPaper).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_waits_for_a_claim_being_narrowed(pool: PgPool) {
+    a_reversal_waits_for_an_uncommitted_narrowing(&pool, End::Claim).await;
+}

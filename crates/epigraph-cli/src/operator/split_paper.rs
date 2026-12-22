@@ -110,6 +110,9 @@
 //! recorded one back where both ends are public and the edge still has the
 //! tenancy the split left it; any other edge keeps what the trigger derives,
 //! and an edge left narrower than recorded is counted.
+//! The claims and papers those ends are stay locked against a tenancy change
+//! from before the first re-point until the commit, so an end narrowed
+//! meanwhile is either seen by the reversal or narrows the restored edge.
 //! Then each paper row the run CREATED is deleted, only while no edge names
 //! it any more (a row something else uses since is kept and counted). A dry
 //! reversal rolls back. A second reversal changes nothing.
@@ -889,6 +892,51 @@ async fn repoint(
     Ok(moved)
 }
 
+/// Lock, `FOR SHARE` until the transaction ends, every row whose tenancy the
+/// reversal derives an edge from: the recorded claims, the papers the edges
+/// run from and go back to, and the papers the run created. A recorded edge
+/// has no other end: the reversal re-points only `paper -> claim` edges.
+///
+/// A lock on the edge alone does not order a reversal against a narrowing of
+/// an end: the narrowing writes no edge that already carries its group, and
+/// does not see an edge that has yet to be pointed at its paper.
+///
+/// Claims before papers, and both before the edges. A narrowing locks its
+/// node and then that node's edges; a widening act locks its claims, their
+/// edges, then the papers asserting them. Papers first would let the reversal
+/// hold a paper such an act waits for while waiting for that act's claim.
+/// `--apply` takes the merged paper first (it finds the claims through it),
+/// and share locks do not conflict with these. Statements after this one read
+/// what a transaction waited for has committed (READ COMMITTED).
+async fn lock_ends(
+    conn: &mut PgConnection,
+    edges: &[EdgeLine],
+    created: &[Uuid],
+) -> anyhow::Result<()> {
+    let claims: BTreeSet<Uuid> = edges.iter().map(|l| l.claim).collect();
+    let papers: BTreeSet<Uuid> = edges
+        .iter()
+        .flat_map(|l| [l.from, l.to])
+        .chain(created.iter().copied())
+        .collect();
+    for (sql, ids) in [
+        (
+            "SELECT 1 FROM public.claims WHERE id = ANY($1) ORDER BY id FOR SHARE",
+            claims,
+        ),
+        (
+            "SELECT 1 FROM public.papers WHERE id = ANY($1) ORDER BY id FOR SHARE",
+            papers,
+        ),
+    ] {
+        sqlx::query(sql)
+            .bind(ids.into_iter().collect::<Vec<_>>())
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// The tenancy each of the edges `ids` has now.
 async fn edge_tenancies(
     conn: &mut PgConnection,
@@ -1320,10 +1368,14 @@ async fn reverse_inner(
         ..ReverseReport::default()
     };
     let mut tx = conn.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(lock_timeout)
         .execute(&mut *tx)
         .await?;
+    lock_ends(&mut tx, edges, created).await?;
     let ids: Vec<Uuid> = edges.iter().map(|l| l.edge).collect();
     sqlx::query("SELECT 1 FROM public.edges WHERE id = ANY($1) ORDER BY id FOR UPDATE")
         .bind(&ids)
