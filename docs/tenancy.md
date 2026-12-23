@@ -2689,8 +2689,20 @@ about it.** The rest stay as they are, item state `skipped`:
 one.** A plan gives back only what it moved: reverting a plan that found the
 claim already in the group leaves the claim there, and reverting the plan that
 moved it then puts it back. If the older plan was reverted first, it is done and
-has left the claim private. Publish such a claim with the publish act
-(`publicize_claims`); no revert brings it back.
+has left the claim private in the target group; no revert brings it back. The
+older plan's audit row for the move says how it stood before
+(`before_visibility`), and that decides what to do:
+
+- `public`: publish it with the publish act (`publicize_claims`).
+- `group`: it was private to another group, so do not publish it. No route names
+  that group; an operator reads `before_owner_group_id` on the older plan's item.
+  Preview a plan over the claim with that group as the target and `on_conflict`
+  `reassign`, and apply it. You must be an admin of both groups.
+
+A plan covers a claim it moved or found already in its target group. A claim it
+skipped for any other reason, for example because the claim stood in another
+group by then, or that it never reached, is not covered by it: a revert of the
+plan that moved the claim puts the claim back.
 
 **A `workflows` row** stays private while any claim it executes at levels 0 to 2 is
 private at the end of the revert, whoever keeps it private, also a claim that is
