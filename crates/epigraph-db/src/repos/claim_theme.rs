@@ -1363,7 +1363,9 @@ impl ClaimThemeRepository {
     ///
     /// Uses a CTE: find claims with embeddings but no theme_id, assign each
     /// to the nearest theme centroid via pgvector `<=>`. Returns count assigned.
-    /// Call in a loop until it returns 0.
+    /// Call in a loop until it returns 0. A batch takes the lowest ids first,
+    /// so which claims a capped run places is determined, and
+    /// [`Self::preview_unthemed_assignment`] can preview them.
     pub async fn assign_unthemed_batch<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         _viewer: &crate::visibility::Viewer,
@@ -1374,6 +1376,7 @@ impl ClaimThemeRepository {
                 SELECT id, embedding \
                 FROM claims \
                 WHERE embedding IS NOT NULL AND theme_id IS NULL \
+                ORDER BY id \
                 LIMIT $1 \
             ), \
             nearest AS ( \
@@ -1402,9 +1405,9 @@ impl ClaimThemeRepository {
     /// every claim with an embedding and no theme that `viewer` may read, the
     /// theme whose centroid is nearest (the same `<=>` ordering the writer
     /// uses), counted per theme, largest first. `limit` caps how many unthemed
-    /// claims are looked at (`None`: all of them); with a cap the claims are
-    /// whichever the scan meets first, as in the writer's own `LIMIT`, so a
-    /// capped preview is a sample, not a promise about which rows a batch takes.
+    /// claims are looked at (`None`: all of them); with a cap they are the lowest
+    /// ids, the order the writer takes them in, so a capped preview covers the
+    /// claims a run capped at the same number places.
     ///
     /// A row with `theme_id = None` counts claims no theme can take because no
     /// theme has a centroid (the writer leaves those unthemed).
@@ -1425,6 +1428,7 @@ impl ClaimThemeRepository {
                  SELECT c.embedding FROM claims c \
                   WHERE c.theme_id IS NULL AND c.embedding IS NOT NULL \
                     /* {VISIBILITY:c} */ \
+                  ORDER BY c.id \
                   LIMIT $1 \
              ), nearest AS ( \
                  SELECT (SELECT ct.id FROM claim_themes ct \

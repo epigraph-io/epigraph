@@ -19,8 +19,8 @@
 //! `ClaimThemeRepository::preview_unthemed_assignment` with the writer's own
 //! nearest-centroid ordering; centroids are not recomputed between batches, so
 //! an `--apply` places claims exactly so). With `--max-batches N` the preview
-//! covers the first `N * --batch-size` claims the scan meets: a sample, since
-//! the writer's batches take whichever rows the scan meets first.
+//! covers the first `N * --batch-size` claims in id order, the order the
+//! writer's batches take them in.
 //!
 //! `--apply` assigns in batches of `--batch-size` (1 to 1000), each committed
 //! on its own, until a batch assigns nothing or `--max-batches` batches have
