@@ -1657,10 +1657,8 @@ async fn repair_marked_duplicate(
     // collision guards skip the claim-to-claim records too: an edge that never
     // moves cannot collide, and retracting it would drop the record. Read
     // before the re-points, which can move the step's `executes` edge.
-    let is_step = !retired_steps(&mut *conn, &[dup_uuid], &[canon_uuid])
-        .await?
-        .is_empty();
-    let (record_labels, record_relationships) = step_record_sets(is_step);
+    let steps = retired_steps(&mut *conn, &[dup_uuid], &[canon_uuid]).await?;
+    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
     let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
         .iter()
         .map(|s| (*s).to_string())
@@ -2308,6 +2306,7 @@ async fn repair_marked_duplicate(
     .fetch_all(&mut *conn)
     .await?;
     let resourced_rows_ids: Vec<Uuid> = resourced_rows.iter().map(|r| r.0).collect();
+    record_moved_steps(&mut *conn, &steps, canon_uuid).await?;
 
     // The BP factor graph (backlog ddb231b7). The act's retirement of the
     // duplicate deleted every factor naming it (`claims_deactivate_factors`),

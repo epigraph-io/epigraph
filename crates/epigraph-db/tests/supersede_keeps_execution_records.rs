@@ -35,6 +35,12 @@
 //! `step_record_sets` emptied; the dedup and merge tests also fail with the
 //! endpoint types unbound; the two ordinary-claim tests fail when every claim
 //! is classed as a step.
+//!
+//! The step test reads the retired claim, and on a replay the record the first
+//! run kept of it (`record_moved_steps`), never the replacement: the three tests
+//! that pair an ordinary retired claim with a replacement some workflow
+//! executes fail when `retired_steps` asks the replacement too, and the replay
+//! halves of the step tests fail without the record.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -649,6 +655,136 @@ async fn consolidate_leaves_execution_records_on_the_retired_step(pool: PgPool) 
         );
         replay_merge(&pool, merged, &sources).await;
     }
+}
+
+/// Every record of `s` names `replacement`, not `retired`, and is in force.
+async fn assert_records_moved(
+    pool: &PgPool,
+    s: &ClaimRecords,
+    retired: Uuid,
+    replacement: Uuid,
+    what: &str,
+) {
+    for (source, target) in ends(pool, &s.records).await {
+        assert!(
+            source != retired
+                && target != retired
+                && (source == replacement || target == replacement),
+            "{what}: ({source}, {target}) names the replacement {replacement}"
+        );
+    }
+    assert_eq!(
+        live(pool, &s.records).await,
+        s.records.len() as i64,
+        "{what}: every record is in force"
+    );
+}
+
+/// The step test reads the RETIRED claim: an ordinary duplicate hands its
+/// observations, with their edge BBAs, to a canonical that is itself a
+/// workflow step. The replay moves an observation the first run did not see.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ordinary_duplicate_of_a_step_moves_its_observations(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "rec-dedup-into-step").await;
+    let dup = claim_of(&pool, author, group, "measure the yield").await;
+    let canonical = claim_of(&pool, author, group, "S1: measure the yield").await;
+    executed_by_a_workflow(&pool, canonical).await;
+    let first = seed_claim_records(&pool, author, group, dup).await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ('rec-into-step', ARRAY['h0','h1']::text[]) \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("seed a frame");
+    for slot in [first.records[0], first.records[1], first.control] {
+        sqlx::query(
+            "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, slot_kind, slot_id, \
+                                         masses) \
+             VALUES ($1, $2, $3, 'edge', $4, '{\"0\":0.6,\"0,1\":0.4}'::jsonb)",
+        )
+        .bind(dup)
+        .bind(frame)
+        .bind(author)
+        .bind(slot)
+        .execute(&pool)
+        .await
+        .expect("seed an edge BBA");
+    }
+
+    ClaimRepository::mark_duplicate_with_repair(
+        &pool,
+        ClaimId::from_uuid(dup),
+        ClaimId::from_uuid(canonical),
+    )
+    .await
+    .expect("mark_duplicate");
+    assert_records_moved(&pool, &first, dup, canonical, "the mark").await;
+    let bbas: Vec<Uuid> =
+        sqlx::query_scalar("SELECT claim_id FROM mass_functions WHERE frame_id = $1")
+            .bind(frame)
+            .fetch_all(&pool)
+            .await
+            .expect("the edge BBAs");
+    assert_eq!(
+        bbas,
+        vec![canonical; 3],
+        "each supporting edge's BBA followed its edge"
+    );
+
+    let late = seed_claim_records(&pool, author, group, dup).await;
+    replay_dedup(&pool, dup, canonical).await;
+    assert_records_moved(&pool, &late, dup, canonical, "the replay").await;
+}
+
+/// A merge of a step and an ordinary claim, replayed: the step's `executes` is
+/// on the merged claim by then, and still marks only the step. An observation
+/// left on each source moves from the ordinary one and stays on the step.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_replay_classes_each_source_as_the_first_run_did(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "rec-merge-replay").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    let ordinary = claim_of(&pool, author, group, "the yield rises with heat").await;
+    let workflow = executed_by_a_workflow(&pool, step).await;
+    let sources = [step, ordinary];
+    let merged = merge(&pool, &sources, author).await;
+    let executes: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT target_id FROM edges WHERE source_id = $1 AND relationship = 'executes'",
+    )
+    .bind(workflow)
+    .fetch_all(&pool)
+    .await
+    .expect("the executes edge");
+    assert_eq!(executes, vec![merged], "fixture: the merge moved it");
+
+    let on_step = seed_claim_records(&pool, author, group, step).await;
+    let on_ordinary = seed_claim_records(&pool, author, group, ordinary).await;
+    let before = ends(&pool, &on_step.records).await;
+    for run in ["the replay", "a second replay"] {
+        replay_merge(&pool, merged, &sources).await;
+        assert_records_moved(&pool, &on_ordinary, ordinary, merged, run).await;
+        assert_records_stay(&before, &ends(&pool, &on_step.records).await, step);
+        assert_eq!(
+            ends(&pool, &[on_step.control]).await,
+            vec![(on_step.supporter, merged)],
+            "{run}: the step's control supports moved, so the replay ran"
+        );
+    }
+}
+
+/// A workflow that executes the RESTATEMENT of an ordinary claim does not make
+/// the retired claim a step for a later replay of the supersession.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replay_ignores_a_workflow_that_executes_only_the_replacement(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "rec-later-step").await;
+    let old = claim_of(&pool, author, group, "measure the yield").await;
+    let head = supersede_act(&pool, author, group, old).await;
+    cascade(&pool, old, head).await;
+    executed_by_a_workflow(&pool, head).await;
+
+    let late = seed_claim_records(&pool, author, group, old).await;
+    cascade(&pool, old, head).await;
+    assert_records_moved(&pool, &late, old, head, "the replay").await;
 }
 
 /// The done-condition of backlog 4cca5b35: a step superseded with an actual, an

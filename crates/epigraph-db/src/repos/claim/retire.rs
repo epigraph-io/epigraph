@@ -1066,10 +1066,8 @@ async fn migrate_superseded_edges(
     // Execution records stored as claims stay on the STEP they ran (see
     // `EXECUTION_RECORD_CLAIM_LABELS`). Read before the re-points below, which
     // can move the `executes` edge that marks the step.
-    let is_step = !retired_steps(&mut *conn, &[old_uuid], chain)
-        .await?
-        .is_empty();
-    let (record_labels, record_relationships) = step_record_sets(is_step);
+    let steps = retired_steps(&mut *conn, &[old_uuid], chain).await?;
+    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
 
     // Migrate incoming edges: redirect edges pointing TO old claim to point
     // to new claim. `NOT (source_type = 'claim' AND source_id = ANY($10))` is
@@ -1157,6 +1155,7 @@ async fn migrate_superseded_edges(
         .fetch_all(&mut *conn)
         .await?;
 
+    record_moved_steps(&mut *conn, &steps, new_uuid).await?;
     Ok(SupersedeEdgeMigration {
         retargeted,
         resourced,

@@ -1773,38 +1773,87 @@ pub(crate) const EXECUTION_RECORD_CLAIM_LABELS: &[&str] = &["actual", "observati
 /// endpoint; the same step test as [`EXECUTION_RECORD_CLAIM_LABELS`].
 pub(crate) const STEP_EXECUTION_RECORD_RELATIONSHIPS: &[&str] = &["deviates_from"];
 
+/// Whether claim `c` is a workflow step by its own row and edges: it has a
+/// `step_lineage_id`, or a workflow `executes` it.
+const OWN_STEP_SQL: &str = "(c.step_lineage_id IS NOT NULL \
+      OR EXISTS (SELECT 1 FROM edges x \
+                  WHERE x.source_type = 'workflow' AND x.target_type = 'claim' \
+                    AND x.relationship = 'executes' AND x.target_id = c.id))";
+
 /// Which of the `retired` claims are workflow STEPS, for
 /// [`EXECUTION_RECORD_CLAIM_LABELS`] and
-/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`]: a claim with a `step_lineage_id`,
-/// or one a workflow `executes`. The `executes` test covers the `replacements`
-/// too, because a replacement of a public step moves that edge, and the
-/// deferred replay must classify the retired claim as the first run did.
+/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`]: a claim that is one by itself
+/// ([`OWN_STEP_SQL`]), or one an earlier run of the same replacement found to
+/// be one ([`record_moved_steps`]). A replacement that is a step says nothing
+/// about the claim it replaces: a dedup's canonical, or a merged claim holding
+/// another source's `executes`, can be one while the retired claim is not.
 ///
-/// Call it before the re-points it classifies for.
+/// Call it before the re-points it classifies for, which can move the
+/// `executes` edge, and [`record_moved_steps`] after them.
 pub(crate) async fn retired_steps(
     conn: &mut sqlx::PgConnection,
     retired: &[Uuid],
     replacements: &[Uuid],
 ) -> Result<Vec<Uuid>, DbError> {
-    Ok(sqlx::query_scalar(
-        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read classifies the retired claims for the edge migration that follows.
-        SELECT c.id FROM claims c
-         WHERE c.id = ANY($1)
-           AND (c.step_lineage_id IS NOT NULL
-                OR EXISTS (SELECT 1 FROM edges x
-                            WHERE x.source_type = 'workflow' AND x.target_type = 'claim'
-                              AND x.relationship = 'executes'
-                              AND (x.target_id = c.id OR x.target_id = ANY($2))))"#,
-    )
+    let text = |ids: &[Uuid]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+    Ok(sqlx::query_scalar(&format!(
+        "-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read classifies the retired claims for the edge migration that follows.\n\
+         SELECT c.id FROM claims c \
+          WHERE c.id = ANY($1) \
+            AND ({OWN_STEP_SQL} \
+                 OR c.id::text IN (SELECT r.details->>'subject_id' FROM security_events r \
+                                    WHERE r.event_type = $2 AND r.agent_id IS NULL \
+                                      AND r.details->>'subject_id' = ANY($3) \
+                                      AND r.details->>'replacement_id' = ANY($4)))"
+    ))
     .bind(retired)
-    .bind(replacements)
+    .bind(crate::repos::admin_cascade::EVENT_MOVED_STEP)
+    .bind(text(retired))
+    .bind(text(replacements))
     .fetch_all(&mut *conn)
     .await?)
 }
 
-/// ([`EXECUTION_RECORD_CLAIM_LABELS`], [`STEP_EXECUTION_RECORD_RELATIONSHIPS`])
-/// as bind values when the retired claim is a step, else two empty sets, which
-/// match no edge.
+/// Record, for a later replay's [`retired_steps`], each of `steps` that the
+/// re-points just run left without its own mark of being one: its `executes`
+/// edge moved onto `replacement`, and nothing on the edge says whose it was.
+/// Written in the re-points' transaction, so it exists exactly when they
+/// happened; a step that keeps a mark of its own needs none.
+///
+/// Privileged session only, like the re-points (117 refuses a `cascade.*` row
+/// from any other).
+pub(crate) async fn record_moved_steps(
+    conn: &mut sqlx::PgConnection,
+    steps: &[Uuid],
+    replacement: Uuid,
+) -> Result<(), DbError> {
+    if steps.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(&format!(
+        "INSERT INTO security_events (event_type, agent_id, success, details) \
+         SELECT $1, NULL, true, \
+                jsonb_build_object('cause', 'step_replaced', 'subject_id', c.id::text, \
+                                   'replacement_id', $3::text) \
+           FROM claims c \
+          WHERE c.id = ANY($2) AND NOT {OWN_STEP_SQL} \
+            AND NOT EXISTS (SELECT 1 FROM security_events r \
+                             WHERE r.event_type = $1 AND r.agent_id IS NULL \
+                               AND r.details->>'subject_id' = c.id::text \
+                               AND r.details->>'replacement_id' = $3::text)"
+    ))
+    .bind(crate::repos::admin_cascade::EVENT_MOVED_STEP)
+    .bind(steps)
+    .bind(replacement)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The labels and relationships that keep an execution record on a retired
+/// claim ([`EXECUTION_RECORD_CLAIM_LABELS`],
+/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`]), as bind values when that claim is a
+/// step, else two empty sets, which match no edge.
 pub(crate) fn step_record_sets(is_step: bool) -> (Vec<String>, Vec<String>) {
     let when_step = |set: &[&str]| -> Vec<String> {
         set.iter()
@@ -10957,6 +11006,7 @@ async fn migrate_consolidated_edges(
         out.migrated = resourced;
         out.migrated.extend(retargeted);
     }
+    record_moved_steps(&mut *tx, &steps, merged_id).await?;
     Ok(out)
 }
 
