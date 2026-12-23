@@ -126,7 +126,7 @@ pub const SIGNER_DISPLAY_NAME: &str = "epigraph-api-signer";
 /// The boot line when no key is configured.
 pub const UNSIGNED_AT_BOOT: &str = "EPIGRAPH_API_SIGNING_KEY_FILE is not set: HTTP edge \
      writers insert their edges UNSIGNED, and the HTTP claim writers (claims, signed packets, \
-     hypotheses, conventions) insert their claims UNSIGNED. Provision \
+     hypotheses, conventions, shared skills) insert their claims UNSIGNED. Provision \
      the API's own signing key to attest them (ruling R-50).";
 
 /// The API's edge signing key: its signer and the agent recorded as

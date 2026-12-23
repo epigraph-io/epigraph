@@ -354,13 +354,6 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
          answer: a revoked or reader membership is refused, never revived (migration 105).",
     ),
     (
-        "epigraph-api/src/routes/conventions.rs",
-        "default_decl_for_author_pool",
-        1,
-        "`share_skill`'s shared copy on `state.db_pool` (unstamped), as the system agent. \
-         Definer answer.",
-    ),
-    (
         "epigraph-api/src/routes/hypothesis.rs",
         "default_decl_for_author_pool",
         1,

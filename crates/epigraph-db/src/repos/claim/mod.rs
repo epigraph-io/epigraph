@@ -6951,6 +6951,40 @@ impl ClaimRepository {
         row.map(ClaimRow::into_claim).transpose()
     }
 
+    /// The id of a CURRENT claim with this `content_hash` owned by
+    /// `owner_group`, by any author, among those `viewer` may read. `None`
+    /// when there is none.
+    ///
+    /// The dedup probe of a write whose unit is the owning team, not the
+    /// author (`POST /api/v1/skills/share`). A caller that inserts on a miss
+    /// first takes [`Self::lock_content_hash_agents`] for `(hash, owner_group)`
+    /// and `(hash, author)`.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    pub async fn find_current_by_content_hash_and_owner(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        content_hash: &[u8],
+        owner_group: Uuid,
+    ) -> Result<Option<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT c.id FROM claims c \
+              WHERE c.content_hash = $1 AND c.owner_group_id = $2 \
+                AND COALESCE(c.is_current, true) \
+                /* {VISIBILITY:c} */ \
+              ORDER BY c.created_at, c.id LIMIT 1",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(content_hash)
+            .bind(owner_group);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(&mut *conn).await?)
+    }
+
     /// Serialize every find-then-insert of one `(content_hash, agent_id)` for
     /// the rest of the caller's CURRENT TRANSACTION.
     ///
@@ -6995,10 +7029,13 @@ impl ClaimRepository {
     /// (`if_not_exists=false`), the legacy content-hash creates
     /// ([`Self::create_conn`], and [`Self::create`] / [`Self::create_with_tx`],
     /// which delegate to it), [`Self::consolidate_act_conn`]'s "identical
-    /// merged claim already exists" probe, and the `method_search` maintenance
-    /// binary in `epigraph-cli`. Each takes it BEFORE the find that decides its
-    /// insert, and before any row lock of its own. `create_conn` and
-    /// `method_search` first run an unlocked find that answers only a hit.
+    /// merged claim already exists" probe, the `method_search` maintenance
+    /// binary in `epigraph-cli`, and `POST /api/v1/skills/share`, which locks
+    /// its author's pair and, because its unit is the owning team, also the pair
+    /// with the TEAM's id in the agent's place.
+    /// Each takes it BEFORE the find that decides its insert, and before any row
+    /// lock of its own. `create_conn` and `method_search` first run an unlocked
+    /// find that answers only a hit.
     ///
     /// Writers that do not take it:
     ///

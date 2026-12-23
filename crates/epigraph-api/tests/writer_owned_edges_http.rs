@@ -463,9 +463,8 @@ async fn hierarchical_and_relate_are_the_callers_and_a_mixed_edge_is_decided_by_
 /// Brief 4.4: a registered handler that already holds a viewer writes its
 /// in-scope edge on a transaction stamped with the caller's viewer.
 /// `share_skill` (claim -> claim SHARED_BY) and `forget_convention`
-/// (evidence -> claim REFUTES) write every other statement on the raw pool
-/// (autocommit, no transaction to split), so their edge statement alone moved
-/// to `AppState::write_as`. The edge is the caller's, and the caller (not a
+/// (evidence -> claim REFUTES) write everything on one `AppState::write_as`
+/// transaction. The edge is the caller's, and the caller (not a
 /// bystander) can retract it on the application role.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_viewer_holding_handlers_edge_is_the_callers(pool: PgPool) {
@@ -475,15 +474,32 @@ async fn a_viewer_holding_handlers_edge_is_the_callers(pool: PgPool) {
     let (w, w_g) = seed_agent_with_group(&pool, "http-sharer-w").await;
     let (z, _) = seed_agent_with_group(&pool, "http-bystander-z").await;
     let workflow = seed_public_claim(&pool, author, "w12b http shared workflow").await;
+    sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = $1")
+        .bind(workflow)
+        .execute(&pool)
+        .await
+        .expect("label the workflow");
     let convention = seed_public_claim(&pool, author, "w12b http convention").await;
 
-    // share_skill: the SHARED_BY edge is W's.
+    // share_skill: the copy is the team's, its SHARED_BY edge is W's.
+    let team: Uuid = sqlx::query_scalar(
+        "WITH g AS (INSERT INTO groups (display_name, did_key, public_key, kind) \
+                    VALUES ('w12b sharers', 'did:epigraph:test-team:' || $1::text, \
+                            decode(repeat('ab', 32), 'hex'), 'team') RETURNING id) \
+         INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         SELECT g.id, $1, ''::bytea, 0, 'writer' FROM g RETURNING group_id",
+    )
+    .bind(w)
+    .fetch_one(&pool)
+    .await
+    .expect("a team W writes");
     let (status, Json(shared)) = share_skill(
         write_scope(),
         ViewerExtractor(viewer(&pool, w).await),
         State(state.clone()),
         Json(ShareSkillRequest {
             workflow_id: workflow,
+            group_id: Some(team),
         }),
     )
     .await

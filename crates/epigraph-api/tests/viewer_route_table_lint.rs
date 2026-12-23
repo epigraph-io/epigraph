@@ -639,8 +639,8 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
     ("computation.rs", 2),
     // 2 -> 1 (backlog 1c822492): `learn_convention`'s inline
     // `UPDATE claims SET labels` became `ClaimRepository::update_labels_conn`
-    // on the caller's stamped transaction. `share_skill`'s remains.
-    ("conventions.rs", 1),
+    // on the caller's stamped transaction. 1 -> 0, key removed (backlog
+    // d7368e01): so did `share_skill`'s.
     // 2 -> 0, key removed (backlog 04ab6607): `create_hypothesis`'s VOI cache
     // and `promote_hypothesis`'s status flip became
     // `HypothesisRepository::{set_voi_score_conn, mark_promoted_conn}`
@@ -709,9 +709,6 @@ const ROUTE_LAYER_CLAIM_WRITE_CLASSES: &[(&str, &str, usize, &str)] = &[
         2,
         DOCUMENTED_EXCEPTION,
     ),
-    // The labels of the workflow claim `share_skill` just created as the
-    // system agent.
-    ("conventions.rs", "share_skill", 1, CREATED_IN_REQUEST),
     ("reasoning.rs", "cleanup", 1, TEST_CODE),
     // Clearing a claim's signature is an operator scope act
     // (`claims:revoke-signature`), audited in `claim_signature_revocations`,

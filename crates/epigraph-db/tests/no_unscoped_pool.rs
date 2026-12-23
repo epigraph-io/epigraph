@@ -972,7 +972,11 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 55 -> 54 (backlog 82d84fc9): the cluster `overview` holds a `Viewer` and
 /// recomputes its aggregates on the caller's `AppState::read_as` connection
 /// (`routes/graph.rs` 1 -> 0, key DELETED: `HIGH_WATER_FILES` falls by one).
-const HIGH_WATER: usize = 54;
+/// 54 -> 53 (backlog d7368e01): `share_skill` reads the workflow and writes its
+/// copy on the caller's `AppState::write_as` transaction
+/// (`routes/conventions.rs` 1 -> 0, key DELETED: `HIGH_WATER_FILES` falls by
+/// one with it).
+const HIGH_WATER: usize = 53;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1058,7 +1062,8 @@ const HIGH_WATER: usize = 54;
 /// 23 -> 22 when `routes/conflicts.rs` reached zero (backlog 30c84267).
 /// 22 -> 21 when `routes/activities.rs` reached zero (backlog 30c84267).
 /// 21 -> 20 when `routes/graph.rs` reached zero (backlog 82d84fc9).
-const HIGH_WATER_FILES: usize = 20;
+/// 20 -> 19 when `routes/conventions.rs` reached zero (backlog d7368e01).
+const HIGH_WATER_FILES: usize = 19;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1176,10 +1181,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // that serves `routes/workflows.rs::list_workflows` — one signature change
     // for two converted sites in two files. 3 -> 2 (backlog 1c822492):
     // `learn_convention` writes every row on the caller's `AppState::write_as`
-    // transaction and holds no `pool` alias. 2 -> 1 (backlog
-    // d7368e01): nor does `forget_convention`. The one that remains,
-    // `share_skill`, WRITES.
-    ("routes/conventions.rs", 1),
+    // transaction and holds no `pool` alias. 2 -> 0 (backlog d7368e01): nor
+    // do `forget_convention` and `share_skill`, so the key is GONE, not zeroed.
     // 7 until U012 (concurrent match-candidate decides), which removed the
     // promote arm's own `EdgeRepository::create_symmetric_if_absent(&state.db_pool, …)`:
     // the edge is now written inside `MatchCandidateRepo::promote_if_pending`,
@@ -1573,7 +1576,7 @@ fn the_scan_root_resolves_and_is_not_empty() {
     // (backlog a9ef44ac); conversions lowered it further (backlog 30c84267).
     // The exact-match test below still checks every key.
     let measured = measure();
-    // 20 files once `routes/graph.rs` left (backlog 82d84fc9), so the floor is
+    // 19 files once `routes/conventions.rs` left (backlog d7368e01), so the floor is
     // 15; it only has to catch a scan that broke.
     assert!(
         measured.len() > 15,

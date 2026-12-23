@@ -22,7 +22,8 @@ the operator's ruling, stored as claims and edges. See
 
 Who signs: the MCP server signs the claims its submission tools write with
 its own key, and the HTTP API signs the claims its submission routes write
-(claims, signed packets, hypotheses, conventions) with the API's own key once
+(claims, signed packets, hypotheses, conventions, shared skills) with the API's
+own key once
 `EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). A
 hypothesis is signed when its author is the caller. The signer is recorded
 apart from the author.
