@@ -1404,9 +1404,25 @@ enum Command {
         #[arg(long)]
         operator: Uuid,
         /// The group rows are taken from. Default: the operator's personal
-        /// group. Otherwise a group `--operator` is a live admin of.
+        /// group. Otherwise a group `--operator` is a live admin of (not
+        /// required under `--override-personal-source`).
         #[arg(long)]
         from_group: Option<Uuid>,
+        /// An audited operator OVERRIDE of a private move, naming the OWNER
+        /// (a person's agent id) of the `--from-group` personal group: only
+        /// with `--from-visibility group --visibility group`. It admits that
+        /// person's own personal group as the source, which a private move
+        /// otherwise refuses whoever administers it, when the group is
+        /// active and that registered human operator's own personal group,
+        /// the owner is a live member of `--target-group`, the target is an
+        /// active team group `--operator` (a registered human operator)
+        /// administers, and `--ruling` and `--reason` are given, on the dry
+        /// run too. The operator need not administer the source. The run
+        /// prints every live member of the source (SOURCE-MEMBER), naming
+        /// each who loses read; the manifest header and the audit row record
+        /// the owner. Reversed exactly by `reown-reverse --manifest`.
+        #[arg(long, requires = "from_group")]
+        override_personal_source: Option<Uuid>,
         /// Where to write the undo manifest. Must not exist. Written and
         /// fsynced before any write under `--apply`.
         #[arg(long)]
@@ -3137,6 +3153,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         after_manifest,
         operator: op,
         from_group,
+        override_personal_source,
         manifest_out,
         apply,
         confirm_count,
@@ -3165,6 +3182,7 @@ async fn main_inner() -> anyhow::Result<i32> {
             batch_size: *batch_size,
             lock_timeout: lock_timeout.clone(),
             from_seed: false,
+            override_personal_source: *override_personal_source,
         };
         reown_workflows::validate(&o)?;
         let names = reown_workflows::read_names(&o)?;
@@ -3239,6 +3257,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 batch_size: *batch_size,
                 lock_timeout: common.lock_timeout.clone(),
                 from_seed: true,
+                override_personal_source: None,
             };
             reown_workflows::validate(&o)?;
             Some((None, Some(o)))
