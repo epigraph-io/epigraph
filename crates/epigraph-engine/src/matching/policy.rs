@@ -73,7 +73,6 @@ impl Policy {
         lo: Uuid,
         hi: Uuid,
         f: &MatchFeatures,
-        features_json: serde_json::Value,
         status: &str,
         verdict: Option<&Verdict>,
     ) -> anyhow::Result<UpsertOutcome> {
@@ -87,7 +86,7 @@ impl Policy {
             lo,
             hi,
             f.score,
-            features_json,
+            serde_json::to_value(f)?,
             status,
             Some(self.run_id),
             column_verdict,
@@ -137,7 +136,6 @@ impl Policy {
         // the `decided_at` guard covers the decision as a whole. Do not
         // reintroduce a follow-up UPDATE here: an out-of-band verdict write is
         // exactly the defect this replaced.
-        let features_json = serde_json::to_value(f)?;
 
         // `auto_promote` gates BOTH the edge write (below) AND whether the
         // candidate is committed (`promoted`) or staged for human review
@@ -165,7 +163,7 @@ impl Policy {
         };
         let mut tx = self.pool.begin().await?;
         let candidate = self
-            .upsert_candidate(&mut tx, lo, hi, f, features_json, status, verdict.as_ref())
+            .upsert_candidate(&mut tx, lo, hi, f, status, verdict.as_ref())
             .await?;
         if let (false, true, Some(relationship)) =
             (candidate.decided, self.auto_promote, relationship)
