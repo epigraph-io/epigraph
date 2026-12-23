@@ -88,6 +88,17 @@
 //! asks again). `--dry-run` and `--plan` only read it. A parent whose text
 //! changes is asked again.
 //!
+//! # Exit status
+//!
+//! 0 when everything asked for was done; 1 when a model call failed
+//! (`LLM-ERROR`, or an `llm_error` retarget verdict), a write failed
+//! (`FAILED`, or a retarget entry with an `ERROR` line) or a plan line was
+//! refused (`REFUSED`), after the rest of the work and the whole report. A
+//! model answer that leads to no write (`NO-ANSWER`, `SINGLETON`, `CYCLE`,
+//! `REFUSED-ATTACH`) is an outcome, not a failure. Re-applying a plan to
+//! retry its failed lines refuses the lines that are already applied, so that
+//! run exits 1 as well: read the `REFUSED` lines, or cut the plan down.
+//!
 //! # Running as an agent (`--as-agent <agent id>`; backlog 9a877b7c)
 //!
 //! Without the flag the binary is a maintenance job: it connects through
@@ -1172,14 +1183,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 distinct_count(run.plan.iter().map(|e| e.parent_id)),
             );
             eprintln!("manifest: {}", manifest.display());
-            if !apply {
+            let unasked = run
+                .plan
+                .iter()
+                .filter(|e| e.verdict == epigraph_cli::retarget::verdict::LLM_ERROR)
+                .count();
+            if apply {
+                print_applied(&run.applied);
+            } else {
                 eprintln!(
                     "dry run: nothing written. Re-run with --apply, or --apply-plan {}",
                     manifest.display()
                 );
-                return Ok(());
             }
-            print_applied(&run.applied);
+            fail_if_any(&[
+                (unasked, "edges whose model call failed"),
+                (entries_with_errors(&run.applied), "entries with errors"),
+            ])?;
         }
         Mode::RetargetApplyPlan(manifest) => {
             let plan = read_retarget_manifest(&manifest)?;
@@ -1203,6 +1223,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &open_challenges(pool, viewer, &parents).await?,
                 distinct_count(parents.iter().copied()),
             );
+            fail_if_any(&[(entries_with_errors(&applied), "entries with errors")])?;
         }
         Mode::ApplyPlan(path) => {
             let planned = read_plan_jsonl(&path)?;
@@ -1240,6 +1261,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 totals.atoms,
                 totals.edges
             );
+            fail_if_any(&[
+                (totals.failed.len(), "plan lines failed"),
+                (drifted.len(), "plan lines refused"),
+            ])?;
         }
         Mode::Enumerate | Mode::Plan(_) | Mode::Run => {
             let filters = EligibilityFilters {
@@ -1398,7 +1423,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     path.display(),
                     path.display()
                 );
-                return Ok(());
+                return fail_if_any(&[(gaps.llm_error.len(), "claims whose model call failed")]);
             }
             let totals = run_decomposition_batches(
                 db,
@@ -1424,9 +1449,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "decompose complete: {} atoms, {} decomposes_to edges",
                 totals.atoms, totals.edges
             );
+            // A failed WRITE already ended the run inside the call above.
+            fail_if_any(&[(
+                totals.gaps.llm_error.len(),
+                "claims whose model call failed",
+            )])?;
         }
     }
     Ok(())
+}
+
+/// The run's exit status: an error (exit 1) naming every non-zero count, once
+/// the work that could be done is done and the report is printed.
+///
+/// Counted here is work that was asked for and not done: a model call that
+/// failed, a write that failed, a reviewed plan line that was refused. An
+/// answer is not a failure, whatever it says: `NO-ANSWER`, `SINGLETON`,
+/// `CYCLE` and `REFUSED-ATTACH` lines leave the exit status at 0.
+fn fail_if_any(counts: &[(usize, &str)]) -> Result<(), Box<dyn std::error::Error>> {
+    let parts: Vec<String> = counts
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    Err(format!("incomplete: {} (each is named above)", parts.join(", ")).into())
+}
+
+/// How many `--retarget` entries were left with at least one error.
+fn entries_with_errors(applied: &[epigraph_cli::retarget::AppliedEntry]) -> usize {
+    applied.iter().filter(|a| !a.errors.is_empty()).count()
 }
 
 /// Load `--singleton-ledger`. A mode that records verdicts (a normal run,
