@@ -63,6 +63,17 @@
 //! discard a live cross-frame result. They are reported under
 //! [`CascadeReport::unchanged`], so the caller can see the cache was kept.
 //!
+//! **A compound's cache is never written here** (backlog 34ce3bac). A
+//! compound's belief is a query over its leaves, so its cache is no fold of its
+//! own BBAs and has no cache-owner frame
+//! ([`MassFunctionRepository::cache_owner_frame_for_claim`]): the edge wire and
+//! the BBA retraction leave it alone, and so does this cascade. The BBA the
+//! retracted source froze onto the compound still goes; the compound's cache is
+//! neither refolded from the BBAs that remain nor vacated when none does, and
+//! the compound is reported under [`CascadeReport::unchanged`]. Whether a claim
+//! is a compound is decided on the whole graph, whatever the session can see
+//! ([`crate::compound_write_guard::is_compound`]).
+//!
 //! **Lock order.** Each edge's holders are locked (their `claims` rows, in id
 //! order) before the edge's BBAs are deleted, and each target before it is
 //! refolded or vacated ([`MassFunctionRepository::lock_claim_for_refold`]): the
@@ -179,8 +190,9 @@ pub struct CascadeReport {
     /// lie.
     pub unbacked: Vec<Uuid>,
     /// Repair candidates the cascade wrote NOTHING to although they hold BBAs
-    /// or a cache, so their cache is left as it was (backlog 541d7104): no BBA
-    /// on the repaired frame (the claim is backed only on another frame), a
+    /// or a cache, so their cache is left as it was (backlog 541d7104): a
+    /// compound, whose cache is no fold of its own BBAs (backlog 34ce3bac), no
+    /// BBA on the repaired frame (the claim is backed only on another frame), a
     /// fold that admitted none of them with nothing to vacate, a write the
     /// database declined because the session does not own the claim's cache
     /// (migration 114), or a vacate of a cache with no BBA behind it that
@@ -1012,6 +1024,11 @@ pub async fn sweep_retired_source_bbas(
 /// invalidation may commit; see [`invalidate_and_rewire`]. Rolled back rather
 /// than kept so that `repair_targets` still makes (and reports) the one final
 /// write strictly last, and a vacated cache is still reported as `unbacked`.
+///
+/// A compound is probed with the same writes ([`refold_on_repair_frames`],
+/// past [`refold_repair_target`]'s compound guard) although `repair_targets`
+/// leaves its cache alone: the probe asks what the caller may write, and that
+/// answer does not depend on the claim's role.
 async fn repair_one(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1022,7 +1039,7 @@ async fn repair_one(
         .begin()
         .await
         .map_err(|e| format!("savepoint for the repair probe: {e}"))?;
-    let outcome = match refold_repair_target(&mut probe, viewer, frame_id, target_id).await {
+    let outcome = match refold_on_repair_frames(&mut probe, viewer, frame_id, target_id).await {
         Ok(true) => Ok(()),
         Ok(false) => match bbas_left_for_cache(&mut probe, viewer, target_id).await {
             Ok(false) => match claim_holds_belief_cache(&mut probe, target_id).await {
@@ -1056,7 +1073,38 @@ async fn lock_holders(
     Ok(())
 }
 
-/// Refold `target_id`'s cache for a repair, on the frame its edge BBAs sit on.
+/// Refold `target_id`'s cache for a repair ([`refold_on_repair_frames`]),
+/// unless it is a compound: a compound's cache is no fold of its own BBAs, so
+/// nothing is written (`Ok(false)`; backlog 34ce3bac, the module doc).
+///
+/// The guard is the compound predicate and not "the handed frame owns the
+/// cache": a claim left with only ingest-template rows has no owner frame
+/// either, and its cache must still be refolded, or it would keep the retired
+/// supporter's influence.
+///
+/// Returns whether a cache was written.
+async fn refold_repair_target(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    frame_id: Uuid,
+    target_id: Uuid,
+) -> Result<bool, String> {
+    if is_compound_target(&mut *conn, target_id).await? {
+        return Ok(false);
+    }
+    refold_on_repair_frames(conn, viewer, frame_id, target_id).await
+}
+
+async fn is_compound_target(
+    conn: &mut sqlx::PgConnection,
+    target_id: Uuid,
+) -> Result<bool, String> {
+    crate::compound_write_guard::is_compound(conn, target_id)
+        .await
+        .map_err(|e| format!("compound check of {target_id}: {e}"))
+}
+
+/// Refold `target_id`'s cache on the frame its edge BBAs sit on.
 ///
 /// A HYPOTHESIS files its edge BBAs on its status frame (backlog 4146768d,
 /// [`crate::promotion::hypothesis_filing_frame`]), so that is the frame its
@@ -1071,7 +1119,7 @@ async fn lock_holders(
 /// agree on the frame.
 ///
 /// Returns whether a cache was written (as [`recompute_claim_belief_on_frame`]).
-async fn refold_repair_target(
+async fn refold_on_repair_frames(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     frame_id: Uuid,
@@ -1105,6 +1153,9 @@ async fn refold_repair_target(
 /// so an ordinary `mark_duplicate` of two BBA-free claims arrives here with
 /// nothing to repair, and listing it under `targets` would assert a repair
 /// that did not happen.
+///
+/// A compound is never written: it is listed under
+/// [`CascadeReport::unchanged`] while it holds a BBA or a cache.
 ///
 /// A candidate that keeps BBAs but whose refold wrote nothing
 /// (`recompute_claim_belief_on_frame` answers `Ok(false)`, and
@@ -1160,7 +1211,9 @@ async fn repair_targets(
                         report.targets.push(target_id);
                         false
                     }
-                    UnbackedOutcome::BbasLeft | UnbackedOutcome::VacateDeclined => {
+                    UnbackedOutcome::BbasLeft
+                    | UnbackedOutcome::VacateDeclined
+                    | UnbackedOutcome::KeptCompound => {
                         report.unchanged.push(target_id);
                         true
                     }
@@ -1203,17 +1256,24 @@ async fn mark_unbacked_if_evidence_free(
         Ok(true) => UnbackedOutcome::BbasLeft,
         Ok(false) => match claim_holds_belief_cache(&mut *conn, claim_id).await {
             Ok(false) => UnbackedOutcome::NothingToClear,
-            Ok(true) => match vacate_unbacked(&mut *conn, viewer, claim_id).await {
-                Ok(true) => UnbackedOutcome::Vacated,
-                // The database declined the write: migration 114's non-owner
-                // rule (a cache recorded on another frame, or on none, is not
-                // re-pointed to `binary_truth` by a non-owner). Backlog
-                // 541d7104: reported, not silently dropped.
-                Ok(false) => UnbackedOutcome::VacateDeclined,
+            Ok(true) => match is_compound_target(&mut *conn, claim_id).await {
+                Ok(true) => UnbackedOutcome::KeptCompound,
                 Err(e) => {
                     report.note_error(&format!("vacate unbacked belief on {claim_id}"), e);
                     UnbackedOutcome::Failed
                 }
+                Ok(false) => match vacate_unbacked(&mut *conn, viewer, claim_id).await {
+                    Ok(true) => UnbackedOutcome::Vacated,
+                    // The database declined the write: migration 114's non-owner
+                    // rule (a cache recorded on another frame, or on none, is not
+                    // re-pointed to `binary_truth` by a non-owner). Backlog
+                    // 541d7104: reported, not silently dropped.
+                    Ok(false) => UnbackedOutcome::VacateDeclined,
+                    Err(e) => {
+                        report.note_error(&format!("vacate unbacked belief on {claim_id}"), e);
+                        UnbackedOutcome::Failed
+                    }
+                },
             },
             Err(e) => {
                 report.note_error(&format!("read the cache of {claim_id}"), e);
@@ -1302,6 +1362,10 @@ enum UnbackedOutcome {
     /// none, to `binary_truth`). The cache is left as it was; reported as
     /// [`CascadeReport::unchanged`].
     VacateDeclined,
+    /// The claim is a compound with no BBA left and a cache. The cache is no
+    /// fold of the BBA that went (backlog 34ce3bac), so it is left as it was;
+    /// reported as [`CascadeReport::unchanged`].
+    KeptCompound,
     /// The claim has no BBA (as this session sees it) and no derived cache
     /// this session can read. Nothing was written and nothing is reported.
     NothingToClear,

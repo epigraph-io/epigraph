@@ -457,11 +457,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["ClaimRepository::mark_duplicate_with_repair_conn"],
     ),
     // keyed: whether the claim (whose BBAs the fn just read through its
-    // viewer) holds a cache to vacate; the vacate itself is handed the viewer.
+    // viewer) holds a cache to vacate, and the write guard's whole-graph
+    // compound check (migration 193); the vacate itself is handed the viewer.
     (
         "retraction_cascade.rs",
         "mark_unbacked_if_evidence_free",
-        &["claim_holds_belief_cache"],
+        &["claim_holds_belief_cache", "is_compound_target"],
+    ),
+    // keyed: the write guard's whole-graph compound check (migration 193).
+    (
+        "retraction_cascade.rs",
+        "refold_repair_target",
+        &["is_compound_target"],
     ),
     (
         "retraction_cascade.rs",
@@ -497,11 +504,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "bba_sources_for_rows",
         &["AgentRepository::humans_of"],
     ),
-    // privileged: the supersede dry-run delta and its K10/R-131/R-173 blocks.
+    // privileged: the supersede dry-run delta and its K10/R-131/R-173 blocks,
+    // with the cascade's own compound check.
     (
         "supersede_delta.rs",
         "delta_block",
-        &["SupersedeDeltaRepository::claim_cache_rows"],
+        &[
+            "SupersedeDeltaRepository::claim_cache_rows",
+            "compound_write_guard::is_compound",
+        ],
     ),
     (
         "supersede_delta.rs",

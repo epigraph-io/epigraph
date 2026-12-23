@@ -2327,8 +2327,8 @@ pub async fn recompute_widened_claim_cached_belief(
 /// (`DerivationScopeRepository::compound_cache_could_have_folded`), the
 /// cache is VACATED ([`write_vacuous_cache`]: Bel 0, Pl 1, BetP .5), not
 /// refolded: no fold writes a compound's cache (its belief is a
-/// query over its leaves), and the vacate is the one write a compound's cache
-/// already takes (the retraction cascade's unbacked arm). It needs no frame,
+/// query over its leaves), and this vacate is the one write a recompute makes to
+/// it, because a hidden input must not reach the wider audience. It needs no frame,
 /// so no frame the caller cannot read can stop the act. Otherwise (no
 /// inadmissible input, a cache written before every such input, no cache, a
 /// template-only claim) nothing is written, as before.
@@ -2831,8 +2831,9 @@ pub async fn vacate_atom_cache(
 /// [`vacate_atom_cache`] calls it after its refusal ladder (not current,
 /// compound, AEF input). The retraction cascade's unbacked arm
 /// (`crate::retraction_cascade`) calls it after its own, narrower checks:
-/// no BBA left on any frame, and a cache present. It does NOT apply that
-/// ladder, so it also vacates a compound's or a retired duplicate's cache.
+/// no BBA left on any frame, a cache present, and not a compound (backlog
+/// 34ce3bac). It does NOT apply the rest of that ladder, so it also vacates a
+/// retired duplicate's cache.
 ///
 /// Returns whether the cache took it: `false` when the database declined the
 /// write (migration 114's non-owner rule, see

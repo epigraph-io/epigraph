@@ -28,6 +28,7 @@
 //!   back is re-derived from its live rows: one a held claim shares (two
 //!   claims withdrawn onto it, one superseded since), and one whose cache was
 //!   written since the withdrawal;
+//! * a compound holder's cache is written by neither run (backlog 34ce3bac);
 //! * a claim row another session holds does not stall the reversal: it is
 //!   HELD (exit 3) after `--lock-timeout`.
 
@@ -875,6 +876,62 @@ async fn the_reversal_re_derives_a_holder_written_since(pool: PgPool) {
     assert!(
         close(b, holder_before.0) && close(pl, holder_before.1) && close(p, holder_before.2),
         "the holder ({b:?}, {pl:?}, {p:?}) is not where it began {holder_before:?}"
+    );
+    drop_login(&pool, &role).await;
+}
+
+/// A COMPOUND holder (backlog 34ce3bac): its cache is its leaves', not a fold
+/// of the rows a withdrawn claim's edge left on it. The withdrawal removes the
+/// row and leaves the cache; a cache written since (a leaf moved) is what the
+/// reversal keeps, where [`the_reversal_re_derives_a_holder_written_since`]
+/// re-derives a plain holder.
+#[sqlx::test(migrations = "../../migrations")]
+async fn neither_the_withdrawal_nor_the_reversal_writes_a_compound_holders_cache(pool: PgPool) {
+    let w = world(&pool).await;
+    let atom = fixture::seed_public_claim(&pool, w.operator, "wdr atom").await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'decomposes_to')",
+    )
+    .bind(w.holder)
+    .bind(atom)
+    .execute(&pool)
+    .await
+    .expect("make the holder a compound");
+    let (role, dsn) = maintenance_login(&pool).await;
+    let dir = TempDir::new();
+    let holder_before = cache(&pool, w.holder).await;
+    let (manifest, _) = applied(&w, &dir, &dsn).await;
+    assert!(
+        row_image(&pool, w.holder_row).await.is_none(),
+        "the withdrawn claim's row is still removed from the compound"
+    );
+    assert_eq!(
+        cache(&pool, w.holder).await,
+        holder_before,
+        "the withdrawal wrote the compound's cache"
+    );
+
+    sqlx::query("UPDATE claims SET belief = 0.123 WHERE id = $1")
+        .bind(w.holder)
+        .execute(&pool)
+        .await
+        .expect("a later write of the compound's own");
+    let since = cache(&pool, w.holder).await;
+    let r = reverse(&dsn, &manifest, w.operator, true);
+    assert!(r.ok(), "{r}");
+    assert!(
+        r.stdout.contains("REPAIR\trecomputed=0\tunchanged=1"),
+        "{r}"
+    );
+    assert!(
+        row_image(&pool, w.holder_row).await.is_some(),
+        "the row is back"
+    );
+    assert_eq!(
+        cache(&pool, w.holder).await,
+        since,
+        "the reversal wrote the compound's cache"
     );
     drop_login(&pool, &role).await;
 }
