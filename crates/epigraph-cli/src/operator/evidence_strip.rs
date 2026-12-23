@@ -65,7 +65,9 @@
 //! is, not its holder's alone ([`Keys`]). It only counts: no option takes a
 //! row held for want of a proof. The same is printed for the signers of the rows
 //! to strip, and for every proven row whether an enrolled key proved it or only
-//! the agent's own ([`Rows`]).
+//! the agent's own ([`Rows`]). It also prints how many prompt snapshots it read
+//! for those signers: a role that may read the table but is shown none of its
+//! rows gets no error, only a count that is too low.
 //!
 //! The strip cannot be undone from the graph, so the match is exact and
 //! everything else is counted and left alone: a sealed row, a row whose
@@ -1073,6 +1075,8 @@ pub struct Census {
     pub held: BTreeMap<&'static str, Held>,
     /// The keys of the signers of [`Self::by_signer`] and [`Self::held`].
     pub keys: BTreeMap<Uuid, Keys>,
+    /// The distinct prompt snapshots read for them.
+    pub snapshots: usize,
     /// Every row of [`Self::held`]: the hash of the text it holds, and its
     /// label.
     held_rows: BTreeMap<Uuid, (String, &'static str)>,
@@ -1188,6 +1192,8 @@ struct SignerKeys {
     no_proof: HashSet<Vec<u8>>,
     /// Those of them that [`Holder::gives`].
     derived: HashSet<Vec<u8>>,
+    /// The distinct (agent, model, prompt hash) read of their holders.
+    snapshots: usize,
 }
 
 impl SignerKeys {
@@ -1334,6 +1340,7 @@ async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
+    out.snapshots = snapshots.len();
     let mut prompts: HashMap<Uuid, Vec<(String, String)>> = HashMap::new();
     for (agent, model, hash) in snapshots {
         prompts.entry(agent).or_default().push((model, hash));
@@ -1672,6 +1679,7 @@ pub async fn census(
     let signers: BTreeSet<Uuid> = signers.copied().flatten().collect();
     let keys = read_keys(&mut tx, &signers).await?;
     c.keys = signers.iter().map(|a| (*a, keys.count(*a))).collect();
+    c.snapshots = keys.snapshots;
     tx.rollback().await?;
     Ok(c)
 }
@@ -1771,6 +1779,10 @@ pub fn describe(c: &Census) -> Vec<String> {
         out.push(format!("    signers named: {distinct}"));
         out.extend(c.signer_lines("      ", &h.signers));
     }
+    out.push(format!(
+        "distinct prompt snapshots read for the signers of the rows to strip and held: {}",
+        c.snapshots
+    ));
     out.push(format!(
         "figure rows holding an image or caption (never touched here): {}",
         c.figures

@@ -2188,6 +2188,9 @@ async fn a_signer_is_proven_only_by_a_key_of_its_own(pool: PgPool) {
             let dry = run_op(&pool, &["strip-evidence-passages"]).await;
             let strips = format!("to_strip: {}\n", u8::from(*proves));
             assert!(dry.stdout.contains(&strips), "{name}: {}", dry.show());
+            // Its signer's, or those of the agent whose key the signer enrolled.
+            let read = format!("to strip and held: {}\n", u8::from(*name == "snapshot"));
+            assert!(dry.stdout.contains(&read), "{name}: {}", dry.show());
             let held = dry.stdout.contains(&format!("{label}{row})"));
             assert_eq!(held, !proves, "{name}: {}", dry.show());
             sqlx::query("DELETE FROM evidence WHERE id = $1")
