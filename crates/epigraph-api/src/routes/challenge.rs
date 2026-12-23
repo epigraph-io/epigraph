@@ -722,6 +722,9 @@ pub async fn resolve_challenge(
         {
             ApiError::from(e)
         }
+        _ if e.is_deadlock() => ApiError::Conflict {
+            reason: epigraph_db::DEADLOCK_RETRY.to_string(),
+        },
         // CR02: missing OR unreadable, one answer (R-CH1b).
         Some("P0002") => not_found(),
         // CR03 (not a writer of the claim's group); CR01 / CR05 cannot reach
@@ -869,6 +872,9 @@ pub async fn withdraw_challenge(
             .map_err(|e| match sqlstate(&e).as_deref() {
                 // RSV09: a conflict's challenge, in its own words.
                 _ if matches!(e, epigraph_db::DbError::Refused { .. }) => ApiError::from(e),
+                _ if e.is_deadlock() => ApiError::Conflict {
+                    reason: epigraph_db::DEADLOCK_RETRY.to_string(),
+                },
                 // 170's guard (CR07): the session principal is not the
                 // challenger, or the row is no longer unresolved.
                 Some("42501") => forbidden(WITHDRAW_NOT_CHALLENGER),

@@ -501,3 +501,43 @@ async fn a_rol01_under_the_resolution_is_the_callers_coded_denial(pool: PgPool) 
         .expect("read the challenge");
     assert_eq!(state, "pending", "nothing was resolved");
 }
+
+/// Two acts that wait for each other: the one the database rolls back is told
+/// to send it again, for a resolution and for a withdrawal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deadlock_is_answered_as_retry(pool: PgPool) {
+    let (server, server_agent, server_viewer) = app_role_server(&pool).await;
+    let server_group = personal_group_of(&pool, server_agent).await;
+    let (_outsider, out_token, out_viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let claim = public_claim_in(&pool, server_agent, server_group, "a claim").await;
+    let id = outsiders_challenge(&server, &out_viewer, &out_token, claim).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_deadlock() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01'; END $$; \
+         GRANT EXECUTE ON FUNCTION test_deadlock() TO PUBLIC; \
+         CREATE TRIGGER test_deadlock BEFORE UPDATE ON challenges \
+         FOR EACH ROW EXECUTE FUNCTION test_deadlock();",
+    )
+    .execute(&pool)
+    .await
+    .expect("a deadlock on demand");
+    let resolved =
+        resolve_challenge(&server, &server_viewer, resolve(id, "accepted", None), None).await;
+    let withdrawn = epigraph_mcp::tools::challenges::withdraw_challenge(
+        &server,
+        &out_viewer,
+        serde_json::from_value(serde_json::json!({ "challenge_id": id })).expect("params"),
+        Some(&out_token),
+    )
+    .await;
+    for (what, r) in [("resolve", resolved), ("withdraw", withdrawn)] {
+        let e = r.expect_err("rolled back");
+        assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{what}: {e:?}");
+        assert!(e.message.contains("retry"), "{what}: {e:?}");
+        assert_eq!(
+            e.data.as_ref().map(|d| d["retryable"].clone()),
+            Some(serde_json::json!(true)),
+            "{what}: {e:?}"
+        );
+    }
+}

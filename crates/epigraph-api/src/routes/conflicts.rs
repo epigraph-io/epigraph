@@ -390,6 +390,10 @@ pub async fn resolve_conflict(
         move |e: epigraph_db::DbError| {
             if e.is_write_authority_refusal() || matches!(e, epigraph_db::DbError::Refused { .. }) {
                 ApiError::from(e)
+            } else if e.is_deadlock() {
+                ApiError::Conflict {
+                    reason: epigraph_db::DEADLOCK_RETRY.to_string(),
+                }
             } else if crate::errors::db_is_insufficient_privilege(&e) {
                 tracing::warn!(
                     target: "tenancy.scoped_write",

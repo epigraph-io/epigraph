@@ -409,6 +409,32 @@ async fn a_withdrawn_challenge_is_409(pool_opts: PgPoolOptions, conn_opts: PgCon
     );
 }
 
+/// Two acts that wait for each other: the one the database rolls back is told
+/// to send it again, for a resolution and for a withdrawal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deadlock_is_answered_as_retry(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) {
+    let w = world(pool_opts, conn_opts).await;
+    let theirs = outsiders_challenge(&w, w.public).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_deadlock() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01'; END $$; \
+         GRANT EXECUTE ON FUNCTION test_deadlock() TO PUBLIC; \
+         CREATE TRIGGER test_deadlock BEFORE UPDATE ON challenges \
+         FOR EACH ROW EXECUTE FUNCTION test_deadlock();",
+    )
+    .execute(&w.pool)
+    .await
+    .expect("a deadlock on demand");
+    let scopes = &["claims:write"];
+    let resolved = resolve_as(&w, w.owner, scopes, theirs, json!({"state": "rejected"})).await;
+    let path = format!("/api/v1/challenges/{theirs}/withdraw");
+    let withdrawn = post(&w, w.outsider, scopes, &path, json!({})).await;
+    for (what, (s, b)) in [("resolve", resolved), ("withdraw", withdrawn)] {
+        assert_eq!(s, 409, "{what}: {b}");
+        assert!(b.contains("retry"), "{what}: {b}");
+    }
+}
+
 /// R-CH1b: a challenge on a claim the caller cannot read answers EXACTLY like
 /// a random id: same 404, same body with the id replaced; nothing written.
 ///

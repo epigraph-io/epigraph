@@ -438,6 +438,9 @@ pub async fn resolve_challenge(
                 })),
             };
         }
+        if e.is_deadlock() {
+            return challenge_deadlock(challenge_id);
+        }
         match e
             .unclassified_database_error()
             .and_then(sqlx::error::DatabaseError::code)
@@ -484,6 +487,19 @@ pub async fn resolve_challenge(
 /// The `data.rule` of [`challenge_not_challenger`] and
 /// [`challenge_settled`].
 pub const CHALLENGE_WITHDRAWAL_RULE: &str = "challenge_withdrawal_is_the_challengers_own_act";
+
+/// The one answer here that is worth sending again.
+fn challenge_deadlock(challenge_id: uuid::Uuid) -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: std::borrow::Cow::from(epigraph_db::DEADLOCK_RETRY),
+        data: Some(serde_json::json!({
+            "error": "deadlock",
+            "challenge_id": challenge_id,
+            "retryable": true,
+        })),
+    }
+}
 
 /// The named refusal for a caller that did not file the challenge (migration
 /// 170's withdrawal rule: only the challenger withdraws). `INVALID_REQUEST`,
@@ -591,7 +607,9 @@ pub async fn withdraw_challenge(
                 ChallengeRepository::withdraw_as_challenger(&mut *tx, viewer, challenge_id)
                     .await
                     .map_err(|e| {
-                        if is_insufficient_privilege(&e) {
+                        if e.is_deadlock() {
+                            challenge_deadlock(challenge_id)
+                        } else if is_insufficient_privilege(&e) {
                             // 170's guard (CR07): the session principal is not
                             // the challenger.
                             challenge_not_challenger(challenge_id)
