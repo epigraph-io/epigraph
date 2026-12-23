@@ -8,7 +8,9 @@
 #                 unrun change to a SECURITY DEFINER function, E6 a private
 #                 deny-list term each exit 1 and name their class;
 #   2. warnings — W2, W3 are reported and exit 0; a `style` commit (formatting
-#                 only) passes with a one-line body and no sections;
+#                 only) passes with a one-line body and no sections; W5 is
+#                 reported (exit 0) for a `fix` or `security` commit whose
+#                 message has no `Refs:` line that names a reference;
 #   3. allowed  — trailers, example.com, /home/user/, documentation, private
 #                 and loopback addresses, and a clean protocol message pass
 #                 with no finding at all;
@@ -131,6 +133,21 @@ check "W2 bad subject"           0 "did some stuff$good_body" W2 -
 check "W3 no sections"           0 "fix(x): plain message" W3 -
 check "W2 style-like type"       0 "styles(x): t$good_body" W2 -
 
+# W5: a fix or security commit names the backlog claim, ruling or issue.
+check "W5 fix without Refs"      0 "fix(x): t$good_body" W5 -
+check "W5 security without Refs" 0 "security: t$good_body" W5 -
+check "W5 empty Refs"            0 "fix(x): t$good_body"$'\n\nRefs:\n\n12345678 on a later line' W5 -
+check "W5 Refs naming nothing"   0 "fix(x): t$good_body"$'\n\nRefs: the search bug' W5 -
+check "W5 longer hex run is not an id" 0 "fix(x): t$good_body"$'\n\nRefs: 010b90077' W5 -
+check "W5 Refs only in prose"    0 "fix(x): t$good_body"$'\n\nsee Refs: #12' W5 -
+check "ok Refs 8-hex id"         0 "fix(x): t$good_body"$'\n\nRefs: 010b9007' - -
+check "ok Refs UUID"             0 "security(x): t$good_body"$'\n\nRefs: 010b9007-7379-4fb9-9de8-6e9d1587ee27' - -
+check "ok Refs issue number"     0 "fix(x): t$good_body"$'\n\nRefs: #12' - -
+check "ok Refs other repository" 0 "fix(x): t$good_body"$'\n\nRefs: owner/repo#12' - -
+check "ok Refs numbered ruling in a list" 0 "fix(x): t$good_body"$'\n\nRefs: ruling R-25, and the review' - -
+check "ok refs key is case-insensitive, among trailers" 0 "fix(x): t$good_body"$'\n\nrefs: 010b9007\nCo-Authored-By: A B <a@example.com>' - -
+check "ok feat needs no Refs"    0 "feat(x): t$good_body" - -
+
 # --- the style type: formatting only, a one-line body, no sections ------------
 check "ok style with a scope and a one-line body" 0 "style(api): rustfmt"$'\n\nRun cargo fmt over the crate.' - -
 check "ok style without a scope" 0 "style: fmt" - -
@@ -147,7 +164,7 @@ check "ok documentation IP"      0 "feat(x): t$good_body"$'\n\n192.0.2.9 198.51.
 check "ok private and loopback"  0 "feat(x): t$good_body"$'\n\n10.0.0.5 172.16.3.4 192.168.1.1 127.0.0.1 0.0.0.0' - -
 check "ok version string"        0 "feat(x): t$good_body"$'\n\nbump to 1.2.3.4.5 and v8.30.1' - -
 check "ok exempt subjects"       0 "Merge branch x$good_body" - -
-check "ok clean message"         0 "fix(db): t$good_body" - -
+check "ok clean message"         0 "fix(db): t$good_body"$'\n\nRefs: 010b9007' - -
 
 # --- range and no-base -------------------------------------------------------
 # A bad commit BEFORE the base is not read; head alone is read for an empty or

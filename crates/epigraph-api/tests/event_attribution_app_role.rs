@@ -1,10 +1,8 @@
-//! `POST /api/v1/spans` and `POST /api/v1/events` bind their attribution to
-//! the caller (backlog 1dea9589), on the APPLICATION ROLE.
+//! `POST /api/v1/events` binds its attribution to the caller (backlog
+//! 1dea9589), on the APPLICATION ROLE.
 //!
-//! Both handlers stored the body's `agent_id` / `actor_id` as given, and a
-//! root span's `agent -attributed_to-> span` edge was written, signed by the
-//! server, on the raw unstamped pool, so any `claims:write` holder could
-//! credit another agent with activity it never performed. Now:
+//! The handler stored the body's `actor_id` as given, so any `claims:write`
+//! holder could credit another agent with activity it never performed. Now:
 //!
 //! * a body naming an agent the caller does not speak for is `403` with
 //!   nothing written;
@@ -12,9 +10,10 @@
 //! * a human naming the agent it operates through a live binding is admitted
 //!   (the `AgentRepository::speaks_for` rule `POST /api/v1/edges` applies),
 //!   but not once that link is retired, and never the other way round (an
-//!   agent does not speak for its human);
-//! * the span and its edge are written on a transaction stamped with the
-//!   caller's viewer, so the edge records the caller's writer group.
+//!   agent does not speak for its human).
+//!
+//! `POST /api/v1/spans` shared the rule until the span routes were deleted
+//! (backlog a9ef44ac).
 //!
 //! Both pools of the `AppState` are `epigraph_app` (no BYPASSRLS, FORCEd
 //! tenancy policies).
@@ -28,7 +27,6 @@ use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::{AuthContext, RequireScopeWrite, ViewerExtractor};
 use epigraph_api::middleware::ClientType;
 use epigraph_api::routes::events::{create_event, CreateEventRequest};
-use epigraph_api::routes::spans::{create_span, CreateSpanRequest};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{AgentRepository, ScopedPool, SessionGucMode};
@@ -83,18 +81,6 @@ fn write_scope(agent: Uuid) -> RequireScopeWrite {
     })
 }
 
-fn span_request(trace: &str, agent: Option<Uuid>, parent: Option<&str>) -> Json<CreateSpanRequest> {
-    Json(
-        serde_json::from_value(serde_json::json!({
-            "trace_id": trace,
-            "parent_span_id": parent,
-            "span_name": "1dea9589 span",
-            "agent_id": agent,
-        }))
-        .expect("span request"),
-    )
-}
-
 fn event_request(event_type: &str, actor: Option<Uuid>) -> Json<CreateEventRequest> {
     Json(
         serde_json::from_value(serde_json::json!({
@@ -104,27 +90,6 @@ fn event_request(event_type: &str, actor: Option<Uuid>) -> Json<CreateEventReque
         }))
         .expect("event request"),
     )
-}
-
-/// `(agent_id, span id)` of every span on `trace`, read as the superuser.
-async fn spans_on(pool: &PgPool, trace: &str) -> Vec<(Option<Uuid>, Uuid)> {
-    sqlx::query_as("SELECT agent_id, id FROM agent_spans WHERE trace_id = $1")
-        .bind(trace)
-        .fetch_all(pool)
-        .await
-        .expect("spans")
-}
-
-/// `(source agent, writer_group_id)` of every `attributed_to` edge onto `span`.
-async fn attributions_of(pool: &PgPool, span: Uuid) -> Vec<(Uuid, Option<Uuid>)> {
-    sqlx::query_as(
-        "SELECT source_id, writer_group_id FROM edges \
-          WHERE target_id = $1 AND target_type = 'span' AND relationship = 'attributed_to'",
-    )
-    .bind(span)
-    .fetch_all(pool)
-    .await
-    .expect("edges")
 }
 
 /// `actor_id` of every event of `event_type`, read as the superuser.
@@ -147,100 +112,15 @@ fn assert_not_spoken_for<T: std::fmt::Debug>(res: Result<T, ApiError>, what: &st
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_span_naming_another_agent_is_refused_and_writes_nothing(pool: PgPool) {
+async fn an_operator_may_attribute_an_event_to_the_agent_it_operates(pool: PgPool) {
     let state = app_role_state(&pool).await;
-    let (caller, _) = seed_agent_with_group(&pool, "span-forge-caller").await;
-    let (other, _) = seed_agent_with_group(&pool, "span-forge-other").await;
-    let trace = Uuid::new_v4().simple().to_string();
-
-    let res = create_span(
-        write_scope(caller),
-        viewer(&pool, caller).await,
-        State(state),
-        span_request(&trace, Some(other), None),
-    )
-    .await
-    .map(|(s, _)| s);
-    assert_not_spoken_for(res, "span");
-    assert!(spans_on(&pool, &trace).await.is_empty(), "no span written");
-    let forged: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = 'attributed_to'",
-    )
-    .bind(other)
-    .fetch_one(&pool)
-    .await
-    .expect("edges");
-    assert_eq!(forged, 0, "no edge credits the other agent");
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn the_callers_span_is_its_own_and_its_edge_carries_the_callers_stamp(pool: PgPool) {
-    let state = app_role_state(&pool).await;
-    let (caller, caller_group) = seed_agent_with_group(&pool, "span-own-caller").await;
-    let trace = Uuid::new_v4().simple().to_string();
-
-    // Omitted: the caller's own root span, with its attribution edge written
-    // on the caller's stamped transaction.
-    let (status, Json(root)) = create_span(
-        write_scope(caller),
-        viewer(&pool, caller).await,
-        State(state.clone()),
-        span_request(&trace, None, None),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("the caller's root span: {e:?}"));
-    assert_eq!(status.as_u16(), 201);
-    assert_eq!(spans_on(&pool, &trace).await, vec![(Some(caller), root.id)]);
-    assert_eq!(
-        attributions_of(&pool, root.id).await,
-        vec![(caller, Some(caller_group))],
-        "the root span is attributed to the caller, on the caller's stamp"
-    );
-
-    // Named as itself, as a child span: attributed, and no edge for a child.
-    let (status, Json(child)) = create_span(
-        write_scope(caller),
-        viewer(&pool, caller).await,
-        State(state),
-        span_request(&trace, Some(caller), Some(&root.span_id)),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("the caller's child span: {e:?}"));
-    assert_eq!(status.as_u16(), 201);
-    assert!(spans_on(&pool, &trace)
-        .await
-        .contains(&(Some(caller), child.id)));
-    assert!(attributions_of(&pool, child.id).await.is_empty());
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn an_operator_may_attribute_a_span_and_an_event_to_the_agent_it_operates(pool: PgPool) {
-    let state = app_role_state(&pool).await;
-    let (human, human_group) = seed_human_operator(&pool, "span-operator").await;
-    let (agent, _) = seed_agent_with_group(&pool, "span-operated").await;
+    let (human, _) = seed_human_operator(&pool, "event-operator").await;
+    let (agent, _) = seed_agent_with_group(&pool, "event-operated").await;
     let mut conn = pool.acquire().await.expect("acquire");
     AgentRepository::link_operator(&mut conn, agent, human)
         .await
         .expect("live link");
     drop(conn);
-    let trace = Uuid::new_v4().simple().to_string();
-
-    let (status, Json(span)) = create_span(
-        write_scope(human),
-        viewer(&pool, human).await,
-        State(state.clone()),
-        span_request(&trace, Some(agent), None),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("the operator's span for its agent: {e:?}"));
-    assert_eq!(status.as_u16(), 201);
-    assert_eq!(spans_on(&pool, &trace).await, vec![(Some(agent), span.id)]);
-    assert_eq!(
-        attributions_of(&pool, span.id).await,
-        vec![(agent, Some(human_group))],
-        "attributed to the operated agent, written on the operator's stamp"
-    );
-
     let event_type = format!("test.operated_{}", Uuid::new_v4().simple());
     let Json(event) = create_event(
         write_scope(human),
@@ -258,7 +138,7 @@ async fn an_operator_may_attribute_a_span_and_an_event_to_the_agent_it_operates(
 async fn retire_link(pool: &PgPool, agent: Uuid) {
     let outcome: String = as_role(pool, "epigraph_maintenance", |mut conn| async move {
         let r: String = sqlx::query_scalar(
-            "SELECT outcome FROM public.epigraph_retire_operator_link($1, 'span test', true)",
+            "SELECT outcome FROM public.epigraph_retire_operator_link($1, 'event test', true)",
         )
         .bind(agent)
         .fetch_one(&mut *conn)
@@ -275,8 +155,8 @@ async fn retire_link(pool: &PgPool, agent: Uuid) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_reversed_or_retired_operator_link_speaks_for_no_one(pool: PgPool) {
     let state = app_role_state(&pool).await;
-    let (human, _) = seed_human_operator(&pool, "span-reverse-human").await;
-    let (agent, _) = seed_agent_with_group(&pool, "span-reverse-agent").await;
+    let (human, _) = seed_human_operator(&pool, "event-reverse-human").await;
+    let (agent, _) = seed_agent_with_group(&pool, "event-reverse-agent").await;
     let mut conn = pool.acquire().await.expect("acquire");
     AgentRepository::link_operator(&mut conn, agent, human)
         .await
@@ -284,20 +164,6 @@ async fn a_reversed_or_retired_operator_link_speaks_for_no_one(pool: PgPool) {
     drop(conn);
 
     // The agent naming its human: the binding does not run that way.
-    let reversed = Uuid::new_v4().simple().to_string();
-    let res = create_span(
-        write_scope(agent),
-        viewer(&pool, agent).await,
-        State(state.clone()),
-        span_request(&reversed, Some(human), None),
-    )
-    .await
-    .map(|(s, _)| s);
-    assert_not_spoken_for(res, "an agent naming its own human");
-    assert!(
-        spans_on(&pool, &reversed).await.is_empty(),
-        "no span written"
-    );
     let event_type = format!("test.reversed_{}", Uuid::new_v4().simple());
     let res = create_event(
         write_scope(agent),
@@ -313,32 +179,22 @@ async fn a_reversed_or_retired_operator_link_speaks_for_no_one(pool: PgPool) {
     );
 
     // CALIBRATION: while the link is live the human speaks for the agent.
-    let live = Uuid::new_v4().simple().to_string();
-    let (status, _) = create_span(
+    let live = format!("test.live_{}", Uuid::new_v4().simple());
+    let Json(event) = create_event(
         write_scope(human),
         viewer(&pool, human).await,
         State(state.clone()),
-        span_request(&live, Some(agent), None),
+        event_request(&live, Some(agent)),
     )
     .await
     .unwrap_or_else(|e| panic!("CALIBRATION: the live link admits: {e:?}"));
-    assert_eq!(status.as_u16(), 201, "CALIBRATION: the live link admits");
+    assert_eq!(
+        event.actor_id,
+        Some(agent),
+        "CALIBRATION: the live link admits"
+    );
 
     retire_link(&pool, agent).await;
-    let retired = Uuid::new_v4().simple().to_string();
-    let res = create_span(
-        write_scope(human),
-        viewer(&pool, human).await,
-        State(state.clone()),
-        span_request(&retired, Some(agent), None),
-    )
-    .await
-    .map(|(s, _)| s);
-    assert_not_spoken_for(res, "a human naming an agent whose link is retired");
-    assert!(
-        spans_on(&pool, &retired).await.is_empty(),
-        "no span written"
-    );
     let event_type = format!("test.retired_{}", Uuid::new_v4().simple());
     let res = create_event(
         write_scope(human),

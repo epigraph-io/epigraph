@@ -23,6 +23,8 @@ pub const ENV_DEV_BEARER: &str = "EPIGRAPH_EXPLORER_DEV_BEARER";
 /// ruling route's required `group_id`; the API holds no team configuration).
 /// Unset: the Explorer offers no ruling form.
 pub const ENV_RULINGS_GROUP_ID: &str = "EPIGRAPH_EXPLORER_RULINGS_GROUP_ID";
+/// Turns the claim actions (challenge, label, supersede) on. Off by default.
+pub const ENV_CLAIM_WRITES: &str = "EPIGRAPH_EXPLORER_CLAIM_WRITES";
 
 pub const DEFAULT_API_URL: &str = "http://127.0.0.1:8080";
 pub const DEFAULT_PORT: u16 = 8096;
@@ -83,6 +85,9 @@ pub struct Config {
     /// [`ENV_RULINGS_GROUP_ID`]: the team that owns rulings recorded here.
     /// `None` turns the ruling form off.
     pub rulings_group_id: Option<uuid::Uuid>,
+    /// [`ENV_CLAIM_WRITES`]: off, no claim page links an action and their
+    /// pages refuse everyone. The ruling form does not depend on it.
+    pub claim_writes: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -100,6 +105,7 @@ impl std::fmt::Debug for Config {
             .field("insecure_cookies", &self.insecure_cookies)
             .field("dev_bearer", &self.dev_bearer.as_ref().map(|_| "<set>"))
             .field("rulings_group_id", &self.rulings_group_id)
+            .field("claim_writes", &self.claim_writes)
             .finish()
     }
 }
@@ -209,6 +215,8 @@ impl Config {
             None => None,
         };
 
+        let claim_writes = parse_bool(ENV_CLAIM_WRITES, get(ENV_CLAIM_WRITES), false)?;
+
         Ok(Config {
             api_url,
             port,
@@ -223,6 +231,7 @@ impl Config {
             insecure_cookies,
             dev_bearer,
             rulings_group_id,
+            claim_writes,
         })
     }
 
@@ -639,6 +648,15 @@ mod tests {
             Some(id)
         );
         assert!(cfg(&[BASE, (ENV_RULINGS_GROUP_ID, "team-ops")]).is_err());
+    }
+
+    #[test]
+    fn claim_writes_are_off_unless_turned_on() {
+        assert!(!cfg(&[BASE]).unwrap().claim_writes);
+        let set = |v| cfg(&[BASE, (ENV_CLAIM_WRITES, v)]);
+        assert!(set("true").unwrap().claim_writes);
+        assert!(!set("false").unwrap().claim_writes);
+        assert!(set("maybe").is_err());
     }
 
     #[test]

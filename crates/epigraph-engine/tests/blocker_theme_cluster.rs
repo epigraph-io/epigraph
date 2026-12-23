@@ -4,6 +4,9 @@ use epigraph_engine::matching::blocker::{theme_cluster::ThemeClusterBlocker, Blo
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
 async fn insert_agent(pool: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(
@@ -57,6 +60,11 @@ async fn assign_theme(pool: &PgPool, claim_id: Uuid, theme_id: Uuid) {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn returns_co_theme_candidates(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let agent = insert_agent(&pool).await;
     let seed = insert_claim(&pool, agent).await;
     let other = insert_claim(&pool, agent).await;
@@ -68,7 +76,10 @@ async fn returns_co_theme_candidates(pool: PgPool) {
     assign_theme(&pool, other, theme).await;
 
     let b = ThemeClusterBlocker::new(50);
-    let pairs = b.candidates(&pool, &[seed]).await.expect("candidates");
+    let pairs = b
+        .candidates(&mut session, &[seed])
+        .await
+        .expect("candidates");
 
     let expected = if seed < other {
         (seed, other)

@@ -210,7 +210,7 @@ impl ClaimRepository {
                 SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
                     retired_kind = $3, retired_into = $2, retired_at = now(), \
                     retired_by = COALESCE( \
-                        NULLIF(current_setting('epigraph.borrow_actor_id', true), '')::uuid, \
+                        public.epigraph_admin_borrow_caller(c.id), \
                         public.epigraph_principal_id()), \
                     updated_at = NOW() \
               WHERE c.id = $1 AND c.is_current",

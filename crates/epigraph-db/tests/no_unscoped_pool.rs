@@ -952,7 +952,24 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 87 -> 86 (same backlog): `forget_convention` holds no pool alias; the truth
 /// update of a public convention joins its `AppState::write_as` transaction
 /// (`routes/conventions.rs` 2 -> 1).
-const HIGH_WATER: usize = 86;
+/// 86 -> 72 (backlog a9ef44ac): the task routes were deleted; `routes/tasks.rs`
+/// 14 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
+/// 72 -> 68 (same backlog): the span routes were deleted; `routes/spans.rs`
+/// 4 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
+/// 68 -> 67 (same backlog): the gap routes were deleted; `routes/gaps.rs`
+/// 1 -> 0, key DELETED (`HIGH_WATER_FILES` falls by one with it).
+/// 67 -> 66 (same backlog): `GET /api/v1/policies/network` was deleted
+/// (`routes/policies.rs` 4 -> 3). No file reached zero.
+/// 66 -> 58 (backlog 30c84267): `resolve_conflict`, `store_counterfactuals`,
+/// `get_counterfactuals`, `list_learning_events` and `silence_check` hold a
+/// `Viewer` and run on the caller's stamped connection
+/// (`routes/conflicts.rs` 8 -> 0, key DELETED: `HIGH_WATER_FILES` falls by one
+/// with it).
+/// 58 -> 55 (backlog 30c84267): the three activity handlers hold a `Viewer`;
+/// the writes run on `AppState::write_as` and the read on the caller's stamped
+/// connection (`routes/activities.rs` 3 -> 0, key DELETED: `HIGH_WATER_FILES`
+/// falls by one with it).
+const HIGH_WATER: usize = 55;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1033,14 +1050,17 @@ const HIGH_WATER: usize = 86;
 /// 29 -> 28 when `routes/political.rs` was deleted (backlog bd13e0e0).
 /// 28 -> 26 when `routes/edges.rs` and `routes/versioning.rs` reached zero
 /// (backlog 95c3f4fc).
-const HIGH_WATER_FILES: usize = 26;
+/// 26 -> 23 when `routes/tasks.rs`, `routes/spans.rs` and `routes/gaps.rs`
+/// were deleted (backlog a9ef44ac).
+/// 23 -> 22 when `routes/conflicts.rs` reached zero (backlog 30c84267).
+/// 22 -> 21 when `routes/activities.rs` reached zero (backlog 30c84267).
+const HIGH_WATER_FILES: usize = 21;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
 /// 293 sites across 44 files as of this commit. Lower an entry when a shard
 /// converts sites; delete the key when it reaches zero.
 const UNCONVERTED: &[(&str, usize)] = &[
-    ("routes/activities.rs", 3),
     ("routes/admin.rs", 4),
     ("routes/agent_keys.rs", 1),
     // 9 -> 5 (backlog 34864fb5, migration 405): `list_agents`' label and
@@ -1133,9 +1153,11 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 52b96600, finding F-SHARD4-A1): `compose_subgraphs` takes a `Viewer`
     // and runs its two neighborhood walks and its belief read on ONE
     // `AppState::read_as` connection, through repo fns that splice it.
-    // 12 before this PR. `classify_conflict` is the pilot conversion onto
-    // `AppState::read_as`; see `epigraph-api/tests/scoped_read_is_fail_closed.rs`.
-    ("routes/conflicts.rs", 8),
+    // `routes/conflicts.rs` was 12 and is GONE, not zeroed. `classify_conflict`
+    // was the pilot conversion onto `AppState::read_as` (see
+    // `epigraph-api/tests/scoped_read_is_fail_closed.rs`); the last 8 sites
+    // followed (backlog 30c84267). Pinned by
+    // `epigraph-api/tests/activity_conflict_routes_app_role.rs`.
     // 5 before conversion shard 5, which moved `list_contexts`, `get_context`,
     // `list_active_contexts` and `frame_contexts` onto `AppState::read_as`. The
     // one that remains is `create_context`, which WRITES through its alias:
@@ -1236,19 +1258,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // the HTTP public-only reads of 2026-11-05): `add_method` writes on
     // `AppState::write_as` and `find_methods` reads on `AppState::read_as`,
     // both now holding a `Viewer`.
-    // 5 -> 4 (backlog e21530f3): `gap_analysis`'s claim search now runs on
-    // the caller's stamped read. It was held at 5 (HTTP public-only reads,
-    // 2026-11-05) because the result fed claim TEXT into `gap_analyses`, a
-    // table with no tenancy that `surface_gaps` serves to any caller; the
-    // stored `GapRecord` now carries the claim id and fixed templates only,
-    // so stamping the read copies no group-private content there. Its
-    // `store_gap_analysis` stays on the pool: an append-only, untenanted row
-    // holding ids and scores.
-    // 4 -> 1 (backlog 07ef644c): `surface_gaps` loads the analysis by id,
-    // resolves each stored claim id through the caller's viewer, and files the
-    // challenges and their events, all on ONE `AppState::write_as`
-    // transaction. The 1 left is `gap_analysis`'s `store_gap_analysis`.
-    ("routes/gaps.rs", 1),
+    // `routes/gaps.rs` was 1 and is GONE: the gap routes were deleted
+    // (backlog a9ef44ac).
     // 4 before conversion shard 7, which moved `expand` onto
     // `AppState::read_as`. ONE register site spending its alias on FOUR
     // statements: two inline run/cluster-metadata probes, the viewer-spliced
@@ -1332,8 +1343,9 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 9 before the operator-binding delta review, which moved
     // `create_challenge`'s transaction onto `AppState::begin_claim_write`, and
     // 8 before backlog ec968070 deleted the admin `record_outcome` (1),
-    // `resolve_challenge` (2) and `decay_sweep` (1) writes.
-    ("routes/policies.rs", 4),
+    // `resolve_challenge` (2) and `decay_sweep` (1) writes, and 4 before
+    // backlog a9ef44ac deleted `list_network_policies` (1).
+    ("routes/policies.rs", 3),
     // `routes/political.rs` was 4 and is GONE, not zeroed: backlog bd13e0e0
     // deleted the political-monitoring module from the kernel (its last four
     // sites were `list_techniques`, `list_coalitions` and the two `create_*`
@@ -1353,10 +1365,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // rather than repo calls; both kept their SQL where it was and changed only
     // the executor, so `viewer_route_table_lint.rs::UNCOMPENSATED_INLINE_READS`
     // still records `("search.rs", 1)` and must not be lowered.
-    // 6 -> 4 (backlog 1dea9589): `create_span`'s span INSERT and its
-    // `attributed_to` edge run on the caller's `AppState::write_as`
-    // transaction. `close_span` (3) and `list_spans` (1) remain.
-    ("routes/spans.rs", 4),
+    // `routes/spans.rs` was 4 and is GONE, not zeroed: backlog a9ef44ac
+    // deleted the span routes.
     // `routes/structural.rs` was 1 and is GONE, not zeroed: conversion shard 5
     // moved `get_structural_features`'s single alias -- which fanned into NINE
     // sequential `StructuralRepository` round-trips -- onto `AppState::read_as`.
@@ -1371,10 +1381,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // (its agent-existence and dedup reads). Read off this test's own failure
     // (`recorded 4, measured 2`).
     ("routes/submit.rs", 2),
-    // 15 -> 14 (backlog 716288f9): the state-and-workflow arm of `list_tasks`
-    // folded into the workflow arm; its own `list_by_workflow` call on
-    // `state.db_pool` went with it. Removed, not converted.
-    ("routes/tasks.rs", 14),
+    // `routes/tasks.rs` was 14 and is GONE, not zeroed: backlog a9ef44ac
+    // deleted the task routes.
     ("routes/timeline.rs", 2),
     // 9 before conversion shard 7, which moved `claim_history` onto
     // `AppState::read_as`. Of the eight that remain, six are `supersede_claim`
@@ -1570,10 +1578,14 @@ fn the_scan_root_resolves_and_is_not_empty() {
         "expected >80 .rs files under {SCAN_ROOT}; found {}",
         files.len()
     );
+    // A floor for a broken needle, not a count: >40 until deleting three
+    // legacy agent-framework route files took the tree from 41 files to 38
+    // (backlog a9ef44ac); conversions lowered it further (backlog 30c84267).
+    // The exact-match test below still checks every key.
     let measured = measure();
     assert!(
-        measured.len() > 40,
-        "expected >40 files to carry at least one {NEEDLE} site; found {}. \
+        measured.len() > 20,
+        "expected >20 files to carry at least one {NEEDLE} site; found {}. \
          A scanner that suddenly finds almost nothing has broken, not been fixed.",
         measured.len()
     );

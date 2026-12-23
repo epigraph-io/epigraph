@@ -2152,6 +2152,47 @@ mod tests {
         assert!(MethodologySubmission::Heuristic.weight_modifier() < 1.0);
     }
 
+    /// The methodology weight table is ONE table: core's
+    /// `Methodology::weight_modifier`. The packet route's
+    /// `MethodologySubmission::weight_modifier` must answer exactly what core
+    /// answers for every variant, by core's wire name (backlog 19e46f05).
+    #[test]
+    fn the_core_and_submit_methodology_weights_agree() {
+        use epigraph_core::Methodology as M;
+        let all = [
+            M::Deductive,
+            M::Inductive,
+            M::Abductive,
+            M::Instrumental,
+            M::Extraction,
+            M::BayesianInference,
+            M::VisualInspection,
+            M::FormalProof,
+            M::Heuristic,
+        ];
+        for m in all {
+            // Exhaustive: a new variant fails to compile here until `all`
+            // lists it.
+            match m {
+                M::Deductive
+                | M::Inductive
+                | M::Abductive
+                | M::Instrumental
+                | M::Extraction
+                | M::BayesianInference
+                | M::VisualInspection
+                | M::FormalProof
+                | M::Heuristic => {}
+            }
+            let wire = serde_json::to_value(m).expect("serialize");
+            let name = wire.as_str().expect("a unit variant is a string");
+            let submitted: MethodologySubmission =
+                serde_json::from_value(wire.clone()).expect("the packet route accepts core's name");
+            assert_eq!(submitted.as_domain(), m, "{name}");
+            assert_eq!(submitted.weight_modifier(), m.weight_modifier(), "{name}");
+        }
+    }
+
     #[test]
     fn truth_calculation_no_evidence_yields_low_truth() {
         // BAD ACTOR TEST: No evidence should yield low truth

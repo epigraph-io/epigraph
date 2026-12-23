@@ -43,6 +43,17 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 async fn app_role_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
+    let (server, agent) = unregistered_app_role_server(pool).await;
+    assert!(
+        register_mcp_server_agent(pool, agent).await,
+        "the operator registers the server agent, which every claims:admin borrow records on"
+    );
+    (server, agent)
+}
+
+/// [`app_role_server`] before an operator has registered its agent as the
+/// 'mcp-server' system agent: every `claims:admin` borrow on it is refused.
+async fn unregistered_app_role_server(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
     let bypassrls: bool =
         sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
             .fetch_one(pool)
@@ -202,6 +213,32 @@ async fn deferral(pool: &PgPool, body: &serde_json::Value) -> (Option<Uuid>, Str
     .expect("the deferral row");
     assert_eq!(et, "cascade.deferred");
     (who, cause)
+}
+
+/// Every `claims.admin_borrow` audit row, `(claim, caller, server agent)`,
+/// ordered by claim.
+async fn borrows(pool: &PgPool) -> Vec<(Uuid, Uuid, Uuid)> {
+    sqlx::query_as(
+        "SELECT (details->>'claim_id')::uuid, agent_id, (details->>'server_agent_id')::uuid \
+           FROM security_events WHERE event_type = 'claims.admin_borrow' ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("borrow audit rows")
+}
+
+/// The `marked_by` of the identity edge from `dup` to `canonical`.
+async fn marked_by(pool: &PgPool, dup: Uuid, canonical: Uuid) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT properties->'dedup'->'marked_by' FROM edges \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'same_as' \
+            AND valid_to IS NULL",
+    )
+    .bind(dup)
+    .bind(canonical)
+    .fetch_one(pool)
+    .await
+    .expect("identity edge")
 }
 
 async fn replay_now(pool: &PgPool, label: &str) -> epigraph_engine::admin_cascade::ReplayReport {
@@ -833,10 +870,11 @@ async fn an_admin_borrowed_supersede_records_the_caller_not_the_server_agent(poo
     .await
     .expect("claims:admin admits it");
     let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(who, Some(a), "the deferral names the calling admin");
     assert_eq!(
-        who,
-        Some(server_agent),
-        "calibration: the stamp was borrowed"
+        borrows(&pool).await,
+        vec![(c, a, server_agent)],
+        "the stamp was borrowed, once"
     );
     let (new, author) = successor_of(&pool, &r).await;
     assert_eq!(
@@ -855,31 +893,31 @@ async fn an_admin_borrowed_supersede_records_the_caller_not_the_server_agent(poo
 }
 
 /// The `claims:admin` borrow with the operator binding ARMED (backlog
-/// 1a54283d, then backlog 199f9c76 / migration 389). The borrowed transaction
-/// is stamped with the SERVER agent's identity, whose write authority over
-/// its group row security sees; the operator binding is checked on the
-/// CALLER, which the borrow names on that transaction. The predecessor is a
-/// claim in the server agent's group by X, a live agent of another human A;
-/// the server identity is linked to a human S who writes its group.
+/// 1a54283d, backlog 199f9c76 / migration 389, then ownership P5 / migration
+/// 439). The borrowed transaction is stamped with the SERVER agent's
+/// identity, whose write authority over its group row security sees, and the
+/// borrow is RECORDED on it (`epigraph_record_admin_borrow`); the operator
+/// binding is checked on the CALLER. The predecessor is a claim in the server
+/// agent's group by X, a live agent of another human A; the server identity
+/// is linked to a human S who writes its group.
 ///
-/// * The caller bound to no human is refused `OPL01`, and nothing is written.
-/// * The caller linked to a human H who does not write the group is refused
-///   `OPL02`, and nothing is written.
-/// * Once H writes the group (the caller itself still does not, so the act
-///   still borrows), it lands: the successor is credited to the caller
-///   (ownership P3) and its act edge names the caller; X keeps its claim.
+/// * Before an operator registers the server agent as the 'mcp-server'
+///   system agent, the recorder refuses the borrow (`ABR02`, a deployment
+///   fault: `INTERNAL_ERROR`), and nothing is written.
+/// * Registered: the caller bound to no human is refused `OPL01` (the caller's
+///   coded denial), and nothing is written.
+/// * The caller linked to a human H who does NOT write the group lands: the
+///   recorded borrow credits the calling admin across humans (the caller
+///   itself still writes no such group, so the act borrows). The successor
+///   is credited to the caller, its act edge names the caller, X keeps its
+///   claim, and the borrow is audited once.
 ///
-/// Each refusal is the caller's coded denial (`INVALID_REQUEST`), not the
-/// act authority's `not_claim_writer`, not the borrow's
-/// `borrow_server_cannot_write_group` (the server agent writes the group) and
-/// not a fault.
-///
-/// Red before migration 389 (or with the borrow's `stamp_borrow_actor`
-/// removed) at the first two steps: the trigger binds the server identity,
-/// which is bound and writes the group, so both land.
+/// Red before migration 439 at the third step (389 bound the caller's writer
+/// scope: `OPL02`), and with the recorder call removed from
+/// `begin_claim_act` (the same `OPL02`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
-    let (server, server_agent) = app_role_server(&pool).await;
+    let (server, server_agent) = unregistered_app_role_server(&pool).await;
     let server_group = personal_group_of(&pool, server_agent).await;
     let (a, _) = fixture::seed_human_operator(&pool, "r85-borrow-human-a").await;
     let (s_human, _) = fixture::seed_human_operator(&pool, "r85-borrow-server-human").await;
@@ -900,6 +938,51 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
     let token = human(admin, &["claims:write", "claims:admin"]);
     seed_admin_grant(&pool, &token).await;
     arm_for_test(&pool).await;
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        epigraph_db::AgentRepository::link_operator(&mut conn, admin, h)
+            .await
+            .expect("the caller's live link to H");
+    }
+    let borrow_events = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM security_events \
+                  WHERE event_type = 'claims.admin_borrow' AND agent_id = $1",
+            )
+            .bind(admin)
+            .fetch_one(&pool)
+            .await
+            .expect("audit rows")
+        }
+    };
+
+    let err = supersede_claim(
+        &server,
+        &viewer(&pool, admin).await,
+        supersede_params(c),
+        Some(&token),
+    )
+    .await
+    .expect_err("no borrow is recorded before the server agent is registered");
+    assert_eq!(
+        err.code,
+        rmcp::model::ErrorCode::INTERNAL_ERROR,
+        "an unregistered server agent is a deployment fault, not the caller's: {err:?}"
+    );
+    assert!(
+        err.message.starts_with("ABR02"),
+        "the fault is the recorder's ABR02, not any other server fault: {err:?}"
+    );
+    assert!(is_current(&pool, c).await, "nothing retired");
+    assert_eq!(successors(&pool, c).await, 0, "no successor");
+    assert_eq!(borrow_events().await, 0, "no audit row");
+
+    assert!(
+        register_mcp_server_agent(&pool, server_agent).await,
+        "the operator registers the server agent"
+    );
 
     let refused = |err: &epigraph_mcp::errors::McpError, code: &str, what: &str| {
         assert_eq!(
@@ -924,11 +1007,14 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
         );
     };
 
+    let (unbound, _) = fixture::seed_agent_with_group(&pool, "r85-borrow-unbound-admin").await;
+    let unbound_token = human(unbound, &["claims:write", "claims:admin"]);
+    seed_admin_grant(&pool, &unbound_token).await;
     let err = supersede_claim(
         &server,
-        &viewer(&pool, admin).await,
+        &viewer(&pool, unbound).await,
         supersede_params(c),
-        Some(&token),
+        Some(&unbound_token),
     )
     .await
     .expect_err("an unbound caller may not supersede on the borrow");
@@ -936,25 +1022,6 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
     assert!(is_current(&pool, c).await, "nothing retired");
     assert_eq!(successors(&pool, c).await, 0, "no successor");
 
-    {
-        let mut conn = pool.acquire().await.expect("acquire");
-        epigraph_db::AgentRepository::link_operator(&mut conn, admin, h)
-            .await
-            .expect("the caller's live link to H");
-    }
-    let err = supersede_claim(
-        &server,
-        &viewer(&pool, admin).await,
-        supersede_params(c),
-        Some(&token),
-    )
-    .await
-    .expect_err("a caller whose human does not write the group may not supersede there");
-    refused(&err, "OPL02", "a caller outside its human's scope");
-    assert!(is_current(&pool, c).await, "nothing retired");
-    assert_eq!(successors(&pool, c).await, 0, "no successor");
-
-    add_member(&pool, server_group, h, "writer").await;
     let caller_viewer = viewer(&pool, admin).await;
     assert!(
         !caller_viewer.writable_groups().contains(&server_group),
@@ -962,25 +1029,27 @@ async fn an_armed_admin_borrow_is_bound_on_the_caller(pool: PgPool) {
     );
     let r = supersede_claim(&server, &caller_viewer, supersede_params(c), Some(&token))
         .await
-        .unwrap_or_else(|e| panic!("the caller's human writes the group: {e:?}"));
+        .unwrap_or_else(|e| panic!("the recorded admin borrow, across humans: {e:?}"));
     let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(who, Some(admin), "the deferral names the calling admin");
     assert_eq!(
-        who,
-        Some(server_agent),
-        "calibration: the stamp was borrowed"
+        borrows(&pool).await,
+        vec![(c, admin, server_agent)],
+        "the stamp was borrowed, once"
     );
     assert_landed_for(&pool, &r, c, x, admin).await;
+    assert_eq!(borrow_events().await, 1, "the borrow is audited once");
 }
 
-/// `duplicate` is retired onto `canonical`, and the act's deferral names
-/// `stamp` (the principal the act's transaction was stamped as) with cause
-/// `dedup`.
+/// `duplicate` is retired onto `canonical`, and both the act's deferral
+/// (cause `dedup`) and the identity edge's `marked_by` name `caller`, the
+/// agent that called, on the `claims:admin` borrow as off it.
 async fn assert_dedup_landed(
     pool: &PgPool,
     r: &rmcp::model::CallToolResult,
     duplicate: Uuid,
     canonical: Uuid,
-    stamp: Uuid,
+    caller: Uuid,
     what: &str,
 ) {
     let (current, supersedes): (bool, Option<Uuid>) =
@@ -998,8 +1067,13 @@ async fn assert_dedup_landed(
     let (who, cause) = deferral(pool, &first_text(r)).await;
     assert_eq!(
         (who, cause.as_str()),
-        (Some(stamp), "dedup"),
-        "{what}: the act's stamp"
+        (Some(caller), "dedup"),
+        "{what}: the deferral names the caller"
+    );
+    assert_eq!(
+        marked_by(pool, duplicate, canonical).await,
+        serde_json::json!(caller),
+        "{what}: the mark names the caller"
     );
 }
 
@@ -1055,15 +1129,7 @@ async fn an_armed_admin_borrowed_dedup_is_bound_as_an_unborrowed_dedup_is(pool: 
     )
     .await
     .unwrap_or_else(|e| panic!("a borrowed dedup by an unbound caller: {e:?}"));
-    assert_dedup_landed(
-        &pool,
-        &r,
-        first,
-        canonical,
-        server_agent,
-        "an unbound caller",
-    )
-    .await;
+    assert_dedup_landed(&pool, &r, first, canonical, admin, "an unbound caller").await;
 
     {
         let mut conn = pool.acquire().await.expect("acquire");
@@ -1085,15 +1151,7 @@ async fn an_armed_admin_borrowed_dedup_is_bound_as_an_unborrowed_dedup_is(pool: 
     )
     .await
     .unwrap_or_else(|e| panic!("a borrowed dedup by a caller in scope: {e:?}"));
-    assert_dedup_landed(
-        &pool,
-        &r,
-        second,
-        canonical,
-        server_agent,
-        "a caller in scope",
-    )
-    .await;
+    assert_dedup_landed(&pool, &r, second, canonical, admin, "a caller in scope").await;
 
     // CONTROL: off the borrow, armed, an unbound writer's own dedup lands on
     // its own stamp.
@@ -1265,9 +1323,10 @@ async fn claims_admin_admits_a_claim_the_caller_neither_wrote_nor_writes(pool: P
         .expect("claims:admin admits it");
     assert!(!is_current(&pool, c).await, "the act landed");
     let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(who, Some(a), "the deferral names the calling admin");
     assert_eq!(
-        who,
-        Some(server_agent),
+        borrows(&pool).await,
+        vec![(c, a, server_agent)],
         "a caller that cannot write the group acts on the server agent's stamp"
     );
 }
@@ -1344,7 +1403,12 @@ async fn a_claims_admin_token_without_a_live_grant_cannot_borrow_the_server_stam
         .expect("a live grant admits the borrow");
     assert!(!is_current(&pool, c).await, "the act landed");
     let (who, _) = deferral(&pool, &first_text(&r)).await;
-    assert_eq!(who, Some(server_agent));
+    assert_eq!(who, Some(a), "the deferral names the calling admin");
+    assert_eq!(
+        borrows(&pool).await,
+        vec![(c, a, server_agent)],
+        "only the admitted borrow left an audit row"
+    );
 }
 
 /// `consolidate_claims(mode='identity')` on the application role (backlog
@@ -1521,10 +1585,11 @@ async fn writer_is_author_an_admin_borrow_successor_is_authored_by_the_caller(po
     .await
     .expect("claims:admin admits it");
     let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(who, Some(a), "the deferral names the calling admin");
     assert_eq!(
-        who,
-        Some(server_agent),
-        "calibration: the stamp was borrowed"
+        borrows(&pool).await,
+        vec![(c, a, server_agent)],
+        "the stamp was borrowed, once"
     );
     let (new, author) = successor_of(&pool, &r).await;
     assert_eq!(
@@ -1581,10 +1646,11 @@ async fn writer_is_author_an_armed_same_human_borrow_is_authored_by_the_caller(p
     .await
     .unwrap_or_else(|e| panic!("the same human's borrow lands: {e:?}"));
     let (who, _) = deferral(&pool, &first_text(&r)).await;
+    assert_eq!(who, Some(admin), "the deferral names the calling admin");
     assert_eq!(
-        who,
-        Some(server_agent),
-        "calibration: the stamp was borrowed"
+        borrows(&pool).await,
+        vec![(c, admin, server_agent)],
+        "the stamp was borrowed, once"
     );
     let (new, author) = successor_of(&pool, &r).await;
     assert_eq!(
@@ -1596,4 +1662,488 @@ async fn writer_is_author_an_armed_same_human_borrow_is_authored_by_the_caller(p
         server_group,
         "the successor stays in the predecessor's owning group"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Every borrow leaves its own audit row, and names its caller
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The server agent, an author X and an admin A who writes neither X's nor the
+/// server agent's group, with A's granted token.
+struct BorrowCast {
+    server_agent: Uuid,
+    server_group: Uuid,
+    x: Uuid,
+    xg: Uuid,
+    a: Uuid,
+    token: AuthContext,
+}
+
+async fn borrow_cast(pool: &PgPool, server_agent: Uuid) -> BorrowCast {
+    let server_group = personal_group_of(pool, server_agent).await;
+    let (x, xg) = fixture::seed_agent_with_group(pool, "audit-author-x").await;
+    let (a, _) = fixture::seed_agent_with_group(pool, "audit-admin").await;
+    let token = human(a, &["claims:write", "claims:admin"]);
+    seed_admin_grant(pool, &token).await;
+    BorrowCast {
+        server_agent,
+        server_group,
+        x,
+        xg,
+        a,
+        token,
+    }
+}
+
+async fn consolidate_identity(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    token: &AuthContext,
+    survivor: Uuid,
+    dups: &[Uuid],
+) -> Result<rmcp::model::CallToolResult, epigraph_mcp::errors::McpError> {
+    epigraph_mcp::tools::consolidate::consolidate_claims(
+        server,
+        &viewer(pool, token.agent_id.expect("agent")).await,
+        epigraph_mcp::types::ConsolidateClaimsParams {
+            source_claim_ids: std::iter::once(&survivor)
+                .chain(dups)
+                .map(ToString::to_string)
+                .collect(),
+            merged_content: String::new(),
+            mode: "identity".to_string(),
+            survivor_claim_id: Some(survivor.to_string()),
+            reason: "restatements".to_string(),
+            confidence: None,
+        },
+        Some(token),
+    )
+    .await
+}
+
+/// The agents of the `event_type` cascade rows whose subject is in `subjects`,
+/// `(subject, agent_id, trigger.agent_id)`, ordered by subject.
+async fn cascade_agents(
+    pool: &PgPool,
+    event_type: &str,
+    subjects: &[Uuid],
+) -> Vec<(Uuid, Option<Uuid>, Option<Uuid>)> {
+    sqlx::query_as(
+        "SELECT (details->'trigger'->>'subject_id')::uuid, agent_id, \
+                (details->'trigger'->>'agent_id')::uuid \
+           FROM security_events \
+          WHERE event_type = $1 AND (details->'trigger'->>'subject_id')::uuid = ANY ($2) \
+          ORDER BY 1, 2",
+    )
+    .bind(event_type)
+    .bind(subjects)
+    .fetch_all(pool)
+    .await
+    .expect("cascade rows")
+}
+
+/// A `claims:admin` borrow that marks N sources in one transaction leaves
+/// exactly N `claims.admin_borrow` rows, one per source, each naming the
+/// calling admin and the lending server agent; every mark's `marked_by`, every
+/// deferral and every replayed cascade names the admin too, never the server
+/// agent.
+///
+/// Then a consolidation the SECOND source's act refuses (FA07: its frame
+/// binding may not move onto a canonical the stamp cannot write) rolls the
+/// batch back: no source is marked and no further audit row survives. That
+/// half alone would pass on a server that audits nothing, which the first half
+/// excludes.
+///
+/// Red before: one audit row, for the first source only, and every name the
+/// server agent's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_borrowed_consolidation_audits_every_source_and_names_the_caller(pool: PgPool) {
+    let (server, server_agent) = app_role_server(&pool).await;
+    let w = borrow_cast(&pool, server_agent).await;
+    let survivor = claim_of(&pool, w.x, w.server_group, "public", "the survivor").await;
+    let mut dups = Vec::new();
+    for i in 0..3 {
+        dups.push(
+            claim_of(
+                &pool,
+                w.x,
+                w.server_group,
+                "public",
+                &format!("restatement {i}"),
+            )
+            .await,
+        );
+    }
+    dups.sort_unstable();
+
+    consolidate_identity(&pool, &server, &w.token, survivor, &dups)
+        .await
+        .expect("claims:admin consolidates on the borrowed stamp");
+    let expected: Vec<_> = dups.iter().map(|d| (*d, w.a, w.server_agent)).collect();
+    assert_eq!(
+        borrows(&pool).await,
+        expected,
+        "one audit row per borrowed source, naming the calling admin"
+    );
+    for dup in &dups {
+        assert_eq!(
+            marked_by(&pool, *dup, survivor).await,
+            serde_json::json!(w.a),
+            "the mark names the caller"
+        );
+    }
+    let named: Vec<_> = dups.iter().map(|d| (*d, Some(w.a), Some(w.a))).collect();
+    assert_eq!(
+        cascade_agents(&pool, "cascade.deferred", &dups).await,
+        named,
+        "each deferral names the caller"
+    );
+    let report = replay_now(&pool, "borrowed-consolidation").await;
+    assert_eq!((report.applied, report.failed), (3, 0), "{report:?}");
+    assert_eq!(
+        cascade_agents(&pool, "cascade.admin_applied", &dups).await,
+        named,
+        "each replayed cascade names the caller"
+    );
+
+    // The batch that rolls back.
+    let foreign = claim_of(&pool, w.x, w.xg, "public", "X's own canonical").await;
+    let clean = claim_of(&pool, w.x, w.server_group, "public", "a clean source").await;
+    let bound = claim_of(&pool, w.x, w.server_group, "public", "a bound source").await;
+    let cite = claim_of(&pool, w.x, w.server_group, "public", "a citing claim").await;
+    edge_between(&pool, cite, bound).await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ('binary_truth', ARRAY['TRUE','FALSE']) \
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("frame");
+    sqlx::query(
+        "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) VALUES ($1, $2, 1)",
+    )
+    .bind(bound)
+    .bind(frame)
+    .execute(&pool)
+    .await
+    .expect("bind the second source FALSE");
+    let err = consolidate_identity(&pool, &server, &w.token, foreign, &[clean, bound])
+        .await
+        .expect_err("the second source's act refuses the batch");
+    assert!(err.message.contains("FA07"), "the act's refusal: {err:?}");
+    assert!(is_current(&pool, clean).await && is_current(&pool, bound).await);
+    assert_eq!(
+        borrows(&pool).await,
+        expected,
+        "a rolled-back batch leaves no audit row"
+    );
+}
+
+/// CONTROL: a writer of the group that ALSO holds a live `claims:admin` grant
+/// borrows nothing: its consolidation runs on its own stamp, names it, and
+/// leaves no `claims.admin_borrow` row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unborrowed_consolidation_by_an_admin_leaves_no_borrow_row(pool: PgPool) {
+    let (server, server_agent) = app_role_server(&pool).await;
+    let w = borrow_cast(&pool, server_agent).await;
+    add_member(&pool, w.server_group, w.a, "writer").await;
+    let survivor = claim_of(&pool, w.x, w.server_group, "public", "the survivor").await;
+    let dups = [
+        claim_of(&pool, w.x, w.server_group, "public", "restatement 1").await,
+        claim_of(&pool, w.x, w.server_group, "public", "restatement 2").await,
+    ];
+    consolidate_identity(&pool, &server, &w.token, survivor, &dups)
+        .await
+        .expect("a writer of the group consolidates on its own stamp");
+    for dup in dups {
+        assert_eq!(
+            marked_by(&pool, dup, survivor).await,
+            serde_json::json!(w.a)
+        );
+        assert_eq!(
+            cascade_agents(&pool, "cascade.deferred", &[dup]).await,
+            vec![(dup, Some(w.a), Some(w.a))]
+        );
+    }
+    assert_eq!(borrows(&pool).await, vec![], "nothing was borrowed");
+}
+
+/// The application-role server whose administrative connection is a pool
+/// downgraded to `epigraph_maintenance`, not the harness superuser: the audit
+/// row must be one the MAINTENANCE role may write.
+/// Its agent is NOT yet registered as the 'mcp-server' system agent.
+async fn app_role_server_with_maintenance(pool: &PgPool) -> (EpiGraphMcpFull, Uuid) {
+    let url = fixture::database_url_for(pool).await;
+    let maintenance = fixture::downgraded_pool(pool, "epigraph_maintenance").await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool")
+            .with_maintenance_pool(maintenance);
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let server = build_scoped_test_server(plain, scoped);
+    let agent = server.server_agent_id().await.expect("server agent");
+    (server, agent)
+}
+
+async fn unmark(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    token: &AuthContext,
+    dup: Uuid,
+) -> Result<rmcp::model::CallToolResult, epigraph_mcp::errors::McpError> {
+    epigraph_mcp::tools::supersede::unmark_duplicate(
+        server,
+        &viewer(pool, token.agent_id.expect("agent")).await,
+        epigraph_mcp::types::UnmarkDuplicateParams {
+            claim_id: dup.to_string(),
+        },
+        Some(token),
+    )
+    .await
+}
+
+/// A borrowed un-mark leaves exactly one `claims.admin_borrow` row, naming the
+/// calling admin, committed with the reversal; one whose reversal fails after
+/// the row was written leaves none, and the duplicate stays marked. The
+/// `undedup` cascade row names the admin too. An un-mark by a writer of the
+/// group (no borrow) leaves none.
+///
+/// The failure is planted at the LAST write of the reversal's transaction (a
+/// trigger that refuses its applied row), so everything before it, the borrow's
+/// audit row included, had been written.
+///
+/// While the server's agent is not the registered 'mcp-server' system agent
+/// the un-mark is refused by the recorder (`ABR02`) as every borrow is, with
+/// nothing un-marked and no row: the audit written with the reversal does not
+/// stand in for that refusal.
+///
+/// Red before: no row after the successful un-mark (the borrow was recorded
+/// only on the gate's rolled-back transaction).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_borrowed_unmark_audits_its_borrow_with_the_reversal(pool: PgPool) {
+    let (server, server_agent) = app_role_server_with_maintenance(&pool).await;
+    let w = borrow_cast(&pool, server_agent).await;
+    let (h, _) = fixture::seed_agent_with_group(&pool, "audit-writer").await;
+    add_member(&pool, w.server_group, h, "writer").await;
+    let writer = human(h, &["claims:write"]);
+    let canonical = claim_of(&pool, w.x, w.server_group, "public", "the canonical").await;
+    let dup = claim_of(&pool, w.x, w.server_group, "public", "the duplicate").await;
+    let hv = viewer(&pool, h).await;
+    mark_duplicate(&server, &hv, dedup_params(dup, canonical), Some(&writer))
+        .await
+        .expect("the writer marks it, no borrow");
+    assert_eq!(borrows(&pool).await, vec![], "CALIBRATION: no borrow yet");
+
+    let err = unmark(&pool, &server, &w.token, dup)
+        .await
+        .expect_err("ABR02: the server agent is not registered");
+    assert_eq!(
+        err.code,
+        rmcp::model::ErrorCode::INTERNAL_ERROR,
+        "a deployment fault: {err:?}"
+    );
+    assert!(!is_current(&pool, dup).await, "nothing un-marked");
+    assert_eq!(borrows(&pool).await, vec![], "no audit row");
+    assert!(register_mcp_server_agent(&pool, server_agent).await);
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.test_refuse_undedup() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'planted failure'; END $$; \
+         CREATE TRIGGER test_refuse_undedup BEFORE INSERT ON public.security_events \
+         FOR EACH ROW WHEN (NEW.event_type = 'cascade.admin_applied') \
+         EXECUTE FUNCTION public.test_refuse_undedup();",
+    )
+    .execute(&pool)
+    .await
+    .expect("plant the failure");
+    unmark(&pool, &server, &w.token, dup)
+        .await
+        .expect_err("the reversal's last write fails");
+    assert!(!is_current(&pool, dup).await, "the reversal rolled back");
+    assert_eq!(
+        borrows(&pool).await,
+        vec![],
+        "a rolled-back un-mark leaves no audit row"
+    );
+    sqlx::raw_sql("DROP TRIGGER test_refuse_undedup ON public.security_events")
+        .execute(&pool)
+        .await
+        .expect("remove the failure");
+
+    unmark(&pool, &server, &w.token, dup)
+        .await
+        .expect("the borrowed un-mark lands");
+    assert!(
+        is_current(&pool, dup).await,
+        "the duplicate is current again"
+    );
+    assert_eq!(
+        borrows(&pool).await,
+        vec![(dup, w.a, w.server_agent)],
+        "one audit row, naming the calling admin"
+    );
+    let applied = cascade_agents(&pool, "cascade.admin_applied", &[dup]).await;
+    assert_eq!(
+        applied,
+        vec![(dup, Some(h), Some(h)), (dup, Some(w.a), Some(w.a))]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        "the mark names the writer and the un-mark the calling admin"
+    );
+
+    // CONTROL: the writer's own mark and un-mark borrow nothing.
+    mark_duplicate(&server, &hv, dedup_params(dup, canonical), Some(&writer))
+        .await
+        .expect("marked again");
+    unmark(&pool, &server, &writer, dup)
+        .await
+        .expect("the writer un-marks it");
+    assert_eq!(borrows(&pool).await.len(), 1, "no borrow, no row");
+}
+
+/// An administrative (maintenance) pool that opens no connection until one is
+/// asked for, and whose first connection REVOKES `client`'s `claims:admin`
+/// grant, committed through the superuser `pool`. The un-mark asks for that
+/// connection once, after its gate and before the transaction it commits on
+/// (`admin_cascade_session`), so the grant is gone exactly between the two.
+/// The counter says how many connections were opened.
+async fn maintenance_that_revokes(
+    pool: &PgPool,
+    client: Uuid,
+) -> (PgPool, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use sqlx::Executor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let opened = std::sync::Arc::new(AtomicUsize::new(0));
+    let url = fixture::database_url_for(pool).await;
+    let (superuser, count) = (pool.clone(), opened.clone());
+    let lazy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _meta| {
+            let (superuser, count) = (superuser.clone(), count.clone());
+            Box::pin(async move {
+                conn.execute("SET SESSION AUTHORIZATION epigraph_maintenance")
+                    .await?;
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    set_admin_grant(&superuser, client, false).await?;
+                }
+                Ok(())
+            })
+        })
+        .connect_lazy(&url)
+        .expect("lazy maintenance pool");
+    (lazy, opened)
+}
+
+/// Grant or withdraw `claims:admin` on the client's record.
+async fn set_admin_grant(pool: &PgPool, client: Uuid, granted: bool) -> Result<(), sqlx::Error> {
+    let scopes: &[&str] = if granted { &["claims:admin"] } else { &[] };
+    let done = sqlx::query("UPDATE oauth_clients SET granted_scopes = $2 WHERE id = $1")
+        .bind(client)
+        .bind(scopes)
+        .execute(pool)
+        .await?;
+    assert_eq!(done.rows_affected(), 1, "the client's record");
+    Ok(())
+}
+
+/// A borrowed un-mark whose caller loses `claims:admin` between the gate and
+/// the transaction the un-mark commits on is refused THERE
+/// (`BorrowedUnmarkAudit::check`): a denial, the claim still the duplicate it
+/// was, no audit row and no un-mark cascade row. POSITIVE CONTROL: the grant
+/// back, the same call on the same server lands with its one audit row, so
+/// nothing but the refused audit stopped the first.
+///
+/// Red when `check` answers Ok though the audit row was not written: the
+/// un-mark then commits with nothing recorded.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unmark_whose_borrow_audit_is_refused_leaves_the_duplicate(pool: PgPool) {
+    use std::sync::atomic::Ordering;
+    // This server holds no maintenance pool: the mark defers its cascade.
+    let (marker, server_agent) = app_role_server(&pool).await;
+    let w = borrow_cast(&pool, server_agent).await;
+    let (h, _) = fixture::seed_agent_with_group(&pool, "refused-audit-writer").await;
+    add_member(&pool, w.server_group, h, "writer").await;
+    let canonical = claim_of(&pool, w.x, w.server_group, "public", "the canonical").await;
+    let dup = claim_of(&pool, w.x, w.server_group, "public", "the duplicate").await;
+    mark_duplicate(
+        &marker,
+        &viewer(&pool, h).await,
+        dedup_params(dup, canonical),
+        Some(&human(h, &["claims:write"])),
+    )
+    .await
+    .expect("the writer marks it, no borrow");
+
+    let (maintenance, opened) = maintenance_that_revokes(&pool, w.token.client_id).await;
+    let url = fixture::database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool")
+            .with_maintenance_pool(maintenance);
+    let server = build_scoped_test_server(
+        fixture::downgraded_pool(&pool, "epigraph_app").await,
+        scoped,
+    );
+    assert_eq!(
+        server.server_agent_id().await.expect("server agent"),
+        w.server_agent,
+        "CALIBRATION: the registered server agent lends the stamp"
+    );
+    let mark = |pool: PgPool| async move {
+        sqlx::query_as::<_, (bool, Option<Uuid>, Option<String>, Option<Uuid>)>(
+            "SELECT is_current, supersedes, retired_kind, retired_into FROM claims WHERE id = $1",
+        )
+        .bind(dup)
+        .fetch_one(&pool)
+        .await
+        .expect("the duplicate")
+    };
+    let marked = mark(pool.clone()).await;
+    assert_eq!(
+        marked,
+        (
+            false,
+            Some(canonical),
+            Some("identity".to_string()),
+            Some(canonical)
+        ),
+        "CALIBRATION: a marked duplicate"
+    );
+    assert_eq!(
+        opened.load(Ordering::SeqCst),
+        0,
+        "CALIBRATION: the grant is live when the un-mark starts"
+    );
+
+    let err = unmark(&pool, &server, &w.token, dup)
+        .await
+        .expect_err("the grant is gone when the un-mark's audit is written");
+    assert_eq!(
+        opened.load(Ordering::SeqCst),
+        1,
+        "CALIBRATION: the gate passed; the refusal came after the administrative connection \
+         opened: {err:?}"
+    );
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert!(err.message.contains("ADM02"), "{err:?}");
+    assert_eq!(mark(pool.clone()).await, marked, "still the duplicate");
+    assert_eq!(borrows(&pool).await, vec![], "no audit row");
+    assert_eq!(
+        cascade_agents(&pool, "cascade.admin_applied", &[dup]).await,
+        vec![],
+        "no un-mark was applied"
+    );
+
+    set_admin_grant(&pool, w.token.client_id, true)
+        .await
+        .expect("grant again");
+    unmark(&pool, &server, &w.token, dup)
+        .await
+        .expect("POSITIVE CONTROL: with the grant live the un-mark lands");
+    assert!(is_current(&pool, dup).await, "current again");
+    assert_eq!(borrows(&pool).await, vec![(dup, w.a, w.server_agent)]);
 }

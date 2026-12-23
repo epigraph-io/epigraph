@@ -274,57 +274,153 @@ pub async fn classify_conflict(
     })))
 }
 
+/// `404` unless `viewer` can read every claim of `ids`: an unreadable claim
+/// answers exactly as a missing one (ruling R-CH1b).
+#[cfg(feature = "db")]
+async fn require_readable_claims(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::Viewer,
+    ids: [Uuid; 2],
+) -> Result<(), ApiError> {
+    let readable = epigraph_db::ClaimRepository::visible_claim_ids(&mut *conn, viewer, &ids)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to read the conflicting claims: {e}"),
+        })?;
+    match ids.into_iter().find(|id| !readable.contains(id)) {
+        None => Ok(()),
+        Some(hidden) => Err(ApiError::NotFound {
+            entity: "claim".to_string(),
+            id: hidden.to_string(),
+        }),
+    }
+}
+
+/// The refusal for a caller that may not settle a challenge on the losing claim.
+#[cfg(feature = "db")]
+const RESOLVE_NOT_CLAIM_WRITER: &str = "resolving a conflict accepts a challenge on the losing \
+     claim, which only a writer of that claim's owning group may do; nothing was written";
+
 /// POST /api/v1/conflicts/:a/:b/resolve - Resolve a conflict.
+///
+/// Files a `contradicting_evidence` challenge on the losing claim and accepts
+/// it, records the lesson when one is given, and emits `conflict.resolved`, on
+/// ONE transaction stamped with the caller's viewer. The caller is the
+/// challenger and the resolver (migration 170 fixes both to the session
+/// principal), and the acceptance goes through `epigraph_resolve_challenge`,
+/// which admits only a writer of the losing claim's owning group (ruling R-3).
+/// `claims:admin` is required as well and does not replace that authority.
+///
+/// The challenge, its acceptance and the lesson commit together or not at all;
+/// the event is best-effort under a savepoint.
+///
+/// # Errors
+/// - 400: a claim paired with itself, or a `winner_id` that is neither claim
+/// - 403: no `claims:admin`, an elevated (read-only) request, or a caller that
+///   does not write the losing claim's owning group
+/// - 404: a claim that does not exist or that the caller cannot read
 #[cfg(feature = "db")]
 pub async fn resolve_conflict(
+    ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Path((claim_a_id, claim_b_id)): Path<(Uuid, Uuid)>,
     Json(request): Json<ResolveConflictRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    use epigraph_db::repos::challenge::ChallengeAdmission;
+
     let auth = auth_ctx
         .ok_or(ApiError::Unauthorized {
             reason: "resolve_conflict requires authentication".into(),
         })?
         .0;
     crate::middleware::scopes::check_scopes(&auth, &["claims:admin"])?;
-    // Create a challenge record for the resolution
+    let Some(caller) = viewer.principal() else {
+        return Err(ApiError::Forbidden {
+            reason: "resolving a conflict needs an authenticated resolver".to_string(),
+        });
+    };
+    if claim_a_id == claim_b_id {
+        return Err(ApiError::ValidationError {
+            field: "claim_b_id".to_string(),
+            reason: "a conflict is between two different claims".to_string(),
+        });
+    }
+    let loser_id = if request.winner_id == claim_a_id {
+        claim_b_id
+    } else if request.winner_id == claim_b_id {
+        claim_a_id
+    } else {
+        return Err(ApiError::ValidationError {
+            field: "winner_id".to_string(),
+            reason: "winner_id must be one of the two conflicting claims".to_string(),
+        });
+    };
+
+    let mut tx = state.write_as(&viewer, "resolve_conflict").await?;
+    require_readable_claims(&mut tx, &viewer, [claim_a_id, claim_b_id]).await?;
+    let admission = epigraph_db::ChallengeRepository::admission_of(&mut *tx, &viewer, loser_id)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to read the losing claim: {e}"),
+        })?;
+    if admission != Some(ChallengeAdmission::Insider) {
+        return Err(ApiError::Forbidden {
+            reason: RESOLVE_NOT_CLAIM_WRITER.to_string(),
+        });
+    }
+
+    // The database decides again (077's WITH CHECK, 168's CR03): a membership
+    // that ended since the read above is the same 403. A coded refusal of the
+    // writer keeps its own 403 (`DbError::is_write_authority_refusal`).
+    let write_failed = |what: &'static str| {
+        move |e: epigraph_db::DbError| {
+            if e.is_write_authority_refusal() {
+                ApiError::from(e)
+            } else if crate::errors::db_is_insufficient_privilege(&e) {
+                tracing::warn!(
+                    target: "tenancy.scoped_write",
+                    handler = "resolve_conflict",
+                    claim = %loser_id,
+                    error = %e,
+                    "the database refused the resolution after the admission read admitted it"
+                );
+                ApiError::Forbidden {
+                    reason: RESOLVE_NOT_CLAIM_WRITER.to_string(),
+                }
+            } else {
+                ApiError::InternalError {
+                    message: format!("Failed to {what}: {e}"),
+                }
+            }
+        }
+    };
+
     let challenge_id = epigraph_db::ChallengeRepository::create(
-        &state.db_pool,
-        if request.winner_id == claim_a_id {
-            claim_b_id
-        } else {
-            claim_a_id
-        },
-        None,
+        &mut *tx,
+        loser_id,
+        Some(caller),
         "contradicting_evidence",
         &request.resolution,
     )
     .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("Failed to create challenge: {e}"),
-    })?;
+    .map_err(write_failed("create challenge"))?;
 
-    // Mark it as resolved immediately
-    epigraph_db::ChallengeRepository::update_state(
-        &state.db_pool,
+    epigraph_db::ChallengeRepository::resolve_as_claim_owner(
+        &mut *tx,
         challenge_id,
         "accepted",
-        None,
         Some(&serde_json::json!({
             "winner_id": request.winner_id,
             "resolution": request.resolution,
         })),
     )
     .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("Failed to update challenge state: {e}"),
-    })?;
+    .map_err(write_failed("accept challenge"))?;
 
-    // Record learning event if lesson provided
     if let Some(ref lesson) = request.lesson {
-        let _ = epigraph_db::LearningEventRepository::insert(
-            &state.db_pool,
+        epigraph_db::LearningEventRepository::insert(
+            &mut *tx,
             challenge_id,
             Some(claim_a_id),
             Some(claim_b_id),
@@ -332,14 +428,14 @@ pub async fn resolve_conflict(
             lesson,
             None,
         )
-        .await;
+        .await
+        .map_err(write_failed("record the lesson"))?;
     }
 
-    // Emit event
-    let _ = epigraph_db::EventRepository::insert(
-        &state.db_pool,
+    epigraph_db::EventRepository::publish_or_log_conn(
+        &mut tx,
         "conflict.resolved",
-        None,
+        Some(caller),
         &serde_json::json!({
             "claim_a_id": claim_a_id,
             "claim_b_id": claim_b_id,
@@ -348,6 +444,10 @@ pub async fn resolve_conflict(
         }),
     )
     .await;
+
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the resolution: {e}"),
+    })?;
 
     Ok(Json(serde_json::json!({
         "challenge_id": challenge_id,
@@ -359,12 +459,17 @@ pub async fn resolve_conflict(
 }
 
 /// GET /api/v1/conflicts/silence-check - Check for suspiciously silent frames.
+///
+/// Read on the caller's viewer-stamped connection, so row security scopes the
+/// counts to the caller, as [`scan_conflicts`]'s `silence_alarms`.
 #[cfg(feature = "db")]
 pub async fn silence_check(
+    ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut read = super::agents::scoped_read(&state, &viewer, "silence_check").await?;
     let frame_densities: Vec<epigraph_db::FrameConflictDensity> =
-        epigraph_db::ConflictDensityRepository::scan(&state.db_pool, SILENCE_SCAN_FRAME_LIMIT)
+        epigraph_db::ConflictDensityRepository::scan(&mut *read, SILENCE_SCAN_FRAME_LIMIT)
             .await
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to scan frame densities: {e}"),
@@ -406,16 +511,22 @@ pub async fn silence_check(
 }
 
 /// POST /api/v1/conflicts/:a/:b/counterfactuals - Store counterfactual scenarios.
+///
+/// Both claims must be readable by the caller; an unreadable one is the same
+/// 404 as a missing one.
 #[cfg(feature = "db")]
 pub async fn store_counterfactuals(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
     _scope: crate::middleware::bearer::RequireScopeWrite,
+    ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
     Path((claim_a_id, claim_b_id)): Path<(Uuid, Uuid)>,
     Json(request): Json<GenerateCounterfactualsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut tx = state.write_as(&viewer, "store_counterfactuals").await?;
+    require_readable_claims(&mut tx, &viewer, [claim_a_id, claim_b_id]).await?;
     let id = epigraph_db::CounterfactualRepository::store(
-        &state.db_pool,
+        &mut *tx,
         None,
         claim_a_id,
         claim_b_id,
@@ -424,8 +535,17 @@ pub async fn store_counterfactuals(
         request.discriminating_tests.as_ref(),
     )
     .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("Failed to store counterfactuals: {e}"),
+    .map_err(|e| {
+        if e.is_write_authority_refusal() {
+            ApiError::from(e)
+        } else {
+            ApiError::InternalError {
+                message: format!("Failed to store counterfactuals: {e}"),
+            }
+        }
+    })?;
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the counterfactuals: {e}"),
     })?;
 
     Ok(Json(serde_json::json!({
@@ -436,15 +556,18 @@ pub async fn store_counterfactuals(
 }
 
 /// GET /api/v1/conflicts/:a/:b/counterfactuals - Read stored counterfactuals.
+///
+/// Empty for a pair of which the caller cannot read both claims, as for a pair
+/// with none stored.
 #[cfg(feature = "db")]
 pub async fn get_counterfactuals(
+    ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
     Path((claim_a_id, claim_b_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut read = super::agents::scoped_read(&state, &viewer, "get_counterfactuals").await?;
     let rows = epigraph_db::CounterfactualRepository::get_for_claims(
-        &state.db_pool,
-        claim_a_id,
-        claim_b_id,
+        &mut *read, &viewer, claim_a_id, claim_b_id,
     )
     .await
     .map_err(|e| ApiError::InternalError {
@@ -458,15 +581,20 @@ pub async fn get_counterfactuals(
 }
 
 /// GET /api/v1/learning-events - List learning events from resolutions.
+///
+/// Only events whose challenge and claims the caller can read.
 #[cfg(feature = "db")]
 pub async fn list_learning_events(
+    ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
     Query(params): Query<LearningEventsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let limit = params.limit.unwrap_or(50).clamp(1, 500);
 
+    let mut read = super::agents::scoped_read(&state, &viewer, "list_learning_events").await?;
     let events = epigraph_db::LearningEventRepository::list(
-        &state.db_pool,
+        &mut *read,
+        &viewer,
         params.challenge_id,
         params.claim_id,
         params.search.as_deref(),

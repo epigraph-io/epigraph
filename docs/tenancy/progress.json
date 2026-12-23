@@ -2331,18 +2331,6 @@
       "accepted_because": "closed at the repo layer and pinned; no direct caller exists"
     },
     {
-      "id": "F-PR18b-A1",
-      "where": "crates/epigraph-db/src/repos/privatization.rs and crates/epigraph-api/src/routes/privatization.rs",
-      "what": "Response-assembly question raised and answered during PR-18's second slice; analysis held outside this repository.",
-      "detail": "Registered as an id, a location and an owner only, deliberately. NO LONGER LATENT: PR-18's third slice ships crates/epigraph-api/src/routes/privatization.rs, which is the trigger its assignment names. The analysis remains held outside this repository and is deliberately not restated here or anywhere else in this diff. THE LAND PHASE COULD NOT DISCHARGE IT: the analysis is not reachable from this tree, so no one working from the diff can close it, and it needs the operator out of band. Landing PR-18 and closing this finding are different things; this is the second.",
-      "status": "DECIDED by the operator out of band (2026-09-22); the decided discharge SHIPPED 2026-11-14 in fix/backlog-b50 (backlog 8ea110d4) as two tests: crates/epigraph-api/tests/privatization_routes.rs::every_plan_response_field_names_only_what_the_reader_can_read (route level, every serialized field of the preview, the item pages, GET /plans/:id and GET /plans, for the plan's author and for a co-admin) and crates/epigraph-db/tests/privatization_plan_policies.rs::every_rendering_primitive_names_only_what_the_reader_can_read_under_the_policy (the rendering primitives, on a fully stamped epigraph_app connection). Kept OPEN for one follow-up question the operator recorded with the decision, held out of band like the analysis. 2026-11-22 (backlog bf85800e): the remaining lifecycle surfaces are covered by the same serialize-and-search pattern in crates/epigraph-api/tests/privatization_seal.rs::every_lifecycle_response_field_names_only_what_the_reader_can_read (approve, apply, the seal manifest and commit, the unseal manifest and commit, revert, abort, and the audit read by the author and a co-admin), each calibrated by its readable counterpart; the data-reading surfaces are mutation-proved and the fixed-shape bodies calibrated by an injected id. The audit read is measured twice: on the harness superuser arm (the handler's plan filter) and on an epigraph_app-downgraded scoped arm, unfiltered and keyed on an entity (the handler reading under the audit policy); the policy's own two arms stay measured by crates/epigraph-db/tests/privatization_authz.rs::privatization_audit_entity_rows_follow_the_callers_group_adminship. The manifests are read by the author only (they read on the maintenance session after the group-admin gate). STILL OPEN: the follow-up question is the operator's, out of band; this coverage does not answer it.",
-      "assigned": "the operator, out of band -- the review that its previous assignment named could not reach the analysis, and re-assigning it from inside the diff would be a guess",
-      "disposition": "OPERATOR-DECISION",
-      "disposition_note": "Assigned to the operator out of band and re-confirmed there; decided there on 2026-09-22. The decided test shipped 2026-11-14 (see status); the remaining follow-up is the operator's, out of band.",
-      "disposition_date": "2026-09-12",
-      "decision_group": "standalone"
-    },
-    {
       "id": "F-PR18b-preview-schema-is-a-subset",
       "where": "crates/epigraph-api/src/routes/privatization.rs -- PlanPreview, PlanSummary, PlanListResponse, PlanItemQuery",
       "what": "The shipped preview implements a subset of FINAL-PLAN 6.5.2's response schema, and three of 6.5.7's interface rows differ from what is served.",
@@ -3226,6 +3214,15 @@
       "closing_measurement": "crates/epigraph-api/tests/privatization_seal.rs::a_frozen_item_another_group_now_owns_is_neither_served_nor_sealed fails on the prior tree and passes after the fix; its calibrations are that both items are served while the plan group owns both, and that the plan group's own item still seals.",
       "closed_date": "2026-12-04",
       "closed_by": "fix/triage-d1204-11 (backlog burndown D1204-11)"
+    },
+    {
+      "id": "F-PR18b-A1",
+      "where": "crates/epigraph-db/src/repos/privatization.rs and crates/epigraph-api/src/routes/privatization.rs",
+      "status": "CLOSED 2026-12-19 by operator ruling 83365d62.",
+      "disposition": "CLOSED",
+      "disposition_date": "2026-12-19",
+      "prior_disposition": "OPERATOR-DECISION",
+      "closed_date": "2026-12-19"
     }
   ],
   "halted": null,
@@ -3262,7 +3259,7 @@
       "unauthenticated-listener-posture",
       "schedule the conversion tail (the operator has indicated it is likely to be done; sequencing is the open question, not whether) -- TAKEN BY THE OPERATOR 2026-09-18 and recorded here rather than removed, on the precedent this list already set for tenancy-migration-version-space-after-090: the entry is what a reader follows to find the decision. DECIDED: RUN IT NOW. Sequencing was the open question and the answer is 'now'; whether was never in doubt. This schedules the 303 unconverted sites across 44 files that no_unscoped_pool.rs::HIGH_WATER and HIGH_WATER_FILES measure, and with them COMPLETION-PLAN 8.1. It does NOT discharge 9.2 step 11d, which is gated on the session GUCs being stamped on the request path: 303 is not 0, and a category-B site still runs on an unstamped connection. The batch recording this decision converted nothing, so HIGH_WATER is unchanged at 303 by construction. STATED EXPLICITLY, AS THE RECON BRIEF REQUIRED: all three decisions TAKEN on 2026-09-18 -- this entry, tenancy-harness-non-superuser-role and tail-rls-exempt-reclassification -- are ANNOTATED IN PLACE and NOT removed, so operator_decisions_outstanding THEREFORE STAYS AT 28. Counted before and after the recording batch: 28 and 28, with no entry deleted and none added.",
       "F-PR29-A2 -- TAKEN BY THE OPERATOR 2026-09-22 and recorded here rather than removed, on the precedent this list already set for schedule-the-conversion-tail: the entry is what a reader follows to find the decision. DECIDED: accept and document; methods attribution is intentionally public, ids only, dereference still predicated. Applied 2026-11-14 by backlog 767a875f (route doc on routes/methods.rs::get_method plus a pinning test); the open_findings entry is re-disposed ACCEPTED. The list length is unchanged.",
-      "F-PR18b-A1",
+      "F-PR18b-A1 -- CLOSED 2026-12-19 by operator ruling 83365d62, ANNOTATED IN PLACE and not removed, on this list's own precedent.",
       "re-derive the six EMPTY-NEEDS-RE-DERIVATION findings (investigation, not a decision, but it is unscheduled work the operator should know about)",
       "F-089-A -- DECIDED 2026-09-22 (most restrictive wins), ANNOTATED IN PLACE 2026-11-14 and not removed, on this list's own precedent: migration 218 implements the rule for every choice among a fragment's citing claims. One residual question stays the operator's, stated on the finding: whether the rule also re-stamps a public fragment already owned by a real group, which the restrict/regroup node rule keeps on its tuple.",
       "F-089-B -- MIS-FILED, ANNOTATED IN PLACE AND NOT REMOVED 2026-09-22, on the precedent this list already set for schedule-the-conversion-tail and tail-rls-exempt-reclassification: the entry is what a reader follows to find the correction. This entry's own open_findings disposition is CONVERSION-TAIL, not OPERATOR-DECISION, and the operator's pending-decisions record states the reason directly -- four of migration 089's seven findings were re-disposed as CONVERSION-TAIL because they are 'deferred engineering with known repairs, not judgements anyone needs to supply', leaving A, C and F as the operator's. THE CONSEQUENCE FOR THE COUNT, STATED BECAUSE THIS LIST IS COUNTED: operator_decisions_outstanding has therefore been reporting 28 while carrying three entries whose own disposition says they are not operator decisions, so the true outstanding-decision count was 25. Nothing is deleted and the length stays 28. SUBSTANCE, for scheduling rather than deciding: two harvester tables are absent from every tenancy-posture register, so their posture is undeclared rather than decided, and no ratchet looks at them.",

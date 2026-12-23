@@ -2,6 +2,7 @@
 //! EPIGRAPH_JWT_SECRET is unset/dev and EPIGRAPH_ALLOW_INSECURE_SECRET is not
 //! set, and must start when the opt-out is present. Drives the compiled
 //! `server` binary as a subprocess so it exercises the real `main`.
+//! The last test calls the library gate instead, for the JWT config it builds.
 
 use std::process::Command;
 
@@ -98,4 +99,68 @@ fn a_signing_key_alone_passes_the_gate() {
         !stderr.contains("EPIGRAPH_JWT_SECRET") && !stderr.contains("EPIGRAPH_JWT_SIGNING_KEY"),
         "a signing key alone must pass the key gate; got: {stderr}"
     );
+}
+
+/// The posture carries the config built from the keys the gate checked: a
+/// signing key signs EdDSA with the secret as the accept window, a secret
+/// alone signs HS256, and neither (opted out) is the dev secret.
+///
+/// It lives here and not beside the gate because it issues sample tokens:
+/// `admin_scope_literals` lets no file of `src` issue one unless its scopes
+/// come from the mint chokepoint.
+#[test]
+fn the_posture_carries_the_jwt_config_of_the_checked_keys() {
+    use epigraph_api::boot::{check_env_gates_from, EnvPosture};
+    use epigraph_api::oauth::JwtConfig;
+    use jsonwebtoken::Algorithm;
+    const SEED: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+    const SECRET: &str = "a-real-production-secret-of-48-bytes-0123456789ab";
+
+    // The gates over exactly `vars`: nothing else is set and no file exists.
+    let gates = |vars: &[(&str, &str)]| -> EnvPosture {
+        check_env_gates_from(
+            |name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_string())
+            },
+            |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        )
+        .expect("passes")
+    };
+    let token_of = |cfg: &JwtConfig| {
+        cfg.issue_access_token(
+            uuid::Uuid::new_v4(),
+            vec!["claims:read".to_string()],
+            "agent",
+            None,
+            Some(uuid::Uuid::new_v4()),
+            chrono::Duration::minutes(5),
+            epigraph_auth::AccessTokenBinding::NONE,
+        )
+        .expect("mints")
+        .0
+    };
+    let by_secret = token_of(&JwtConfig::from_secret(SECRET.as_bytes()));
+    let by_dev = token_of(&JwtConfig::from_secret(epigraph_auth::DEV_JWT_SECRET));
+
+    let both = gates(&[
+        ("EPIGRAPH_JWT_SIGNING_KEY", SEED),
+        ("EPIGRAPH_JWT_SECRET", SECRET),
+    ]);
+    assert_eq!(both.jwt_config.signing_algorithm(), Some(Algorithm::EdDSA));
+    assert!(both.jwt_config.validate_token(&by_secret).is_ok());
+    let shown = format!("{both:?}");
+    assert!(!shown.contains(SEED) && !shown.contains(SECRET), "{shown}");
+
+    let secret_only = gates(&[("EPIGRAPH_JWT_SECRET", SECRET)]);
+    assert_eq!(
+        secret_only.jwt_config.signing_algorithm(),
+        Some(Algorithm::HS256)
+    );
+    assert!(secret_only.jwt_config.validate_token(&by_secret).is_ok());
+    assert!(secret_only.jwt_config.validate_token(&by_dev).is_err());
+
+    let opted_out = gates(&[("EPIGRAPH_ALLOW_INSECURE_SECRET", "1")]);
+    assert!(opted_out.jwt_config.validate_token(&by_dev).is_ok());
 }

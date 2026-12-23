@@ -27,9 +27,9 @@ impl ActivityRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(pool, properties))]
-    pub async fn create(
-        pool: &PgPool,
+    #[instrument(skip(executor, properties))]
+    pub async fn create<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         activity_type: &str,
         started_at: DateTime<Utc>,
         agent_id: Option<Uuid>,
@@ -48,7 +48,7 @@ impl ActivityRepository {
         .bind(agent_id)
         .bind(description)
         .bind(&properties)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
 
         Ok(row.0)
@@ -58,8 +58,11 @@ impl ActivityRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(pool))]
-    pub async fn get_by_id(pool: &PgPool, id: Uuid) -> Result<Option<ActivityRow>, DbError> {
+    #[instrument(skip(executor))]
+    pub async fn get_by_id<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<Option<ActivityRow>, DbError> {
         let row: Option<ActivityRow> = sqlx::query_as(
             r#"
             SELECT id, activity_type, started_at, ended_at, agent_id, description, properties, created_at
@@ -68,7 +71,7 @@ impl ActivityRepository {
             "#,
         )
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?;
 
         Ok(row)
@@ -99,9 +102,9 @@ impl ActivityRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(pool, properties))]
-    pub async fn complete(
-        pool: &PgPool,
+    #[instrument(skip(executor, properties))]
+    pub async fn complete<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         id: Uuid,
         ended_at: DateTime<Utc>,
         properties: Option<serde_json::Value>,
@@ -118,7 +121,7 @@ impl ActivityRepository {
             .bind(ended_at)
             .bind(&props)
             .bind(id)
-            .execute(pool)
+            .execute(executor)
             .await?;
         } else {
             sqlx::query(
@@ -130,7 +133,7 @@ impl ActivityRepository {
             )
             .bind(ended_at)
             .bind(id)
-            .execute(pool)
+            .execute(executor)
             .await?;
         }
 

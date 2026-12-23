@@ -11,6 +11,7 @@
 | Author role | Governance agent (Ada three-gate discipline) |
 | Date | 2026-08-17 |
 | Status | **Answer key fixed. No implementation code written by this agent.** |
+| Later rename | The text below is unchanged. `run_diverse_pipeline` and `candidates_in_themes_at_dim` in the engine crate were since deleted; the live pipeline is `run_diverse_pipeline_conn`. |
 
 This document exists so that the implementer cannot move the goalposts after seeing
 results. Every criterion below has a pass condition, a refute condition, and a command
@@ -292,7 +293,7 @@ nothing about behaviour).
 **How checked.**
 ```
 export TESTDB=postgres://epigraph:epigraph@localhost/epigraph_db_repo_test
-BASE=/tmp/claude-1001/-home-jeremy/pre-j-base
+BASE=<scratch>/pre-j-base
 # red, against base
 git -C $WT worktree add $BASE origin/main
 cp $WT/crates/epigraph-mcp/tests/recall_temporal.rs $BASE/crates/epigraph-mcp/tests/

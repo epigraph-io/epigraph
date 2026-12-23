@@ -1183,7 +1183,9 @@ impl AtlasLeafRepository {
         // migration 309's explicit-audience core (spec 7 row H3).
         let agents: BTreeMap<Uuid, String> =
             crate::repos::agent_disclosure::AgentDisclosureRepository::names_for_audience(
-                &mut *conn, agent_ids, map,
+                &mut *conn,
+                agent_ids,
+                map_team(map),
             )
             .await?
             .into_iter()

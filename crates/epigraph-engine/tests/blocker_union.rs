@@ -1,5 +1,6 @@
 //! Integration test for union_block with source-filter.
 
+use epigraph_db::MaintenanceSession;
 use epigraph_engine::matching::blocker::{canonical, CandidatePair};
 use epigraph_engine::matching::blocker::{
     content_hash_prefix::ContentHashBlocker, embedding_ann::EmbeddingAnnBlocker, union_block,
@@ -9,6 +10,9 @@ use epigraph_engine::matching::calibration::EligibilityConfig;
 use epigraph_engine::matching::source_key::SourceFilterConfig;
 use sqlx::PgPool;
 use uuid::Uuid;
+
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
 
 async fn insert_agent(pool: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
@@ -84,6 +88,11 @@ async fn insert_asserts_edge(pool: &PgPool, paper_id: Uuid, claim_id: Uuid) {
 /// reachable only via the asserts edge, is the ONLY same-source signal present.
 #[sqlx::test(migrations = "../../migrations")]
 async fn same_paper_via_asserts_edge_is_filtered_out(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let a1 = insert_agent(&pool).await;
     let a2 = insert_agent(&pool).await;
     let hash = [42u8; 32];
@@ -102,6 +111,7 @@ async fn same_paper_via_asserts_edge_is_filtered_out(pool: PgPool) {
     ];
     let pairs = union_block(
         &pool,
+        &mut session,
         &blockers,
         &[seed],
         SourceFilterConfig::default(),
@@ -129,6 +139,11 @@ async fn same_paper_via_asserts_edge_is_filtered_out(pool: PgPool) {
 /// the filtered-out case.
 #[sqlx::test(migrations = "../../migrations")]
 async fn different_papers_via_asserts_edges_survive_as_cross_source(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let a1 = insert_agent(&pool).await;
     let a2 = insert_agent(&pool).await;
     let hash = [43u8; 32];
@@ -144,6 +159,7 @@ async fn different_papers_via_asserts_edges_survive_as_cross_source(pool: PgPool
     let blockers: Vec<Box<dyn Blocker>> = vec![Box::new(ContentHashBlocker)];
     let pairs = union_block(
         &pool,
+        &mut session,
         &blockers,
         &[seed],
         SourceFilterConfig::default(),
@@ -192,6 +208,11 @@ async fn insert_claim_labeled(
 /// control proves the filter discriminates rather than dropping everything.
 #[sqlx::test(migrations = "../../migrations")]
 async fn workflow_step_claims_are_excluded_by_hygiene(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let a1 = insert_agent(&pool).await;
     let a2 = insert_agent(&pool).await;
     // No asserts edges are inserted, so post-fix both claims resolve
@@ -210,6 +231,7 @@ async fn workflow_step_claims_are_excluded_by_hygiene(pool: PgPool) {
     let _sub_peer = insert_claim_labeled(&pool, a2, props_b.clone(), &sub_hash, &[]).await;
     let pairs = union_block(
         &pool,
+        &mut session,
         &blockers,
         &[sub_seed],
         SourceFilterConfig::default(),
@@ -231,6 +253,7 @@ async fn workflow_step_claims_are_excluded_by_hygiene(pool: PgPool) {
     let _ws_peer = insert_claim_labeled(&pool, a2, props_b, &ws_hash, &["workflow_step"]).await;
     let ws_pairs = union_block(
         &pool,
+        &mut session,
         &blockers,
         &[ws_seed],
         SourceFilterConfig::default(),
@@ -261,6 +284,11 @@ async fn workflow_step_claims_are_excluded_by_hygiene(pool: PgPool) {
 /// come from the blocker emitting nothing or the filter dropping everything.
 #[sqlx::test(migrations = "../../migrations")]
 async fn non_paper_same_agent_pair_is_filtered_out(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let a1 = insert_agent(&pool).await;
     let a2 = insert_agent(&pool).await;
     let same_hash = [51u8; 32];
@@ -278,7 +306,7 @@ async fn non_paper_same_agent_pair_is_filtered_out(pool: PgPool) {
     // Both pairs are emitted by the blocker; only the source filter can tell
     // them apart.
     let emitted = ContentHashBlocker
-        .candidates(&pool, &[same_l, cross_l])
+        .candidates(&mut session, &[same_l, cross_l])
         .await
         .expect("content-hash candidates");
     assert_eq!(
@@ -292,6 +320,7 @@ async fn non_paper_same_agent_pair_is_filtered_out(pool: PgPool) {
     let blockers: Vec<Box<dyn Blocker>> = vec![Box::new(ContentHashBlocker)];
     let pairs = union_block(
         &pool,
+        &mut session,
         &blockers,
         &[same_l, cross_l],
         SourceFilterConfig::default(),
@@ -315,6 +344,11 @@ async fn non_paper_same_agent_pair_is_filtered_out(pool: PgPool) {
 /// for paper claims). Emitted by the real `ContentHashBlocker`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn paper_claims_same_agent_different_papers_survive(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let a = insert_agent(&pool).await;
     let hash = [61u8; 32];
     let l = insert_claim_with_props_and_hash(&pool, a, serde_json::json!({}), &hash).await;
@@ -328,6 +362,7 @@ async fn paper_claims_same_agent_different_papers_survive(pool: PgPool) {
     let blockers: Vec<Box<dyn Blocker>> = vec![Box::new(ContentHashBlocker)];
     let pairs = union_block(
         &pool,
+        &mut session,
         &blockers,
         &[l],
         SourceFilterConfig::default(),
@@ -372,7 +407,7 @@ struct FixedPairs(Vec<CandidatePair>);
 impl Blocker for FixedPairs {
     async fn candidates(
         &self,
-        _pool: &PgPool,
+        _session: &mut MaintenanceSession<'_>,
         _seeds: &[Uuid],
     ) -> Result<Vec<CandidatePair>, sqlx::Error> {
         Ok(self.0.clone())
@@ -388,6 +423,11 @@ impl Blocker for FixedPairs {
 /// and be dropped.
 #[sqlx::test(migrations = "../../migrations")]
 async fn decompose_atoms_of_different_papers_by_one_agent_survive(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let a = insert_agent(&pool).await;
     let parent_a =
         insert_claim_with_props_and_hash(&pool, a, serde_json::json!({}), &[71u8; 32]).await;
@@ -409,6 +449,7 @@ async fn decompose_atoms_of_different_papers_by_one_agent_survive(pool: PgPool) 
     let blockers: Vec<Box<dyn Blocker>> = vec![Box::new(FixedPairs(vec![pair]))];
     let pairs = union_block(
         &pool,
+        &mut session,
         &blockers,
         &[atom_a],
         SourceFilterConfig::default(),
@@ -437,6 +478,11 @@ async fn decompose_atoms_of_different_papers_by_one_agent_survive(pool: PgPool) 
 /// share a content_hash and are emitted by the real `ContentHashBlocker`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn decompose_atoms_of_one_paper_are_filtered_out(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let a1 = insert_agent(&pool).await;
     let a2 = insert_agent(&pool).await;
     let json = || serde_json::json!({});
@@ -471,7 +517,7 @@ async fn decompose_atoms_of_one_paper_are_filtered_out(pool: PgPool) {
     let cross = canonical(atom_x, atom_y).unwrap();
 
     let emitted = ContentHashBlocker
-        .candidates(&pool, &[atom1, atom_x])
+        .candidates(&mut session, &[atom1, atom_x])
         .await
         .expect("content-hash candidates");
     assert!(
@@ -483,6 +529,7 @@ async fn decompose_atoms_of_one_paper_are_filtered_out(pool: PgPool) {
     let blockers: Vec<Box<dyn Blocker>> = vec![Box::new(ContentHashBlocker)];
     let pairs = union_block(
         &pool,
+        &mut session,
         &blockers,
         &[atom1, atom_x],
         SourceFilterConfig::default(),
@@ -506,6 +553,11 @@ async fn decompose_atoms_of_one_paper_are_filtered_out(pool: PgPool) {
 /// (same-agent non-paper restatement) and one genuine cross-source pair.
 #[sqlx::test(migrations = "../../migrations")]
 async fn union_block_reports_recall_stage_drops(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     use epigraph_engine::matching::blocker::{union_block_with_stats, BlockStats};
 
     let a1 = insert_agent(&pool).await;
@@ -531,6 +583,7 @@ async fn union_block_reports_recall_stage_drops(pool: PgPool) {
     };
     let (pairs, stats) = union_block_with_stats(
         &pool,
+        &mut session,
         &blockers,
         &[inel_l, same_l, cross_l],
         SourceFilterConfig::default(),
@@ -566,6 +619,11 @@ async fn union_block_reports_recall_stage_drops(pool: PgPool) {
 /// written as a JSON string as well as a number.
 #[sqlx::test(migrations = "../../migrations")]
 async fn structural_level_claims_are_never_candidates(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     use epigraph_engine::matching::blocker::union_block_with_stats;
 
     let a1 = insert_agent(&pool).await;
@@ -623,7 +681,7 @@ async fn structural_level_claims_are_never_candidates(pool: PgPool) {
     kept.sort_unstable();
 
     let emitted = ContentHashBlocker
-        .candidates(&pool, &seeds)
+        .candidates(&mut session, &seeds)
         .await
         .expect("content-hash candidates");
     for pair in structural.iter().chain(kept.iter()) {
@@ -641,6 +699,7 @@ async fn structural_level_claims_are_never_candidates(pool: PgPool) {
     ] {
         let (pairs, stats) = union_block_with_stats(
             &pool,
+            &mut session,
             &blockers,
             &seeds,
             SourceFilterConfig::default(),

@@ -2,7 +2,8 @@
 
 use super::{canonical, Blocker, CandidatePair};
 use async_trait::async_trait;
-use sqlx::PgPool;
+use epigraph_db::repos::match_blocker::MatchBlockerRepository;
+use epigraph_db::MaintenanceSession;
 use uuid::Uuid;
 
 /// Top-K cosine neighbors per seed.
@@ -20,7 +21,7 @@ impl EmbeddingAnnBlocker {
 impl Blocker for EmbeddingAnnBlocker {
     async fn candidates(
         &self,
-        pool: &PgPool,
+        session: &mut MaintenanceSession<'_>,
         seeds: &[Uuid],
     ) -> Result<Vec<CandidatePair>, sqlx::Error> {
         if seeds.is_empty() {
@@ -28,24 +29,11 @@ impl Blocker for EmbeddingAnnBlocker {
         }
         let mut out: Vec<CandidatePair> = Vec::new();
         for &seed in seeds {
-            // The CROSS JOIN form (c1 × c2 with WHERE c1.id = $1) prevents
-            // the planner from recognizing that c1.embedding is a constant
-            // — without an index on the JOIN expression, postgres seq-scans
-            // c2. Use a scalar subquery so the planner sees a literal-like
-            // operand against c2's embedding and uses the HNSW index
-            // (idx_claims_embedding_hnsw_cosine).
-            let neighbors: Vec<(Uuid,)> = sqlx::query_as(
-                "SELECT id FROM claims
-                 WHERE id <> $1
-                   AND embedding IS NOT NULL
-                 ORDER BY embedding <=> (SELECT embedding FROM claims WHERE id = $1)
-                 LIMIT $2",
-            )
-            .bind(seed)
-            .bind(self.top_k as i64)
-            .fetch_all(pool)
-            .await?;
-            for (nbr,) in neighbors {
+            let (conn, viewer) = session.split();
+            let neighbors =
+                MatchBlockerRepository::nearest_to_claim(conn, viewer, seed, self.top_k as i64)
+                    .await?;
+            for nbr in neighbors {
                 if let Some(p) = canonical(seed, nbr) {
                     out.push(p);
                 }
