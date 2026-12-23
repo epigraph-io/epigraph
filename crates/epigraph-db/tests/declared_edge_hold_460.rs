@@ -516,6 +516,9 @@ async fn publicize_while_held(pool: PgPool) {
     assert_held(&pool, co, (w.h, None), &all).await;
     assert_held(&pool, both, (w.h, Some(w.g)), &all).await;
 
+    // Whoever publicizes is a registered person.
+    fixture::make_human_operator(&pool, w.gg).await;
+    fixture::make_human_operator(&pool, xx).await;
     publicize(&pool, w.gg, own).await;
 
     assert_eq!(
