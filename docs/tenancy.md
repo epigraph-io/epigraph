@@ -2635,6 +2635,15 @@ captured pre-image is the state a revert restores. The rest stay as they are:
 
   The job judges the same condition again before its first batch.
 
+**The agent who dispatched the run must keep the authority it was dispatched
+with.** Before its first batch and again before each later one, an apply and a
+revert check that the agent is still a platform custodian and still a live admin
+of the target group. If not, the plan ends `failed` and what earlier batches did
+stands; another admin can revert it. A job cannot check the `instance:admin`
+scope, which belongs to the request's token. Under `reassign`, each batch also
+checks the admin role in every group it takes a row from, and leaves the rows of
+a group where it has ended.
+
 `GET /plans/:id` counts the skipped rows by reason (`skipped_by_reason`) and says
 how many of them are public claims now (`skipped_still_public`). Read it before
 relying on `applied`: that state means every item was decided, not that every

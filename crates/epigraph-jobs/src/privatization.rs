@@ -34,7 +34,15 @@
 //!    `security_events` row with this `correlation_id` is attributed to that
 //!    same agent.
 //!
-//! An APPLY has a seventh, from §6.5.2's `on_conflict`: no pending item is
+//! 7. the dispatcher is STILL a live platform custodian and a live
+//!    `role='admin'` of `target_group_id`: the two standing halves of the
+//!    route's gate, read through the same `privatization_authority` probe.
+//!    Re-read at the start of every batch that writes, so a run stops where
+//!    the dispatcher's authority did. The route's third half, the
+//!    `instance:admin` scope, belongs to the request's token; no job can
+//!    re-read it.
+//!
+//! An APPLY has an eighth, from §6.5.2's `on_conflict`: no pending item is
 //! private to another group under `abort`, and the dispatcher is a live admin
 //! of every group that owns one under `reassign`
 //! (`PrivatizationRepository::judge_conflicts_conn`). Under `skip` those items
@@ -270,10 +278,16 @@ pub enum Refusal {
     /// Condition 6.
     #[error("the dispatch is not attributed to an audited request")]
     DispatchUnattributed,
-    /// Condition 7, `on_conflict = 'abort'`.
+    /// Condition 7, at the start of the run or of a later batch.
+    #[error(
+        "the dispatcher is no longer both a platform custodian and a live admin of the target \
+         group"
+    )]
+    DispatcherNotAuthorized,
+    /// Condition 8, `on_conflict = 'abort'`.
     #[error("the plan holds items another group privately owns and on_conflict is 'abort'")]
     ConflictsUnresolved,
-    /// Condition 7, `on_conflict = 'reassign'`.
+    /// Condition 8, `on_conflict = 'reassign'`.
     #[error("the dispatcher does not administer every group that owns a conflicting item")]
     ReassignNotAuthorized,
 }
@@ -481,6 +495,14 @@ async fn run(
                 skipped.add(passed_over);
             }
             BatchOutcome::Drained => break,
+            BatchOutcome::Refused(refusal) => {
+                return Err(JobError::PermanentFailure {
+                    message: format!(
+                        "privatization plan stopped by the handler after {processed} items: \
+                         {refusal}"
+                    ),
+                })
+            }
             BatchOutcome::Aborted => {
                 aborted = true;
                 break;
@@ -663,52 +685,12 @@ async fn validate(
     let refusal = check(&mut tx, direction, &plan, dispatched_by, correlation_id).await?;
 
     if let Some(refusal) = refusal {
-        // §6.5.5: "Every refusal writes privatization_audit(action='plan.abort')
-        // and sets state='failed'." Both, in this transaction, before the
-        // connection goes back to the pool.
-        PrivatizationRepository::record_plan_audit_conn(
-            &mut tx,
-            PlanAuditEntry {
-                plan_id,
-                // The plan's AUTHOR, not the payload's `dispatched_by`. The
-                // payload is the thing under suspicion here; attributing the
-                // abort to it would let a forged enqueue choose whose name
-                // appears in the audit trail.
-                actor_agent_id: plan.created_by,
-                action: "plan.abort",
-                kind: None,
-                entity_id: None,
-                plan_digest: plan.plan_digest.as_deref(),
-                correlation_id: Some(correlation_id),
-            },
-        )
-        .await
-        .map_err(processing_failed)?;
-        let failed = PrivatizationRepository::transition_plan_conn(
-            &mut tx,
-            plan_id,
-            PlanTransition::Finish {
-                state: "failed",
-                // EVERY PRE-TERMINAL STATE, and not the empty list. See
-                // `REFUSABLE_PLAN_STATES` for why the difference matters.
-                from_states: &REFUSABLE_PLAN_STATES
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect::<Vec<_>>(),
-            },
-        )
-        .await
-        .map_err(processing_failed)?;
+        fail_plan_conn(&mut tx, &plan, &refusal, correlation_id)
+            .await
+            .map_err(processing_failed)?;
         tx.commit().await.map_err(|e| JobError::ProcessingFailed {
             message: format!("privatization: could not commit the refusal: {e}"),
         })?;
-        tracing::warn!(
-            target: "tenancy.privatization",
-            plan_id = %plan_id,
-            refusal = %refusal,
-            plan_failed = failed == 1,
-            "a dispatched privatization job was refused by the handler"
-        );
         return Ok(Err(refusal));
     }
 
@@ -718,8 +700,78 @@ async fn validate(
     Ok(Ok(plan))
 }
 
-/// The conditions themselves: §6.5.5's six in its order, then the apply's
-/// `on_conflict`.
+/// §6.5.5: "Every refusal writes `privatization_audit(action='plan.abort')`
+/// and sets `state='failed'`." Both, on the caller's transaction, which it
+/// commits before the connection goes back to the pool.
+async fn fail_plan_conn(
+    conn: &mut sqlx::PgConnection,
+    plan: &PlanRow,
+    refusal: &Refusal,
+    correlation_id: &str,
+) -> Result<(), epigraph_db::DbError> {
+    PrivatizationRepository::record_plan_audit_conn(
+        conn,
+        PlanAuditEntry {
+            plan_id: plan.id,
+            // The plan's AUTHOR, not the payload's `dispatched_by`. The
+            // payload is the thing under suspicion here; attributing the
+            // abort to it would let a forged enqueue choose whose name
+            // appears in the audit trail.
+            actor_agent_id: plan.created_by,
+            action: "plan.abort",
+            kind: None,
+            entity_id: None,
+            plan_digest: plan.plan_digest.as_deref(),
+            correlation_id: Some(correlation_id),
+        },
+    )
+    .await?;
+    let failed = PrivatizationRepository::transition_plan_conn(
+        conn,
+        plan.id,
+        PlanTransition::Finish {
+            state: "failed",
+            // EVERY PRE-TERMINAL STATE, and not the empty list. See
+            // `REFUSABLE_PLAN_STATES` for why the difference matters.
+            from_states: &REFUSABLE_PLAN_STATES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        },
+    )
+    .await?;
+    tracing::warn!(
+        target: "tenancy.privatization",
+        plan_id = %plan.id,
+        refusal = %refusal,
+        plan_failed = failed == 1,
+        "a dispatched privatization job was refused by the handler"
+    );
+    Ok(())
+}
+
+/// Condition 7: does the dispatcher still hold what the route asked of them?
+///
+/// The same probe the route and the operator CLI use, so the three agree on who
+/// is an admin. It reads live DIRECT admin rows, and that is all of them: a
+/// role binding confers `reader` or `writer` only (migration 165's
+/// `group_role_bindings_member_role`), so no admin is role-derived.
+async fn dispatcher_holds_authority_conn(
+    conn: &mut sqlx::PgConnection,
+    plan: &PlanRow,
+    dispatched_by: Uuid,
+) -> Result<bool, epigraph_db::DbError> {
+    let authority = epigraph_db::InstanceAdminRepository::privatization_authority(
+        conn,
+        dispatched_by,
+        plan.target_group_id,
+    )
+    .await?;
+    Ok(authority.is_instance_admin && authority.is_target_group_admin)
+}
+
+/// The conditions themselves: §6.5.5's six in its order, then the dispatcher's
+/// own authority, then the apply's `on_conflict`.
 ///
 /// Every arm returns `Some(_)` for "no". There is no arm that returns `None`
 /// because a check could not be performed: a database fault propagates as the
@@ -804,7 +856,15 @@ async fn check(
         return Ok(Some(Refusal::DispatchUnattributed));
     }
 
-    // 7. Apply only: a revert restores rows this plan moved and takes nothing
+    // 7.
+    if !dispatcher_holds_authority_conn(conn, plan, dispatched_by)
+        .await
+        .map_err(processing_failed)?
+    {
+        return Ok(Some(Refusal::DispatcherNotAuthorized));
+    }
+
+    // 8. Apply only: a revert restores rows this plan moved and takes nothing
     //    from anybody.
     if direction == Direction::Apply {
         match PrivatizationRepository::judge_conflicts_conn(conn, plan, dispatched_by)
@@ -876,6 +936,9 @@ enum BatchOutcome {
     },
     /// No item remains in the source state; the run is complete.
     Drained,
+    /// The dispatcher's authority ended between batches (condition 7). The plan
+    /// is `failed`, and what earlier batches did stands.
+    Refused(Refusal),
     /// The plan left its running state between batches — `POST …/abort`, or a
     /// second dispatcher. The run stops and writes no terminal state.
     Aborted,
@@ -923,6 +986,19 @@ async fn run_batch(
         batch_size,
     )
     .await?;
+    // Condition 7 again, before anything this transaction writes. An apply with
+    // no item left writes nothing here, so there is nothing left to authorize;
+    // a revert still has the plan's `workflows` rows to put back.
+    if (direction == Direction::Revert || !items.is_empty())
+        && !dispatcher_holds_authority_conn(&mut tx, plan, dispatched_by).await?
+    {
+        let refusal = Refusal::DispatcherNotAuthorized;
+        fail_plan_conn(&mut tx, plan, &refusal, correlation_id).await?;
+        tx.commit()
+            .await
+            .map_err(|source| epigraph_db::DbError::QueryFailed { source })?;
+        return Ok(BatchOutcome::Refused(refusal));
+    }
     if items.is_empty() {
         // The plan's `workflows` rows go back LAST, in the transaction that
         // finds every claim restored (ruling R-98 Q8(a)): an interrupted or
