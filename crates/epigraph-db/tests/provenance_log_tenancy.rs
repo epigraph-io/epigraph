@@ -1348,9 +1348,19 @@ async fn linked(pool: &PgPool) -> Linked {
     let edge = fixture::seed_edge(pool, ends[0], ends[1]).await;
     payload_free_row(pool, w.client, "edge", edge, "create").await;
     seeded_row(pool, w.client, "edge", edge, "before").await;
+    let home_reader = reader_of(pool, home, "prov-home-reader").await;
+    // 455 refuses a share while a home reader would lose the claim: the
+    // membership ends, the resolved viewer keeps the group.
+    sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND role = 'reader'",
+    )
+    .bind(home)
+    .execute(pool)
+    .await
+    .expect("end the reader's membership");
     Linked {
         person: Viewer::resolve(pool, person).await.expect("person viewer"),
-        home_reader: reader_of(pool, home, "prov-home-reader").await,
+        home_reader,
         team_reader: Viewer::resolve(pool, teammate).await.expect("teammate"),
         w,
         home,
