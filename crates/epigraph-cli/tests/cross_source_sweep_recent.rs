@@ -20,6 +20,8 @@
 //! * with the matcher's gate turned off (`exclude_labels = []`, which also
 //!   turns off its `event` filter) the matcher-only drops come back, while
 //!   the status claims and the unembedded claim stay out;
+//! * a pair the verifier was asked about and did not answer keeps its seed
+//!   due, while the seed of an answered pair is stamped;
 //! * neither seed selection (`--recent` nor the default sweep's) takes a
 //!   structural claim (`properties.level` 0, 1 or 2), whatever the label
 //!   gate says (backlog 642a3c93);
@@ -33,7 +35,7 @@ use epigraph_cli::cross_source_recent::{
     select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs,
 };
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
-use epigraph_engine::matching::verifier::{Verdict, VerifierClient};
+use epigraph_engine::matching::verifier::{Verdict, VerifierClient, VerifyReport};
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
@@ -547,4 +549,111 @@ async fn the_default_sweep_waits_for_a_claims_embedding(pool: PgPool) {
     due.sort_unstable();
     late.sort_unstable();
     assert_eq!(due, late, "due as soon as they are embedded");
+}
+
+/// Answers every pair that does not touch `silent_on`, and reports the ones
+/// that do as asked and unanswered: one failed batch among good ones.
+struct PartlyFailingVerifier {
+    silent_on: Uuid,
+}
+
+#[async_trait]
+impl VerifierClient for PartlyFailingVerifier {
+    async fn verify(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Option<Verdict>>> {
+        let answers = AlwaysContradictsVerifier.verify(pairs).await?;
+        Ok(pairs
+            .iter()
+            .zip(answers)
+            .map(|(&(a, b), v)| v.filter(|_| a != self.silent_on && b != self.silent_on))
+            .collect())
+    }
+
+    async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
+        let unanswered = pairs
+            .iter()
+            .copied()
+            .filter(|&(a, b)| a == self.silent_on || b == self.silent_on)
+            .collect();
+        Ok(VerifyReport {
+            slots: self.verify(pairs).await?,
+            unanswered,
+        })
+    }
+}
+
+/// A partial verifier failure leaves the seed of the unanswered pair due, so
+/// the next drain asks again; the seed whose pair was answered is stamped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seed_with_an_unanswered_pair_stays_due(pool: PgPool) {
+    let [answered, unanswered] = {
+        let mut seeds = Vec::new();
+        // Two seed/peer pairs whose embeddings are orthogonal to each other,
+        // each peer already scanned, each side from its own source.
+        for (axis, dois) in [(0, ["10.1/a1", "10.1/a2"]), (1, ["10.1/b1", "10.1/b2"])] {
+            for (doi, stamped) in dois.into_iter().zip([true, false]) {
+                let agent = insert_agent(&pool).await;
+                let id = insert_claim(
+                    &pool,
+                    Claim {
+                        paper_doi: doi,
+                        stamped,
+                        ..Claim::fresh(agent)
+                    },
+                )
+                .await;
+                let mut v = vec!["0"; 1536];
+                v[axis] = "1";
+                sqlx::query("UPDATE claims SET embedding = $2::vector WHERE id = $1")
+                    .bind(id)
+                    .bind(format!("[{}]", v.join(",")))
+                    .execute(&pool)
+                    .await
+                    .expect("embedding");
+                if !stamped {
+                    seeds.push(id);
+                }
+            }
+        }
+        [seeds[0], seeds[1]]
+    };
+    let eligibility = served_config().eligibility;
+    let mut seeds = select_recent_seeds(&pool, DAY, 200, &eligibility)
+        .await
+        .expect("select");
+    seeds.sort_unstable();
+    let mut both = vec![answered, unanswered];
+    both.sort_unstable();
+    assert_eq!(seeds, both, "CALIBRATION: both fresh claims are due");
+
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
+    let report = sweep_seeds(
+        &pool,
+        &mut session,
+        &seeds,
+        SweepInputs {
+            cfg: mid_band_config(),
+            verifier: Box::new(PartlyFailingVerifier {
+                silent_on: unanswered,
+            }),
+            auto_promote: true,
+            probe_embedder: None,
+            stamp: true,
+        },
+    )
+    .await
+    .expect("sweep");
+    assert_eq!(
+        report.promoted, 1,
+        "the answered pair is acted on: {report:?}"
+    );
+    assert_eq!(report.unanswered_pairs.len(), 1, "{report:?}");
+
+    let due = select_recent_seeds(&pool, DAY, 200, &eligibility)
+        .await
+        .expect("select");
+    assert_eq!(due, vec![unanswered], "only the unanswered seed stays due");
 }

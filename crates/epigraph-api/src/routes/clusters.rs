@@ -31,7 +31,8 @@ pub struct BuildFromBridgesRequest {
     /// Louvain modularity resolution parameter. Default: 1.0.
     pub resolution: Option<f64>,
     /// How many bridge runs to retain after this one completes. Older runs
-    /// (and their clusters / memberships) are GCed. Default: 5.
+    /// (and their clusters / memberships) are GCed. Default: 5. At least 1:
+    /// 0 would delete the run just built, so it is refused with a 400.
     pub retain_runs: Option<u32>,
 }
 
@@ -90,6 +91,12 @@ pub async fn build_from_bridges(
     let min_shared = i64::from(req.min_shared_atoms.unwrap_or(1));
     let resolution = req.resolution.unwrap_or(1.0);
     let retain_runs = req.retain_runs.unwrap_or(5);
+    if retain_runs == 0 {
+        return Err(crate::errors::ApiError::ValidationError {
+            field: "retain_runs".into(),
+            reason: "must be at least 1: 0 would delete the run this request builds".into(),
+        });
+    }
 
     let mut tx = state.write_as(&viewer, "build_from_bridges").await?;
 

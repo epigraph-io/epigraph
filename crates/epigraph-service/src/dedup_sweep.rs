@@ -19,8 +19,13 @@
 //!
 //! The sweep mutates lineage across agents, so `dry_run` defaults to `true`
 //! and must be turned off explicitly. Sweeping ~450k claims is many bounded
-//! calls by design, driven by cron with an advancing `offset`, which keeps
-//! each call's blast radius reviewable.
+//! calls by design, each resuming where the last one stopped, which keeps
+//! each call's blast radius reviewable: pass [`SweepResponse::next_cursor`]
+//! back as [`SweepInput::after`] until it is absent. A sweep that collapses
+//! claims takes them out of the listing it pages through. The cursor names the
+//! last claim scanned and skips none, whoever retired what in between;
+//! [`SweepResponse::next_offset`] is reduced by the claims its own page took
+//! out, and can still skip one if another writer retires claims meanwhile.
 //!
 //! # Where it runs (operator decision D9, batch W12a)
 //!
@@ -97,6 +102,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use epigraph_core::ClaimId;
+use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::repos::maintenance_lock;
 use epigraph_db::{ClaimRepository, DuplicateProvenance};
 use epigraph_engine::admin_cascade::{
@@ -119,7 +125,12 @@ pub struct SweepInput {
     pub dry_run: Option<bool>,
     /// Page size. Default 500, clamped to `[1, 2000]`.
     pub limit: Option<i64>,
-    /// Page offset. Default 0; a negative offset is 0.
+    /// Resume strictly past this claim: a previous page's
+    /// [`SweepResponse::next_cursor`], decoded. Default: from the start.
+    pub after: Option<KeysetPosition>,
+    /// Page offset. Default 0; a negative offset is 0. Positional, so an
+    /// executing sweep should prefer `after` (see the module doc); not to be
+    /// combined with it.
     pub offset: Option<i64>,
 }
 
@@ -557,11 +568,16 @@ pub struct SweepResponse {
     ///   committed, but the downstream belief re-derivation hit a non-fatal
     ///   error for one claim.
     pub failures: Vec<String>,
-    /// Offset to pass on the next call to continue the sweep: `offset` plus
-    /// the claims scanned, less those this page retired at or before its last
-    /// claim (they left the enumeration, so every later claim moved up by one
-    /// for each).
-    pub next_offset: i64,
+    /// The cursor to pass as `after` on the next call to continue the sweep.
+    /// `None` when the page was not full: the listing ends here.
+    pub next_cursor: Option<String>,
+    /// Offset to pass on the next call to continue a sweep that pages by
+    /// `offset`: `offset` plus the claims scanned, less those this page retired
+    /// at or before its last claim (they left the enumeration, so every later
+    /// claim moved up by one for each). It accounts for this page's own
+    /// collapses only; the cursor also holds against another writer's. `None`
+    /// when the run resumed from a cursor.
+    pub next_offset: Option<i64>,
 }
 
 /// One page of the sweep, on `session`'s connection: find clusters, and when
@@ -576,11 +592,12 @@ pub struct SweepResponse {
 /// `tests/maintenance_tools_spend_only_the_session.rs` holds that).
 ///
 /// # Errors
-/// A read failure before the first collapse (enumeration, neighbours, hashes).
-/// Per-pair write failures, and a failed count of the claims the page retired
-/// (`next_offset` then takes every one as passed, so the next page may re-read
-/// some claims and skips none), are reported in [`SweepResponse::failures`],
-/// never as an `Err`.
+/// `DbError::InvalidData` when both `after` and a positive `offset` are given;
+/// otherwise a read failure before the first collapse (enumeration,
+/// neighbours, hashes). Per-pair write failures, and a failed count of the
+/// claims the page retired (`next_offset` then takes every one as passed, so
+/// the next page may re-read some claims and skips none), are reported in
+/// [`SweepResponse::failures`], never as an `Err`.
 pub async fn sweep(
     session: &mut epigraph_db::MaintenanceSession<'_>,
     input: &SweepInput,
@@ -591,16 +608,32 @@ pub async fn sweep(
     let limit = input.limit.unwrap_or(500).clamp(1, 2000);
     let offset = input.offset.unwrap_or(0).max(0);
     let dry_run = input.dry_run.unwrap_or(true);
+    if input.after.is_some() && offset > 0 {
+        return Err(epigraph_db::DbError::InvalidData {
+            reason: "pass either a cursor (`after`) or an `offset`, not both".to_string(),
+        });
+    }
 
     let candidates = ClaimRepository::enumerate_current_embedded(
         &mut *conn,
         viewer,
         input.agent_scope.as_deref(),
         input.labels_scope.as_deref(),
+        input.after,
         offset,
         limit,
     )
     .await?;
+    let next_cursor = candidates
+        .last()
+        .filter(|_| candidates.len() as i64 >= limit)
+        .map(|c| {
+            KeysetPosition {
+                created_at: c.created_at,
+                id: c.id,
+            }
+            .encode()
+        });
 
     // Pair discovery: per-claim ANN top-5, keeping pairs under the threshold.
     let mut meta: HashMap<Uuid, (f64, chrono::DateTime<chrono::Utc>)> = HashMap::new();
@@ -740,7 +773,9 @@ pub async fn sweep(
     // A retired claim leaves the enumeration `next_offset` indexes, so each one
     // the walk had already passed moves the next page's start back by one.
     let mut next_offset = offset + candidates.len() as i64;
-    if let (false, Some(last)) = (retired.is_empty(), candidates.last()) {
+    // A page that resumed from a cursor offers no offset, so it counts nothing.
+    let counted = input.after.is_none() && !retired.is_empty();
+    if let (true, Some(last)) = (counted, candidates.last()) {
         match ClaimRepository::count_retired_through(
             &mut *conn,
             viewer,
@@ -783,6 +818,7 @@ pub async fn sweep(
         audit_event_ids,
         left_to_replay,
         failures,
-        next_offset: next_offset.max(0),
+        next_cursor,
+        next_offset: input.after.is_none().then_some(next_offset.max(0)),
     })
 }

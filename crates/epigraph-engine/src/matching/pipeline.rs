@@ -13,9 +13,9 @@ use crate::matching::blocker::{
     union_block_detailed, Blocker,
 };
 use crate::matching::calibration::MatcherConfig;
-use crate::matching::policy::{Policy, PolicyAction};
+use crate::matching::policy::{ActOutcome, Policy, PolicyAction};
 use crate::matching::scorer::{score_pair, MatchFeatures};
-use crate::matching::verifier::{map_relationship, MatchVerdict, VerifierClient};
+use crate::matching::verifier::{map_relationship, MatchVerdict, VerifierClient, VerifyReport};
 use epigraph_db::repos::match_candidate::MatchCandidateRepo;
 use epigraph_db::MaintenanceSession;
 use epigraph_embeddings::EmbeddingService;
@@ -54,9 +54,16 @@ pub struct RunReport {
     pub staged: usize,
     pub mid_band: usize,
     pub rejected: usize,
+    /// Mid-band pairs whose candidate had already been decided: they are not
+    /// sent to the verifier (or, when the decision landed during the run, the
+    /// answer is not acted on). The decision stands, no edge is written, and
+    /// the pair is in none of `promoted`, `staged`, `rejected` and
+    /// `skipped_no_verdict`.
+    pub already_decided: usize,
     /// Verdict writes the `decided_at` gate refused because a human had
-    /// already ruled on the pair. Nonzero means the verifier is re-scoring
-    /// decided candidates — see [`Policy::verdict_writes_suppressed`].
+    /// already ruled on the pair. Decided pairs are held back from the
+    /// verifier (`already_decided`), so nonzero means a pair was decided while
+    /// this run was verifying it — see [`Policy::verdict_writes_suppressed`].
     pub verdict_writes_suppressed: usize,
     /// Pairs the verifier had **no answer** for (`verify` returned `None`).
     /// These are skipped outright — no candidate row, no verdict, no edge — so
@@ -74,6 +81,10 @@ pub struct RunReport {
     /// alarmed at the seam that *can* tell them apart — see
     /// `epigraph_cli::matching_client::is_total_verifier_outage`.
     pub skipped_no_verdict: usize,
+    /// The pairs among those that WERE sent to the model and got no usable
+    /// answer ([`VerifyReport::unanswered`]). The sweep does not stamp their
+    /// seeds, so the next one asks again.
+    pub unanswered_pairs: Vec<(Uuid, Uuid)>,
     /// Whether the stance-probe stage ran (an embedder was supplied).
     pub stance_probe_enabled: bool,
     /// Seeds, probe texts and skipped seeds of the stance-probe stage.
@@ -141,9 +152,9 @@ pub async fn run_pipeline(
     let mut promoted = 0usize;
     let mut mid_band = 0usize;
     let mut rejected = 0usize;
+    let mut already_decided = 0usize;
     let mut skipped_no_verdict = 0usize;
-    let repo = MatchCandidateRepo::new(pool.clone());
-    let policy = Policy::new(pool.clone(), repo, run_id, inputs.auto_promote);
+    let policy = Policy::new(pool.clone(), run_id, inputs.auto_promote);
 
     // First pass: score every pair, route by band. Mid-band goes to a queue
     // for the verifier so we batch its LLM call once.
@@ -177,9 +188,33 @@ pub async fn run_pipeline(
         }
     }
 
+    // `mid_band` counts every pair ROUTED to the verifier's band, including
+    // the ones already decided and the ones it had no answer for — it is the
+    // band-distribution telemetry and must not move because of either.
+    mid_band += mid_pairs.len();
+
+    // A decided pair is not asked about: its status and verdict are frozen
+    // (`MatchCandidateRepo::upsert`), so the answer could change nothing.
+    let ordered = |(a, b): (Uuid, Uuid)| if a < b { (a, b) } else { (b, a) };
+    let keys: Vec<(Uuid, Uuid)> = mid_pairs.iter().copied().map(ordered).collect();
+    let decided = MatchCandidateRepo::new(pool.clone())
+        .decided_pairs(&keys)
+        .await?;
+    let (mid_pairs, mid_features): (Vec<_>, Vec<_>) = mid_pairs
+        .into_iter()
+        .zip(mid_features)
+        .filter(|(pair, _)| !decided.contains(&ordered(*pair)))
+        .unzip();
+    already_decided += keys.len() - mid_pairs.len();
+
     // Second pass: verifier batch + policy dispatch for mid-band.
+    let mut unanswered_pairs = Vec::new();
     if !mid_pairs.is_empty() {
-        let verdicts = inputs.verifier.verify(&mid_pairs).await?;
+        let VerifyReport {
+            slots: verdicts,
+            unanswered,
+        } = inputs.verifier.verify_reporting(&mid_pairs).await?;
+        unanswered_pairs = unanswered;
         if verdicts.len() != mid_pairs.len() {
             anyhow::bail!(
                 "verifier returned {} verdict slots for {} pairs — alignment violated",
@@ -188,10 +223,6 @@ pub async fn run_pipeline(
             );
         }
         for ((pair, slot), features) in mid_pairs.into_iter().zip(verdicts).zip(mid_features) {
-            // `mid_band` counts pairs ROUTED to the verifier, including the
-            // ones it had no answer for — it is the band-distribution
-            // telemetry and must not move because verification failed.
-            mid_band += 1;
             // No answer is not a verdict. Skip the pair completely: no upsert,
             // no `patch_verdict`, no edge. Whatever a previous run stored stays
             // stored. Writing anything here is the defect — the placeholder
@@ -204,31 +235,18 @@ pub async fn run_pipeline(
             };
             let mv = map_relationship(&verdict.relationship, verdict.strength);
             let (a, b) = pair;
-            match mv {
+            let (action, counter) = match mv {
                 MatchVerdict::Same | MatchVerdict::Paraphrase => {
-                    policy
-                        .act(PolicyAction::AutoPromote, a, b, &features, Some(verdict))
-                        .await?;
-                    promoted += 1;
+                    (PolicyAction::AutoPromote, &mut promoted)
                 }
-                MatchVerdict::Contradicts => {
-                    policy
-                        .act(
-                            PolicyAction::WriteContradicts,
-                            a,
-                            b,
-                            &features,
-                            Some(verdict),
-                        )
-                        .await?;
-                    promoted += 1;
-                }
+                MatchVerdict::Contradicts => (PolicyAction::WriteContradicts, &mut promoted),
                 MatchVerdict::Overlapping | MatchVerdict::Distinct => {
-                    policy
-                        .act(PolicyAction::Reject, a, b, &features, Some(verdict))
-                        .await?;
-                    rejected += 1;
+                    (PolicyAction::Reject, &mut rejected)
                 }
+            };
+            match policy.act(action, a, b, &features, Some(verdict)).await? {
+                ActOutcome::Recorded => *counter += 1,
+                ActOutcome::AlreadyDecided => already_decided += 1,
             }
         }
     }
@@ -253,8 +271,10 @@ pub async fn run_pipeline(
         staged,
         mid_band,
         rejected,
+        already_decided,
         verdict_writes_suppressed: policy.verdict_writes_suppressed(),
         skipped_no_verdict,
+        unanswered_pairs,
         stance_probe_enabled,
         stance_probe,
         probe_retrieved_pairs: block_stats.probe_retrieved,

@@ -137,8 +137,8 @@ const POOL_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "cluster_run.rs",
         "write_louvain_clusters",
-        "WRITE. Inserts one Louvain run's `graph_clusters`, `claim_cluster_membership` and \
-         `cluster_edges` rows on the maintenance pool in one transaction; its `FROM edges` is \
+        "WRITE. Inserts one Louvain run's `graph_cluster_runs`, `graph_clusters`, \
+         `claim_cluster_membership` and `cluster_edges` rows on the maintenance pool in one transaction; its `FROM edges` is \
          the `INSERT INTO cluster_edges ... SELECT` that counts edges between two clusters' \
          members, and returns nothing to a caller.",
     ),

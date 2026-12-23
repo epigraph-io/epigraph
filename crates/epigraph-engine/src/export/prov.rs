@@ -299,6 +299,10 @@ fn clip_content(content: String, max: Option<usize>) -> (String, Option<usize>) 
 ///
 /// # What the walk follows
 ///
+/// Edges in force only, here and in every relation the export states: a
+/// retracted edge brings in no ancestor and no `supersedes` predecessor, and
+/// is not emitted.
+///
 /// [`epigraph_db::LineageRepository::get_ancestor_ids_probed`] walks incoming
 /// claim-to-claim edges whose relationship is in
 /// [`epigraph_db::ANCESTOR_ID_RELATIONSHIPS`]: the `derived_from` family this
@@ -377,10 +381,10 @@ fn clip_content(content: String, max: Option<usize>) -> (String, Option<usize>) 
 ///
 /// # Statements
 ///
-/// One ancestor walk, one `get_by_source` per kept ancestor (reused for that
+/// One read of the database clock, one ancestor walk, one `get_by_source` per kept ancestor (reused for that
 /// claim's relations), one batched readability read, then per kept claim one
 /// `get_by_target` (plus a `get_by_source` for a supersedes predecessor) and
-/// one agent read per distinct author: about `2 * max_nodes + 2`.
+/// one agent read per distinct author: about `2 * max_nodes + 3`.
 ///
 /// # Errors
 /// Returns [`epigraph_db::DbError`] if any underlying repository call fails.
@@ -425,6 +429,8 @@ pub async fn export_provenance_prov_o(
         }
     }
 
+    // The clock the walk's own in-force test read, for the edge rows below.
+    let now = EdgeRepository::db_now(&mut *conn).await?;
     let mut outgoing_by_claim: HashMap<uuid::Uuid, Vec<epigraph_db::EdgeRow>> = HashMap::new();
     let mut supersedes_targets = Vec::new();
     for &claim_id in &claim_ids {
@@ -432,6 +438,7 @@ pub async fn export_provenance_prov_o(
         for edge in &outgoing {
             if edge.target_type == "claim"
                 && edge.relationship == "supersedes"
+                && !edge.retired_at(now)
                 && !claim_ids.contains(&edge.target_id)
                 && !supersedes_targets.contains(&edge.target_id)
             {
@@ -535,7 +542,8 @@ pub async fn export_provenance_prov_o(
             // A relation the registry types (backlog 0bd0d926) is read only
             // between the entity types it names: a stored claim -> claim
             // `associated_with` is not an activity's association with an agent.
-            if edge.source_type != "claim"
+            if edge.retired_at(now)
+                || edge.source_type != "claim"
                 || edge.target_type != "claim"
                 || !readable_ids.contains(&edge.source_id)
                 || !readable_ids.contains(&edge.target_id)
