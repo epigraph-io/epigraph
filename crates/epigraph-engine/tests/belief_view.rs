@@ -692,7 +692,7 @@ async fn a_compound_seen_as_a_leaf_is_never_read_from_its_cache(pool: PgPool) {
     let author = agent(&pool).await;
     // `author` is a writer of `group`, so `mid`'s decomposition into the
     // group-private `hidden` (the edge is owned by `group`) is its own side's
-    // and keeps `mid` a compound by structure: migration 446's
+    // and keeps `mid` a compound by structure: migration 462's
     // author-membership arm. An outsider's would not count.
     sqlx::query(
         "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \

@@ -15,7 +15,7 @@
 //!   never pass a gate ungated, because its cached value is a fold of its own
 //!   BBAs and not derived from its leaves: passing it would let a refuted
 //!   claim, or a policy an admin drove below the gate, slip past the gate on a
-//!   stale fold. Since migration 446 only the claim owner's own group (or a
+//!   stale fold. Since migration 462 only the claim owner's own group (or a
 //!   co-owner) can make a claim a compound; a `decomposes_to` edge an outside
 //!   `edges:write` caller adds is inert, so an outsider can no longer flip a
 //!   claim's role, in either direction, by decomposing it;
@@ -154,7 +154,7 @@ async fn list_by_labels_gate_fails_closed_on_compounds(pool: PgPool) {
 
 /// The role is decided on the caller's stamped application connection. A
 /// public, labelled claim whose decomposition is the claim owner's own (the
-/// edge is public, owned by the claim's group, so migration 446 counts it) but
+/// edge is public, owned by the claim's group, so migration 462 counts it) but
 /// whose only child is private to a group is a compound to a member of that
 /// group, so a gate excludes it; to an outsider, whose row security hides the
 /// child, it is a plain claim and its own value decides, so the outsider gets
@@ -162,7 +162,7 @@ async fn list_by_labels_gate_fails_closed_on_compounds(pool: PgPool) {
 /// 193's whole-graph definer here instead would drop it for the outsider too,
 /// and that absence would disclose the hidden child.
 ///
-/// (A decomposition owned by ANOTHER group would be inert under 446, and the
+/// (A decomposition owned by ANOTHER group would be inert under 462, and the
 /// claim would be plain to everyone; that case is
 /// `claim_is_compound_definer.rs::an_outside_group_decomposition_does_not_make_a_claim_compound`.)
 #[sqlx::test(migrations = "../../migrations")]
@@ -184,9 +184,9 @@ async fn list_by_labels_decides_the_role_on_the_callers_row_security(pool: PgPoo
     .await
     .expect("seed decomposes_to");
     // The decomposition is the claim owner's own (public, owned by the world
-    // group that owns the public claim), so migration 446 counts it; only the
+    // group that owns the public claim), so migration 462 counts it; only the
     // child stays private to `group`. A group-owned edge here would be foreign
-    // to the public claim under 446 and inert for every viewer.
+    // to the public claim under 462 and inert for every viewer.
     let world = fixture::world_group(&pool).await;
     sqlx::query(
         "UPDATE edges SET visibility = 'public', owner_group_id = $2, co_owner_group_id = NULL \
