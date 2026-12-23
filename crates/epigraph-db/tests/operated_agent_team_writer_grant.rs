@@ -54,6 +54,11 @@
 //!   the team; a BBA under another id, a reasoning trace, an operator who only
 //!   reads the team, a retired link, an older snapshot, and an armed agent with
 //!   no declared scope of the row's class all keep 114's writer-owned row;
+//! * `an_attach_follows_a_claim_change_committed_while_it_ran` (466): with the
+//!   claim narrowed or moved to another team by a second session, the attach
+//!   waits and stores a row with the tenancy the committed claim calls for;
+//! * `a_bba_shape_392_does_not_admit_is_the_writers_own_row` (466): a seed or
+//!   an edge factor off 392's two shapes is stored writer-owned;
 //! * `the_466_undo_restores_the_writer_owned_row`: the undo restores 114's
 //!   body exactly, twice, and refuses over a body it does not know;
 //! * `the_392_undo_removes_the_arm`: the undo drops every policy, the guard
@@ -92,9 +97,10 @@
 //! * The edge-factor attribution arm removed:
 //!   `a_bba_is_filed_as_the_acting_agent_or_the_authors_seed` is refused the
 //!   edge's factor under its source claim's author.
-
 //! * Migration 466's arm (g) removed (114's body restored): the public-claim
 //!   test finds every row writer-owned.
+//! * 466's arm (g) admitting every `truth_value_seed` and `edge_factor` row:
+//!   the shape test's off-shape rows are refused by row security.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -1323,6 +1329,170 @@ async fn on_a_public_team_claim_the_attached_rows_are_the_teams(pool: PgPool) {
         .await
         .expect("retire the link");
     assert_writers_own(&pool, &w, "READ COMMITTED", &ATTACHED, "a retired link").await;
+}
+
+/// Two sessions: the team changes the claim while the agent attaches to it.
+/// The attach waits for the change to commit, and the stored row follows the
+/// claim as it then is: narrowed to the team, the row is the team's and
+/// group-visible; moved to a team the operator does not write, the row is the
+/// writer's own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_attach_follows_a_claim_change_committed_while_it_ran(pool: PgPool) {
+    for narrowed in [true, false] {
+        for write in [Write::Evidence, Write::Bba] {
+            let w = world(&pool).await;
+            publish(&pool, &w).await;
+            let other = keyed_team(&pool).await;
+
+            let mut change = pool.begin().await.expect("begin the change");
+            let sql = if narrowed {
+                "UPDATE claims SET visibility = 'group' WHERE id = $1 AND $2::uuid IS NOT NULL"
+            } else {
+                "UPDATE claims SET owner_group_id = $2 WHERE id = $1"
+            };
+            let n = sqlx::query(sql)
+                .bind(w.claim)
+                .bind(other)
+                .execute(&mut *change)
+                .await
+                .expect("change the claim")
+                .rows_affected();
+            assert_eq!(n, 1, "PREMISE: the claim changed");
+
+            let mut conn = session(&pool, "epigraph_app").await;
+            stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+            let (r, waited) = tokio::join!(run(&mut conn, &w, w.agent, write), async {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                     WHERE datname = current_database() \
+                                       AND wait_event_type = 'Lock')",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("activity");
+                change.commit().await.expect("commit the change");
+                waiting
+            });
+            release(conn).await;
+            let what = format!("{write:?}, narrowed {narrowed}");
+            assert_written(&r, &what);
+
+            let (owner, visibility, writer_owned): (Uuid, String, bool) = match write {
+                Write::Evidence => sqlx::query_as(
+                    "SELECT owner_group_id, visibility::text, writer_owned FROM evidence \
+                      WHERE claim_id = $1 AND id <> $2",
+                )
+                .bind(w.claim)
+                .bind(w.evidence),
+                _ => sqlx::query_as(
+                    "SELECT owner_group_id, visibility::text, writer_owned FROM mass_functions \
+                      WHERE claim_id = $1",
+                )
+                .bind(w.claim),
+            }
+            .fetch_one(&pool)
+            .await
+            .expect("the stored row");
+            if narrowed {
+                assert_eq!(
+                    (owner, visibility.as_str(), writer_owned),
+                    (w.team, "group", false),
+                    "{what}: the row has the narrowed claim's tenancy"
+                );
+            } else {
+                assert!(
+                    writer_owned && [w.ag, w.hg].contains(&owner),
+                    "{what}: the row is the writer's own, got owner {owner}, \
+                     writer_owned {writer_owned}"
+                );
+            }
+            assert!(waited, "{what}: the attach waited for the change");
+        }
+    }
+}
+
+/// `truth_value_seed` and `edge_factor` rows in any shape other than the two
+/// 392's INSERT policy names stay storable on a public claim, as the writer's
+/// own row (114's answer), and are never the team's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bba_shape_392_does_not_admit_is_the_writers_own_row(pool: PgPool) {
+    let w = world(&pool).await;
+    publish(&pool, &w).await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "bc68d4f8-stranger").await;
+    let insert =
+        |source: Uuid, method: &'static str, slot: Option<Uuid>, evidence: Option<Uuid>| {
+            let (pool, w) = (&pool, &w);
+            async move {
+                let mut conn = session(pool, "epigraph_app").await;
+                stamp(&mut conn, w.agent, &[w.ag, w.hg, w.team], &[w.ag, w.hg]).await;
+                conn.execute("BEGIN").await.expect("begin");
+                let r: Result<(Uuid, bool), sqlx::Error> = sqlx::query_as(
+                    "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses, \
+                                             combination_method, slot_kind, slot_id, evidence_id) \
+                 VALUES ($1, $2, $3, '{\"0\": 0.6, \"0,1\": 0.4}'::jsonb, $4, $5, $6, $7) \
+                 RETURNING owner_group_id, writer_owned",
+                )
+                .bind(w.claim2)
+                .bind(w.frame)
+                .bind(source)
+                .bind(method)
+                .bind(slot.map(|_| "edge"))
+                .bind(slot)
+                .bind(evidence)
+                .fetch_one(&mut *conn)
+                .await;
+                conn.execute("ROLLBACK").await.expect("rollback");
+                release(conn).await;
+                r
+            }
+        };
+    for (what, source, method, slot, evidence) in [
+        (
+            "a seed under another agent",
+            stranger,
+            "truth_value_seed",
+            None,
+            None,
+        ),
+        (
+            "the author's seed naming an evidence row",
+            w.human,
+            "truth_value_seed",
+            None,
+            Some(w.evidence),
+        ),
+        (
+            "an edge factor with no slot",
+            w.human,
+            "edge_factor",
+            None,
+            None,
+        ),
+        (
+            "an edge factor under another agent",
+            stranger,
+            "edge_factor",
+            Some(w.edge),
+            None,
+        ),
+    ] {
+        let (owner, writer_owned) = insert(source, method, slot, evidence)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: stored, got {e:?}"));
+        assert!(
+            writer_owned && [w.ag, w.hg].contains(&owner),
+            "{what}: the writer's own row, got owner {owner}, writer_owned {writer_owned}"
+        );
+    }
+    // The two shapes it does admit, through the same statement: the team's.
+    for (what, method, slot) in [
+        ("the author's seed", "truth_value_seed", None),
+        ("the edge's factor", "edge_factor", Some(w.edge)),
+    ] {
+        let row = insert(w.human, method, slot, None).await.expect(what);
+        assert_eq!(row, (w.team, false), "{what} inherits the team");
+    }
 }
 
 /// `(prosrc md5, owner, ACL, prosecdef, config)` of the attach trigger's body.

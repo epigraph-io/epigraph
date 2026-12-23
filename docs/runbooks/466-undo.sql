@@ -26,7 +26,7 @@ DECLARE
 BEGIN
     SELECT md5(p.prosrc) INTO v_got FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_attach_writer_owner()');
-    IF v_got IS DISTINCT FROM '282e466a7d81eeb75e56044f19e01851'
+    IF v_got IS DISTINCT FROM '9739b4814847ab2f314e9bffb3c06b68'
        AND v_got IS DISTINCT FROM 'fc77fa399fe6595fbc3f92cabb61af6f' THEN
         RAISE EXCEPTION '466-undo: epigraph_attach_writer_owner (prosrc md5 %) is neither '
                         '466''s body nor 114''s: a later migration re-stated it. Undo that '

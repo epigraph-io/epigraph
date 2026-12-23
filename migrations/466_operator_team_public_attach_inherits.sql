@@ -27,20 +27,30 @@
 --   mass_functions  class edge_write for an edge slot, else evidence_write;
 --                   filed by the acting agent, or one of the two shapes the
 --                   write paths attribute to a claim's author by convention
---                   (`truth_value_seed`, `edge_factor`).
+--                   (`truth_value_seed`, `edge_factor`), tested on the same
+--                   columns as 392's policy.
 --
 -- Every other row keeps 114's answer: `reasoning_traces` and `challenges`
--- (392 has no policy for them), a BBA filed under another id, a claim of a
+-- (392 has no policy for them), a BBA filed under another id or in any other
+-- shape, a claim of a
 -- team the operator does not write, a retired link, a revoked membership, and,
 -- while 370's scopes are armed, an agent with no declared scope of the class.
 -- 392's function owns all of those tests; none is restated here. A role with no
 -- EXECUTE on it, or a database without it, also keeps 114's answer.
 --
--- The recheck after the claim row's lock asks the same teams, so a claim
--- re-owned to one of them while the insert waited inherits too.
+-- Every answer for a public claim outside the stamp's write set is taken from
+-- the claim row 114's `epigraph_lock_public_claim_for_attach` has locked: an
+-- attach waits for a change of the claim's owner or visibility in progress and
+-- inherits what that change left. 114 took the lock only for a session with a
+-- group to own the row; it is taken before that test now.
 --
 -- NOT CHANGED: edges between two public claims stay the writer's group's
--- (120); rows already stored are not re-owned.
+-- (120); rows already stored are not re-owned. An inherited BBA is the team's,
+-- so 392's and 274's rules for a team's rows hold for it: the agent re-files its
+-- own at the same key, and a writer of the team (or a claims:admin holder)
+-- retracts it, as on the team's group-visible claims since 392. A BBA stored
+-- under the claim author's id (a seed, an edge factor) is not the agent's to
+-- update (392).
 --
 -- The Rust half is `repos/foreign_attach.rs::FOREIGN_PUBLIC_CLAIM`: it stops
 -- counting such a claim as another party's, so `update_with_evidence` moves its
@@ -76,7 +86,7 @@ END $$;
 CREATE OR REPLACE FUNCTION public.epigraph_attach_writer_owner() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER
 SET search_path = public, pg_temp AS $$
-DECLARE g uuid; v character varying(16); w uuid; cls text[]; teams uuid[];
+DECLARE g uuid; v character varying(16); w uuid; cls text[];
 BEGIN
     -- (a) Never caller-declared.
     NEW.writer_owned := false;
@@ -91,13 +101,31 @@ BEGIN
     IF g = ANY (public.epigraph_writable_groups()) THEN RETURN NEW; END IF;
     -- (f) Private and not writable: refused by 077 as before.
     IF v IS DISTINCT FROM 'public' THEN RETURN NEW; END IF;
-    -- (g) 466: public, owned by a team the session's live human operator
-    -- writes, and a row 392's policies admit there: inherit, as (d) does.
+    -- Public, readable, not writable: decided on the LOCKED claim row (W6).
+    -- Privatized or re-owned to a writable group while we waited: left to 074,
+    -- and 077 decides, as before.
+    SELECT l.o_owner, l.o_vis INTO g, v
+      FROM public.epigraph_lock_public_claim_for_attach(NEW.claim_id) l;
+    IF NOT FOUND OR g = ANY (public.epigraph_writable_groups()) THEN RETURN NEW; END IF;
+    -- (g) 466: the locked row's owner is a team the session's live human
+    -- operator writes, and the row is one 392's policies admit there: inherit,
+    -- as (d) does. The three BBA shapes are 392's `mass_functions` INSERT
+    -- policy's, column for column.
     IF TG_TABLE_NAME = 'evidence' THEN
         cls := ARRAY['evidence_write'];
     ELSIF TG_TABLE_NAME = 'mass_functions' THEN
         IF NEW.source_agent_id = public.epigraph_principal_id()
-           OR NEW.combination_method IN ('truth_value_seed', 'edge_factor') THEN
+           OR (NEW.combination_method = 'truth_value_seed' AND NEW.evidence_id IS NULL
+               AND NEW.slot_kind IS NULL AND NEW.perspective_id IS NULL
+               AND NEW.source_agent_id = (SELECT c.agent_id FROM public.claims c
+                                           WHERE c.id = NEW.claim_id))
+           OR (NEW.combination_method = 'edge_factor' AND NEW.evidence_id IS NULL
+               AND NEW.slot_kind = 'edge'
+               AND NEW.source_agent_id = (SELECT c.agent_id
+                                            FROM public.edges e
+                                            JOIN public.claims c ON c.id = e.source_id
+                                           WHERE e.id = NEW.slot_id
+                                             AND e.target_id = NEW.claim_id)) THEN
             cls := CASE WHEN NEW.slot_kind = 'edge' THEN ARRAY['edge_write']
                         ELSE ARRAY['evidence_write'] END;
         END IF;
@@ -105,18 +133,11 @@ BEGIN
     IF cls IS NOT NULL
        AND pg_catalog.has_function_privilege(
                to_regprocedure('public.epigraph_session_operator_teams(text[])'), 'EXECUTE') THEN
-        teams := public.epigraph_session_operator_teams(cls);
-        IF g = ANY (teams) THEN RETURN NEW; END IF;
+        IF g = ANY (public.epigraph_session_operator_teams(cls)) THEN RETURN NEW; END IF;
     END IF;
-    -- (e) Public, readable, not writable: the writer's row.
+    -- (e) Another party's public claim: the writer's row.
     w := public.epigraph_writer_group();
     IF w IS NULL THEN RETURN NEW; END IF;
-    -- ... decided on the LOCKED claim row (W6). Privatized or re-owned to a
-    -- writable group while we waited: left to 074, and 077 decides, as before.
-    SELECT l.o_owner, l.o_vis INTO g, v
-      FROM public.epigraph_lock_public_claim_for_attach(NEW.claim_id) l;
-    IF NOT FOUND OR g = ANY (public.epigraph_writable_groups())
-       OR COALESCE(g = ANY (teams), false) THEN RETURN NEW; END IF;
     NEW.owner_group_id := w;
     NEW.visibility     := 'public';
     NEW.writer_owned   := true;
