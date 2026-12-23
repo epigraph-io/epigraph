@@ -2103,6 +2103,39 @@ async fn a_signer_is_proven_only_by_a_key_of_its_own(pool: PgPool) {
     }
 }
 
+/// Nor does one its own recorded name gives, enrolled beside its real key: no
+/// agent row carries that key, so only the signer's own record gives it away.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_name_key_enrolled_beside_the_agents_own_key_proves_nothing(pool: PgPool) {
+    use epigraph_crypto::did_key::keypair_from_name;
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 118).await;
+    sqlx::query("UPDATE agents SET display_name = 'Wren Halloway' WHERE id = $1")
+        .bind(cli)
+        .execute(&pool)
+        .await
+        .expect("a name");
+    let by_name = keypair_from_name("Wren Halloway");
+    let row = "'signing', 'active', now() - interval '1 day', NULL, NULL";
+    only_key(&pool, cli, &by_name, row).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-beside").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: beside").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    let held = old_row(&pool, claim, (cli, &by_name), CLOSED, "level_1", &body).await;
+    let own = old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_2", &body).await;
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    for line in [
+        "to_strip: 1\n".to_string(),
+        format!("batch 1: {own}\n"),
+        format!("or a former default: 1 (e.g. {held})"),
+    ] {
+        assert!(dry.stdout.contains(&line), "{line:?}: {}", dry.show());
+    }
+}
+
 /// Nor does a small-order public key, under which a signature needs no private
 /// key: the one here verifies over any message.
 #[sqlx::test(migrations = "../../migrations")]
