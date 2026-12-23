@@ -609,6 +609,11 @@ pub const CALLER_REFUSAL_CODES: &[&str] = &[
 /// `55000` -> 409.
 #[rustfmt::skip]
 pub const SUPERSEDE_REFUSAL_CODES: &[&str] = &[
+    // Migration 446: a non-privileged session changes or clears the retirement
+    // record of an already retired claim (42501), or a statement leaves a
+    // record on a claim that is current after it (55000). Each names only the
+    // claim the statement itself wrote.
+    "SR02", "SR04",
     // Migration 194 (H10): delete a retracted BBA outside the purge definer.
     "SR09",
 ];
@@ -824,6 +829,9 @@ mod tests {
         assert_eq!(caller_refusal_code("SR09: a retracted x"), Some("SR09"));
         assert_eq!(supersede_refusal_code("SR09: a retracted x"), Some("SR09"));
         assert!(!CALLER_REFUSAL_CODES.contains(&"SR09"));
+        // Migration 446's two.
+        assert_eq!(caller_refusal_code("SR02: claim x"), Some("SR02"));
+        assert_eq!(caller_refusal_code("SR04: claim x"), Some("SR04"));
         // A 176 code is a caller code but not a supersede code.
         assert_eq!(supersede_refusal_code("GRM05: the roster"), None);
         for other in [
