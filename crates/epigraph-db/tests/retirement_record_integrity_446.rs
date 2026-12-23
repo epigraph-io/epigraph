@@ -429,14 +429,19 @@ async fn only_the_reopen_writes_its_audit_row(pool: PgPool) {
     let row = |event: &str, by: &str, at: &str| {
         format!(
             "INSERT INTO security_events (event_type, agent_id, success, created_at) \
-             VALUES ('{event}', {by}, true, {at})"
+             VALUES (E'{event}', {by}, true, {at})"
         )
     };
     let own = format!("'{agent}'");
     let (forged, ordinary, attached) = as_app(&pool, agent, group, |mut conn| async move {
         let mut forged = Vec::new();
         for by in ["NULL", own.as_str()] {
-            for event in ["claim.reopen.transitional", " Claim.Reopen.Transitional "] {
+            for event in [
+                "claim.reopen.transitional",
+                " Claim.Reopen.Transitional ",
+                "claim.reopen.transitional\\t",
+                "claim.reopen.transitional\\n",
+            ] {
                 forged.push(conn.execute(row(event, by, "now()").as_str()).await);
             }
         }
@@ -454,7 +459,7 @@ async fn only_the_reopen_writes_its_audit_row(pool: PgPool) {
         (conn, (forged, ordinary, attached))
     })
     .await;
-    assert_eq!(forged.len(), 4);
+    assert_eq!(forged.len(), 8);
     for r in forged {
         assert_refused(r, "42501", "row-level security", "a hand-written row");
     }

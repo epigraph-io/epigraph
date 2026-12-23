@@ -347,12 +347,13 @@ DO $$ BEGIN
 END $$;
 
 -- -------------------------------------------------------------------
--- (5) THE EVENT TYPE IS THE DEFINER'S. Last: it locks `security_events`.
+-- (5) THE EVENT TYPE IS THE DEFINER'S, in any case and with any white space
+-- (`btrim` alone strips only spaces). Last: it locks `security_events`.
 -- -------------------------------------------------------------------
 DROP POLICY IF EXISTS security_events_claim_reopen_privileged ON public.security_events;
 CREATE POLICY security_events_claim_reopen_privileged ON public.security_events
     AS RESTRICTIVE FOR INSERT TO PUBLIC
     WITH CHECK (
-        lower(btrim(event_type)) <> 'claim.reopen.transitional'
+        lower(regexp_replace(event_type, '[[:space:]]+', '', 'g')) <> 'claim.reopen.transitional'
         OR ((SELECT public.epigraph_bypass()) AND created_at = pg_catalog.now())
         OR ((SELECT public.epigraph_definer_bypass()) AND created_at = pg_catalog.now()));
