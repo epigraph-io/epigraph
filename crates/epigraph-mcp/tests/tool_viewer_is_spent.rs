@@ -878,11 +878,16 @@ fn call_spends_viewer(region: &str) -> bool {
 /// found nothing to fix. Do not add an entry to make the build pass. Read the
 /// call; if it reads something the caller may not read, give it the viewer.
 const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
-    // write: `CountersignRepository::countersign_conn`; opener: `scoped`.
+    // write: `CountersignRepository::countersign_conn`; opener: `scoped`; stamped:
+    // `PaperRepository::resolve_merged_conn`, as `get_neighborhood` below.
     (
         "agent_lookup.rs",
         "countersign_authorship",
-        &["CountersignRepository::countersign_conn", "scoped"],
+        &[
+            "CountersignRepository::countersign_conn",
+            "PaperRepository::resolve_merged_conn",
+            "scoped",
+        ],
     ),
     // opener: `scoped`.
     ("agent_lookup.rs", "find_agent", &["scoped"]),

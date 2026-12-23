@@ -10,6 +10,7 @@
 //!   with `resolved_from` naming the id it asked for.
 //! * A stranger, and a caller who reads the merged copy but not the surviving
 //!   one, get exactly the answer for an unknown id.
+//! * `countersign_authorship` acts on the surviving paper in the same way.
 //! * After the merge is reverted the old id answers for itself again.
 //!
 //! Both server pools are `epigraph_app` (row security enforced); the harness
@@ -95,6 +96,39 @@ fn resolved(mut answer: Value, asked: Uuid) -> Value {
     answer
 }
 
+/// `by`'s ingest named `person` on `paper` without speaking for them: a
+/// pending authorship, through the document walk's own writer.
+async fn pending_naming(pool: &PgPool, by: Uuid, person: Uuid, paper: Uuid) -> Uuid {
+    let mut conn = pool.acquire().await.expect("conn");
+    epigraph_db::create_ingest_written_edge_if_absent_conn(
+        &mut conn,
+        None,
+        "ingest_document",
+        by,
+        person,
+        "agent",
+        paper,
+        "paper",
+        "authored",
+        Some(json!({"pending_countersign": true, "ingested_by": by.to_string()})),
+    )
+    .await
+    .expect("pending naming")
+    .0
+    .id
+}
+
+/// `countersign_authorship(confirm)` as `viewer`.
+async fn confirm(server: &EpiGraphMcpFull, viewer: &Viewer, paper: Uuid) -> Value {
+    let params =
+        serde_json::from_value(json!({"paper_id": paper, "decision": "confirm"})).expect("params");
+    json_of(
+        &tools::agent_lookup::countersign_authorship(server, viewer, params)
+            .await
+            .expect("countersign_authorship"),
+    )
+}
+
 async fn paper(pool: &PgPool, doi: &str, vis: &str, owner: Uuid) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO papers (doi, title, visibility, owner_group_id) \
@@ -154,6 +188,7 @@ async fn a_merged_papers_old_id_resolves_for_its_group_until_the_merge_is_revert
     edge(&pool, (survivor, "paper"), (open, "claim"), "asserts").await;
     let own = fixture::seed_group_claim(&pool, agent, home, "the private copy's finding").await;
     let asserts = edge(&pool, (old, "paper"), (own, "claim"), "asserts").await;
+    let naming = pending_naming(&pool, other, agent, old).await;
 
     let near_before = near(&server, &member, old).await;
     let walk_before = walk(&server, &member, old).await;
@@ -182,7 +217,10 @@ async fn a_merged_papers_old_id_resolves_for_its_group_until_the_merge_is_revert
     let merge = live_merge(&pool, old, survivor).await;
 
     let direct = near(&server, &member, survivor).await;
-    assert_eq!(direct["edge_count"], 2, "both copies' findings: {direct}");
+    assert_eq!(
+        direct["edge_count"], 3,
+        "both copies' findings and the naming: {direct}"
+    );
     assert!(direct.get("resolved_from").is_none(), "{direct}");
     assert_eq!(
         resolved(near(&server, &member, old).await, old),
@@ -201,10 +239,23 @@ async fn a_merged_papers_old_id_resolves_for_its_group_until_the_merge_is_revert
 
     assert_eq!(
         near(&server, &stranger, survivor).await["edge_count"],
-        2,
+        3,
         "control: the stranger reads the surviving paper by its own id"
     );
     assert_unknown(&server, &stranger, old, "a stranger after the merge").await;
+
+    let signed = resolved(confirm(&server, &member, old).await, old);
+    assert_eq!(signed["paper_id"], json!(survivor), "{signed}");
+    assert_eq!(signed["changed"][0]["edge_id"], json!(naming), "{signed}");
+    let ghost = Uuid::new_v4();
+    assert_eq!(
+        confirm(&server, &stranger, old)
+            .await
+            .to_string()
+            .replace(&old.to_string(), &ghost.to_string()),
+        confirm(&server, &stranger, ghost).await.to_string(),
+        "a stranger countersigning the old id gets the unknown-id answer"
+    );
 
     sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'merged by mistake')")
         .bind(merge)
