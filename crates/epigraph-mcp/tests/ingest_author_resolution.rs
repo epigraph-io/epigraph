@@ -3239,3 +3239,185 @@ async fn a_replacement_by_an_agent_with_only_an_unmarked_authorship_lists_that_a
     assert_eq!(rows().await, after, "a re-run writes nothing more");
     assert!(replacement_records(&pool, human, d).await.is_empty());
 }
+
+/// How the replacing person's earlier marked authorship ended.
+#[derive(Clone, Copy, PartialEq)]
+enum Ended {
+    Declined,
+    Retracted,
+}
+
+/// An operator replacement by a person who has an in-force legacy row no
+/// ingest marked and an EARLIER marked row, by the operator's own ingest
+/// (`own`) or another's, that `ended`. When `blocks`, the replacement writes
+/// no new authorship: the person's rows stay as they were, no reader lists
+/// the person, and the separate record it writes counts for neither reader,
+/// so a later name-only ingest takes the name path as usual. Otherwise the
+/// operator's own pending row is written and the replacement counts.
+async fn replacement_beside_an_ended_authorship(
+    pool: &PgPool,
+    slug: &str,
+    own: bool,
+    ended: Ended,
+    blocks: bool,
+) {
+    let cli = privileged_server(pool);
+    let namer = app_role_server(pool).await;
+    let other = app_role_server(pool).await;
+    let (_maintenance, viewer) = fixture::bypass(pool).await;
+    let public = fixture::public_viewer(pool).await;
+    let name = "Rosamund Calloway";
+    let human = human_named(pool, name).await;
+    let d = format!("10.9999/author-replace-{slug}");
+    let atom = "An atom of the document with an ended authorship.";
+    let by_id = json!([{"name": name, "agent_id": human.to_string()}]);
+    let naming = doc_with_atoms(&d, by_id.clone(), &["The naming ingest's atom."]);
+    if own {
+        core_ingest(&cli, &viewer, naming).await;
+    } else {
+        core_ingest(&namer, &public, naming).await;
+    }
+    let paper: Uuid = sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1")
+        .bind(&d)
+        .fetch_one(pool)
+        .await
+        .expect("paper");
+    if ended == Ended::Declined {
+        let as_human = epigraph_db::visibility::Viewer::resolve(pool, human)
+            .await
+            .expect("resolve the person");
+        tools::agent_lookup::countersign_authorship(
+            &other,
+            &as_human,
+            epigraph_mcp::types::CountersignAuthorshipParams {
+                paper_id: paper.to_string(),
+                decision: "decline".to_string(),
+                agent_id: None,
+                ingested_by: None,
+            },
+        )
+        .await
+        .expect("the person declines");
+    } else {
+        sqlx::query(
+            "UPDATE edges SET valid_to = now() \
+              WHERE source_id = $1 AND target_id = $2 AND relationship = 'authored'",
+        )
+        .bind(human)
+        .bind(paper)
+        .execute(pool)
+        .await
+        .expect("retract");
+    }
+    assert_eq!(
+        authored_in_force(pool, human, &d).await,
+        0,
+        "CALIBRATION: the marked authorship ended"
+    );
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'agent', $2, 'paper', 'authored')",
+    )
+    .bind(human)
+    .bind(paper)
+    .execute(pool)
+    .await
+    .expect("a legacy unmarked authorship");
+    core_ingest(
+        &other,
+        &public,
+        doc_with_atoms(&d, json!([{"name": name}]), &[atom]),
+    )
+    .await;
+    let key = name_key_node(pool, name).await.expect("name-key node");
+    let claim = claim_of(pool, &d, atom).await;
+    let rows = || async {
+        sqlx::query_as::<_, (Uuid, Value, Vec<String>, bool)>(
+            "SELECT id, properties, labels, (valid_to IS NULL OR valid_to > now()) FROM edges \
+              WHERE source_id = $1 AND target_id = $2 AND relationship = 'authored' \
+              ORDER BY created_at, id",
+        )
+        .bind(human)
+        .bind(paper)
+        .fetch_all(pool)
+        .await
+        .expect("the person's authored rows")
+    };
+    let before = rows().await;
+    assert_eq!(before.len(), 2, "CALIBRATION: {before:?}");
+
+    let json = core_ingest(&cli, &viewer, doc_with_atoms(&d, by_id, &[atom])).await;
+    assert_eq!(
+        json["authors"][0]["replaced"]["agent_id"],
+        key.to_string(),
+        "CALIBRATION: {json}"
+    );
+    assert_eq!(authored_in_force(pool, key, &d).await, 0, "{json}");
+    let after = rows().await;
+    let records = replacement_records(pool, human, &d).await;
+    let block = authored_by_block(&other, pool, claim).await;
+    let creator = other.server_agent_id().await.expect("other agent");
+    let replacer = cli.server_agent_id().await.expect("cli agent");
+    let counts = replacement_counts(pool, &viewer, &d, (human, key), creator, replacer).await;
+    if blocks {
+        assert_eq!(after, before, "no authorship is written again");
+        assert_eq!(records.len(), 1, "the separate record is: {records:?}");
+        assert!(
+            !block.to_string().contains(&human.to_string()),
+            "no reader lists the person: {block}"
+        );
+        assert_eq!(counts, (false, false), "the record counts for no reader");
+    } else {
+        assert_eq!(after.len(), 3, "{after:?}");
+        assert_eq!(after[..2], before[..], "the earlier rows stand");
+        assert_eq!(after[2].1["replaces_author"], key.to_string(), "{after:?}");
+        assert_eq!(after[2].1["pending_countersign"], true, "{after:?}");
+        assert!(records.is_empty(), "{records:?}");
+        assert_eq!(
+            listed_ids(&block, "pending_authors"),
+            vec![human.to_string()],
+            "{block}"
+        );
+        assert!(listed_ids(&block, "authors").is_empty(), "{block}");
+        assert_eq!(counts, (true, true));
+    }
+    let json = core_ingest(
+        &other,
+        &public,
+        doc_with_atoms(&d, json!([{"name": name}]), &[atom]),
+    )
+    .await;
+    let action = if blocks {
+        "reused_name_key"
+    } else {
+        "retracted_name_key"
+    };
+    assert_eq!(json["authors"][0]["agent_id"], key.to_string(), "{json}");
+    assert_eq!(json["authors"][0]["action"], action, "{json}");
+    assert_eq!(json["authors"][0]["asserts_claims"], blocks, "{json}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replacement_never_rewrites_an_authorship_the_person_declined(pool: PgPool) {
+    replacement_beside_an_ended_authorship(&pool, "own-declined", true, Ended::Declined, true)
+        .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replacement_never_rewrites_the_same_ingesters_retracted_authorship(pool: PgPool) {
+    replacement_beside_an_ended_authorship(&pool, "own-retracted", true, Ended::Retracted, true)
+        .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replacement_never_rewrites_another_ingesters_retracted_authorship(pool: PgPool) {
+    replacement_beside_an_ended_authorship(&pool, "other-retracted", false, Ended::Retracted, true)
+        .await;
+}
+
+/// A declined naming by ANOTHER ingester stops no one, as for any ingest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_ingesters_declined_naming_does_not_stop_a_replacement(pool: PgPool) {
+    replacement_beside_an_ended_authorship(&pool, "other-declined", false, Ended::Declined, false)
+        .await;
+}

@@ -246,6 +246,26 @@ pub fn countersign_label_sql(alias: &str, prefix: &str) -> String {
     format!("EXISTS (SELECT 1 FROM unnest({alias}.labels) l WHERE l LIKE '{prefix}%')")
 }
 
+/// SQL: true when the existing edge aliased `alias` stops the ingest of the
+/// principal bound at `by` (a placeholder, compared as text) from writing a
+/// row of the same fact: that principal's own marked row in any state, or
+/// any retracted row, so an ingest never brings back what was retracted. A
+/// row its named person DECLINED (migration 208) is retracted but stops no
+/// other principal: it was a third party's naming, withdrawn by the person
+/// named, and must never keep that person's own later ingest from writing
+/// its own row. An in-force UNMARKED row stops the ordinary write too, which
+/// the ingest's dedup probe adds; [`record_author_replacement_signed_conn`]
+/// writes beside such a row, under this condition alone.
+#[must_use]
+pub(crate) fn earlier_row_stops_ingest_sql(alias: &str, by: &str) -> String {
+    format!(
+        "(COALESCE({written_by} = {by}, false) OR (NOT {in_force} AND NOT {declined}))",
+        written_by = ingest_written_by_sql(alias),
+        in_force = crate::repos::edge::EDGE_IN_FORCE.replace("e.", &format!("{alias}.")),
+        declined = countersign_label_sql(alias, COUNTERSIGN_DECLINED_LABEL_PREFIX),
+    )
+}
+
 /// SQL: true when the marked edges aliased `a` and `b` were written by
 /// ingests of the same principal: a principal present on both. Each marked
 /// row names exactly one principal (the writer keeps one row of a fact per
@@ -409,7 +429,11 @@ pub async fn create_ingest_written_edge_if_absent_conn(
 /// the readers count it beside `by`'s own marked row only, and list no
 /// unmarked author. The replacement is then written as `by`'s own marked
 /// `authored` row (`authored`, that row's properties, which carry the key),
-/// beside the unmarked one, which is left as it is.
+/// beside the unmarked one, which is left as it is. Not when an earlier row
+/// stops `by`'s ingest ([`earlier_row_stops_ingest_sql`]: `by`'s own row
+/// declined or retracted, or anyone's row retracted): that authorship is
+/// never written again, and the separate record is written, which counts for
+/// no reader while `by` has no `authored` row in force.
 ///
 /// Declares [`INGEST_WRITTEN_SETTING`] and [`INGEST_AUTHORSHIP_SETTING`] for
 /// this INSERT only, inside a savepoint of its own, and clears both.
@@ -430,22 +454,23 @@ pub async fn record_author_replacement_signed_conn(
     use sqlx::Acquire;
     let mut sp = conn.begin().await?;
     let only_unmarked: bool = sqlx::query_scalar(&format!(
-        "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (does the \
-         ingest's own in-force row of this authorship exist, or only an \
-         unmarked one); it decides which row is written and is not returned.\n\
-         SELECT COALESCE(bool_or(NOT {marked}), false) \
-                AND NOT COALESCE(bool_or({by} = $3), false) \
+        "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (is an in-force \
+         unmarked row of this authorship there, and no earlier row that stops \
+         this ingest); it decides which row is written and is not returned.\n\
+         SELECT COALESCE(bool_or({in_force} AND NOT {marked}), false) \
+                AND NOT COALESCE(bool_or({stops}), false) \
            FROM edges e \
-          WHERE e.source_id = $1 AND e.source_type = 'agent' \
-            AND e.target_id = $2 AND e.target_type = 'paper' \
-            AND e.relationship = 'authored' AND {in_force}",
+          WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($4)",
         marked = ingest_written_edge_sql("e"),
-        by = ingest_written_by_sql("e"),
+        stops = earlier_row_stops_ingest_sql("e", "$3"),
         in_force = crate::repos::edge::EDGE_IN_FORCE,
     ))
     .bind(replacing)
     .bind(paper_id)
     .bind(by.to_string())
+    .bind(epigraph_core::edge::relationships::relationship_spellings(
+        "authored",
+    ))
     .fetch_one(&mut *sp)
     .await?;
     let (relationship, mut props) = match authored {
