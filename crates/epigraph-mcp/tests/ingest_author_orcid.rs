@@ -831,7 +831,7 @@ async fn two_entries_that_come_to_one_agent_are_refused(pool: PgPool) {
                 &viewer,
                 IngestDocumentInlineParams {
                     extraction,
-                    wait: None,
+                    wait: Some(false),
                     visibility: Some("public".to_string()),
                     group_id: None,
                     workflow_id: None,
