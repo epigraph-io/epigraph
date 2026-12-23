@@ -13,6 +13,8 @@
 //!    sanctioned accessor, and it names the SIGNER (`claims.signer_id`), never an
 //!    author. `tools/viewer.rs` is exempt: it is the READ principal's resolution,
 //!    the `None => server.agent_id()` arm `write_identity` mirrors.
+//!    Scans 1, 3 and 5 also read the service-crate files a tool's write body
+//!    moved to (`MOVED_WRITE_BODIES`), so a move does not end the guard.
 //! 2. **No `#[tool]` body hands a write-tool function a `None` token.** The
 //!    functions take `auth: Option<&AuthContext>` and map `None` to the server
 //!    agent — correct on stdio and for direct callers (the operator CLI, this
@@ -57,6 +59,39 @@ fn tools_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools")
 }
 
+/// Service-crate files that hold a tool's write body, so the scans of
+/// `src/tools` (1, 3 and 5) read them too, keyed by path: `claims.rs`, where
+/// `tools/claims.rs`'s submission write moved (backlog 371bd58a).
+const MOVED_WRITE_BODIES: &[&str] = &["claims.rs"];
+
+/// What scans 1, 3 and 5 read: every module directly under `src/tools`, as
+/// `tools/<name>.rs`, plus the [`MOVED_WRITE_BODIES`], as
+/// `epigraph-service/src/<name>.rs`; each with its comment-stripped text.
+fn author_path_files() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(tools_dir()).expect("read src/tools") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(&path).expect("read");
+        out.push((format!("tools/{name}"), strip_line_comments(&text)));
+    }
+    let service = Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-service/src");
+    for name in MOVED_WRITE_BODIES {
+        let path = service.join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        out.push((
+            format!("epigraph-service/src/{name}"),
+            strip_line_comments(&text),
+        ));
+    }
+    out.sort();
+    out
+}
+
 /// Drop `//` line comments (doc comments included), so prose that quotes the
 /// forbidden call does not trip the scan. String literals are kept: none of the
 /// tokens below is a plausible string.
@@ -72,26 +107,19 @@ fn strip_line_comments(text: &str) -> String {
 
 /// Tool modules that may name `server.agent_id()` / `server_agent_id()`, and why.
 const RESOLVER_EXEMPT: &[(&str, &str)] = &[(
-    "viewer.rs",
+    "tools/viewer.rs",
     "request_viewer's stdio arm: the READ principal, which write_identity mirrors",
 )];
 
 #[test]
 fn no_tool_module_resolves_the_server_agent_as_an_author() {
-    let dir = tools_dir();
     let mut offenders = Vec::new();
     let mut scanned = 0usize;
-    for entry in std::fs::read_dir(&dir).expect("read src/tools") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+    for (name, text) in author_path_files() {
         if RESOLVER_EXEMPT.iter().any(|(f, _)| *f == name) {
             continue;
         }
         scanned += 1;
-        let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
         for (i, line) in text.lines().enumerate() {
             // `.agent_id()` preceded by a receiver, but not `signer_agent_id()`.
             // The server's context (`epigraph_service::Ctx`, backlog 30133ca8)
@@ -108,7 +136,7 @@ fn no_tool_module_resolves_the_server_agent_as_an_author() {
             .iter()
             .any(|needle| line.contains(needle));
             if hit {
-                offenders.push(format!("tools/{name}:{}: {}", i + 1, line.trim()));
+                offenders.push(format!("{name}:{}: {}", i + 1, line.trim()));
             }
         }
     }
@@ -191,21 +219,14 @@ fn every_tool_body_forwards_the_requests_own_token() {
 /// fails this scan.
 #[test]
 fn no_tool_module_resolves_the_write_identity_without_the_requests_token() {
-    let dir = tools_dir();
     let mut offenders = Vec::new();
     let mut resolver_calls = 0usize;
-    for entry in std::fs::read_dir(&dir).expect("read src/tools") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
+    for (name, text) in author_path_files() {
         let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         resolver_calls += flat.matches("write_identity(").count();
         for bad in ["write_identity(None", "write_identity( None"] {
             if flat.contains(bad) {
-                offenders.push(format!("tools/{name}: {bad}"));
+                offenders.push(format!("{name}: {bad}"));
             }
         }
     }
@@ -696,22 +717,15 @@ fn every_write_body_forwards_auth_or_is_listed() {
 /// position half.
 #[test]
 fn the_signer_accessor_only_ever_names_a_signer() {
-    let dir = tools_dir();
     let mut offenders = Vec::new();
     let mut calls = 0usize;
-    for entry in std::fs::read_dir(&dir).expect("read src/tools") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
+    for (name, text) in author_path_files() {
         for (i, line) in text.lines().enumerate() {
             let t = line.trim();
             if t.contains("signer_agent_id()") {
                 calls += 1;
                 if !t.starts_with("let signer") {
-                    offenders.push(format!("tools/{name}:{}: {t}", i + 1));
+                    offenders.push(format!("{name}:{}: {t}", i + 1));
                 }
             }
         }
@@ -724,7 +738,7 @@ fn the_signer_accessor_only_ever_names_a_signer() {
             "begin_author_stamped_tx(server, signer",
         ] {
             if flat.contains(bad) {
-                offenders.push(format!("tools/{name}: `{bad}`"));
+                offenders.push(format!("{name}: `{bad}`"));
             }
         }
     }

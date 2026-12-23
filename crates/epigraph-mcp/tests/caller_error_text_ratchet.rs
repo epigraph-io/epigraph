@@ -54,8 +54,8 @@
 //! a struct-literal message built with `.into()` (`message: format!(..).into()`)
 //! rather than `Cow::from`, and the caller-error constructors
 //! (`invalid_request(`, `invalid_params(`, `Cow::from(`) are scanned in the
-//! four converted files only. Comments are stripped
-//! (`lint_text::strip_comments`), string literals are kept, so a `tracing`
+//! four converted files and `SERVICE_CALLER_ERROR_FILES` only. Comments are
+//! stripped (`lint_text::strip_comments`), string literals are kept, so a `tracing`
 //! line that logs `{e}` beside a constructor is not a site. The stripper drops
 //! the byte after a `\` escape, so a line continuation inside a string shifts
 //! a reported line number up by one per continuation above it in the file; the
@@ -86,9 +86,10 @@ const CONVERTED: &[&str] = &[
 const INTERNAL_SITES_MOVED: &[&str] = &["claim_helper.rs"];
 
 /// Caller-error constructors that also send their message as written,
-/// scanned in the [`CONVERTED`] files only (see the module doc for why not
-/// crate-wide). The bare spellings match `McpError::invalid_request(` and
-/// `crate::errors::invalid_params(` too, once each.
+/// scanned in the [`CONVERTED`] files and [`SERVICE_CALLER_ERROR_FILES`] only
+/// (see the module doc for why not crate-wide). The bare spellings match
+/// `McpError::invalid_request(` and `crate::errors::invalid_params(` too, once
+/// each.
 const CONVERTED_CONSTRUCTORS: &[&str] = &["invalid_request(", "invalid_params(", "Cow::from("];
 
 /// Sites allowed to interpolate an error, per file, with why. Counts are
@@ -451,6 +452,13 @@ const SERVICE_CONSTRUCTORS: &[&str] = &[
     "internal_error_logged(",
 ];
 
+/// Service-crate files whose bare caller-error spellings
+/// ([`CONVERTED_CONSTRUCTORS`]) are scanned as well: `claims.rs`, which took
+/// `claim_helper.rs`'s claim create, where they were scanned (backlog
+/// 371bd58a). Not crate-wide, for the module doc's reason: other files hold
+/// designed caller-input messages in those spellings.
+const SERVICE_CALLER_ERROR_FILES: &[&str] = &["claims.rs"];
+
 /// Service-crate files where the bare `message: ` spelling is NOT a
 /// `ServiceError::InternalLogged` field, so only the `ServiceError::` spellings
 /// are scanned there, with the reason. The exemption holds only while such a
@@ -535,6 +543,7 @@ fn no_caller_facing_service_error_carries_an_error() {
     let mut offenders = Vec::new();
     let mut allowed_seen = std::collections::BTreeSet::new();
     let mut in_ctx = 0usize;
+    let mut caller_error_files = 0usize;
     for path in &files {
         let rel = path
             .strip_prefix(&root)
@@ -542,7 +551,7 @@ fn no_caller_facing_service_error_carries_an_error() {
             .to_string_lossy()
             .replace('\\', "/");
         let text = strip(&std::fs::read_to_string(path).expect("read source"));
-        let found = if SERVICE_MESSAGE_FIELD_EXEMPT
+        let mut found = if SERVICE_MESSAGE_FIELD_EXEMPT
             .iter()
             .any(|(file, _)| *file == rel)
         {
@@ -563,6 +572,10 @@ fn no_caller_facing_service_error_carries_an_error() {
         };
         if rel == "ctx.rs" {
             in_ctx = found.len();
+        }
+        if SERVICE_CALLER_ERROR_FILES.contains(&rel.as_str()) {
+            caller_error_files += 1;
+            found.extend(site_messages(&text, CONVERTED_CONSTRUCTORS));
         }
         if let Some((_, allowed, why)) = SERVICE_ALLOWED.iter().find(|(f, _, _)| *f == rel) {
             let (unlisted, miscounted) = against_allowlist(&found, allowed);
@@ -587,6 +600,11 @@ fn no_caller_facing_service_error_carries_an_error() {
             ));
         }
     }
+    assert_eq!(
+        caller_error_files,
+        SERVICE_CALLER_ERROR_FILES.len(),
+        "a file of SERVICE_CALLER_ERROR_FILES was not scanned (moved or renamed?)"
+    );
     assert!(
         in_ctx >= 8,
         "epigraph-service/src/ctx.rs holds only {in_ctx} caller-text ServiceError sites; the \
