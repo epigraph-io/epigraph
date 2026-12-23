@@ -116,7 +116,10 @@ model for new code:
     or `now` (without `after` the endpoint serves its newest events);
     `next_cursor` is never `null`, and `caught_up` says when to wait: while it
     is `false`, page again at once, even after a short or empty page (each page
-    examines a bounded number of events). `limit` is 100, max 1000.
+    examines a bounded number of events). `limit` is 100, max 1000. An event
+    hidden from the caller when the cursor passes it, and a database restore,
+    both call for a new pass from `start`: see the `after` rules in
+    [`docs/deploy.md`](../deploy.md).
   - `since` + `after_id`, an older keyset. Its `next_cursor` is an object,
     `{since, after_id}`, at the last event served (an empty page returns the
     request's own cursor), and never `null`. A client drains it until a page
