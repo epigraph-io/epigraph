@@ -93,6 +93,7 @@ back. Migration 062 forbids that pairing outright with
 |---|---|
 | Pre-existing rows (the one-shot backfill) | the **author's personal group**, `visibility = 'public'` — plan D2. Those rows were already world-readable, so declaring `public` is a no-op, not a new disclosure. |
 | A new claim from an authenticated principal | the principal's declared write target |
+| A new workflow (its row, claims and `executes` edges) that declares no `tenancy` | what an undeclared claim of the caller gets. See [claim visibility controls](tenancy/claim-visibility-controls.md), section 3.7 |
 | A claim-derived row (`evidence`, `triples`, …) | inherited from the parent claim by 070 arm (c), at insert |
 | A visibility change on a claim | propagated to 17 derived tables, `harvester_fragments` and `edges` by 070 arm (d), in the same transaction |
 | A `harvester_fragments` row whose provenance row arrives later | stamped from the cited claim by **089**, when the `harvester_claim_provenance` row linking them is inserted — but only if the fragment is still unstamped. With several citing claims the most restrictive wins (**218**). See the note below the table. |
@@ -347,9 +348,13 @@ registered human operator's own rows (to its personal group); rows of
 retired-linked and unlinked authors, and their derived rows, stay world-owned as
 the platform corpus (the walk itself skips them, so a re-run never revisits
 them). In both modes the run re-stamps a world-owned edge that touches a
-non-public claim or evidence endpoint to its endpoints' meet (arm (d) repairs
-such an edge only when one of its endpoint claims moves, and the platform
-corpus never moves). `verify` takes the same flag: without it the check is strict (no
+non-public endpoint, of any type that carries tenancy, to its endpoints' meet
+(arm (d) repairs such an edge only when one of its endpoint claims moves, and
+the platform corpus never moves). An edge that also names an endpoint which no
+longer exists cannot be updated, so the run skips it and prints how many it
+skipped, and `verify` fails on it until an operator deletes it or restores the
+endpoint. `verify` fails on the same edges the run re-stamps, and `run
+--dry-run` prints both counts. `verify` takes the same flag: without it the check is strict (no
 world-owned residue at all); under `platform` it fails only on rows that should
 have moved and REPORTS the platform corpus.
 A claim's author here is the author of its supersede chain's root, not a
@@ -687,8 +692,8 @@ default declaration falls back to its own personal group, which `OPL02`
 refuses); ending an agent's writes is a revoke or a retire. Residual, named: a
 writer row that predates the link, or outlives the operator's own membership,
 is not revisited by the door; `epigraph-operator link` lists such rows as
-`FOREIGN-WRITE` and revokes them with `--revoke-foreign-writes` (it does not
-refuse the link, because any application session can enrol an unlinked agent as
+`FOREIGN-WRITE` and revokes them with `--revoke-foreign-writes`, except a
+group's last admin row, which it keeps and reports (it does not refuse the link, because any application session can enrol an unlinked agent as
 a writer in its own group), and the query in "Existing rows" audits them. `OPL02`
 holds whenever the database is armed, whatever the valve says. The refusal is a
 trigger on `claims` (`claims_require_tenancy_then_operator_binding`, migration
@@ -943,7 +948,9 @@ human (`OPL02`).
   are not refused by the binding, although its claims there are (`OPL02`).
   `allow-author-binding-client` lists the agent's live writer/admin rows in
   such groups (`FOREIGN-WRITE`) and revokes them under
-  `--revoke-foreign-writes`.
+  `--revoke-foreign-writes`, except a group's last admin row, which it keeps
+  and reports. Each revoke marks the group for re-keying, and the run writes
+  one audit row.
 * **Authoring as itself.** The allowance binds a WRITER into its operator's
   groups; it does not re-home the agent's own authorship. A write that names
   the allowlisted agent as its own author on the default declaration lands in
@@ -2803,8 +2810,10 @@ things that does not amount to:
   from `live_missing` is still bounded to 24 hours: without the bound an
   unsealed claim on such an instance would be hidden from the audit forever. A
   non-zero count of `embedding_generation` jobs older than the bound now means
-  the instance's embedding provider is not the one that owns the column, or its
-  `drain_jobs` timer is not running, which is a deployment signal rather than a
+  the instance's embedding provider is not the one that owns the column, that
+  the provider has been unavailable for that long (`drain_jobs` exits 1 and
+  reports `paused_provider_unavailable`), or that its `drain_jobs` timer is not
+  running, which is a deployment signal rather than a
   missing-code one.
 - **It does not name an evidence row.** The job payload carries a claim id and
   there is no evidence-shaped variant, so an unsealed evidence row keeps NULL
@@ -2902,7 +2911,7 @@ content leaves the deployment (backlog 51280ea2).
   the job drain or the MCP server embeds has its text sent to OpenAI, whatever its `visibility`
   and owner group. The operator CLIs that embed (`embed_backfill`, `reembed`) call OpenAI too
   when it is configured.
-- The MCP server's embedder (`crates/epigraph-mcp/src/embed.rs`) is OpenAI only, with no mock
+- The MCP server's embedder (`crates/epigraph-service/src/embed.rs`) is OpenAI only, with no mock
   fallback. It embeds the claims its write tools create, in every group.
 - Once sealed, a claim's text is no longer sent: its `content` is a stub, and the embedding job
   refuses to hand a sealed claim's text to the provider

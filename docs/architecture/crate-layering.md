@@ -54,15 +54,18 @@ f5b980b5). Only `epigraph-api` (the routes that serve the maps) and
 `epigraph-atlas` on its own contract; a kernel crate never does. The Atlas
 repositories (`epigraph-db/src/repos/atlas_*.rs`) are still in `epigraph-db`.
 
-Today's front-end edges, all due to be removed by the wave:
+Today's front-end edges; the wave removes the first, and the other two are the
+test-only exception of section 3:
 
 - `epigraph-api` -> `epigraph-mcp` (optional, the `db` feature);
-- `epigraph-cli` -> `epigraph-mcp`;
+- `epigraph-cli` -> `epigraph-mcp` (dev-dependency only);
 - `epigraph-cli` -> `epigraph-api` (dev-dependency only).
 
 Removed so far: `epigraph-api` -> `epigraph-cli` (the `genai` feature's LLM
 client factory, now `epigraph_service::llm` behind the service crate's `llm`
-feature; backlog 365f85a4).
+feature; backlog 365f85a4), and the CLI's normal dependency on `epigraph-mcp`
+(`ingest-document` hosts the document walk over `epigraph_service::{Ctx, embed}`;
+backlog ac09c8d7).
 
 ## 3. Composition targets
 
@@ -74,16 +77,14 @@ and why.
 
 There are **none today**. `epigraph-api`'s `server` binary does not name
 `epigraph_mcp`, and the MCP server ships as its own binary
-(`epigraph-mcp-full`). The CLI binaries that import `epigraph_mcp` are not
-composition targets: they call MCP tool functions as shared logic, which is
-exactly the coupling the wave removes, and the ratchet counts them.
+(`epigraph-mcp-full`). No CLI binary imports `epigraph_mcp`.
 
 The one test-only exception is composition in tests. A front end's
 `tests/` may build another front end beside its own (the API's tests start an
 MCP server beside the router, and the CLI's tests drive the real API
-handlers), and the ratchet does not count files under `tests/`. Only the
-CLI's edge is a dev-dependency today: the API's tests reach `epigraph-mcp`
-through the API's optional normal dependency (the `db` feature), the same
+handlers and MCP tools), and the ratchet does not count files under `tests/`.
+Only the CLI's edges are dev-dependencies today: the API's tests reach
+`epigraph-mcp` through the API's optional normal dependency (the `db` feature), the same
 edge section 2 lists. When the wave removes that edge, those tests need an
 `epigraph-mcp` dev-dependency in its place; this exception permits that, and
 the step that makes the swap lists the dev edge in the ratchet's allowed edges.

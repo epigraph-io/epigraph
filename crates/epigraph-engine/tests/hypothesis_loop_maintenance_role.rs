@@ -120,7 +120,7 @@ async fn the_loop_runs_on_the_maintenance_role_from_create_to_promote(pool: PgPo
         experiment_id: experiment,
         result_id: second,
         author: agent,
-        supports: true,
+        direction: epigraph_engine::EvidenceDirection::Supports,
         scope_limitations: &limits,
         expected_value: None,
     };

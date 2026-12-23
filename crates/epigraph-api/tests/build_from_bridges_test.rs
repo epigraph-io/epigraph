@@ -231,3 +231,70 @@ async fn build_from_bridges_clusters_paragraphs(pool: PgPool) {
     assert_ne!(c_p1, c_p5, "p5 must be in its own cluster");
     assert_ne!(c_p3, c_p5, "p5 must be in its own cluster");
 }
+
+/// A run that keeps no runs would delete the run it returns, so
+/// `retain_runs: 0` is refused before anything is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn retaining_no_runs_is_refused(pool: PgPool) {
+    let url = fixture::database_url_for(&pool).await;
+    let agent = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, agent_type) \
+         VALUES ($1, sha256($1::text::bytea), 'bridge-retain', 'system')",
+    )
+    .bind(agent)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // One paragraph with one atom: enough for a build to have a cluster.
+    let mut ids = Vec::new();
+    for level in [2, 3] {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO claims (id, content, content_hash, agent_id, pignistic_prob, properties) \
+             VALUES ($1, $1::text, sha256($1::text::bytea), $2, 0.5, $3)",
+        )
+        .bind(id)
+        .bind(agent)
+        .bind(json!({ "level": level }))
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    sqlx::query(
+        "INSERT INTO edges (source_id, target_id, source_type, target_type, relationship) \
+         VALUES ($1, $2, 'claim', 'claim', 'decomposes_to')",
+    )
+    .bind(ids[0])
+    .bind(ids[1])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (addr, _shutdown) = common::spawn_app(&url).await;
+    let token = common::test_bearer_token_with_scopes(&["claims:admin"]);
+    let post = |retain: i64| {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/clusters/build-from-bridges"))
+            .bearer_auth(&token)
+            .json(&json!({ "min_shared_atoms": 1, "resolution": 1.0, "retain_runs": retain }))
+            .send()
+    };
+    let runs = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM graph_cluster_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    let kept = post(1).await.unwrap();
+    assert_eq!(kept.status().as_u16(), 200, "CALIBRATION: one run is kept");
+    assert_eq!(runs().await, 1);
+
+    let refused = post(0).await.unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    let body = refused.text().await.unwrap();
+    assert!(body.contains("retain_runs"), "names the field: {body}");
+    assert_eq!(runs().await, 1, "a refused build touches no run");
+}

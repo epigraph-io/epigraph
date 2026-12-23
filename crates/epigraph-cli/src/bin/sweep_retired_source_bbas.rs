@@ -28,7 +28,8 @@
 //!   `k10_retro.sweep_applied` audit row. One transaction: any refusal or
 //!   failure writes nothing.
 //! * `--undo <snapshot>` re-inserts each deleted row from its stored image
-//!   where its id and key are still free, then restores the caches of the
+//!   where its id and key are still free and its edge was not retracted since
+//!   (`edge_retracted_since` names those), then restores the caches of the
 //!   holders whose every row came back by compare-and-set (a cache written
 //!   since the sweep is reported and left alone), and writes one
 //!   `k10_retro.sweep_undone` audit row: with the rows when it re-inserts
@@ -299,6 +300,7 @@ async fn run(cli: Cli, writes: bool, created: &mut Vec<PathBuf>) -> anyhow::Resu
         let rows = restore_rows(
             &mut *conn,
             &snap.deleted,
+            snap.at,
             &op,
             snap.audit_event_id,
             cli.dry_run,
@@ -374,11 +376,12 @@ async fn run(cli: Cli, writes: bool, created: &mut Vec<PathBuf>) -> anyhow::Resu
         }
         println!(
             "rows: restored={} already_restored={} superseded_since_sweep={} missing={} \
-             failed={}",
+             edge_retracted_since={} failed={}",
             rows.restored.len(),
             rows.already_restored.len(),
             rows.superseded_since_sweep.len(),
             rows.missing.len(),
+            rows.edge_retracted_since.len(),
             failed
         );
         for (name, ids) in caches.buckets() {

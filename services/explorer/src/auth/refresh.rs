@@ -5,6 +5,7 @@
 //! [`super::oauth::refresh_grant`].
 
 use thiserror::Error;
+use tracing::Instrument;
 
 use super::oauth;
 use super::session::SessionId;
@@ -36,6 +37,10 @@ pub enum RefreshError {
 ///   already refreshed and that token is returned without calling upstream.
 /// - Otherwise calls [`oauth::refresh_grant`] with the stored refresh token
 ///   and stores the rotated pair (upstream rotates on every use).
+/// - **Survives its caller.** The exchange and the store run on their own
+///   task, which holds the lock until both are done. A request dropped
+///   mid-refresh (the browser went away) cannot lose the rotated pair, and
+///   the next caller waits for it. The upstream timeout bounds the wait.
 /// - Never removes the session; the caller decides (the upstream client
 ///   drops it and reports `SessionExpired`).
 pub async fn refresh_session(
@@ -47,21 +52,33 @@ pub async fn refresh_session(
         .sessions
         .refresh_lock(id)
         .ok_or(RefreshError::NoSession)?;
-    let _guard = lock.lock().await;
+    let guard = lock.lock_owned().await;
 
     let session = state.sessions.get(id).ok_or(RefreshError::NoSession)?;
     if session.access_token != stale_access_token {
         return Ok(session.access_token);
     }
 
-    let tokens = oauth::refresh_grant(state, &session.refresh_token).await?;
-    if !state.sessions.update_tokens(
-        id,
-        tokens.access_token.clone(),
-        tokens.refresh_token,
-        tokens.expires_at,
-    ) {
-        return Err(RefreshError::NoSession);
+    let task_state = state.clone();
+    let task_id = id.clone();
+    let exchange = async move {
+        // Moved in here on purpose: the lock must outlive the caller.
+        let _guard = guard;
+        let tokens = oauth::refresh_grant(&task_state, &session.refresh_token).await?;
+        if !task_state.sessions.update_tokens(
+            &task_id,
+            tokens.access_token.clone(),
+            tokens.refresh_token,
+            tokens.expires_at,
+        ) {
+            return Err(RefreshError::NoSession);
+        }
+        Ok(tokens.access_token)
+    };
+    match tokio::spawn(exchange.in_current_span()).await {
+        Ok(result) => result,
+        // The task panicked or the runtime is stopping. Neither says the
+        // credential is dead, so do not report it as refused.
+        Err(e) => Err(RefreshError::Upstream(format!("refresh task failed: {e}"))),
     }
-    Ok(tokens.access_token)
 }

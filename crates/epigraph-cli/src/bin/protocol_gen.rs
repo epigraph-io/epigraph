@@ -5,8 +5,16 @@
 //! experimental protocol in markdown format.
 //!
 //! Usage: protocol_gen <hypothesis_id> [--output docs/protocols/YYYY-MM-DD-name.md]
+//!                      [--overwrite]
+//!
+//! The protocol is stored on the experiment, which everyone who reads the
+//! hypothesis reads. So the claims given to the model are the ones all of them
+//! may read (the audience rule of `ClaimRepository::grounded_neighborhood`),
+//! whatever this maintenance connection could read.
 
 use clap::Parser;
+use epigraph_cli::enrichment::llm_client::{create_llm_client, LlmProvider};
+use std::io::Write;
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -21,7 +29,17 @@ struct Args {
     /// Output file path for the protocol markdown
     #[arg(long, default_value = "docs/protocols/generated-protocol.md")]
     output: String,
+
+    /// Replace the experiment's stored protocol and the output file. Without
+    /// it the run is refused when either exists.
+    #[arg(long)]
+    overwrite: bool,
 }
+
+/// How many grounded neighbours are read, and how many of the current ones the
+/// prompt holds.
+const NEIGHBOR_LIMIT: i64 = 50;
+const PROMPT_NEIGHBORS: usize = 10;
 
 #[tokio::main]
 async fn main() {
@@ -49,52 +67,80 @@ async fn main() {
         .expect("maintenance viewer");
     let viewer = session.viewer();
 
-    if let Err(e) = run(args, maint.pool().clone(), viewer).await {
+    // The LLM comes from the shared `epigraph` provider auto-detect.
+    let result = match create_llm_client("epigraph") {
+        Ok(client) => run(&args, maint.pool(), viewer, client.as_ref()).await,
+        Err(e) => Err(e.to_string().into()),
+    };
+    if let Err(e) = result {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
 }
 
 async fn run(
-    args: Args,
-    pool: sqlx::PgPool,
+    args: &Args,
+    pool: &sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
+    client: &dyn LlmProvider,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Load hypothesis claim
-    let hypothesis: (String, serde_json::Value) =
-        sqlx::query_as("SELECT content, properties FROM claims WHERE id = $1")
-            .bind(args.hypothesis_id)
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| format!("Hypothesis {}: {e}", args.hypothesis_id))?;
+    let hypothesis: (String, serde_json::Value, Option<Uuid>, Option<String>) = sqlx::query_as(
+        "SELECT content, properties, \
+                CASE WHEN visibility = 'group' THEN owner_group_id END, embedding::text \
+           FROM claims WHERE id = $1",
+    )
+    .bind(args.hypothesis_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("Hypothesis {}: {e}", args.hypothesis_id))?;
 
-    let (statement, properties) = hypothesis;
+    // `audience`: the group a private hypothesis is private to, `None` for a
+    // public one.
+    let (statement, properties, audience, vector) = hypothesis;
     tracing::info!("Hypothesis: {statement}");
 
     // 2. Load experiments and methods with evidence scores
     let experiments =
-        epigraph_db::ExperimentRepository::get_for_hypothesis(&pool, args.hypothesis_id).await?;
+        epigraph_db::ExperimentRepository::get_for_hypothesis(pool, args.hypothesis_id).await?;
     tracing::info!("Found {} experiments", experiments.len());
+
+    // Before the model call: what this run would replace.
+    let output_path = std::path::Path::new(&args.output);
+    if !args.overwrite {
+        if let Some(exp) = experiments.first().filter(|e| e.protocol.is_some()) {
+            return Err(format!(
+                "experiment {} already has a protocol; pass --overwrite to replace it",
+                exp.id
+            )
+            .into());
+        }
+        if output_path.exists() {
+            return Err(format!(
+                "{} already exists; pass --overwrite to replace it, or another --output",
+                args.output
+            )
+            .into());
+        }
+    }
 
     let mut method_context = Vec::new();
     for exp in &experiments {
         if let Some(method_ids) = &exp.method_ids {
             for mid in method_ids {
-                if let Some(method) = epigraph_db::MethodRepository::get(&pool, *mid).await? {
-                    let evidence = epigraph_db::MethodRepository::get_evidence_strength(
-                        &pool, viewer, method.id,
+                if let Some(method) = epigraph_db::MethodRepository::get(pool, *mid).await? {
+                    let evidence = epigraph_db::MethodRepository::evidence_strength_for_audience(
+                        pool, viewer, method.id, audience,
                     )
-                    .await
-                    .ok();
-                    let score = evidence.map(|e| e.avg_belief).unwrap_or(0.0);
+                    .await?;
                     method_context.push(serde_json::json!({
                         "name": method.name,
                         "technique_type": method.technique_type,
                         "typical_conditions": method.typical_conditions,
                         "measures": method.measures,
                         "limitations": method.limitations,
-                        "evidence_score": score,
-                        "source_claim_count": method.source_claim_ids.len(),
+                        "evidence_score": evidence.avg_belief,
+                        "source_claim_count": evidence.claim_count,
                     }));
                 }
             }
@@ -107,25 +153,33 @@ async fn run(
         .and_then(|v| v.as_f64())
         .unwrap_or(0.3);
 
-    let neighbor_claims: Vec<(String, f64)> = sqlx::query_as(
-        r#"
-        SELECT c.content, c.truth_value
-        FROM claims c
-        JOIN edges e ON e.target_id = c.id AND e.target_type = 'claim'
-            AND e.source_type IN ('paper', 'evidence', 'analysis')
-        WHERE c.embedding IS NOT NULL
-          AND c.id != $1
-          AND c.truth_value IS NOT NULL
-          AND 1 - (c.embedding <=> (SELECT embedding FROM claims WHERE id = $1)) >= $2
-        ORDER BY 1 - (c.embedding <=> (SELECT embedding FROM claims WHERE id = $1)) DESC
-        LIMIT 20
-        "#,
-    )
-    .bind(args.hypothesis_id)
-    .bind(search_radius)
-    .fetch_all(&pool)
-    .await
-    .unwrap_or_default();
+    // A hypothesis without a vector has no neighbourhood.
+    let mut neighbor_claims: Vec<(String, f64)> = Vec::new();
+    if let Some(vector) = &vector {
+        let near = epigraph_db::ClaimRepository::grounded_neighborhood(
+            pool,
+            viewer,
+            vector,
+            args.hypothesis_id,
+            search_radius,
+            NEIGHBOR_LIMIT,
+            audience,
+        )
+        .await?;
+        let ids: Vec<Uuid> = near.iter().map(|n| n.id).collect();
+        // The scope is asked again: a claim may have become private since the
+        // read above.
+        neighbor_claims = sqlx::query_as(
+            "SELECT content, truth_value FROM claims \
+              WHERE id = ANY($1) AND is_current \
+                AND (visibility = 'public' OR owner_group_id = $2) \
+              ORDER BY array_position($1, id)",
+        )
+        .bind(&ids)
+        .bind(audience)
+        .fetch_all(pool)
+        .await?;
+    }
 
     tracing::info!(
         "Found {} neighbor claims (threshold={search_radius})",
@@ -176,16 +230,13 @@ IMPORTANT: Return ONLY the JSON object. No markdown wrapping, no explanation."##
         neighbors_json = serde_json::to_string_pretty(
             &neighbor_claims
                 .iter()
-                .take(10)
+                .take(PROMPT_NEIGHBORS)
                 .map(|(c, t)| serde_json::json!({"content": c, "truth_value": t}))
                 .collect::<Vec<_>>()
         )?,
     );
 
-    // 5. Call the LLM via the shared `epigraph` provider auto-detect.
-    use epigraph_cli::enrichment::llm_client::create_llm_client;
-
-    let client = create_llm_client("epigraph").map_err(|e| e.to_string())?;
+    // 5. Call the LLM
     tracing::info!(
         "Calling LLM ({}) for protocol generation...",
         client.model_name()
@@ -212,26 +263,49 @@ IMPORTANT: Return ONLY the JSON object. No markdown wrapping, no explanation."##
         })
         .unwrap_or_default();
 
-    // 7. Write output file
-    let output_path = std::path::Path::new(&args.output);
+    // 7. Store it on the most recent experiment and write the output file. The
+    // row commits last, so a refused write leaves no file and a failed file
+    // write leaves the row as it was.
+    let mut tx = pool.begin().await?;
+    if let Some(exp) = experiments.first() {
+        let stored = sqlx::query(
+            "UPDATE experiments SET protocol = $1 WHERE id = $2 AND ($3 OR protocol IS NULL)",
+        )
+        .bind(protocol_md)
+        .bind(exp.id)
+        .bind(args.overwrite)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("could not store the protocol on experiment {}: {e}", exp.id))?;
+        if stored.rows_affected() != 1 {
+            return Err(format!(
+                "experiment {} was deleted or given a protocol while this one was generated; \
+                 nothing was stored",
+                exp.id
+            )
+            .into());
+        }
+    }
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(output_path, protocol_md)?;
+    let mut options = std::fs::OpenOptions::new();
+    if args.overwrite {
+        options.write(true).create(true).truncate(true);
+    } else {
+        options.write(true).create_new(true);
+    }
+    let mut file = options
+        .open(output_path)
+        .map_err(|e| format!("could not write {}: {e}", args.output))?;
+    file.write_all(protocol_md.as_bytes())?;
+    tx.commit().await?;
     tracing::info!("Protocol written to {}", args.output);
-
-    // 8. Update most recent experiment's protocol column
     if let Some(exp) = experiments.first() {
-        sqlx::query("UPDATE experiments SET protocol = $1 WHERE id = $2")
-            .bind(protocol_md)
-            .bind(exp.id)
-            .execute(&pool)
-            .await
-            .ok();
         tracing::info!("Updated experiment {} protocol column", exp.id);
     }
 
-    // 9. Report summary
+    // 8. Report summary
     println!("Protocol generated: {}", args.output);
     println!("Methods used: {}", method_context.len());
     if !critical_gaps.is_empty() {
@@ -239,8 +313,285 @@ IMPORTANT: Return ONLY the JSON object. No markdown wrapping, no explanation."##
         for gap in &critical_gaps {
             println!("  - {gap}");
         }
-        println!("\nRun method-search to fill gaps before starting the experiment.");
+        println!("\nRun method_search for leads on them before starting the experiment.");
     }
 
     Ok(())
+}
+
+// The one canonical viewer fixture, declared at the crate root because a
+// `#[path]` inside an inline module resolves under a directory named after that
+// module, which does not exist.
+#[cfg(test)]
+#[path = "../../../epigraph-db/tests/viewer_fixture.rs"]
+mod viewer_fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::{run, Args};
+    use crate::viewer_fixture as fixture;
+    use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
+    use sqlx::PgPool;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    /// Answers every prompt with one protocol and keeps the prompts.
+    #[derive(Default)]
+    struct Recorder {
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl Recorder {
+        fn prompts(&self) -> Vec<String> {
+            self.prompts.lock().expect("prompts").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for Recorder {
+        fn name(&self) -> &str {
+            "recorder"
+        }
+        fn model_name(&self) -> &str {
+            "recorder"
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
+            self.prompts.lock().expect("prompts").push(prompt.into());
+            Ok(serde_json::json!({ "protocol_markdown": "# the generated protocol" }))
+        }
+    }
+
+    /// A path no other test writes.
+    fn output() -> PathBuf {
+        std::env::temp_dir().join(format!("protocol-gen-{}.md", Uuid::new_v4()))
+    }
+
+    async fn generate(
+        pool: &PgPool,
+        client: &Recorder,
+        hypothesis_id: Uuid,
+        output: &std::path::Path,
+        overwrite: bool,
+    ) -> Result<(), String> {
+        let (_scoped, viewer) = fixture::bypass(pool).await;
+        let args = Args {
+            hypothesis_id,
+            output: output.to_str().expect("utf-8").to_string(),
+            overwrite,
+        };
+        run(&args, pool, &viewer, client)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    const VECTOR_DIM: usize = 1536;
+
+    async fn embed(pool: &PgPool, claim: Uuid) {
+        let vector = format!("[{}]", vec!["0.1"; VECTOR_DIM].join(","));
+        fixture::set_claim_embedding(pool, claim, &vector).await;
+    }
+
+    /// Make `claim` a grounded neighbour of every embedded claim: the shared
+    /// vector and a public `asserts` edge from a paper, so that only the
+    /// claim's own scope can keep it out.
+    async fn ground(pool: &PgPool, claim: Uuid) {
+        embed(pool, claim).await;
+        let edge: Uuid = sqlx::query_scalar(
+            "WITH p AS (INSERT INTO papers (id, doi, title) \
+                        VALUES (gen_random_uuid(), '10.pg/' || gen_random_uuid()::text, 'pg') \
+                        RETURNING id) \
+             INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             SELECT p.id, 'paper', $1, 'claim', 'asserts' FROM p RETURNING id",
+        )
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("ground the neighbour");
+        sqlx::query(
+            "UPDATE edges SET visibility = 'public', \
+                    owner_group_id = '00000000-0000-0000-0000-000000000000' WHERE id = $1",
+        )
+        .bind(edge)
+        .execute(pool)
+        .await
+        .expect("force the grounding edge public");
+    }
+
+    async fn experiment(
+        pool: &PgPool,
+        hypothesis: Uuid,
+        agent: Uuid,
+        methods: &[Uuid],
+        protocol: Option<&str>,
+    ) -> Uuid {
+        epigraph_db::ExperimentRepository::create(
+            pool,
+            hypothesis,
+            agent,
+            Some(methods),
+            protocol,
+            None,
+        )
+        .await
+        .expect("seed experiment")
+    }
+
+    async fn stored(pool: &PgPool, experiment: Uuid) -> Option<String> {
+        epigraph_db::ExperimentRepository::get(pool, experiment)
+            .await
+            .expect("read the experiment")
+            .expect("the experiment exists")
+            .protocol
+    }
+
+    /// The prompt and the stored protocol are read by whoever reads the
+    /// hypothesis, so only claims all of them may read go in: public ones, and
+    /// for a hypothesis private to a group that group's own. A method
+    /// is scored on the same claims.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_prompt_holds_only_claims_the_hypothesis_readers_may_read(pool: PgPool) {
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-own").await;
+        let (other_agent, other) = fixture::seed_agent_with_group(&pool, "pg-other").await;
+        let public = fixture::seed_public_claim(&pool, agent, "neighbour: public").await;
+        let mine = fixture::seed_group_claim(&pool, agent, own, "neighbour: own group").await;
+        let theirs =
+            fixture::seed_group_claim(&pool, other_agent, other, "neighbour: other group").await;
+        for claim in [public, mine, theirs] {
+            ground(&pool, claim).await;
+        }
+        for (claim, truth) in [(public, 0.2), (mine, 0.4), (theirs, 0.9)] {
+            sqlx::query("UPDATE claims SET truth_value = $2, pignistic_prob = NULL WHERE id = $1")
+                .bind(claim)
+                .bind(truth)
+                .execute(&pool)
+                .await
+                .expect("set the truth value");
+        }
+        let method: Uuid = sqlx::query_scalar(
+            "INSERT INTO methods (name, canonical_name, technique_type, source_claim_ids) \
+             VALUES ('pg method', 'pg-method', 'synthesis', $1) RETURNING id",
+        )
+        .bind(vec![public, mine, theirs])
+        .fetch_one(&pool)
+        .await
+        .expect("seed method");
+
+        let open = fixture::seed_public_claim(&pool, agent, "hypothesis: public").await;
+        let closed = fixture::seed_group_claim(&pool, agent, own, "hypothesis: group").await;
+        for (hypothesis, own_group, score, sources) in
+            [(open, false, 0.2, 1), (closed, true, 0.3, 2)]
+        {
+            embed(&pool, hypothesis).await;
+            experiment(&pool, hypothesis, agent, &[method], None).await;
+            let client = Recorder::default();
+            let file = output();
+            generate(&pool, &client, hypothesis, &file, false)
+                .await
+                .expect("generate");
+            std::fs::remove_file(&file).expect("the protocol file was written");
+            let prompt = client.prompts().pop().expect("one prompt");
+            assert!(prompt.contains("neighbour: public"), "{prompt}");
+            assert_eq!(prompt.contains("neighbour: own group"), own_group);
+            assert!(!prompt.contains("neighbour: other group"), "{prompt}");
+            let read = |field: &str| -> f64 {
+                prompt
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix(&format!("\"{field}\": ")))
+                    .and_then(|v| v.trim_end_matches(',').parse().ok())
+                    .unwrap_or_else(|| panic!("no {field} in {prompt}"))
+            };
+            assert!((read("evidence_score") - score).abs() < 1e-9, "{prompt}");
+            assert_eq!(read("source_claim_count") as i64, sources, "{prompt}");
+        }
+    }
+
+    /// A stored protocol, or a file already at the output path, is replaced
+    /// only with `--overwrite`; without it the run stops before the model call.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_existing_protocol_is_kept_unless_overwrite_is_given(pool: PgPool) {
+        let (agent, _) = fixture::seed_agent_with_group(&pool, "pg-keep").await;
+        let hypothesis = fixture::seed_public_claim(&pool, agent, "hypothesis: written").await;
+        let run_id = experiment(&pool, hypothesis, agent, &[], Some("written by hand")).await;
+        let client = Recorder::default();
+
+        let file = output();
+        let refused = generate(&pool, &client, hypothesis, &file, false).await;
+        assert!(refused.is_err_and(|e| e.contains("--overwrite")));
+        assert_eq!(
+            stored(&pool, run_id).await.as_deref(),
+            Some("written by hand")
+        );
+        assert!(!file.exists(), "a refused run writes no file");
+
+        sqlx::query("UPDATE experiments SET protocol = NULL WHERE id = $1")
+            .bind(run_id)
+            .execute(&pool)
+            .await
+            .expect("clear the stored protocol");
+        std::fs::write(&file, "a file by hand").expect("write the file");
+        let refused = generate(&pool, &client, hypothesis, &file, false).await;
+        assert!(refused.is_err_and(|e| e.contains("--overwrite")));
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "a file by hand"
+        );
+        assert_eq!(stored(&pool, run_id).await, None);
+        assert!(client.prompts().is_empty(), "no model call was made");
+
+        generate(&pool, &client, hypothesis, &file, true)
+            .await
+            .expect("overwrite");
+        assert_eq!(
+            stored(&pool, run_id).await.as_deref(),
+            Some("# the generated protocol")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "# the generated protocol"
+        );
+        std::fs::remove_file(&file).expect("clean up");
+    }
+
+    /// A refused protocol write is the run's failure, and no file claims
+    /// otherwise.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_refused_protocol_write_fails_the_run(pool: PgPool) {
+        let (agent, _) = fixture::seed_agent_with_group(&pool, "pg-refused").await;
+        let hypothesis = fixture::seed_public_claim(&pool, agent, "hypothesis: refused").await;
+        experiment(&pool, hypothesis, agent, &[], None).await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION zz_refuse() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'protocol refused'; END $$; \
+             CREATE TRIGGER zz_refuse BEFORE UPDATE ON experiments \
+             FOR EACH ROW EXECUTE FUNCTION zz_refuse()",
+        )
+        .execute(&pool)
+        .await
+        .expect("install the refusing trigger");
+        let file = output();
+        let refused = generate(&pool, &Recorder::default(), hypothesis, &file, false).await;
+        assert!(refused.is_err_and(|e| e.contains("protocol refused")));
+        assert!(!file.exists(), "no file is left behind");
+    }
+
+    /// A failed neighbourhood read is the run's failure, not "no neighbours".
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_neighbourhood_read_fails_the_run(pool: PgPool) {
+        let (agent, _) = fixture::seed_agent_with_group(&pool, "pg-read").await;
+        let hypothesis = fixture::seed_public_claim(&pool, agent, "hypothesis: unread").await;
+        embed(&pool, hypothesis).await;
+        sqlx::query("ALTER TABLE edges RENAME TO edges_gone")
+            .execute(&pool)
+            .await
+            .expect("make the read fail");
+        let client = Recorder::default();
+        let file = output();
+        let failed = generate(&pool, &client, hypothesis, &file, false).await;
+        assert!(failed.is_err_and(|e| e.contains("edges")));
+        assert!(client.prompts().is_empty(), "no model call was made");
+    }
 }

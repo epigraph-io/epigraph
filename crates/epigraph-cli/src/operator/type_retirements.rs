@@ -1000,6 +1000,19 @@ pub struct ReverseReport {
     pub unconfirmed: u64,
 }
 
+impl ReverseReport {
+    /// 3 when a recorded row was kept, else 0. A batch the manifest does not
+    /// confirm is reported but does not count: most were rolled back.
+    #[must_use]
+    pub fn exit_code(&self) -> i32 {
+        if self.kept > 0 {
+            3
+        } else {
+            0
+        }
+    }
+}
+
 /// Clear what one applied run wrote. Dry run unless `apply`.
 ///
 /// # Errors

@@ -1817,7 +1817,6 @@ dependencies = [
  "tracing-subscriber",
  "tracing-test",
  "uuid",
- "wiremock",
  "zeroize",
 ]
 
@@ -1867,6 +1866,7 @@ dependencies = [
  "epigraph-crypto",
  "epigraph-db",
  "epigraph-ds",
+ "epigraph-embeddings",
  "epigraph-engine",
  "epigraph-ingest",
  "epigraph-ingest-executor",

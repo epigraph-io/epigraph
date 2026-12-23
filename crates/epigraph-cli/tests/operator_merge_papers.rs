@@ -523,6 +523,25 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
     assert_eq!(edges_naming(&pool, fx.duplicate).await, 0);
     assert_eq!(key_of(&pool, fx.duplicate).await, retired);
 
+    // The edge the merge closed got another window since: the reversal would
+    // re-point it but leave the window, so it says so and exits 3.
+    for (shift, code) in [("1 hour", 3), ("-1 hour", 0)] {
+        sqlx::query("UPDATE edges SET valid_to = valid_to + $2::text::interval WHERE id = $1")
+            .bind(fx.ingested)
+            .bind(shift)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = run_with(&["reverse-merge-papers", "--manifest", p(&manifest)], &dsn);
+        assert_eq!(r.code, code, "{shift}: {}", r.show());
+        assert_eq!(
+            r.stdout.contains("1 with a window changed since"),
+            code == 3,
+            "{shift}: {}",
+            r.show()
+        );
+    }
+
     let rev = run_with(
         &[
             "reverse-merge-papers",
@@ -572,7 +591,7 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
         ],
         &dsn,
     );
-    assert_eq!(rev2.code, 0, "{}", rev2.show());
+    assert_eq!(rev2.code, 3, "{}", rev2.show());
     assert!(rev2.stdout.contains("0 re-pointed back"), "{}", rev2.show());
     assert!(rev2.stdout.contains("not restored"), "{}", rev2.show());
     assert_eq!(events(&pool, "paper.merge_reverse").await, 1);
@@ -639,6 +658,80 @@ async fn a_pair_that_is_not_one_document_in_one_scope_is_refused(pool: PgPool) {
     }
     assert_eq!(events(&pool, "paper.merge").await, 0);
     drop_login(&pool, &login).await;
+}
+
+/// Another paper's row was merged INTO the duplicate (`paper_merges`, a
+/// publicize or share). Reverting that merge re-points its edges only while
+/// they still name the duplicate, so folding the duplicate into the canonical
+/// row would strand it: while such a merge is in force the pair is refused,
+/// naming the merge, with nothing written. Once it is reverted the same merge
+/// applies.
+///
+/// Verified to fail without the refusal: the dry run lists none and the apply
+/// merges the pair.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_duplicate_that_received_an_unreverted_merge_is_refused(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "merge-earlier").await;
+    let earlier = paper(&pool, "urn:epigraph:paper-merged:earlier", "group", group).await;
+    let merge: Uuid = sqlx::query_scalar(
+        "INSERT INTO paper_merges (act, merged_paper_id, merged_into, old_doi, retired_doi, \
+                                   from_group_id, to_group_id, principal_id, reason, \
+                                   moved_edges, closed_edges, records_copied, disagreements, \
+                                   correction_audit_id) \
+         VALUES ('publicize', $1, $2, $3, 'urn:epigraph:paper-merged:earlier', $4, NULL, $5, \
+                 'an earlier merge', '[]', '[]', '{}', '{}', gen_random_uuid()) RETURNING id",
+    )
+    .bind(earlier)
+    .bind(fx.duplicate)
+    .bind(DUPLICATE_KEY)
+    .bind(group)
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("a merge into the duplicate");
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (dup, canon) = (fx.duplicate.to_string(), fx.canonical.to_string());
+    let before = edges_naming(&pool, fx.duplicate).await;
+    let pair = ["merge-papers", "--duplicate", &dup, "--canonical", &canon];
+
+    let dry = run_with(&pair, &dsn);
+    assert!(
+        dry.stdout.contains("REFUSED: ") && dry.stdout.contains(&merge.to_string()),
+        "the dry run names the merge; {}",
+        dry.show()
+    );
+    let manifest = scratch("earlier.jsonl");
+    let count = before.to_string();
+    let apply: Vec<&str> = pair
+        .iter()
+        .copied()
+        .chain([
+            "--apply",
+            "--confirm-count",
+            &count,
+            "--reason",
+            "one document",
+            "--manifest-out",
+            p(&manifest),
+        ])
+        .collect();
+    let refused = run_with(&apply, &dsn);
+    assert_ne!(refused.code, 0, "{}", refused.show());
+    assert_eq!(key_of(&pool, fx.duplicate).await, DUPLICATE_KEY);
+    assert_eq!(edges_naming(&pool, fx.duplicate).await, before);
+    assert_eq!(events(&pool, "paper.merge").await, 0);
+
+    // The control: the same pair, once that merge is no longer in force.
+    sqlx::query("UPDATE paper_merges SET reverted_at = now() WHERE id = $1")
+        .bind(merge)
+        .execute(&pool)
+        .await
+        .expect("the earlier merge is reverted");
+    let applied = run_with(&apply, &dsn);
+    drop_login(&pool, &role).await;
+    assert_eq!(applied.code, 0, "{}", applied.show());
+    assert_eq!(edges_naming(&pool, fx.duplicate).await, 0);
 }
 
 /// `(marked_at, audit_id)` of `paper`'s unresolved-key mark, if any.

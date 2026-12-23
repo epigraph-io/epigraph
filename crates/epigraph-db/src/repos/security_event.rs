@@ -413,6 +413,29 @@ impl SecurityEventRepository {
             .collect())
     }
 
+    /// Whether the session on `executor` reads EVERY principal's security
+    /// events: the administrator arm of the `security_events_read` policy
+    /// (migration 169), a platform custodian, or, with the admin scopes armed,
+    /// an elevated session. A route that pairs those events with a table that
+    /// has no row security asks it, so both halves admit the same callers.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the SELECT fails.
+    #[instrument(skip(executor))]
+    pub async fn session_reads_every_principal<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+    ) -> Result<bool, DbError> {
+        let admin: Option<bool> = sqlx::query_scalar(
+            "SELECT CASE WHEN public.epigraph_admin_scopes_armed() \
+                         THEN public.epigraph_is_elevated() \
+                         ELSE public.epigraph_is_instance_admin(public.epigraph_principal_id()) \
+                    END",
+        )
+        .fetch_one(executor)
+        .await?;
+        Ok(admin.unwrap_or(false))
+    }
+
     /// Count failure events for a specific agent since a given timestamp.
     ///
     /// A row is counted as a failure when `success = false`.

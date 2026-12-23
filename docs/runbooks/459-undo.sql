@@ -7,6 +7,8 @@
 --      refuses it 22023, so its registrations would fail);
 --   2. every kernel binary built after 459 (it reads `context_key`, `parts`).
 -- A host and an API built before 459 work on both sides of this file.
+-- If 468 is applied, run `468-undo.sql` first: its group role roster reads
+-- `context_key`, and fails 42703 once this file renames it back.
 --
 -- WHAT IT REFUSES (55000, nothing changed): a snapshot the old shape cannot
 -- hold, i.e. a part or a refused name other than the four files, or host

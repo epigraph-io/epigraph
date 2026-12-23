@@ -1624,24 +1624,18 @@ pub async fn assign_unthemed(
 // THEME MAINTENANCE: RECOMPUTE CENTROIDS
 // =============================================================================
 
-/// Request for centroid recomputation.
-#[derive(Deserialize)]
-pub struct RecomputeCentroidsRequest {
-    /// If provided, only recompute these themes. If omitted, recompute all.
-    pub theme_ids: Option<Vec<Uuid>>,
-}
+/// The operator CLI that recomputes theme centroids on the maintenance DSN.
+const THEME_CENTROIDS_CLI: &str = "recompute_theme_centroids";
 
-/// Recompute theme centroids as avg(member embeddings).
+/// POST /api/v1/themes/recompute-centroids: not served here, 501 MOVED naming
+/// `recompute_theme_centroids` (operator decision D9), with nothing written.
 ///
-/// POST /api/v1/themes/recompute-centroids
-///
-/// If theme_ids provided, only recompute those. Otherwise recompute all.
-#[cfg(feature = "db")]
+/// A theme's centroid and count cover every member claim, and a
+/// request-serving process holds no connection that sees every member
+/// (backlog ea506ff9). The scope gate stays first, so a caller without
+/// `claims:admin` still gets its 403.
 pub async fn recompute_centroids(
-    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
-    State(state): State<AppState>,
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
-    Json(request): Json<RecomputeCentroidsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = auth_ctx
         .ok_or(ApiError::Unauthorized {
@@ -1649,56 +1643,10 @@ pub async fn recompute_centroids(
         })?
         .0;
     crate::middleware::scopes::check_scopes(&auth, &["claims:admin"])?;
-
-    use epigraph_db::ClaimThemeRepository;
-
-    let themes = match request.theme_ids {
-        Some(ids) => {
-            let mut results = Vec::new();
-            for id in &ids {
-                if let Some((label, count)) =
-                    ClaimThemeRepository::recompute_centroid_for_theme(&state.db_pool, &viewer, *id)
-                        .await?
-                {
-                    results.push(serde_json::json!({
-                        "id": id,
-                        "label": label,
-                        "claim_count": count,
-                    }));
-                }
-            }
-            results
-        }
-        None => {
-            let rows =
-                ClaimThemeRepository::recompute_all_centroids(&state.db_pool, &viewer).await?;
-            rows.iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "id": r.id,
-                        "label": r.label,
-                        "claim_count": r.claim_count,
-                    })
-                })
-                .collect()
-        }
-    };
-
-    Ok(Json(serde_json::json!({
-        "updated": themes.len(),
-        "themes": themes,
-    })))
-}
-
-#[cfg(not(feature = "db"))]
-pub async fn recompute_centroids(
-    State(_state): State<AppState>,
-    _auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
-    Json(_request): Json<RecomputeCentroidsRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    Err(ApiError::ServiceUnavailable {
-        service: "Recompute centroids requires database".to_string(),
-    })
+    Err(ApiError::moved_to_cli(
+        "recompute_centroids",
+        THEME_CENTROIDS_CLI,
+    ))
 }
 
 // =============================================================================

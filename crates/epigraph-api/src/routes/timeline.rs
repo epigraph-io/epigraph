@@ -42,8 +42,21 @@ pub struct TimelineEntry {
 ///
 /// Returns up to 100 timeline entries (security events + activities) for the
 /// given agent, merged and ordered by timestamp descending.
+///
+/// For the agent itself and for an administrator
+/// (`SecurityEventRepository::session_reads_every_principal`), with the
+/// `audit:read` scope `GET /api/v1/audit/security` asks for the same events.
+/// `activities` has no row security, so this check is what limits that half;
+/// the security events are also filtered by their own policy on the caller's
+/// stamped connection.
+///
+/// # Errors
+/// 401 without a principal; 403 without `audit:read`, and for any other
+/// caller, whether or not the agent exists.
 #[cfg(feature = "db")]
 pub async fn get_agent_timeline(
+    _scope: crate::middleware::bearer::RequireScopeAuditRead,
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<TimelineEntry>>, ApiError> {
@@ -51,9 +64,19 @@ pub async fn get_agent_timeline(
     use epigraph_db::repos::security_event::{SecurityEventFilter, SecurityEventRepository};
     use epigraph_db::ActivityRepository;
 
+    let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_agent_timeline").await?;
+    if viewer.principal() != Some(id)
+        && !SecurityEventRepository::session_reads_every_principal(&mut *read).await?
+    {
+        return Err(ApiError::Forbidden {
+            reason: "an agent's timeline is readable by the agent itself and by an administrator"
+                .to_string(),
+        });
+    }
+
     // --- 1. Fetch security events for this agent (newest 50) ----------------
     let sec_events = SecurityEventRepository::query(
-        &state.db_pool,
+        &mut *read,
         SecurityEventFilter {
             agent_id: Some(id),
             limit: Some(50),
@@ -63,12 +86,9 @@ pub async fn get_agent_timeline(
     .await?;
 
     // --- 2. Fetch activities for this agent (newest 50) ---------------------
-    // `list_by_agent` is already ordered by started_at DESC; we take the first 50.
-    let activities: Vec<ActivityRow> = ActivityRepository::list_by_agent(&state.db_pool, id)
-        .await?
-        .into_iter()
-        .take(50)
-        .collect();
+    let activities: Vec<ActivityRow> =
+        ActivityRepository::list_by_agent(&mut *read, id, 50).await?;
+    crate::routes::finish_scoped_read(read, "get_agent_timeline").await?;
 
     // --- 3. Convert security events to TimelineEntry ------------------------
     let mut entries: Vec<TimelineEntry> = sec_events

@@ -463,6 +463,14 @@ pub struct RecallResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contesting_claim_ids: Vec<uuid::Uuid>,
 
+    /// Open challenges (`pending`, `under_review`) on this claim that the
+    /// caller can read; `list_challenges` returns them (backlog 9bc507f2).
+    /// Apart from `dispute_count` on purpose: an open challenge is an
+    /// unapproved objection, so it does not set `is_contested`, and no filter,
+    /// rank or partition reads it. Omitted when `0` and on workflow hits.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub open_challenge_count: u32,
+
     /// `true` when `recall` moved this hit below a candidate for the same page
     /// that replaced its value: it is the source of an in-force `shifted_to`
     /// edge to that current claim (backlog 3e52ecff). The move runs before
@@ -1066,6 +1074,12 @@ pub async fn recall_post_embed(
     // page is served and `route_used` says `similarity`, the way the engine's
     // routed recall falls back.
     let mut theme_leg: Option<ThemeLeg> = None;
+    // The optional reads of this page that failed, named for the caller
+    // (backlog d6d73a05): `RecallEnvelope::degraded`. Every optional read runs
+    // under its own savepoint, so its failure cannot abort the transaction the
+    // rest of the page reads in (`SessionGucMode::Transaction`); a read the
+    // page cannot be served without fails the call.
+    let mut degraded: Vec<&'static str> = Vec::new();
     if route == RecallRoute::Hierarchical {
         if let Some(pgvec) = pgvec_opt.as_deref() {
             match theme_leg_on(
@@ -1079,10 +1093,13 @@ pub async fn recall_post_embed(
             .await
             {
                 Ok(leg) => theme_leg = Some(leg),
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "recall: hierarchical theme leg failed; serving the similarity page"
-                ),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "recall: hierarchical theme leg failed; serving the similarity page"
+                    );
+                    degraded.push("theme_leg");
+                }
             }
         }
     }
@@ -1150,10 +1167,13 @@ pub async fn recall_post_embed(
                 .await
                 {
                     Ok(leg) => theme_leg = Some(leg),
-                    Err(e) => tracing::warn!(
-                        error = %e,
-                        "recall: auto theme leg failed; serving the hybrid page alone"
-                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "recall: auto theme leg failed; serving the hybrid page alone"
+                        );
+                        degraded.push("theme_leg");
+                    }
                 }
             }
         }
@@ -1346,6 +1366,7 @@ pub async fn recall_post_embed(
                     error = %e,
                     "temporal succession read failed; serving the page in RRF order"
                 );
+                degraded.push("succession");
                 std::collections::HashSet::new()
             }
         }
@@ -1358,8 +1379,9 @@ pub async fn recall_post_embed(
     // authored value. Resolved in ONE round-trip for the page, BEFORE the loop;
     // a per-hit read would add an N+1 on top of the `get_by_id` below. Only
     // claim hits are looked up: workflows are a different id-space with no DS
-    // cache. Degrade-not-fail — a failed lookup yields an empty map, and every
-    // hit then falls back to the `truth_value` already in hand.
+    // cache. Degrade-not-fail — a failed lookup yields an empty map, every
+    // hit then falls back to the `truth_value` already in hand, and the
+    // response names `belief` in `degraded`.
     let belief_by_claim = {
         let ids: Vec<uuid::Uuid> = merged
             .iter()
@@ -1368,13 +1390,17 @@ pub async fn recall_post_embed(
                 MergedHit::Workflow(_) => None,
             })
             .collect();
-        match ClaimRepository::effective_belief_batch(&mut *read, viewer, &ids).await {
+        let mut sp = optional_read(&mut read).await?;
+        let got = ClaimRepository::effective_belief_batch(&mut *sp, viewer, &ids).await;
+        sp.rollback().await.map_err(internal_error)?;
+        match got {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!(
                     error = %e,
                     "DS belief batch failed; min_truth falls back to claims.truth_value for this page"
                 );
+                degraded.push("belief");
                 std::collections::HashMap::new()
             }
         }
@@ -1384,9 +1410,12 @@ pub async fn recall_post_embed(
     for (merged_rrf_score, merged_hit) in merged {
         match merged_hit {
             MergedHit::Claim(hit) => {
-                if let Ok(Some(claim)) =
+                // `None` is a claim retired or hidden since the page was read;
+                // a failed read is an error, never a missing hit.
+                if let Some(claim) =
                     ClaimRepository::get_by_id(&mut *read, viewer, ClaimId::from_uuid(hit.claim_id))
                         .await
+                        .map_err(internal_error)?
                 {
                     let tv = claim.truth_value.value();
                     // Absent key == invisible to this viewer / deleted between
@@ -1436,6 +1465,7 @@ pub async fn recall_post_embed(
                             dispute_count: 0,
                             is_contested: false,
                             contesting_claim_ids: Vec::new(),
+                            open_challenge_count: 0,
                             deranked_by_shift: deranked_by_shift.contains(&hit.claim_id),
                             // The claim's real creation instant, straight off
                             // the row `get_by_id` already fetched — no extra
@@ -1479,6 +1509,7 @@ pub async fn recall_post_embed(
                         dispute_count: 0,
                         is_contested: false,
                         contesting_claim_ids: Vec::new(),
+                        open_challenge_count: 0,
                         // Succession is a claim relation; a workflow hit is
                         // never moved by it.
                         deranked_by_shift: false,
@@ -1509,15 +1540,20 @@ pub async fn recall_post_embed(
             .iter()
             .filter_map(|r| uuid::Uuid::parse_str(&r.claim_id).ok())
             .collect();
-        match epigraph_engine::belief_query::get_perspective_belief_batch_conn(
-            &mut read,
+        // Rolled back whether or not it failed: a per-claim `Err` inside an `Ok`
+        // batch can also have aborted the savepoint, and there is no write.
+        let mut sp = optional_read(&mut read).await?;
+        let got = epigraph_engine::belief_query::get_perspective_belief_batch_conn(
+            &mut sp,
             viewer,
             &claim_ids,
             frame_id,
             perspective_id,
         )
-        .await
-        {
+        .await;
+        sp.rollback().await.map_err(internal_error)?;
+        let mut lens_failed = false;
+        match got {
             Ok(intervals) => {
                 let mut by_claim: std::collections::HashMap<uuid::Uuid, _> =
                     intervals.into_iter().collect();
@@ -1539,6 +1575,7 @@ pub async fn recall_post_embed(
                                 error = %e,
                                 "lensed belief compute failed; serving null lens for this claim"
                             );
+                            lens_failed = true;
                         }
                         None => {}
                     }
@@ -1549,7 +1586,11 @@ pub async fn recall_post_embed(
                     error = %e,
                     "lensed belief batch failed; serving null lens for this page"
                 );
+                lens_failed = true;
             }
+        }
+        if lens_failed {
+            degraded.push("lens");
         }
     }
 
@@ -1569,7 +1610,10 @@ pub async fn recall_post_embed(
             .filter(|r| r.result_type.is_none()) // workflows aren't claims
             .filter_map(|r| uuid::Uuid::parse_str(&r.claim_id).ok())
             .collect();
-        match ClaimRepository::dispute_batch(&mut *read, viewer, &claim_ids).await {
+        let mut sp = optional_read(&mut read).await?;
+        let got = ClaimRepository::dispute_batch(&mut *sp, viewer, &claim_ids).await;
+        sp.rollback().await.map_err(internal_error)?;
+        match got {
             Ok(mut by_claim) => {
                 for r in &mut results {
                     let Ok(cid) = uuid::Uuid::parse_str(&r.claim_id) else {
@@ -1589,6 +1633,7 @@ pub async fn recall_post_embed(
                     error = %e,
                     "dispute batch failed; serving page without dispute annotations"
                 );
+                degraded.push("dispute");
             }
         }
 
@@ -1624,20 +1669,22 @@ pub async fn recall_post_embed(
             .collect();
         // Measured in the space the dense leg searched: `claims.embedding`,
         // the 1536d column, unless the caller named another.
+        let mut sp = optional_read(&mut read).await?;
         let pairs = match space {
             None => {
                 ClaimRepository::pairwise_cosine_distance_at_dim(
-                    &mut *read, viewer, &claim_ids, radius, 1536,
+                    &mut *sp, viewer, &claim_ids, radius, 1536,
                 )
                 .await
             }
             Some(space) => {
                 ClaimRepository::pairwise_cosine_distance_in_space(
-                    &mut *read, viewer, &claim_ids, radius, space,
+                    &mut *sp, viewer, &claim_ids, radius, space,
                 )
                 .await
             }
         };
+        sp.rollback().await.map_err(internal_error)?;
         match pairs {
             Ok(pairs) => {
                 // The repo already applied the `< radius` cut in SQL, so every
@@ -1672,6 +1719,42 @@ pub async fn recall_post_embed(
                     error = %e,
                     "diversity filter failed; serving the page without it"
                 );
+                degraded.push("diversity");
+            }
+        }
+    }
+
+    // Open challenges (backlog 9bc507f2), once per page, after every filter so
+    // the count cannot change which hits are served. Degrade-not-fail, like the
+    // dispute post-pass: a page whose count could not be read says so.
+    {
+        let claim_ids: Vec<uuid::Uuid> = results
+            .iter()
+            .filter(|r| r.result_type.is_none()) // workflows aren't claims
+            .filter_map(|r| uuid::Uuid::parse_str(&r.claim_id).ok())
+            .collect();
+        let mut sp = optional_read(&mut read).await?;
+        let got = epigraph_db::ChallengeRepository::open_counts_by_claim_ids(
+            &mut *sp, viewer, &claim_ids,
+        )
+        .await;
+        sp.rollback().await.map_err(internal_error)?;
+        match got {
+            Ok(counts) => {
+                for r in results.iter_mut().filter(|r| r.result_type.is_none()) {
+                    let open = uuid::Uuid::parse_str(&r.claim_id)
+                        .ok()
+                        .and_then(|id| counts.get(&id).copied())
+                        .unwrap_or(0);
+                    r.open_challenge_count = u32::try_from(open).unwrap_or(u32::MAX);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "open-challenge count failed; serving page without it"
+                );
+                degraded.push("open_challenges");
             }
         }
     }
@@ -1964,6 +2047,7 @@ pub async fn recall_post_embed(
         // Echoed when either parameter was passed, so a recall without them
         // is byte-identical to before they existed.
         retention_diagnostics: retention,
+        degraded,
         space: space.map(|s| s.name().to_string()),
         recency: (params.recency_weight.is_some() || params.half_life_days.is_some()).then_some(
             RecencyOut {
@@ -1978,6 +2062,17 @@ pub async fn recall_post_embed(
 /// `claims.embedding`, the 1536-d column, so the theme leg reads the 1536-d
 /// centroids and member vectors to rank on the same geometry.
 const RECALL_QUERY_DIM: usize = 1536;
+
+/// Open the savepoint one optional read of the page runs in: `conn` is the
+/// page's one stamped read, a transaction in `SessionGucMode::Transaction`,
+/// which a failed statement would otherwise abort for every later read. The
+/// caller rolls it back whatever the read answered (it wrote nothing), and a
+/// savepoint that cannot be opened or rolled back fails the call.
+async fn optional_read(
+    conn: &mut sqlx::PgConnection,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, ServiceError> {
+    sqlx::Connection::begin(conn).await.map_err(internal_error)
+}
 
 /// [`ClaimRepository::shifted_pairs_among`] under its own savepoint, for the
 /// recall re-rank's degrade-not-fail read. `conn` is the page's one stamped
@@ -2302,6 +2397,17 @@ pub struct RecallEnvelope {
     /// (backlog bd1ab376); see [`RetentionDiagnostics`].
     #[serde(skip_serializing_if = "Option::is_none")]
     retention_diagnostics: Option<RetentionDiagnostics>,
+    /// The optional reads that failed, so this page is partial (backlog
+    /// d6d73a05): `theme_leg` (the page is the similarity page), `succession`
+    /// (not re-ranked below successors), `belief` (`belief_score` and the
+    /// `min_truth` gate used `truth_value`), `lens` (a null `lensed_belief`),
+    /// `dispute` (no dispute annotation, so `exclude_contested` dropped
+    /// nothing), `diversity` (not filtered), `open_challenges` (no hit carries
+    /// `open_challenge_count`, whatever is open on it). Absent when every read
+    /// succeeded, so such a recall is byte-identical to before the field
+    /// existed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    degraded: Vec<&'static str>,
     /// The embedding space the dense leg searched. Present exactly when it is
     /// not the default, so a recall in the default space is byte-identical to
     /// before the parameter existed.

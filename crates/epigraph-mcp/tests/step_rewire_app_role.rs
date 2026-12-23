@@ -719,3 +719,86 @@ async fn two_callers_chain_edges_are_owned_by_whichever_caller_wrote_them(pool: 
     );
     assert_eq!(successors(&pool, mid).await, vec![b]);
 }
+
+/// Two deletes of ADJACENT steps at once leave one chain (backlog 6da423e7).
+/// The first has retired `s1` and not committed when the tool call that
+/// deletes `s2` arrives: that call waits for it, so it reads the chain without
+/// `s1` and links `s0` to the appended step. Without the lock it read `s1` as
+/// `s2`'s neighbour, wrote `s1 -> s3`, and nothing linked `s0` to `s3`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_concurrent_deletes_of_adjacent_steps_leave_one_chain(pool: PgPool) {
+    let wf = legacy_workflow(&pool).await;
+    let server = app_role_server(&pool).await;
+    submitted_by(&pool, &wf, &server).await;
+    let viewer = stdio_viewer(&server).await;
+    let added = first_text(
+        &epigraph_mcp::tools::step_ops::add_step(
+            &server,
+            &viewer,
+            AddStepParams {
+                canonical_name: wf.name.clone(),
+                step_text: "the fourth step".to_string(),
+                position: None,
+            },
+            None,
+        )
+        .await
+        .expect("add_step"),
+    );
+    let s3 = parse_uuid_field(&added, "step_claim_id");
+    let s0 = wf.steps[0].0;
+
+    let mut first = pool.begin().await.expect("first transaction");
+    epigraph_ingest_executor::delete_step(&mut first, None, &wf.name, wf.steps[1].1)
+        .await
+        .expect("delete s1");
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let second = async {
+        let r = epigraph_mcp::tools::step_ops::delete_step(
+            &server,
+            &viewer,
+            DeleteStepParams {
+                canonical_name: wf.name.clone(),
+                step_lineage_id: wf.steps[2].1.to_string(),
+            },
+            None,
+        )
+        .await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    // Commits the first once the second waits on a lock, or has finished.
+    let commit = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut waited = false;
+        while !waited
+            && !done.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            waited = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("pg_stat_activity");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        first.commit().await.expect("commit the first delete");
+        waited
+    };
+    let (r, waited) = tokio::join!(second, commit);
+    r.expect("delete s2");
+
+    let mut conn = pool.acquire().await.expect("conn");
+    let order = epigraph_ingest_executor::workflow_steps::ordered_steps(&mut conn, wf.id)
+        .await
+        .expect("order");
+    assert_eq!(order, vec![s0, s3], "both steps left the plan");
+    assert!(
+        successors(&pool, s0).await.contains(&s3),
+        "the chain split: nothing links the first remaining step to the last"
+    );
+    assert!(waited, "the second delete did not wait for the first");
+}

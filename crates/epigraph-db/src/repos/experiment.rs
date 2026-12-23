@@ -153,6 +153,27 @@ impl ExperimentRepository {
         Ok(q.fetch_optional(executor).await?)
     }
 
+    /// Move a designed experiment to `running` and record when. A running one
+    /// keeps its first start time. `false` when no row was written: there is no
+    /// such experiment, it is past `running`, or this session may not write it.
+    #[instrument(skip(executor))]
+    pub async fn start<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        let written = sqlx::query(
+            r#"
+            UPDATE experiments
+            SET status = 'running', started_at = COALESCE(started_at, now())
+            WHERE id = $1 AND status IN ('designed', 'running')
+            "#,
+        )
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(written.rows_affected() == 1)
+    }
+
     /// Generic over the executor so the `experiment analyze` CLI can mark the
     /// experiment complete on the transaction that files the analysis
     /// (backlog 2e64b8a2). Callers passing `&PgPool` are unchanged.

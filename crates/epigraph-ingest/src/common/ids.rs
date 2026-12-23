@@ -3,8 +3,9 @@
 //! Atoms (level 3) use a global namespace so that identical text across
 //! different documents AND different workflows converges on the same claim
 //! node. Compound nodes (thesis, section/phase, paragraph/step) are scoped by
-//! a per-artifact seed (the document title, or the workflow's canonical_name)
-//! so they do NOT converge across artifacts even when their text matches.
+//! a per-artifact seed (the document's key and title, or the workflow's
+//! canonical_name) so they do NOT converge across artifacts even when their
+//! text matches.
 //!
 //! # Scope-derived ids (non-public document ingest)
 //!
@@ -21,10 +22,22 @@
 //!
 //! `g.as_bytes()` is the group id's 16 raw bytes; `":" + g` is its lowercase
 //! hyphenated text form. `seed` is the per-node seed the builder already uses
-//! (`"{title}\u{1f}{path}"` for a document). Use [`scoped_atom_id`],
+//! (for a document `"{document_key}\u{1f}{title}\u{1f}{path}"`, see
+//! [`document_seed_base`]). Use [`scoped_atom_id`],
 //! [`scoped_atom_content_hash`] and [`scoped_seed`] rather than re-spelling
 //! these; with `scope = None` each returns exactly the public value, byte for
 //! byte, so a public ingest's ids are unchanged.
+//!
+//! # The document key in a compound seed
+//!
+//! A document seed was `"{title}\u{1f}{path}"` until backlog 216db143, so two
+//! documents with one title shared their thesis, section and paragraph ids. A
+//! document ingested then keeps the ids its `papers` row records, claim by
+//! claim, when it is ingested again; a claim it did not record gets the keyed
+//! id. So a client cannot recompute a compound id from the text and the
+//! document alone: read it from the paper's claims.
+//!
+//! # Scope-derived ids, continued
 //!
 //! What follows from it, for a client that recomputes ids locally and for the
 //! cross-source matcher:
@@ -114,8 +127,8 @@ pub const ATOM_NAMESPACE: Uuid = Uuid::from_bytes([
 ]);
 
 /// Namespace for compound claims (thesis, section/phase, paragraph/step).
-/// Compound claims are scoped by their host artifact (document title or
-/// workflow canonical_name) so the same summary text in two different
+/// Compound claims are scoped by their host artifact (document key and title,
+/// or workflow canonical_name) so the same summary text in two different
 /// papers gets two different UUIDs.
 pub const COMPOUND_NAMESPACE: Uuid = Uuid::from_bytes([
     0xc0, 0x4d, 0x90, 0xd1, 0xe2, 0xf3, 0x44, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0xa5,
@@ -236,7 +249,7 @@ pub fn scoped_atom_content_hash(content_hash: &[u8; 32], scope: Option<Uuid>) ->
 /// group id's lowercase hyphenated text. Feed the result to
 /// [`compound_claim_id`] and [`compound_content_hash`].
 ///
-/// A document seed is `"{title}\u{1f}{path}"` and its `path` is
+/// A document seed ends in `"\u{1f}{path}"` and its `path` is
 /// builder-made (`thesis`, `sections[i]`, `sections[i].paragraphs[j]`), so it
 /// never ends in `":" + uuid`: no scoped seed equals any public seed.
 #[must_use]
@@ -245,4 +258,13 @@ pub fn scoped_seed(seed: &str, scope: Option<Uuid>) -> String {
         None => seed.to_string(),
         Some(group) => format!("{seed}:{group}"),
     }
+}
+
+/// The part of a document's compound seed before `"\u{1f}" + path`:
+/// `"{document_key}\u{1f}{title}"`. The title stays beside the key because
+/// parts of one work (a textbook's chapters) are ingested under one key with a
+/// title each, and must not converge on each other's equal headings.
+#[must_use]
+pub fn document_seed_base(document_key: &str, title: &str) -> String {
+    format!("{document_key}\u{1f}{title}")
 }

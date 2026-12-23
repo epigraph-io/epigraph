@@ -427,6 +427,7 @@ require_scope_extractor!(RequireScopeWrite, "claims:write");
 require_scope_extractor!(RequireScopeWebhooksWrite, "webhooks:write");
 require_scope_extractor!(RequireScopeAgentsRead, "agents:read");
 require_scope_extractor!(RequireScopeAgentsWrite, "agents:write");
+require_scope_extractor!(RequireScopeAuditRead, "audit:read");
 // Group management. `groups:write` creates a group (the creator becomes its sole
 // admin); `groups:admin` manages an EXISTING keyed or community group's
 // membership and is checked alongside a live `role='admin'` membership in that

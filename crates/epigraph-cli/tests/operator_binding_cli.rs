@@ -1512,6 +1512,157 @@ async fn link_lists_and_on_request_revokes_writer_rows_in_another_humans_group(p
     assert_eq!(link_row(&pool, z).await, Some((a, false)));
 }
 
+/// A keyed team group with `agent` as `role`; the group's id.
+async fn keyed_team(pool: &PgPool, label: &str, agent: Uuid, role: &str) -> Uuid {
+    let g: Uuid = sqlx::query_scalar(
+        "INSERT INTO groups (display_name, did_key, public_key, kind, created_by_agent_id) \
+         VALUES ($1, 'did:epigraph:group:' || gen_random_uuid()::text, ''::bytea, 'team', $2) \
+         RETURNING id",
+    )
+    .bind(label)
+    .bind(agent)
+    .fetch_one(pool)
+    .await
+    .expect("team");
+    sqlx::query("INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active')")
+        .bind(g)
+        .execute(pool)
+        .await
+        .expect("key epoch");
+    member(pool, g, agent, role).await;
+    g
+}
+
+async fn member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("membership");
+}
+
+/// `(the group is marked for a re-seal, its key epoch's status)`.
+async fn rekey_state(pool: &PgPool, group: Uuid) -> (bool, String) {
+    sqlx::query_as(
+        "SELECT g.reseal_required_at IS NOT NULL, e.status::text \
+           FROM groups g JOIN group_key_epochs e ON e.group_id = g.id WHERE g.id = $1",
+    )
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("re-key state")
+}
+
+/// The details of every audit row a foreign-write revoke wrote.
+async fn foreign_revoke_audits(pool: &PgPool) -> Vec<serde_json::Value> {
+    sqlx::query_scalar(
+        "SELECT details FROM security_events \
+          WHERE event_type = 'operator.foreign_writes_revoked' ORDER BY created_at",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("audit rows")
+}
+
+/// `--revoke-foreign-writes`, on both verbs that take it, removes a member the
+/// way every other member removal does: the only admin of a group is KEPT and
+/// reported so, a revoked member's group is marked for a re-key, each line
+/// names the role, and one audit row records the act. A dry run prints the
+/// same groups and writes none of it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn revoking_foreign_writes_keeps_a_groups_last_admin_and_marks_the_rest(pool: PgPool) {
+    let (human, _) = fixture::seed_agent_with_group(&pool, "human").await;
+    make_human(&pool, human).await;
+    let (peer, _) = fixture::seed_agent_with_group(&pool, "peer").await;
+    let human_s = human.to_string();
+    for verb in ["link", "allow-author-binding-client"] {
+        let (agent, _) = fixture::seed_agent_with_group(&pool, verb).await;
+        let sole = keyed_team(&pool, "sole admin", agent, "admin").await;
+        let shared = keyed_team(&pool, "two admins", agent, "admin").await;
+        member(&pool, shared, peer, "admin").await;
+        let written = keyed_team(&pool, "writer only", peer, "admin").await;
+        member(&pool, written, agent, "writer").await;
+
+        let named = if verb == "link" {
+            agent.to_string()
+        } else {
+            client_for(&pool, agent, "service").await.to_string()
+        };
+        let mut args = vec![verb, "--operator", &human_s, "--revoke-foreign-writes"];
+        if verb == "link" {
+            args.extend(["--agent", &named]);
+        } else {
+            args.extend(["--client", &named, "--reason", "writes for this human"]);
+        }
+        let audits_before = foreign_revoke_audits(&pool).await.len();
+        let line = |r: &Run, group: Uuid| -> String {
+            r.stdout
+                .lines()
+                .find(|l| l.starts_with("FOREIGN-WRITE") && l.contains(&group.to_string()))
+                .unwrap_or_else(|| panic!("{verb}: no line for {group}: {}", r.show()))
+                .to_string()
+        };
+
+        let dry = run_op(&pool, &args).await;
+        assert_eq!(dry.code, 0, "{verb}: {}", dry.show());
+        for (group, role, state) in [
+            (sole, "role=admin", "KEPT (the group's last admin"),
+            (shared, "role=admin", "WOULD BE REVOKED"),
+            (written, "role=writer", "WOULD BE REVOKED"),
+        ] {
+            let l = line(&dry, group);
+            assert!(l.contains(role) && l.contains(state), "{verb}: {l}");
+            assert_eq!(live_writer_rows(&pool, group, agent).await, 1, "{verb}");
+            assert_eq!(
+                rekey_state(&pool, group).await,
+                (false, "active".to_string()),
+                "{verb}: a dry run marks nothing"
+            );
+        }
+        assert_eq!(foreign_revoke_audits(&pool).await.len(), audits_before);
+
+        args.push("--apply");
+        let applied = run_op(&pool, &args).await;
+        assert_eq!(applied.code, 0, "{verb}: {}", applied.show());
+        let l = line(&applied, sole);
+        assert!(l.contains("KEPT (the group's last admin"), "{verb}: {l}");
+        assert_eq!(
+            live_writer_rows(&pool, sole, agent).await,
+            1,
+            "{verb}: the last admin stays"
+        );
+        assert_eq!(
+            rekey_state(&pool, sole).await,
+            (false, "active".to_string()),
+            "{verb}: nobody left, nothing to re-key"
+        );
+        for group in [shared, written] {
+            let l = line(&applied, group);
+            assert!(
+                l.contains(": REVOKED") && !l.contains("WOULD BE"),
+                "{verb}: {l}"
+            );
+            assert_eq!(live_writer_rows(&pool, group, agent).await, 0, "{verb}");
+            assert_eq!(
+                rekey_state(&pool, group).await,
+                (true, "rotating".to_string()),
+                "{verb}: the group needs a re-key"
+            );
+        }
+        let audits = foreign_revoke_audits(&pool).await;
+        assert_eq!(audits.len(), audits_before + 1, "{verb}: one audit row");
+        let text = audits.last().expect("just counted").to_string();
+        for id in [agent, human, sole, shared, written] {
+            assert!(text.contains(&id.to_string()), "{verb}: {id} in {text}");
+        }
+    }
+}
+
 /// Review C5: an LLM identity whose process created its own agent row on an
 /// app DSN (where it could not record its LLM provenance) gets the provenance
 /// when the host links it by `--agent-model` / `--agent-system-prompt-hash`,

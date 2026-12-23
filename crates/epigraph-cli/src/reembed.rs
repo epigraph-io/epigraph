@@ -25,6 +25,10 @@
 //! predicate, so a claim retired between the fetch and the write is skipped
 //! rather than fatal. See [`ReembedTarget::eligible_predicate`].
 //!
+//! A VECTOR IS STORED ONLY OVER THE TEXT IT WAS COMPUTED FROM. A row edited
+//! between the fetch and the write keeps its NULL, so a later run embeds what
+//! it says now.
+//!
 //! THE PLAN OF A WORKFLOW THAT OPTED OUT OF EMBEDDING IS NEVER SELECTED either
 //! (`workflows.embed_opt_out`, migration 382): see the same predicate.
 
@@ -135,6 +139,9 @@ impl ReembedTarget {
 #[derive(Debug, Clone)]
 pub struct ReembedSummary {
     pub rows_written: usize,
+    /// Rows embedded but not written: edited, retired, opted out or sealed
+    /// while they were.
+    pub rows_skipped: usize,
     pub batches: usize,
 }
 
@@ -163,6 +170,7 @@ impl From<EmbeddingError> for ReembedError {
 pub async fn run(pool: &PgPool, config: ReembedConfig) -> Result<ReembedSummary, ReembedError> {
     let mut last_id = read_checkpoint(config.checkpoint_path.as_ref())?;
     let mut rows_written = 0_usize;
+    let mut rows_skipped = 0_usize;
     let mut batches = 0_usize;
 
     loop {
@@ -181,10 +189,12 @@ pub async fn run(pool: &PgPool, config: ReembedConfig) -> Result<ReembedSummary,
             )));
         }
 
-        for ((row_id, _), embedding) in rows.iter().zip(embeddings.iter()) {
+        for ((row_id, text), embedding) in rows.iter().zip(embeddings.iter()) {
             let pgvec = epigraph_db::pgvector_literal(embedding);
-            if update_embedding_3072(pool, config.target, *row_id, &pgvec).await? {
+            if update_embedding_3072(pool, config.target, *row_id, text, &pgvec).await? {
                 rows_written += 1;
+            } else {
+                rows_skipped += 1;
             }
         }
 
@@ -203,6 +213,7 @@ pub async fn run(pool: &PgPool, config: ReembedConfig) -> Result<ReembedSummary,
 
     Ok(ReembedSummary {
         rows_written,
+        rows_skipped,
         batches,
     })
 }
@@ -242,7 +253,8 @@ async fn fetch_batch(
     Ok(rows)
 }
 
-/// UPDATE one row's `embedding_3072` column, if the row is still eligible.
+/// UPDATE one row's `embedding_3072` column, if the row is still eligible and
+/// still says `text`, what `pgvec` was computed from.
 ///
 /// Re-checks [`ReembedTarget::eligible_predicate`] at write time because the
 /// provider round trip between [`fetch_batch`] and this UPDATE is a window in
@@ -272,9 +284,11 @@ async fn update_embedding_3072(
     pool: &PgPool,
     target: ReembedTarget,
     id: Uuid,
+    text: &str,
     pgvec: &str,
 ) -> Result<bool, ReembedError> {
     let table = target.table();
+    let content_col = target.content_column();
     let eligible = target.eligible_predicate();
     let sealed = target.sealed_predicate();
     let mut tx = pool.begin().await?;
@@ -287,11 +301,12 @@ async fn update_embedding_3072(
 
     let sql = format!(
         "UPDATE {table} SET embedding_3072 = $1::vector \
-          WHERE id = $2 AND {eligible} AND NOT {sealed}"
+          WHERE id = $2 AND {content_col} = $3 AND {eligible} AND NOT {sealed}"
     );
     let done = sqlx::query(&sql)
         .bind(pgvec)
         .bind(id)
+        .bind(text)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

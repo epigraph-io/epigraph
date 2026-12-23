@@ -374,3 +374,313 @@ async fn create_frames_never_quotes_or_binds_a_group_claim(pool: PgPool) {
     .expect("count group-claim bindings");
     assert_eq!(bound, 0, "no group claim is bound to an auto frame");
 }
+
+/// Seed a claim with a chosen id, so its place in the clustering input
+/// (ordered by id) is known.
+async fn seed_claim_at(pool: &PgPool, id: u128, agent: Uuid, content: &str, emb: &str) -> Uuid {
+    let id = Uuid::from_u128(id);
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, embedding) \
+         VALUES ($1, $2, sha256($2::bytea), 0.5, $3, $4::vector)",
+    )
+    .bind(id)
+    .bind(content)
+    .bind(agent)
+    .bind(emb)
+    .execute(pool)
+    .await
+    .expect("seed claim");
+    id
+}
+
+/// One cluster's member: mostly `axis`, leaning towards `lean`.
+fn leaning(axis: usize, lean: usize) -> String {
+    let mut v = vec![0.0f32; DIM];
+    v[axis] = 1.0;
+    v[lean] = 0.3;
+    let body: Vec<String> = v.iter().map(f32::to_string).collect();
+    format!("[{}]", body.join(","))
+}
+
+fn create_two_frames(url: &str) -> Run {
+    dekg(&[
+        "migrate",
+        "create-frames",
+        "--db-url",
+        url,
+        "--k-min",
+        "2",
+        "--k-max",
+        "2",
+        "--min-claims",
+        "3",
+    ])
+}
+
+async fn auto_frames(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM frames WHERE name LIKE 'Auto-frame-%'")
+        .fetch_one(pool)
+        .await
+        .expect("count frames")
+}
+
+/// Each claim is bound to the hypothesis whose own claim it is closest to.
+/// The three hypotheses of the first cluster are its first three claims,
+/// leaning three different ways; the next three claims lean 2, 2, 0, which no
+/// rule based on their position gives.
+#[sqlx::test(migrations = "../../migrations")]
+async fn create_frames_binds_each_claim_to_its_nearest_hypothesis(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let mut expected = Vec::new();
+    for (n, hypothesis) in [0usize, 1, 2, 2, 2, 0].into_iter().enumerate() {
+        let id = seed_claim_at(
+            &pool,
+            1 + n as u128,
+            agent,
+            &format!("nearest hypothesis, member {n}"),
+            &leaning(0, 100 + hypothesis),
+        )
+        .await;
+        expected.push((id, hypothesis as i32));
+    }
+    for n in 0..3u8 {
+        seed_claim_at(
+            &pool,
+            100 + u128::from(n),
+            agent,
+            &format!("nearest hypothesis, other cluster {n}"),
+            &embedding(10, f32::from(n) * 0.01),
+        )
+        .await;
+    }
+    let url = fixture::database_url_for(&pool).await;
+    let r = create_two_frames(&url);
+    assert_eq!(r.code, 0, "{}", r.show());
+
+    for (claim, hypothesis) in expected {
+        let bound: Vec<(i32, String)> = sqlx::query_as(
+            "SELECT cf.hypothesis_index, f.hypotheses[cf.hypothesis_index + 1] \
+               FROM claim_frames cf JOIN frames f ON f.id = cf.frame_id \
+              WHERE cf.claim_id = $1 AND f.name LIKE 'Auto-frame-%'",
+        )
+        .bind(claim)
+        .fetch_all(&pool)
+        .await
+        .expect("read binding");
+        assert_eq!(
+            bound,
+            vec![(
+                hypothesis,
+                format!("nearest hypothesis, member {hypothesis}")
+            )],
+            "claim {claim}"
+        );
+    }
+}
+
+/// A binding refused part-way leaves no half-written frame behind, so the
+/// command can be run again once the cause is gone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn create_frames_leaves_no_half_written_frame(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    for (axis, label) in [(0usize, "alpha"), (10usize, "beta")] {
+        for j in 0..3u8 {
+            let emb = embedding(axis, f32::from(j) * 0.01);
+            seed_claim(&pool, agent, &format!("atomic run {label} {j}"), &emb).await;
+        }
+    }
+    // Refuses the binding of one claim of each cluster, so at least one frame
+    // and some bindings come before the refusal in any order.
+    for sql in [
+        "CREATE FUNCTION refuse_test_binding() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF (SELECT content FROM claims WHERE id = NEW.claim_id) LIKE 'atomic run % 2' THEN \
+             RAISE EXCEPTION 'refused by the test'; \
+           END IF; \
+           RETURN NEW; \
+         END $$",
+        "CREATE TRIGGER refuse_test_binding BEFORE INSERT ON claim_frames \
+         FOR EACH ROW EXECUTE FUNCTION refuse_test_binding()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("test trigger");
+    }
+    let url = fixture::database_url_for(&pool).await;
+    let r = create_two_frames(&url);
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert_eq!(auto_frames(&pool).await, 0, "{}", r.show());
+
+    sqlx::query("DROP TRIGGER refuse_test_binding ON claim_frames")
+        .execute(&pool)
+        .await
+        .expect("drop test trigger");
+    let again = create_two_frames(&url);
+    assert_eq!(again.code, 0, "{}", again.show());
+    assert_eq!(auto_frames(&pool).await, 2, "{}", again.show());
+}
+
+/// Wait until `condition` (a query for one boolean) holds.
+async fn wait_until(pool: &PgPool, what: &str, condition: &str) {
+    for _ in 0..600 {
+        let holds: bool = sqlx::query_scalar(condition)
+            .fetch_one(pool)
+            .await
+            .expect("poll");
+        if holds {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting until {what}");
+}
+
+/// A claim restricted while its cluster is being written ends with its frame
+/// binding restricted too, whichever of the two commits first.
+///
+/// The run is held right after it wrote the claim's binding, uncommitted and
+/// so out of the restriction's sight, and the claim is restricted from a
+/// second session. The claim is its cluster's last, quoted by no hypothesis.
+///
+/// Verified to fail: without the row lock the restriction commits during the
+/// hold and the binding is committed after it, still public.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_restricted_during_the_write_keeps_no_public_binding(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let (_, group) = fixture::seed_agent_with_group(&pool, "dekg-race").await;
+    let mut ids = Vec::new();
+    for (axis, label) in [(0usize, "alpha"), (10usize, "beta")] {
+        for j in 0..4u8 {
+            let id = (axis as u128) * 100 + u128::from(j) + 1;
+            let emb = embedding(axis, f32::from(j) * 0.01);
+            let content = format!("restricted meanwhile {label} {j}");
+            ids.push(seed_claim_at(&pool, id, agent, &content, &emb).await);
+        }
+    }
+    let target = ids[3];
+    // `zz_`: after the trigger that stamps a new binding with its claim's
+    // audience, so the hold comes after the last read of the claim.
+    for sql in [
+        format!(
+            "CREATE FUNCTION hold_test_binding() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF EXISTS (SELECT 1 FROM written WHERE claim_id = '{target}') THEN \
+                 PERFORM pg_advisory_xact_lock(111); \
+               END IF; \
+               RETURN NULL; \
+             END $$"
+        ),
+        "CREATE TRIGGER zz_hold_test_binding AFTER INSERT ON claim_frames \
+         REFERENCING NEW TABLE AS written \
+         FOR EACH STATEMENT EXECUTE FUNCTION hold_test_binding()"
+            .to_string(),
+    ] {
+        sqlx::query(&sql)
+            .execute(&pool)
+            .await
+            .expect("test trigger");
+    }
+    let mut holder = pool.acquire().await.expect("holder");
+    sqlx::query("SELECT pg_advisory_lock(111)")
+        .execute(&mut *holder)
+        .await
+        .expect("hold");
+
+    let url = fixture::database_url_for(&pool).await;
+    let run = tokio::task::spawn_blocking(move || create_two_frames(&url));
+    wait_until(
+        &pool,
+        "the run is held",
+        "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+          WHERE d.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted)",
+    )
+    .await;
+
+    let session = pool.clone();
+    let mut restriction = tokio::spawn(async move {
+        sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+            .bind(target)
+            .bind(group)
+            .execute(&session)
+            .await
+            .expect("restrict")
+    });
+    // Either it is done within the hold, or it is waiting for the run.
+    let done_during_the_hold =
+        tokio::time::timeout(std::time::Duration::from_secs(3), &mut restriction)
+            .await
+            .is_ok();
+    sqlx::query("SELECT pg_advisory_unlock(111)")
+        .execute(&mut *holder)
+        .await
+        .expect("release");
+    let r = run.await.expect("join the run");
+    assert_eq!(r.code, 0, "{}", r.show());
+    if !done_during_the_hold {
+        restriction.await.expect("join the restriction");
+    }
+
+    let audiences: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT visibility, owner_group_id FROM claim_frames WHERE claim_id = $1")
+            .bind(target)
+            .fetch_all(&pool)
+            .await
+            .expect("read the binding");
+    assert_eq!(
+        audiences,
+        vec![("group".to_string(), group)],
+        "restricted during the hold: {done_during_the_hold}\n{}",
+        r.show()
+    );
+}
+
+/// Each frame is written on its own. After a run that failed on one cluster,
+/// the next run leaves the frames that are there and writes the missing ones.
+#[sqlx::test(migrations = "../../migrations")]
+async fn create_frames_finishes_what_a_failed_run_left(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    for (axis, label) in [(0usize, "alpha"), (10usize, "beta")] {
+        for j in 0..3u8 {
+            let emb = embedding(axis, f32::from(j) * 0.01);
+            seed_claim(&pool, agent, &format!("resumed run {label} {j}"), &emb).await;
+        }
+    }
+    // Refuses the second frame's first binding, whichever cluster is second.
+    for sql in [
+        "CREATE FUNCTION refuse_second_frame() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF (SELECT count(*) FROM frames WHERE name LIKE 'Auto-frame-%') > 1 THEN \
+             RAISE EXCEPTION 'refused by the test'; \
+           END IF; \
+           RETURN NEW; \
+         END $$",
+        "CREATE TRIGGER refuse_second_frame BEFORE INSERT ON claim_frames \
+         FOR EACH ROW EXECUTE FUNCTION refuse_second_frame()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("test trigger");
+    }
+    let url = fixture::database_url_for(&pool).await;
+    let r = create_two_frames(&url);
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert_eq!(auto_frames(&pool).await, 1, "{}", r.show());
+
+    sqlx::query("DROP TRIGGER refuse_second_frame ON claim_frames")
+        .execute(&pool)
+        .await
+        .expect("drop test trigger");
+    let again = create_two_frames(&url);
+    assert_eq!(again.code, 0, "{}", again.show());
+    assert!(
+        again
+            .stdout
+            .contains("Created 1 frames, assigned 3 claims (1 frames already existed)"),
+        "{}",
+        again.show()
+    );
+    let bound: Vec<i64> = sqlx::query_scalar(
+        "SELECT count(cf.claim_id) FROM frames f LEFT JOIN claim_frames cf ON cf.frame_id = f.id \
+          WHERE f.name LIKE 'Auto-frame-%' GROUP BY f.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("count bindings");
+    assert_eq!(bound, vec![3, 3], "{}", again.show());
+}

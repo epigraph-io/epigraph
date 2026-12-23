@@ -14,8 +14,11 @@
 mod viewer_fixture;
 
 use axum::extract::{Query, State};
+use axum::Json;
 use epigraph_api::middleware::bearer::ViewerExtractor;
-use epigraph_api::routes::computation::{sheaf_consistency, SheafConsistencyQuery};
+use epigraph_api::routes::computation::{
+    sheaf_consistency, sheaf_reconcile, ReconcileRequest, SheafConsistencyQuery,
+};
 use epigraph_api::state::{ApiConfig, AppState};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -154,4 +157,46 @@ async fn the_http_handler_honours_the_regulatory_profile(pool: PgPool) {
         (r_reg - 0.755).abs() < 1e-9,
         "regulatory 0.95*0.9 - 0.1 = 0.755, got {r_reg}"
     );
+}
+
+/// Backlog e9ea8def: a known obstruction yields a correction.
+/// `POST /api/v1/sheaf/reconcile` ran BP
+/// with no factors, so it returned the stored intervals as its proposals,
+/// `converged` after 0 iterations. The depth is clamped and echoed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn http_reconcile_proposes_a_correction_for_an_obstruction(pool: PgPool) {
+    let src = claim(&pool, 0.9, 0.9).await;
+    let tgt = claim(&pool, 0.1, 0.9).await;
+    sqlx::query("UPDATE claims SET open_world_mass = 0.5 WHERE id = $1")
+        .bind(tgt)
+        .execute(&pool)
+        .await
+        .expect("open world");
+    edge(&pool, src, tgt, "supports").await;
+
+    let request: ReconcileRequest =
+        serde_json::from_value(json!({"max_depth": usize::MAX})).expect("request decodes");
+    let body = sheaf_reconcile(
+        ViewerExtractor(public_viewer(&pool).await),
+        State(state(&pool).await),
+        Json(request),
+    )
+    .await
+    .expect("sheaf_reconcile serves")
+    .0;
+
+    let updated = body["updated_intervals"].as_array().expect("updated");
+    assert_eq!(updated.len(), 1, "only the target moves; got {body}");
+    assert_eq!(body["updated_count"], 1);
+    assert_eq!(updated[0]["node_id"], tgt.to_string());
+    let bel = updated[0]["bel"].as_f64().expect("bel");
+    assert!(bel > 0.35, "raised from 0.1 towards the 0.72 floor: {bel}");
+    assert!(body["total_iterations"].as_u64().expect("iterations") > 0);
+
+    let proposals = body["frame_evidence_proposals"].as_array().expect("array");
+    assert_eq!(proposals.len(), 1, "one per pair; got {body}");
+    assert_eq!(proposals[0]["evidence_source_id"], src.to_string());
+    assert_eq!(proposals[0]["target_claim_id"], tgt.to_string());
+
+    assert_eq!(body["max_depth"], 10, "clamped, and echoed");
 }

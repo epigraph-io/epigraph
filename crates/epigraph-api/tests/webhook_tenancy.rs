@@ -40,7 +40,9 @@ mod common;
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-use epigraph_api::routes::webhooks::{deliver_event, WebhookDeliveryConfig};
+use epigraph_api::routes::webhooks::{
+    deliver_event, WebhookDeliveryConfig, MAX_SUBSCRIPTIONS_PER_AGENT,
+};
 use epigraph_api::state::{WebhookStore, WebhookSubscription};
 use sqlx::postgres::PgPoolOptions;
 use std::collections::HashMap;
@@ -470,7 +472,11 @@ async fn the_event_type_filter_still_applies_under_the_tenancy_filter() {
 // Routes — `list_webhooks` / `get_webhook` gained auth and an owner filter
 // ===========================================================================
 
-async fn register(addr: std::net::SocketAddr, token: &str) -> Uuid {
+/// POST one registration and return the answer as it came.
+async fn try_register(
+    addr: std::net::SocketAddr,
+    token: &str,
+) -> (reqwest::StatusCode, serde_json::Value) {
     let resp = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/webhooks"))
         .bearer_auth(token)
@@ -483,7 +489,11 @@ async fn register(addr: std::net::SocketAddr, token: &str) -> Uuid {
         .await
         .expect("register request");
     let status = resp.status();
-    let body: serde_json::Value = resp.json().await.expect("register body");
+    (status, resp.json().await.expect("register body"))
+}
+
+async fn register(addr: std::net::SocketAddr, token: &str) -> Uuid {
+    let (status, body) = try_register(addr, token).await;
     assert_eq!(status, 201, "register failed: {status} — {body}");
     body["id"]
         .as_str()
@@ -646,6 +656,62 @@ async fn a_registration_is_persisted_and_a_delete_removes_the_row() {
         after, None,
         "a deleted subscription must not survive on disk"
     );
+}
+
+/// Registrations past the per-principal limit are refused and store nothing,
+/// also when they arrive together. The limit is one principal's: another can
+/// still register, and deleting a subscription makes room.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_over_the_per_principal_limit_is_refused() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
+    let pool = test_pool().await;
+    let (addr, _shutdown) = common::spawn_app(&url).await;
+    let agent = common::seed_system_agent(&pool).await;
+    let token = common::mint_token_with_agent(&["webhooks:write"], agent);
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM webhook_subscriptions WHERE agent_id = $1",
+        )
+        .bind(agent)
+        .fetch_one(&pool)
+        .await
+        .expect("count")
+    };
+
+    let answers = futures::future::join_all(
+        (0..MAX_SUBSCRIPTIONS_PER_AGENT + 5).map(|_| try_register(addr, &token)),
+    )
+    .await;
+    let with = |code: u16| answers.iter().filter(|(s, _)| *s == code).count();
+    assert_eq!(
+        (with(201), with(409)),
+        (MAX_SUBSCRIPTIONS_PER_AGENT, 5),
+        "{answers:?}"
+    );
+    assert_eq!(stored().await, MAX_SUBSCRIPTIONS_PER_AGENT as i64);
+
+    let other = common::seed_system_agent(&pool).await;
+    register(
+        addr,
+        &common::mint_token_with_agent(&["webhooks:write"], other),
+    )
+    .await;
+
+    let id = answers
+        .iter()
+        .find_map(|(_, body)| body["id"].as_str())
+        .expect("an accepted registration");
+    let del = reqwest::Client::new()
+        .delete(format!("http://{addr}/api/v1/webhooks/{id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("delete");
+    assert_eq!(del.status(), 204);
+    register(addr, &token).await;
+    let (status, body) = try_register(addr, &token).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(stored().await, MAX_SUBSCRIPTIONS_PER_AGENT as i64);
 }
 
 // ===========================================================================

@@ -132,6 +132,16 @@ pub async fn register_endpoint(
         }
     };
 
+    // The canonical service-client names are `bootstrap_clients`' own.
+    if epigraph_core::canonical_scopes::is_reserved_client_name(&client_name) {
+        return Err(ApiError::BadRequest {
+            message: format!(
+                "client_name {client_name:?} is reserved for a client the operator provisions; \
+                 choose another name"
+            ),
+        });
+    }
+
     // Admin-only scopes (elevation plan EL-9). Registration grants a fixed
     // set (never one of these) whatever `scope` asks for; a request that NAMES
     // one is refused while migration 128's switch is armed (or unreadable),

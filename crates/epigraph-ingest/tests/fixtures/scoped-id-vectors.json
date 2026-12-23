@@ -163,5 +163,118 @@
    "claim_id": "f01b59ed-6e4b-52a1-8ac3-82d747113b06",
    "content_hash": "24c662d240a5a159d081b5b6cdf841de509cfb35fea944490e5fff8016a60259"
   }
+ ],
+ "document_key": "10.9999/golden-key",
+ "keyed_public": [
+  {
+   "level": 0,
+   "content": "Golden thesis: ids stay put",
+   "claim_id": "51967a66-bbaa-5951-bd5c-d400e5a0c8d8",
+   "content_hash": "d58fd92e1ce44585c7aac5e0e4ccaeaa07519f95d32880342cf9e385dd7371d5"
+  },
+  {
+   "level": 1,
+   "content": "Introduction",
+   "claim_id": "e5db4447-0754-5c23-961b-ba573296acf5",
+   "content_hash": "93b5eff5f476ab54e7b13b058c7294979df7dcd8efc6e7470ed24ae9f38d06b3"
+  },
+  {
+   "level": 2,
+   "content": "First paragraph text.",
+   "claim_id": "06dfd381-9c55-5033-83e7-0274d278929b",
+   "content_hash": "367506ffb4c383b39e010a9f2f4212f47b967b40fe7699dc0d4f1dec2b2e384b"
+  },
+  {
+   "level": 3,
+   "content": "Atom one is plain.",
+   "claim_id": "105aad83-1e74-5d61-bbc0-fc0af41296b4",
+   "content_hash": "9292d481fabae1e47fd9012aa588193906ef3b7ab6b11c4c6e756b34de6e483b"
+  },
+  {
+   "level": 3,
+   "content": "Atom zwölf has umlauts.",
+   "claim_id": "090b59a0-d36b-51ba-9330-809e6bcb8a49",
+   "content_hash": "6ae1aefc2a508c52e35d54ee7153f67d0c1893d0c60ebabc5a82df8502704838"
+  },
+  {
+   "level": 1,
+   "content": "Results",
+   "claim_id": "0f11a32f-ace3-5819-a42d-917c8c9301fc",
+   "content_hash": "2da321b9e7d1e62bad295a6508c23a60056953a5291751dcb850fb3b8debb811"
+  },
+  {
+   "level": 2,
+   "content": "Second paragraph text.",
+   "claim_id": "59a6dcd8-01c3-5441-b467-b711fdd5b981",
+   "content_hash": "ca59f1f4844d19e7aa21fe4f51da2679e3d989b8e96bdd0aff5dc21497d88cf3"
+  },
+  {
+   "level": 3,
+   "content": "Atom one is plain.",
+   "claim_id": "105aad83-1e74-5d61-bbc0-fc0af41296b4",
+   "content_hash": "9292d481fabae1e47fd9012aa588193906ef3b7ab6b11c4c6e756b34de6e483b"
+  },
+  {
+   "level": 2,
+   "content": "Third paragraph text.",
+   "claim_id": "f5be7a8b-b6b6-5344-b988-c76a2e8f6201",
+   "content_hash": "ceef93521c15ca1c7904f22a61fd8718670d445ad2211e60f19b23a7fed5dd98"
+  }
+ ],
+ "keyed_scoped": [
+  {
+   "level": 0,
+   "content": "Golden thesis: ids stay put",
+   "claim_id": "5d6d8f6c-7353-5f03-babb-b5b8ee82f15b",
+   "content_hash": "92622a56595f544b412d3f9e3084dabce2fbb344898107622691e4dce7107c23"
+  },
+  {
+   "level": 1,
+   "content": "Introduction",
+   "claim_id": "44fcbfa0-0f00-50cc-8661-dfcd37a6fd9d",
+   "content_hash": "3c7ba4e4dae3184e0a45a57c69ba5cc87414684f4fd7053b3433d95d6de666a2"
+  },
+  {
+   "level": 2,
+   "content": "First paragraph text.",
+   "claim_id": "75307167-da51-5652-a556-c0d6db09d733",
+   "content_hash": "02b9ce9ed24590e9968d6311c5d99b5571422419a207a42ece85cafc6f88168c"
+  },
+  {
+   "level": 3,
+   "content": "Atom one is plain.",
+   "claim_id": "c27b302c-25e2-541f-ba38-c2c7c51cebb1",
+   "content_hash": "b782f74294e125f76d852629c21de0c62ec18a42bbfa75d04dd63efbf026eeff"
+  },
+  {
+   "level": 3,
+   "content": "Atom zwölf has umlauts.",
+   "claim_id": "18c619a3-f4cb-56da-a507-1e23776a4230",
+   "content_hash": "7fc315341bc4bd2b89ccd2479b6c0b5845393b6fc45fcd68e1d83b2aae3c77cd"
+  },
+  {
+   "level": 1,
+   "content": "Results",
+   "claim_id": "129bc164-f23e-5e58-a466-e45f41855602",
+   "content_hash": "1c1f6e31d02b7ea52f2c4d3f112b71d7154035ef4fb9d9ef7eaa786e365a2a3b"
+  },
+  {
+   "level": 2,
+   "content": "Second paragraph text.",
+   "claim_id": "2630c9c6-67d9-50bf-86d6-217861f2f3ad",
+   "content_hash": "0561bbbd086ac6606c55e4be0a48ae6dedf6300807ee65f28ea9858b44cde352"
+  },
+  {
+   "level": 3,
+   "content": "Atom one is plain.",
+   "claim_id": "c27b302c-25e2-541f-ba38-c2c7c51cebb1",
+   "content_hash": "b782f74294e125f76d852629c21de0c62ec18a42bbfa75d04dd63efbf026eeff"
+  },
+  {
+   "level": 2,
+   "content": "Third paragraph text.",
+   "claim_id": "c8b50310-47d5-59f2-8b21-7425351b0277",
+   "content_hash": "d0b29e672e35642d7365289da4a06d1d335a207e3d112abaca6c63521a1d0cb4"
+  }
  ]
 }

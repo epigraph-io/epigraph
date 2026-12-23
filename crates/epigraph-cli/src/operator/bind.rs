@@ -51,14 +51,22 @@
 //! 122 section 1b), but a `writer`/`admin` row the agent ALREADY holds in a
 //! group the operator does not write survives the link, and lets it write
 //! evidence, edges and beliefs there. Every such row (other than the agent's
-//! own personal group) is printed as a `FOREIGN-WRITE` line, and
-//! `--revoke-foreign-writes` revokes them in the same transaction as the link.
+//! own personal group) is printed as a `FOREIGN-WRITE` line with its role, and
+//! `--revoke-foreign-writes` revokes them in the same transaction as the link,
+//! through the guard every other removal uses
+//! (`GroupMembershipRepository::revoke_member_unless_last_admin_conn`): a
+//! group's last admin row is KEPT and reported, the group is marked for
+//! re-keying, and one `security_events` row names what was revoked and kept.
 //! Not a refusal: any application session can enrol an unlinked agent as a
 //! writer in its own group, so refusing on these rows would let any session
 //! strand a new agent.
 
 use anyhow::{bail, Context};
-use epigraph_db::{AgentRepository, OperatorLinkOutcome};
+use chrono::Utc;
+use epigraph_db::{
+    AgentRepository, GroupMembershipRepository, OperatorLinkOutcome, RevokeOutcome,
+    SecurityEventRepository, SecurityEventRow,
+};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -159,14 +167,53 @@ pub struct BindOutcome {
     pub link: OperatorLinkOutcome,
     /// Groups (other than the agent's own personal group) in which the agent
     /// holds a live writer/admin row and the operator does not write.
-    pub foreign_writes: Vec<Uuid>,
-    /// Those rows were revoked by this run (`--revoke-foreign-writes`).
-    pub foreign_revoked: bool,
+    pub foreign_writes: Vec<ForeignWrite>,
+}
+
+/// One live writer/admin row in a group the operator does not write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignWrite {
+    pub group: Uuid,
+    pub role: String,
+    pub state: ForeignState,
+}
+
+/// What became of a [`ForeignWrite`] row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForeignState {
+    /// Not asked to revoke it.
+    Kept,
+    /// Revoked in this transaction (rolled back in a dry run).
+    Revoked,
+    /// Kept although asked: it is the group's last admin row.
+    LastAdmin,
+}
+
+impl ForeignWrite {
+    /// The operator-facing `FOREIGN-WRITE` line.
+    #[must_use]
+    pub fn describe(&self, agent: Uuid, apply: bool) -> String {
+        let state = match (self.state, apply) {
+            (ForeignState::Revoked, true) => "REVOKED",
+            (ForeignState::Revoked, false) => "WOULD BE REVOKED",
+            (ForeignState::Kept, _) => "KEPT (pass --revoke-foreign-writes to revoke it)",
+            (ForeignState::LastAdmin, _) => {
+                "KEPT (the group's last admin, never revoked here; make another member an admin \
+                 first, then re-run)"
+            }
+        };
+        format!(
+            "FOREIGN-WRITE\tagent={agent}\tgroup={}\ta writer/admin row in a group its operator \
+             does not write: {state}\trole={}",
+            self.group, self.role
+        )
+    }
 }
 
 /// The groups, other than `agent`'s own personal group, in which `agent` holds
 /// a live writer/admin row that `operator` does not write: migration 122's
-/// `foreign_write_authority` predicate, the one the legacy tie skips on.
+/// `foreign_write_authority` predicate, the one the legacy tie skips on. Every
+/// row reads [`ForeignState::Kept`]; [`revoke_foreign_writes`] changes that.
 ///
 /// # Errors
 /// A failed read.
@@ -174,9 +221,9 @@ pub async fn foreign_writes(
     conn: &mut PgConnection,
     agent: Uuid,
     operator: Uuid,
-) -> anyhow::Result<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "SELECT m.group_id FROM group_memberships m JOIN groups g ON g.id = m.group_id \
+) -> anyhow::Result<Vec<ForeignWrite>> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT m.group_id, m.role::text FROM group_memberships m JOIN groups g ON g.id = m.group_id \
           WHERE m.agent_id = $1 AND m.revoked_at IS NULL AND m.role IN ('writer', 'admin') \
             AND NOT (g.kind = 'personal' AND g.created_by_agent_id = $1) \
             AND NOT public.epigraph_operator_writes_group($2, m.group_id) \
@@ -185,7 +232,100 @@ pub async fn foreign_writes(
     .bind(agent)
     .bind(operator)
     .fetch_all(&mut *conn)
-    .await?)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(group, role)| ForeignWrite {
+            group,
+            role,
+            state: ForeignState::Kept,
+        })
+        .collect())
+}
+
+/// Revoke `rows` of `agent` in the caller's transaction, each through the
+/// last-admin guard, and set each row's state. Writes ONE audit row when
+/// anything was revoked. The guard takes the operator-link advisory lock
+/// before any row lock, as the link and allow definers do, so the lock order
+/// is the same whichever ran first in this transaction.
+///
+/// # Errors
+/// A failed statement; the caller's transaction is then unusable.
+pub async fn revoke_foreign_writes(
+    conn: &mut PgConnection,
+    command: &str,
+    agent: Uuid,
+    operator: Uuid,
+    rows: &mut [ForeignWrite],
+) -> anyhow::Result<()> {
+    for row in rows.iter_mut() {
+        row.state = match GroupMembershipRepository::revoke_member_unless_last_admin_conn(
+            &mut *conn, row.group, agent,
+        )
+        .await
+        .with_context(|| format!("revoking agent {agent}'s row in group {}", row.group))?
+        {
+            RevokeOutcome::Revoked => ForeignState::Revoked,
+            RevokeOutcome::LastAdmin => ForeignState::LastAdmin,
+            RevokeOutcome::NotAMember => bail!(
+                "agent {agent}'s row in group {} ended while this command ran; nothing was \
+                 changed, re-run it",
+                row.group
+            ),
+        };
+    }
+    let listed = |state: ForeignState| -> Vec<serde_json::Value> {
+        rows.iter()
+            .filter(|r| r.state == state)
+            .map(|r| serde_json::json!({ "group_id": r.group, "role": r.role }))
+            .collect()
+    };
+    let revoked = listed(ForeignState::Revoked);
+    if revoked.is_empty() {
+        return Ok(());
+    }
+    let session_user: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&mut *conn)
+        .await?;
+    let by = super::client_scope::Operator::of_this_process(session_user);
+    let (client_addr, application_name) =
+        SecurityEventRepository::connection_origin_conn(&mut *conn)
+            .await
+            .context("reading the connection's origin")?;
+    let event = SecurityEventRow {
+        id: Uuid::new_v4(),
+        event_type: "operator.foreign_writes_revoked".to_string(),
+        agent_id: Some(agent),
+        success: Some(true),
+        details: serde_json::json!({
+            "tool": "epigraph-operator",
+            "command": command,
+            "operator": {
+                "session_user": by.session_user,
+                "os_user": by.os_user,
+                "os_user_source": "environment (SUDO_USER, USER, LOGNAME): advisory, \
+                                   settable by the caller",
+                "process_uid": by.process_uid,
+                "process_user": by.process_user,
+                "login_uid": by.login_uid,
+                "login_user": by.login_user,
+                "client_addr": client_addr,
+                "application_name": application_name,
+            },
+            "agent_id": agent,
+            "operator_agent_id": operator,
+            "revoked": revoked,
+            "kept_last_admin": listed(ForeignState::LastAdmin),
+        }),
+        ip_address: client_addr,
+        user_agent: None,
+        correlation_id: None,
+        created_at: Utc::now(),
+    };
+    SecurityEventRepository::log_conn(&mut *conn, &event)
+        .await
+        .context("writing the audit row")?;
+    Ok(())
 }
 
 /// Resolve (and, for a first-seen LLM identity, create) the agent, on `conn`.
@@ -283,24 +423,15 @@ pub async fn run(
     conn: &mut PgConnection,
     spec: &AgentSpec,
     operator: Uuid,
-    revoke_foreign_writes: bool,
+    revoke_foreign: bool,
     apply: bool,
 ) -> anyhow::Result<BindOutcome> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     let (agent, agent_created) = resolve_agent(&mut tx, spec).await?;
     refuse(&mut tx, agent, operator).await?;
-    let foreign = foreign_writes(&mut tx, agent, operator).await?;
-    if revoke_foreign_writes && !foreign.is_empty() {
-        sqlx::query(
-            "UPDATE group_memberships SET revoked_at = now() \
-              WHERE agent_id = $1 AND group_id = ANY($2) AND revoked_at IS NULL \
-                AND role IN ('writer', 'admin')",
-        )
-        .bind(agent)
-        .bind(&foreign)
-        .execute(&mut *tx)
-        .await
-        .context("revoking the agent's writer rows in groups its operator does not write")?;
+    let mut foreign = foreign_writes(&mut tx, agent, operator).await?;
+    if revoke_foreign {
+        revoke_foreign_writes(&mut tx, "link", agent, operator, &mut foreign).await?;
     }
     let link = AgentRepository::link_operator(&mut tx, agent, operator)
         .await
@@ -329,7 +460,6 @@ pub async fn run(
         agent,
         agent_created,
         link,
-        foreign_revoked: revoke_foreign_writes && !foreign.is_empty(),
         foreign_writes: foreign,
     })
 }
@@ -337,20 +467,9 @@ pub async fn run(
 /// One `FOREIGN-WRITE` line per group in [`BindOutcome::foreign_writes`].
 #[must_use]
 pub fn describe_foreign(o: &BindOutcome, apply: bool) -> Vec<String> {
-    let state = match (o.foreign_revoked, apply) {
-        (true, true) => "REVOKED",
-        (true, false) => "WOULD BE REVOKED",
-        (false, _) => "KEPT (pass --revoke-foreign-writes to revoke it)",
-    };
     o.foreign_writes
         .iter()
-        .map(|g| {
-            format!(
-                "FOREIGN-WRITE\tagent={}\tgroup={g}\ta writer/admin row in a group its operator \
-                 does not write: {state}",
-                o.agent
-            )
-        })
+        .map(|w| w.describe(o.agent, apply))
         .collect()
 }
 

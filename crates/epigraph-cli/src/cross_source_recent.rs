@@ -38,6 +38,7 @@
 //! The selection and the run-then-stamp step live here, not in the binary, so
 //! a test can drive exactly what the binary runs with a mock verifier.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -185,7 +186,8 @@ pub struct SweepInputs {
     pub verifier: Box<dyn VerifierClient>,
     pub auto_promote: bool,
     pub probe_embedder: Option<Arc<dyn EmbeddingService>>,
-    /// Stamp `last_match_scan_at` on the seeds after a successful run. False
+    /// Stamp `last_match_scan_at` on the seeds after a successful run, except
+    /// the seeds of a pair the verifier left unanswered. False
     /// only for `--count-only`, an analysis run that must not hide the seeds
     /// from the next real sweep.
     pub stamp: bool,
@@ -193,7 +195,10 @@ pub struct SweepInputs {
 
 /// Run the matcher over `seeds`, then (when `inputs.stamp`) stamp them so the
 /// next sweep moves forward. A pipeline error returns before the stamp, so a
-/// failed run leaves its seeds due. The blockers and the pair scorer both read
+/// failed run leaves its seeds due. So is a seed of a pair the verifier was
+/// asked about and did not answer (`RunReport::unanswered_pairs`): stamping it
+/// would drop that pair from `--recent` for good and from the default sweep
+/// for 7 days. The blockers and the pair scorer both read
 /// on `scorer`, the sweep's maintenance session (its connection and bypass
 /// viewer together).
 ///
@@ -217,9 +222,19 @@ pub async fn sweep_seeds(
         },
     )
     .await?;
-    if inputs.stamp && !seeds.is_empty() {
+    let unanswered: HashSet<Uuid> = report
+        .unanswered_pairs
+        .iter()
+        .flat_map(|&(a, b)| [a, b])
+        .collect();
+    let scanned: Vec<Uuid> = seeds
+        .iter()
+        .copied()
+        .filter(|id| !unanswered.contains(id))
+        .collect();
+    if inputs.stamp && !scanned.is_empty() {
         sqlx::query("UPDATE claims SET last_match_scan_at = now() WHERE id = ANY($1)")
-            .bind(seeds)
+            .bind(&scanned)
             .execute(pool)
             .await?;
     }

@@ -1,4 +1,4 @@
-//! `agent-scopes list|grant|revoke|seed|reverse`: the operator verbs over
+//! `agent-scopes list|grant|revoke|handover|seed|reverse`: the operator verbs over
 //! migration 356's declared per-agent write scopes (backlog 4331effc, the
 //! operator CLI step of the f8cde19f scope model).
 //!
@@ -24,6 +24,15 @@
 //!   or declared beyond the role.
 //! * `grant --agent A --group G --class C...` and `revoke --scope S...`: one
 //!   definer call per row.
+//! * `handover --from-attachment A --to-attachment B`: move every un-revoked
+//!   scope riding role attachment A to B, a live attachment of the same role
+//!   held by another agent. Each is revoked and granted again on B (same
+//!   group, class and window end, never back-dated); an ended one is only
+//!   revoked. A key the new identity already holds live on B is PRESENT (the
+//!   old row is only revoked); held any other way it is HELD, and nothing at
+//!   all is written. Neither a detach nor a registration moves a scope: this
+//!   verb is the explicit act, for a new role holder's identity and for the
+//!   succession copy a re-registered identity receives alike.
 //! * `seed --from-memberships`: declare, for every ELIGIBLE agent, exactly
 //!   the classes its live memberships imply today, so arming the scope doors
 //!   starts at today's effective grants and any narrowing is a later,
@@ -813,6 +822,311 @@ pub fn describe(verb: &str, o: &Outcome) -> Vec<String> {
         Some(m) => out.push(format!(
             "manifest {} (undo: agent-scopes reverse --manifest {} --reason TEXT --apply \
              --manifest-out FILE)",
+            m.display(),
+            m.display()
+        )),
+        None => out.push("re-run with --apply --manifest-out FILE to commit".to_string()),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// handover
+// ---------------------------------------------------------------------------
+
+/// `handover`'s options.
+#[derive(Debug, Clone)]
+pub struct HandoverOptions {
+    /// The role attachment giving the scopes up (it may be detached already).
+    pub from_attachment: Uuid,
+    /// The live attachment, of the same role, taking them.
+    pub to_attachment: Uuid,
+    pub reason: String,
+    pub apply: bool,
+    pub manifest_out: Option<PathBuf>,
+}
+
+/// Refuse incomplete `handover` options before any connection is made.
+///
+/// # Errors
+/// A blank reason, one attachment named twice, or an `--apply` without a new
+/// `--manifest-out`.
+pub fn validate_handover(o: &HandoverOptions) -> anyhow::Result<()> {
+    validate_reason(&o.reason)?;
+    if o.from_attachment == o.to_attachment {
+        bail!("--from-attachment and --to-attachment are the same attachment");
+    }
+    validate_manifest_out(o.apply, o.manifest_out.as_deref())
+}
+
+/// What became of one scope riding the old attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carried {
+    /// Revoked, and granted to the new identity as this scope.
+    Moved(Uuid),
+    /// Revoked only: the new identity already holds the key live on the new
+    /// attachment, as this scope.
+    Present(Uuid),
+    /// Revoked only: its window had already ended.
+    Ended,
+}
+
+/// What a handover did (or would do).
+#[derive(Debug, Clone)]
+pub struct HandoverOutcome {
+    pub role: String,
+    pub from_agent: Uuid,
+    pub to_agent: Uuid,
+    /// When the new attachment's own window ends.
+    pub to_ends: Option<DateTime<Utc>>,
+    /// Each scope that rode the old attachment, as it was, and its fate.
+    pub carried: Vec<(Line, Carried)>,
+    /// The rows written, in order.
+    pub lines: Vec<Line>,
+    pub applied: bool,
+    pub manifest: Option<PathBuf>,
+}
+
+/// One `role_agents` row.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct Attachment {
+    role: String,
+    agent_id: Uuid,
+    valid_from: DateTime<Utc>,
+    valid_to: Option<DateTime<Utc>>,
+    detached: bool,
+}
+
+async fn attachment(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<Attachment> {
+    sqlx::query_as(
+        "SELECT role::text AS role, agent_id, valid_from, valid_to, \
+                detached_at IS NOT NULL AS detached \
+           FROM public.role_agents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+    .with_context(|| format!("reading role attachment {id}"))?
+    .with_context(|| format!("no role attachment {id}; nothing was written"))
+}
+
+/// Move every un-revoked scope riding one role attachment to the live
+/// attachment, of the same role, of the identity taking the role: revoke the
+/// old row, then grant its (group, class) to the new identity, riding the new
+/// attachment, with the same window end. Nothing the old attachment did not
+/// carry is granted. One transaction, committed only under `apply`, after the
+/// manifest.
+///
+/// # Errors
+/// Invalid options; an attachment does not exist; the two do not
+/// qualify (another role, the same agent, the new one detached or outside
+/// its window); the new identity holds a key in a row that is not live on the
+/// new attachment (HELD: nothing is written, revoke that row first); a
+/// definer refuses; a statement fails.
+pub async fn handover(
+    conn: &mut PgConnection,
+    o: &HandoverOptions,
+    operator: &Operator,
+) -> anyhow::Result<HandoverOutcome> {
+    validate_handover(o)?;
+    let mut tx = conn.begin().await.context("beginning the transaction")?;
+    set_lock_timeout(&mut tx).await?;
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let from = attachment(&mut tx, o.from_attachment).await?;
+    let to = attachment(&mut tx, o.to_attachment).await?;
+    check_attachments(o, &from, &to, now)?;
+
+    let riding: Vec<ScopeRow> = sqlx::query_as(&format!(
+        "SELECT {SCOPE_COLUMNS} FROM public.agent_scopes \
+          WHERE role_attachment_id = $1 AND revoked_at IS NULL \
+          ORDER BY group_id, action_class FOR UPDATE"
+    ))
+    .bind(o.from_attachment)
+    .fetch_all(&mut *tx)
+    .await
+    .context("reading the scopes riding the old attachment (is migration 356 applied?)")?;
+
+    // Decide every row before writing any, so a refusal names all of them.
+    let mut plan = Vec::with_capacity(riding.len());
+    let mut held = Vec::new();
+    for old in riding {
+        if old.5.is_some_and(|end| end <= now) {
+            plan.push((old, Carried::Ended));
+            continue;
+        }
+        match unrevoked_of(&mut tx, to.agent_id, old.2, &old.3).await? {
+            None => plan.push((old, Carried::Moved(Uuid::nil()))),
+            Some(id) => {
+                let new = scope_row(&mut tx, id, true)
+                    .await?
+                    .with_context(|| format!("scope {id} is not readable"))?;
+                let live = new.8.is_none() && new.4 <= now && new.5.is_none_or(|end| end > now);
+                if live && new.6 == Some(o.to_attachment) {
+                    plan.push((old, Carried::Present(id)));
+                } else {
+                    held.push(format!(
+                        "HELD group {} {}: old scope {}, but the new identity's scope {id} is {}",
+                        old.2,
+                        old.3,
+                        old.0,
+                        if live {
+                            "not on the new attachment"
+                        } else {
+                            "not live"
+                        }
+                    ));
+                }
+            }
+        }
+    }
+    if !held.is_empty() {
+        bail!(
+            "{} scope(s) cannot move; revoke the new identity's row first (`agent-scopes revoke \
+             --scope ...`). Nothing was written.\n{}",
+            held.len(),
+            held.join("\n")
+        );
+    }
+
+    let mut carried = Vec::with_capacity(plan.len());
+    let mut lines = Vec::new();
+    for (old, fate) in plan {
+        if !call_revoke(&mut tx, old.0, &o.reason).await? {
+            bail!("scope {} was revoked meanwhile; nothing was written", old.0);
+        }
+        lines.push(line_of(Op::Revoked, &old));
+        let fate = if matches!(fate, Carried::Moved(_)) {
+            let row = call_grant(
+                &mut tx,
+                &NewScope {
+                    agent: to.agent_id,
+                    group: old.2,
+                    class: &old.3,
+                    reason: &o.reason,
+                    // Never back-dated: one not yet open keeps its opening.
+                    valid_from: (old.4 > now).then_some(old.4),
+                    valid_to: old.5,
+                    role_attachment: Some(o.to_attachment),
+                },
+            )
+            .await?;
+            lines.push(line_of(Op::Granted, &row));
+            Carried::Moved(row.0)
+        } else {
+            fate
+        };
+        carried.push((line_of(Op::Revoked, &old), fate));
+    }
+    let manifest = finish(tx, o.apply, o.manifest_out.as_deref(), |p| {
+        write_manifest(
+            p,
+            "handover",
+            &o.reason,
+            operator,
+            &lines,
+            json!({ "from_attachment": o.from_attachment, "to_attachment": o.to_attachment }),
+        )
+    })
+    .await?;
+    Ok(HandoverOutcome {
+        role: to.role,
+        from_agent: from.agent_id,
+        to_agent: to.agent_id,
+        to_ends: to.valid_to,
+        carried,
+        lines,
+        applied: o.apply,
+        manifest,
+    })
+}
+
+/// Scopes move only between two agents' attachments of ONE role, and only
+/// onto a live one. The grant guard checks the new attachment's agent and its
+/// detach, not its window or its role.
+fn check_attachments(
+    o: &HandoverOptions,
+    from: &Attachment,
+    to: &Attachment,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    if from.role != to.role {
+        bail!(
+            "attachment {} is of {} and {} of {}: scopes move only within one role. Nothing was \
+             written.",
+            o.from_attachment,
+            from.role,
+            o.to_attachment,
+            to.role
+        );
+    }
+    if from.agent_id == to.agent_id {
+        bail!(
+            "both attachments are agent {}'s: a handover moves scopes to another identity. \
+             Nothing was written.",
+            from.agent_id
+        );
+    }
+    let why = if to.detached {
+        "is detached"
+    } else if to.valid_from > now {
+        "has not opened yet"
+    } else if to.valid_to.is_some_and(|end| end <= now) {
+        "has ended"
+    } else {
+        return Ok(());
+    };
+    bail!(
+        "attachment {} {why}: attach the new identity to the role first. Nothing was written.",
+        o.to_attachment
+    )
+}
+
+/// The handover's report lines.
+#[must_use]
+pub fn describe_handover(o: &HandoverOutcome) -> Vec<String> {
+    let (mode, undone) = if o.applied {
+        ("APPLIED", "")
+    } else {
+        ("DRY RUN", " (rolled back)")
+    };
+    let mut out = vec![format!(
+        "{mode}: agent-scopes handover: {}, agent {} -> agent {}: {} scope(s) on the old \
+         attachment",
+        o.role,
+        o.from_agent,
+        o.to_agent,
+        o.carried.len()
+    )];
+    for (l, fate) in &o.carried {
+        let (state, detail) = match fate {
+            Carried::Moved(id) => ("MOVED", format!("as {id}")),
+            Carried::Present(id) => ("PRESENT", format!("new identity holds {id}")),
+            Carried::Ended => ("ENDED", "revoked, not carried".to_string()),
+        };
+        out.push(format!(
+            "{state}\t{}\tgroup {}\t{}\tto {}\t{detail}{undone}",
+            l.scope_id,
+            l.group,
+            l.action_class,
+            l.valid_to
+                .map_or_else(|| "open".to_string(), |t| t.to_rfc3339()),
+        ));
+        if let (Carried::Moved(_), Some(end)) = (fate, o.to_ends) {
+            if l.valid_to.is_none_or(|t| t > end) {
+                out.push(format!(
+                    "NOTICE\t{}\tthe moved scope outlasts the new attachment (ends {})",
+                    l.scope_id,
+                    end.to_rfc3339()
+                ));
+            }
+        }
+    }
+    match &o.manifest {
+        Some(m) => out.push(format!(
+            "manifest {} (undo, while the old attachment is not detached: agent-scopes reverse \
+             --manifest {} --reason TEXT --apply --manifest-out FILE)",
             m.display(),
             m.display()
         )),

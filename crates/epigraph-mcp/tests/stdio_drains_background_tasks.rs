@@ -197,17 +197,17 @@ fn the_check_catches_the_pre_fix_shape_and_a_skipping_question_mark() {
 /// after its walk.
 fn cli_drain_violations(source: &str) -> Vec<String> {
     let code = normalized(source);
-    let Some(walk) = code.find("do_ingest_document_reporting(&server") else {
-        return vec!["no `do_ingest_document_reporting(&server` call".into()];
+    let Some(walk) = code.find("do_ingest_document_reporting(&host") else {
+        return vec!["no `do_ingest_document_reporting(&host` call".into()];
     };
     let after = &code[walk..];
-    let taken = after.find("=server.background_tasks();").and_then(|at| {
+    let taken = after.find("=host.ctx.background.clone();").and_then(|at| {
         let start = after[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
         after[start..at].strip_prefix("let").map(str::to_string)
     });
     let Some(name) = taken else {
         return vec![
-            "`let <name> = server.background_tasks();` is not taken after the walk".into(),
+            "`let <name> = host.ctx.background.clone();` is not taken after the walk".into(),
         ];
     };
     if after.contains(&format!("{name}.wait_idle(")) {
@@ -227,7 +227,7 @@ fn the_ingest_document_cli_drains_before_it_exits() {
     let violations = cli_drain_violations(&source);
     assert!(
         violations.is_empty(),
-        "the ingest-document CLI must wait for the server's background tasks (its embedding \
+        "the ingest-document CLI must wait for its context's background tasks (its embedding \
          loop) before it exits: {}",
         violations.join("; ")
     );
@@ -235,12 +235,12 @@ fn the_ingest_document_cli_drains_before_it_exits() {
 
 #[test]
 fn the_cli_check_catches_a_missing_drain() {
-    let before = "let (result, tenancy) = do_ingest_document_reporting(&server, viewer, \
+    let before = "let (result, tenancy) = do_ingest_document_reporting(&host, viewer, \
                   &extraction, None, choice).await?; println!(\"{text}\");";
     assert!(!cli_drain_violations(before).is_empty());
-    let fixed = "let (result, tenancy) = do_ingest_document_reporting(&server, viewer, \
+    let fixed = "let (result, tenancy) = do_ingest_document_reporting(&host, viewer, \
                  &extraction, None, choice).await?; \
-                 let background = server.background_tasks(); \
+                 let background = host.ctx.background.clone(); \
                  if background.active() > 0 { background.wait_idle(LIMIT).await; }";
     assert_eq!(cli_drain_violations(fixed), Vec::<String>::new());
 }

@@ -16,6 +16,18 @@
 //! Run order matters: evidence-phase first so edge-phase sees fresh source
 //! intervals.
 //!
+//! Both phases select claims that hold no BBA, so they work claim by claim:
+//! `--limit` and `--offset` count claims, a page holds every eligible row of
+//! each of its claims, and a claim's rows are wired and folded in one
+//! transaction. A row that fails rolls its claim back, so the claim is still
+//! selected by the next run. A claim left without a BBA (failed, or with
+//! nothing to wire) stays selected too, so advance `--offset` to the printed
+//! `next --offset`, not by `--limit`. Each phase has its own next offset:
+//! `--offset` needs one `--phase`.
+//!
+//! The exit code is 1 when any row or edge of any phase failed; the summary
+//! lines are printed either way.
+//!
 //! Phase 3 (`--phase rewire-edges`, never part of `all`): re-derives every
 //! ALREADY-wired edge-factor BBA from its source's current interval, so rows
 //! written under an older BBA shape (before #401's open-world discount) are
@@ -80,8 +92,9 @@ use epigraph_cli::edge_rewire::{
     running_binary_sha256, seed_from_waves, TargetedRunOptions, DEFAULT_EPSILON,
     DEFAULT_MAX_PASSES,
 };
+use epigraph_db::visibility::Viewer;
 use epigraph_service::ds_auto::{self, EdgeFactorOutcome};
-use sqlx::PgPool;
+use sqlx::{Acquire, PgPool};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -90,11 +103,14 @@ struct Cli {
     /// Which phase to run
     #[arg(long, value_enum, default_value_t = Phase::All)]
     phase: Phase,
-    /// Process at most N rows in each phase (0, the default, = unlimited).
-    /// Not in targeted mode, which takes its edges from the waves.
+    /// Process at most N claims in each phase, or N edges in rewire-edges
+    /// (0, the default, = unlimited). Not in targeted mode, which takes its
+    /// edges from the waves.
     #[arg(long)]
     limit: Option<usize>,
-    /// Skip first N rows (paginate; default 0). Not in targeted mode.
+    /// Skip the first N claims, or edges in rewire-edges (paginate with the
+    /// printed `next --offset`; default 0). Not with `--phase all`, whose
+    /// phases page separately, and not in targeted mode.
     #[arg(long)]
     offset: Option<usize>,
     /// Log what would be written without persisting
@@ -185,6 +201,15 @@ fn argv_problem(cli: &Cli) -> Option<String> {
             (cli.epsilon.is_some(), "--epsilon"),
         ]);
         if let Some(p) = refuse(targeted_only, "need targeted mode (--sources-from-waves)") {
+            return Some(p);
+        }
+        if let Some(p) = refuse(
+            named(&[(
+                cli.offset.unwrap_or(0) > 0 && cli.phase == Phase::All,
+                "--offset",
+            )]),
+            "needs one --phase (each phase has its own next offset)",
+        ) {
             return Some(p);
         }
         return refuse(
@@ -320,25 +345,38 @@ async fn main() {
         .await
         .expect("maintenance viewer");
     let viewer = session.viewer();
-    if let Err(e) = run(cli, maint.pool().clone(), viewer).await {
-        eprintln!("Error: {e}");
-        std::process::exit(1);
+    match run(cli, maint.pool().clone(), viewer).await {
+        Ok(0) => {}
+        Ok(failed) => {
+            eprintln!("backfill_factors: {failed} failed; see the warnings above");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
+/// Run the chosen phases; returns how many rows or edges failed.
 async fn run(
     cli: Cli,
     pool: sqlx::PgPool,
     viewer: &epigraph_db::visibility::Viewer,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut failed = 0;
     let (limit, offset) = (cli.limit.unwrap_or(0), cli.offset.unwrap_or(0));
     if matches!(cli.phase, Phase::All | Phase::Evidence) {
         let summary = run_evidence_phase(&pool, viewer, limit, offset, cli.dry_run).await?;
         println!("evidence phase: {summary}");
+        summary.print_paging("evidence", limit, offset, cli.dry_run);
+        failed += summary.failed;
     }
     if matches!(cli.phase, Phase::All | Phase::Edges) {
         let summary = run_edge_phase(&pool, viewer, limit, offset, cli.dry_run).await?;
         println!("edge phase: {summary}");
+        summary.print_paging("edge", limit, offset, cli.dry_run);
+        failed += summary.failed;
     }
     if cli.phase == Phase::RewireEdges && !cli.sources_from_waves.is_empty() {
         return run_targeted(&cli, &pool, viewer).await;
@@ -352,6 +390,7 @@ async fn run(
         };
         let summary = run_rewire_phase(&pool, viewer, &opts).await?;
         println!("rewire-edges phase: {summary}");
+        failed += summary.failed;
         if !cli.dry_run && summary.is_last_page(limit) {
             println!("rewire-edges paging: last page (fewer than --limit rows selected)");
         } else if !cli.dry_run && summary.eligible > 0 {
@@ -370,7 +409,7 @@ async fn run(
             }
         }
     }
-    Ok(())
+    Ok(failed)
 }
 
 fn create_new(path: &Path) -> Result<BufWriter<File>, Box<dyn std::error::Error>> {
@@ -400,12 +439,12 @@ fn read_edge_list(path: &Path) -> Result<BTreeSet<Uuid>, Box<dyn std::error::Err
 }
 
 /// `--phase rewire-edges --sources-from-waves ...`: predict (`--dry-run`) or
-/// apply the targeted rewire.
+/// apply the targeted rewire. Returns how many edges failed.
 async fn run_targeted(
     cli: &Cli,
     pool: &PgPool,
     viewer: &epigraph_db::visibility::Viewer,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<usize, Box<dyn std::error::Error>> {
     let mut records = Vec::new();
     for p in &cli.sources_from_waves {
         let f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -472,7 +511,7 @@ async fn run_targeted(
             std::io::Write::flush(&mut w)?;
             println!("predict report: {}", path.display());
         }
-        return Ok(());
+        return Ok(0);
     }
     let (Some(snapshot), Some(edge_rows)) = (&cli.snapshot, &cli.edge_rows) else {
         return Err("a real targeted rewire needs --snapshot and --edge-rows".into());
@@ -507,225 +546,329 @@ async fn run_targeted(
         report.unconverged_edges.len(),
         report.not_selectable
     );
-    Ok(())
+    Ok(report.passes.iter().map(|p| p.failed).sum())
 }
 
+/// What the evidence or the edge phase did. The counters are rows (evidence
+/// rows or edges) except `claims` and `claims_unwired`.
 #[derive(Default)]
 struct PhaseSummary {
+    /// The claims of this page.
+    claims: usize,
+    /// Of `claims`, those this run stored no BBA for: still selected, so the
+    /// next page starts after them.
+    claims_unwired: usize,
     eligible: usize,
     wired: usize,
     skipped_source_factorless: usize,
     skipped_non_epistemic: usize,
     skipped_vacuous: usize,
     skipped_candidate: usize,
+    /// Retracted between the selection and the edge's turn.
+    skipped_not_in_force: usize,
+    /// Every row of a claim whose transaction did not commit.
     failed: usize,
+}
+
+impl PhaseSummary {
+    fn of_page<R>(claims: &[(Uuid, Vec<R>)]) -> Self {
+        Self {
+            claims: claims.len(),
+            eligible: claims.iter().map(|(_, rows)| rows.len()).sum(),
+            ..Self::default()
+        }
+    }
+
+    /// Add one claim's result: `Err` holds the number of its rows.
+    fn add_claim(&mut self, result: Result<Self, usize>) {
+        let done = result.unwrap_or_else(|failed| Self {
+            failed,
+            ..Self::default()
+        });
+        self.claims_unwired += usize::from(done.wired == 0);
+        self.wired += done.wired;
+        self.skipped_source_factorless += done.skipped_source_factorless;
+        self.skipped_non_epistemic += done.skipped_non_epistemic;
+        self.skipped_vacuous += done.skipped_vacuous;
+        self.skipped_candidate += done.skipped_candidate;
+        self.skipped_not_in_force += done.skipped_not_in_force;
+        self.failed += done.failed;
+    }
+
+    /// Where a `--limit` run goes on.
+    fn print_paging(&self, phase: &str, limit: usize, offset: usize, dry_run: bool) {
+        if limit == 0 || dry_run {
+            return;
+        }
+        if self.claims < limit {
+            println!("{phase} paging: last page (fewer than --limit claims selected)");
+        } else {
+            println!(
+                "{phase} paging: next --offset {}",
+                offset + self.claims_unwired
+            );
+        }
+    }
 }
 
 impl std::fmt::Display for PhaseSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "eligible={} wired={} skipped_source_factorless={} skipped_non_epistemic={} skipped_vacuous={} skipped_candidate={} failed={}",
+            "claims={} claims_unwired={} eligible={} wired={} skipped_source_factorless={} skipped_non_epistemic={} skipped_vacuous={} skipped_candidate={} skipped_not_in_force={} failed={}",
+            self.claims,
+            self.claims_unwired,
             self.eligible,
             self.wired,
             self.skipped_source_factorless,
             self.skipped_non_epistemic,
             self.skipped_vacuous,
             self.skipped_candidate,
+            self.skipped_not_in_force,
             self.failed
         )
     }
 }
 
+/// `rows`, which arrive ordered by claim, as one group per claim.
+fn by_claim<R>(rows: Vec<R>, claim_of: impl Fn(&R) -> Uuid) -> Vec<(Uuid, Vec<R>)> {
+    let mut out: Vec<(Uuid, Vec<R>)> = Vec::new();
+    for row in rows {
+        let claim = claim_of(&row);
+        match out.last_mut() {
+            Some((c, group)) if *c == claim => group.push(row),
+            _ => out.push((claim, vec![row])),
+        }
+    }
+    out
+}
+
+/// `(evidence, claim, signer, evidence_type, extraction_target)`.
+type EvidenceRow = (Uuid, Uuid, Uuid, String, Option<String>);
+/// `(edge, author, source, target, relationship)`: `author` is the source
+/// claim's author (`EDGE_QUERY`, ruling R-49), never the edge's signer.
+type EdgeRow = (Uuid, Uuid, Uuid, Uuid, String);
+
 /// Evidence-phase eligibility: factorless claim, evidence row not telemetry,
-/// not a textbook hierarchical-tree internal (L0/L1/L2 or malformed chapter
-/// path), evidence has a signer.
+/// not a textbook hierarchical-tree internal (L0/L1/L2, or a chapter path such
+/// as "Introductory Business Statistics 2e > Ch 2 > ..." that older ingests
+/// wrote as the extraction target), evidence has a signer.
+///
+/// `$1`/`$2` page by claim, never by row: a page holds every eligible row of
+/// each of its claims, because wiring one of them takes the claim out of the
+/// selection.
 const EVIDENCE_QUERY: &str = r#"
-SELECT ev.id, ev.claim_id, ev.signer_id, ev.evidence_type::text,
-       ev.properties->>'extraction_target' AS extr_tgt
-FROM evidence ev
-JOIN claims c ON c.id = ev.claim_id
-WHERE c.is_current
-  AND NOT EXISTS (SELECT 1 FROM mass_functions mf WHERE mf.claim_id = c.id)
-  AND ev.signer_id IS NOT NULL
-  AND NOT (
-    -- telemetry: untyped observation rows
-    ev.evidence_type = 'observation'
-    AND ev.properties->>'type' IS NULL
-    AND ev.properties->>'extraction_target' IS NULL
-  )
-  AND COALESCE(ev.properties->>'extraction_target','') NOT IN ('level_0','level_1','level_2')
-  AND (
-    ev.properties->>'extraction_target' IS NULL
-    OR ev.properties->>'extraction_target' IN ('level_3')
-    OR ev.properties->>'extraction_target' !~ '^level_[0-9]'
-  )
-ORDER BY ev.claim_id, ev.created_at
-LIMIT $1 OFFSET $2
+WITH eligible AS (
+  SELECT ev.id, ev.claim_id, ev.signer_id, ev.evidence_type::text AS evidence_type,
+         ev.properties->>'extraction_target' AS extr_tgt, ev.created_at
+  FROM evidence ev
+  JOIN claims c ON c.id = ev.claim_id
+  WHERE c.is_current
+    AND NOT EXISTS (SELECT 1 FROM mass_functions mf WHERE mf.claim_id = c.id)
+    AND ev.signer_id IS NOT NULL
+    AND NOT (
+      -- telemetry: untyped observation rows
+      ev.evidence_type = 'observation'
+      AND ev.properties->>'type' IS NULL
+      AND ev.properties->>'extraction_target' IS NULL
+    )
+    AND COALESCE(ev.properties->>'extraction_target','') NOT IN ('level_0','level_1','level_2')
+    AND (
+      ev.properties->>'extraction_target' IS NULL
+      OR ev.properties->>'extraction_target' IN ('level_3')
+      OR ev.properties->>'extraction_target' !~ '^level_[0-9]'
+    )
+    AND COALESCE(ev.properties->>'extraction_target','') NOT LIKE '%>%'
+), page AS (
+  SELECT DISTINCT claim_id FROM eligible ORDER BY claim_id LIMIT $1 OFFSET $2
+)
+SELECT id, claim_id, signer_id, evidence_type, extr_tgt
+FROM eligible JOIN page USING (claim_id)
+ORDER BY claim_id, created_at, id
 "#;
+
+/// `limit` and `offset` as the queries bind them (0 = unlimited).
+fn page_binds(limit: usize, offset: usize) -> (i64, i64) {
+    let limit = if limit == 0 { usize::MAX } else { limit };
+    (
+        i64::try_from(limit).unwrap_or(i64::MAX),
+        i64::try_from(offset).unwrap_or(i64::MAX),
+    )
+}
 
 async fn run_evidence_phase(
     pool: &PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
+    viewer: &Viewer,
     limit: usize,
     offset: usize,
     dry_run: bool,
 ) -> Result<PhaseSummary, Box<dyn std::error::Error>> {
-    let lim: i64 = if limit == 0 { i64::MAX } else { limit as i64 };
-    let off: i64 = offset as i64;
-    let rows: Vec<(Uuid, Uuid, Uuid, String, Option<String>)> = sqlx::query_as(EVIDENCE_QUERY)
+    let (lim, off) = page_binds(limit, offset);
+    let rows: Vec<EvidenceRow> = sqlx::query_as(EVIDENCE_QUERY)
         .bind(lim)
         .bind(off)
         .fetch_all(pool)
         .await?;
-
-    // Also filter: chapter-path strings in extraction_target (e.g.
-    // "Introductory Business Statistics 2e > Ch 2 > ...") are mis-tagged
-    // hierarchical tree internals from older ingests.
-    let eligible: Vec<_> = rows
-        .into_iter()
-        .filter(|(_, _, _, _, extr)| {
-            extr.as_ref()
-                .is_none_or(|s| s.is_empty() || s == "level_3" || !s.contains('>'))
-        })
-        .collect();
-
-    let mut summary = PhaseSummary {
-        eligible: eligible.len(),
-        ..PhaseSummary::default()
-    };
+    let claims = by_claim(rows, |r| r.1);
+    let mut summary = PhaseSummary::of_page(&claims);
     if dry_run {
         println!(
             "DRY RUN: would wire {} evidence rows (showing first 5):",
             summary.eligible
         );
-        for (eid, cid, sid, etype, extr) in eligible.iter().take(5) {
+        for (eid, cid, sid, etype, extr) in claims.iter().flat_map(|(_, r)| r).take(5) {
             println!("  evidence={eid} claim={cid} signer={sid} type={etype} extr={extr:?}");
         }
         return Ok(summary);
     }
-
-    for (evidence_id, claim_id, signer_id, evidence_type, _extr) in eligible {
-        // The served calibration (`CALIBRATION_PATH`, else the compiled-in
-        // copy), never a cwd file with a 0.7 fallback (backlog d83b998a).
-        let weight = epigraph_engine::calibration::CalibrationConfig::cached()
-            .get_evidence_type_weight(&evidence_type);
-        // An operator backfill on the DSN the operator supplies — in practice a
-        // superuser, where a tenancy stamp is inert. The acquire is mechanical: it
-        // moves each row's wiring onto ONE connection instead of a checkout per
-        // statement, which is also what makes the savepoint inside the helper
-        // meaningful.
-        let mut conn = match pool.acquire().await {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("  skip: could not acquire a connection: {e}");
-                continue;
-            }
-        };
-        // A hypothesis's evidence goes on its status frame, as every other
-        // evidence writer files it (backlog 4146768d).
-        let file_on = match epigraph_engine::promotion::hypothesis_filing_frame(
-            &mut conn, viewer, claim_id,
-        )
-        .await
-        {
-            Ok(frame) => frame.map(|f| f.id),
-            Err(e) => {
-                tracing::warn!(claim=%claim_id, evidence=%evidence_id, "evidence wire failed: {e}");
-                summary.failed += 1;
-                continue;
-            }
-        };
-        match ds_auto::auto_wire_ds_update_filed_on(
-            &mut conn,
-            viewer,
-            claim_id,
-            signer_id,
-            1.0, // confidence: only evidence-type weight shapes the BBA
-            weight,
-            true, // existing ingest semantics: evidence supports its claim
-            Some(&evidence_type),
-            Some(evidence_id),
-            // No truth_value seed: a factorless claim's truth_value may already
-            // be derived from the very evidence this backfills, so seeding it
-            // would count that evidence twice (drain U026, operator Q3).
-            false,
-            file_on,
-        )
-        .await
-        {
-            Ok(_) => summary.wired += 1,
-            Err(e) => {
-                tracing::warn!(claim=%claim_id, evidence=%evidence_id, "evidence wire failed: {e}");
-                summary.failed += 1;
-            }
-        }
+    for (claim, rows) in &claims {
+        let result = wire_claim_evidence(pool, viewer, rows).await;
+        summary.add_claim(result.map_err(|e| {
+            tracing::warn!(%claim, "evidence wire failed, the claim is rolled back: {e}");
+            rows.len()
+        }));
     }
     Ok(summary)
 }
 
+/// Wire every evidence row of one claim in one transaction: all or none.
+///
+/// Each row runs under a savepoint, and a row that fails is tried again after
+/// the others: a row that may not enter the claim's cache fails while it is
+/// the claim's only input and succeeds once another row is stored.
+async fn wire_claim_evidence(
+    pool: &PgPool,
+    viewer: &Viewer,
+    rows: &[EvidenceRow],
+) -> Result<PhaseSummary, String> {
+    let mut tx = pool.begin().await.map_err(|e| format!("begin: {e}"))?;
+    let mut pending: Vec<&EvidenceRow> = rows.iter().collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut again = Vec::new();
+        let mut last_error = String::new();
+        for row in pending {
+            let mut sp = tx.begin().await.map_err(|e| format!("savepoint: {e}"))?;
+            match wire_evidence_row(&mut sp, viewer, row).await {
+                Ok(()) => sp.commit().await.map_err(|e| format!("release: {e}"))?,
+                Err(e) => {
+                    sp.rollback().await.map_err(|e| format!("rollback: {e}"))?;
+                    last_error = format!("evidence {}: {e}", row.0);
+                    again.push(row);
+                }
+            }
+        }
+        if again.len() == before {
+            return Err(last_error);
+        }
+        pending = again;
+    }
+    tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+    Ok(PhaseSummary {
+        wired: rows.len(),
+        ..PhaseSummary::default()
+    })
+}
+
+async fn wire_evidence_row(
+    conn: &mut sqlx::PgConnection,
+    viewer: &Viewer,
+    (evidence_id, claim_id, signer_id, evidence_type, _extr): &EvidenceRow,
+) -> Result<(), String> {
+    // The served calibration (`CALIBRATION_PATH`, else the compiled-in
+    // copy), never a cwd file with a 0.7 fallback (backlog d83b998a).
+    let weight = epigraph_engine::calibration::CalibrationConfig::cached()
+        .get_evidence_type_weight(evidence_type);
+    // A hypothesis's evidence goes on its status frame, as every other
+    // evidence writer files it (backlog 4146768d).
+    let file_on = epigraph_engine::promotion::hypothesis_filing_frame(conn, viewer, *claim_id)
+        .await
+        .map_err(|e| format!("filing frame: {e}"))?
+        .map(|f| f.id);
+    ds_auto::auto_wire_ds_update_filed_on(
+        conn,
+        viewer,
+        *claim_id,
+        *signer_id,
+        1.0, // confidence: only evidence-type weight shapes the BBA
+        weight,
+        true, // existing ingest semantics: evidence supports its claim
+        Some(evidence_type),
+        Some(*evidence_id),
+        // No truth_value seed: a factorless claim's truth_value may already
+        // be derived from the very evidence this backfills, so seeding it
+        // would count that evidence twice (drain U026, operator Q3).
+        false,
+        file_on,
+    )
+    .await
+    .map(|_| ())
+}
+
 async fn run_edge_phase(
     pool: &PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
+    viewer: &Viewer,
     limit: usize,
     offset: usize,
     dry_run: bool,
 ) -> Result<PhaseSummary, Box<dyn std::error::Error>> {
-    let lim: i64 = if limit == 0 { i64::MAX } else { limit as i64 };
-    let off: i64 = offset as i64;
-    let rows: Vec<(Uuid, Uuid, Uuid, Uuid, String)> = sqlx::query_as(EDGE_QUERY)
+    let (lim, off) = page_binds(limit, offset);
+    let rows: Vec<EdgeRow> = sqlx::query_as(EDGE_QUERY)
         .bind(lim)
         .bind(off)
         .fetch_all(pool)
         .await?;
-
-    let mut summary = PhaseSummary {
-        eligible: rows.len(),
-        ..PhaseSummary::default()
-    };
-
+    let claims = by_claim(rows, |r| r.3);
+    let mut summary = PhaseSummary::of_page(&claims);
     if dry_run {
         println!(
             "DRY RUN: would attempt {} edge factors (showing first 5):",
             summary.eligible
         );
-        for (eid, author, src, tgt, rel) in rows.iter().take(5) {
+        for (eid, author, src, tgt, rel) in claims.iter().flat_map(|(_, r)| r).take(5) {
             println!("  edge={eid} author={author} {src} —[{rel}]→ {tgt}");
         }
         return Ok(summary);
     }
-
-    // `author`: the source claim's author (`EDGE_QUERY`, ruling R-49), never
-    // the edge's signer.
-    for (edge_id, author, source_id, target_id, relationship) in rows {
-        let mut conn = match pool.acquire().await {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("  skip: could not acquire a connection: {e}");
-                continue;
-            }
-        };
-        match ds_auto::auto_wire_ds_for_edge(
-            &mut conn,
-            viewer,
-            edge_id,
-            author,
-            source_id,
-            target_id,
-            &relationship,
-        )
-        .await
-        {
-            Ok(EdgeFactorOutcome::Wired) => summary.wired += 1,
-            Ok(EdgeFactorOutcome::SourceFactorless) => summary.skipped_source_factorless += 1,
-            Ok(EdgeFactorOutcome::NonEpistemic) => summary.skipped_non_epistemic += 1,
-            Ok(EdgeFactorOutcome::Vacuous) => summary.skipped_vacuous += 1,
-            Ok(EdgeFactorOutcome::Candidate) => summary.skipped_candidate += 1,
-            Err(e) => {
-                tracing::warn!(edge=%edge_id, target=%target_id, "edge wire failed: {e}");
-                summary.failed += 1;
-            }
-        }
+    for (target, rows) in &claims {
+        let result = wire_claim_edges(pool, viewer, rows).await;
+        summary.add_claim(result.map_err(|e| {
+            tracing::warn!(%target, "edge wire failed, the target is rolled back: {e}");
+            rows.len()
+        }));
     }
     Ok(summary)
+}
+
+/// Wire every edge into one target in one transaction: all or none.
+async fn wire_claim_edges(
+    pool: &PgPool,
+    viewer: &Viewer,
+    rows: &[EdgeRow],
+) -> Result<PhaseSummary, String> {
+    let mut done = PhaseSummary::default();
+    let mut tx = pool.begin().await.map_err(|e| format!("begin: {e}"))?;
+    for (edge_id, author, source_id, target_id, relationship) in rows {
+        let outcome = ds_auto::auto_wire_ds_for_edge(
+            &mut tx,
+            viewer,
+            *edge_id,
+            *author,
+            *source_id,
+            *target_id,
+            relationship,
+        )
+        .await
+        .map_err(|e| format!("edge {edge_id}: {e}"))?;
+        *match outcome {
+            EdgeFactorOutcome::Wired => &mut done.wired,
+            EdgeFactorOutcome::SourceFactorless => &mut done.skipped_source_factorless,
+            EdgeFactorOutcome::NonEpistemic => &mut done.skipped_non_epistemic,
+            EdgeFactorOutcome::Vacuous => &mut done.skipped_vacuous,
+            EdgeFactorOutcome::Candidate => &mut done.skipped_candidate,
+            EdgeFactorOutcome::NotInForce => &mut done.skipped_not_in_force,
+        } += 1;
+    }
+    tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+    Ok(done)
 }

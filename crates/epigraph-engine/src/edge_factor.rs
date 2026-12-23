@@ -69,6 +69,9 @@ pub enum EdgeFactorOutcome {
     /// (migration 417, backlog d24e7189): nothing was stored. Committing it
     /// (`candidate_review`) wires it then.
     Candidate,
+    /// The edge is retracted, or the session finds no such edge: nothing was
+    /// stored.
+    NotInForce,
 }
 
 /// Auto-wire DS for an **epistemic edge** treated as a factor on the target claim.
@@ -169,6 +172,15 @@ pub async fn auto_wire_ds_for_edge_with(
     .map_err(|e| format!("candidate state check: {e}"))?
     {
         return Ok(EdgeWire::done(EdgeFactorOutcome::Candidate));
+    }
+    // A retracted edge contributes no mass either. Decided on the edge row,
+    // held until this transaction ends, so a concurrent retraction either is
+    // seen here or waits and then deletes what this stores.
+    if !EdgeRepository::lock_in_force(&mut *conn, edge_id)
+        .await
+        .map_err(|e| format!("edge in-force check: {e}"))?
+    {
+        return Ok(EdgeWire::done(EdgeFactorOutcome::NotInForce));
     }
 
     let source_row =

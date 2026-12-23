@@ -352,6 +352,46 @@ mod served_binary {
         }
     }
 
+    /// Backlog 8ec97b71: a statement past the timeout is cancelled and its
+    /// connection still serves, and with nothing configured the pool carries
+    /// the five-minute default.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_slow_statement_on_the_request_pool_is_cancelled(pool: PgPool) {
+        let url = fixture::database_url_for(&pool).await;
+        let connect = |timeout: Option<&'static str>| {
+            epigraph_db::ScopedPool::connect_with_options(
+                &url,
+                epigraph_db::SessionGucMode::from_env(""),
+                epigraph_api::serving::RequestPoolSettings::parse(None, timeout)
+                    .expect("valid settings")
+                    .pool_options(),
+            )
+        };
+        let scoped = connect(Some("300")).await.expect("connect");
+        let mut conn = scoped.inner().acquire().await.expect("acquire");
+        let started = std::time::Instant::now();
+        let err = sqlx::query("SELECT pg_sleep(20)")
+            .execute(&mut *conn)
+            .await
+            .expect_err("a statement past the timeout must be cancelled");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let code = err
+            .as_database_error()
+            .and_then(|e| e.code().map(|c| c.into_owned()));
+        assert_eq!(code.as_deref(), Some("57014"), "{err}");
+        sqlx::query("SELECT 1")
+            .execute(&mut *conn)
+            .await
+            .expect("the connection still serves");
+
+        let default = connect(None).await.expect("connect");
+        let shown: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(default.inner())
+            .await
+            .expect("show");
+        assert_eq!(shown, "5min");
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn sigterm_drains_and_exits_zero(pool: PgPool) {
         let mut server = start(&pool, &[("EPIGRAPH_SHUTDOWN_GRACE_SECS", "5")]).await;

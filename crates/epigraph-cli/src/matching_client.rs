@@ -9,10 +9,12 @@
 //! [`VerifierClient`]: epigraph_engine::matching::verifier::VerifierClient
 //! [`RerankSummary::per_pair_verdicts`]: crate::rerank::RerankSummary::per_pair_verdicts
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use epigraph_engine::matching::verifier::{Verdict, VerifierClient, REJECTED_RELATIONSHIP};
+use epigraph_engine::matching::verifier::{
+    Verdict, VerifierClient, VerifyReport, REJECTED_RELATIONSHIP,
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -151,6 +153,24 @@ pub fn align_verdicts(
         .collect()
 }
 
+/// The pairs of `sent` the reranker returned no row for. Every one of them
+/// reached the model, so unlike a pair that was filtered out beforehand it is
+/// worth asking about again. Orientation does not matter.
+fn unanswered_pairs(
+    sent: &[(Uuid, Uuid)],
+    per_pair_verdicts: &[PerPairVerdict],
+) -> Vec<(Uuid, Uuid)> {
+    let ordered = |a: Uuid, b: Uuid| if a < b { (a, b) } else { (b, a) };
+    let answered: HashSet<(Uuid, Uuid)> = per_pair_verdicts
+        .iter()
+        .map(|v| ordered(v.source_id, v.target_id))
+        .collect();
+    sent.iter()
+        .copied()
+        .filter(|&(a, b)| !answered.contains(&ordered(a, b)))
+        .collect()
+}
+
 /// Did this rerank call reach the model for at least one pair and come back
 /// with a usable answer for **none** of them?
 ///
@@ -177,7 +197,8 @@ pub fn align_verdicts(
 ///
 /// A *partial* failure is deliberately not flagged: some real answers came back,
 /// those are findings, and the unanswered remainder is reported through
-/// `RunReport::skipped_no_verdict`. An honest batch of `valid: false` answers is
+/// `RunReport::unanswered_pairs`, whose seeds the sweep leaves unstamped so the
+/// next one asks again. An honest batch of `valid: false` answers is
 /// likewise not flagged — `rerank_inner` pushes rejections into
 /// `per_pair_verdicts` too, so "the model said no to everything" is a result,
 /// not an outage.
@@ -202,8 +223,12 @@ pub fn is_total_verifier_outage(summary: &RerankSummary) -> bool {
 #[async_trait]
 impl VerifierClient for RerankBridgesClient {
     async fn verify(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Option<Verdict>>> {
+        Ok(self.verify_reporting(pairs).await?.slots)
+    }
+
+    async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
         if pairs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(VerifyReport::default());
         }
 
         // Canonical-order dedup before insertion: the reranker's internal
@@ -256,6 +281,10 @@ impl VerifierClient for RerankBridgesClient {
             candidates
         };
 
+        let sent: Vec<(Uuid, Uuid)> = candidates
+            .iter()
+            .map(|c| (c.source_id, c.target_id))
+            .collect();
         let summary = rerank_candidates(&self.pool, candidates, &self.config)
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
@@ -275,7 +304,10 @@ impl VerifierClient for RerankBridgesClient {
             );
         }
 
-        Ok(align_verdicts(pairs, summary.per_pair_verdicts))
+        Ok(VerifyReport {
+            unanswered: unanswered_pairs(&sent, &summary.per_pair_verdicts),
+            slots: align_verdicts(pairs, summary.per_pair_verdicts),
+        })
     }
 }
 
@@ -397,7 +429,7 @@ mod tests {
 
     /// A partial failure is a real result plus a shortfall, not an outage: the
     /// answers that did arrive are findings and must be acted on. The
-    /// unanswered remainder is reported via `RunReport::skipped_no_verdict`.
+    /// unanswered remainder is reported via `RunReport::unanswered_pairs`.
     #[test]
     fn a_partial_batch_failure_is_not_an_outage() {
         let a = Uuid::new_v4();
@@ -412,6 +444,21 @@ mod tests {
             !is_total_verifier_outage(&summary),
             "one real answer means the model was reachable; do not fail the run"
         );
+    }
+
+    /// Only a pair that was sent and got no row back is unanswered: a
+    /// rejection is an answer, an answer in the other orientation counts, and
+    /// a pair the reranker never sent is not in the list at all.
+    #[test]
+    fn unanswered_pairs_are_the_sent_ones_without_a_row() {
+        let [a, b, c, d] = [(); 4].map(|()| Uuid::new_v4());
+        let sent = [(a, b), (a, c), (a, d)];
+        assert_eq!(
+            unanswered_pairs(&sent, &[per_pair(b, a, true), per_pair(a, c, false)]),
+            vec![(a, d)]
+        );
+        assert_eq!(unanswered_pairs(&sent, &[]), sent.to_vec());
+        assert!(unanswered_pairs(&[], &[per_pair(a, b, true)]).is_empty());
     }
 
     /// Alignment is by canonical pair, so a verdict reported in the opposite

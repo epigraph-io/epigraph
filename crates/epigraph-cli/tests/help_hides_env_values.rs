@@ -137,11 +137,6 @@ const BINS: &[(&str, Option<&str>, &str)] = &[
         "src/bin/ingest_document.rs",
     ),
     (
-        "method_search",
-        Some(env!("CARGO_BIN_EXE_method_search")),
-        "src/bin/method_search.rs",
-    ),
-    (
         "epigraph-privatize",
         Some(env!("CARGO_BIN_EXE_epigraph-privatize")),
         "src/bin/privatize.rs",
@@ -155,6 +150,11 @@ const BINS: &[(&str, Option<&str>, &str)] = &[
         "rebuild_moved_beta_tracks",
         Some(env!("CARGO_BIN_EXE_rebuild_moved_beta_tracks")),
         "src/bin/rebuild_moved_beta_tracks.rs",
+    ),
+    (
+        "recompute_theme_centroids",
+        Some(env!("CARGO_BIN_EXE_recompute_theme_centroids")),
+        "src/bin/recompute_theme_centroids.rs",
     ),
     (
         "replay_beta_track",

@@ -4890,7 +4890,7 @@ impl PrivatizationRepository {
         //     centroid that still averaged that vector, and a ONE-member
         //     theme's centroid WAS that vector. The membership is dropped and
         //     each affected theme recomputed here, in the seal's transaction,
-        //     with `recompute_centroid_for_theme`'s definitions. Written
+        //     with `ClaimThemeRepository::recompute_centroids`' definitions. Written
         //     unconditionally, so a theme left with no embedded member gets a
         //     NULL centroid and a zero count rather than keeping the sealed
         //     vector (it is unassignable until it is settled, below, which

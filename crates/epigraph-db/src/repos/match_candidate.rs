@@ -58,6 +58,10 @@ pub struct UpsertOutcome {
     /// verdict the caller attempted to write: a mismatch means the row was
     /// already decided and the gate preserved the decided verdict.
     pub verifier_verdict: Option<String>,
+    /// The row was already decided (`decided_at` set) when the statement ran,
+    /// so its `status` and verdict stand as the decision left them. A caller
+    /// must write no edge for such a row: the decide and retire writers own it.
+    pub decided: bool,
 }
 
 impl UpsertOutcome {
@@ -192,7 +196,8 @@ impl MatchCandidateRepo {
     /// pass" and leave any existing values intact (hence `COALESCE`) — they do
     /// not mean "erase what is there".
     ///
-    /// Returns the row id plus the verdict **as actually persisted**. When that
+    /// Returns the row id, whether the row was already decided, and the
+    /// verdict **as actually persisted**. When that
     /// differs from the `verdict` argument, the gate suppressed the write;
     /// callers surface that as telemetry rather than an error, because a
     /// 1000-candidate sweep must not abort on a routine expected condition.
@@ -208,8 +213,35 @@ impl MatchCandidateRepo {
         verdict: Option<&str>,
         rationale: Option<&str>,
     ) -> sqlx::Result<UpsertOutcome> {
+        let mut conn = self.pool.acquire().await?;
+        Self::upsert_conn(
+            &mut conn, claim_a, claim_b, score, features, status, run_id, verdict, rationale,
+        )
+        .await
+    }
+
+    /// [`Self::upsert`] on a connection the caller owns, so the matcher can
+    /// write the candidate and its edge on ONE transaction. The row stays
+    /// locked until that transaction ends, so a concurrent decide or
+    /// retirement waits for both. The pool form above delegates here, so there
+    /// is one statement.
+    ///
+    /// # Errors
+    /// The statement's error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_conn(
+        conn: &mut sqlx::PgConnection,
+        claim_a: Uuid,
+        claim_b: Uuid,
+        score: f32,
+        features: serde_json::Value,
+        status: &str,
+        run_id: Option<Uuid>,
+        verdict: Option<&str>,
+        rationale: Option<&str>,
+    ) -> sqlx::Result<UpsertOutcome> {
         debug_assert!(claim_a < claim_b, "callers must pass canonical order");
-        let (id, verifier_verdict): (Uuid, Option<String>) = sqlx::query_as(
+        let (id, verifier_verdict, decided): (Uuid, Option<String>, bool) = sqlx::query_as(
             "INSERT INTO match_candidates
                 (claim_a, claim_b, score, features, status, matcher_run_id,
                  verifier_verdict, verifier_rationale)
@@ -238,7 +270,7 @@ impl MatchCandidateRepo {
              -- decided_at / decided_by are deliberately absent from this SET
              -- list: omitted columns are left untouched by ON CONFLICT, which
              -- is exactly the desired behaviour. Do not add them.
-             RETURNING id, verifier_verdict",
+             RETURNING id, verifier_verdict, decided_at IS NOT NULL",
         )
         .bind(claim_a)
         .bind(claim_b)
@@ -248,12 +280,40 @@ impl MatchCandidateRepo {
         .bind(run_id)
         .bind(verdict)
         .bind(rationale)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         Ok(UpsertOutcome {
             id,
             verifier_verdict,
+            decided,
         })
+    }
+
+    /// Which of `pairs` (each `(least, greatest)`, as the table stores them)
+    /// have a candidate that is already decided (`decided_at` set, the
+    /// discriminator [`Self::upsert`] freezes on). The matcher asks before it
+    /// spends a verifier call: an answer about such a pair could change
+    /// nothing.
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn decided_pairs(
+        &self,
+        pairs: &[(Uuid, Uuid)],
+    ) -> sqlx::Result<std::collections::HashSet<(Uuid, Uuid)>> {
+        let (a, b): (Vec<Uuid>, Vec<Uuid>) = pairs.iter().copied().unzip();
+        let decided: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT m.claim_a, m.claim_b
+             FROM match_candidates m
+             JOIN unnest($1::uuid[], $2::uuid[]) AS p(a, b)
+               ON m.claim_a = p.a AND m.claim_b = p.b
+             WHERE m.decided_at IS NOT NULL",
+        )
+        .bind(&a)
+        .bind(&b)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(decided.into_iter().collect())
     }
 
     pub async fn get(&self, id: Uuid) -> sqlx::Result<MatchCandidateRow> {
@@ -491,7 +551,7 @@ impl MatchCandidateRepo {
     /// through `MatchCandidateRepo::promote_if_pending` / `promote_if_pending_conn`
     /// and `EdgeRepository::create_symmetric_if_absent_signed_conn`, and the
     /// matcher's auto-promote, `epigraph-engine/src/matching/policy.rs::write_edge`,
-    /// through `EdgeRepository::create_symmetric_if_absent`) never call
+    /// through `EdgeRepository::create_symmetric_if_absent_conn`) never call
     /// `auto_wire_edge_if_epistemic`, so today that count is 0 — but
     /// `epigraph-engine/src/retraction_cascade.rs` documents why leaving one
     /// behind is unrecoverable: `auto_wire_edge_if_epistemic` short-circuits on

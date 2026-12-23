@@ -10,7 +10,7 @@
 
 use epigraph_jobs::{
     async_trait, ConfigurableEmbeddingHandler, EmbeddingJobError, EmbeddingJobService,
-    EmbeddingTokenUsage, EpiGraphJob, Job, JobHandler,
+    EmbeddingTokenUsage, EpiGraphJob, Job, JobError, JobHandler,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -67,6 +67,45 @@ fn embedding_job(claim_id: Uuid) -> Job {
         "embedding_generation",
         serde_json::to_value(EpiGraphJob::EmbeddingGeneration { claim_id }).unwrap(),
     )
+}
+
+/// A rate limit and an unavailable provider hit every queued claim alike, so
+/// the handler reports them as a provider outage, which uses up no attempt
+/// (backlog c1cea5b6). The rate limit's retry-after is passed on.
+#[tokio::test]
+async fn a_rate_limit_and_an_unavailable_provider_are_an_outage() {
+    for (error, want) in [
+        (
+            EmbeddingJobError::RateLimitExceeded {
+                retry_after_secs: 30,
+            },
+            30,
+        ),
+        (
+            EmbeddingJobError::ProviderUnavailable {
+                message: "HTTP 503".to_string(),
+            },
+            0,
+        ),
+    ] {
+        let handler = ConfigurableEmbeddingHandler::new(Arc::new(Service {
+            text: Some("text".to_string()),
+            check: None,
+            error: Some(error),
+        }));
+        let err = handler
+            .handle(&embedding_job(Uuid::new_v4()))
+            .await
+            .expect_err("the provider is down");
+        assert!(
+            matches!(
+                err,
+                JobError::ProviderUnavailable { retry_after_secs, .. } if retry_after_secs == want
+            ),
+            "{err:?}"
+        );
+        assert!(err.should_retry());
+    }
 }
 
 /// Whether the handler's error for this service is retryable.
