@@ -122,8 +122,6 @@ const ATLAS_DEPENDENTS: &[(&str, &[&str])] = &[
 /// tree that added this test; lower an entry when a move removes references,
 /// and delete it at zero.
 const REFERENCE_CEILINGS: &[(&str, usize)] = &[
-    ("crates/epigraph-api/src/errors.rs", 1),
-    ("crates/epigraph-api/src/routes/claims.rs", 1),
     // 3 -> 1: the scope table and the listing rule moved to
     // `epigraph_service::catalog` (backlog 7299e380); the one left is the
     // tool list, the MCP router's.
