@@ -2751,6 +2751,25 @@ impl World {
         .expect("seal");
     }
 
+    async fn sealed(&self, claim: Uuid) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM claim_encryption WHERE claim_id = $1)")
+            .bind(claim)
+            .fetch_one(&self.pool)
+            .await
+            .expect("sealed")
+    }
+
+    async fn reads(&self, v: &Viewer, claim: Uuid) -> bool {
+        let mut read = self.app.read_as(v).await.expect("read");
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE id = $1")
+            .bind(claim)
+            .fetch_one(&mut *read)
+            .await
+            .expect("count");
+        read.commit().await.expect("end");
+        n == 1
+    }
+
     /// Everything the database keeps with `claim`, its record included.
     async fn kept(&self, claim: Uuid) -> String {
         let record: Option<String> = sqlx::query_scalar(
@@ -2898,6 +2917,103 @@ async fn a_seal_takes_the_vector_the_challenge_text_and_the_lesson(pool: PgPool)
         (0, gone.clone(), gone.clone(), gone)
     );
     assert_eq!(said(settled[1]).await, whole, "another claim's stay");
+}
+
+/// A seal waits for the resolutions being written about those it takes, also
+/// by a resolver who cannot read the sealed claim, and takes their words too,
+/// however often a new one appears while it waits.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_takes_the_words_of_resolutions_written_while_it_waits(pool: PgPool) {
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(500));
+    let w = world(pool).await;
+    let (_, one) = w.second_team().await;
+    let two = fixture::verb_team_group(&w.pool, "rac-two", w.alice).await;
+    let (a, b) = (w.public("a").await, w.public("b").await);
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let r = w
+            .act(w.bob, conflict(a, b, a), "accepted", "WORDS")
+            .await
+            .expect("bob reads both")
+            .resolution_claim_id;
+        held.push((r, w.challenge(w.stranger, r).await));
+    }
+    // The seal locks by id: it meets the first one before the last one.
+    held.sort_unstable();
+    let ((first, on_first), (last, _)) = (held[0], held[1]);
+    w.home(&[a], one, GROUP).await.expect("a");
+    w.home(&[b], two, GROUP).await.expect("b");
+    let v = w.viewer(w.bob).await;
+    assert!(
+        !w.reads(&v, a).await && w.reads(&v, first).await,
+        "CALIBRATION"
+    );
+
+    let mut writing = w.app.begin_as(&v).await.expect("begin");
+    let subject = ResolutionSubject::Challenge(on_first);
+    let next = resolve(
+        &mut writing,
+        &v,
+        None,
+        w.bob,
+        subject,
+        says("rejected", "WORDS"),
+    )
+    .await
+    .expect("bob settles it")
+    .resolution_claim_id;
+    let mut later = w.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR KEY SHARE")
+        .bind(last)
+        .execute(&mut *later)
+        .await
+        .expect("hold the last one");
+
+    let seal = w.seal(a, one);
+    tokio::pin!(seal);
+    tokio::select! {
+        () = &mut seal => panic!("the seal did not wait"),
+        () = pause() => {}
+    }
+    writing.commit().await.expect("commit");
+    // It has the first now and waits for the last. One more is written about
+    // the one just committed.
+    tokio::select! {
+        () = &mut seal => panic!("the seal did not wait for the last one"),
+        () = pause() => {}
+    }
+    let on_next = w.challenge(w.bob, next).await;
+    let mut writing = w.app.begin_as(&v).await.expect("begin");
+    let subject = ResolutionSubject::Challenge(on_next);
+    let newest = resolve(
+        &mut writing,
+        &v,
+        None,
+        w.bob,
+        subject,
+        says("rejected", "WORDS"),
+    )
+    .await
+    .expect("and that one")
+    .resolution_claim_id;
+    later.rollback().await.expect("release the last one");
+    tokio::select! {
+        () = &mut seal => {}
+        () = pause() => {}
+    }
+    writing.commit().await.expect("commit");
+    if !w.sealed(a).await {
+        seal.await;
+    }
+    for (what, c) in [
+        ("first", first),
+        ("last", last),
+        ("next", next),
+        ("newest", newest),
+    ] {
+        let text = w.kept(c).await;
+        assert!(!text.contains("WORDS"), "{what}: {text}");
+    }
 }
 
 /// A vector that is being written while its claim is sealed goes too, and the

@@ -137,7 +137,9 @@ every resolution about those, in whatever group they live: text, versions,
 vectors, evidence, reasoning, details, the copied earlier answers and learning
 events. A resolution kept to the losing side goes with the losing claim only:
 sealing the winner, which that side may not be able to read, changes nothing
-there. Who decided what, and which resolution stands, stay. The trigger is on
+there. A resolution being written about one of these while the seal runs is
+waited for, and its words go too. Who decided what, and which resolution stands,
+stay. The trigger is on
 the ciphertext row, so no sealing path can leave it out, an older binary's
 included. Unsealing does not bring the words back; the seal preview says so. An
 outsider's own challenge keeps its text, as on the claim itself.

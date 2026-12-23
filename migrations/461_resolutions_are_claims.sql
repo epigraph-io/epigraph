@@ -1159,20 +1159,29 @@ CREATE TRIGGER claims_resolution_not_retired
 CREATE FUNCTION public.epigraph_resolution_scrub() RETURNS trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_sealed uuid[]; v_all uuid[]; v_mine uuid[];
+DECLARE v_sealed uuid[]; v_all uuid[]; v_mine uuid[]; v_held uuid[];
 BEGIN
     SELECT array_agg(n.claim_id) INTO v_sealed FROM sealed n;
-    WITH RECURSIVE about(id) AS (
-        SELECT unnest(v_sealed)
-        UNION
-        SELECT r.resolution_claim_id
-          FROM about a JOIN public.claim_resolutions r
-            ON a.id = r.settled_claim_id
-            OR (NOT r.own_home AND a.id IN (r.claim_lo, r.claim_hi, r.winner_id)))
-    SELECT array_agg(a.id),
-           array_agg(a.id) FILTER (WHERE NOT EXISTS (
-               SELECT 1 FROM public.claim_encryption e WHERE e.claim_id = a.id))
-      INTO v_all, v_mine FROM about a;
+    -- A resolver who cannot read the sealed claim takes no lock on it, so one
+    -- may be at work on a resolution found here. The record it writes holds the
+    -- claims it names: lock what was found, by id, and search again until
+    -- nothing is new. Every later statement works on rows locked here.
+    LOOP
+        WITH RECURSIVE about(id) AS (
+            SELECT unnest(v_sealed)
+            UNION
+            SELECT r.resolution_claim_id
+              FROM about a JOIN public.claim_resolutions r
+                ON a.id = r.settled_claim_id
+                OR (NOT r.own_home AND a.id IN (r.claim_lo, r.claim_hi, r.winner_id)))
+        SELECT array_agg(a.id),
+               array_agg(a.id) FILTER (WHERE NOT EXISTS (
+                   SELECT 1 FROM public.claim_encryption e WHERE e.claim_id = a.id))
+          INTO v_all, v_mine FROM about a;
+        EXIT WHEN v_all IS NULL OR v_all <@ v_held;
+        PERFORM 1 FROM public.claims c WHERE c.id = ANY (v_all) ORDER BY c.id FOR UPDATE;
+        v_held := v_all;
+    END LOOP;
 
     UPDATE public.claim_resolutions r
        SET details = NULL,
@@ -1192,7 +1201,6 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    PERFORM 1 FROM public.claims c WHERE c.id = ANY (v_mine) ORDER BY c.id FOR UPDATE;
     UPDATE public.claims c
        SET content = '[sealed:x' || replace(c.id::text, '-', '') || ']',
            content_hash = sha256(convert_to('[sealed:x' || replace(c.id::text, '-', '') || ']',
