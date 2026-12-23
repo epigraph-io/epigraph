@@ -7618,6 +7618,27 @@ the commit that closes it. No block is open.
   **Validated on a throwaway
   database when written.**
 
+- **459**: `prompt_snapshot_named_parts` (backlog e869518f; design note
+  `docs/architecture/prompt-snapshot-parts.md`). A prompt snapshot names its parts instead of having
+  four file columns. New `agent_prompt_snapshot_parts (snapshot_id, part_name, blob_hash)`
+  (append-only, FORCE RLS, no request-role policy; a statement trigger refuses a part set that does
+  not hash to its snapshot's `parts_key`, so a recorded set is closed; a deferred one on the snapshot
+  refuses a snapshot committed without its parts). On `agent_prompt_snapshots`
+  the four file columns go, `group_folder` becomes `context_key`, `runner_version` and `host_sha`
+  become `host_meta jsonb`, and `..._one_per_state` is computed over `parts_key`
+  (`epigraph_prompt_parts_key`). Every row keeps its id. `epigraph_register_agent_identity` takes
+  `parts` and `host_meta` and still takes the pre-459 document; both forms of the same files are one
+  snapshot, a mixed one is 22023. `epigraph_agent_prompt_history_meta` keeps 268's columns and
+  appends three. **Count guard:** the table must hold exactly the recorded count, else 55000 and nothing
+  applied; zero is accepted only where no identity was ever registered (no `agent_succession`, no
+  `agent_prompt_blobs`, no `agent.identity_registered` event). md5 preconditions on the nine
+  re-stated bodies. Pinned by `epigraph-db/tests/prompt_snapshot_parts.rs`. **Measure first**, as a
+  superuser: `SELECT count(*) FROM agent_prompt_snapshots`. Undo: `docs/runbooks/459-undo.sql`
+  (hosts sending `parts` and post-459 binaries back FIRST; refuses rows the four columns cannot
+  hold). **Deploy order:** migrate, then the kernel binaries, then a host that sends `parts`; hosts
+  and APIs from before 459 keep working on it. **Validated on a throwaway
+  database when written.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

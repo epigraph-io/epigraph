@@ -2432,6 +2432,7 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     "pending_admin_acts",
     "agent_prompt_blobs",
     "agent_prompt_snapshots",
+    "agent_prompt_snapshot_parts",
     "agent_succession",
     "group_role_bindings",
     "role_agents",
@@ -2596,6 +2597,9 @@ const AGENT_IDENTITY_TABLES: &[&str] = &[
     // Migration 371 (backlog 44146638): the admin-approved links from an
     // ingest author record to its human, FORCEd at creation, the same kind.
     "agent_identity_links",
+    // Migration 459 (backlog e869518f): a snapshot's named parts, FORCEd at
+    // creation, the same kind.
+    "agent_prompt_snapshot_parts",
 ];
 
 /// The role-to-group bindings, which migration 165 creates and FORCEs. An

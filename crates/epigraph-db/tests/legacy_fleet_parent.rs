@@ -351,6 +351,7 @@ async fn footprint(pool: &PgPool) -> Vec<(String, i64)> {
         "agents",
         "agent_succession",
         "agent_prompt_snapshots",
+        "agent_prompt_snapshot_parts",
         "agent_prompt_blobs",
         "agent_keys",
         "operator_links",
@@ -989,7 +990,7 @@ async fn operator_linked_legacy_parents_of_one_operator_are_accepted(pool: PgPoo
 async fn the_maintenance_role_records_a_skipped_legacy_succession(pool: PgPool) {
     let inc = incident(&pool).await;
     let child_snapshot: Uuid = sqlx::query_scalar(
-        "SELECT id FROM agent_prompt_snapshots WHERE agent_id = $1 AND group_folder = $2",
+        "SELECT id FROM agent_prompt_snapshots WHERE agent_id = $1 AND context_key = $2",
     )
     .bind(inc.child)
     .bind(GROUP)

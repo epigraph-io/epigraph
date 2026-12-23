@@ -22,6 +22,7 @@ mod fixture;
 use epigraph_db::{AgentIdentityRepository, AgentRepository, IdentityRegistration, PromptFile};
 use serde_json::json;
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -85,16 +86,15 @@ fn identity(
         parent_agent_id: parent,
         model: "model-x".into(),
         prompt_hash: blake3::hash(&key).to_hex().to_string(),
-        group_folder: folder.into(),
+        context_key: folder.into(),
         group_id: group,
         signing_pubkey: None,
-        identity_md: PromptFile::Absent,
-        global_claude_md: PromptFile::Absent,
-        group_claude_md: PromptFile::Stored(group_file.as_bytes().to_vec()),
-        learned_md: PromptFile::Absent,
+        parts: BTreeMap::from([(
+            "group_claude_md".to_string(),
+            PromptFile::Stored(group_file.as_bytes().to_vec()),
+        )]),
         in_prompt: json!({"group_claude_md": true}),
-        runner_version: None,
-        host_sha: None,
+        host_meta: json!({}),
     }
 }
 
@@ -137,7 +137,7 @@ async fn register_raw(
 
 /// `sql` (`$1` = the agent, `$2` = a key when it takes one) on an
 /// `epigraph_app` session stamped with `principal`: the rows as
-/// `(snapshot_id, group_folder)` (276's content rows as `(None, None)`), or the
+/// `(snapshot_id, folder)` (276's content rows as `(None, None)`), or the
 /// refusal's SQLSTATE.
 async fn read_as(
     pool: &PgPool,
@@ -168,7 +168,7 @@ async fn read_as(
 }
 
 const ROWS_161: &str =
-    "SELECT snapshot_id, group_folder FROM public.epigraph_agent_prompt_history($1)";
+    "SELECT snapshot_id, context_key FROM public.epigraph_agent_prompt_history($1)";
 const ROWS_268: &str = "SELECT snapshot_id, group_folder \
                           FROM public.epigraph_agent_prompt_history_meta(\
                                $1, NULL, NULL, NULL, NULL, NULL)";

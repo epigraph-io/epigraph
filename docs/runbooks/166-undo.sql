@@ -1,3 +1,7 @@
+-- IF MIGRATION 459 IS APPLIED, run docs/runbooks/459-undo.sql FIRST: 459 re-states
+-- bodies this file restores or drops, over columns it renamed, and its undo refuses
+-- to run once they have changed.
+--
 -- ===================================================================
 -- 166-undo.sql: take migration 166 (role-attached agents run only while a
 -- human holds the role) back out, in ONE transaction, on the migration

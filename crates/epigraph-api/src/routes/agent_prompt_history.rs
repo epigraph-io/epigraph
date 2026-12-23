@@ -74,9 +74,9 @@
 //! The listing carries NO file content: each file is named by the BLAKE3 of
 //! its raw bytes (`{"blob_hash": ..}`), so the listing grows with the number of
 //! snapshots and never with the files (up to 8 MiB each, a LEARNED.md per
-//! generation, a shared CLAUDE.md once per snapshot). A file field is `null`
-//! when the file did not exist, or when the host refused to store it (then it
-//! is named in `blob_refused`).
+//! generation, a shared CLAUDE.md once per snapshot). `files` maps the name the
+//! host gave each part to its hash; a file that did not exist is not in it, and
+//! one the host refused to store is named in `blob_refused` instead.
 //!
 //! The content of one file is
 //! `GET /api/v1/agents/:id/prompt-history/blobs/:hash`: served only when a
@@ -111,7 +111,7 @@
 //! request servers do not hold (design D3). Nothing here, or anywhere in this
 //! crate, writes a snapshot or a succession.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::{
     extract::{Path, Query, State},
@@ -213,29 +213,22 @@ pub struct LineageMember {
 #[derive(Debug, Serialize)]
 pub struct SnapshotView {
     pub id: Uuid,
-    pub group_folder: String,
+    /// The key the host files this prompt under (opaque to the kernel).
+    pub context_key: String,
     pub model: String,
     /// The identity prompt hash.
     pub prompt_hash: String,
     /// Which files actually reached the prompt.
     pub in_prompt: Value,
-    pub files: SnapshotFiles,
+    /// The stored parts, by the name the host gave each (migration 459). A
+    /// part the snapshot has no stored file for is not listed.
+    pub files: BTreeMap<String, FileRef>,
     /// Files the host refused to store (its capture-time scan), by name.
     pub blob_refused: Vec<String>,
-    /// The runner version and host build of the FIRST start in this state.
-    pub runner_version: Option<String>,
-    pub host_sha: Option<String>,
+    /// What the host said about itself at the FIRST start in this state.
+    pub host_meta: Value,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
-}
-
-/// The four prompt files of a snapshot, each by key only.
-#[derive(Debug, Serialize)]
-pub struct SnapshotFiles {
-    pub identity_md: Option<FileRef>,
-    pub global_claude_md: Option<FileRef>,
-    pub group_claude_md: Option<FileRef>,
-    pub learned_md: Option<FileRef>,
 }
 
 /// One stored prompt file, named; its content is the blob endpoint's.
@@ -272,29 +265,24 @@ impl From<PromptBlob> for BlobView {
     }
 }
 
-fn file_ref(key: Option<[u8; 32]>) -> Option<FileRef> {
-    key.map(|k| FileRef {
-        blob_hash: hex::encode(k),
-    })
-}
-
 impl From<PromptSnapshotIndex> for SnapshotView {
     fn from(s: PromptSnapshotIndex) -> Self {
         Self {
             id: s.id,
-            group_folder: s.group_folder,
+            context_key: s.context_key,
             model: s.model,
             prompt_hash: s.prompt_hash,
             in_prompt: s.in_prompt,
-            files: SnapshotFiles {
-                identity_md: file_ref(s.identity_md),
-                global_claude_md: file_ref(s.global_claude_md),
-                group_claude_md: file_ref(s.group_claude_md),
-                learned_md: file_ref(s.learned_md),
-            },
+            files: s
+                .parts
+                .into_iter()
+                .map(|(name, key)| {
+                    let blob_hash = hex::encode(key);
+                    (name, FileRef { blob_hash })
+                })
+                .collect(),
             blob_refused: s.blob_refused,
-            runner_version: s.runner_version,
-            host_sha: s.host_sha,
+            host_meta: s.host_meta,
             first_seen: s.first_seen,
             last_seen: s.last_seen,
         }
@@ -684,17 +672,13 @@ mod tests {
         let mut big = member(Uuid::new_v4(), 1);
         big.snapshot = Some(PromptSnapshotIndex {
             id: Uuid::new_v4(),
-            group_folder: "g".into(),
+            context_key: "g".into(),
             model: "m".into(),
             prompt_hash: "0".repeat(64),
-            identity_md: None,
-            global_claude_md: None,
-            group_claude_md: None,
-            learned_md: Some([7; 32]),
+            parts: BTreeMap::from([("learned_md".into(), [7; 32])]),
             in_prompt: serde_json::json!({"note": "x".repeat(10_000)}),
             blob_refused: Vec::new(),
-            runner_version: None,
-            host_sha: None,
+            host_meta: serde_json::json!({}),
             first_seen: Utc::now(),
             last_seen: Utc::now(),
         });

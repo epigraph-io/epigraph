@@ -158,8 +158,9 @@ async fn display_model(pool: &PgPool, agent: Uuid, model: &str) -> String {
 async fn attest(pool: &PgPool, agent: Uuid, model: &str) {
     sqlx::query(
         "INSERT INTO agent_prompt_snapshots \
-             (agent_id, group_folder, model, prompt_hash, in_prompt) \
-         VALUES ($1, 'run-token-test', $2, $3, '{}'::jsonb) \
+             (agent_id, context_key, model, prompt_hash, in_prompt, parts_key) \
+         VALUES ($1, 'run-token-test', $2, $3, '{}'::jsonb, \
+                 public.epigraph_prompt_parts_key('{}', '{}', '{}', '{}')) \
          ON CONFLICT ON CONSTRAINT agent_prompt_snapshots_one_per_state DO NOTHING",
     )
     .bind(agent)

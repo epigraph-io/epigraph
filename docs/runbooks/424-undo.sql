@@ -1,3 +1,7 @@
+-- IF MIGRATION 459 IS APPLIED, run docs/runbooks/459-undo.sql FIRST: 459 re-states
+-- bodies this file restores or drops, over columns it renamed, and its undo refuses
+-- to run once they have changed.
+--
 -- Undo migration 424 (prompt_frame_conflict): restore 388's
 -- `epigraph_register_agent_identity`, then drop
 -- `epigraph_agent_prompt_stored_frame`.

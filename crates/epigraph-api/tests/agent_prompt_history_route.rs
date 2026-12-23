@@ -40,6 +40,7 @@ use epigraph_db::{
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use tower::ServiceExt;
 use uuid::Uuid;
 use viewer_fixture::{as_role, database_url_for, downgraded_pool};
@@ -146,16 +147,17 @@ fn identity(
         parent_agent_id: parent,
         model: "test-model-7".to_string(),
         prompt_hash: blake3::hash(&pubkey).to_hex().to_string(),
-        group_folder: folder.to_string(),
+        context_key: folder.to_string(),
         group_id: Some(group),
         signing_pubkey: Some(random32()),
-        identity_md,
-        global_claude_md,
-        group_claude_md,
-        learned_md,
+        parts: BTreeMap::from([
+            ("identity_md".to_string(), identity_md),
+            ("global_claude_md".to_string(), global_claude_md),
+            ("group_claude_md".to_string(), group_claude_md),
+            ("learned_md".to_string(), learned_md),
+        ]),
         in_prompt: json!({"global_claude_md": false, "group_claude_md": true, "learned_md": true}),
-        runner_version: Some("runner-test".to_string()),
-        host_sha: None,
+        host_meta: json!({"runner_version": "runner-test"}),
     }
 }
 
@@ -206,9 +208,12 @@ async fn family_in(pool: &PgPool, operator: Uuid, a: Uuid, b: Uuid) -> Family {
     );
     let p = register(pool, &parent_reg).await;
     let mut in_b = parent_reg.clone();
-    in_b.group_folder = "g-hist-b".to_string();
+    in_b.context_key = "g-hist-b".to_string();
     in_b.group_id = Some(b);
-    in_b.group_claude_md = stored("another group's rules\n");
+    in_b.parts.insert(
+        "group_claude_md".to_string(),
+        stored("another group's rules\n"),
+    );
     let p_b = register(pool, &in_b).await;
     assert_eq!(
         p_b.agent_id, p.agent_id,
@@ -357,7 +362,8 @@ async fn the_operator_reads_its_agents_snapshots_and_lineage(pool: PgPool) {
     let snaps = arr(&body["snapshots"], "snapshots");
     assert_eq!(snaps.len(), 1, "the child ran in one group: {body}");
     let s = &snaps[0];
-    assert_eq!(s["group_folder"], json!("g-hist-a"));
+    assert_eq!(s["context_key"], json!("g-hist-a"));
+    assert_eq!(s["host_meta"], json!({"runner_version": "runner-test"}));
     assert_eq!(s["model"], json!("test-model-7"));
     assert_eq!(
         s["prompt_hash"].as_str().map(str::len),
@@ -413,7 +419,7 @@ async fn the_operator_reads_its_agents_snapshots_and_lineage(pool: PgPool) {
     assert_eq!(up[0]["readable"], json!(true));
     let mut groups: Vec<&str> = arr(&up[0]["snapshots"], "parent snapshots")
         .iter()
-        .map(|p| p["group_folder"].as_str().expect("group"))
+        .map(|p| p["context_key"].as_str().expect("group"))
         .collect();
     groups.sort_unstable();
     assert_eq!(groups, ["g-hist-a", "g-hist-b"]);
@@ -504,7 +510,7 @@ async fn a_non_admin_operator_reads_only_snapshots_of_groups_it_writes(pool: PgP
     let admin = read_ok(&state, custodian, f.parent).await;
     let mut folders: Vec<&str> = arr(&admin["snapshots"], "snapshots")
         .iter()
-        .map(|s| s["group_folder"].as_str().expect("folder"))
+        .map(|s| s["context_key"].as_str().expect("folder"))
         .collect();
     folders.sort_unstable();
     assert_eq!(
@@ -525,7 +531,7 @@ async fn a_non_admin_operator_reads_only_snapshots_of_groups_it_writes(pool: PgP
     let own = read_ok(&state, operator, f.parent).await;
     let snaps = arr(&own["snapshots"], "snapshots");
     assert_eq!(snaps.len(), 1, "only A's snapshot: {own}");
-    assert_eq!(snaps[0]["group_folder"], json!("g-hist-a"));
+    assert_eq!(snaps[0]["context_key"], json!("g-hist-a"));
     // Through the child: the parent is a readable ancestor with A's only.
     let through = read_ok(&state, operator, f.child).await;
     let up = arr(&through["lineage"]["ancestors"], "ancestors");
@@ -537,7 +543,7 @@ async fn a_non_admin_operator_reads_only_snapshots_of_groups_it_writes(pool: PgP
     );
     let up_snaps = arr(&up[0]["snapshots"], "parent snapshots");
     assert_eq!(up_snaps.len(), 1, "{through}");
-    assert_eq!(up_snaps[0]["group_folder"], json!("g-hist-a"));
+    assert_eq!(up_snaps[0]["context_key"], json!("g-hist-a"));
     for body in [&own, &through] {
         let text = body.to_string();
         for hidden in [
@@ -1012,9 +1018,10 @@ async fn snapshot_at(
 ) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO agent_prompt_snapshots \
-             (agent_id, group_folder, group_id, model, prompt_hash, in_prompt, first_seen, \
-              last_seen) \
-         VALUES ($1, $2, $5, 'test-model-7', $3, '{}'::jsonb, $4, $4) RETURNING id",
+             (agent_id, context_key, group_id, model, prompt_hash, in_prompt, first_seen, \
+              last_seen, parts_key) \
+         VALUES ($1, $2, $5, 'test-model-7', $3, '{}'::jsonb, $4, $4, \
+                 public.epigraph_prompt_parts_key('{}', '{}', '{}', '{}')) RETURNING id",
     )
     .bind(agent)
     .bind(format!("g-{tag}"))

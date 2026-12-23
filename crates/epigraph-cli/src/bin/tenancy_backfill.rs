@@ -3316,6 +3316,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_readable_set_bump", 452),
     ("epigraph_readable_set_shifted", 452),
     ("epigraph_readable_set_shifted_row", 452),
+    // 459 (backlog e869518f), the deferred check that a prompt snapshot is
+    // committed with the parts its key names. It reads the FORCEd
+    // `agent_prompt_snapshot_parts`; under a non-member owner it sees no part,
+    // so every registration that stores one is refused 55000 at commit: fail
+    // CLOSED (loud).
+    ("epigraph_agent_prompt_snapshot_has_its_parts", 459),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -7121,6 +7127,8 @@ mod definer_register_tests {
         "epigraph_readable_set_narrowed",
         "epigraph_readable_set_shifted",
         "epigraph_readable_set_shifted_row",
+        // 459: the deferred check that a prompt snapshot has its parts.
+        "epigraph_agent_prompt_snapshot_has_its_parts",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

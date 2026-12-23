@@ -20,6 +20,7 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -173,16 +174,12 @@ async fn register(pool: &PgPool, identity: [u8; 32], signing: [u8; 32]) -> Uuid 
         parent_agent_id: None,
         model: "test-model-admission-watch".to_string(),
         prompt_hash: blake3::hash(&identity).to_hex().to_string(),
-        group_folder: "g-admission-watch".to_string(),
+        context_key: "g-admission-watch".to_string(),
         group_id: None,
         signing_pubkey: Some(signing),
-        identity_md: PromptFile::Absent,
-        global_claude_md: PromptFile::Absent,
-        group_claude_md: PromptFile::Absent,
-        learned_md: PromptFile::Absent,
+        parts: BTreeMap::from([("learned_md".to_string(), PromptFile::Absent)]),
         in_prompt: json!({}),
-        runner_version: None,
-        host_sha: None,
+        host_meta: json!({}),
     };
     fixture::as_role(pool, ATTESTOR, |mut conn| async move {
         let r = AgentIdentityRepository::register(&mut conn, &reg).await;

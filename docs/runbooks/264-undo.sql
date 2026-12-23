@@ -1,3 +1,7 @@
+-- IF MIGRATION 459 IS APPLIED, run docs/runbooks/459-undo.sql FIRST: 459 re-states
+-- bodies this file restores or drops, over columns it renamed, and its undo refuses
+-- to run once they have changed.
+--
 -- Undo migration 264 (role_successor_restore): drop the restore verb.
 -- Run on a maintenance connection, AFTER rolling back any epigraph-operator that carries
 -- `restore-role-successor` (that command calls the function; without it the command fails 42883
