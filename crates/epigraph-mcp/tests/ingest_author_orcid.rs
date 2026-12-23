@@ -1404,6 +1404,52 @@ async fn an_author_record_is_shown_only_to_a_privileged_session(pool: PgPool) {
             .expect("operator patch_edge");
         let out = text(&out);
         assert_eq!(out["properties"]["ingest_written"], stored, "{out}");
+
+        // The record of which author this one replaced.
+        if !*private {
+            continue;
+        }
+        let replaced = agent(&pool, &format!("replaced-{author}")).await;
+        let paper: Uuid = sqlx::query_scalar("SELECT target_id FROM edges WHERE id = $1")
+            .bind(edge)
+            .fetch_one(&pool)
+            .await
+            .expect("paper");
+        let mut conn = pool.acquire().await.expect("conn");
+        let replacement = epigraph_db::record_author_replacement_signed_conn(
+            &mut conn,
+            None,
+            "ingest_document",
+            who,
+            paper,
+            author,
+            replaced,
+            json!({}),
+            None,
+        )
+        .await
+        .expect("replacement record");
+        drop(conn);
+        let patch = || PatchEdgeParams {
+            edge_id: replacement.to_string(),
+            valid_to: None,
+            properties: Some(json!({"note": "checked"})),
+        };
+        let out = tools::edge_mutation::do_patch_edge(&server, &viewer, patch(), Some(&token))
+            .await
+            .expect("patch_edge");
+        let out = text(&out);
+        assert_eq!(out["properties"]["note"], "checked", "{out}");
+        assert!(!out.to_string().contains(&replaced.to_string()), "{out}");
+        let out = tools::edge_mutation::do_patch_edge(&operator, &viewer, patch(), None)
+            .await
+            .expect("operator patch_edge");
+        let out = text(&out);
+        assert_eq!(
+            out["properties"]["replaces_author"],
+            replaced.to_string(),
+            "{out}"
+        );
     }
     for (doi, _) in papers {
         let paper: QueryPaperParams = serde_json::from_value(json!({"doi": doi})).expect("params");
