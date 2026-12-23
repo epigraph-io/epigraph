@@ -293,7 +293,7 @@ at the 12 rows pinned by `tenancy_coverage.rs::REGISTRY`.
 |---|---|---|
 | `claim_themes` | centroid and `claim_count` span tenants | a shared claim's `theme_id` keeps pointing at a corpus-wide theme; no move needed, and the residual is unchanged |
 | `agents`, `jobs`, `claim_encryption`, `claim_version_encryption` | identity, queue, sealed keys | not content |
-| `experiments` | `protocol` discloses the design for a private hypothesis | **does not follow** a shared hypothesis claim; under-sharing, not a leak |
+| `experiments` | `protocol` disclosed the design for a private hypothesis | exempt when this was measured. Since migration 426 an experiment carries its hypothesis claim's tenancy and its results carry the experiment's, and both **follow** the hypothesis when it is shared or publicized |
 | `counterfactual_scenarios`, `learning_events`, `match_candidates` | free text about two claims | do not follow. `match_candidates` is a near-duplicate oracle and stays exempt. |
 | `behavioral_executions` | a private step's `goal_text` and `goal_embedding` | a workflow share moves nothing here (section 3.2). Since migration 240 (after this measurement) a run carries its workflow's tenancy and follows it; a run of another plan naming a moved step does not |
 | `alternative_set`, `alt_set_decisions` (views) | closed by 077 (`security_invoker = true`) | follow `edges` and `claims` |
@@ -303,9 +303,10 @@ at the 12 rows pinned by `tenancy_coverage.rs::REGISTRY`.
 These rows have no tenancy columns and no RLS, and they reference tenancy-bearing rows. A share
 neither moves them nor needs to. Each one is either a leak that already exists whatever a share
 does, or a stale aggregate. `experiment_entities` has since gained row security without tenancy
-columns: migration 442 makes it maintenance-only, so no application session reads it. Three other
+columns: migration 442 makes it maintenance-only, so no application session reads it. Four other
 exceptions have since gained tenancy columns and row security:
 `provenance_log` (migration 421; it follows a shared record, see its row below),
+`experiment_results` (migration 426; it follows its experiment, section 2.4),
 `papers` (migration 246; since migration 406 a share or publicize moves or merges a paper row
 with the last of its claims, see its row below) and `harvester_enriched_concepts` (migration
 347, which references nothing at all, and which no share unit moves).
@@ -318,7 +319,7 @@ with the last of its claims, see its row below) and `harvester_enriched_concepts
 | `workflow_executions`, `tasks` | `workflows` (by `workflow_id`, no FK) | execution telemetry; section 3.2 |
 | `events`, `webhook_subscriptions` | event payloads name claim ids | `webhook_subscriptions` is agent-keyed: `routes/webhooks.rs::deliver_event` drops events naming a claim the subscriber cannot read (`ClaimRepository::hidden_claim_ids`); section 6.4 |
 | `provenance_log` | the claim, evidence or edge a row is about | tenanted since migration 421, and it moves with a share: a row takes its record's tenancy. A share therefore also lets the team read the EARLIER values that patches replaced, for every record that moves: the claim, its saved revisions (taken along by default), their evidence, and each edge whose two ends both move in the share. When one end stays behind or moves later, the edge's earlier patches stay with the readers of both groups. Taking the share back returns those rows with the records (migration 457; `claim-visibility-controls.md` §4.2) |
-| `factors`, `bp_messages`, `trace_parents`, `source_artifacts`, `experiment_results`, `analyses`, `gap_analyses` | various | not reached by any share unit; listed so that the ratchet's "no columns" set is explicit |
+| `factors`, `bp_messages`, `trace_parents`, `source_artifacts`, `analyses`, `gap_analyses` | various | not reached by any share unit; listed so that the ratchet's "no columns" set is explicit |
 | `harvester_enriched_concepts` | none (no foreign key in or out) | tenanted since migration 347 (root posture: declared at write, row security as `harvester_fragments`), but not reached by any share unit: no claim, fragment or source names a concept, so a share moves none |
 
 ### 2.6 Control plane: never shared (22 tables with RLS, plus credentials)
@@ -678,7 +679,8 @@ The roles:
 | `harvester_sources` | **moved by the act's body (new)** when all its fragments now agree, using 173's derivation rule; otherwise held (`source-mixed`) and reported | same | otherwise a harvested source stays private while all its claims are public |
 | cached belief on the moved claim (`claims.belief` / `plausibility` / `pignistic_prob`, `ds_combined_beliefs`, `ds_bayesian_divergence`) | **recomputed by the act (new)** | **recomputed by the act (new)** | see "The DS cache" below |
 | `papers`, structural `authored` / `processed_by` edges | widened with the claims (406): in place, or merged into the public row of its key, once nothing the paper references stays private; otherwise untouched | likewise, into the team (or merged into the team's row of its key) | 2.5; migration 406 |
-| `experiments`, `counterfactual_scenarios`, `learning_events`, `match_candidates` | untouched | untouched | exempt (2.4) |
+| `experiments`, `experiment_results` | follow the hypothesis claim (426) | follow | 2.4; the database does it, the act adds nothing |
+| `counterfactual_scenarios`, `learning_events`, `match_candidates` | untouched | untouched | exempt (2.4) |
 
 **Why pinned evidence stays group in #784, and must stay group here.**
 * A pin is how `epigraph-operator hide-evidence` keeps a chosen evidence row hidden while its
