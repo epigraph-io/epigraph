@@ -775,12 +775,13 @@ impl ClaimRepository {
     ///
     /// Only a MARKED, non-current claim that names no claim it was retired
     /// into (its own `supersedes` is NULL) and has no successor (no claim
-    /// `supersedes` it) is revived, so a claim an `evolve_step` superseded,
-    /// one a later `mark_duplicate` or consolidation folded into another claim
-    /// (both write the target into the retired row's own `supersedes`, and
-    /// leave the marker in place), or one retired by any other path, stays
-    /// retired. The vectors were nulled at retirement; the caller re-embeds
-    /// the revived claim.
+    /// `supersedes` it) is revived, so a claim an `evolve_step` superseded, or
+    /// one retired by any other path, stays retired. The `supersedes` test is
+    /// for legacy rows: `mark_duplicate` and consolidation now refuse a claim
+    /// that is already retired, but an earlier mark could fold a deprecated
+    /// step into another claim, which wrote the target into the step's own
+    /// `supersedes` and left the marker in place. The vectors were nulled at
+    /// retirement; the caller re-embeds the revived claim.
     ///
     /// # Errors
     /// Returns `DbError` if the statement fails, including a `42501` refusal

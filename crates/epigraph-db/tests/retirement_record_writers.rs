@@ -261,6 +261,120 @@ async fn mark_duplicate_records_an_identity_and_the_un_mark_clears_it(pool: PgPo
     );
 }
 
+/// A duplicate that another act already retired with `supersedes` left NULL is
+/// refused as a state refusal: a retracted claim, a revision's predecessor and
+/// a deprecated claim. The claim keeps the record and the empty pointer it
+/// had, and no identity edge is written. Red before (backlog 5f0c974a): each
+/// mark landed, and its un-mark would have made the claim current again.
+///
+/// CONTROL: a current claim of the same group is marked onto the same
+/// canonical on the same kind of session.
+#[sqlx::test(migrations = "../../migrations")]
+async fn marking_an_already_retired_claim_is_refused_and_changes_nothing(pool: PgPool) {
+    let (agent, group, retracted) = writer_and_claim(&pool, "k13-mark-retired").await;
+    let canonical = fixture::seed_group_claim(&pool, agent, group, "k13-mr: canonical").await;
+    let revised = fixture::seed_group_claim(&pool, agent, group, "k13-mr: revised").await;
+    let deprecated = fixture::seed_group_claim(&pool, agent, group, "k13-mr: deprecated").await;
+    let live = fixture::seed_group_claim(&pool, agent, group, "k13-mr: live").await;
+
+    as_app(&pool, agent, &[group], |mut conn| async move {
+        use sqlx::Acquire;
+        let mut tx = conn.begin().await.expect("begin");
+        ClaimRepository::retract_act_conn(
+            &mut tx,
+            None,
+            ClaimId::from_uuid(retracted),
+            ClaimId::from_uuid(canonical),
+            "k13 probe",
+            "k13 probe",
+        )
+        .await
+        .expect("retract");
+        ClaimRepository::supersede_act_conn(
+            &mut tx,
+            None,
+            ClaimId::from_uuid(revised),
+            "k13-mr: the revision",
+            epigraph_core::TruthValue::new(0.6).expect("truth"),
+            "k13 probe",
+            SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
+        )
+        .await
+        .expect("supersede");
+        let n =
+            ClaimRepository::deprecate_claim_if_current(&mut *tx, ClaimId::from_uuid(deprecated))
+                .await
+                .expect("deprecate");
+        assert_eq!(n, 1, "PREMISE: deprecated");
+        tx.commit().await.expect("commit");
+        (conn, ())
+    })
+    .await;
+
+    for (claim, kind) in [
+        (retracted, "retraction"),
+        (revised, "revision"),
+        (deprecated, "withdrawal"),
+    ] {
+        let before = record(&pool, claim).await;
+        assert_eq!(before.0.as_deref(), Some(kind), "PREMISE: retired");
+        let err = as_app(&pool, agent, &[group], |mut conn| async move {
+            let r = ClaimRepository::mark_duplicate_act_conn(
+                &mut conn,
+                ClaimId::from_uuid(claim),
+                ClaimId::from_uuid(canonical),
+            )
+            .await;
+            (conn, r)
+        })
+        .await
+        .expect_err(kind);
+        assert!(
+            matches!(
+                &err,
+                epigraph_db::DbError::Refused {
+                    kind: epigraph_db::RefusalKind::State,
+                    message,
+                } if message.contains("already retired") && message.contains(&claim.to_string())
+            ),
+            "{kind}: {err:?}"
+        );
+        assert_eq!(record(&pool, claim).await, before, "{kind}: same record");
+        assert_eq!(
+            mark_traces(&pool, claim).await,
+            (None, 0),
+            "{kind}: no pointer and no identity edge"
+        );
+    }
+
+    as_app(&pool, agent, &[group], |mut conn| async move {
+        ClaimRepository::mark_duplicate_act_conn(
+            &mut conn,
+            ClaimId::from_uuid(live),
+            ClaimId::from_uuid(canonical),
+        )
+        .await
+        .expect("CONTROL: a current claim is marked");
+        (conn, ())
+    })
+    .await;
+    assert_eq!(mark_traces(&pool, live).await, (Some(canonical), 1));
+}
+
+/// What a duplicate mark leaves on `claim`: its `supersedes` and the number of
+/// `same_as` edges out of it.
+async fn mark_traces(pool: &PgPool, claim: Uuid) -> (Option<Uuid>, i64) {
+    sqlx::query_as(
+        "SELECT supersedes, (SELECT count(*) FROM edges e \
+                              WHERE e.source_id = c.id AND e.relationship = 'same_as') \
+           FROM claims c WHERE c.id = $1",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("the claim's mark")
+}
+
 /// A privileged mark (the sweep's connection) records the marking agent.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_privileged_mark_records_the_marking_agent(pool: PgPool) {

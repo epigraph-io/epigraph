@@ -12,7 +12,7 @@
 
 mod viewer_fixture;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::Json;
 use epigraph_api::errors::ApiError;
@@ -20,7 +20,10 @@ use epigraph_api::middleware::bearer::AuthContext;
 use epigraph_api::middleware::bearer::RequireScopeWrite;
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::versioning::{retract_claim, RetractRequest};
+use epigraph_api::routes::claims::{get_claim, GetClaimQuery};
+use epigraph_api::routes::versioning::{
+    mark_duplicate, retract_claim, DedupRequest, RetractRequest,
+};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
@@ -369,6 +372,111 @@ async fn the_author_retracts_its_claim_and_the_replay_makes_it_inert(pool: PgPoo
         Some(0.5),
         "Z, backed by nothing else, is vacated to the explicit vacuous cache"
     );
+}
+
+/// The JSON `GET /claims/:id` answers `agent` for `claim`.
+async fn get_json(pool: &PgPool, state: &AppState, agent: Uuid, claim: Uuid) -> serde_json::Value {
+    let Json(resp) = get_claim(
+        ViewerExtractor(viewer(pool, agent).await),
+        State(state.clone()),
+        Path(claim),
+        Query(GetClaimQuery::default()),
+        None,
+    )
+    .await
+    .expect("GET the claim");
+    serde_json::to_value(&resp).expect("serialize")
+}
+
+/// `GET /claims/:id` reads a retraction back, as MCP `get_claim` does: the
+/// kind, the retracting claim and the time. A public claim retracted by a
+/// claim private to the author's group tells every reader the kind, but names
+/// the retracting claim only to a reader of it: the outsider's body carries no
+/// trace of its id. A current claim has no `retirement` key. Red before
+/// (backlog 5f0c974a): no `retirement` on any answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn get_claim_shows_the_retirement_and_names_its_target_only_to_its_readers(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (h, hg) = seed_agent_with_group(&pool, "retract-http-human").await;
+    let (o, _) = seed_agent_with_group(&pool, "retract-http-outsider").await;
+    let x = claim_of(&pool, h, hg, "public", "the finding").await;
+    let y = claim_of(&pool, h, hg, "group", "the group's retraction").await;
+    let before = get_json(&pool, &state, h, x).await;
+    assert!(before.get("retirement").is_none(), "{before}");
+
+    let _ = retract_claim(
+        ViewerExtractor(viewer(&pool, h).await),
+        State(state.clone()),
+        human(h, &["claims:write"]),
+        Path(x),
+        body(y),
+    )
+    .await
+    .expect("retract");
+
+    let author = get_json(&pool, &state, h, x).await;
+    assert_eq!(author["retirement"]["kind"], "retraction", "{author}");
+    assert_eq!(
+        author["retirement"]["retired_into"],
+        y.to_string(),
+        "{author}"
+    );
+    assert!(author["retirement"]["retired_at"].is_string(), "{author}");
+
+    let outsider = get_json(&pool, &state, o, x).await;
+    assert_eq!(outsider["retirement"]["kind"], "retraction", "{outsider}");
+    assert!(
+        outsider["retirement"].get("retired_into").is_none(),
+        "{outsider}"
+    );
+    assert!(
+        !outsider.to_string().contains(&y.to_string()),
+        "the outsider's body names the private retracting claim: {outsider}"
+    );
+
+    let current = get_json(&pool, &state, h, y).await;
+    assert!(current.get("retirement").is_none(), "{current}");
+}
+
+/// `POST /claims/:id/dedup` on a retracted claim is a 409 that says why, and
+/// the retraction stands: same record, `supersedes` still NULL, no identity
+/// edge. Red before (backlog 5f0c974a): 200, and the retracted claim was also
+/// a duplicate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retracted_claim_cannot_be_marked_a_duplicate(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (h, hg) = seed_agent_with_group(&pool, "retract-http-human").await;
+    let x = claim_of(&pool, h, hg, "public", "the retracted finding").await;
+    let y = claim_of(&pool, h, hg, "public", "the retraction notice").await;
+    let canonical = claim_of(&pool, h, hg, "public", "the finding, restated").await;
+    let _ = retract_claim(
+        ViewerExtractor(viewer(&pool, h).await),
+        State(state.clone()),
+        human(h, &["claims:write"]),
+        Path(x),
+        body(y),
+    )
+    .await
+    .expect("retract");
+    let (before, edges) = (record(&pool, x).await, edges_of(&pool, x).await);
+
+    let err = mark_duplicate(
+        ViewerExtractor(viewer(&pool, h).await),
+        State(state.clone()),
+        Some(axum::Extension(human(h, &["claims:write"]).0)),
+        Path(x),
+        Json(DedupRequest {
+            canonical_id: canonical,
+            reason: None,
+        }),
+    )
+    .await
+    .expect_err("a retracted claim is not a duplicate");
+    let (status, b) = rendered(err).await;
+    assert_eq!(status, 409, "{b}");
+    assert!(b.to_string().contains("already retired"), "says why: {b}");
+    assert_eq!(record(&pool, x).await, before, "the retraction stands");
+    assert_eq!(edges_of(&pool, x).await, edges, "no identity edge");
 }
 
 /// A `reader` of the owning group can read X but may not retire it:

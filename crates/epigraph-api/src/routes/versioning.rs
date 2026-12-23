@@ -785,8 +785,8 @@ pub async fn supersede_claim(
 ///   own authority refusal (FA04/FA07), with its reason
 /// - 404 Not Found: the claim or the canonical does not exist, or the caller
 ///   cannot read it (the two are indistinguishable)
-/// - 409 Conflict: the duplicate is already superseded, or the canonical is
-///   not current (operator ruling R-55: a state refusal, with its reason)
+/// - 409 Conflict: the duplicate is already superseded or already retired, or
+///   the canonical is not current (operator ruling R-55: a state refusal, with its reason)
 /// - 500: the database failed (a lock timeout, a lost connection); nothing was
 ///   written, and the detail is in the server log
 /// - 200 OK: duplicate marked successfully
@@ -1234,7 +1234,7 @@ fn retract_act_error(e: epigraph_db::DbError, claim_id: Uuid) -> ApiError {
 /// - row security refused the write (42501): the group-write 403;
 /// - a claim is missing or unreadable: 404;
 /// - the act's designed refusal by its kind (FA04/FA07 are 403, a retired
-///   canonical or an already-superseded duplicate 409), a reviewed coded
+///   canonical or an already-retired duplicate 409), a reviewed coded
 ///   refusal with its code, and the coded denials (OPL01, OPL02, ROL01, the
 ///   personal-group and elevation denials, a row-security write refusal) as
 ///   `From<DbError>` answers them;

@@ -1187,6 +1187,14 @@ moved by a non-owner.
 
 ## mark_duplicate
 
+**An already-retired duplicate is refused** (backlog 5f0c974a). The act marks
+a CURRENT claim only. A claim that another act already retired (a supersede, a
+retraction, a deprecation, a withdrawal) is refused with nothing written, also
+when its own `supersedes` is empty: the claim keeps the retirement record it
+has, and an un-mark cannot make a retracted claim current again. This refusal,
+"already superseded" and "canonical ... is not current" are caller errors:
+`INVALID_REQUEST` with `data.kind = "conflict"` and `data.retryable = false`.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
@@ -2246,6 +2254,14 @@ edge_id, relationship, role (a compound's cached belief folds its own BBAs),
 truth_value and its cached belief, plausibility and pignistic_prob;
 belief_cascade.targets names only those the cascade found a BBA or cache to
 repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim.
+
+**A borrow this server's agent cannot use.** A `claims:admin` caller that does
+not write the claim's group acts as this server's agent. When the database
+refuses that agent's write to the group too, the call answers
+`INVALID_REQUEST` with `data.error="borrow_server_cannot_write_group"`,
+`claim_id`, `owner_group_id` and `retryable: false`, and nothing is written.
+Supersede the claim as an agent that writes the group, or through the
+operator's audited `custodial-supersede` on the maintenance connection.
 
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`
