@@ -16,6 +16,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use epigraph_cli::text::prefix_on_char_boundary;
 use reqwest::Client;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -705,7 +706,7 @@ async fn handle_conflict(client: &Client, base: &str, action: ConflictCmd) -> Re
                         println!(
                             "{:<36}  {:<25}  {:>8}  {:>8}  {:>5}",
                             c.frame_id,
-                            &f.name[..f.name.len().min(25)],
+                            prefix_on_char_boundary(&f.name, 25),
                             fmt_opt(c.avg_conflict_k),
                             fmt_opt(c.max_conflict_k),
                             c.source_count,
@@ -1402,18 +1403,6 @@ async fn handle_migrate(action: MigrateCmd) -> Result<()> {
 // =============================================================================
 // UTILITIES
 // =============================================================================
-
-/// The longest prefix of `s` that is at most `max_bytes` long and ends on a
-/// character boundary. A plain `&s[..max_bytes]` panics when that offset falls
-/// inside a multi-byte character, which aborted `create-frames` on the first
-/// cluster whose claim text had one there.
-fn prefix_on_char_boundary(s: &str, max_bytes: usize) -> &str {
-    let mut end = max_bytes.min(s.len());
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
 
 fn fmt_opt(v: Option<f64>) -> String {
     v.map_or_else(|| "-".to_string(), |x| format!("{x:.3}"))

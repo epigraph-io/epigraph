@@ -27,6 +27,7 @@
 //! | Commit hash          | Content hash       |
 
 use async_trait::async_trait;
+use epigraph_cli::text::prefix_on_char_boundary;
 use epigraph_crypto::{AgentSigner, ContentHasher, SignedEntity};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -2812,7 +2813,7 @@ async fn main() {
         println!("\n--- DRY RUN MODE ---");
         for (i, (packet, commit)) in packets.iter().zip(commits.iter()).enumerate() {
             let claim_preview = if packet.claim.content.len() > 80 {
-                format!("{}...", &packet.claim.content[..77])
+                format!("{}...", prefix_on_char_boundary(&packet.claim.content, 77))
             } else {
                 packet.claim.content.clone()
             };
@@ -2846,7 +2847,7 @@ async fn main() {
                 println!(
                     "  Edge: --[{}]--> {} (strength: {:.2})",
                     edge.relationship,
-                    &edge.target_hash[..12.min(edge.target_hash.len())],
+                    prefix_on_char_boundary(&edge.target_hash, 12),
                     edge.strength,
                 );
             }
