@@ -1254,13 +1254,16 @@ impl ClaimRepository {
     /// [`DedupReversal::drifted`].
     ///
     /// Runs on a PRIVILEGED session (it re-points other writers' edges and
-    /// moves their BBAs), as the repair does.
+    /// moves their BBAs), as the repair does. `viewer` is that session's: it
+    /// bounds the write that settles a declared edge
+    /// ([`crate::DeclaredEdge::settle`]) and stands for no privilege of its own.
     ///
     /// # Errors
     /// `DbError::InvalidData` on a non-privileged session; `DbError::QueryFailed`
     /// on a failed statement (nothing is changed).
     pub async fn reverse_marked_duplicate_conn(
         conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
         dup: ClaimId,
         canonical_chain: &[Uuid],
         record: &DedupRevert,
@@ -1272,7 +1275,9 @@ impl ClaimRepository {
         )
         .await?;
         let mut tx = conn.begin().await?;
-        let out = reverse_marked_duplicate(&mut tx, dup.into(), canonical_chain, record).await?;
+        let (out, moved) =
+            reverse_marked_duplicate(&mut tx, dup.into(), canonical_chain, record).await?;
+        settle_moved_edges(&mut tx, viewer, &moved).await?;
         tx.commit().await?;
         Ok(out)
     }
@@ -1307,8 +1312,9 @@ impl ClaimRepository {
                 ),
             });
         }
-        let reversal =
+        let (reversal, moved) =
             reverse_marked_duplicate(&mut tx, dup.into(), &unmarked.chain, record).await?;
+        settle_moved_edges(&mut tx, viewer, &moved).await?;
         tx.commit().await?;
         Ok((unmarked, reversal))
     }
@@ -2455,15 +2461,32 @@ const MOVE_BBAS_ONTO_CANONICAL_SQL: &str = "\
       WHERE c.id = $1 AND mf.id = b.id
      RETURNING b.id, b.owner_group_id, b.visibility, b.writer_owned";
 
+/// A declared edge a reversal moved back, and the declaration it gets again.
+type MovedDeclaredEdge = (crate::DeclaredEdge, Vec<Uuid>);
+
+/// Settle the declared edges [`reverse_marked_duplicate`] moved back, in its
+/// transaction. An edge the write does not reach fails the reversal.
+async fn settle_moved_edges(
+    conn: &mut sqlx::PgConnection,
+    viewer: &crate::visibility::Viewer,
+    moved: &[MovedDeclaredEdge],
+) -> Result<(), DbError> {
+    for (edge, declared) in moved {
+        edge.settle(&mut *conn, viewer, declared).await?;
+    }
+    Ok(())
+}
+
 /// The reversal of a dedup repair, unchecked: the callers establish the
-/// privilege and own the transaction. See
+/// privilege, own the transaction, and settle the declared edges it moved back
+/// ([`settle_moved_edges`]), which it returns with their declarations. See
 /// [`ClaimRepository::reverse_marked_duplicate_conn`].
 async fn reverse_marked_duplicate(
     conn: &mut sqlx::PgConnection,
     dup_uuid: Uuid,
     canonical_chain: &[Uuid],
     record: &DedupRevert,
-) -> Result<DedupReversal, DbError> {
+) -> Result<(DedupReversal, Vec<MovedDeclaredEdge>), DbError> {
     // The recorded canonical (where the repair bound frames) and the current
     // one (whose BP factor slots the un-mark frees); a repaired row is taken
     // back from wherever along the chain it now is.
@@ -2569,7 +2592,8 @@ async fn reverse_marked_duplicate(
         .collect();
     // A DECLARED edge takes back its declaration instead, and the tuple it and
     // the endpoints give now (`crate::DeclaredEdge`), whatever their tenancy
-    // and whatever the type of its other end.
+    // and whatever the type of its other end. Decided here; the caller settles
+    // them, with its viewer, in this transaction (`settle_moved_edges`).
     let moved_edges: Vec<Uuid> = out
         .retargeted_back
         .iter()
@@ -2577,13 +2601,14 @@ async fn reverse_marked_duplicate(
         .copied()
         .collect();
     let mut declared_edges: Vec<Uuid> = Vec::new();
+    let mut settle = Vec::new();
     for edge in crate::DeclaredEdge::fetch(&mut *conn, &moved_edges).await? {
         declared_edges.push(edge.id);
         if let Some(before) = recorded_tenancy(edge.id) {
             let declared = edge
                 .restored(&before.groups(), before.origin().as_ref())
                 .map_err(unsettled)?;
-            edge.settle(&mut *conn, &declared).await?;
+            settle.push((edge, declared));
         }
     }
     if !repointed.is_empty() && !record.edge_tenancy.is_empty() {
@@ -2901,7 +2926,7 @@ async fn reverse_marked_duplicate(
     drifted.sort_unstable();
     drifted.dedup();
     out.drifted = drifted;
-    Ok(out)
+    Ok((out, settle))
 }
 
 /// A BBA on the duplicate (`mf`) that part 3 of the dedup repair pools: not

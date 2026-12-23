@@ -179,7 +179,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_belief",
         ],
     ),
-    // maintenance: the un-mark's reversal, its revert record and open
+    // maintenance: the un-mark's revert record and open
     // cascades, and the caller's precondition (`UnmarkPrecondition::check`,
     // the re-checked audit row of a `claims:admin` borrow), on the maintenance
     // transaction. The caller gets counts and the report_for_caller filter.
@@ -187,8 +187,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "admin_cascade.rs",
         "apply_unmark_checked",
         &[
-            "ClaimRepository::reverse_marked_duplicate_conn",
-            "ClaimRepository::reverse_marked_duplicate_conn",
             "audit::dedup_revert_record",
             "audit::open_dedup_cascades",
             "audit::record",
@@ -710,6 +708,8 @@ const SPLIT_CALLS: &[(&str, &str, &str, &[&str])] = &[
         "apply_unmark_checked",
         "caller",
         &[
+            "ClaimRepository::reverse_marked_duplicate_conn",
+            "ClaimRepository::reverse_marked_duplicate_conn",
             "ClaimRepository::unmark_duplicate_act_authorized_conn",
             "cascade_after_dedup",
         ],

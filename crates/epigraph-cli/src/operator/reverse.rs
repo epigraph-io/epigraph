@@ -75,6 +75,7 @@ use super::tables::{
     xact_counters, Kind, RowKey, Snapshot, TableSpec, Tenancy,
 };
 use anyhow::{anyhow, bail, Context};
+use epigraph_db::visibility::Viewer;
 use serde_json::json;
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
@@ -256,6 +257,7 @@ const NEWER_FIRST: &str =
 #[allow(clippy::too_many_lines)]
 pub async fn run_batch(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     specs: &[TableSpec],
     unkeyed: &[String],
     res: &Resolved,
@@ -535,7 +537,7 @@ pub async fn run_batch(
         restored.insert(t.clone(), i64::try_from(n).unwrap_or(i64::MAX));
         tables::RunsFollow::step(&mut runs, conn).await?;
     }
-    let n = decl.settle(conn, keys.iter()).await?;
+    let n = decl.settle(conn, viewer, keys.iter()).await?;
     if n > 0 {
         *restored.entry("edges".into()).or_default() += n;
     }
@@ -784,6 +786,7 @@ pub fn read_ordered(
 /// A failure outside a batch.
 pub async fn run(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     opts: &Options,
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<Report> {
@@ -836,6 +839,7 @@ pub async fn run(
         if super::reown_workflows::is_reown_workflows_manifest(m) {
             if !super::reown_workflows::reverse_manifest(
                 conn,
+                viewer,
                 path,
                 m,
                 &specs,
@@ -855,6 +859,7 @@ pub async fn run(
         if super::regroup::is_regroup_manifest(m) {
             if !super::regroup::reverse_manifest(
                 conn,
+                viewer,
                 path,
                 m,
                 &specs,
@@ -874,6 +879,7 @@ pub async fn run(
         if super::restrict::is_restrict_manifest(m) {
             if !super::restrict::reverse_manifest(
                 conn,
+                viewer,
                 path,
                 m,
                 &specs,
@@ -944,7 +950,16 @@ pub async fn run(
         let total = batches.len();
         for (i, batch) in batches.iter().enumerate() {
             let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-            let r = run_batch(&mut tx, &specs, &unkeyed, res, batch, &opts.lock_timeout).await;
+            let r = run_batch(
+                &mut tx,
+                viewer,
+                &specs,
+                &unkeyed,
+                res,
+                batch,
+                &opts.lock_timeout,
+            )
+            .await;
             if opts.apply && r.is_ok() {
                 tx.commit().await?;
             } else {

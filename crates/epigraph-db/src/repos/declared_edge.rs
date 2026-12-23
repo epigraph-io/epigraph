@@ -18,6 +18,7 @@
 //! [`DeclaredEdge`]: its reversal is unchanged.
 
 use crate::errors::DbError;
+use crate::visibility::Viewer;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
@@ -240,40 +241,59 @@ impl DeclaredEdge {
     }
 
     /// Give the edge the declaration `declared` ([`Self::restored`]'s answer)
-    /// and the tuple it and the endpoints, as `self` read them, give. Writes
-    /// nothing, and returns `false`, when both already stand.
+    /// and the tuple it and the endpoints, as `self` read them, give. Returns
+    /// whether it wrote: `false` means only that both already stand. A write
+    /// that matches no row is an error, never `false`.
+    ///
+    /// The write is bound by `viewer`: the bypass viewer of the maintenance
+    /// session an un-mark or an operator reversal runs on, whose row security
+    /// then decides alone; any other viewer writes only edges its groups may
+    /// write.
     ///
     /// The tuple is computed here rather than asked of 470's guard, so the
     /// write is right on a database without it; the guard, where present,
     /// decides from the endpoints under the row lock.
     ///
     /// # Errors
-    /// `DbError::QueryFailed` or `DbError::CheckViolation` on a failed write.
+    /// `DbError::QueryFailed` or `DbError::CheckViolation` on a failed write;
+    /// `DbError::InvalidData` naming the edge when the write matched no row: the
+    /// edge is gone, or is not `viewer`'s or the session's to write.
     pub async fn settle(
         &self,
         conn: &mut PgConnection,
+        viewer: &Viewer,
         declared: &[Uuid],
     ) -> Result<bool, DbError> {
         let tuple = self.settled(declared);
         if same_set(declared, &self.origin.declared) && same_set(&tuple, &self.tuple) {
             return Ok(false);
         }
-        let n = sqlx::query(
-            r#"-- VISIBILITY-EXEMPT: WRITE path, on a privileged session.
-             UPDATE edges
-                SET declared_owner_group_id = $2, declared_co_owner_group_id = $3,
-                    owner_group_id = $4, co_owner_group_id = $5
-              WHERE id = $1"#,
-        )
-        .bind(self.id)
-        .bind(declared[0])
-        .bind(declared.get(1))
-        .bind(tuple[0])
-        .bind(tuple.get(1))
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
-        Ok(n > 0)
+        let sql = viewer.splice_write(
+            "UPDATE edges AS e \
+                SET declared_owner_group_id = $2, declared_co_owner_group_id = $3, \
+                    owner_group_id = $4, co_owner_group_id = $5 \
+              WHERE e.id = $1 /* {WRITABLE:e} */",
+            6,
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(self.id)
+            .bind(declared[0])
+            .bind(declared.get(1))
+            .bind(tuple[0])
+            .bind(tuple.get(1));
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        if q.execute(&mut *conn).await?.rows_affected() == 0 {
+            return Err(DbError::InvalidData {
+                reason: format!(
+                    "declared edge {} was not settled: it is gone, or this session may not \
+                     write it",
+                    self.id
+                ),
+            });
+        }
+        Ok(true)
     }
 }
 

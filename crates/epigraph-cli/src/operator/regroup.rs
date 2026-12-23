@@ -211,6 +211,7 @@ use super::tables::{
 };
 use super::{SEED, WORLD};
 use anyhow::{anyhow, bail, Context};
+use epigraph_db::visibility::Viewer;
 use serde_json::{json, Value};
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2529,6 +2530,8 @@ struct RevCtx<'a> {
     unkeyed: &'a [String],
     nodes: &'a NodeTypes,
     res: &'a super::reverse::Resolved,
+    /// The maintenance session's.
+    viewer: &'a Viewer,
     source: Uuid,
     lock_timeout: &'a str,
 }
@@ -3038,7 +3041,7 @@ async fn reverse_batch(
         *restored.entry("edges".into()).or_default() += i64::try_from(n).unwrap_or(i64::MAX);
     }
 
-    let n = decl.settle(conn, keys.iter()).await?;
+    let n = decl.settle(conn, rc.viewer, keys.iter()).await?;
     if n > 0 {
         *restored.entry("edges".into()).or_default() += n;
     }
@@ -3206,6 +3209,7 @@ async fn reverse_batch(
 #[allow(clippy::too_many_arguments)]
 pub async fn reverse_manifest(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     path: &Path,
     m: &manifest::Manifest,
     specs: &[TableSpec],
@@ -3263,6 +3267,7 @@ pub async fn reverse_manifest(
         unkeyed: &locks,
         nodes: &nodes,
         res: &res,
+        viewer,
         source,
         lock_timeout: &opts.lock_timeout,
     };

@@ -132,6 +132,33 @@ pub fn with_record(
     out
 }
 
+/// While `on`, a write of an edge's declaration matches no row, as one the
+/// session may not write would: the write that settles a declared edge is the
+/// only one of a reversal that names those columns.
+pub async fn skip_settling(pool: &PgPool, on: bool) {
+    let sql = if on {
+        "CREATE FUNCTION public.test_skip_settling() RETURNS trigger LANGUAGE plpgsql \
+           AS 'BEGIN RETURN NULL; END'; \
+         CREATE TRIGGER aaa_test_skip_settling \
+           BEFORE UPDATE OF declared_owner_group_id ON public.edges \
+           FOR EACH ROW EXECUTE FUNCTION public.test_skip_settling()"
+    } else {
+        "DROP TRIGGER aaa_test_skip_settling ON public.edges; \
+         DROP FUNCTION public.test_skip_settling()"
+    };
+    sqlx::raw_sql(sql)
+        .execute(pool)
+        .await
+        .expect("the test's trigger");
+}
+
+/// Whether `stdout` says the reversal rolled back because `edge` was not
+/// settled.
+pub fn not_settled(stdout: &str, edge: Uuid) -> bool {
+    stdout.contains("ROLLED BACK")
+        && stdout.contains(&format!("declared edge {edge} was not settled"))
+}
+
 /// Another session declares `edge` private to `co` as well, and stays open.
 pub async fn narrow_open(
     pool: &PgPool,

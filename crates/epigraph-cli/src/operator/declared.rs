@@ -15,6 +15,7 @@
 use super::manifest::Record;
 use super::tables::RowKey;
 use anyhow::Context;
+use epigraph_db::visibility::Viewer;
 use epigraph_db::{DeclaredEdge, EdgeOrigin};
 use sqlx::PgConnection;
 use std::collections::BTreeMap;
@@ -107,14 +108,17 @@ impl Restore {
     }
 
     /// Restore the declaration of each declared edge among `keys` and settle
-    /// its tuple from the endpoints as they are now. Returns the number of
-    /// rows written.
+    /// its tuple from the endpoints as they are now, on the maintenance
+    /// session `viewer` belongs to. Returns the number of rows written: an edge
+    /// already on its declaration and its tuple is not one of them.
     ///
     /// # Errors
-    /// An edge [`Self::refusal`] names, or a failed statement.
+    /// An edge [`Self::refusal`] names, one that is gone or that the session
+    /// may not write (the batch rolls back), or a failed statement.
     pub(super) async fn settle<'a>(
         &self,
         conn: &mut PgConnection,
+        viewer: &Viewer,
         keys: impl Iterator<Item = &'a RowKey>,
     ) -> anyhow::Result<i64> {
         let mut written = 0;
@@ -124,7 +128,7 @@ impl Restore {
             let (found, rec) = &self.0[&k];
             let declared = restored(found, rec).map_err(anyhow::Error::msg)?;
             if edge
-                .settle(conn, &declared)
+                .settle(conn, viewer, &declared)
                 .await
                 .with_context(|| format!("settling declared edge {}", edge.id))?
             {

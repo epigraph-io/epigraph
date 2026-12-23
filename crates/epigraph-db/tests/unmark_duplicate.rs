@@ -1876,6 +1876,111 @@ async fn unmark_refusal(pool: &PgPool, dup: Uuid, record: &epigraph_db::DedupRev
     err.to_string()
 }
 
+/// The write that settles a declared edge is bound by the viewer it is given:
+/// one whose groups may not write the edge gets an error naming it, as does an
+/// edge that is gone. "Nothing to do" is a different answer from "matched no
+/// row".
+#[sqlx::test(migrations = "../../migrations")]
+async fn settling_a_declared_edge_is_bound_by_the_viewer(pool: PgPool) {
+    let (a, _) = fixture::seed_agent_with_group(&pool, "writer").await;
+    let (hh, h) = fixture::seed_agent_with_group(&pool, "group-h").await;
+    let (kk, k) = fixture::seed_agent_with_group(&pool, "group-k").await;
+    let c = fixture::seed_public_claim(&pool, a, "a claim").await;
+    let open = fixture::seed_public_claim(&pool, a, "public supporter").await;
+    let e = declared_edge(&pool, open, c, h, None).await;
+    let bypass = bypass_viewer(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let conn: &mut PgConnection = &mut conn;
+    let read = epigraph_db::DeclaredEdge::fetch(conn, &[e])
+        .await
+        .expect("read");
+    let edge = &read[0];
+    let theirs = Viewer::resolve(&pool, kk).await.expect("K's viewer");
+    let own = Viewer::resolve(&pool, hh).await.expect("H's viewer");
+
+    for v in [&bypass, &own, &theirs] {
+        assert!(!edge.settle(conn, v, &[h]).await.expect("already stands"));
+    }
+    // The connection is the harness superuser's: only the viewer can refuse.
+    let err = edge
+        .settle(conn, &theirs, &[h, k])
+        .await
+        .expect_err("not K's edge to write");
+    assert!(
+        matches!(err, epigraph_db::DbError::InvalidData { .. })
+            && err.to_string().contains(&e.to_string()),
+        "{err}"
+    );
+    assert_eq!(groups_of(&pool, e).await, [(h, None), (h, None)]);
+
+    assert!(edge.settle(conn, &own, &[h, k]).await.expect("H's own"));
+    assert_eq!(groups_of(&pool, e).await, [(h, Some(k)), (h, Some(k))]);
+    let read = epigraph_db::DeclaredEdge::fetch(conn, &[e])
+        .await
+        .expect("read again");
+    assert!(read[0].settle(conn, &bypass, &[h]).await.expect("bypass"));
+    assert_eq!(groups_of(&pool, e).await, [(h, None), (h, None)]);
+
+    sqlx::query("DELETE FROM edges WHERE id = $1")
+        .bind(e)
+        .execute(&mut *conn)
+        .await
+        .expect("delete the edge");
+    let err = edge
+        .settle(conn, &bypass, &[h, k])
+        .await
+        .expect_err("the edge is gone");
+    assert!(err.to_string().contains(&e.to_string()), "{err}");
+}
+
+/// An un-mark whose settling write matches no row fails and changes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unmark_that_cannot_settle_a_declared_edge_fails(pool: PgPool) {
+    let (a, _) = fixture::seed_agent_with_group(&pool, "writer").await;
+    let (_, h) = fixture::seed_agent_with_group(&pool, "group-h").await;
+    let (_, k) = fixture::seed_agent_with_group(&pool, "group-k").await;
+    let dup = fixture::seed_public_claim(&pool, a, "duplicate").await;
+    let canonical = fixture::seed_public_claim(&pool, a, "canonical").await;
+    let open = fixture::seed_public_claim(&pool, a, "public supporter").await;
+    let e = declared_edge(&pool, open, dup, h, Some(k)).await;
+    let record = mark(&pool, dup, canonical).await.revert;
+    sqlx::query(
+        "UPDATE edges SET co_owner_group_id = NULL, declared_co_owner_group_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(e)
+    .execute(&pool)
+    .await
+    .expect("the declaration loses K");
+    let before = snapshot(&pool, &[dup, canonical, open]).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.test_skip_settling() RETURNS trigger LANGUAGE plpgsql \
+           AS 'BEGIN RETURN NULL; END'; \
+         CREATE TRIGGER aaa_test_skip_settling \
+           BEFORE UPDATE OF declared_owner_group_id ON public.edges \
+           FOR EACH ROW EXECUTE FUNCTION public.test_skip_settling()",
+    )
+    .execute(&pool)
+    .await
+    .expect("the settling write matches no row");
+    let text = unmark_refusal(&pool, dup, &record).await;
+    assert!(
+        text.contains(&format!("declared edge {e} was not settled")),
+        "{text}"
+    );
+    assert_eq!(snapshot(&pool, &[dup, canonical, open]).await, before);
+
+    sqlx::raw_sql(
+        "DROP TRIGGER aaa_test_skip_settling ON public.edges; \
+         DROP FUNCTION public.test_skip_settling()",
+    )
+    .execute(&pool)
+    .await
+    .expect("drop the trigger");
+    unmark(&pool, dup, &record).await;
+    assert_eq!(groups_of(&pool, e).await, [(h, Some(k)), (h, Some(k))]);
+}
+
 /// The groups the MOVE gave a declared edge (the private canonical's) are no
 /// narrowing: the un-mark drops them and is not refused. A group written to the
 /// tuple alone since the mark is one, and refuses it by name.

@@ -1439,6 +1439,7 @@ pub async fn apply_unmark_checked(
                 serde_json::from_value(json).map_err(|e| failed(format!("revert record: {e}")))?;
             let reversal = ClaimRepository::reverse_marked_duplicate_conn(
                 &mut tx,
+                admin_viewer,
                 ClaimId::from_uuid(dup_id),
                 &unmarked.chain,
                 &rec,
@@ -1459,6 +1460,7 @@ pub async fn apply_unmark_checked(
             };
             let reversal = ClaimRepository::reverse_marked_duplicate_conn(
                 &mut tx,
+                admin_viewer,
                 ClaimId::from_uuid(dup_id),
                 &unmarked.chain,
                 &rec,

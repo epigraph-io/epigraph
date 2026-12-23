@@ -143,6 +143,7 @@ use super::tables::{
 };
 use super::{SEED, WORLD};
 use anyhow::{anyhow, bail, Context};
+use epigraph_db::visibility::Viewer;
 use epigraph_db::{SecurityEventRepository, SecurityEventRow};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -2005,6 +2006,7 @@ const NEWER_FIRST: &str = "if a NEWER run moved it, reverse that manifest first 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn reverse_batch(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     specs: &[TableSpec],
     unkeyed: &[String],
     res: &super::reverse::Resolved,
@@ -2339,7 +2341,7 @@ async fn reverse_batch(
         *restored.entry("edges".into()).or_default() += i64::try_from(n).unwrap_or(i64::MAX);
     }
 
-    let n = decl.settle(conn, keys.iter()).await?;
+    let n = decl.settle(conn, viewer, keys.iter()).await?;
     if n > 0 {
         *restored.entry("edges".into()).or_default() += n;
     }
@@ -2517,6 +2519,7 @@ async fn reverse_batch(
 #[allow(clippy::too_many_arguments)]
 pub async fn reverse_manifest(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     path: &Path,
     m: &manifest::Manifest,
     specs: &[TableSpec],
@@ -2582,6 +2585,7 @@ pub async fn reverse_manifest(
         let audit = (opts.apply && !audited).then_some((&details, operator));
         let r = reverse_batch(
             &mut tx,
+            viewer,
             specs,
             &locks,
             &res,

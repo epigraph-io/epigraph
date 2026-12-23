@@ -881,12 +881,6 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          row.",
     ),
     (
-        "declared_edge.rs",
-        "settle",
-        "WRITE of one `edges` tuple and declaration, for the same acts on the same connection. \
-         It returns whether it wrote.",
-    ),
-    (
         "admin_act.rs",
         "get",
         "READ of one `pending_admin_acts` row by id for the maintenance CLI (migration 130): an \
@@ -3264,12 +3258,6 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "session_may_mark_conn",
         "READ. session_may_unmark_conn's predicate (the mark act's own authority), asked by a \
          planner predicting which marks apply; projects one boolean, no tenant content.",
-    ),
-    (
-        "claim.rs",
-        "reverse_marked_duplicate_conn",
-        "WRITE, privileged only (refuses otherwise). The reversal of a dedup's repair from its \
-         revert record, on the maintenance connection.",
     ),
     (
         "claim.rs",
@@ -6756,7 +6744,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["sqlx::query(SELECT).fetch_optional"],
     ),
     // privileged: refuses unless the session is the privileged maintenance session, then
-    // reverses the repair recorded for the mark the viewed un-mark just undid.
+    // reverses the recorded repair; the declared edges it moved back are settled through
+    // the viewer (`settle_moved_edges`).
+    (
+        "claim.rs",
+        "reverse_marked_duplicate_conn",
+        &["require_privileged_session", "reverse_marked_duplicate"],
+    ),
+    // privileged: the same, for the mark the viewed un-mark just undid.
     (
         "claim.rs",
         "unmark_duplicate_with_reversal_conn",

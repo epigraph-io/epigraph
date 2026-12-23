@@ -5555,6 +5555,13 @@ async fn a_declared_edge_goes_back_by_its_declaration(pool: PgPool) {
         (fx.target, Some(fx.src)),
         Some((&both, &[fx.src])),
     );
+    // A settling write that matches no row rolls the reversal back.
+    de::skip_settling(&pool, true).await;
+    let rv = reverse(&pool, &m, true).await;
+    assert_eq!(rv.code, 2, "{}", rv.show());
+    assert!(de::not_settled(&rv.stdout, recorded), "{}", rv.show());
+    assert_eq!(snapshot(&pool).await, before, "rolled back");
+    de::skip_settling(&pool, false).await;
     let rv = reverse(&pool, &m, true).await;
     assert_eq!(rv.code, 0, "{}", rv.show());
     let back = (fx.src, "group".to_string());

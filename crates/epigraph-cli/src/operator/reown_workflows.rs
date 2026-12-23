@@ -380,6 +380,7 @@ use super::tables::{
 };
 use super::{operator_group, SEED, WORLD};
 use anyhow::{anyhow, bail, Context};
+use epigraph_db::visibility::Viewer;
 use epigraph_db::{SecurityEventRepository, SecurityEventRow};
 use serde_json::{json, Value};
 use sqlx::{PgConnection, Row};
@@ -4862,6 +4863,7 @@ async fn caller_remeets_workflow_edges(conn: &mut PgConnection, on: bool) -> any
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub async fn reverse_manifest(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     path: &Path,
     m: &manifest::Manifest,
     all_specs: &[TableSpec],
@@ -4938,6 +4940,7 @@ pub async fn reverse_manifest(
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     let r = reverse_tx(
         &mut tx,
+        viewer,
         &specs,
         unkeyed,
         &opts.lock_timeout,
@@ -5044,6 +5047,7 @@ fn matches(r: &Record, cur: &RowState, shape: Option<(&EdgeShape, &EdgeShape)>) 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn reverse_tx(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     specs: &[TableSpec],
     unkeyed: &[String],
     lock_timeout: &str,
@@ -5519,7 +5523,7 @@ async fn reverse_tx(
         *restored_writes.entry("edges".to_string()).or_default() +=
             i64::try_from(n_edges).unwrap_or(i64::MAX);
     }
-    let n = decl.settle(conn, restore.iter().copied()).await?;
+    let n = decl.settle(conn, viewer, restore.iter().copied()).await?;
     if n > 0 {
         *restored_writes.entry("edges".to_string()).or_default() += n;
     }

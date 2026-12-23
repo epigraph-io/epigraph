@@ -5609,7 +5609,12 @@ async fn main_inner() -> anyhow::Result<i32> {
                 lock_timeout,
                 allow_truncated_tail,
             };
-            let report = reverse::run(&mut conn, &opts, &mut stdout).await?;
+            // Its writes of declared edges go through the session's viewer.
+            let mut session = db
+                .session(epigraph_db::visibility::SystemReason::TenancyBackfill)
+                .await?;
+            let (conn, viewer) = session.split();
+            let report = reverse::run(conn, viewer, &opts, &mut stdout).await?;
             Ok(if !report.batch_failures.is_empty() {
                 2
             } else if !report.held.is_empty() {
