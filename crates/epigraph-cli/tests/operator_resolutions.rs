@@ -520,6 +520,7 @@ async fn a_withdrawal_leaves_the_resolutions_and_never_takes_one(pool: PgPool) {
             args.extend(
                 [
                     "--apply",
+                    "--allow-mode-skew",
                     "--confirm-count",
                     "1",
                     "--reason",

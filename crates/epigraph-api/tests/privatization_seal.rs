@@ -3002,7 +3002,15 @@ async fn nothing_a_resolution_said_of_a_sealed_claim_stays_readable(pool: PgPool
 
     let world = fx::World::seed(&pool).await;
     make_keyed(&pool, world.target_group).await;
-    let app = viewer_fixture::scoped_pool(&pool).await;
+    // The application role, as served: an outsider's challenge is its own row.
+    let url = viewer_fixture::database_url_for(&pool).await;
+    let app = epigraph_db::ScopedPool::connect_downgraded_for_tests(
+        &url,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role pool");
     let (outsider, _) = viewer_fixture::seed_agent_with_group(&pool, "seal-outsider").await;
     // The resolver of the conflict has a group of its own, where the seal
     // leaves a resolution that names claims private in two groups.
