@@ -772,7 +772,7 @@ pub async fn resolve_document_authors(
     // What another ingester lists says nothing about this one's entries.
     let own: Vec<PaperAuthorEdge> = edges
         .iter()
-        .filter(|e| e.written_by.map_or(true, |w| w == writer))
+        .filter(|e| e.written_by.is_none() || e.written_by == Some(writer))
         .cloned()
         .collect();
     for (i, a) in authors.iter().enumerate() {
