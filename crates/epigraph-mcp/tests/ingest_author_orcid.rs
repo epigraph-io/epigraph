@@ -949,47 +949,73 @@ async fn a_listed_author_without_a_record_of_its_making_stays_as_it_is(pool: PgP
     let server = app_role_server(&pool).await;
     let who = agent(&pool, "orcid-unshown").await;
     let other = agent(&pool, "orcid-unshown-other").await;
-    let doi = "10.9999/orcid-unshown";
-    let authors = json!([{"name": "Corvin Thale"}]);
-    let first = ingest(&pool, &server, who, doi, authors.clone()).await;
-    let id = node(&first[0]);
-    without_record(&pool, id).await;
     // The node was there an hour before the document.
-    for sql in [
+    let earlier: &[&str] = &[
         "UPDATE agents SET created_at = created_at - interval '1 hour' WHERE id = $1",
         "UPDATE events SET created_at = created_at - interval '1 hour' WHERE actor_id = $1",
+    ];
+    // The paper, the node with its event, and the edge were each committed on
+    // their own, as before the walk ran in one transaction.
+    let one_by_one: &[&str] = &[
+        "UPDATE agents a SET created_at = p.created_at + interval '10 ms' \
+           FROM papers p JOIN edges e ON e.target_id = p.id \
+          WHERE e.source_id = a.id AND e.relationship = 'authored' AND a.id = $1",
+        "UPDATE events ev SET created_at = a.created_at + interval '1 ms' \
+           FROM agents a WHERE ev.actor_id = a.id AND a.id = $1",
+        "UPDATE edges e SET signature = NULL, signer_id = NULL, content_hash = NULL, \
+                created_at = a.created_at + interval '10 ms' \
+           FROM agents a WHERE e.source_id = a.id AND a.id = $1",
+    ];
+    for (n, name, history) in [
+        (1, "Corvin Thale", earlier),
+        (2, "Isolde Varga", one_by_one),
     ] {
-        as_history(&pool, sql, id).await;
-    }
-    let had = credit(&pool, id, doi).await;
+        let doi = format!("10.9999/orcid-unshown-{n}");
+        let authors = json!([{"name": name}]);
+        let first = ingest(&pool, &server, who, &doi, authors.clone()).await;
+        let id = node(&first[0]);
+        without_record(&pool, id).await;
+        for sql in history {
+            as_history(&pool, sql, id).await;
+        }
+        let had = credit(&pool, id, &doi).await;
 
-    let mut grown = doc(doi, authors.clone());
-    grown.sections[0].paragraphs[0]
-        .atoms
-        .push("A new atom.".to_string());
-    grown.sections[0].paragraphs[0].generality.push(3);
-    for run in [doc(doi, authors.clone()), grown] {
-        let out = try_ingest(&pool, &server, other, &run, VisibilityChoice::Public)
-            .await
-            .expect("ingest");
-        let report = &out["authors"][0];
-        assert_eq!(node(report), id, "{report}");
-        assert_eq!(report["action"], "kept_unverified", "{report}");
-        assert_eq!(report["asserts_claims"], false, "{report}");
-        assert_eq!(credit(&pool, id, doi).await, had, "nothing new for it");
-        let authors_listed = count(
-            &pool,
-            "SELECT count(DISTINCT e.source_id) FROM edges e JOIN papers p ON p.id = e.target_id \
-              WHERE p.doi = $1 AND e.relationship = 'authored'",
-            doi,
-        )
-        .await;
-        assert_eq!(authors_listed, 1, "no second author");
-    }
+        let mut grown = doc(&doi, authors.clone());
+        grown.sections[0].paragraphs[0]
+            .atoms
+            .push("A new atom.".to_string());
+        grown.sections[0].paragraphs[0].generality.push(3);
+        for run in [doc(&doi, authors.clone()), grown] {
+            let out = try_ingest(&pool, &server, other, &run, VisibilityChoice::Public)
+                .await
+                .expect("ingest");
+            let report = &out["authors"][0];
+            assert_eq!(node(report), id, "{report}");
+            assert_eq!(report["action"], "kept_unverified", "{report}");
+            assert_eq!(report["asserts_claims"], false, "{report}");
+            assert_eq!(credit(&pool, id, &doi).await, had, "nothing new for it");
+            let authors_listed = count(
+                &pool,
+                "SELECT count(DISTINCT e.source_id) FROM edges e JOIN papers p \
+                    ON p.id = e.target_id \
+                  WHERE p.doi = $1 AND e.relationship = 'authored'",
+                &doi,
+            )
+            .await;
+            assert_eq!(authors_listed, 1, "no second author");
+        }
 
-    let next = ingest(&pool, &server, who, "10.9999/orcid-unshown-2", authors).await;
-    assert_ne!(node(&next[0]), id, "{next:?}");
-    assert_eq!(next[0]["action"], "created_name_key", "{next:?}");
+        let next = format!("10.9999/orcid-unshown-{n}-next");
+        let next = ingest(&pool, &server, who, &next, authors).await;
+        assert_ne!(node(&next[0]), id, "{next:?}");
+        assert_eq!(next[0]["action"], "created_name_key", "{next:?}");
+        assert_eq!(next[0]["status"], "ambiguous", "{next:?}");
+        assert_eq!(
+            next[0]["candidates"][0]["agent_id"],
+            id.to_string(),
+            "{next:?}"
+        );
+    }
 }
 
 /// The ORCID of an author this ingester listed by name replaces that author.

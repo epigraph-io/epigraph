@@ -11,11 +11,12 @@
 //!   across spellings ([`name_identity`]) nor onto a node known by ORCID.
 //! * Either way the node is one the ingest itself created, by its own record.
 //!   An agent it did not create is an author only when named by `agent_id`. A
-//!   node older than the records counts when its own history shows the ingest
-//!   made it (`IngestAuthorRepository::created_by_ingest_conn`).
-//!   One whose history does not show it is still left as the author of a
-//!   document that already lists it ([`Found::Unproven`]), so a re-ingest adds
-//!   no second author; it is given nothing new.
+//!   node older than the records counts only when its own history shows the
+//!   ingest made it (`IngestAuthorRepository::created_by_ingest_conn`), which
+//!   for a node from before the walk ran in one transaction it usually does
+//!   not. Such a node is left as the author of a document that already lists
+//!   it ([`Found::Unproven`]), so a re-ingest adds no second author, and is
+//!   given nothing new; a new document of that name gets a second node.
 
 use std::collections::{HashMap, HashSet};
 

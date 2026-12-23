@@ -288,9 +288,15 @@ one of another spelling (letters outside ASCII count; case, spacing and ASCII
 punctuation do not). When the document already lists a node for that name
 which is not shown to be the ingest's own, it stays listed and gets nothing
 new (`kept_unverified`, no asserts): give the author's `orcid` to credit the
-work. When THIS ingester attached an `agent_id` or gave an `orcid` for the
-same spelling on an earlier run, that author stays (`kept_attached`,
-`kept_orcid`). Another ingester's attachment, pending or
+work. That is the usual case for a node made before the document walk ran in
+one transaction, whose history does not show the ingest made it: a NEW document
+naming that author gets a second node, and the older one stays as it is.
+When THIS ingester attached an `agent_id` or gave an `orcid` for the same
+spelling on an earlier run, that author stays (`kept_attached`,
+`kept_orcid`). An author known by ORCID stays only while the name is one entry
+of the document and one author of it; with two of that name nothing says which
+is meant, and the name-only entry is an author known by name, with the other
+listed in `also_at_position`. Another ingester's attachment, pending or
 not, is not kept; it is only listed in `also_at_position`. A name-derived
 author an operator removed from the paper is never credited again
 (`retracted_name_key`, no asserts).

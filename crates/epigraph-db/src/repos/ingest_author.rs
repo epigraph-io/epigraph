@@ -51,8 +51,11 @@ impl IngestAuthorRepository {
 
     /// Whether or not the recording edge is still in force: a retracted
     /// authorship says the node did not write that paper, not that it is
-    /// somebody else. The containment test is served by the GIN index on
-    /// `edges.properties`. The oldest node wins, so a pair left by a race an
+    /// somebody else. The containment test can use the GIN index on
+    /// `edges.properties` only on a connection row security does not apply
+    /// to; under it the planner tests row by row (the operator is not
+    /// leakproof), so a lookup reads the `authored` edges and its cost grows
+    /// with them. The oldest node wins, so a pair left by a race an
     /// operator has to resolve is at least read the same way every time.
     async fn by_record(
         conn: &mut sqlx::PgConnection,
@@ -145,15 +148,20 @@ impl IngestAuthorRepository {
     ///
     /// * The edge is no younger than the node. An edge not signed at INSERT
     ///   carries its transaction's start, and the walk made the node after
-    ///   that; a node that was there before the ingest is older than every
-    ///   edge the ingest gave it.
+    ///   that; a node that was there before the ingest began is older than
+    ///   every edge the ingest gave it.
     /// * The node's `agent.registered` event and the paper row carry the same
     ///   transaction start, to the microsecond. This is the mark on an edge
     ///   signed at INSERT, which carries the later instant of its signing.
     ///   Neither timestamp is a caller's to choose.
     ///
-    /// Neither holds for a node made by a RE-ingest whose edge was signed: it
-    /// is not vouched for here.
+    /// Neither holds for a node from before the walk ran in one transaction
+    /// (the paper, the node and the edge were committed one by one, each with
+    /// a time of its own), nor for one made by a RE-ingest whose edge was
+    /// signed: those are not vouched for here.
+    ///
+    /// The marks are evidence, not proof: they compare times, and those need
+    /// not come from one clock.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails.
