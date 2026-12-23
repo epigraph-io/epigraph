@@ -26,6 +26,11 @@ or the maintenance login): row security filters the counts on any other, and 446
    locked for reads and writes for the last statement only. Each lock is waited for at most 3 s; on
    a timeout nothing is changed, and it can be run again.
 
+   446 locks `claims`, then `security_events`. A transaction that writes `security_events` first and
+   `claims` second can deadlock with it, and PostgreSQL ends one of the two (40P01). If that is 446,
+   nothing was applied: run it again. It may be the other transaction, whose caller then has to
+   retry. Apply it when few writes are running.
+
 Afterwards:
 
 - A claim that something was retired into is not hard-deleted alone (23503 at COMMIT,

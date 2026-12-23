@@ -395,12 +395,13 @@ async fn a_retraction_is_not_reopened_by_the_application(pool: PgPool) {
         "UPDATE claims SET is_current = true, {} WHERE id = $1",
         epigraph_db::repos::claim::RETIREMENT_RECORD_CLEAR_SQL
     );
+    let clearing = clearing.as_str();
     let (bare, cleared, other) = as_app(&pool, agent, group, |mut conn| async move {
         retire(&mut conn, x, "retraction", Some(y), agent)
             .await
             .expect("retract x");
         let bare = run(&mut conn, REOPEN, x).await;
-        let cleared = run(&mut conn, &clearing, x).await;
+        let cleared = run(&mut conn, clearing, x).await;
         let other = run(
             &mut conn,
             "UPDATE claims SET labels = ARRAY['rri'] WHERE id = $1",
@@ -418,6 +419,15 @@ async fn a_retraction_is_not_reopened_by_the_application(pool: PgPool) {
         (Some("retraction".into()), Some(y), Some(agent), true, false)
     );
     assert_eq!(reopen_audits(&pool, x).await, vec![]);
+
+    // A privileged act that clears the record does reopen it, and is audited.
+    let mut conn = pool.acquire().await.expect("acquire");
+    let n = run(&mut conn, clearing, x).await;
+    assert_eq!(n.expect("a privileged clearing reopen"), 1);
+    let audits = reopen_audits(&pool, x).await;
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0].1["retired_kind"], "retraction");
+    assert_eq!(audits[0].1["retired_into"], y.to_string());
 }
 
 /// The audit row is the database's word: the application role cannot write one

@@ -53,10 +53,11 @@
 --           going from NULL to the successor, by the same retirer, in the
 --           transaction that retired the claim (`retired_at = now()`).
 --         * SR02 also answers a reopen of a RETRACTION, however it is written.
---           No act takes a retraction back, and its `retracted_by` edge would
---           stay. (The un-mark needs a duplicate mark; the workflow revival
---           needs the deprecation's marker; the retraction needs a current
---           claim, so it never lands on either.)
+--           No act is meant to take a retraction back, and its `retracted_by`
+--           edge would stay. A retracted claim can still gain a duplicate mark
+--           or a deprecation marker, and the un-mark or the workflow revival
+--           then makes it current on a maintenance connection, as before 446.
+--           (4) audits that.
 --       A privileged session may re-type a retired claim: the backfill
 --       (`epigraph-operator type-retirements`) and its reverse do. Its reopen
 --       of a retraction that leaves the record is 398's CHECK's to refuse
@@ -101,8 +102,13 @@
 --   CREATE INDEX CONCURRENTLY claims_retired_into_idx ON public.claims
 --       USING btree (retired_into) WHERE retired_into IS NOT NULL;
 -- and this file keeps it. `security_events`: ACCESS EXCLUSIVE from (5), the last
--- statement, to COMMIT; no scan. `claims` comes first, as in the acts, which
--- write the claim before its audit row.
+-- statement, to COMMIT; no scan.
+--
+-- DEADLOCK. 446 locks `claims`, then `security_events`. A transaction that
+-- writes `security_events` first and `claims` second can deadlock with it, and
+-- PostgreSQL ends one of the two (40P01). If that is 446, nothing was applied
+-- and it can be run again; it may be the other transaction, whose caller then
+-- has to retry. Apply it when few writes are running.
 --
 -- A reopen on a session whose principal has no `agents` row fails (23503,
 -- `security_events_agent_id_fkey`): the reopen is not left without its audit.
