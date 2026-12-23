@@ -80,7 +80,9 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-use epigraph_api::routes::webhooks::{start_webhook_dispatcher_with_egress, WebhookDeliveryConfig};
+use epigraph_api::routes::webhooks::{
+    deliver_event, start_webhook_dispatcher_with_egress, WebhookDeliveryConfig,
+};
 use epigraph_api::state::{SharedEventBus, WebhookStore, WebhookSubscription};
 use epigraph_jobs::egress::{EgressGuard, StubResolver};
 use sqlx::postgres::PgPoolOptions;
@@ -314,4 +316,262 @@ async fn the_event_type_filter_still_applies_through_the_dispatcher() {
         "the dispatcher delivered an event whose type the subscription does not \
          list"
     );
+}
+
+// ===========================================================================
+// Delivery limits, and the check before each send (backlog 03efba0b)
+// ===========================================================================
+
+/// Mount a sink on `p` that answers `status` after `delay`.
+async fn mount(sink: &MockServer, p: &str, status: u16, delay: std::time::Duration) {
+    Mock::given(method("POST"))
+        .and(path(p))
+        .respond_with(ResponseTemplate::new(status).set_delay(delay))
+        .mount(sink)
+        .await;
+}
+
+/// Poll [`hits`] until `done` holds or `within` has passed; the caller asserts.
+async fn hits_until(
+    sink: &MockServer,
+    within: std::time::Duration,
+    done: impl Fn((usize, usize)) -> bool,
+) -> (usize, usize) {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let seen = hits(sink).await;
+        if done(seen) || std::time::Instant::now() >= deadline {
+            return seen;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Neither of two slow subscribers waits for the other to answer.
+///
+/// BOTH sinks are slow, so the assertion does not depend on which is dialled
+/// first: with one delivery at a time, whichever is second has not been dialled
+/// before the first one's answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_subscriber_does_not_delay_a_second_one() {
+    let pool = test_pool().await;
+    let (agent_a, _) = fixture::seed_agent_with_group(&pool, "slow-a").await;
+    let (agent_b, _) = fixture::seed_agent_with_group(&pool, "slow-b").await;
+    let claim = fixture::seed_public_claim(&pool, agent_a, "slow subscriber").await;
+
+    let answer_after = std::time::Duration::from_secs(20);
+    let sink = MockServer::start().await;
+    mount(&sink, SINK_A, 200, answer_after).await;
+    mount(&sink, SINK_B, 200, answer_after).await;
+    let store = store_of(&[
+        sub_to(sink_url(&sink, SINK_A), agent_a),
+        sub_to(sink_url(&sink, SINK_B), agent_b),
+    ]);
+
+    let bus: SharedEventBus = Arc::new(epigraph_events::EventBus::new(64));
+    let mut config = fast_config();
+    config.timeout = answer_after * 2;
+    let _dispatcher = start_webhook_dispatcher_with_egress(
+        &bus,
+        pool.clone(),
+        store,
+        config,
+        egress_resolving_to(&sink),
+    );
+    bus.publish(claim_submitted(claim, agent_a))
+        .await
+        .expect("publish");
+
+    let seen = hits_until(&sink, answer_after / 2, |h| h == (1, 1)).await;
+    assert_eq!(
+        seen,
+        (1, 1),
+        "one subscriber was not sent to while the other had yet to answer"
+    );
+}
+
+/// One principal with many slow endpoints holds only its own share of the
+/// sends, across events, and another principal is still delivered to.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_principals_slow_endpoints_leave_room_for_another() {
+    let pool = test_pool().await;
+    let (busy, _) = fixture::seed_agent_with_group(&pool, "busy").await;
+    let (other, _) = fixture::seed_agent_with_group(&pool, "other").await;
+    let claim = fixture::seed_public_claim(&pool, busy, "busy principal").await;
+
+    let answer_after = std::time::Duration::from_secs(30);
+    let sink = MockServer::start().await;
+    mount(&sink, SINK_A, 200, answer_after).await;
+    mount(&sink, SINK_B, 200, std::time::Duration::ZERO).await;
+    // More than the 32 sends allowed in total.
+    let mut subs: Vec<_> = (0..40)
+        .map(|_| sub_to(sink_url(&sink, SINK_A), busy))
+        .collect();
+    subs.push(sub_to(sink_url(&sink, SINK_B), other));
+
+    let bus: SharedEventBus = Arc::new(epigraph_events::EventBus::new(64));
+    let mut config = fast_config();
+    config.timeout = answer_after * 2;
+    let _dispatcher = start_webhook_dispatcher_with_egress(
+        &bus,
+        pool.clone(),
+        store_of(&subs),
+        config,
+        egress_resolving_to(&sink),
+    );
+    for _ in 0..2 {
+        bus.publish(claim_submitted(claim, busy))
+            .await
+            .expect("publish");
+    }
+
+    let settled = hits_until(&sink, answer_after / 3, |(a, b)| a >= 4 && b == 2).await;
+    assert_eq!(settled.1, 2, "the other principal missed a delivery");
+    // Time for a fifth to be dialled, if anything allowed it.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(
+        hits(&sink).await.0,
+        4,
+        "one principal has more, or fewer, sends in flight than its share"
+    );
+}
+
+/// Deliveries beyond a principal's pending limit are reported as dropped, not
+/// queued.
+#[tokio::test(flavor = "multi_thread")]
+async fn deliveries_beyond_a_principals_pending_limit_are_dropped() {
+    let pool = test_pool().await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "pending").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "pending limit").await;
+    let sink = MockServer::start().await;
+    mount(&sink, SINK_A, 200, std::time::Duration::ZERO).await;
+    let subs: Vec<_> = (0..103)
+        .map(|_| sub_to(sink_url(&sink, SINK_A), agent))
+        .collect();
+
+    let mut config = fast_config();
+    config.timeout = std::time::Duration::from_secs(10);
+    let results = deliver_event(
+        &egress_resolving_to(&sink),
+        &pool,
+        &store_of(&subs),
+        &claim_submitted(claim, agent),
+        &config,
+    )
+    .await;
+
+    let dropped = results
+        .iter()
+        .filter(|r| r.attempts == 0 && r.error.as_deref().is_some_and(|e| e.contains("dropped")))
+        .count();
+    let sent = results.iter().filter(|r| r.success).count();
+    assert_eq!((sent, dropped), (100, 3), "{results:?}");
+    assert_eq!(hits(&sink).await.0, 100);
+}
+
+/// What changes while a delivery waits to be retried.
+#[derive(Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    SubscriptionDeleted,
+    AccessWithdrawn,
+    /// The question cannot be answered: it must count as a no.
+    DatabaseGone,
+}
+
+/// Deliver a group-private claim's event to a failing sink; apply `change`
+/// while the first attempt is waiting for its answer. Returns the POSTs sent
+/// and the results.
+async fn retried_delivery(
+    change: Meanwhile,
+) -> (
+    usize,
+    Vec<epigraph_api::routes::webhooks::WebhookDeliveryResult>,
+) {
+    let pool = test_pool().await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "recheck").await;
+    let claim = fixture::seed_group_claim(&pool, agent, group, "recheck before send").await;
+
+    let sink = MockServer::start().await;
+    mount(&sink, SINK_A, 500, std::time::Duration::from_secs(2)).await;
+    let sub = sub_to(sink_url(&sink, SINK_A), agent);
+    let store = store_of(std::slice::from_ref(&sub));
+
+    // The delivery's own pool, so closing it leaves the test's usable.
+    let delivery_pool = test_pool().await;
+    let delivery = tokio::spawn({
+        let (pool, store, egress) = (
+            delivery_pool.clone(),
+            store.clone(),
+            egress_resolving_to(&sink),
+        );
+        let mut config = fast_config();
+        config.timeout = std::time::Duration::from_secs(10);
+        config.max_retries = 2;
+        async move {
+            deliver_event(
+                &egress,
+                &pool,
+                &store,
+                &claim_submitted(claim, agent),
+                &config,
+            )
+            .await
+        }
+    });
+
+    let first = hits_until(&sink, std::time::Duration::from_secs(10), |h| h.0 > 0).await;
+    assert_eq!(first.0, 1, "PREMISE: the first attempt was sent");
+    match change {
+        Meanwhile::Nothing => {}
+        Meanwhile::SubscriptionDeleted => {
+            store.write().await.remove(&sub.id);
+        }
+        Meanwhile::AccessWithdrawn => {
+            let withdrawn = sqlx::query(
+                "UPDATE group_memberships SET revoked_at = now() \
+                 WHERE group_id = $1 AND agent_id = $2",
+            )
+            .bind(group)
+            .bind(agent)
+            .execute(&pool)
+            .await
+            .expect("withdraw the membership");
+            assert_eq!(withdrawn.rows_affected(), 1, "PREMISE: one membership");
+        }
+        Meanwhile::DatabaseGone => delivery_pool.close().await,
+    }
+    let results = delivery.await.expect("the delivery task");
+    let sent = hits(&sink).await.0;
+    (sent, results)
+}
+
+/// The control: with nothing changed, every attempt is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_that_stays_owed_is_retried() {
+    let (sent, results) = retried_delivery(Meanwhile::Nothing).await;
+    assert_eq!(sent, 3);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].attempts, 3);
+}
+
+/// Who may see the event is asked again before every send, and an answer that
+/// cannot be had is a no.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_no_longer_owed_is_not_sent_again() {
+    let mut seen = Vec::new();
+    for change in [
+        Meanwhile::SubscriptionDeleted,
+        Meanwhile::AccessWithdrawn,
+        Meanwhile::DatabaseGone,
+    ] {
+        let label = format!("{change:?}");
+        let (sent, results) = retried_delivery(change).await;
+        // The attempt that was made is reported, as a failure.
+        let reported: Vec<_> = results.iter().map(|r| (r.success, r.attempts)).collect();
+        seen.push((label, sent, reported));
+    }
+    let expected = ["SubscriptionDeleted", "AccessWithdrawn", "DatabaseGone"]
+        .map(|label| (label.to_string(), 1, vec![(false, 1)]));
+    assert_eq!(seen, expected);
 }

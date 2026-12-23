@@ -1736,6 +1736,13 @@ production, so a subscription filtered to one of them receives nothing.
   `WebhookDeliveryConfig::max_retries` retries (default 3) with exponential
   backoff, then a WARN `Webhook delivery failed`. Nothing records an
   undelivered event for a later attempt.
+* Deliveries run concurrently and within limits (constants in
+  `routes/webhooks.rs`): 32 at once, 4 at once for one principal, and 100
+  queued or running for one principal. A delivery beyond the last is dropped
+  with the same WARN. A principal may hold 20 active subscriptions; one more
+  registration is refused with 409.
+* Whether the subscriber may see the event, and whether the subscription still
+  exists, is checked again just before every attempt.
 * Nothing is durable. An event published just before the API process stops
   or restarts, including one still in its retry loop, is lost. The bus keeps
   the last 1000 events in memory (`EventBus::new(1000)`), but nothing replays

@@ -5758,6 +5758,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          checks migration 404 queued the frame's recompute. SCOPE: executor only; the SQL is \
          unchanged.",
     ),
+    (
+        "webhook.rs",
+        "insert",
+        "WRITE of one `webhook_subscriptions` row the caller built; nothing is returned and the \
+         table carries no tenancy to filter (a subscription belongs to its `agent_id`). Generic \
+         over the executor so `insert_within_limit` can run it in the transaction that counted \
+         the principal's subscriptions. SCOPE: executor only; the SQL is unchanged.",
+    ),
 ];
 
 /// A generic-executor repo fn must spend a viewer, or say in writing why it has
