@@ -310,6 +310,63 @@ pub fn normalize_author_name(name: &str) -> String {
     result
 }
 
+/// The name an ingest author without an ORCID is known by: lower case,
+/// whitespace runs as one `_`, ASCII punctuation dropped, and every other
+/// character KEPT. For a name in plain ASCII it is
+/// [`normalize_author_name`]; two names that differ in any other letter are
+/// two identities.
+#[must_use]
+pub fn author_name_identity(name: &str) -> String {
+    let lowered = name.to_lowercase();
+    let mut out = String::with_capacity(lowered.len());
+    let mut in_space = false;
+    for c in lowered.trim().chars() {
+        if c.is_whitespace() {
+            if !in_space {
+                out.push('_');
+            }
+            in_space = true;
+            continue;
+        }
+        in_space = false;
+        if !c.is_ascii() || c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            out.push(c);
+        }
+    }
+    // Nothing but punctuation: known by exactly what was written.
+    if out.chars().any(char::is_alphanumeric) {
+        out
+    } else {
+        lowered.trim().to_string()
+    }
+}
+
+/// Whether the key [`did_key_for_author`] derives from `name` alone tells it
+/// apart from every other [`author_name_identity`].
+#[must_use]
+pub fn author_name_key_is_exact(name: &str) -> bool {
+    normalize_author_name(name) == author_name_identity(name)
+}
+
+/// The key a GROUP's own node for an ingest author is stored under
+/// (`agents.scoped_name_key`, migration 405): the ORCID's derived key, or for
+/// an author known by name only a hash of its [`author_name_identity`].
+///
+/// A group node may instead be stored under the key derived from the name
+/// alone, when that key is exact ([`author_name_key_is_exact`]) and free in
+/// the group; `epigraph_db`'s `IngestAuthorRepository` holds that rule.
+/// Changing what this returns orphans the nodes already stored under it.
+#[must_use]
+pub fn group_author_key(orcid: Option<&str>, name: &str) -> [u8; 32] {
+    match orcid {
+        Some(orcid) if !orcid.is_empty() => did_key_for_author(Some(orcid), "").1,
+        _ => {
+            let identity = author_name_identity(name);
+            *blake3::hash(format!("epigraph:author-name:{identity}").as_bytes()).as_bytes()
+        }
+    }
+}
+
 /// Internal: derive keypair from a seed string using BLAKE3
 fn keypair_from_seed(seed_input: &str) -> AgentSigner {
     let hash = blake3::hash(seed_input.as_bytes());
@@ -562,6 +619,73 @@ mod tests {
             did.as_str(),
             "did:key:z6MkkrdVVTbpsKkKx5j6PmXfwqXJuMf6ShTbQPoC2Y7GEz3q",
             "Rust name did:key must match Python output"
+        );
+    }
+
+    /// The keys existing author nodes are stored under, as literals read off
+    /// the code before it moved here.
+    #[test]
+    fn the_keys_of_existing_author_nodes_do_not_change() {
+        let hex = |key: [u8; 32]| key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        // (name, its identity, whether its key is exact, its name key, its group key)
+        for (name, identity, exact, by_name, by_group) in [
+            (
+                "Ada Quill",
+                "ada_quill",
+                true,
+                "59d97c946d26f2e637e64eef525d97891b324a9e15c8a0658c590b61c6d41648",
+                "25cfc213fde8604a3d717946feaf9a5ce1538fa85120e4eb0a37cd838f25788c",
+            ),
+            (
+                "  J. O'Neil-Ray  ",
+                "j_oneil-ray",
+                true,
+                "ea412d88824f69b0ce7517ee2e1e37a0bf7138e50769ee1ebe75bf39b210cf48",
+                "f7a40cdb3496f4bb5ebdacb43b2ee23e997632e20f7325870462973cf1d6e7b7",
+            ),
+            (
+                "Eva M\u{fc}ller",
+                "eva_m\u{fc}ller",
+                false,
+                "287b5a6b5cc4567774d590baa99e7e387eccc889c849f0846ebfc8912adcaf77",
+                "f945f0375d3982bc84c1de0226a69b3d774d11ed28f538efbba45a90bdf82915",
+            ),
+            (
+                "\u{738b}\u{4f1f}",
+                "\u{738b}\u{4f1f}",
+                false,
+                "52b6f2f25debaf47b8dc9af216258572ed6966a8978b9725882ef243f16497b0",
+                "0f203d0f2c1e9f0b8eceb2a3ff5353d39e251b94e4500072ccddb2c8b80a678c",
+            ),
+            (
+                "!! ??",
+                "!! ??",
+                false,
+                "6ff884f128b81eb23fd2bef6238d36b70444ac100947478c1b927feccf7a6fc5",
+                "81518d360270498f964b6d2c58ba29180e0efe837870b215999467c43f71ce5d",
+            ),
+            (
+                "a ! b",
+                "a__b",
+                true,
+                "1ba23b242c9a9f2941dd7d75330be5ebeb59372451b3f2a7b56f040093942c10",
+                "3a982ecd2782e2488ffabc5b4f295d69151904d6bbb7ba319dabb5404c9e70b0",
+            ),
+        ] {
+            assert_eq!(author_name_identity(name), identity, "{name:?}");
+            assert_eq!(author_name_key_is_exact(name), exact, "{name:?}");
+            assert_eq!(hex(did_key_for_author(None, name).1), by_name, "{name:?}");
+            assert_eq!(hex(group_author_key(None, name)), by_group, "{name:?}");
+        }
+        // Under an ORCID the name has no part in the group key.
+        assert_eq!(
+            hex(group_author_key(Some("0000-0002-1825-0097"), "Ada Quill")),
+            "22aff88f5349c4b148fc932a85e7ec97e2121247ec9352e9b05e279e44c9fa96"
+        );
+        assert_eq!(
+            group_author_key(Some(""), "Ada Quill"),
+            group_author_key(None, "Ada Quill"),
+            "an empty ORCID is none, as in did_key_for_author"
         );
     }
 }

@@ -3759,6 +3759,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "ingest_author.rs",
+        "group_name_node_conn",
+        "UNTENANTED. `key_holder_conn` twice (backlog 34864fb5): one group's own author node by \
+         its group key, then by its name key. The stored name is compared and never returned.",
+    ),
+    (
+        "ingest_author.rs",
+        "create_group_name_node_conn",
+        "WRITE. `create_group_author_conn` under the key `group_name_node_conn` looks for \
+         (backlog 34864fb5); row security on the stamped connection decides it.",
+    ),
+    (
+        "ingest_author.rs",
         "registered_name_conn",
         "UNTENANTED. The name an agent was registered under, from its `agent.registered` event \
          (backlog def105f5): `events` has no visibility column. Compared with the document's own \
