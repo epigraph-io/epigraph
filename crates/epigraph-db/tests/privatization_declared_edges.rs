@@ -32,7 +32,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 const WORLD: Uuid = Uuid::nil();
-/// The reserved memberless group (062) a held edge names (460).
+/// The reserved memberless group (062) a held edge names (470).
 const NOBODY: Uuid = Uuid::from_u128(0xdead);
 
 /// `(owner_group_id, visibility, co_owner_group_id)`.
@@ -437,7 +437,7 @@ async fn a_declared_claim_edge_is_narrowed_on_apply_and_restored_exactly_on_reve
 
 /// A declared co-owned edge `(H, co K)` whose apply adds a THIRD group G
 /// cannot be expressed in one owner plus one co-owner. The edge is HELD
-/// (migration 460: owner H, co-owner the reserved memberless group), so
+/// (migration 470: owner H, co-owner the reserved memberless group), so
 /// nobody reads it, and it is reported `unmet`. The revert puts back exactly
 /// `(H, co K)`. (284 gave it `(H, co G)`, dropping K.)
 ///
@@ -501,7 +501,7 @@ async fn a_meet_inexpressible_next_to_the_declaration_is_bounded_by_the_meet(poo
 /// Two stacked plans: a declared `('group', H)` edge A -> B; plan 1 moves A
 /// into G (the edge narrows to `(H, co G)`), plan 2 moves B into G2. The meet
 /// is now `(G, co G2)`, which cannot sit next to H in one tuple: the edge is
-/// HELD (migration 460), so nobody reads it, the readers of G and G2 the edge
+/// HELD (migration 470), so nobody reads it, the readers of G and G2 the edge
 /// was declared private from included. Reverting plan 2 and then plan 1 walks
 /// it back to EXACTLY its declaration.
 ///
@@ -587,7 +587,7 @@ async fn a_declaration_re_owned_by_a_sibling_path_is_still_bounded_by_the_meet(p
         "the stale declaration must not widen the edge to an H-only reader"
     );
     assert!(!reads(&pool, &[h, g], edge).await);
-    assert!(!reads(&pool, &[h, g, g2], edge).await, "held (460)");
+    assert!(!reads(&pool, &[h, g, g2], edge).await, "held (470)");
     assert_eq!(tuple(&pool, edge).await, t(h, "group", Some(NOBODY)));
     assert_eq!(held(&meet), vec![(edge, "group".to_string(), true)]);
 }

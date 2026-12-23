@@ -614,7 +614,7 @@ async fn bba_free_dedup_leaves_the_survivors_derived_columns_alone(pool: PgPool)
     );
 }
 
-/// Migration 460: the dedup's repair would re-point an edge declared private
+/// Migration 470: the dedup's repair would re-point an edge declared private
 /// to two groups onto a canonical private to a third. The repair is refused
 /// and rolls back whole; the tool's cascade status names the code.
 #[sqlx::test(migrations = "../../migrations")]

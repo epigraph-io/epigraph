@@ -4,7 +4,7 @@
 //! tuple first, and its reversal used to write that tuple back. For an edge
 //! declared private (migrations 260 and 450) the tuple is not the record: it
 //! is the declared groups together with the groups of the endpoints as they
-//! were THEN. An endpoint may have left its group since, and migration 460
+//! were THEN. An endpoint may have left its group since, and migration 470
 //! refuses a tuple naming a group nothing records (`TEN10`).
 //!
 //! So a reversal restores the DECLARATION, and the tuple is settled from it and
@@ -21,7 +21,7 @@ use crate::errors::DbError;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-/// The reserved memberless group (migration 062) that marks a held edge (460).
+/// The reserved memberless group (migration 062) that marks a held edge (470).
 const NOBODY: Uuid = Uuid::from_u128(0xdead);
 
 /// What a [`DbError::Refused`] opens with when a reversal cannot put a declared
@@ -69,7 +69,7 @@ impl DeclaredEdge {
     /// writes it calls this first, in a statement of its own: what it then
     /// reads was committed by any change of the other endpoint it waited for,
     /// and a later one waits. Read before the lock, a tuple can name a group
-    /// that endpoint has left (460 refuses it, `TEN10`), and a declaration can
+    /// that endpoint has left (470 refuses it, `TEN10`), and a declaration can
     /// miss a narrowing.
     ///
     /// It is the order in which an endpoint's change locks them
@@ -147,7 +147,7 @@ impl DeclaredEdge {
     }
 
     /// Refuse an edge whose tuple NOW names a group nothing records: one
-    /// narrowed by its tuple alone (460 refuses to write such a tuple; an
+    /// narrowed by its tuple alone (470 refuses to write such a tuple; an
     /// older row can have one). Settling it would drop that group.
     ///
     /// An act that re-points the edge first asks this BEFORE it does: the
@@ -222,7 +222,7 @@ impl DeclaredEdge {
     }
 
     /// The groups of the tuple `declared` and the endpoints give, the declared
-    /// owner first: migration 460's rule, the hold included.
+    /// owner first: migration 470's rule, the hold included.
     fn settled(&self, declared: &[Uuid]) -> Vec<Uuid> {
         let mut all = declared.to_vec();
         push(&mut all, &self.origin.endpoints);
@@ -243,7 +243,7 @@ impl DeclaredEdge {
     /// and the tuple it and the endpoints, as `self` read them, give. Writes
     /// nothing, and returns `false`, when both already stand.
     ///
-    /// The tuple is computed here rather than asked of 460's guard, so the
+    /// The tuple is computed here rather than asked of 470's guard, so the
     /// write is right on a database without it; the guard, where present,
     /// decides from the endpoints under the row lock.
     ///

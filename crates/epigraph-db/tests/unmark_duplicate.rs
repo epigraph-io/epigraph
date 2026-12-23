@@ -1937,7 +1937,7 @@ async fn the_canonicals_group_is_explained_and_an_unrecorded_narrowing_is_not(po
 }
 
 /// A record written before it kept an origin, of an edge that still carries the
-/// private duplicate's group after its move (before 460 a re-point between
+/// private duplicate's group after its move (before 470 a re-point between
 /// public ends left it): the duplicate explains the group once it is an
 /// endpoint again, so the un-mark is not refused.
 #[sqlx::test(migrations = "../../migrations")]

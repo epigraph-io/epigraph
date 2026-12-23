@@ -1,12 +1,12 @@
 -- ===================================================================
--- 460-undo.sql: take migration 460 (a declared edge its endpoints leave no
+-- 470-undo.sql: take migration 470 (a declared edge its endpoints leave no
 -- room for is held; a re-point into that state is refused) back out, in ONE
 -- transaction, on the migration (superuser) DSN. No order against the binaries.
 --
 -- WHAT IT DOES:
 --   * drops the eleven `<table>_declared_edges_follow` triggers and their function;
 --   * puts 450's `epigraph_edges_declared_guard()` body and trigger back (TEN09
---     and TEN10 go); refused (55000) over any body but 460's or 450's own;
+--     and TEN10 go); refused (55000) over any body but 470's or 450's own;
 --   * puts 450's comment on `edges.declared_owner_group_id` back.
 --
 -- WHAT COMES BACK: 284's `unmet` rule. A declared edge whose endpoints leave no
@@ -14,9 +14,9 @@
 -- one by its tuple alone.
 --
 -- WHAT IT LEAVES: every `edges` row. An edge held now STAYS held (readable by
--- maintenance only) until a re-meet writes it; the NOTICE counts them. 460's
+-- maintenance only) until a re-meet writes it; the NOTICE counts them. 470's
 -- `_sqlx_migrations` row. Re-introducing any of it is a NEW migration, never a
--- re-run of 460. Run this BEFORE `450-undo.sql`. Idempotent.
+-- re-run of 470. Run this BEFORE `450-undo.sql`. Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
@@ -29,8 +29,8 @@ BEGIN
      WHERE p.oid = pg_catalog.to_regprocedure('public.epigraph_edges_declared_guard()');
     IF v_src IS NULL OR pg_catalog.md5(v_src) NOT IN (
             '68623b3ddf863b32a68940e66b7409b3', '2d0e2952661e087ab42eea7654ebcdfe') THEN
-        RAISE EXCEPTION '460-undo: epigraph_edges_declared_guard() is absent or its body is '
-                        'neither 460''s nor 450''s; undo the later migration first; nothing was '
+        RAISE EXCEPTION '470-undo: epigraph_edges_declared_guard() is absent or its body is '
+                        'neither 470''s nor 450''s; undo the later migration first; nothing was '
                         'changed' USING ERRCODE = '55000';
     END IF;
 END $$;
@@ -92,7 +92,7 @@ COMMENT ON COLUMN public.edges.declared_owner_group_id IS
 
 DO $$
 BEGIN
-    RAISE NOTICE '460-undo: % edge(s) stay held', (
+    RAISE NOTICE '470-undo: % edge(s) stay held', (
         SELECT pg_catalog.count(*) FROM public.edges e
          WHERE e.declared_owner_group_id IS NOT NULL
            AND e.co_owner_group_id = '00000000-0000-0000-0000-00000000dead'::uuid);

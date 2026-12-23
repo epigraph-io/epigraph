@@ -1,4 +1,4 @@
--- 460: a declared edge whose endpoints leave no room for its declared groups is
+-- 470: a declared edge whose endpoints leave no room for its declared groups is
 -- HELD until they do, and re-pointing one into that state is refused.
 -- (no backlog item: the follow-up 450's LIMITS names)
 --
@@ -8,8 +8,8 @@
 --
 -- A row names at most two owning groups. When an edge's declaration (260, 450)
 -- and its endpoints' own groups name more, `epigraph_edge_declared_meet` (284)
--- answers `unmet`, and until 460 its answer was the endpoints' tuple: a
--- declared group was dropped. 460 decides that case by what caused it:
+-- answers `unmet`, and until 470 its answer was the endpoints' tuple: a
+-- declared group was dropped. 470 decides that case by what caused it:
 --
 --   * the edge is RE-POINTED (its source or target changes): REFUSED (`TEN09`,
 --     23514). The caller chose the new end and can choose another. The refusal
@@ -87,7 +87,7 @@
 --               AND e.declared_owner_group_id IN (e.owner_group_id, e.co_owner_group_id)
 --               AND (e.declared_co_owner_group_id IS NULL OR
 --                    e.declared_co_owner_group_id IN (e.owner_group_id, e.co_owner_group_id)));
---   * Nor is an edge narrowed before 460 by its tuple alone (an extra group no
+--   * Nor is an edge narrowed before 470 by its tuple alone (an extra group no
 --     column records): its next endpoint change drops the group. Measure before
 --     applying, on a maintenance session:
 --       SELECT e.id, e.relationship, x.g AS extra_group,
@@ -122,7 +122,7 @@
 --     as every edge write is. The endpoint's next change settles it.
 --
 -- DEPLOY ORDER: none against the binaries. After 450.
--- UNDO: `docs/runbooks/460-undo.sql`, before 450's.
+-- UNDO: `docs/runbooks/470-undo.sql`, before 450's.
 SET LOCAL lock_timeout = '3s';
 
 DO $$
@@ -138,7 +138,7 @@ BEGIN
           FROM pg_catalog.pg_proc p
          WHERE p.oid = pg_catalog.to_regprocedure(r.sig);
         IF v_src IS NULL OR pg_catalog.md5(v_src) <> ALL (r.md5s) THEN
-            RAISE EXCEPTION '460: % is absent or its body is not the one this migration was '
+            RAISE EXCEPTION '470: % is absent or its body is not the one this migration was '
                             'written over; nothing was changed', r.sig
                 USING ERRCODE = '55000';
         END IF;
@@ -328,7 +328,7 @@ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_declared_edges_follow() FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_declared_edges_follow() IS
-    'Migration 460: settles the declared edges of an endpoint row whose tenancy changed (the edges '
+    'Migration 470: settles the declared edges of an endpoint row whose tenancy changed (the edges '
     'guard computes the tuple). Trigger body of <table>_declared_edges_follow; TG_ARGV[0] is the '
     'endpoint type.';
 
@@ -359,7 +359,7 @@ CREATE TRIGGER agents_declared_edges_follow
     EXECUTE FUNCTION public.epigraph_declared_edges_follow('agent');
 
 COMMENT ON COLUMN public.edges.declared_owner_group_id IS
-    'Migrations 260, 450 and 460: the owner of the tuple the edge''s INSERT DECLARED, when it '
+    'Migrations 260, 450 and 470: the owner of the tuple the edge''s INSERT DECLARED, when it '
     'bound an explicit private one, whatever the scope of its endpoints (260 recorded it only '
     'between two public ones, and an older row says nothing). NULL when the edge''s tenancy is '
     'derived (the meet). Set only by the edges triggers; immutable to a non-privileged session '
@@ -373,7 +373,7 @@ DO $$ BEGIN
         EXECUTE 'ALTER FUNCTION public.epigraph_edges_declared_guard() OWNER TO epigraph_maintenance';
         EXECUTE 'ALTER FUNCTION public.epigraph_declared_edges_follow() OWNER TO epigraph_maintenance';
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 460 functions stay '
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 470 functions stay '
                      'owned by the migration runner.';
     END IF;
 END $$;

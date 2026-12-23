@@ -42,7 +42,7 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 const WORLD: Uuid = Uuid::nil();
-/// The reserved memberless group (062) a held edge names (460).
+/// The reserved memberless group (062) a held edge names (470).
 const NOBODY: Uuid = Uuid::from_u128(0xdead);
 
 /// `(owner_group_id, visibility, co_owner_group_id)`.
@@ -320,7 +320,7 @@ async fn the_propagation_agrees_with_the_privatization_re_meet(pool: PgPool) {
     assert_eq!(
         tuple(&pool, co).await,
         t(h, "group", Some(NOBODY)),
-        "unmet: held (460)"
+        "unmet: held (470)"
     );
     let mut tx = pool.begin().await.expect("begin");
     let meet = PrivatizationRepository::recompute_boundary_meet_conn(&mut tx, &[a])

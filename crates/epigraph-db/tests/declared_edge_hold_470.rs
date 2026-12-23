@@ -1,4 +1,4 @@
-//! Migration 460: a declared edge whose endpoints' own groups leave no room
+//! Migration 470: a declared edge whose endpoints' own groups leave no room
 //! for its declared groups.
 //!
 //! * An ENDPOINT's tenancy changed: the change goes through and the edge is
@@ -6,7 +6,7 @@
 //!   endpoints make room again; then it is restored in the same statement.
 //! * The edge is RE-POINTED into that state: refused (`TEN09`), whoever asks.
 //!
-//! Before 460 both ended on the endpoints' own tuple: a declared group was
+//! Before 470 both ended on the endpoints' own tuple: a declared group was
 //! dropped, and members of the endpoints' groups read the edge.
 //!
 //! Reads are made as `epigraph_app` with a stamped session, so the real
@@ -632,7 +632,7 @@ async fn share_and_narrow_are_not_blocked(pool: PgPool) {
     assert_eq!(
         tuple(&pool, off).await,
         t(w.h, Some(team)),
-        "never held: 284's answer for that tuple, as before 460"
+        "never held: 284's answer for that tuple, as before 470"
     );
 }
 
@@ -650,12 +650,12 @@ async fn owner_of(pool: &PgPool, claim: Uuid) -> Uuid {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_hold_ends_with_any_endpoint_type(pool: PgPool) {
     let w = world(&pool).await;
-    let frame = public_frame(&pool, "held-460").await;
+    let frame = public_frame(&pool, "held-470").await;
     let workflow = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO workflows (id, canonical_name, goal, generation, metadata, visibility, \
                                 owner_group_id) \
-         VALUES ($1, 'held-460', 'a plan', 0, '{}'::jsonb, 'public', $2)",
+         VALUES ($1, 'held-470', 'a plan', 0, '{}'::jsonb, 'public', $2)",
     )
     .bind(workflow)
     .bind(WORLD)
@@ -689,7 +689,7 @@ async fn a_hold_ends_with_any_endpoint_type(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_held_edge_with_a_deleted_end_blocks_no_change(pool: PgPool) {
     let w = world(&pool).await;
-    let frame = public_frame(&pool, "held-460-gone").await;
+    let frame = public_frame(&pool, "held-470-gone").await;
     let none = serde_json::json!({});
     let ends = ((w.a, "claim"), (frame, "frame"));
     let edge = declare(&pool, ends.0, ends.1, w.h, Some(w.k), none).await;
@@ -795,7 +795,7 @@ async fn public_frame(pool: &PgPool, name: &str) -> Uuid {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_change_waiting_for_a_settled_edge_counts_both_ends(pool: PgPool) {
     let w = world(&pool).await;
-    let frame = public_frame(&pool, "held-460-wait").await;
+    let frame = public_frame(&pool, "held-470-wait").await;
     for (table, ty, other) in [("frames", "frame", frame), ("claims", "claim", w.b)] {
         let none = serde_json::json!({});
         let edge = declare(&pool, (w.a, "claim"), (other, ty), w.h, None, none).await;
@@ -840,15 +840,15 @@ async fn a_change_waiting_for_a_settled_edge_counts_both_ends(pool: PgPool) {
 async fn an_edge_settled_before_the_other_change_is_seen_is_settled_again(pool: PgPool) {
     let w = world(&pool).await;
     sqlx::raw_sql(
-        "CREATE FUNCTION public.probe_460_wait() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN PERFORM pg_advisory_xact_lock(460); RETURN NULL; END $$; \
-         CREATE TRIGGER aaa_probe_460 AFTER UPDATE ON public.frames \
-             FOR EACH ROW EXECUTE FUNCTION public.probe_460_wait();",
+        "CREATE FUNCTION public.probe_470_wait() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock(470); RETURN NULL; END $$; \
+         CREATE TRIGGER aaa_probe_470 AFTER UPDATE ON public.frames \
+             FOR EACH ROW EXECUTE FUNCTION public.probe_470_wait();",
     )
     .execute(&pool)
     .await
     .expect("the test's own trigger");
-    let frame = public_frame(&pool, "held-460-early").await;
+    let frame = public_frame(&pool, "held-470-early").await;
     let none = serde_json::json!({});
     let ends = ((w.a, "claim"), (frame, "frame"));
     let edge = declare(&pool, ends.0, ends.1, w.h, Some(w.k), none).await;
@@ -856,7 +856,7 @@ async fn an_edge_settled_before_the_other_change_is_seen_is_settled_again(pool: 
     assert_held(&pool, edge, (w.h, Some(w.k)), &w.all()).await;
 
     let mut first = pool.begin().await.expect("begin");
-    sqlx::raw_sql("SELECT pg_advisory_xact_lock(460); SET LOCAL epigraph.allow_declassify = 'yes'")
+    sqlx::raw_sql("SELECT pg_advisory_xact_lock(470); SET LOCAL epigraph.allow_declassify = 'yes'")
         .execute(&mut *first)
         .await
         .expect("hold the second session back");
@@ -951,10 +951,10 @@ async fn a_re_meet_does_not_deadlock_with_one_endpoints_change(pool: PgPool) {
     let w = world(&pool).await;
     // After `claims_declared_edges_follow`, before the statement's re-meet.
     sqlx::raw_sql(
-        "CREATE FUNCTION public.probe_460_between() RETURNS trigger LANGUAGE plpgsql AS $$ \
+        "CREATE FUNCTION public.probe_470_between() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN PERFORM pg_advisory_xact_lock(461); RETURN NULL; END $$; \
-         CREATE TRIGGER claims_e_probe_460 AFTER UPDATE ON public.claims \
-             FOR EACH ROW EXECUTE FUNCTION public.probe_460_between();",
+         CREATE TRIGGER claims_e_probe_470 AFTER UPDATE ON public.claims \
+             FOR EACH ROW EXECUTE FUNCTION public.probe_470_between();",
     )
     .execute(&pool)
     .await
@@ -1080,7 +1080,7 @@ async fn an_update_keeps_the_endpoints_groups(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_narrowing_is_declared_or_refused(pool: PgPool) {
     let w = world(&pool).await;
-    let frame = public_frame(&pool, "narrowed-460").await;
+    let frame = public_frame(&pool, "narrowed-470").await;
     for (table, ty, other) in [("frames", "frame", frame), ("claims", "claim", w.b)] {
         for via in [w.h, w.g] {
             let none = serde_json::json!({});
@@ -1118,8 +1118,8 @@ async fn a_narrowing_is_declared_or_refused(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_former_endpoints_group_is_not_a_narrowing(pool: PgPool) {
     let w = world(&pool).await;
-    let one = public_frame(&pool, "former-460-one").await;
-    let two = public_frame(&pool, "former-460-two").await;
+    let one = public_frame(&pool, "former-470-one").await;
+    let two = public_frame(&pool, "former-470-two").await;
     re_own(&pool, "frames", two, w.k).await;
     let none = serde_json::json!({});
     let ends = ((one, "frame"), (two, "frame"));
@@ -1172,7 +1172,7 @@ async fn the_header_query_lists_an_unrecorded_narrowing(pool: PgPool) {
     assert!(reads(&pool, &[w.h, w.g], followed).await, "CALIBRATION");
     let edge = declare_claims(&pool, w.b, c, w.h, None).await;
 
-    let sql = repo_file("migrations/460_declared_edge_hold.sql");
+    let sql = repo_file("migrations/470_declared_edge_hold.sql");
     let from = sql
         .find("SELECT e.id, e.relationship, x.g AS extra_group")
         .expect("the header has the query");
@@ -1191,7 +1191,7 @@ async fn the_header_query_lists_an_unrecorded_narrowing(pool: PgPool) {
     };
     assert_eq!(listed().await, vec![]);
 
-    // The narrowing as it could be written before 460.
+    // The narrowing as it could be written before 470.
     let guard = "TRIGGER edges_tenancy_declared_guard";
     sqlx::raw_sql(&format!("ALTER TABLE edges DISABLE {guard}"))
         .execute(&pool)
@@ -1409,7 +1409,7 @@ async fn a_re_point_that_leaves_no_room_is_refused(pool: PgPool) {
     // A re-point can change the end's type alone: a frame with the claim's id.
     sqlx::query(
         "INSERT INTO frames (id, name, hypotheses, visibility, owner_group_id) \
-         VALUES ($1, 'held-460-type', ARRAY['h0','h1']::text[], 'group', $2)",
+         VALUES ($1, 'held-470-type', ARRAY['h0','h1']::text[], 'group', $2)",
     )
     .bind(open)
     .bind(w.g2)
@@ -1551,9 +1551,9 @@ async fn objects(pool: &PgPool) -> Vec<String> {
 }
 
 /// The undo gives back exactly what 450 made, twice; a held edge stays held;
-/// 460 re-applies.
+/// 470 re-applies.
 #[sqlx::test(migrations = false)]
-async fn the_460_undo_restores_450_and_460_re_applies(pool: PgPool) {
+async fn the_470_undo_restores_450_and_470_re_applies(pool: PgPool) {
     static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
     let up_to = |max: i64| sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(
@@ -1576,25 +1576,25 @@ async fn the_460_undo_restores_450_and_460_re_applies(pool: PgPool) {
         .expect("RESET ALL");
     drop(conn);
     let at_450 = objects(&pool).await;
-    let up = repo_file("migrations/460_declared_edge_hold.sql");
+    let up = repo_file("migrations/470_declared_edge_hold.sql");
     let apply = |sql: String| {
         let pool = pool.clone();
         async move {
             let mut tx = pool.begin().await.expect("begin");
-            sqlx::raw_sql(&sql).execute(&mut *tx).await.expect("460");
+            sqlx::raw_sql(&sql).execute(&mut *tx).await.expect("470");
             tx.commit().await.expect("commit");
         }
     };
     apply(up.clone()).await;
-    let at_460 = objects(&pool).await;
-    assert_eq!(at_460.len(), at_450.len() + 12, "{at_460:#?}");
+    let at_470 = objects(&pool).await;
+    assert_eq!(at_470.len(), at_450.len() + 12, "{at_470:#?}");
 
     let w = world(&pool).await;
     let edge = declare_claims(&pool, w.a, w.b, w.h, Some(w.k)).await;
     narrow(&pool, &[w.a], w.g).await;
     assert_held(&pool, edge, (w.h, Some(w.k)), &w.all()).await;
 
-    let undo = repo_file("docs/runbooks/460-undo.sql");
+    let undo = repo_file("docs/runbooks/470-undo.sql");
     for _ in 0..2 {
         sqlx::raw_sql(&undo).execute(&pool).await.expect("the undo");
         assert_eq!(objects(&pool).await, at_450);
@@ -1602,7 +1602,7 @@ async fn the_460_undo_restores_450_and_460_re_applies(pool: PgPool) {
     }
     for _ in 0..2 {
         apply(up.clone()).await;
-        assert_eq!(objects(&pool).await, at_460);
+        assert_eq!(objects(&pool).await, at_470);
     }
     widen(&pool, "claims", w.a).await;
     assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.k)));

@@ -1,4 +1,4 @@
-//! Declared edges (migrations 260, 450, 460) in the reversal tests of the
+//! Declared edges (migrations 260, 450, 470) in the reversal tests of the
 //! manifest-writing verbs: included by `#[path]`, not a test target.
 
 use sqlx::PgPool;
@@ -67,13 +67,13 @@ pub async fn drop_declared_co_owner(pool: &PgPool, edge: Uuid) {
     .expect("re-declare the edge");
 }
 
-/// `edge` narrowed to `co` by its tuple alone, as it could be before 460.
+/// `edge` narrowed to `co` by its tuple alone, as it could be before 470.
 pub async fn narrow_unrecorded(pool: &PgPool, edge: Uuid, co: Uuid) {
     let mut tx = pool.begin().await.expect("begin");
     sqlx::raw_sql("ALTER TABLE edges DISABLE TRIGGER edges_tenancy_declared_guard")
         .execute(&mut *tx)
         .await
-        .expect("without 460's guard");
+        .expect("without 470's guard");
     sqlx::query("UPDATE edges SET co_owner_group_id = $2 WHERE id = $1")
         .bind(edge)
         .bind(co)

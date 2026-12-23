@@ -461,7 +461,7 @@ async fn http_supersede_deferred_replay_leaves_retracted_edges_on_the_predecesso
     assert_retracted_stayed(&pool, &r, &before, n).await;
 }
 
-/// Migration 460: the dedup's repair would re-point an edge declared private
+/// Migration 470: the dedup's repair would re-point an edge declared private
 /// to two groups onto a canonical private to a third. The repair is refused
 /// and rolls back whole, inline and on the replay; the caller's status names
 /// the code and nothing else of the refusal.

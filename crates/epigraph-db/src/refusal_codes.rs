@@ -606,7 +606,7 @@ pub const CALLER_REFUSAL_CODES: &[&str] = &[
     // owning group (23514). epigraph_edges_declared_guard: an UPDATE that
     // would widen a declared edge (42501).
     "TEN07", "TEN08",
-    // Migration 460, epigraph_edges_declared_guard: a re-point whose new
+    // Migration 470, epigraph_edges_declared_guard: a re-point whose new
     // endpoints leave no room for the edge's declared groups (23514). The
     // message names no id.
     "TEN09",
