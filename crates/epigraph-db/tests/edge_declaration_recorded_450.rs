@@ -390,6 +390,51 @@ async fn a_declared_owner_is_a_group_the_writer_can_write(pool: PgPool) {
     assert_eq!(retired, 1, "its writer can still retire it");
 }
 
+/// A maintenance-owned definer that an application session calls declares for a
+/// group that session cannot write, as 077 lets it store such an owner: a
+/// report filed for a triage group is one. The same INSERT made by the session
+/// itself is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_maintenance_definer_declares_for_a_group_its_caller_cannot_write(pool: PgPool) {
+    let w = world(&pool).await;
+    let p2 = fixture::seed_public_claim(&pool, w.a, "another public end").await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.probe_450_declare(p_source uuid, p_target uuid, p_owner uuid) \
+         RETURNS uuid LANGUAGE sql SECURITY DEFINER \
+         SET search_path = pg_catalog, public, pg_temp AS $$ \
+             INSERT INTO public.edges (source_id, source_type, target_id, target_type, \
+                                       relationship, visibility, owner_group_id) \
+             VALUES (p_source, 'claim', p_target, 'claim', 'supports', 'group', p_owner) \
+             RETURNING id $$; \
+         ALTER FUNCTION public.probe_450_declare(uuid, uuid, uuid) OWNER TO epigraph_maintenance; \
+         GRANT EXECUTE ON FUNCTION public.probe_450_declare(uuid, uuid, uuid) TO epigraph_app;",
+    )
+    .execute(&pool)
+    .await
+    .expect("create the probe definer");
+
+    let (code, msg) = refusal(declare_as(&pool, w.a, (w.p, p2), w.h, None).await);
+    assert_eq!(code, "42501", "CALIBRATION: the session itself: {msg}");
+
+    let edge: Uuid = fixture::as_role(&pool, "epigraph_app", |mut conn| {
+        let pool = pool.clone();
+        async move {
+            stamp(&mut conn, &pool, w.a).await;
+            let id = sqlx::query_scalar("SELECT public.probe_450_declare($1, $2, $3)")
+                .bind(w.p)
+                .bind(p2)
+                .bind(w.h)
+                .fetch_one(&mut *conn)
+                .await
+                .expect("the definer declares for its caller");
+            (conn, id)
+        }
+    })
+    .await;
+    assert_eq!(tuple(&pool, edge).await, t(w.h, "group", None));
+    assert_eq!(declaration(&pool, edge).await, (Some(w.h), None));
+}
+
 /// No UPDATE of an application session reaches what the INSERT is refused: an
 /// owner or a declaration named outright is refused, with or without a
 /// re-point, and a plain re-point keeps the declaration.
