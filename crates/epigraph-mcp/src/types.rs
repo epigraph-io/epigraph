@@ -2105,7 +2105,7 @@ pub struct AuthorResponse {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct IngestDocumentParams {
     #[schemars(
-        description = "Absolute or working-directory-relative path to a JSON file containing a hierarchical DocumentExtraction (thesis -> sections -> paragraphs -> atoms). The JSON may carry an optional top-level `labels` array of caller labels (e.g. a stage tag), applied to every claim the ingest writes in addition to the writer's own `doi:<document key>` label; a claim another agent authored that the ingest converges onto gets the doi: label only."
+        description = "STDIO ONLY (refused over HTTP; use ingest_document_inline). Absolute or working-directory-relative path to a JSON file containing a hierarchical DocumentExtraction (thesis -> sections -> paragraphs -> atoms). The JSON may carry an optional top-level `labels` array of caller labels (e.g. a stage tag), applied to every claim the ingest writes in addition to the writer's own `doi:<document key>` label; a claim another agent authored that the ingest converges onto gets the doi: label only."
     )]
     pub file_path: String,
     /// Synchronous by default (backlog 81d8afe0): `None`/`true` waits for the

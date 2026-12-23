@@ -3,6 +3,7 @@
 use rmcp::model::*;
 use uuid::Uuid;
 
+use crate::caller_authority::CallerAuthority;
 use crate::errors::{from_service, internal_error, invalid_params, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::*;
@@ -42,12 +43,24 @@ pub async fn structure_source(
 // ingest_document — hierarchical DocumentExtraction → graph
 // ────────────────────────────────────────────────────────────────────────────
 
+/// The refusal of [`ingest_document`] over HTTP. Fixed text: it names neither
+/// the path nor anything about it.
+const FILE_PATH_IS_STDIO_ONLY: &str = "ingest_document reads file_path only on stdio; over HTTP \
+     pass the extraction itself to ingest_document_inline. Nothing was read or written";
+
+/// Ingest an extraction from a file beside the server: STDIO ONLY (backlog
+/// 9af5525b). Over HTTP the caller's files are not on this disk, so the call is
+/// refused before the path is looked at, with one answer whatever it names, as
+/// `label_dedup` refuses `profile_path`.
 pub async fn ingest_document(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: IngestDocumentParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    if CallerAuthority::of(auth).is_http() {
+        return Err(invalid_params(FILE_PATH_IS_STDIO_ONLY));
+    }
     let canonical = std::fs::canonicalize(&params.file_path)
         .map_err(|e| invalid_params(format!("invalid file path: {e}")))?;
     let cwd = std::env::current_dir()

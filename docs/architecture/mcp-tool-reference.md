@@ -225,6 +225,10 @@ server's working directory. It is the same writer, with the same contract, as
 [ingest_document_inline](#ingest_document_inline); everything in that section
 applies, with these differences:
 
+- Stdio only. The file is read from the server's own disk, so over HTTP every
+  call is refused, before the path is read and with the same answer whatever
+  the path is. Pass the extraction to
+  [ingest_document_inline](#ingest_document_inline) instead.
 - A synchronous error means nothing was written, the paper row included. The
   errors are a write-authority refusal, a relationship path that names no node
   (see [ingest_document_inline](#ingest_document_inline)), the verbatim guard,

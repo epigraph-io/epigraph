@@ -126,8 +126,8 @@ lands the full graph: paper node, claims at every level down to atoms,
 embeddings, and CDST mass functions for atoms.
 
 (The file-path variant `ingest_document({ file_path })` still exists for agents
-that must stage JSON on disk first, but `ingest_document_inline` is the primary,
-inline path and the one this flow uses.)
+on stdio that must stage JSON on disk first, and is refused over HTTP.
+`ingest_document_inline` is the primary, inline path and the one this flow uses.)
 
 #### The default waits; `wait: false` is a queue acknowledgement, not confirmation
 

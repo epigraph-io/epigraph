@@ -398,7 +398,8 @@ writer produces it. The MCP server registers four document tools:
   record with no external source to quote (a lab-notebook entry, a run
   summary), omit `source_text` and this one call is the whole path.
 - `ingest_document` — the same writer, reading the extraction from a
-  JSON file inside the server's working directory.
+  JSON file inside the server's working directory. Stdio only: over HTTP
+  it is refused, so use `ingest_document_inline`.
 - `ingest_document_spine` — phase 1 of a two-phase flow: it writes the
   thesis, sections and paragraphs, ignores atoms, and returns the paths
   of the paragraphs that are new, so only those are atomized before
