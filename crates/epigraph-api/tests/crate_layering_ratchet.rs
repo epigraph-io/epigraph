@@ -4,9 +4,9 @@
 //! (`epigraph-service`) and must not grow new dependencies on each other.
 //!
 //! Today they are not peers yet. The API's `db` feature pulls in the MCP
-//! crate, and the CLI depends on the MCP crate (and, for its tests, on the
-//! API). (The API's `genai` feature pulled in the CLI crate for the LLM client
-//! factory until 365f85a4 moved that factory to `epigraph_service::llm`.) The 93e01896 wave moves the shared
+//! crate, and the CLI's tests depend on the MCP crate and on the API. (Its
+//! binaries stopped depending on the MCP crate with ac09c8d7. The API's
+//! `genai` feature pulled in the CLI crate for the LLM client factory until 365f85a4 moved that factory to `epigraph_service::llm`.) The 93e01896 wave moves the shared
 //! operations into `epigraph-service` one module at a time; each step lowers
 //! the lists below, and its last step (2c0d2ea9) takes them to zero apart from
 //! a named test-only exception. Until then this test holds the line: it fails
@@ -98,9 +98,9 @@ const ALLOWED_EDGES: &[(&str, &str, &str, bool)] = &[
     // (`routes/mcp_tools.rs`'s tool list). The MCP twins no longer need it
     // (backlog 22c9321e, 36c354e5). Removed by 2c0d2ea9.
     ("epigraph-api", "epigraph-mcp", "dependencies", true),
-    // The operator binaries drive MCP tool functions directly. Removed by
-    // ac09c8d7.
-    ("epigraph-cli", "epigraph-mcp", "dependencies", false),
+    // The CLI's tests drive real MCP tools beside its commands: test-only
+    // composition. Its binaries link no MCP crate (backlog ac09c8d7).
+    ("epigraph-cli", "epigraph-mcp", "dev-dependencies", false),
     // The CLI's tests oneshot the real API handlers: test-only composition.
     ("epigraph-cli", "epigraph-api", "dev-dependencies", false),
 ];
@@ -131,16 +131,12 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     // (routes/mcp_twins.rs: 17 -> 14 -> 0, entry deleted. Backlog 22c9321e and
     // 36c354e5 moved the MCP read twins' cores to
     // `epigraph_service::{ingest, claims_read, alternative_sets}`.)
-    // 5 -> 3: the walk and its tenancy come from `epigraph_service::ingest`
-    // and the drain bound from `epigraph_service::background` (backlog
-    // eab51ec4); the server object (the walk's host), its embedder and the
-    // MCP error text a failure prints stay.
-    ("crates/epigraph-cli/src/bin/ingest_document.rs", 3),
+    // (ingest_document.rs: 5 -> 3 -> 0, entry deleted. Backlog ac09c8d7 gave
+    // it its own walk host over `epigraph_service::{Ctx, embed}`.)
     ("crates/epigraph-cli/src/bin/ingest_git/tests.rs", 1),
     ("crates/epigraph-cli/src/bin/ingest_literature.rs", 1),
     ("crates/epigraph-cli/src/bin/privatize.rs", 1),
     ("crates/epigraph-cli/src/cache_owner_audit.rs", 1),
-    ("crates/epigraph-cli/src/lib.rs", 1),
     ("crates/epigraph-cli/src/operator/privatization.rs", 1),
     // (server.rs: 2 -> 0, entry deleted: its references named the API crate's
     // policy-gate seam, which was deleted.)

@@ -4,8 +4,8 @@
 //! `epigraph_service::ingest::do_ingest_document_reporting`, the document walk
 //! the MCP tools also run (backlog eab51ec4): it gives operators a
 //! per-invocation database target without forking the ingestion logic away from
-//! the MCP tool. The MCP server object is still the walk's host here, for its
-//! embedder and background tasks.
+//! the MCP tool. [`CliHost`] is the walk's host here: a service context and the
+//! embedder, with no MCP server (backlog ac09c8d7).
 //!
 //! It signs every claim it writes, so it needs a real key: `--agent-key-file`,
 //! `EPIGRAPH_INGEST_AGENT_KEY` or `--agent-key` (backlog bfc2eff8). There is
@@ -23,14 +23,52 @@
 //! stay world-readable whatever it is (docs/tenancy/papers-tenancy-followup.md).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
 use clap::Parser;
 use epigraph_crypto::AgentSigner;
 use epigraph_ingest::document::schema::DocumentExtraction;
-use epigraph_mcp::embed::McpEmbedder;
-use epigraph_mcp::EpiGraphMcpFull;
-use epigraph_service::ingest::{do_ingest_document_reporting, IngestTenancy};
+use epigraph_service::claims::EmbeddingSource;
+use epigraph_service::embed::McpEmbedder;
+use epigraph_service::ingest::{do_ingest_document_reporting, IngestHost, IngestTenancy};
+use epigraph_service::{Ctx, ServiceError, ServiceHost};
+
+/// The document walk's host in this bin: the context the walk writes in and
+/// the embedder that stores its vectors, both on the maintenance pool.
+#[derive(Clone)]
+struct CliHost {
+    ctx: Ctx,
+    embedder: Arc<McpEmbedder>,
+}
+
+impl ServiceHost for CliHost {
+    type Error = ServiceError;
+
+    fn ctx(&self) -> &Ctx {
+        &self.ctx
+    }
+
+    fn service_error(e: ServiceError) -> ServiceError {
+        e
+    }
+}
+
+impl EmbeddingSource for CliHost {
+    async fn generate_embedding(&self, text: &str) -> Result<Vec<f32>, String> {
+        self.embedder.generate(text).await
+    }
+}
+
+impl IngestHost for CliHost {
+    fn embeddings_disabled(&self) -> bool {
+        self.embedder.embeddings_disabled()
+    }
+
+    async fn embed_and_store(&self, claim_id: uuid::Uuid, text: &str) -> bool {
+        self.embedder.embed_and_store(claim_id, text).await
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -95,7 +133,7 @@ async fn main() -> anyhow::Result<()> {
                 // `tenancy=warn` carries the walk's `tenancy.scoped_write` lines:
                 // an ingest that names no principal, and each claim the
                 // document's `labels` were withheld from.
-                "epigraph_cli=info,epigraph_mcp=info,epigraph_service=info,tenancy=warn"
+                "epigraph_cli=info,epigraph_service=info,tenancy=warn"
                     .parse()
                     .unwrap()
             }),
@@ -115,7 +153,7 @@ async fn main() -> anyhow::Result<()> {
     // corpus-wide. See `epigraph_cli::MaintenancePool`.
     //
     // Before PR-15 the bypass viewer came from a `ScopedPool` that was then
-    // discarded, while the `EpiGraphMcpFull` this bin drives was built on a
+    // discarded, while the server object this bin then drove was built on a
     // separate ordinary pool. Under FORCE the pool is what filters, so the
     // privileged viewer did not save it. The whole ingest now runs on the
     // maintenance pool.
@@ -157,30 +195,33 @@ async fn run(
     let embedder = McpEmbedder::new(pool.clone(), cli.openai_api_key).on_a_privileged_pool(
         "epigraph-cli ingest_document runs entirely on MaintenancePool, whose role bypasses RLS",
     );
-    // Declared on the SERVER too, for the same reason: `do_ingest_document` now
+    // Declared on the CONTEXT too, for the same reason: `do_ingest_document` now
     // runs its walk in one transaction stamped from the ingesting agent, and a
-    // server with neither a `ScopedPool` nor this declaration refuses rather
+    // context with neither a `ScopedPool` nor this declaration refuses rather
     // than write on an unstamped connection. The declaration selects a
     // transaction on `MaintenancePool` itself, stamped with this signer as its
     // principal: that widens and narrows no row, and lets owner-group control
     // decide whether the document's `labels` merge onto a claim it converges
     // onto (`epigraph_service::ingest_walk::stamp_privileged_ingest`).
-    let server = EpiGraphMcpFull::new(pool, signer, embedder, false).on_a_privileged_pool(
+    let ctx = Ctx::new(pool, Arc::new(signer), None).on_a_privileged_pool(
         "epigraph-cli ingest_document runs entirely on MaintenancePool, whose role bypasses RLS",
     );
+    let host = CliHost {
+        ctx,
+        embedder: Arc::new(embedder),
+    };
 
-    // The acting agent is this server's signer (no `auth`), so `choice`
+    // The acting agent is this context's signer (no `auth`), so `choice`
     // resolves against IT: an omitted `--visibility` is D-V1 for that agent,
     // never public.
-    let (result, tenancy) =
-        do_ingest_document_reporting(&server, viewer, &extraction, None, choice)
-            .await
-            .map_err(|e| anyhow!("ingest_document failed: {}", ingest_error_text(e)))?;
+    let (result, tenancy) = do_ingest_document_reporting(&host, viewer, &extraction, None, choice)
+        .await
+        .map_err(|e| anyhow!("ingest_document failed: {}", ingest_error_text(e)))?;
     // The walk returns once its transaction commits, with its embedding loop
-    // still running on the server's `BackgroundTasks`. Exiting here would drop
+    // still running on the context's `BackgroundTasks`. Exiting here would drop
     // that loop and leave the new claims with no vector, so wait for it, with
     // the stdio server's bound (`EPIGRAPH_MCP_STDIO_DRAIN_SECS`).
-    let background = server.background_tasks();
+    let background = host.ctx.background.clone();
     if background.active() > 0 {
         let limit = epigraph_service::background::exit_drain_timeout();
         if !background.wait_idle(limit).await {
@@ -203,10 +244,10 @@ async fn run(
 }
 
 /// What a failed ingest prints: the text the MCP tool would answer with
-/// (the MCP server's `from_service`), so a fault is redacted, and a refusal
-/// is worded, exactly as before the walk moved to the service crate.
-fn ingest_error_text(e: epigraph_service::ServiceError) -> String {
-    epigraph_mcp::errors::from_service(e).message.to_string()
+/// (`epigraph_service::errors::caller_text`), so a fault is redacted, and a
+/// refusal is worded, exactly as before the walk moved to the service crate.
+fn ingest_error_text(e: ServiceError) -> String {
+    epigraph_service::errors::caller_text(e)
 }
 
 /// The one stderr line that says where this run's new claims landed.

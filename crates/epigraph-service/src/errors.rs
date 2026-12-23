@@ -292,6 +292,211 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> ServiceError {
     ServiceError::Write(e)
 }
 
+/// The caller-facing text of a refusal the codebase authored, or `None`.
+///
+/// Three shapes qualify:
+///
+/// * a `sqlx::Error::Database` (bare or inside `DbError::QueryFailed`) whose
+///   own message opens with a schema refusal code ([`coded`]: `FA07: ...`,
+///   `CX02: ...`), the convention the migrations' `RAISE EXCEPTION` refusals
+///   follow. This arm reads the database's MESSAGE (not the driver's
+///   wrapping of it), and only that message is returned.
+/// * `DbError::Refused { message, .. }`, the variant the repo layer builds for
+///   its own refusals (`mark_duplicate: canonical ... is not current`); every
+///   such site in `epigraph-db` writes literal text and ids, no error. A
+///   `sqlx::Error::Protocol`, bare or `?`-converted into
+///   `DbError::QueryFailed`, does not qualify: `epigraph-engine` stringifies
+///   other errors into that variant and sqlx raises its own protocol errors
+///   through it (backlog e0f0cb68).
+/// * a coded write-authority refusal the central conversion classified
+///   ([`write_authority_refusal_text`]: RVK01/RVK02, OPL01/OPL02, ROL01).
+///   The same database refusal raw (`sqlx::Error`) is the first shape, so a
+///   repository that returns `DbError` must not turn the caller's remedy into
+///   the redacted fault (backlog 9122935f); OPL02 is the fixed text, so the
+///   human operator's id stays in the log.
+///
+/// A designed refusal without a code (a `RAISE` that names no code) is
+/// redacted like any other error: that fails closed.
+#[must_use]
+pub fn designed_refusal(e: &dyn std::any::Any) -> Option<String> {
+    let database = |s: &sqlx::Error| match s {
+        sqlx::Error::Database(d) if coded(d.message()) => Some(d.message().to_string()),
+        _ => None,
+    };
+    if let Some(db) = e.downcast_ref::<epigraph_db::DbError>() {
+        return match db {
+            epigraph_db::DbError::Refused { message, .. } => Some(message.clone()),
+            epigraph_db::DbError::QueryFailed { source } => database(source),
+            other => write_authority_refusal_text(other),
+        };
+    }
+    e.downcast_ref::<sqlx::Error>().and_then(database)
+}
+
+/// The OPL02 text every MCP surface answers in place of the database's words,
+/// which name the agent's human operator ("... belongs to human operator
+/// <id>"): a human's id is a disclosure the human-identity rule keeps to
+/// readers it admits (spec 2026-11-24, row I3; finding L8). The REST surface
+/// answers the same fixed text (`epigraph-api/src/errors.rs`); the ids stay in
+/// the server log.
+pub const OPERATOR_SCOPE_REFUSED_TEXT: &str = "OPL02: the write is outside the groups its human \
+     operator holds writer/admin membership in, or names an author that belongs to another \
+     human than the caller's; an agent writes only where its own operator writes, and only in \
+     its own human's name. Nothing was written.";
+
+/// The caller-facing text of a coded write-authority refusal that
+/// `From<sqlx::Error> for DbError` classified from the refusal registry, or
+/// `None`. One mapping for the MCP server's `db_caller_error`
+/// (`INVALID_REQUEST`), [`designed_refusal`] (what its `internal_error`
+/// relays) and its `write_authority_caller_error`, and for [`caller_text`]:
+///
+/// * migration 105's RVK01/RVK02: the database's message, as written;
+/// * migration 122's OPL01 and 166's ROL01: the variant's rendering, the
+///   database's message with its code and the fix;
+/// * OPL02: [`OPERATOR_SCOPE_REFUSED_TEXT`], never the database's words.
+///
+/// `ElevatedReadOnly` is not here: it is the scoped pool's own refusal, never
+/// a database refusal, and only the MCP server's `db_caller_error` (and
+/// [`caller_text`], as it does) answers it.
+#[must_use]
+pub fn write_authority_refusal_text(e: &epigraph_db::DbError) -> Option<String> {
+    use epigraph_db::DbError as D;
+    match e {
+        D::MembershipRevoked { message } | D::PersonalGroupNotOwned { message } => {
+            Some(message.clone())
+        }
+        D::OperatorLinkRequired { .. } | D::RoleHolderRequired { .. } => Some(e.to_string()),
+        D::OperatorScopeRefused { .. } => Some(OPERATOR_SCOPE_REFUSED_TEXT.to_string()),
+        _ => None,
+    }
+}
+
+/// Log a designed refusal a front end is about to send as written
+/// (backlog 365e0749): `warn`, target `mcp.internal_error`, with the fields
+/// and message the HTTP mapper (`From<DbError> for ApiError`) logs for the
+/// same refusal, so an operator finds it in the MCP journal too.
+///
+/// * a coded database refusal: `detail` (its message) and `db_detail`, the
+///   database's DETAIL, which the reply withholds (migration 176 moved
+///   disclosure-sensitive text there), so the log is the only place it is
+///   kept;
+/// * a repo-authored `DbError::Refused`: `?kind` and `detail`.
+pub fn log_designed_refusal(e: &dyn std::any::Any, text: &str) {
+    let source = match e.downcast_ref::<epigraph_db::DbError>() {
+        Some(epigraph_db::DbError::Refused { kind, .. }) => {
+            tracing::warn!(
+                target: "mcp.internal_error",
+                ?kind,
+                detail = %text,
+                "the repository refused the request"
+            );
+            return;
+        }
+        Some(epigraph_db::DbError::QueryFailed { source }) => Some(source),
+        // A classified write-authority refusal: the database's own words
+        // (OPL02's human id included, which `text` withholds).
+        Some(db) if write_authority_refusal_text(db).is_some() => {
+            tracing::warn!(
+                target: "mcp.internal_error",
+                detail = %db,
+                "the database refused the writer's authority"
+            );
+            return;
+        }
+        Some(_) => None,
+        None => e.downcast_ref::<sqlx::Error>(),
+    };
+    let db_detail = source
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|d| d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+        .and_then(sqlx::postgres::PgDatabaseError::detail);
+    tracing::warn!(
+        target: "mcp.internal_error",
+        detail = %text,
+        db_detail = ?db_detail,
+        "the database refused the request"
+    );
+}
+
+/// Whether a database message opens with a schema refusal code: two to five
+/// ASCII capitals, two digits, a colon (`FA07: ...`), at the very start. The
+/// grammar is [`epigraph_auth::claim_act::is_coded_refusal`], the one the
+/// claim-act refusal kinds are classified by, so a code reads as a code on
+/// every path.
+#[must_use]
+pub fn coded(message: &str) -> bool {
+    epigraph_auth::claim_act::is_coded_refusal(message)
+}
+
+/// The text a caller reads of `e`: the message the MCP server's
+/// `errors::from_service` answers it with, for a front end that prints text
+/// and has no JSON-RPC code to carry (the `ingest-document` CLI, backlog
+/// ac09c8d7). It logs what that mapping logs, under the same targets
+/// (`mcp.internal_error` for a redacted cause). `epigraph-mcp`'s
+/// `the_service_text_of_an_error_is_the_message_a_tool_answers` holds the two
+/// to one text for every class of error.
+#[must_use]
+pub fn caller_text(e: ServiceError) -> String {
+    match e {
+        ServiceError::InvalidParams(m)
+        | ServiceError::Denied(m)
+        | ServiceError::NoWriteAuthority(m)
+        | ServiceError::Internal(m) => m,
+        ServiceError::InternalLogged { message, cause } => {
+            tracing::error!(
+                target: "mcp.internal_error",
+                reply = %message,
+                detail = %cause,
+                "internal error"
+            );
+            message
+        }
+        ServiceError::Repository(epigraph_db::DbError::Refused { message, .. }) => message,
+        ServiceError::Repository(epigraph_db::DbError::NotFound { entity, id }) => {
+            format!("{entity} {id} not found")
+        }
+        ServiceError::Repository(e) | ServiceError::Write(e) => write_text(e),
+        ServiceError::Fault(Fault::Db(e)) => fault_text(e),
+        ServiceError::Fault(Fault::Sqlx(e)) => fault_text(e),
+    }
+}
+
+/// [`caller_text`] of a write's repository error: the text of the MCP
+/// server's `db_caller_error`.
+fn write_text(e: epigraph_db::DbError) -> String {
+    use epigraph_db::DbError;
+    if let Some(text) = write_authority_refusal_text(&e) {
+        tracing::warn!(detail = %e, "the database refused the writer's authority");
+        return text;
+    }
+    match e {
+        DbError::InvalidData { reason } => reason,
+        e @ (DbError::WriteRefused { .. } | DbError::ElevatedReadOnly) => e.to_string(),
+        // A supersede refusal or AGS01 is coded, so `fault_text` relays the
+        // same words; answered here because `db_caller_error` logs neither.
+        DbError::QueryFailed {
+            source: sqlx::Error::Database(db),
+        } if epigraph_db::supersede_refusal_code(db.message()).is_some()
+            || epigraph_db::refusal_codes::lookup(&*db).map(|c| c.code)
+                == Some(epigraph_db::refusal_codes::AGENT_SCOPE_REFUSED) =>
+        {
+            db.message().to_string()
+        }
+        other => fault_text(other),
+    }
+}
+
+/// [`caller_text`] of a fault: the text of the MCP server's `internal_error`,
+/// a refusal the codebase authored as written and anything else redacted.
+fn fault_text<E: std::fmt::Display + 'static>(e: E) -> String {
+    if let Some(text) = designed_refusal(&e) {
+        log_designed_refusal(&e, &text);
+        return text;
+    }
+    tracing::error!(target: "mcp.internal_error", detail = %e, "internal error");
+    INTERNAL_ERROR_MESSAGE.to_string()
+}
+
 /// Parse a caller-supplied UUID; a malformed one is the caller's input,
 /// [`ServiceError::InvalidParams`] `invalid UUID: <reason>`. The MCP crate's
 /// `errors::parse_uuid` answers with this text.

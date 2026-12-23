@@ -294,6 +294,14 @@ pub fn unit_interval(name: &str, v: f64) -> Result<f64, McpError> {
 /// error it was given.
 pub const INTERNAL_ERROR_MESSAGE: &str = epigraph_service::errors::INTERNAL_ERROR_MESSAGE;
 
+// The text of a refusal the codebase authored, and its log line, are the
+// service crate's (backlog ac09c8d7), so the operator CLI prints what a tool
+// answers without this crate.
+pub(crate) use epigraph_service::errors::coded;
+use epigraph_service::errors::{
+    designed_refusal, log_designed_refusal, write_authority_refusal_text,
+};
+
 /// A server fault whose detail stays on the server.
 ///
 /// `e` is logged (`tracing::error!`, target `mcp.internal_error`) and the
@@ -482,46 +490,6 @@ pub fn federated_call_error(
     mcp_error(ErrorCode::INTERNAL_ERROR, kind, message)
 }
 
-/// The caller-facing text of a refusal the codebase authored, or `None`.
-///
-/// Three shapes qualify:
-///
-/// * a `sqlx::Error::Database` (bare or inside `DbError::QueryFailed`) whose
-///   own message opens with a schema refusal code ([`coded`]: `FA07: ...`,
-///   `CX02: ...`), the convention the migrations' `RAISE EXCEPTION` refusals
-///   follow. This arm reads the database's MESSAGE (not the driver's
-///   wrapping of it), and only that message is returned.
-/// * `DbError::Refused { message, .. }`, the variant the repo layer builds for
-///   its own refusals (`mark_duplicate: canonical ... is not current`); every
-///   such site in `epigraph-db` writes literal text and ids, no error. A
-///   `sqlx::Error::Protocol`, bare or `?`-converted into
-///   `DbError::QueryFailed`, does not qualify: `epigraph-engine` stringifies
-///   other errors into that variant and sqlx raises its own protocol errors
-///   through it (backlog e0f0cb68).
-/// * a coded write-authority refusal the central conversion classified
-///   ([`write_authority_refusal_text`]: RVK01/RVK02, OPL01/OPL02, ROL01).
-///   The same database refusal raw (`sqlx::Error`) is the first shape, so a
-///   repository that returns `DbError` must not turn the caller's remedy into
-///   the redacted fault (backlog 9122935f); OPL02 is the fixed text, so the
-///   human operator's id stays in the log.
-///
-/// A designed refusal without a code (a `RAISE` that names no code) is
-/// redacted like any other error: that fails closed.
-fn designed_refusal(e: &dyn std::any::Any) -> Option<String> {
-    let database = |s: &sqlx::Error| match s {
-        sqlx::Error::Database(d) if coded(d.message()) => Some(d.message().to_string()),
-        _ => None,
-    };
-    if let Some(db) = e.downcast_ref::<epigraph_db::DbError>() {
-        return match db {
-            epigraph_db::DbError::Refused { message, .. } => Some(message.clone()),
-            epigraph_db::DbError::QueryFailed { source } => database(source),
-            other => write_authority_refusal_text(other),
-        };
-    }
-    e.downcast_ref::<sqlx::Error>().and_then(database)
-}
-
 /// The kind of a refusal [`designed_refusal`] relays: its class, the one the
 /// HTTP layer answers as 400 / 403 / 409 (backlog 63e7fa8d).
 ///
@@ -553,42 +521,6 @@ fn designed_refusal_kind(e: &dyn std::any::Any) -> McpErrorKind {
     kind.map_or(McpErrorKind::Internal, McpErrorKind::of_refusal)
 }
 
-/// The OPL02 text every MCP surface answers in place of the database's words,
-/// which name the agent's human operator ("... belongs to human operator
-/// <id>"): a human's id is a disclosure the human-identity rule keeps to
-/// readers it admits (spec 2026-11-24, row I3; finding L8). The REST surface
-/// answers the same fixed text (`epigraph-api/src/errors.rs`); the ids stay in
-/// the server log.
-const OPERATOR_SCOPE_REFUSED_TEXT: &str = "OPL02: the write is outside the groups its human \
-     operator holds writer/admin membership in, or names an author that belongs to another \
-     human than the caller's; an agent writes only where its own operator writes, and only in \
-     its own human's name. Nothing was written.";
-
-/// The caller-facing text of a coded write-authority refusal that
-/// `From<sqlx::Error> for DbError` classified from the refusal registry, or
-/// `None`. One mapping for [`db_caller_error`] (`INVALID_REQUEST`),
-/// [`designed_refusal`] (what [`internal_error`] relays) and
-/// [`write_authority_caller_error`]:
-///
-/// * migration 105's RVK01/RVK02: the database's message, as written;
-/// * migration 122's OPL01 and 166's ROL01: the variant's rendering, the
-///   database's message with its code and the fix;
-/// * OPL02: [`OPERATOR_SCOPE_REFUSED_TEXT`], never the database's words.
-///
-/// `ElevatedReadOnly` is not here: it is the scoped pool's own refusal, never
-/// a database refusal, and only [`db_caller_error`] answers it.
-fn write_authority_refusal_text(e: &epigraph_db::DbError) -> Option<String> {
-    use epigraph_db::DbError as D;
-    match e {
-        D::MembershipRevoked { message } | D::PersonalGroupNotOwned { message } => {
-            Some(message.clone())
-        }
-        D::OperatorLinkRequired { .. } | D::RoleHolderRequired { .. } => Some(e.to_string()),
-        D::OperatorScopeRefused { .. } => Some(OPERATOR_SCOPE_REFUSED_TEXT.to_string()),
-        _ => None,
-    }
-}
-
 /// A coded write-authority refusal ([`write_authority_refusal_text`]) as the
 /// caller's `INVALID_REQUEST`, logged at `warn` with the database's own words
 /// (OPL02's human id included, which the reply withholds); `None` for any
@@ -602,62 +534,6 @@ pub(crate) fn write_authority_caller_error(e: &epigraph_db::DbError) -> Option<M
         McpErrorKind::Forbidden,
         text,
     ))
-}
-
-/// Log a designed refusal [`internal_error`] is about to send as written
-/// (backlog 365e0749): `warn`, target `mcp.internal_error`, with the fields
-/// and message the HTTP mapper (`From<DbError> for ApiError`) logs for the
-/// same refusal, so an operator finds it in the MCP journal too.
-///
-/// * a coded database refusal: `detail` (its message) and `db_detail`, the
-///   database's DETAIL, which the reply withholds (migration 176 moved
-///   disclosure-sensitive text there), so the log is the only place it is
-///   kept;
-/// * a repo-authored `DbError::Refused`: `?kind` and `detail`.
-fn log_designed_refusal(e: &dyn std::any::Any, text: &str) {
-    let source = match e.downcast_ref::<epigraph_db::DbError>() {
-        Some(epigraph_db::DbError::Refused { kind, .. }) => {
-            tracing::warn!(
-                target: "mcp.internal_error",
-                ?kind,
-                detail = %text,
-                "the repository refused the request"
-            );
-            return;
-        }
-        Some(epigraph_db::DbError::QueryFailed { source }) => Some(source),
-        // A classified write-authority refusal: the database's own words
-        // (OPL02's human id included, which `text` withholds).
-        Some(db) if write_authority_refusal_text(db).is_some() => {
-            tracing::warn!(
-                target: "mcp.internal_error",
-                detail = %db,
-                "the database refused the writer's authority"
-            );
-            return;
-        }
-        Some(_) => None,
-        None => e.downcast_ref::<sqlx::Error>(),
-    };
-    let db_detail = source
-        .and_then(sqlx::Error::as_database_error)
-        .and_then(|d| d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
-        .and_then(sqlx::postgres::PgDatabaseError::detail);
-    tracing::warn!(
-        target: "mcp.internal_error",
-        detail = %text,
-        db_detail = ?db_detail,
-        "the database refused the request"
-    );
-}
-
-/// Whether a database message opens with a schema refusal code: two to five
-/// ASCII capitals, two digits, a colon (`FA07: ...`), at the very start. The
-/// grammar is [`epigraph_auth::claim_act::is_coded_refusal`], the one the
-/// claim-act refusal kinds are classified by, so a code reads as a code on
-/// every path.
-pub(crate) fn coded(message: &str) -> bool {
-    epigraph_auth::claim_act::is_coded_refusal(message)
 }
 
 /// A server fault whose message is DESIGNED, caller-facing text, sent
@@ -1002,6 +878,142 @@ pub fn http_class(e: &McpError) -> HttpClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epigraph_service::errors::OPERATOR_SCOPE_REFUSED_TEXT;
+
+    /// `epigraph_service::errors::caller_text`, what the operator CLI prints
+    /// for a failed ingest, is the message [`from_service`] answers, for every
+    /// class of service error (backlog ac09c8d7): the CLI took its text from
+    /// here until it stopped depending on this crate.
+    #[test]
+    fn the_service_text_of_an_error_is_the_message_a_tool_answers() {
+        use epigraph_db::errors::RefusalKind;
+        use epigraph_db::DbError as D;
+        use epigraph_service::errors::{caller_text, Fault};
+
+        #[derive(Debug)]
+        struct FakeDbError(&'static str);
+        impl std::fmt::Display for FakeDbError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for FakeDbError {}
+        impl sqlx::error::DatabaseError for FakeDbError {
+            fn message(&self) -> &str {
+                self.0
+            }
+            fn code(&self) -> Option<Cow<'_, str>> {
+                Some("42501".into())
+            }
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+            fn kind(&self) -> sqlx::error::ErrorKind {
+                sqlx::error::ErrorKind::Other
+            }
+        }
+        let database = |m: &'static str| sqlx::Error::Database(Box::new(FakeDbError(m)));
+        let raw = |m: &'static str| D::QueryFailed {
+            source: database(m),
+        };
+        let repository = || {
+            let refused = |kind| D::Refused {
+                kind,
+                message: "FA04: canonical c is not public".into(),
+            };
+            vec![
+                refused(RefusalKind::Input),
+                refused(RefusalKind::Authority),
+                refused(RefusalKind::State),
+                D::NotFound {
+                    entity: "claim".into(),
+                    id: uuid::Uuid::nil(),
+                },
+                D::InvalidData {
+                    reason: "bad label".into(),
+                },
+                D::WriteRefused {
+                    entity: "claim".into(),
+                    id: uuid::Uuid::nil(),
+                    action: "update".into(),
+                },
+                D::ElevatedReadOnly,
+                D::MembershipRevoked {
+                    message: "RVK01: agent a holds only REVOKED memberships".into(),
+                },
+                D::PersonalGroupNotOwned {
+                    message: "RVK02: group g is not agent a's personal group".into(),
+                },
+                D::OperatorLinkRequired {
+                    message: "OPL01: agent b is not bound to a human operator".into(),
+                },
+                D::RoleHolderRequired {
+                    message: "ROL01: agent r is attached to role q".into(),
+                },
+                D::OperatorScopeRefused {
+                    message: "OPL02: ... belongs to human operator h-71c3".into(),
+                },
+                D::Conflict {
+                    reason: "secret state".into(),
+                },
+                D::CheckViolation {
+                    constraint: "chk_secret_7a1".into(),
+                    message: "violated".into(),
+                },
+                D::QueryFailed {
+                    source: sqlx::Error::PoolTimedOut,
+                },
+                raw("SR09: the claim is already superseded"),
+                raw("AGS01: agent a is outside its declared write scopes"),
+                raw("FA07: a designed database refusal"),
+                raw("relation \"secret_7a1\" does not exist"),
+            ]
+        };
+        let samples = || {
+            let mut all = vec![
+                ServiceError::InvalidParams("bad input".into()),
+                ServiceError::Denied("not yours".into()),
+                ServiceError::NoWriteAuthority("no live membership".into()),
+                ServiceError::Internal("designed fault text".into()),
+                ServiceError::InternalLogged {
+                    message: "designed".into(),
+                    cause: "secret driver text".into(),
+                },
+                ServiceError::Fault(Fault::Sqlx(sqlx::Error::PoolTimedOut)),
+                ServiceError::Fault(Fault::Sqlx(database("FA07: a designed database refusal"))),
+                ServiceError::Fault(Fault::Sqlx(database("secret_7a1 is broken"))),
+            ];
+            all.extend(repository().into_iter().map(ServiceError::Repository));
+            all.extend(repository().into_iter().map(ServiceError::Write));
+            all.extend(
+                repository()
+                    .into_iter()
+                    .map(|e| ServiceError::Fault(Fault::Db(e))),
+            );
+            all
+        };
+        let mut texts = std::collections::BTreeSet::new();
+        for (e, again) in samples().into_iter().zip(samples()) {
+            let shown = format!("{e:?}");
+            let text = caller_text(e);
+            assert_eq!(text, from_service(again).message, "{shown}");
+            assert!(!text.contains("secret"), "{shown}: {text}");
+            assert!(!text.contains("h-71c3"), "{shown}: {text}");
+            texts.insert(text);
+        }
+        assert!(
+            texts.contains(INTERNAL_ERROR_MESSAGE)
+                && texts.contains(OPERATOR_SCOPE_REFUSED_TEXT)
+                && texts.contains("FA07: a designed database refusal"),
+            "calibration: the samples reach the redacted, fixed and coded texts: {texts:?}"
+        );
+    }
 
     /// The boundaries of the refusal-code grammar (two to five ASCII capitals,
     /// exactly two digits, a colon, at the very start) that `internal_error`

@@ -19,8 +19,10 @@
 //!
 //! # Its own file
 //!
-//! This is the ONE place outside the service and MCP crates that builds a
-//! [`Ctx`]; `epigraph-mcp/tests/write_identity_ratchet.rs` holds it to that.
+//! This is the one place in this crate that builds a [`Ctx`] (the
+//! `ingest-document` CLI, which authors as its own signer, has the only other
+//! outside the service and MCP crates);
+//! `epigraph-mcp/tests/write_identity_ratchet.rs` holds it to that.
 //! A handler passes `Some(&auth)`, which it takes from the scope extractor (a
 //! request with no token is already refused there). One that passed none would
 //! be refused too: the context only attests, so it never authors as itself.
