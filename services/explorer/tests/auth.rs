@@ -1081,6 +1081,139 @@ async fn concurrent_upstream_401s_share_one_refresh() {
     assert_eq!(app.state.sessions.get(&sid).unwrap().refresh_token, "r2");
 }
 
+/// Mount a single-use `r1`: its first use answers `a2`/`r2` after `delay`,
+/// any later use is refused, as upstream refuses a rotated token.
+async fn mount_single_use_refresh(app: &TestApp, delay: StdDuration) {
+    let r1 = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", "r1"),
+        ("client_id", CLIENT_ID),
+    ];
+    token_call(&r1)
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(token_json("a2", "r2"))
+                .set_delay(delay),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&app.upstream)
+        .await;
+    token_call(&r1)
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "Unauthorized", "message": "refresh token revoked"
+        })))
+        .with_priority(2)
+        .mount(&app.upstream)
+        .await;
+}
+
+async fn token_calls(app: &TestApp) -> usize {
+    let requests = app.upstream.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|r| r.url.path() == "/oauth/token")
+        .count()
+}
+
+/// Send a signed-in request and drop it (as a disconnecting browser does)
+/// once upstream holds its refresh call, before the answer is sent.
+async fn abandon_request_mid_refresh(app: &TestApp, sid: &SessionId) {
+    let router = app.router.clone();
+    let cookie = TestApp::cookie(sid);
+    let request = tokio::spawn(async move {
+        let req = Request::get("/explorer/bff/probe")
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap();
+        router.oneshot(req).await.unwrap().status()
+    });
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while token_calls(app).await == 0 {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the refresh reaches upstream");
+    request.abort();
+    assert!(
+        request.await.unwrap_err().is_cancelled(),
+        "the request was dropped before it finished"
+    );
+    assert_eq!(
+        app.state.sessions.get(sid).unwrap().refresh_token,
+        "r1",
+        "the request was dropped before the rotated pair was stored"
+    );
+}
+
+/// Backlog a682e07d: upstream has already spent `r1` when the browser goes
+/// away, so the rotated pair must still be stored, and the next request must
+/// wait for it instead of presenting `r1` again.
+async fn assert_signed_in_after_an_abandoned_refresh(app: &TestApp, sid: &SessionId) {
+    mount_single_use_refresh(app, StdDuration::from_millis(500)).await;
+    mount_probe(app, "a2", 200, 1).await;
+
+    abandon_request_mid_refresh(app, sid).await;
+
+    let res = app.get_as("/explorer/bff/probe", sid).await;
+    assert_eq!(res.status, StatusCode::OK, "still signed in: {}", res.body);
+    assert_eq!(res.json()["token_seen"], "a2");
+    let s = app.state.sessions.get(sid).unwrap();
+    assert_eq!(
+        (s.access_token.as_str(), s.refresh_token.as_str()),
+        ("a2", "r2")
+    );
+    assert_eq!(token_calls(app).await, 1, "r1 is presented once");
+}
+
+#[tokio::test]
+async fn a_request_abandoned_during_a_proactive_refresh_keeps_the_session() {
+    let app = app().await;
+    let sid =
+        app.state
+            .sessions
+            .create("a1".into(), "r1".into(), Utc::now() - Duration::seconds(5));
+    assert_signed_in_after_an_abandoned_refresh(&app, &sid).await;
+}
+
+#[tokio::test]
+async fn a_request_abandoned_during_a_refresh_after_a_401_keeps_the_session() {
+    let app = app().await;
+    let sid = app
+        .state
+        .sessions
+        .create("a1".into(), "r1".into(), Utc::now() + Duration::hours(1));
+    // Both the abandoned request and the next one start with `a1`.
+    mount_probe(&app, "a1", 401, 2).await;
+    assert_signed_in_after_an_abandoned_refresh(&app, &sid).await;
+}
+
+#[tokio::test]
+async fn logout_after_an_abandoned_refresh_revokes_the_rotated_token() {
+    let app = app().await;
+    let sid =
+        app.state
+            .sessions
+            .create("a1".into(), "r1".into(), Utc::now() - Duration::seconds(5));
+    mount_single_use_refresh(&app, StdDuration::from_millis(500)).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/revoke"))
+        .and(body_json(
+            json!({"token": "r2", "token_type_hint": "refresh_token"}),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&app.upstream)
+        .await;
+
+    abandon_request_mid_refresh(&app, &sid).await;
+
+    let res = post_logout(&app, Some(&sid), Some(ORIGIN)).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    assert!(app.state.sessions.get(&sid).is_none());
+}
+
 #[tokio::test]
 async fn upstream_401_refreshes_then_retries_with_the_new_token() {
     let app = app().await;
