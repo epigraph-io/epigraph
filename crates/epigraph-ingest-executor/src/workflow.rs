@@ -834,8 +834,8 @@ struct GroupAuthor<'a> {
 /// the name, created without an `agent.registered` event. A public node, or an
 /// event, would show every reader the name.
 ///
-/// The exception is a public node of this name that one of the plan's claims
-/// already credits: a new generation that reuses the claims of a workflow
+/// The exception is a public node of this name that one of the group's claims
+/// in the plan already credits: a new generation that reuses the claims of a workflow
 /// ingested before group plans had nodes of their own keeps its author, and
 /// gets no second one for the same entry.
 async fn group_author_nodes(
@@ -850,9 +850,11 @@ async fn group_author_nodes(
     let mut missing: Vec<&GroupAuthor<'_>> = Vec::new();
     for author in authors {
         let kept = match &author.public {
-            Some(public) => credited_public_node(&mut *conn, caller, public, author.name, &claims)
-                .await?
-                .then(|| Uuid::from(public.id)),
+            Some(public) => {
+                credited_public_node(&mut *conn, caller, group, public, author.name, &claims)
+                    .await?
+                    .then(|| Uuid::from(public.id))
+            }
             None => None,
         };
         let node = match kept {
@@ -895,16 +897,20 @@ async fn group_author_nodes(
 
 /// Whether `public` is a node for `name`, by the name it has or was registered
 /// under (its key is one key for several names), and an author of one of
-/// `claims`. A retracted authorship counts: a second node would restate it.
+/// `group`'s own among `claims`. A retracted authorship counts: a second node
+/// would restate it. Authorship of a public claim the plan reuses does not: an
+/// operation is one claim for every plan that states it.
 async fn credited_public_node(
     conn: &mut sqlx::PgConnection,
     caller: &epigraph_db::visibility::Viewer,
+    group: Uuid,
     public: &epigraph_core::Agent,
     name: &str,
     claims: &[Uuid],
 ) -> Result<bool, IngestExecutorError> {
     let id = Uuid::from(public.id);
-    if !IngestAuthorRepository::asserts_any_conn(&mut *conn, caller, id, claims).await? {
+    if !IngestAuthorRepository::asserts_in_group_conn(&mut *conn, caller, id, claims, group).await?
+    {
         return Ok(false);
     }
     let identity = author_name_identity(name);

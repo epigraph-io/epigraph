@@ -170,7 +170,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // untenanted: the name a public agent was registered under, compared with
     // the plan's own spelling and never output. The credit read beside it
-    // (`asserts_any_conn`) is viewed.
+    // (`asserts_in_group_conn`) is viewed.
     (
         "workflow.rs",
         "credited_public_node",

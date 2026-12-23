@@ -507,3 +507,55 @@ async fn a_new_generation_keeps_the_public_author_its_claims_credit(pool: PgPool
     expected.sort_unstable();
     assert_eq!(after, expected);
 }
+
+/// An operation is one claim for every plan that states it, so a new private
+/// plan can reuse a claim a public one wrote. The public author of that claim
+/// is not the private plan's author, though the name is the same.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_shared_public_operation_does_not_give_a_private_plan_its_author(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (member, group) = fixture::seed_agent_with_group(&pool, "wf-author-shared-op").await;
+    let name = "Merewen Tolland-Planner";
+    let step = "Shared public step";
+    let public = only(
+        &ingest_workflow_as(
+            &pool,
+            &server,
+            member,
+            workflow("wf-author-op-open", 0, &[name], step),
+            tenancy("public", group),
+        )
+        .await,
+    );
+    let mut authors = ingest_workflow_as(
+        &pool,
+        &server,
+        member,
+        workflow("wf-author-op-private", 0, &[name], step),
+        None,
+    )
+    .await;
+    assert!(
+        authors.contains(&public),
+        "CALIBRATION: the private plan reuses the public operation: {authors:?}"
+    );
+    authors.retain(|id| *id != public);
+    let own = only(&authors);
+    let scope: Option<Uuid> = sqlx::query_scalar("SELECT scope_group_id FROM agents WHERE id = $1")
+        .bind(own)
+        .fetch_one(&pool)
+        .await
+        .expect("node");
+    assert_eq!(scope, Some(group), "the private plan's author");
+    let on_group_claims: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND visibility::text <> 'public'",
+    )
+    .bind(public)
+    .fetch_one(&pool)
+    .await
+    .expect("edges");
+    assert_eq!(
+        on_group_claims, 0,
+        "the public author has none of its claims"
+    );
+}
