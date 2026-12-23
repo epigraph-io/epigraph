@@ -2089,6 +2089,7 @@ async fn the_dry_run_says_who_signed_what_it_holds(pool: PgPool) {
     let keyless = [format!("{none}: 1 row(s), no signing key")];
     assert_eq!(no_key[3..], keyless, "{}", dry.show());
     let unnamed = "whose signer --bare-signer does not name: 1 (e.g. ";
+    let mixed_own = format!("{mixed_keys}; 1 proven by only the agent's own key");
     for (reason, who, keys) in [
         (
             "a key anyone can compute: 1 (e.g. ",
@@ -2096,7 +2097,7 @@ async fn the_dry_run_says_who_signed_what_it_holds(pool: PgPool) {
             "key computable",
         ),
         ("or a former default: 1 (e.g. ", mixed, mixed_keys),
-        (unnamed, mixed, mixed_keys),
+        (unnamed, mixed, mixed_own.as_str()),
     ] {
         let want = vec![
             "signers named: 1".to_string(),
@@ -2110,6 +2111,74 @@ async fn the_dry_run_says_who_signed_what_it_holds(pool: PgPool) {
         "{}",
         dry.show()
     );
+}
+
+/// The signers of the rows to strip, and those only waiting to be named, are
+/// shown with what the operator chooses by: their rows, their keys, and whether
+/// an enrolled key proved them or only the agent's own. The confirmation covers
+/// which it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_dry_run_says_what_proves_the_signers_it_would_strip(pool: PgPool) {
+    let dir = scratch();
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-proofs").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: proofs").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    let (own, own_key, _) = signer(&pool, &dir, 110).await;
+    let (both, both_key, _) = signer(&pool, &dir, 111).await;
+    let (legacy, _, _) = signer(&pool, &dir, 112).await;
+    let enrolled_key = AgentSigner::from_bytes(&[113; 32]).unwrap();
+    let old_key = AgentSigner::from_bytes(&[114; 32]).unwrap();
+    let since = "now() - interval '1 day', NULL, NULL";
+    let signing = format!("'signing', 'active', {since}");
+    only_key(&pool, both, &enrolled_key, &signing).await;
+    let recorded = format!("'identity-legacy', 'active', {since}");
+    only_key(&pool, legacy, &old_key, &recorded).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    for (by, key, n) in [
+        (own, &own_key, 1),
+        (both, &enrolled_key, 3),
+        (both, &both_key, 1),
+        (legacy, &old_key, 2),
+    ] {
+        for _ in 0..n {
+            old_row(&pool, claim, (by, key), CLOSED, "level_1", &body).await;
+        }
+    }
+    guard(&pool, "ENABLE").await;
+    let known = "key not known to be computable";
+    let lines = |own_proof: &str| {
+        [
+            format!("{both}: 4 row(s), {known}; 3 proven by an enrolled key; 1 proven by only"),
+            format!("{legacy}: 2 row(s), {known}; 2 proven by only the agent's own key"),
+            format!("{own}: 1 row(s), {known}; 1 proven by {own_proof}"),
+        ]
+    };
+    let under = |dry: &Run, reason: &str| -> Vec<String> {
+        let mut lines = dry.stdout.lines();
+        lines.find(|l| l.contains(reason)).expect(reason);
+        let rows = lines.filter(|l| l.contains(" proven by ")).take(3);
+        rows.map(|l| l.trim().to_string()).collect()
+    };
+    let shows = |dry: &Run, reason: &str, own_proof: &str| {
+        let found = under(dry, reason);
+        assert_eq!(found.len(), 3, "{}", dry.show());
+        for (line, want) in found.iter().zip(lines(own_proof)) {
+            assert!(line.starts_with(&want), "{want:?}: {}", dry.show());
+        }
+    };
+    let strip = ["strip-evidence-passages"];
+    let own_only = "only the agent's own key";
+    let unnamed = run_as_given(&pool, &strip).await;
+    shows(&unnamed, "--marker-signer does not name: 7", own_only);
+    let named = run_op(&pool, &strip).await;
+    assert!(named.stdout.contains("to_strip: 7\n"), "{}", named.show());
+    shows(&named, "by the signer replaced:", own_only);
+    // The one's own key, enrolled since: the same rows and signatures.
+    only_key(&pool, own, &own_key, &signing).await;
+    let since = run_op(&pool, &strip).await;
+    shows(&since, "by the signer replaced:", "an enrolled key");
+    assert_ne!(digest(&since), digest(&named));
 }
 
 /// The confirmation is of the rows the dry run showed, not of how many: one

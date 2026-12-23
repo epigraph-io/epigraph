@@ -63,7 +63,9 @@
 //! For each reason a row is held the census prints the rows, the distinct
 //! signers they name and how many of each signer's keys are computable, that
 //! is, not its holder's alone ([`Keys`]). It only counts: no option takes a
-//! row held for want of a proof.
+//! row held for want of a proof. The same is printed for the signers of the rows
+//! to strip, and for every proven row whether an enrolled key proved it or only
+//! the agent's own ([`Rows`]).
 //!
 //! The strip cannot be undone from the graph, so the match is exact and
 //! everything else is counted and left alone: a sealed row, a row whose
@@ -695,7 +697,8 @@ impl Basis {
 impl Strip {
     /// The BLAKE3 of everything this verdict rests on: the body held and the
     /// body to be written, the shape, the basis, the signature that proved the
-    /// signer, and each paper row read with its key and licence.
+    /// signer and the kind of key it did so under, and each paper row read with
+    /// its key and licence.
     fn fingerprint(&self) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         let mut field = |bytes: &[u8]| {
@@ -708,6 +711,7 @@ impl Strip {
         field(self.basis.label().as_bytes());
         field(self.signer().as_bytes());
         field(self.old_signature.as_deref().unwrap_or_default());
+        field(&[u8::from(self.proof == Proof::Proven { enrolled: true })]);
         for p in &self.read {
             field(p.role.as_bytes());
             field(p.id.as_bytes());
@@ -1048,7 +1052,7 @@ pub struct Census {
     /// recorded, with how each was read and the rows it was read for.
     pub licences: BTreeMap<(Reading, String), u64>,
     /// Of [`Self::to_strip`], by the agent whose signature is replaced.
-    pub by_signer: BTreeMap<String, u64>,
+    pub by_signer: BTreeMap<Option<Uuid>, Rows>,
     /// Of [`Self::to_strip`], rows whose stored vector is cleared.
     pub vectors: u64,
     /// Of [`Self::to_strip`], rows whose new body names [`NO_TITLE`].
@@ -1059,7 +1063,7 @@ pub struct Census {
     /// Left alone while holding text no licence is shown to permit: what this
     /// verb does not take and someone still has to settle.
     pub held: BTreeMap<&'static str, Held>,
-    /// The keys of the signers of [`Self::held`].
+    /// The keys of the signers of [`Self::by_signer`] and [`Self::held`].
     pub keys: BTreeMap<Uuid, Keys>,
     /// Every row of [`Self::held`]: the hash of the text it holds, and its
     /// label.
@@ -1075,7 +1079,26 @@ pub struct Census {
 pub struct Held {
     pub rows: Tally,
     /// Rows by the signer they name, if any: a claim, not a proof.
-    pub signers: BTreeMap<Option<Uuid>, u64>,
+    pub signers: BTreeMap<Option<Uuid>, Rows>,
+}
+
+/// One signer's rows, and how many of them each kind of key proves
+/// ([`Proof::Proven`]); the others are not proven, or were not asked.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Rows {
+    pub n: u64,
+    pub enrolled: u64,
+    pub own: u64,
+}
+
+impl Rows {
+    fn add(&mut self, proof: Option<Proof>) {
+        self.n += 1;
+        if let Some(Proof::Proven { enrolled }) = proof {
+            self.enrolled += u64::from(enrolled);
+            self.own += u64::from(!enrolled);
+        }
+    }
 }
 
 /// How many signing keys an agent has or had, whatever their status, and how
@@ -1287,7 +1310,12 @@ async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::
 /// Whether a row's signature proves the agent its `signer_id` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Proof {
-    Proven,
+    /// Under a `signing` key enrolled for that agent, or only under the
+    /// agent's own key (`agents.public_key`, now or as recorded when keys were
+    /// first enrolled).
+    Proven {
+        enrolled: bool,
+    },
     Unsigned,
     /// Under no key of that agent.
     NoKey,
@@ -1356,20 +1384,23 @@ impl Proof {
                 valid_until: *until,
             })
             .collect();
-        if admitted_signature_keys(&rows, own.bare.as_deref(), r.created_at)
+        let admitted = admitted_signature_keys(&rows, own.bare.as_deref(), r.created_at);
+        let mut by_key = admitted
             .iter()
-            .any(|admitted| admitted.key == key.as_slice())
-        {
-            Self::Proven
-        } else {
-            Self::NotAdmitted
+            .filter(|a| a.key == key.as_slice())
+            .peekable();
+        if by_key.peek().is_none() {
+            return Self::NotAdmitted;
+        }
+        Self::Proven {
+            enrolled: by_key.any(|a| a.kind == "signing"),
         }
     }
 
     /// The label a row without a proof is held under.
     const fn holds(self) -> Option<&'static str> {
         match self {
-            Self::Proven => None,
+            Self::Proven { .. } => None,
             Self::Unsigned => Some("not provably its signer's: unsigned"),
             Self::NoKey => Some("not provably its signer's: signed under no key of that agent"),
             Self::Computable => {
@@ -1394,10 +1425,17 @@ impl Census {
         self.held.values().map(|h| h.rows.n).sum()
     }
 
-    fn hold(&mut self, label: &'static str, id: Uuid, text_hash: &[u8], signer: Option<Uuid>) {
+    fn hold(
+        &mut self,
+        label: &'static str,
+        id: Uuid,
+        text_hash: &[u8],
+        signer: Option<Uuid>,
+        proof: Option<Proof>,
+    ) {
         let held = self.held.entry(label).or_default();
         held.rows.add(id);
-        *held.signers.entry(signer).or_default() += 1;
+        held.signers.entry(signer).or_default().add(proof);
         self.held_rows.insert(id, (hex::encode(text_hash), label));
     }
 
@@ -1417,6 +1455,30 @@ impl Census {
             h.update(fingerprint);
         }
         h.finalize().to_hex().to_string()
+    }
+
+    /// A line for each signer, most rows first: its rows, its keys, and which
+    /// kind of key proves those of its rows that are proven.
+    fn signer_lines(&self, indent: &str, signers: &BTreeMap<Option<Uuid>, Rows>) -> Vec<String> {
+        let mut signers: Vec<_> = signers.iter().collect();
+        signers.sort_by_key(|(_, rows)| std::cmp::Reverse(rows.n));
+        let line = |(signer, rows): (&Option<Uuid>, &Rows)| {
+            let Some(agent) = signer else {
+                return format!("{indent}no signer: {} row(s)", rows.n);
+            };
+            let keys = self.keys.get(agent).copied().unwrap_or_default();
+            let mut line = format!("{indent}{agent}: {} row(s), {keys}", rows.n);
+            for (n, by) in [
+                (rows.enrolled, "an enrolled key"),
+                (rows.own, "only the agent's own key"),
+            ] {
+                if n > 0 {
+                    line.push_str(&format!("; {n} proven by {by}"));
+                }
+            }
+            line
+        };
+        signers.into_iter().map(line).collect()
     }
 
     fn read_licences(&mut self, s: &Strip) {
@@ -1441,7 +1503,7 @@ impl Census {
         let entry = self.bare.entry(s.signer()).or_default();
         entry.named = named;
         entry.rows.add(s.id);
-        entry.unproven += u64::from(s.proof != Proof::Proven);
+        entry.unproven += u64::from(s.proof.holds().is_some());
     }
 }
 
@@ -1485,9 +1547,15 @@ pub async fn census(
             match v {
                 Verdict::Withheld => c.withheld += 1,
                 Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
-                Verdict::Held(label, id, text, signer) => c.hold(label, id, &text, signer),
+                Verdict::Held(label, id, text, signer) => c.hold(label, id, &text, signer, None),
                 Verdict::Kept(label, s) => {
-                    c.hold(label, s.id, &s.old_content_hash, s.old_signer);
+                    c.hold(
+                        label,
+                        s.id,
+                        &s.old_content_hash,
+                        s.old_signer,
+                        Some(s.proof),
+                    );
                     c.read_licences(&s);
                     if s.kind == "bare" {
                         let named = s.old_signer.is_some_and(|a| named.bare.contains(&a));
@@ -1506,14 +1574,18 @@ pub async fn census(
                     c.confirmed.insert(s.id, s.fingerprint());
                     *c.by_kind.entry(s.kind).or_default() += 1;
                     c.answer(&s);
-                    *c.by_signer.entry(s.signer()).or_default() += 1;
+                    c.by_signer
+                        .entry(s.old_signer)
+                        .or_default()
+                        .add(Some(s.proof));
                     c.vectors += u64::from(s.had_vector);
                     c.untitled += u64::from(s.untitled);
                 }
             }
         }
     }
-    let signers = c.held.values().flat_map(|h| h.signers.keys());
+    let held = c.held.values().flat_map(|h| h.signers.keys());
+    let signers = held.chain(c.by_signer.keys());
     let signers: BTreeSet<Uuid> = signers.copied().flatten().collect();
     let keys = read_keys(&mut tx, &signers).await?;
     c.keys = signers.iter().map(|a| (*a, keys.count(*a))).collect();
@@ -1529,9 +1601,7 @@ pub fn describe(c: &Census) -> Vec<String> {
         out.push(format!("  {kind}: {n}"));
     }
     out.push("  by the signer replaced:".to_string());
-    for (signer, n) in &c.by_signer {
-        out.push(format!("    {signer}: {n}"));
-    }
+    out.extend(c.signer_lines("    ", &c.by_signer));
     out.push("  bare Page/Full document rows, by signer:".to_string());
     for (signer, b) in &c.bare {
         let named = if b.named {
@@ -1616,17 +1686,7 @@ pub fn describe(c: &Census) -> Vec<String> {
         out.push(format!("  {label}: {}", h.rows.show()));
         let distinct = h.signers.keys().flatten().count();
         out.push(format!("    signers named: {distinct}"));
-        let mut signers: Vec<_> = h.signers.iter().collect();
-        signers.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
-        for (signer, n) in signers {
-            out.push(match signer {
-                Some(a) => {
-                    let keys = c.keys.get(a).copied().unwrap_or_default();
-                    format!("      {a}: {n} row(s), {keys}")
-                }
-                None => format!("      no signer: {n} row(s)"),
-            });
-        }
+        out.extend(c.signer_lines("      ", &h.signers));
     }
     out.push(format!(
         "figure rows holding an image or caption (never touched here): {}",
