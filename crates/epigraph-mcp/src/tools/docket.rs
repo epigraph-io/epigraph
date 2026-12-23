@@ -19,13 +19,13 @@
 //!   operator's own decision, so it refuses any caller that is not a
 //!   registered human operator signed in as themselves: the token must be a
 //!   human client's own, undelegated one, and its principal a registered
-//!   human operator (`record::require_human_operator`). An agent client's
-//!   token (even one naming the human), an operated agent, a delegated run
-//!   token, a service agent and a stdio session are refused with nothing
-//!   written. The gate is the token's: a connector the operator signs in
+//!   human operator (`record::require_human_operator`, which the core's gate
+//!   and write both ask). An agent client's token (even one naming the
+//!   human), an operated agent, a delegated run token, a service agent and a
+//!   stdio session are refused with nothing written. The gate is the token's: a connector the operator signs in
 //!   with as themselves (a dynamically registered human client) holds such a
 //!   token, so the model driving it can rule, with no step-up like the
-//!   Explorer's. The HTTP ruling route is not changed here.
+//!   Explorer's. The HTTP ruling route asks for the same.
 //! * A dossier filed here is complete (`record::decision_dossier`): question,
 //!   background, stakes, at least two options each with consequence, effort
 //!   and follow_up, a recommendation naming one of them, and evidence ids
@@ -280,13 +280,13 @@ pub async fn docket_record_ruling(
     // The operator rules in person: a HUMAN client's own, undelegated token.
     // A stdio session (the server's own agent), an agent client's token (even
     // one naming the human's principal) and a delegated run token are refused
-    // before anything is read; the database predicate below then confirms the
-    // principal is a registered human operator.
+    // before anything is read; the core's gate then confirms the principal is
+    // a registered human operator.
     let in_person = crate::caller_authority::CallerAuthority::of(auth)
         .auth()
         .is_some_and(epigraph_auth::AuthContext::is_persons_own_token);
     if !in_person {
-        return Err(from_docket(record::not_the_operator(TOOL)));
+        return Err(from_docket(record::not_the_operator(record::RULING_ACT)));
     }
     let item_id = uuid_param("item_id", &params.item_id)?;
     let request = record::RecordRulingRequest {
@@ -302,9 +302,6 @@ pub async fn docket_record_ruling(
     let caller = server.write_identity(auth, viewer).await?;
     let grant = {
         let mut conn = server.read_as(viewer, TOOL).await?;
-        record::require_human_operator(&mut conn, caller.agent_id(), TOOL)
-            .await
-            .map_err(from_docket)?;
         record::gate(
             &mut conn,
             viewer,

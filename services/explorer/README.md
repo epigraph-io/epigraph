@@ -213,7 +213,9 @@ The form and its result are sent with `frame-ancestors 'none'` and
 reachable from the Explorer. Requirements: `EPIGRAPH_EXPLORER_RULINGS_GROUP_ID`
 (below), and the operator's own per-user OAuth client must be granted
 `claims:write` (the Explorer's client row needs no change; see Operator
-setup). Without the variable there is no Rule link and both routes refuse.
+setup), and the operator must be registered on the API
+(`epigraph-operator register-human-operator`): it refuses a ruling from anyone
+else with a 403. Without the variable there is no Rule link and both routes refuse.
 
 ### Claim actions: challenge, label, supersede
 
