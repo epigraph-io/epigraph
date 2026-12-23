@@ -1961,6 +1961,12 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              `claim_hi IS NULL OR EXISTS (..)`; as the entry above.",
         ),
         (
+            "claim_resolutions_claims_readable",
+            "claim_resolutions.winner_id",
+            "the same policy's test of the claim it was decided for, split off by the ' OR ' of \
+             `winner_id IS NULL OR EXISTS (..)`; as the first entry.",
+        ),
+        (
             "security_events_visibility_act_privileged",
             "claim.narrowed",
             "396's RESTRICTIVE insert policy: its row-only arm (the event type is none of \

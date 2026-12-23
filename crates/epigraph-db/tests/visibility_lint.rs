@@ -6324,6 +6324,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Self::snapshot_at",
         ],
     ),
+    // write: the lock a withdrawal takes before the row it updates (migration 453). The
+    // definer locks, and says, nothing for a challenge the stamped session cannot read.
+    (
+        "challenge.rs",
+        "withdraw_as_challenger",
+        &["sqlx::query(SELECT).execute"],
+    ),
     // write: the advisory lock on (content hash, agent) and the strict insert; the existing-row
     // probe takes the viewer.
     (
