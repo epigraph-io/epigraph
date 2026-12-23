@@ -1806,6 +1806,86 @@ async fn the_registry_arm_skips_an_edge_with_a_dangling_endpoint(pool: PgPool) {
     );
 }
 
+// ===========================================================================
+// World-owned edges onto a non-public endpoint: the settle, its dry run and
+// `verify` read the same endpoint types
+// ===========================================================================
+
+/// Force `edges` world-owned, the stamp an edge keeps when an endpoint became
+/// non-public without the edge being re-met.
+async fn force_world_owned(conn: &mut sqlx::PgConnection, edges: &[Uuid]) {
+    sqlx::query(
+        "UPDATE edges SET visibility = 'public', owner_group_id = $2, co_owner_group_id = NULL \
+          WHERE id = ANY($1)",
+    )
+    .bind(edges)
+    .bind(WORLD)
+    .execute(conn)
+    .await
+    .expect("force the world-owned stamp");
+}
+
+/// A world-owned edge from `source` onto an agent that does not exist, the
+/// shape a deleted endpoint leaves behind.
+async fn seed_dangling_world_edge(pool: &PgPool, source: (Uuid, &str)) -> Uuid {
+    let mut tx = pool.begin().await.expect("begin");
+    set_ref_check(&mut tx, false).await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, $3, 'agent', 'relates_to') RETURNING id",
+    )
+    .bind(source.0)
+    .bind(source.1)
+    .bind(Uuid::new_v4())
+    .fetch_one(&mut *tx)
+    .await
+    .expect("insert an edge onto an agent that does not exist");
+    force_world_owned(&mut tx, &[edge]).await;
+    set_ref_check(&mut tx, true).await;
+    tx.commit().await.expect("commit");
+    edge
+}
+
+/// One world-owned edge whose other endpoint no longer exists does not stop a
+/// full run: the settle SKIPS it (`edges_validate_refs` refuses any UPDATE of
+/// it) and prints how many it skipped, still re-stamps the rest, and the
+/// closing `verify` fails on the skipped edge with a remediation of its own.
+///
+/// Verified to fail without the reference guard: the settle's UPDATE aborts,
+/// so the other edge stays world-owned and no `verify` runs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_full_run_skips_and_counts_a_world_edge_with_a_missing_endpoint(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "settle-dangling").await;
+    let public = seed_public_claim_owned_by(&pool, agent, group, "public beside dangling").await;
+    let private = seed_group_private_claim(&pool, agent, group, "private and settled").await;
+    let e_stale = seed_typed_edge(&pool, (public, "claim"), (private, "claim")).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    force_world_owned(&mut conn, &[e_stale]).await;
+    let e_dangling = seed_dangling_world_edge(&pool, (private, "claim")).await;
+
+    let (code, stdout, stderr) =
+        run_backfill_out(&pool, &["run", "--legacy-owner", "operator"]).await;
+    assert_eq!(
+        edge_tuple(&pool, e_stale).await,
+        ("group".to_string(), group, None),
+        "the other edge is still re-stamped; stderr:\n{stderr}"
+    );
+    assert_eq!(
+        edge_tuple(&pool, e_dangling).await,
+        ("public".to_string(), WORLD, None),
+        "the edge no UPDATE can write is not written"
+    );
+    assert!(
+        stdout.contains("re-stamped 1 world-owned edge(s)")
+            && stdout.contains("1 skipped with a missing endpoint"),
+        "the run counts both; stdout:\n{stdout}"
+    );
+    assert_eq!(
+        code, 1,
+        "the skipped edge is residue, so the closing verify fails; stderr:\n{stderr}"
+    );
+}
+
 /// Below migration 258 the registry arm refuses to WRITE when asked for by
 /// name: the database's own re-meets still meet a registry row as public
 /// there, and 258's section 4 performs this re-meet when it applies. Its dry

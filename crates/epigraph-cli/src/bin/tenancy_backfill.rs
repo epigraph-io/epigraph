@@ -1198,7 +1198,12 @@ async fn backfill_agent_keyed(
 /// rows `verify`'s edge checks fail on) to the meet of its endpoints, exactly
 /// as 070 arm (d) computes it (migration 122 section 8's set-based form, same
 /// CASE expressions and guards; every endpoint type 258's cascade reads from
-/// its own row, [`MET_ENDPOINTS`]). Returns the rows changed.
+/// its own row, [`MET_ENDPOINTS`]).
+///
+/// An edge that also names an endpoint which no longer exists is SKIPPED and
+/// counted: an UPDATE of `edges` fires `edges_validate_refs` on every row it
+/// writes, so writing one would abort the statement and leave every other edge
+/// unsettled (as [`REGISTRY_EDGE_DANGLING`]).
 ///
 /// `arms` is which of the oracle's later arms are applied ([`OracleArms`]):
 /// below 258 the oracle still meets a frame, context, perspective or
@@ -1215,14 +1220,12 @@ async fn backfill_agent_keyed(
 async fn settle_world_edges_with_private_endpoints(
     pool: &PgPool,
     arms: OracleArms,
-) -> anyhow::Result<u64> {
-    Ok(sqlx::query(&format!(
-        "UPDATE edges e
-            SET owner_group_id    = m.g,
-                visibility        = m.v,
-                co_owner_group_id = m.co
-           FROM (
+) -> anyhow::Result<WorldEdgeTotals> {
+    let (restamped, dangling): (i64, i64) = sqlx::query_as(&format!(
+        "WITH m AS MATERIALIZED (
              SELECT e2.id,
+                    (public.validate_edge_reference(e2.source_id, e2.source_type)
+                     AND public.validate_edge_reference(e2.target_id, e2.target_type)) AS refs_ok,
                     CASE WHEN s.v = 'public' AND t.v = 'public'
                               THEN '00000000-0000-0000-0000-000000000000'::uuid
                          WHEN s.v = 'public' THEN t.g
@@ -1239,20 +1242,38 @@ async fn settle_world_edges_with_private_endpoints(
                {t_side}
               WHERE e2.owner_group_id = $1
                 AND (s.v <> 'public' OR t.v <> 'public')
-           ) m
-          WHERE e.id = m.id
-            AND m.g IS NOT NULL
-            AND m.v = 'group'
-            AND NOT (e.visibility = 'group' AND m.v = 'public')
-            AND (e.owner_group_id, e.visibility, e.co_owner_group_id)
-                IS DISTINCT FROM (m.g, m.v, m.co)",
+         ), upd AS (
+             UPDATE edges e
+                SET owner_group_id    = m.g,
+                    visibility        = m.v,
+                    co_owner_group_id = m.co
+               FROM m
+              WHERE e.id = m.id
+                AND m.refs_ok
+                AND e.owner_group_id = $1
+             RETURNING 1
+         )
+         SELECT (SELECT count(*) FROM upd),
+                (SELECT count(*) FROM m WHERE NOT m.refs_ok)",
         s_side = endpoint_side_sql("source", "s", arms),
         t_side = endpoint_side_sql("target", "t", arms),
     ))
     .bind(WORLD)
-    .execute(pool)
-    .await?
-    .rows_affected())
+    .fetch_one(pool)
+    .await?;
+    Ok(WorldEdgeTotals {
+        restamped,
+        dangling,
+    })
+}
+
+/// What [`settle_world_edges_with_private_endpoints`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorldEdgeTotals {
+    /// Re-stamped to their endpoints' meet.
+    restamped: i64,
+    /// Skipped: an endpoint no longer exists.
+    dangling: i64,
 }
 
 // =============================================================================
@@ -1659,13 +1680,14 @@ async fn remeet_registry_edges(pool: &PgPool, dry_run: bool, explicit: bool) -> 
 
 async fn settle_remaining(pool: &PgPool, mode: LegacyOwner) -> anyhow::Result<()> {
     let arms = OracleArms::of(pool).await?;
-    let edges = settle_world_edges_with_private_endpoints(pool, arms).await?;
-    if edges > 0 {
-        tracing::info!(
-            edges,
-            "re-stamped world-owned edges that touch a non-public endpoint to their endpoints' meet"
-        );
-    }
+    let WorldEdgeTotals {
+        restamped,
+        dangling,
+    } = settle_world_edges_with_private_endpoints(pool, arms).await?;
+    println!(
+        "run: edges: re-stamped {restamped} world-owned edge(s) onto a non-public endpoint to \
+         their endpoints' meet; {dangling} skipped with a missing endpoint."
+    );
     for t in CLAIM_DERIVED
         .iter()
         .chain(std::iter::once(&"edges"))
