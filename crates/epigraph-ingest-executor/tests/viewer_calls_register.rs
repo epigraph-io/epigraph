@@ -152,6 +152,30 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query(UPDATE).execute",
         ],
     ),
+    // stamped: `group_name_node_conn` (a group's own author node by its scoped
+    // key, `agents` under 405's `agents_identity` on the walk's stamped
+    // transaction), before and under the lock; write (locks):
+    // `lock_identities_conn`, it reads nothing; write:
+    // `create_group_name_node_conn` (405's `agents_scoped_row_writable` admits
+    // only a group the stamp writes).
+    (
+        "workflow.rs",
+        "group_author_nodes",
+        &[
+            "IngestAuthorRepository::create_group_name_node_conn",
+            "IngestAuthorRepository::group_name_node_conn",
+            "IngestAuthorRepository::group_name_node_conn",
+            "IngestAuthorRepository::lock_identities_conn",
+        ],
+    ),
+    // untenanted: the name a public agent was registered under, compared with
+    // the plan's own spelling and never output. The credit read beside it
+    // (`asserts_any_conn`) is viewed.
+    (
+        "workflow.rs",
+        "credited_public_node",
+        &["IngestAuthorRepository::registered_name_conn"],
+    ),
     // session
     (
         "workflow.rs",
@@ -270,8 +294,11 @@ fn the_per_call_scanner_sees_the_whole_executor_viewer_surface() {
             ("system_agent.rs", "system_agent_write_authority"),
             // The walk's two `Option<&Viewer>` fns.
             ("workflow.rs", "already_ingested_result"),
+            // A group plan's authors.
+            ("workflow.rs", "credited_public_node"),
             ("workflow.rs", "execute_plan"),
             ("workflow.rs", "execute_workflow_ingest_plan_in_group"),
+            ("workflow.rs", "group_author_nodes"),
             // No database handle: in the population, with no calls.
             ("workflow.rs", "require_caller_writes_group"),
             // One call, viewed (`tenancy_of_conn(conn, caller, ..)`).

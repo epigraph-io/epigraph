@@ -193,6 +193,32 @@ impl IngestAuthorRepository {
         .await?)
     }
 
+    /// Whether `agent` is, or ever was, recorded as the author of one of
+    /// `claims` (an `asserts` edge, in force or retracted) as `viewer` sees it.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn asserts_any_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        agent: Uuid,
+        claims: &[Uuid],
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            "SELECT EXISTS (SELECT 1 FROM edges e \
+               WHERE e.source_id = $1 AND e.source_type = 'agent' \
+                 AND e.target_id = ANY($2::uuid[]) AND e.target_type = 'claim' \
+                 AND e.relationship = 'asserts' \
+                 /* {EDGE_VISIBILITY:e} */)",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(agent).bind(claims);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(&mut *conn).await?)
+    }
+
     /// `group`'s own node for an author known by name only, if it has one: the
     /// node under the name's group key, or one under the key derived from the
     /// name alone whose stored name is this name (that key is one key for
