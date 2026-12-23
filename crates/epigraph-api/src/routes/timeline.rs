@@ -55,21 +55,14 @@ pub struct TimelineEntry {
 /// caller, whether or not the agent exists.
 #[cfg(feature = "db")]
 pub async fn get_agent_timeline(
+    _scope: crate::middleware::bearer::RequireScopeAuditRead,
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<TimelineEntry>>, ApiError> {
     use epigraph_db::repos::activity::ActivityRow;
     use epigraph_db::repos::security_event::{SecurityEventFilter, SecurityEventRepository};
     use epigraph_db::ActivityRepository;
-
-    let Some(axum::Extension(ref auth)) = auth_ctx else {
-        return Err(ApiError::Unauthorized {
-            reason: "authentication required".to_string(),
-        });
-    };
-    crate::middleware::scopes::check_scopes(auth, &["audit:read"])?;
 
     let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_agent_timeline").await?;
     if viewer.principal() != Some(id)
