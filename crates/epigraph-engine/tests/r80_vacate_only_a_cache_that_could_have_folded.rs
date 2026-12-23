@@ -300,7 +300,9 @@ async fn a_cache_written_before_a_private_wire_survives_a_claim_wide_recompute(p
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_cache_written_before_a_private_wire_survives_a_widening_recompute(pool: PgPool) {
     let w = world(&pool).await;
-    let (target, _edge, before) = legacy_cache_then_private_wire(&pool, &w).await;
+    let (target, _edge, _) = legacy_cache_then_private_wire(&pool, &w).await;
+    // No fold wrote it: a fold records its frame (migration 100).
+    let before = on_frame(&pool, target, None).await;
 
     // A share / publicize act's recompute of the widened claim (the owner
     // frame's gate).
@@ -321,6 +323,97 @@ async fn a_cache_written_before_a_private_wire_survives_a_widening_recompute(poo
         !wrote,
         "the widening recompute must write nothing over the cache"
     );
+}
+
+/// Record `frame` as the one the cache was folded on; its value and its fold
+/// time stay.
+async fn on_frame(pool: &PgPool, claim: Uuid, frame: Option<Uuid>) -> Cache {
+    sqlx::query("UPDATE claims SET belief_frame_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(frame)
+        .execute(pool)
+        .await
+        .expect("record the frame");
+    cache(pool, claim).await
+}
+
+/// A cache that records the owner frame is a fold of rows that frame held. When
+/// it holds none the new audience may read, those rows are hidden or gone, and
+/// a later private row's age says nothing about them: the widening act vacates
+/// the cache.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cache_folded_on_the_owner_frame_from_a_row_that_is_gone_is_vacated_on_widening(
+    pool: PgPool,
+) {
+    let w = world(&pool).await;
+    let (target, _edge, before) = legacy_cache_then_private_wire(&pool, &w).await;
+    assert_eq!(before.3, Some(w.binary), "PREMISE: a recorded frame");
+
+    let settled = recompute_widened_claim_cached_belief(
+        &mut pool.acquire().await.expect("acquire"),
+        &w.bypass,
+        target,
+    )
+    .await
+    .expect("widening recompute");
+
+    let after = cache(&pool, target).await;
+    assert!(is_vacuous(&after), "{after:?}");
+    assert!(settled, "truth_value may take the vacated value");
+}
+
+/// A cache folded from the claim's ingest template is kept by a widening act,
+/// private input wired later or not: nothing hidden fed it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_template_cache_survives_a_widening_recompute(pool: PgPool) {
+    let w = world(&pool).await;
+    let template_frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) \
+         VALUES ('research_validity', ARRAY['supported', 'unsupported']) \
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the template frame");
+    let (wired, _edge, _) = legacy_cache_then_private_wire(&pool, &w).await;
+    let alone = claim(&pool, w.author, w.author_group, "public", "template only").await;
+    legacy_cache(&pool, alone, w.binary).await;
+    for target in [wired, alone] {
+        let before = on_frame(&pool, target, Some(template_frame)).await;
+        epigraph_db::MassFunctionRepository::store(
+            &pool,
+            target,
+            template_frame,
+            Some(w.author),
+            &serde_json::json!({"0": 0.1, "0,1": 0.9}),
+            None,
+            None,
+            None,
+            "unknown",
+            None,
+        )
+        .await
+        .expect("the template row");
+        sqlx::query(
+            "UPDATE mass_functions SET source_strength = 0.3 WHERE claim_id = $1 AND frame_id = $2",
+        )
+        .bind(target)
+        .bind(template_frame)
+        .execute(&pool)
+        .await
+        .expect("the template's strength");
+
+        let settled = recompute_widened_claim_cached_belief(
+            &mut pool.acquire().await.expect("acquire"),
+            &w.bypass,
+            target,
+        )
+        .await
+        .expect("widening recompute");
+
+        assert_eq!(cache(&pool, target).await, before);
+        assert!(!settled, "truth_value is left alone too");
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -106,10 +106,11 @@ const VIEWER_DERIVED_PREDICATE: &str = "(mf.evidence_id IS NULL \
                                        WHERE s.id = ed.source_id \
                                          /* {VISIBILITY:s} */))))";
 
-/// A cached belief as [`DerivationScopeRepository::unowned_cache`] reads it:
-/// the columns a fold writes, and the frame it recorded.
+/// A cached belief as [`DerivationScopeRepository::cache_to_judge`] reads it:
+/// the columns a fold writes, the frame it recorded, and whether its value is
+/// known to come from something other than a fold of a hidden input.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
-pub struct UnownedCache {
+pub struct CacheToJudge {
     pub belief: Option<f64>,
     pub plausibility: Option<f64>,
     pub pignistic_prob: Option<f64>,
@@ -118,6 +119,14 @@ pub struct UnownedCache {
     pub open_world_mass: Option<f64>,
     pub classification: Option<String>,
     pub belief_frame_id: Option<Uuid>,
+    /// The claim holds an ingest template row, on the recorded frame when the
+    /// cache records one, and has never stored anything else there (a
+    /// retracted row counts).
+    pub from_template: bool,
+    /// The cache records no frame, so no fold since migration 100 wrote it; the
+    /// claim is current and no compound; and the cache was written before
+    /// every one of the inputs the caller named (ruling R-80, migration 415).
+    pub predates_inputs: bool,
 }
 
 /// Repository for derivation-scoped belief reads.
@@ -297,7 +306,7 @@ impl DerivationScopeRepository {
     /// compound's is not one (its belief is a query over its leaves, and the
     /// cache owner rule never refolds it, though `update_with_evidence` writes
     /// it as a fold of the compound's own BBAs), so it is never a fold cache
-    /// here; [`Self::unowned_cache`] reads it. A claim the viewer cannot read
+    /// here; [`Self::cache_to_judge`] reads it. A claim the viewer cannot read
     /// has none.
     ///
     /// The compound role is read with definer rights, through migration 193's
@@ -394,43 +403,59 @@ impl DerivationScopeRepository {
         Ok(q.fetch_one(executor).await?)
     }
 
-    /// The cached belief of `claim_id`, as `viewer` reads it, when it is one no
-    /// owner-rule recompute accounts for: the claim holds one (any of `belief`,
-    /// `plausibility`, `pignistic_prob`), and is a compound or is retired.
-    /// `None` for a current non-compound, a claim with no cache, and a claim
-    /// the viewer cannot read.
+    /// The cached belief of `claim_id`, as `viewer` reads it, with what a
+    /// widening act needs to judge it when it cannot refold it. `None` for a
+    /// claim with no cache (none of `belief`, `plausibility`, `pignistic_prob`)
+    /// and for one the viewer cannot read. Whatever the claim's role now: a
+    /// claim that was a compound when its cache was kept answers like one that
+    /// still is.
     ///
-    /// `update_with_evidence` writes a compound's cache (and `truth_value`) as
-    /// a fold of the compound's own BBAs, and a duplicate that was a compound
-    /// keeps its cache while it is marked. A widening act of a claim with no
-    /// cache-owner frame asks this, then judges the cache. The role is read
-    /// with definer rights, as in [`Self::claim_has_fold_cache`].
+    /// `hidden`: the claim's combine inputs the new audience may not read. A
+    /// retracted input counts with them. The compound role is read with
+    /// definer rights, as in [`Self::claim_has_fold_cache`].
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails.
-    pub async fn unowned_cache<'e, E: sqlx::PgExecutor<'e>>(
+    pub async fn cache_to_judge<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &Viewer,
         claim_id: Uuid,
-    ) -> Result<Option<UnownedCache>, DbError> {
+        hidden: &[Uuid],
+    ) -> Result<Option<CacheToJudge>, DbError> {
         let sql = viewer.splice(
             &format!(
                 "SELECT c.belief, c.plausibility, c.pignistic_prob, c.mass_on_empty, \
                         c.mass_on_missing, c.open_world_mass, c.classification, \
-                        c.belief_frame_id \
+                        c.belief_frame_id, \
+                        COALESCE((SELECT bool_and({template}) FROM mass_functions mf \
+                                    JOIN frames f ON f.id = mf.frame_id \
+                                   WHERE mf.claim_id = c.id \
+                                     AND NOT {cached} \
+                                     AND (c.belief_frame_id IS NULL \
+                                          OR mf.frame_id = c.belief_frame_id)), false) \
+                            AS from_template, \
+                        (c.belief_frame_id IS NULL AND c.is_current \
+                         AND NOT (SELECT {is_compound}) \
+                         AND c.belief_folded_at IS NOT NULL \
+                         AND NOT EXISTS (SELECT 1 FROM mass_functions mf \
+                                          WHERE mf.claim_id = c.id \
+                                            AND (mf.id = ANY($2) OR mf.retracted_at IS NOT NULL) \
+                                            AND mf.first_stored_at <= c.belief_folded_at)) \
+                            AS predates_inputs \
                    FROM claims c \
                   WHERE c.id = $1 \
                     AND (c.belief IS NOT NULL OR c.plausibility IS NOT NULL \
                          OR c.pignistic_prob IS NOT NULL) \
-                    AND (NOT c.is_current OR (SELECT {is_compound})) \
                     /* {{VISIBILITY:c}} */",
                 // Named in code, as in `claim_has_fold_cache`, so the
                 // role-blind belief-read lint sees the role dispatch.
                 is_compound = IS_COMPOUND_DEFINER_CALL,
+                cached = cached_combination_predicate("mf."),
+                template = ingest_template_predicate("mf.", "f."),
             ),
-            2,
+            3,
         );
-        let mut q = sqlx::query_as(&sql).bind(claim_id);
+        let mut q = sqlx::query_as(&sql).bind(claim_id).bind(hidden);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

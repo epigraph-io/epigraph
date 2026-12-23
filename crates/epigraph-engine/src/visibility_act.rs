@@ -118,27 +118,26 @@
 //!
 //! # What is not refolded here (residuals)
 //!
-//! * A claim with no cache-owner frame is left as `recompute_claim_cached_belief`
-//!   leaves it, unchanged, unless it is a non-procedural compound, or a
-//!   retired claim (a duplicate that was a compound keeps its cache). Such a
-//!   cache (`update_with_evidence` writes a compound's as a fold of the
-//!   compound's own BBAs) is kept only when it is the fold of the inputs the
-//!   new audience may read; any other is vacated to the explicit vacuous
-//!   value, and `truth_value` follows it to 0.5 (backlogs 0d9dfd24, 34ce3bac,
-//!   `edge_factor::recompute_widened_claim_cached_belief`). It is not refolded:
-//!   a compound's belief is a query over its leaves. A current template-only
-//!   claim has no combine input, so its cache is no fold of one.
+//! * A cache the act cannot refold (a claim with no cache-owner frame, or one
+//!   whose owner frame holds nothing the new audience may read) is judged
+//!   (`edge_factor::recompute_widened_claim_cached_belief`). It is kept when it
+//!   is the fold of the inputs the new audience may read, when it comes from an
+//!   ingest template, and when it records no frame and predates every hidden
+//!   input of a current non-compound (ruling R-80). Any other is vacated to
+//!   the explicit vacuous value, and `truth_value` follows it to 0.5 (backlogs
+//!   0d9dfd24, 34ce3bac). It is not refolded: a compound's belief is a query
+//!   over its leaves.
 //! * A claim whose owner frame has only inadmissible rows while ANOTHER frame
 //!   still has an admissible one is vacated, not refolded from that other
 //!   frame: the act keeps the recorded owner
 //!   (`MassFunctionRepository::cache_owner_frame_keeping_recorded`). The
 //!   claim's next ordinary recompute hands the cache to that other frame
 //!   (the admissible-first owner rule, backlog 8d720490 (1)).
-//! * `claims.truth_value` follows the refold only where the cache was
-//!   written. A claim the refold leaves unchanged (the first item) keeps its
+//! * `claims.truth_value` follows the cache where the act wrote it, or found it
+//!   to be the fold of what the new audience may read. A claim whose cache is
+//!   kept for another reason (the first item), or that has none, keeps its
 //!   `truth_value`: a value no fold of a combine input wrote (authored, or a
-//!   template-only claim's), or a compound copy whose cache is the fold of
-//!   what the new audience may read. A
+//!   template-only claim's). A
 //!   value some other writer put there without writing the cache (a
 //!   propagation, `batch_update_truth_values`, which folds neighbours'
 //!   influence in whatever the cache holds) is not told apart and is kept. A
@@ -482,7 +481,7 @@ async fn refold_moved(
         .into());
     }
     for claim_id in moved {
-        let written =
+        let admissible =
             edge_factor::recompute_widened_claim_cached_belief(&mut *conn, viewer, claim_id)
                 .await
                 .map_err(refold_error)?;
@@ -495,8 +494,8 @@ async fn refold_moved(
         tracing::debug!(%claim_id, ?track, "{act}: Beta track rebuilt");
         // `truth_value` may be a copy of the cache as folded for the OLD
         // audience (see the module doc, "truth_value"): replace it with the
-        // refolded value, which is admissible by construction.
-        if written {
+        // cached value, which is a fold of what the new audience may read.
+        if admissible {
             ClaimRepository::mirror_refolded_cache_into_truth_conn(&mut *conn, viewer, claim_id)
                 .await?;
         }

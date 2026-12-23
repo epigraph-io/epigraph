@@ -1433,30 +1433,37 @@ async fn publicize_keeps_a_compounds_cache_folded_before_its_hidden_input_was_st
     );
 }
 
-/// A private compound's cache folded a private source that is since retired:
-/// its BBA is gone and the compound's cache was kept. Published, the compound
-/// serves full ignorance, whether or not a row it must not show is still there.
-#[sqlx::test(migrations = "../../migrations")]
-async fn publicize_vacates_a_compounds_cache_that_folded_a_since_retired_source(pool: PgPool) {
-    let s = app_role(&pool).await;
-    let t = team(&pool, "team").await;
-    let (eve, _) = fixture::seed_human_operator(&pool, "cmp-gone-admin").await;
-    let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-gone-stranger").await;
-    add_member(&pool, t, eve, "admin").await;
-    let c = write(&pool, &s, eve, "a compound with a source", "team", Some(t)).await;
-    let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
-    decompose(&pool, c, part).await;
-    let own = write(&pool, &s, eve, "a source of its own", "team", Some(t)).await;
-    wire_refutation(&pool, own, eve, c).await;
-    support_through_mcp(&pool, &s, eve, c).await;
-    let folded = cache(&pool, c).await;
+/// `agent` is served full ignorance and a `truth_value` of 0.5.
+async fn assert_vacated_for(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid) {
+    let served = served_cache(pool, s, agent, claim).await;
+    assert!(vacuous(&served), "a stranger is served {served:?}");
+    let (truth_served, _) = served_truth(pool, s, agent, claim).await;
+    assert!((truth_served - 0.5).abs() < 1e-12, "read {truth_served}");
+}
+
+/// A team compound whose cache folded a team source that was then retired: the
+/// source's BBA is gone and the cascade kept the cache. The app role, the
+/// team's admin, a stranger, and the compound.
+async fn compound_outliving_its_source(pool: &PgPool) -> (AppRole, Uuid, Uuid, Uuid) {
+    let s = app_role(pool).await;
+    let t = team(pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(pool, "cmp-gone-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(pool, "cmp-gone-stranger").await;
+    add_member(pool, t, eve, "admin").await;
+    let c = write(pool, &s, eve, "a compound with a source", "team", Some(t)).await;
+    let part = write(pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(pool, c, part).await;
+    let own = write(pool, &s, eve, "a source of its own", "team", Some(t)).await;
+    wire_refutation(pool, own, eve, c).await;
+    support_through_mcp(pool, &s, eve, c).await;
+    let folded = cache(pool, c).await;
 
     sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
         .bind(own)
-        .execute(&pool)
+        .execute(pool)
         .await
         .expect("retire the source");
-    let (_scoped, bypass) = fixture::bypass(&pool).await;
+    let (_scoped, bypass) = fixture::bypass(pool).await;
     let report = epigraph_engine::retraction_cascade::cascade_after_retraction(
         &mut pool.acquire().await.expect("acquire"),
         &bypass,
@@ -1467,14 +1474,104 @@ async fn publicize_vacates_a_compounds_cache_that_folded_a_since_retired_source(
         report.invalidated_bbas == 1 && report.unchanged == vec![c],
         "PREMISE: the source's BBA is gone and the compound's cache is kept: {report:?}"
     );
-    assert_eq!(cache(&pool, c).await, folded, "PREMISE");
+    assert_eq!(cache(pool, c).await, folded, "PREMISE");
+
+    (s, eve, carol, c)
+}
+
+/// A private compound's cache folded a private source that is since retired:
+/// its BBA is gone and the compound's cache was kept. Published, the compound
+/// serves full ignorance, whether or not a row it must not show is still there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_compounds_cache_that_folded_a_since_retired_source(pool: PgPool) {
+    let (s, eve, carol, c) = compound_outliving_its_source(&pool).await;
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_vacated_for(&pool, &s, carol, c).await;
+}
+
+/// The same once the claim is no compound any more and holds no BBA.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_former_compounds_kept_cache(pool: PgPool) {
+    publicize_a_former_compound(&pool, false, false).await;
+}
+
+/// The same with one BBA on the owner frame, stored after the cache was
+/// written, that does not go public with the claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_former_compounds_cache_older_than_its_only_input(pool: PgPool) {
+    publicize_a_former_compound(&pool, true, false).await;
+}
+
+/// The same again for a claim that was then retired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_vacates_a_retired_claims_cache_older_than_its_only_input(pool: PgPool) {
+    publicize_a_former_compound(&pool, true, true).await;
+}
+
+/// [`compound_outliving_its_source`], its parts and its BBAs then gone; with a
+/// late input the public may not read, retired, or neither. Published, it
+/// serves full ignorance.
+async fn publicize_a_former_compound(pool: &PgPool, late_input: bool, retired: bool) {
+    let (binary, _) = frames(pool).await;
+    let (s, eve, carol, c) = compound_outliving_its_source(pool).await;
+    let kept = cache(pool, c).await;
+    for sql in [
+        "UPDATE edges SET valid_to = now() WHERE source_id = $1 \
+            AND relationship = 'decomposes_to'",
+        "DELETE FROM mass_functions WHERE claim_id = $1",
+    ] {
+        sqlx::query(sql).bind(c).execute(pool).await.expect(sql);
+    }
+    if late_input {
+        let late = fixture::seed_evidence(pool, c, "reference").await;
+        pin(pool, late, eve).await;
+        bba_on(pool, c, binary, eve, late, 0.9).await;
+    }
+    if retired {
+        sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+            .bind(c)
+            .execute(pool)
+            .await
+            .expect("retire the claim");
+    }
+    assert_eq!(cache(pool, c).await, kept, "PREMISE: still kept");
+
+    publicize(pool, &s, eve, &[c]).await.expect("publicized");
+
+    assert_vacated_for(pool, &s, carol, c).await;
+}
+
+/// A compound whose cache is the fold of what goes public with it keeps the
+/// cache, and `truth_value` follows it, whatever another writer had left there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_brings_truth_value_into_line_with_a_kept_cache(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "cmp-line-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "cmp-line-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(&pool, &s, eve, "a compound in the open", "team", Some(t)).await;
+    let part = write(&pool, &s, eve, "one part of it", "team", Some(t)).await;
+    decompose(&pool, c, part).await;
+    support_through_mcp(&pool, &s, eve, c).await;
+    let folded = cache(&pool, c).await;
+    sqlx::query("UPDATE claims SET truth_value = 0.11 WHERE id = $1")
+        .bind(c)
+        .execute(&pool)
+        .await
+        .expect("a value that is not the cache's");
 
     publicize(&pool, &s, eve, &[c]).await.expect("publicized");
 
     let served = served_cache(&pool, &s, carol, c).await;
-    assert!(vacuous(&served), "a stranger is served {served:?}");
-    let (truth_served, _) = served_truth(&pool, &s, carol, c).await;
-    assert!((truth_served - 0.5).abs() < 1e-12, "read {truth_served}");
+    assert!(same(&served, &folded), "kept {folded:?}; read {served:?}");
+    let (truth_served, betp) = served_truth(&pool, &s, carol, c).await;
+    assert!(
+        betp.is_some_and(|p| (p - truth_served).abs() < 1e-12),
+        "truth_value {truth_served} against the cache's {betp:?}"
+    );
 }
 
 /// The same for a compound that was marked a duplicate: retired, no longer a
