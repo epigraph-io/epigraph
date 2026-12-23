@@ -2546,6 +2546,62 @@ async fn a_restrict_and_its_reversal_work_on_a_database_without_457(pool: PgPool
     restrict_and_reverse_returns_the_patches(&pool).await;
 }
 
+/// A maintenance login that may not read the recorded pairs fails loudly; it
+/// must not take the database for one without migration 457, where a payload
+/// row left behind is always excused. Calibrated: with the migration's own
+/// grant the same login passes the check.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_login_that_cannot_read_the_written_pairs_is_an_error(pool: PgPool) {
+    use epigraph_cli::operator::tables::RunsFollow;
+    use sqlx::Connection;
+    let fx = seed(&pool).await;
+    let create = provenance_row(&pool, "claim", fx.a).await;
+    patch_row(&pool, create, "claim", fx.a).await;
+
+    let role = format!("restrict_maint_{}", Uuid::new_v4().simple());
+    exec(
+        &pool,
+        &format!(
+            "CREATE ROLE {role} LOGIN PASSWORD 'probe-only' NOSUPERUSER \
+             IN ROLE epigraph_maintenance"
+        ),
+    )
+    .await;
+    let url = fixture::database_url_for(&pool).await;
+    let (scheme, rest) = url.split_once("://").expect("scheme");
+    let (_, host) = rest.split_once('@').expect("credentials");
+    let mut conn = sqlx::PgConnection::connect(&format!("{scheme}://{role}:probe-only@{host}"))
+        .await
+        .expect("connect as the maintenance login");
+
+    let runs = RunsFollow::before(&mut conn, &[fx.a])
+        .await
+        .expect("snapshot")
+        .expect("the claim has provenance rows");
+    let violations = runs
+        .expect_into(&mut conn, &mut BTreeMap::new())
+        .await
+        .expect("457 grants the maintenance role SELECT");
+    assert!(violations.is_empty(), "nothing moved: {violations:?}");
+
+    exec(
+        &pool,
+        "REVOKE ALL ON public.provenance_log_written_tenancy FROM epigraph_maintenance",
+    )
+    .await;
+    let err = runs
+        .expect_into(&mut conn, &mut BTreeMap::new())
+        .await
+        .expect_err("a login without SELECT must not pass for a database without 457");
+    let said = format!("{err:#}");
+    assert!(
+        said.contains("permission denied for table provenance_log_written_tenancy"),
+        "{said}"
+    );
+    conn.close().await.expect("close");
+    exec(&pool, &format!("DROP ROLE {role}")).await;
+}
+
 /// The follow check, not only the trigger: with the return taken out of the
 /// trigger's reach (its recorded pair is hidden from the follow function by a
 /// body without that arm), a reversal that leaves a returning row behind is

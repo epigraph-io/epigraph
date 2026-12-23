@@ -996,11 +996,23 @@ const PROVENANCE_WRITTEN_SQL: &str = "\
 
 /// The written pairs of `ids`; empty on a database without migration 457, where
 /// every row follows its record and none is read as kept because of it.
+///
+/// `to_regclass`, not `information_schema`, which hides a table from a login
+/// without privileges on it: such a login must fail here, not pass for a
+/// database without 457.
+///
+/// # Errors
+/// The table exists and this login may not read it, or a query fails.
 async fn written_pairs(
     conn: &mut PgConnection,
     ids: &[Uuid],
 ) -> anyhow::Result<BTreeMap<Uuid, ProvenancePair>> {
-    if !has_column(conn, "provenance_log_written_tenancy", "provenance_id").await? {
+    let present: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.provenance_log_written_tenancy') IS NOT NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !present {
         return Ok(BTreeMap::new());
     }
     let rows: Vec<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as(PROVENANCE_WRITTEN_SQL)
