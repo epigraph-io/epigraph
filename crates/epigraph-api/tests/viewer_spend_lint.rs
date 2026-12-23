@@ -1202,6 +1202,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "Connection::begin",
             "PrivatizationRepository::create_previewed_plan",
             "PrivatizationRepository::plan_conflicts_conn",
+            "PrivatizationRepository::public_items_of_other_groups_conn",
             "PrivatizationRepository::select",
             "authors_losing_own_claims",
             "boundary_edge_counts",

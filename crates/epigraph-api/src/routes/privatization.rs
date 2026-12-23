@@ -294,6 +294,9 @@ pub struct PlanPreview {
     /// The items another group privately owns, as far as the ACTOR can read
     /// them; up to 100. The rest are in `counts`.
     pub conflicts: Vec<ConflictItem>,
+    /// The PUBLIC items another group owns; up to 100, the total is in
+    /// `counts`. An apply moves them whatever `on_conflict` says.
+    pub public_owned_by_other_groups: Vec<ConflictItem>,
     /// Operator-facing warnings.
     pub warnings: Vec<String>,
     /// `item_count > 1000 OR authors_losing_count > 0`.
@@ -424,12 +427,15 @@ pub struct PreviewCounts {
     /// How many of those the actor cannot read. **A COUNT**: neither their ids
     /// nor their owners are in the response.
     pub conflicts_not_visible_to_actor: i64,
+    /// How many items are public and owned by a group other than the target.
+    /// They are not in `conflicts`.
+    pub public_owned_by_other_groups: usize,
     /// `depth -> count`.
     pub by_depth: std::collections::BTreeMap<i32, i64>,
 }
 
 /// One entry of `conflicts`, in the preview and in the refusal an apply gives
-/// for it (FINAL-PLAN §6.5.2). Present ONLY because the actor can read the
+/// for it (FINAL-PLAN §6.5.2), or of `public_owned_by_other_groups`. Present ONLY because the actor can read the
 /// claim.
 #[derive(Serialize, Debug)]
 pub struct ConflictItem {
@@ -908,6 +914,10 @@ const CONFLICT_SAMPLE: i64 = 100;
 /// `ConflictItem::resolution_required`.
 const CONFLICT_RESOLUTION: &str = "on_conflict=abort|skip|reassign";
 
+/// `ConflictItem::resolution_required` of a public item another group owns.
+const PUBLIC_ELSEWHERE_RESOLUTION: &str =
+    "none: an apply moves it. Preview again without it to leave it with its group";
+
 /// How many boundary edge ids the preview's `boundary_edges.sample` carries.
 #[cfg(feature = "db")]
 const BOUNDARY_SAMPLE: i64 = 25;
@@ -1188,6 +1198,12 @@ pub async fn create_plan(
             .into_iter()
             .map(|c| c.claim_id)
             .collect();
+    let public_elsewhere = PrivatizationRepository::public_items_of_other_groups_conn(
+        &mut tx,
+        plan_id,
+        body.target_group_id,
+    )
+    .await?;
     let surveyed = if on_conflict == "skip" {
         selection.without(&conflicts)
     } else {
@@ -1230,7 +1246,14 @@ pub async fn create_plan(
         .await
         .map_err(selection_error)?;
     let (conflict_items, conflicts_not_visible) =
-        render_conflicts(&mut read, &viewer, &conflicts).await?;
+        render_conflicts(&mut read, &viewer, &conflicts, CONFLICT_RESOLUTION).await?;
+    let (public_elsewhere_items, _) = render_conflicts(
+        &mut read,
+        &viewer,
+        &public_elsewhere,
+        PUBLIC_ELSEWHERE_RESOLUTION,
+    )
+    .await?;
     let boundary_sample = surveyed
         .render_boundary_edges(&mut read, &viewer, BOUNDARY_SAMPLE)
         .await
@@ -1267,6 +1290,13 @@ pub async fn create_plan(
             }
         ));
     }
+    if !public_elsewhere.is_empty() {
+        warnings.push(format!(
+            "{} selected items are public and owned by another group; an apply makes them private \
+             to the target group whatever on_conflict says",
+            public_elsewhere.len()
+        ));
+    }
     if authors_losing > 0 {
         warnings.push(format!(
             "{authors_losing} authors would lose read access to their own claims"
@@ -1291,6 +1321,7 @@ pub async fn create_plan(
             not_visible_to_actor: not_visible,
             conflicts: conflicts.len(),
             conflicts_not_visible_to_actor: conflicts_not_visible,
+            public_owned_by_other_groups: public_elsewhere.len(),
             by_depth: selection.by_depth(),
         },
         sample: sample
@@ -1309,6 +1340,7 @@ pub async fn create_plan(
             sample: boundary_sample,
         },
         conflicts: conflict_items,
+        public_owned_by_other_groups: public_elsewhere_items,
         warnings,
         requires_second_approver: selection.item_count() > SECOND_APPROVER_ITEM_THRESHOLD
             || authors_losing > 0,
@@ -3326,12 +3358,14 @@ fn refuse_stale_digest(
     Ok(())
 }
 
-/// The conflicts the actor can read, and how many it cannot.
+/// The conflicts (or other named items) the actor can read, and how many it
+/// cannot.
 #[cfg(feature = "db")]
 async fn render_conflicts(
     read: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     conflicts: &[Uuid],
+    resolution_required: &'static str,
 ) -> Result<(Vec<ConflictItem>, i64), ApiError> {
     use epigraph_db::repos::privatization::PrivatizationRepository;
 
@@ -3350,7 +3384,7 @@ async fn render_conflicts(
             current_owner_group_id: c.current_owner_group_id,
             current_owner_display_name: c.current_owner_display_name,
             current_visibility: c.current_visibility,
-            resolution_required: CONFLICT_RESOLUTION,
+            resolution_required,
         })
         .collect();
     let total = i64::try_from(conflicts.len()).unwrap_or(i64::MAX);
@@ -3392,7 +3426,8 @@ async fn refuse_unresolved_conflicts(
     };
     let ids: Vec<Uuid> = conflicts.iter().map(|c| c.claim_id).collect();
     let mut read = state.read_as(viewer).await.map_err(scoped_read_error)?;
-    let (items, not_visible) = render_conflicts(&mut read, viewer, &ids).await?;
+    let (items, not_visible) =
+        render_conflicts(&mut read, viewer, &ids, CONFLICT_RESOLUTION).await?;
     read.commit().await.map_err(scoped_read_error)?;
 
     let message = match status {

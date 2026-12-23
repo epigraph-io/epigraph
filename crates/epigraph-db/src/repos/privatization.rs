@@ -792,6 +792,13 @@ const ROW_AS_PREVIEWED: &str =
 /// §6.5.2). A public row is not one, whoever owns it: every reader has it.
 const ROW_IS_PRIVATE: &str = "(c.visibility <> 'public')";
 
+/// SQL: is claim `c` public, and owned by a group that is neither the target
+/// (`$2`) nor one of the two that stand for nobody (the world's nil id and the
+/// legacy seed group)? Not a conflict ([`ROW_IS_PRIVATE`]), so an apply moves
+/// it under every `on_conflict`; the preview names it.
+const ROW_PUBLIC_ELSEWHERE: &str = "(c.visibility = 'public' AND c.owner_group_id NOT IN (
+    $2, '00000000-0000-0000-0000-000000000000', '00000000-0000-0000-0000-00000000dead'))";
+
 /// A `workflows` row an apply batch moved into the target group with its
 /// plan, and the tenancy it had before
 /// ([`PrivatizationRepository::restrict_plan_workflows_conn`]). The pre-image
@@ -3291,6 +3298,35 @@ impl PrivatizationRepository {
                JOIN public.claims c ON c.id = i.entity_id
               WHERE i.plan_id = $1 AND i.kind = 'claim' AND i.state = 'pending'
                 AND {ROW_IS_PRIVATE} AND NOT {ROW_IN_TARGET} AND {ROW_AS_PREVIEWED}
+              ORDER BY i.entity_id"
+        ))
+        .bind(plan_id)
+        .bind(target_group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// The plan's pending items whose claim is public and belongs to another
+    /// group: rows an apply takes out of public reading AND out of that group's
+    /// hands, without its say.
+    ///
+    /// For the preview only. They are not conflicts and block nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn public_items_of_other_groups_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+        target_group_id: Uuid,
+    ) -> Result<Vec<Uuid>, DbError> {
+        sqlx::query_scalar::<_, Uuid>(&format!(
+            "SELECT i.entity_id
+               FROM public.privatization_plan_items i
+               JOIN public.claims c ON c.id = i.entity_id
+              WHERE i.plan_id = $1 AND i.kind = 'claim' AND i.state = 'pending'
+                AND {ROW_PUBLIC_ELSEWHERE}
               ORDER BY i.entity_id"
         ))
         .bind(plan_id)

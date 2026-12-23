@@ -2634,6 +2634,10 @@ captured pre-image is the state a revert restores. The rest stay as they are:
     `item.reassign` audit row and a security event.
 
   The job judges the same condition again before its first batch.
+- **Public, and owned by another group.** Not a conflict: every `on_conflict`
+  moves these rows, and the group that owned them no longer does. The preview
+  counts and lists them under `public_owned_by_other_groups`, apart from
+  `conflicts`, and warns when there are any.
 
 **The agent who dispatched the run must keep the authority it was dispatched
 with.** Before its first batch and again before each later one, an apply and a

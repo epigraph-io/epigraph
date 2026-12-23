@@ -433,3 +433,67 @@ async fn a_reassign_stops_moving_when_the_role_in_the_owning_group_ends(pool: Pg
     owners.sort_by_key(|o| *o == other);
     assert_eq!(owners, [world.target_group, other]);
 }
+
+/// A public claim another group owns is not a conflict, and the preview says it
+/// is there: counted and named in its own list, with a warning. It blocks
+/// nothing, so an `abort` plan still moves it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_preview_names_the_public_claims_of_other_groups(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let other = other_group(&pool, &world, "cf-public", None).await;
+    let theirs = viewer_fixture::seed_public_claim(&pool, world.actor, "theirs, public").await;
+    let ours = viewer_fixture::seed_public_claim(&pool, world.actor, "ours, public").await;
+    let nobodys = viewer_fixture::seed_public_claim(&pool, world.actor, "the world's").await;
+    for (claim, owner) in [
+        (theirs, other),
+        (ours, world.target_group),
+        (nobodys, Uuid::nil()),
+    ] {
+        sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+            .bind(claim)
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .expect("set the owner");
+    }
+
+    let plan = preview(&pool, &state, &world, vec![theirs, ours, nobodys], None).await;
+    assert_eq!(plan.counts.conflicts, 0);
+    assert_eq!(plan.counts.public_owned_by_other_groups, 1);
+    let named: Vec<(Uuid, Uuid, &str)> = plan
+        .public_owned_by_other_groups
+        .iter()
+        .map(|i| {
+            (
+                i.id,
+                i.current_owner_group_id,
+                i.current_visibility.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(named, [(theirs, other, "public")]);
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.starts_with("1 selected items are public and owned by another group")),
+        "{:?}",
+        plan.warnings
+    );
+
+    let dispatched = apply(&pool, &state, &world, &plan)
+        .await
+        .expect("not a conflict");
+    fx::run_apply(
+        &scoped,
+        &fx::apply_job(plan.plan_id, world.actor, &dispatched.correlation_id),
+        50,
+    )
+    .await
+    .expect("apply");
+    assert_eq!(
+        fx::tenancy(&pool, theirs).await,
+        ("group".to_string(), world.target_group)
+    );
+}

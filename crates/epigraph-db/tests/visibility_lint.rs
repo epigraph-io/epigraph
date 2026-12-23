@@ -1694,6 +1694,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "public_items_of_other_groups_conn",
+        "READ of `privatization_plan_items` joined to `claims`: the plan's PUBLIC items another \
+         group owns, for the preview. Same connection as `plan_conflicts_conn`, in the plan's own \
+         transaction, and it returns public rows only. The response names them through \
+         `visible_conflicts`, under the actor's `Viewer`.",
+    ),
+    (
+        "privatization.rs",
         "conflicts_not_administered_conn",
         "READ of the group roster through `is_live_group_admin_conn`, and the same argument: it \
          asks about the DISPATCHER on the maintenance connection. Returns a subset of its input.",
