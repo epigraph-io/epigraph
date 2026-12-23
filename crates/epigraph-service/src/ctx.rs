@@ -835,8 +835,10 @@ pub async fn author_write_authority<'p>(
 /// # Errors
 /// * `ServiceError::Internal` if this process was not built from a
 ///   [`epigraph_db::ScopedPool`].
-/// * `ServiceError::Internal` if the author's viewer cannot be resolved, if
-///   that viewer has no writable group, or if `BEGIN` / the GUC stamp fails.
+/// * `ServiceError::NoWriteAuthority` if the author's viewer has no writable
+///   group.
+/// * `ServiceError::Internal` if the author's viewer cannot be resolved, or if
+///   `BEGIN` / the GUC stamp fails.
 pub async fn begin_author_stamped_tx<'p, H: ServiceHost + Sync + ?Sized>(
     host: &'p H,
     author: crate::write_identity::WriteIdentity,
