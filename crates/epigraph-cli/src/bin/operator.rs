@@ -43,7 +43,7 @@
 //!   (a conversion is reversed by `unmark_duplicate`),
 //!   `reconcile-hash-agent-duplicates`;
 //! * report-only screens: `hallucination-screen orphans|snowballs`;
-//! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
+//! * declared agent scopes: `agent-scopes list|grant|revoke|handover|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
 //! migration 107 left out of scope (`link-retired`, `reown-claims` and
@@ -262,6 +262,8 @@
 //!         [--role-attachment <uuid>] [--apply --manifest-out ags-1.jsonl]
 //!     epigraph-operator agent-scopes revoke --scope <uuid> [--scope <uuid> ...] --reason TEXT \
 //!         [--apply --manifest-out ags-2.jsonl]
+//!     epigraph-operator agent-scopes handover --from-attachment <uuid> --to-attachment <uuid> \
+//!         --reason TEXT [--apply --manifest-out ags-3.jsonl]
 //!     epigraph-operator agent-scopes seed --from-memberships --reason TEXT \
 //!         [--apply --confirm-count N --manifest-out ags-seed-1.jsonl]
 //!     epigraph-operator agent-scopes reverse --manifest ags-1.jsonl --reason TEXT \
@@ -2754,6 +2756,27 @@ enum AgentScopesAct {
         #[arg(long)]
         manifest_out: Option<PathBuf>,
     },
+    /// Move the scopes riding one role attachment to a live attachment, of the
+    /// same role, of the identity taking the role (same group, class and
+    /// window end). Writes nothing when the new identity already holds one of
+    /// the keys other than live on that attachment. Dry run rolls back.
+    Handover {
+        /// The attachment giving the scopes up (`role_agents.id`).
+        #[arg(long)]
+        from_attachment: Uuid,
+        /// The attachment taking them.
+        #[arg(long)]
+        to_attachment: Uuid,
+        /// Recorded on each row; both agents can read it.
+        #[arg(long)]
+        reason: String,
+        /// Commit; needs `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the reversal manifest (must not exist).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+    },
     /// Declare today's effective grants: for every agent with an active
     /// OAuth client or a live operator link (registered human operators
     /// skipped; an agent the live scope guard refuses as a human or role node
@@ -2801,6 +2824,7 @@ impl AgentScopesAct {
             Self::List { .. } => Ok(()),
             Self::Grant { .. } => agent_scopes::validate_grant(&self.grant_options()),
             Self::Revoke { .. } => agent_scopes::validate_revoke(&self.revoke_options()),
+            Self::Handover { .. } => agent_scopes::validate_handover(&self.handover_options()),
             Self::Seed { .. } => agent_scopes::validate_seed(&self.seed_options()),
             Self::Reverse {
                 reason,
@@ -2860,6 +2884,26 @@ impl AgentScopesAct {
         }
     }
 
+    fn handover_options(&self) -> agent_scopes::HandoverOptions {
+        let Self::Handover {
+            from_attachment,
+            to_attachment,
+            reason,
+            apply,
+            manifest_out,
+        } = self
+        else {
+            unreachable!("handover_options of a handover")
+        };
+        agent_scopes::HandoverOptions {
+            from_attachment: *from_attachment,
+            to_attachment: *to_attachment,
+            reason: reason.clone(),
+            apply: *apply,
+            manifest_out: manifest_out.clone(),
+        }
+    }
+
     fn seed_options(&self) -> agent_scopes::SeedOptions {
         let Self::Seed {
             reason,
@@ -2900,6 +2944,10 @@ impl AgentScopesAct {
             Self::Revoke { .. } => {
                 let o = agent_scopes::revoke(conn, &self.revoke_options(), who).await?;
                 (agent_scopes::describe("revoke", &o), 0)
+            }
+            Self::Handover { .. } => {
+                let o = agent_scopes::handover(conn, &self.handover_options(), who).await?;
+                (agent_scopes::describe_handover(&o), 0)
             }
             Self::Seed { .. } => {
                 let o = agent_scopes::seed(conn, &self.seed_options(), who).await?;
