@@ -1727,6 +1727,37 @@ async fn a_signer_is_proven_only_by_a_key_of_its_own(pool: PgPool) {
     }
 }
 
+/// A placeholder DOI is settled only by a RECORDED licence of the work asserting
+/// the claim. A word for "nobody recorded one" on that work is not one, so its
+/// rows keep their passages; with a licence known to refuse they are stripped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_placeholder_licence_settles_no_placeholder_doi(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 96).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-unsettled").await;
+    let words = ["unknown", "n/a", "TBD", "none", "not recorded"];
+    guard(&pool, "DISABLE").await;
+    for (n, word) in words.iter().enumerate() {
+        let claim = fixture::seed_public_claim(&pool, agent, &format!("strip: word {n}")).await;
+        let work = format!("10.5555/work.{n}");
+        paper(&pool, &work, "Work", Some(word), None).await;
+        asserts(&pool, claim, &work).await;
+        let body = marker("W", "unknown");
+        old_row(&pool, claim, (cli, &cli_key), "unknown", "level_3", &body).await;
+    }
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    for line in [
+        "to_strip: 0\n",
+        "the papers asserting its claim do not settle its licence: 5 (e.g. ",
+    ] {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+    }
+    licence(&pool, "10.5555/work.0", "CC-BY-NC-4.0").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+}
+
 /// The confirmation is of the rows the dry run showed, not of how many: one
 /// licensed and another no longer licensed since leaves the count as it was.
 #[sqlx::test(migrations = "../../migrations")]
