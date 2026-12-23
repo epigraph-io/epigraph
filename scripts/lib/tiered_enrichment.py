@@ -20,7 +20,7 @@ from dataclasses import dataclass, asdict
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from lib.claude_cli import claude_cli_call
+from lib.claude_cli import NO_TOOLS_ARGS, claude_cli_call
 from lib.scifact_conformal import conformal_prediction_set, load_conformal_quantiles
 
 log = logging.getLogger(__name__)
@@ -205,7 +205,7 @@ def _parse_enrichment(raw_json: str, tier: int) -> EnrichmentResult:
 async def enrich_tier1(claim_text: str, evidence_text: str) -> EnrichmentResult:
     """Tier 1: claim + evidence text only. Cost: ~$0.001/claim."""
     prompt = TIER1_PROMPT.format(claim_text=claim_text, evidence_text=evidence_text)
-    raw = await claude_cli_call(prompt, timeout_secs=60)
+    raw = await claude_cli_call(prompt, timeout_secs=60, extra_args=NO_TOOLS_ARGS)
     return _parse_enrichment(raw, tier=1)
 
 
@@ -222,7 +222,7 @@ async def enrich_tier2(
         abstract=abstract,
         surrounding_sentences="\n".join(surrounding_sentences),
     )
-    raw = await claude_cli_call(prompt, timeout_secs=90)
+    raw = await claude_cli_call(prompt, timeout_secs=90, extra_args=NO_TOOLS_ARGS)
     return _parse_enrichment(raw, tier=2)
 
 
@@ -241,7 +241,7 @@ async def enrich_tier3(
         cross_source_history=json.dumps(cross_source_history, indent=2),
         ds_belief_state=json.dumps(ds_belief_state, indent=2),
     )
-    raw = await claude_cli_call(prompt, timeout_secs=120)
+    raw = await claude_cli_call(prompt, timeout_secs=120, extra_args=NO_TOOLS_ARGS)
     return _parse_enrichment(raw, tier=3)
 
 

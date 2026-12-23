@@ -928,24 +928,30 @@ pub struct QueryPaperParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueryClaimsByEvidenceParams {
     #[schemars(
-        description = "Evidence type: observation, computation, reference, testimony, document"
+        description = "Evidence type: observation, computation, reference, testimony, document, \
+                       figure, conversational, dataset. Another value is refused."
     )]
     pub evidence_type: String,
 
-    #[schemars(description = "Minimum evidence strength (0.0-1.0, default 0.0)")]
+    #[schemars(
+        description = "Minimum evidence strength (0.0-1.0, default 0.0). Above 0.0, only \
+                       evidence of the type with a strength recorded on its link to the claim \
+                       counts."
+    )]
     pub min_strength: Option<f64>,
 
     #[schemars(description = "Minimum truth value (0.0-1.0, default 0.0)")]
     pub min_truth: Option<f64>,
 
-    #[schemars(description = "Maximum results (default 20)")]
+    #[schemars(description = "Maximum results (default 20, at most 100), newest first")]
     pub limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueryClaimsByMethodologyParams {
     #[schemars(
-        description = "Methodology: statistical, deductive, inductive, abductive, analogical"
+        description = "Methodology: statistical, deductive, inductive, abductive, analogical, \
+                       observational. Another value is refused."
     )]
     pub methodology: String,
 

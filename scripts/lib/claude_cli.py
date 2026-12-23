@@ -3,8 +3,12 @@
 Uses the claude CLI with OAuth (Max subscription). Never use the Anthropic SDK
 directly -- OAuth was painful to set up and is prepaid.
 
-Pattern: remove CLAUDECODE + ANTHROPIC_API_KEY from env, use --output-format json,
-parse the {"type":"result","result":"..."} envelope.
+Pattern: start the CLI with an allow-listed environment (claude_cli_env), use
+--output-format json, parse the {"type":"result","result":"..."} envelope.
+
+A script whose prompt quotes claim, paper or evidence text calls
+claude_cli_text (or claude_cli_call with NO_TOOLS_ARGS): anyone who can publish
+a claim writes part of that prompt, so the model must hold no tool.
 """
 
 import asyncio
@@ -12,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 
 # Flags that leave the CLI no tool and no customisation, for pure text-in,
 # JSON-out calls:
@@ -24,6 +29,87 @@ import shutil
 #   from, and no user hook sees the prompt. Auth works as usual.
 # A CLI too old to know a flag fails the call (it does not silently drop it).
 NO_TOOLS_ARGS = ("--tools", "", "--strict-mcp-config", "--safe-mode")
+
+# The only variables the CLI is started with: what it needs to find its login,
+# its locale, its temporary directory and the network. An allow-list, so a
+# credential under any name (a database URL, PGPASSWORD, a signing key) stays
+# out. ANTHROPIC_API_KEY is left out on purpose (OAuth only, see above).
+CLI_ENV_NAMES = frozenset({
+    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "LANGUAGE",
+    "TMPDIR", "TMP", "TEMP",
+    "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+})
+CLI_ENV_PREFIXES = ("LC_", "XDG_")
+
+
+def claude_cli_env(environ=None) -> dict[str, str]:
+    """The Claude CLI's environment: the allow-listed variables of `environ`
+    (default: this process's), and nothing else. Names match in any case, as
+    proxy variables are often lower-case.
+
+    Not a boundary on its own: a process of the same user can read its
+    parent's environment. NO_TOOLS_ARGS is what leaves the model nothing to
+    read it with.
+    """
+    environ = os.environ if environ is None else environ
+    return {
+        k: v for k, v in environ.items()
+        if k.upper() in CLI_ENV_NAMES or k.upper().startswith(CLI_ENV_PREFIXES)
+    }
+
+
+def _command(model: str | None, extra_args) -> list[str]:
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        raise RuntimeError("claude CLI not found on PATH")
+    cmd = [claude_bin, "-p", "--output-format", "json", "--max-turns", "1"]
+    if model:
+        cmd.extend(["--model", model])
+    cmd.extend(extra_args or ())
+    return cmd
+
+
+def _result_text(stdout: str, stderr: str, returncode: int | None) -> str:
+    """The answer text of the CLI's JSON envelope, without markdown fences."""
+    output = stdout.strip() or stderr.strip()
+    if not output:
+        raise RuntimeError(f"claude CLI produced no output (exit {returncode})")
+
+    envelope = json.loads(output)
+    if envelope.get("is_error"):
+        raise RuntimeError(f"claude CLI error: {envelope.get('result', 'unknown')}")
+
+    result_text = envelope.get("result", "")
+    if result_text.startswith("```"):
+        result_text = re.sub(r"^```(?:json)?\n?", "", result_text)
+        result_text = re.sub(r"\n?```$", "", result_text)
+    return result_text.strip()
+
+
+def claude_cli_text(prompt: str, timeout_secs: int = 120, model: str | None = None) -> str:
+    """Send `prompt` to a Claude CLI that holds no tool; return its answer text.
+
+    The call for prompts that quote text somebody else wrote. It always passes
+    NO_TOOLS_ARGS and claude_cli_env, and no argument relaxes either. The
+    prompt goes on stdin, so it is not in the process list.
+
+    Raises RuntimeError when the CLI is missing, times out, fails or answers
+    nothing, and ValueError when its output is not JSON.
+    """
+    cmd = _command(model, NO_TOOLS_ARGS)
+    try:
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
+                              timeout=timeout_secs, env=claude_cli_env(), check=False)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"claude CLI timed out after {timeout_secs}s") from e
+    text = _result_text(proc.stdout, proc.stderr, proc.returncode)
+    if proc.returncode != 0:
+        raise RuntimeError(f"claude CLI exit {proc.returncode}: {text[:300]}")
+    if not text:
+        raise RuntimeError("claude CLI returned an empty answer")
+    return text
 
 
 async def claude_cli_call(
@@ -39,43 +125,16 @@ async def claude_cli_call(
 
     Raises RuntimeError if claude is not found or the call fails/times out.
     """
-    claude_bin = shutil.which("claude")
-    if not claude_bin:
-        raise RuntimeError("claude CLI not found on PATH")
-
-    cmd = [claude_bin, "-p", "--output-format", "json", "--max-turns", "1"]
-    if model:
-        cmd.extend(["--model", model])
-    if extra_args:
-        cmd.extend(extra_args)
-
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("CLAUDECODE", "ANTHROPIC_API_KEY")}
-
     proc = await asyncio.create_subprocess_exec(
-        *cmd,
+        *_command(model, extra_args),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=env,
+        env=claude_cli_env(),
     )
     stdout, stderr = await asyncio.wait_for(
         proc.communicate(input=prompt.encode()),
         timeout=timeout_secs,
     )
 
-    output = stdout.decode().strip() or stderr.decode().strip()
-    if not output:
-        raise RuntimeError(f"claude CLI produced no output (exit {proc.returncode})")
-
-    envelope = json.loads(output)
-    if envelope.get("is_error"):
-        raise RuntimeError(f"claude CLI error: {envelope.get('result', 'unknown')}")
-
-    result_text = envelope.get("result", "")
-    # Strip markdown fences if present
-    if result_text.startswith("```"):
-        result_text = re.sub(r"^```(?:json)?\n?", "", result_text)
-        result_text = re.sub(r"\n?```$", "", result_text)
-
-    return result_text.strip()
+    return _result_text(stdout.decode(), stderr.decode(), proc.returncode)

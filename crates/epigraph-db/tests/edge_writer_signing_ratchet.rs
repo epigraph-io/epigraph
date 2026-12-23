@@ -455,12 +455,6 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     site(
-        "crates/epigraph-api/src/routes/perspective.rs",
-        "create_perspective",
-        1,
-        Signed,
-    ),
-    site(
         "crates/epigraph-api/src/routes/provenance.rs",
         "set_provenance",
         4,

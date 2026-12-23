@@ -16,7 +16,7 @@ from scripts import anchor_papers_to_themes as A
 # Fails, or answers "no"/"yes", according to the word in the candidate's label.
 STUB = """#!/usr/bin/env python3
 import json, sys
-prompt = sys.argv[sys.argv.index("-p") + 1]
+prompt = sys.stdin.read()
 if "label: OUTAGE" in prompt:
     sys.exit("model not available")
 verdict = "yes" if "label: MATCH" in prompt else "no"

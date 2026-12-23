@@ -43,7 +43,6 @@
 //! | claims.rs | create_claim | claim -> trace HAS_TRACE | no | structural |
 //! | claims.rs | create_claim | claim -> evidence DERIVED_FROM | yes | holds a `Viewer`; a post-commit best-effort statement; conversion deferred (no direct test harness for the signed create path yet) |
 //! | community.rs | add_member | perspective -> community MEMBER_OF | no | structural |
-//! | perspective.rs | create_perspective | perspective -> agent PERSPECTIVE_OF | no |
 //!
 //! `experiment_loop.rs` once had four rows here (its raw `INSERT INTO edges`
 //! statements, moved onto `EdgeRepository::create_signed` under ruling R-50 on
@@ -152,7 +151,6 @@ const UNSTAMPED: &[(&str, usize)] = &[
     // `experiment_loop.rs` (4) left with the D1127c-03 conversion: `create_experiment`,
     // `submit_results` and `analyze_result` write their edges on the caller's
     // viewer-stamped transaction, so the file has no raw-pool edge write to count.
-    ("perspective.rs", 1),
     // `spans.rs` (2) is gone: the span routes were deleted (backlog a9ef44ac).
 ];
 
@@ -184,7 +182,9 @@ const UNSTAMPED: &[(&str, usize)] = &[
 /// the `conventions.rs` row (3) was deleted.
 /// 17 -> 15 (backlog a9ef44ac): the span routes were deleted, and the
 /// `spans.rs` row (2) with them.
-const HIGH_WATER: usize = 15;
+/// 15 -> 14: `create_perspective` writes its `PERSPECTIVE_OF` edge on the
+/// caller's stamped transaction, and the `perspective.rs` row (1) was deleted.
+const HIGH_WATER: usize = 14;
 
 /// Route-layer raw `INSERT INTO edges` statements, per file (see the module
 /// doc's second register). Lower a row when a statement moves to the repo
