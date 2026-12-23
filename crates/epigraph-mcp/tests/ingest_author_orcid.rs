@@ -867,6 +867,87 @@ async fn a_later_orcid_replaces_a_name_only_author_through_the_operator(pool: Pg
     assert_eq!(credit(&pool, by_name, doi).await, (0, 0));
 }
 
+/// The operator replaces a name-only author by the node an ORCID names, and
+/// that node already has an authorship of the paper that no ingest marked. The
+/// ingest's own row beside it carries the author record, so the paper's
+/// spelling is listed and a later run finds the ORCID.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replacement_beside_an_unmarked_row_carries_the_author_record(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-beside").await;
+    let known = json!([{"name": "Ysolde March", "orcid": ORCID_A}]);
+    let by_orcid = node(&ingest(&pool, &server, who, "10.9999/beside-a", known).await[0]);
+    let doi = "10.9999/beside-b";
+    let by_name = node(&ingest(&pool, &server, who, doi, json!([{"name": "Y. March"}])).await[0]);
+    assert_ne!(by_orcid, by_name);
+    let paper: Uuid = sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1")
+        .bind(doi)
+        .fetch_one(&pool)
+        .await
+        .expect("paper");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica role");
+    let unmarked: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties, visibility, owner_group_id) \
+         SELECT $1, 'agent', target_id, 'paper', 'authored', '{}'::jsonb, \
+                visibility, owner_group_id \
+           FROM edges WHERE source_id = $2 AND target_id = $3 AND relationship = 'authored' \
+         RETURNING id",
+    )
+    .bind(by_orcid)
+    .bind(by_name)
+    .bind(paper)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("unmarked row");
+    tx.commit().await.expect("commit");
+
+    let operator = operator_server(&pool);
+    let (_maintenance, bypass) = fixture::bypass(&pool).await;
+    let with_orcid = json!([{"name": "Y. March", "orcid": ORCID_A}]);
+    for run in 0..2 {
+        let out = do_ingest_document(
+            &operator,
+            &bypass,
+            &doc(doi, with_orcid.clone()),
+            None,
+            VisibilityChoice::Public,
+        )
+        .await
+        .expect("the operator ingests");
+        let report = &text(&out)["authors"][0];
+        assert_eq!(node(report), by_orcid, "run {run}: {report}");
+        let own: Vec<Value> = sqlx::query_scalar(
+            "SELECT properties FROM edges \
+              WHERE source_id = $1 AND target_id = $2 AND relationship = 'authored' \
+                AND id <> $3 AND (valid_to IS NULL OR valid_to > now())",
+        )
+        .bind(by_orcid)
+        .bind(paper)
+        .bind(unmarked)
+        .fetch_all(&pool)
+        .await
+        .expect("own rows");
+        assert_eq!(own.len(), 1, "run {run}: {own:?}");
+        assert_eq!(own[0]["replaces_author"], by_name.to_string(), "{own:?}");
+        let marker = &own[0]["ingest_written"];
+        assert_eq!(marker["author_orcid"], ORCID_A, "{own:?}");
+        assert_eq!(marker["author_spelling"], "Y. March", "{own:?}");
+    }
+    let listed = epigraph_db::PaperRepository::list_authors(&pool, &bypass, paper)
+        .await
+        .expect("list_authors");
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|a| (a.agent_id, a.display_name.as_deref()))
+        .collect();
+    assert_eq!(listed, vec![(by_orcid, Some("Y. March"))]);
+}
+
 /// Another ingester's authorship is that ingester's word: a later ORCID adds
 /// its author beside it, says so, and leaves the earlier rows as they were.
 #[sqlx::test(migrations = "../../migrations")]

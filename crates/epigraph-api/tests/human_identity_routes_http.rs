@@ -515,22 +515,23 @@ async fn an_authored_edge_shows_its_author_record_only_to_a_privileged_reader(po
             assert_eq!(body[0]["properties"]["ingest_written"], bare, "{body}");
             assert_eq!(body[0]["properties"]["position"], i, "{body}");
         }
-        let patch = |state: AppState| async move {
+        let patch = |state: AppState, id: Uuid| async move {
             let (st, body) = call(
                 &state,
                 ingester,
                 Method::PATCH,
-                &format!("/api/v1/edges/{}", edge.id),
+                &format!("/api/v1/edges/{id}"),
                 &["edges:write"],
                 Some(serde_json::json!({"properties": {"note": "checked"}})),
             )
             .await;
             assert_eq!(st, StatusCode::OK, "{body}");
             assert_eq!(body["properties"]["note"], "checked", "{body}");
-            body["properties"]["ingest_written"].clone()
+            body["properties"].clone()
         };
         if *private {
-            assert_eq!(patch(state.clone()).await, bare);
+            let shown = patch(state.clone(), edge.id).await;
+            assert_eq!(shown["ingest_written"], bare, "{shown}");
         }
 
         let stored: Value =
@@ -543,7 +544,55 @@ async fn an_authored_edge_shows_its_author_record_only_to_a_privileged_reader(po
         let (st, body) = get(&privileged, ingester, &list).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body[0]["properties"]["ingest_written"], stored, "{body}");
-        assert_eq!(patch(privileged.clone()).await, stored);
+        let shown = patch(privileged.clone(), edge.id).await;
+        assert_eq!(shown["ingest_written"], stored, "{shown}");
+
+        // The record of which author this one replaced names a person too.
+        let replaced = provisioned(&pool, "service", &format!("replaced {i}")).await;
+        let mut conn = pool.acquire().await.expect("conn");
+        let replacement = epigraph_db::record_author_replacement_signed_conn(
+            &mut conn,
+            None,
+            "ingest_document",
+            ingester,
+            *paper,
+            author,
+            replaced,
+            serde_json::json!({"position": i}),
+            Some(record),
+        )
+        .await
+        .expect("replacement record");
+        drop(conn);
+        let list = format!("/api/v1/edges?source_id={author}&relationship=author_replacement");
+        for &who in readers {
+            let (st, body) = get(&state, who, &list).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            assert_eq!(body[0]["id"], replacement.to_string(), "{body}");
+            assert_eq!(body[0]["properties"]["ingest_written"], bare, "{body}");
+            assert!(!body.to_string().contains(&replaced.to_string()), "{body}");
+        }
+        if *private {
+            let shown = patch(state.clone(), replacement).await;
+            assert_eq!(shown["ingest_written"], bare, "{shown}");
+            assert!(
+                !shown.to_string().contains(&replaced.to_string()),
+                "{shown}"
+            );
+        }
+        let shown = patch(privileged.clone(), replacement).await;
+        assert_eq!(
+            shown[epigraph_db::AUTHORED_REPLACES_KEY],
+            replaced.to_string(),
+            "{shown}"
+        );
+        let (st, body) = get(&privileged, ingester, &list).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            body[0]["properties"][epigraph_db::AUTHORED_REPLACES_KEY],
+            replaced.to_string(),
+            "{body}"
+        );
     }
 }
 
