@@ -289,6 +289,33 @@ impl MatchCandidateRepo {
         })
     }
 
+    /// Which of `pairs` (each `(least, greatest)`, as the table stores them)
+    /// have a candidate that is already decided (`decided_at` set, the
+    /// discriminator [`Self::upsert`] freezes on). The matcher asks before it
+    /// spends a verifier call: an answer about such a pair could change
+    /// nothing.
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn decided_pairs(
+        &self,
+        pairs: &[(Uuid, Uuid)],
+    ) -> sqlx::Result<std::collections::HashSet<(Uuid, Uuid)>> {
+        let (a, b): (Vec<Uuid>, Vec<Uuid>) = pairs.iter().copied().unzip();
+        let decided: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT m.claim_a, m.claim_b
+             FROM match_candidates m
+             JOIN unnest($1::uuid[], $2::uuid[]) AS p(a, b)
+               ON m.claim_a = p.a AND m.claim_b = p.b
+             WHERE m.decided_at IS NOT NULL",
+        )
+        .bind(&a)
+        .bind(&b)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(decided.into_iter().collect())
+    }
+
     pub async fn get(&self, id: Uuid) -> sqlx::Result<MatchCandidateRow> {
         sqlx::query_as("SELECT * FROM match_candidates WHERE id = $1")
             .bind(id)

@@ -59,8 +59,9 @@ impl Policy {
     /// gate, every such overwrite left a trace in `verifier_rationale` — which
     /// is how the 123 corrupted prod rows were found at all. Gating the
     /// rationale destroys that detector, so this counter is its replacement,
-    /// not a nicety: a nonzero value means the verifier is re-scoring pairs a
-    /// human has already ruled on.
+    /// not a nicety: a nonzero value means the verifier re-scored a pair a
+    /// human has ruled on. `run_pipeline` holds decided pairs back from the
+    /// verifier, so there it means the ruling landed during the run.
     pub fn verdict_writes_suppressed(&self) -> usize {
         self.suppressed.load(Ordering::Relaxed)
     }
@@ -129,9 +130,9 @@ impl Policy {
         // Canonicalize: match_candidates has a CHECK (claim_a < claim_b).
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
 
-        // Verifier verdict + rationale are persisted on the row so we don't
-        // re-ask the LLM (spec §4, "Verdict and rationale stored on the match-
-        // candidate row; never re-asked"). They go through
+        // Verifier verdict + rationale are persisted on the row: the decide
+        // paths read them, and once the pair is decided `run_pipeline` does not
+        // ask the LLM about it again (spec §4). They go through
         // `MatchCandidateRepo::upsert` in the SAME statement as `status`, so
         // the `decided_at` guard covers the decision as a whole. Do not
         // reintroduce a follow-up UPDATE here: an out-of-band verdict write is

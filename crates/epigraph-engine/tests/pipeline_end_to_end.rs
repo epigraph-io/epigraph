@@ -873,3 +873,77 @@ async fn verifier_no_answer_writes_nothing_and_is_counted_separately(pool: PgPoo
     .expect("edge count");
     assert_eq!(edges.0, 0, "a skip must not write an edge");
 }
+
+/// A pair a person has decided is not sent to the verifier again: the verdict
+/// could change nothing, because the decision is frozen. The pair still counts
+/// in `mid_band`, and `already_decided` says why it got no fresh answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_decided_pair_is_not_sent_to_the_verifier(pool: PgPool) {
+    let agent_x = insert_agent(&pool).await;
+    let agent_y = insert_agent(&pool).await;
+    let v = vec![1.0_f32; 1536];
+    let seed = insert_claim(
+        &pool,
+        agent_x,
+        serde_json::json!({"paper_doi": "10.1/decided-a"}),
+        &v,
+    )
+    .await;
+    let peer = insert_claim(
+        &pool,
+        agent_y,
+        serde_json::json!({"paper_doi": "10.1/decided-b"}),
+        &v,
+    )
+    .await;
+    let (lo, hi) = if seed < peer {
+        (seed, peer)
+    } else {
+        (peer, seed)
+    };
+    let repo = MatchCandidateRepo::new(pool.clone());
+    let staged = repo
+        .upsert(
+            lo,
+            hi,
+            0.4,
+            serde_json::json!({}),
+            "pending",
+            None,
+            Some("same"),
+            Some("staged"),
+        )
+        .await
+        .expect("stage");
+    repo.set_status(staged.id, "rejected", Some(agent_x))
+        .await
+        .expect("reject");
+
+    let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let report = run_bypass(
+        &pool,
+        RunInputs {
+            seeds: vec![seed],
+            cfg: mid_band_config(),
+            verifier: Box::new(SpyVerifier {
+                called: called.clone(),
+                relationship: "supports",
+            }),
+            auto_promote: true,
+            probe_embedder: None,
+        },
+    )
+    .await
+    .expect("pipeline");
+
+    assert_eq!(
+        report.mid_band, 1,
+        "the pair must have reached the verifier's band: {report:?}"
+    );
+    assert!(
+        !called.load(std::sync::atomic::Ordering::SeqCst),
+        "a decided pair must not cost a verifier call: {report:?}"
+    );
+    assert_eq!(report.already_decided, 1, "{report:?}");
+    assert_eq!(report.promoted, 0, "nothing was promoted: {report:?}");
+}
