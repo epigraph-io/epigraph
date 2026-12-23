@@ -195,11 +195,8 @@ privatize a public paper at all (246's visibility guard).
 
 ### Still open
 
-* Author nodes on widening: a group author node is not yet widened or merged when its claims are
-  publicized or shared (merge automatically only on a strong identifier, ORCID, ROR or an
-  explicit link; a name-only match becomes a match candidate), and the narrowing rule for a
-  public author node is open. Until then a publicized claim's `asserts` edge from a group author
-  node stays the group's.
+* Author nodes on widening: done by migration 476, section 8. The narrowing rule for a public
+  author node is a separate part of the same backlog item (section 8's table).
 * Other writers of name-derived author nodes still write public rows: the workflow ingest
   executor (`epigraph-ingest-executor`, which can run under a declared tenancy) and
   `POST /api/v1/claims/:id/provenance`.
@@ -216,3 +213,62 @@ privatize a public paper at all (246's visibility guard).
 * Author nodes that earlier non-public ingests created stay public (405 re-scopes nothing).
 * Engine reads of `papers` (`edge_factor.rs`, `matching/source_key.rs`) run under the session
   they are given, so on an unstamped pool a group paper is invisible to them.
+
+## 8. Author nodes: widening, merging, narrowing (backlog 34864fb5)
+
+The rest of the item is built as five changes, each a pull request of its own. Those with a
+migration have an entry in `migrations/README.md`; a migration not listed there is not merged yet.
+
+| Part | What it does |
+|---|---|
+| Migration 474 | The estimate a narrowing previews counts instance-wide identities only, not group author nodes |
+| The two other writers | A group's workflow ingest and a group claim's provenance write the group's own author and organization nodes |
+| Migration 475 | A public author node may be narrowed only while nothing outside the target group names it; its edges follow |
+| Merged paper ids | `get_neighborhood`, `traverse` and the countersign route resolve the id of a merged paper |
+| Migration 476 | An author node follows its claims and documents on publicize and share; ORCID merge, redirect, revert (below) |
+
+### What 476 does
+
+`publicize_claims` and `share_claims_with_team` move the claims, then the documents (406), then
+the authors, in one transaction. The authors considered are the source groups' nodes with an
+`asserts` edge to a moved claim or an `authored` edge to a moved document. Each gets one outcome:
+
+| Outcome | When |
+|---|---|
+| `merged` | the target scope has a node with the same recorded ORCID |
+| `widened` | it has neither that ORCID nor that name; the node itself changes scope |
+| `kept` | anything else, with `why`: `name_match`, `kept_distinct`, `narrower_reference`, `principal`, `organisation`, `conflicting_orcid`, `author_replacement`, `identity_held`, `declared_edge`, `identity_link_conflict`, `edge_conflict` |
+
+* **The ORCID** is the one an ingest recorded on the node's `authored` edge. The `orcid` an agent
+  states about itself is not read. A document ingested before that record existed has no ORCID
+  here, so its authors can match by name only and are never merged automatically.
+* **A name match changes nothing.** Both nodes stay as they are, and the published claim shows no
+  author to a reader outside the group until a person merges the two.
+* **A document stays private while one of its claims is** (406). Its authors are named all the
+  same once one claim is published: the claim's own `asserts` edge names them. The document's
+  `authored` edges stay the group's.
+* **Share** moves an author only when everything its node touches is readable by the team;
+  otherwise it is `narrower_reference`.
+* **Undoing the act** (`narrow_claims`) does not move an author back.
+
+### Merge, redirect, revert
+
+* The merged row stays in its group under a retired key, so the group's next private ingest makes
+  a fresh node. `find_agent` leaves the merged row out; `get_agent` and `GET /api/v1/agents/:id`
+  answer its id with the node it was merged into, for a caller who may read both, and as an
+  unknown id for anyone else who cannot read the merged row.
+* `epigraph_revert_agent_merge(merge id, reason)`, maintenance only, puts every recorded row back.
+  Edges written to the surviving node after the merge stay with it. If the group has ingested the
+  same author again since, the newer node keeps the identity and the reverted one returns without
+  it (`identity_not_restored`).
+* The reverted pair is kept distinct: no later act merges the two, directly or through a third
+  node. A re-ingest of a document that already lists an author with that ORCID keeps that author.
+* A person merges two nodes by naming both, also a kept-distinct pair:
+  `epigraph-operator merge-authors --canonical <id> --duplicate <id> --reason <text>`, a dry run
+  unless `--apply` is given. It is refused if an edge would become readable to someone new.
+  Reverting it marks the pair again.
+
+### Not built
+
+* A match on ROR or on an agent id. An ingest's author entry carries neither.
+* Public merge and revert verbs over MCP or REST. Both need the maintenance role.
