@@ -603,6 +603,50 @@ pub(crate) fn payload_uuids(payload: &serde_json::Value) -> Vec<Uuid> {
     out
 }
 
+/// The refusal for an event naming an agent the caller does not speak
+/// for. Says nothing about whether that agent exists.
+#[cfg(feature = "db")]
+const NOT_SPOKEN_FOR: &str =
+    "agent_id names an agent the caller does not speak for: activity may be attributed \
+     only to the caller itself, or to an agent the caller operates through a live \
+     binding; nothing was written";
+
+/// The agent an event is attributed to (backlog 1dea9589): the
+/// authenticated caller when the body names none, the named agent when the
+/// caller speaks for it (`AgentRepository::speaks_for`: the agent itself, or
+/// the human operating it through a live binding, the rule `POST
+/// /api/v1/edges` applies to an edge that credits an agent), and `403`
+/// otherwise. A delegated run token's principal is the agent it runs as, so
+/// it is covered by the first arm. The body's `actor_id` used to
+/// be stored as given, so any `claims:write` holder could credit another
+/// agent's identity with activity it never performed.
+///
+/// `conn` is the caller's stamped connection; the binding read is a
+/// `SECURITY DEFINER` function that does not depend on the stamp.
+#[cfg(feature = "db")]
+async fn attributed_agent(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    named: Option<Uuid>,
+) -> Result<Uuid, ApiError> {
+    let Some(caller) = viewer.principal() else {
+        return Err(ApiError::Forbidden {
+            reason: "attributed activity needs an authenticated caller".to_string(),
+        });
+    };
+    let Some(named) = named.filter(|n| *n != caller) else {
+        return Ok(caller);
+    };
+    let speaks = epigraph_db::AgentRepository::speaks_for(&mut *conn, caller, &[named]).await?;
+    if speaks.contains_key(&named) {
+        Ok(named)
+    } else {
+        Err(ApiError::Forbidden {
+            reason: NOT_SPOKEN_FOR.to_string(),
+        })
+    }
+}
+
 /// `POST /api/v1/events` - Record a new graph event.
 ///
 /// Auto-generates `id`, `graph_version` (monotonic), and `created_at`.
@@ -610,7 +654,7 @@ pub(crate) fn payload_uuids(payload: &serde_json::Value) -> Vec<Uuid> {
 ///
 /// The event's `actor_id` is the caller when the body names none, and a named
 /// actor must be the caller or an agent the caller speaks for
-/// (`spans::attributed_agent`, backlog 1dea9589); any other is `403` with
+/// (`attributed_agent`, backlog 1dea9589); any other is `403` with
 /// nothing written. The body's `actor_id` used to be stored as given.
 pub async fn create_event(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
@@ -680,7 +724,7 @@ pub async fn create_event(
                     message: "Failed to acquire a scoped connection".to_string(),
                 }
             })?;
-            crate::routes::spans::attributed_agent(&mut read, &_viewer, request.actor_id).await?
+            attributed_agent(&mut read, &_viewer, request.actor_id).await?
         };
         let id = epigraph_db::EventRepository::insert(
             &_state.db_pool,

@@ -27,6 +27,9 @@ members = [
     "crates/epigraph-ingest",
     "crates/epigraph-ingest-executor",
     "crates/epigraph-atlas-contract",
+    # The Atlas map pipeline over the kernel; no kernel crate may depend on it
+    # (crates/epigraph-api/tests/crate_layering_ratchet.rs).
+    "crates/epigraph-atlas",
     "tests/engine-integration",
 ]
 
@@ -112,6 +115,7 @@ epigraph-ds = { path = "crates/epigraph-ds" }
 epigraph-mcp = { path = "crates/epigraph-mcp" }
 epigraph-ingest = { path = "crates/epigraph-ingest" }
 epigraph-ingest-executor = { path = "crates/epigraph-ingest-executor" }
+epigraph-atlas = { path = "crates/epigraph-atlas" }  # Atlas computation over the kernel (only the api and cli may depend on it)
 epigraph-atlas-contract = { path = "crates/epigraph-atlas-contract" }  # Atlas nested-level payload contract (schema v1)
 
 # Graph algorithms

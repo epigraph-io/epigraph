@@ -19,7 +19,6 @@ Two cuts:
       name would miss them, but the entity layer links them)?
 """
 import sys, json, os, re, collections
-sys.path.insert(0, "/home/jeremy/EpigraphV2/scripts/lib")
 import psycopg2, psycopg2.extras
 
 HERE = os.path.dirname(os.path.abspath(__file__))

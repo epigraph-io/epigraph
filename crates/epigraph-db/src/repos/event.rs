@@ -221,8 +221,8 @@ impl EventRepository {
     /// — was documented as if it were not. The live emitters refute the
     /// narrower rule directly: `epigraph-api`'s `routes/conflicts.rs` writes
     /// `conflict.resolved` with `claim_a_id` / `claim_b_id` / `winner_id` and
-    /// **no** `claim_id`; `routes/gaps.rs` writes `gap.surfaced` with
-    /// `challenge_id`; and both MCP `publish_event` and
+    /// **no** `claim_id`; stored `gap.surfaced` rows (their route is deleted)
+    /// may name only a `challenge_id`; and both MCP `publish_event` and
     /// `POST /api/v1/events` accept caller-supplied payloads, so the key set is
     /// open-ended by construction. Any rule written as an allowlist of keys is
     /// therefore a rule that the next emitter silently escapes.
@@ -322,10 +322,8 @@ impl EventRepository {
     /// resolves to no `claims` row" survivor below takes, and it is reached for
     /// the same reason. Live emitters of that shape today are
     /// `epigraph-mcp/src/tools/edge_mutation.rs` (`edge.deleted`,
-    /// `edge.retired`). `epigraph-api/src/routes/gaps.rs`'s `gap.surfaced`
-    /// was one until it also carried the challenged claim's `claim_id`, which
-    /// this predicate does classify; an emitter naming a non-claim tenanted
-    /// row should do the same. Recorded as
+    /// `edge.retired`). An emitter naming a non-claim tenanted row should also
+    /// carry the `claim_id` it concerns, which this predicate does classify. Recorded as
     /// `F-PR25-event-suppression-is-claims-keyed-only` in
     /// `docs/tenancy/progress.json`; widening it is a `node_type`-dispatched
     /// multi-table gate with its own placement reasoning and is deliberately

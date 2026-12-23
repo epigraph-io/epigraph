@@ -30,8 +30,8 @@
 //!   session (not the dev bearer), the configured team, a live write grant,
 //!   the CSRF token (constant time), the form, and that the choice is one of
 //!   the item's current options; then POSTs the ruling route with the
-//!   grant's own bearer ([`crate::upstream::ruling_write`], the Explorer's
-//!   only write) and shows the recorded ruling or the API's coded refusal.
+//!   grant's own bearer ([`crate::upstream::ruling_write`]) and shows the
+//!   recorded ruling or the API's coded refusal.
 //! - Both send `frame-ancestors 'none'`.
 //!
 //! With `EPIGRAPH_EXPLORER_RULINGS_GROUP_ID` unset there is no Rule button
@@ -40,16 +40,17 @@
 use askama::Template;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, Response};
 use axum::routing::get;
 use axum::Router;
 use uuid::Uuid;
 
-use crate::auth::{require_same_origin, PageCtx, SignedIn, WriteGrant};
+use crate::auth::{require_same_origin, PageCtx, SignedIn};
 use crate::error::AppError;
 use crate::links::Links;
 use crate::pages::entities::present::{fmt_time, query_param, short_id};
+use crate::pages::step_up::{ask_for_grant, drop_grant, live_grant, unframeable};
 use crate::state::AppState;
 use crate::upstream::ruling_write::{record_ruling, RecordRuling, RulingOutcome};
 use crate::upstream::rulings::{
@@ -583,35 +584,12 @@ const GRANT_GONE: &str = "Your permission to record rulings has expired or was w
 const BAD_CSRF: &str = "This form has expired or did not come from this page. Nothing was \
                         recorded. Open the ruling form again.";
 
-/// `frame-ancestors 'none'`, for the form and its result.
-fn unframeable(html: Html<String>, status: StatusCode) -> Response {
-    let mut resp = (status, html).into_response();
-    if let Ok(v) = crate::security::content_security_policy("'none'") {
-        resp.headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, v);
-    }
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
-}
-
 /// The configured team, or the refusal every ruling route gives without it.
 fn ruling_team(state: &AppState) -> Result<Uuid, AppError> {
     state
         .config
         .rulings_group_id
         .ok_or_else(|| AppError::Forbidden(NOT_CONFIGURED.into()))
-}
-
-/// The viewer's live write grant, if any. The dev bearer has no session and
-/// so can never hold one.
-fn live_grant(state: &AppState, user: &SignedIn) -> Result<Option<WriteGrant>, AppError> {
-    let id = user
-        .auth
-        .session_id()
-        .ok_or_else(|| AppError::Forbidden(NEEDS_SESSION.into()))?;
-    let session = state.sessions.get(id).ok_or(AppError::Unauthorized)?;
-    Ok(session.live_write_grant().cloned())
 }
 
 struct ChoiceView {
@@ -678,16 +656,9 @@ async fn rule_form(
     let id = Uuid::parse_str(raw.trim()).map_err(|_| AppError::NotFound("docket item".into()))?;
     ruling_team(&state)?;
     let links = &state.links;
-    let Some(grant) = live_grant(&state, &user)? else {
+    let Some(grant) = live_grant(&state, &user, NEEDS_SESSION)? else {
         // "Rule" asks for claims:write, for this session, and comes back.
-        let to = links.step_up(&links.rulings_rule(id));
-        let mut resp = StatusCode::SEE_OTHER.into_response();
-        let loc = HeaderValue::from_str(&to)
-            .map_err(|_| AppError::Internal("step-up URL is not a header value".into()))?;
-        resp.headers_mut().insert(header::LOCATION, loc);
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return Ok(resp);
+        return ask_for_grant(&state, &links.rulings_rule(id));
     };
     let detail = match user.api(&state).rulings_docket_item(id).await {
         Err(UpstreamError::NotFound { .. }) => {
@@ -798,7 +769,7 @@ async fn rule_submit(
         Ok(unframeable(html, status))
     };
     // 3. A real session holding a live write grant (step-up done).
-    let Some(grant) = live_grant(&state, &user)? else {
+    let Some(grant) = live_grant(&state, &user, NEEDS_SESSION)? else {
         return page(
             "Permission needed",
             StatusCode::FORBIDDEN,
@@ -882,12 +853,7 @@ async fn rule_submit(
             )
         }
         RulingOutcome::GrantRejected => {
-            // The write grant is dead upstream; the read session is not.
-            if let Some(sid) = user.auth.session_id() {
-                if let Some(g) = state.sessions.take_write_grant(sid) {
-                    crate::auth::oauth::revoke_write_grant_quietly(&state, &g).await;
-                }
-            }
+            drop_grant(&state, &user).await;
             page(
                 "Permission needed",
                 StatusCode::FORBIDDEN,

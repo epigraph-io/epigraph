@@ -7,10 +7,8 @@
 //! `!request.labels.is_empty()`. So a dedup hit — which is explicitly not a
 //! creation — still rewrote the stored label array.
 //!
-//! This is not cosmetic. `crates/epigraph-api/src/routes/policies.rs` (through
-//! `PolicyRepository`) keys on `'policy:active' = ANY(labels)` and
-//! `'policy:challenge' = ANY(labels)`, so stripping a policy claim's labels
-//! permanently detaches it from the policy list and the challenge read. Any
+//! This is not cosmetic. Label queries key on the array, so stripping a policy
+//! claim's `policy:active` permanently detaches it from every one of them. Any
 //! `claims:write` holder who can guess the content could do it.
 //!
 //! `crates/epigraph-api/src/routes/submit.rs` already had the correct shape
@@ -100,7 +98,7 @@ async fn dedup_hit_must_not_overwrite_existing_labels() {
     assert!(
         labels.iter().any(|l| l == "policy:active"),
         "policy:active was stripped by a non-creating request — the claim is now \
-         invisible to every policies.rs read keyed on it. labels={labels:?}"
+         invisible to every label query keyed on it. labels={labels:?}"
     );
     assert!(
         labels.iter().any(|l| l == "keep-me"),

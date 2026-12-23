@@ -18,7 +18,7 @@ See [`docs/deploy.md`](../deploy.md), the install and operations runbook. Start 
 
 ## Building a downstream application
 
-The reference pattern for depending on EpiGraph from another Rust project is the [episcience `Cargo.toml`](https://github.com/epigraph-io/episcience/blob/main/Cargo.toml) — it pins specific epigraph crates to a known-good git rev and documents how to swap in local paths for development via `~/.cargo/config.toml` (not the committed `Cargo.toml`).
+Build on the REST and MCP APIs, as an OAuth client. Do not link the epigraph crates from another project: a pinned crate carries one revision's view of the schema and goes stale silently when the kernel moves on. [Plugin integration](../architecture/plugin-integration.md) gives the rule, how to mount your own MCP tools, and what a plugin with its own tables may rely on. episcience still pins epigraph crates in its `Cargo.toml`; it predates the rule and is moving off them, so do not copy that part.
 
 If you run several development sessions (for example, several Claude Code sessions) against one clone, give each its own `git worktree`. Sessions that share a single working tree collide on branch state.
 
@@ -27,6 +27,8 @@ If you run several development sessions (for example, several Claude Code sessio
 Newest first. Where a commit reached `main` through a merge, the PR is given
 as "via #N".
 
+- 2026-12-22 (backlog 6c4a5a5b): "Building a downstream application" points at
+  the REST and MCP APIs instead of at pinned kernel crates.
 - 2026-11-29 (backlog f4af78cb): said the hypothesis and experiment loop
   belongs to the kernel and that episcience builds on it, and moved the loop's
   route, CLI and table list into

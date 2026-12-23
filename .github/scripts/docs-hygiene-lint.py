@@ -5,11 +5,17 @@
     .github/scripts/docs-hygiene-lint.py [--root <dir>]
 
 Reports, per file and line, and exits 1 on any finding:
-  D1 a developer's home-directory path in a Markdown file: `/home/<name>/` or
-     `/Users/<name>/`, with the trailing slash. The pattern and the allowed
-     generic account names are the commit-message lint's E2
-     (commit-message-lint.py), loaded from that script so the two cannot drift;
-     so a bare `/home/<name>` at the end of a word, and any `~/` path, are not D1.
+  D1 a developer's home-directory path: `/home/<name>/` or `/Users/<name>/`,
+     with the trailing slash. The pattern and the allowed generic account names
+     are the commit-message lint's E2 (commit-message-lint.py), loaded from that
+     script so the two cannot drift; so a bare `/home/<name>` at the end of a
+     word, and any `~/` path, are not D1. A fixture that needs a home path uses
+     one of the allowed names (`/home/user/`).
+     Also D1: the same path as an agent session directory spells it, one
+     component with dashes for slashes (`/-home-<name>-...`, `/-Users-<name>-...`).
+     Known limits: a Windows path (`C:\\Users\\<name>`) and a dashed name that ends
+     the word are missed; a URL or route with a `/home/<x>/` or `/Users/<x>/`
+     segment is reported although it is no home directory.
   D2 a citation of an assistant's private memory file: the words "user-memory"
      or "auto-memory", or a memory-note filename (`feedback_<x>.md`,
      `project_<x>.md`, `reference_<x>.md`, `user_<x>.md`). The note is on one
@@ -27,8 +33,8 @@ Not scanned, on purpose:
   carry these patterns as fixtures;
   migrations/048_label_provenance_telemetry.sql, an applied migration, which
   cannot be edited (its D3 citation stays).
-D1 covers Markdown only: home paths in code defaults, examples and experiments
-are a separate surface.
+Every other tracked file with one of the text extensions in TEXT_EXTS is scanned
+for all three classes, code, tests and experiments included.
 
 Files are the tracked files (`git ls-files`) when <root> is a git work tree,
 otherwise every file under <root>. The account name in a D1 finding is redacted
@@ -55,6 +61,9 @@ _CML = _commit_lint()
 # E2 of the commit-message lint: group 1 is home|Users, group 2 the account.
 HOME_RE = _CML.HOME_RE
 HOME_OK_NAMES = _CML.HOME_OK_NAMES
+# The dashed spelling: a path component that starts with a dash. An account name
+# holding a dash is matched up to it, which is enough to report the line.
+DASHED_HOME_RE = re.compile(r"/-(home|Users)-([A-Za-z0-9_.]+)(?=[-/])")
 
 MEMORY_RE = re.compile(
     r"\b(?:user|auto)-memory\b|\b(?:feedback|project|reference|user)_[a-z0-9_]+\.md\b",
@@ -84,8 +93,11 @@ SKIP_FILES = {
     # Applied (in production): never edited, so its header citation stays.
     "migrations/048_label_provenance_telemetry.sql",
 }
-# Text files scanned for D2 and D3; D1 is Markdown only.
-TEXT_EXTS = (".md", ".rs", ".py", ".sh", ".toml", ".yml", ".yaml", ".sql", ".js", ".json")
+# Text files scanned, for every class.
+TEXT_EXTS = (
+    ".md", ".rs", ".py", ".sh", ".toml", ".yml", ".yaml", ".sql", ".js", ".json",
+    ".mjs", ".cjs", ".html", ".css", ".txt", ".jsonl", ".example", ".service", ".timer",
+)
 WALK_SKIP_DIRS = {".git", "target", "node_modules", ".claude", ".sqlx"}
 
 
@@ -117,12 +129,13 @@ def skipped(rel):
 def scan_text(rel, text):
     """Return [(line number, class, redacted description)] for one file."""
     found = []
-    markdown = rel.endswith(".md")
     for n, line in enumerate(text.split("\n"), 1):
-        if markdown:
-            for m in HOME_RE.finditer(line):
-                if m.group(2) not in HOME_OK_NAMES:
-                    found.append((n, "D1", f"home-directory path /{m.group(1)}/<redacted>/"))
+        for m in HOME_RE.finditer(line):
+            if m.group(2) not in HOME_OK_NAMES:
+                found.append((n, "D1", f"home-directory path /{m.group(1)}/<redacted>/"))
+        for m in DASHED_HOME_RE.finditer(line):
+            if m.group(2) not in HOME_OK_NAMES:
+                found.append((n, "D1", f"home-directory path /-{m.group(1)}-<redacted>"))
         if MEMORY_RE.search(line):
             found.append((n, "D2", "citation of a private assistant-memory file"))
     for m in PRIVATE_REPO_RE.finditer(text):

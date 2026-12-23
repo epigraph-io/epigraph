@@ -184,7 +184,13 @@ DECLARE t text;
           -- ---- experiments and their results (426) -----------------------
           -- FORCEd by 426 with their tenancy columns, same precedent and reason.
           'experiments',
-          'experiment_results'];
+          'experiment_results',
+          -- ---- recorded claims:admin borrows (439) -----------------------
+          -- FORCEd by 439 at creation, same precedent and reason.
+          'admin_borrow_acts',
+          -- ---- the experiment entity registry (442) ----------------------
+          -- FORCEd by 442, maintenance-only, same precedent and reason.
+          'experiment_entities'];
 BEGIN
     FOREACH t IN ARRAY protected LOOP
         IF EXISTS (SELECT 1 FROM pg_class c

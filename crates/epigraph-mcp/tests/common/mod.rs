@@ -591,6 +591,68 @@ pub fn parse_uuid_field(json: &Value, key: &str) -> Uuid {
         .expect("valid UUID")
 }
 
+/// Register THIS SERVER's own agent as the 'mcp-server' system agent (the
+/// operator deploy step migration 439 documents) on the server's own pool;
+/// returns the agent. See [`register_mcp_server_agent`]. [`server_admin`]
+/// calls it, BEFORE any [`seed_admin_grant`] can make the server agent an
+/// OAuth principal (registration refuses one). A server built on a
+/// non-superuser login (an application-role server) cannot register through
+/// its own pool: that test calls [`register_mcp_server_agent`] with its
+/// superuser pool.
+pub async fn register_server_agent(server: &epigraph_mcp::EpiGraphMcpFull) -> Uuid {
+    let agent = server.server_agent_id().await.expect("server agent");
+    register_mcp_server_agent(&server.pool, agent).await;
+    agent
+}
+
+/// Register `agent` as the 'mcp-server' system agent through 148's definer,
+/// downgraded to the maintenance role, as `epigraph-operator
+/// register-system-agent --role mcp-server` does. Idempotent; returns whether
+/// `agent` is the registered server agent afterwards. Every `claims:admin`
+/// borrow records itself on the server agent's stamp, and the recorder
+/// refuses (`ABR02`) unless that agent is registered, so a test whose admin
+/// borrows needs this.
+///
+/// Not fatal on a refusal (a pool that cannot downgrade, an agent the
+/// registry refuses, another agent registered): the borrow then answers its
+/// own `ABR02`, which names the cause.
+pub async fn register_mcp_server_agent(pool: &PgPool, agent: Uuid) -> bool {
+    use sqlx::Executor;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let registered: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM system_agents \
+                         WHERE role = 'mcp-server' AND agent_id = $1)",
+    )
+    .bind(agent)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("read the registry");
+    if registered {
+        return true;
+    }
+    if let Err(e) = conn
+        .execute("SET SESSION AUTHORIZATION epigraph_maintenance")
+        .await
+    {
+        eprintln!("the server agent {agent} was not registered as mcp-server: {e}");
+        return false;
+    }
+    let r = sqlx::query("SELECT public.epigraph_register_system_agent($1, $2, $3)")
+        .bind(epigraph_db::SystemAgentRole::McpServer.as_str())
+        .bind(agent)
+        .bind("test fixture: the MCP server agent")
+        .execute(&mut *conn)
+        .await;
+    conn.execute("RESET SESSION AUTHORIZATION")
+        .await
+        .expect("RESET SESSION AUTHORIZATION");
+    if let Err(e) = r {
+        eprintln!("the server agent {agent} was not registered as mcp-server: {e}");
+        return false;
+    }
+    true
+}
+
 /// THIS SERVER's own agent holding a `claims:admin` token, with the viewer the
 /// request would have resolved for it (batch H-b, D1).
 ///
@@ -602,7 +664,7 @@ pub fn parse_uuid_field(json: &Value, key: &str) -> Uuid {
 pub async fn server_admin(
     server: &epigraph_mcp::EpiGraphMcpFull,
 ) -> (AuthContext, epigraph_db::visibility::Viewer) {
-    let agent = server.server_agent_id().await.expect("server agent");
+    let agent = register_server_agent(server).await;
     let viewer = epigraph_mcp::tools::viewer::request_viewer(server, None)
         .await
         .expect("the server agent's viewer");

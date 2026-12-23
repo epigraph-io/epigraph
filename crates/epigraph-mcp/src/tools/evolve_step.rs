@@ -336,9 +336,9 @@ async fn require_lineage_authority_locked(
 /// [`record_lineage_writes`]. A lineage no workflow executes returns none and
 /// is unaffected.
 ///
-/// stdio (no token) is checked too (backlog 222289f3): the stdio arms of
-/// `workflow_authority.rs` (the caller reads the workflow row and writes its
-/// owner group; then the submitter or its operator).
+/// stdio (no token) is checked too (backlog 222289f3): the stdio arm of
+/// `workflow_authority.rs` (the caller reads the workflow row on its own stamp
+/// and is a live writer of its owner group; there is no admin arm).
 ///
 /// The set is read under the caller's row security, and since migration 219
 /// an `executes` edge takes its plan's tenancy, so a group plan reusing a
@@ -349,7 +349,7 @@ async fn require_lineage_authority_locked(
 /// read unfiltered, for the server only) and runs the same authority check
 /// on every workflow the caller's own read did not find, answering any
 /// refusal over one exactly as a missing parent, so its id is never handed
-/// over. Its arms run as for any other workflow (the stdio arms, which refuse
+/// over. Its arms run as for any other workflow (the stdio arm, which refuses
 /// a row the agent cannot read; the audited admin arm over HTTP). See the
 /// REST twin, `routes/workflows.rs::require_api_lineage_authority`.
 async fn require_lineage_authority(
@@ -435,7 +435,7 @@ async fn require_lineage_authority(
 
 /// Record the write once per workflow [`require_lineage_authority`] admitted
 /// the caller over, on the act's own transaction: `workflows.caller_write` for
-/// the submitter and operator arms, `workflows.admin_write` for the audited
+/// a live writer of the owner group, `workflows.admin_write` for the audited
 /// admin arm (`record_workflow_write`). The rows are attributed to the
 /// session principal, which here is the caller itself: the step claim is the
 /// caller's, written on its own stamp.

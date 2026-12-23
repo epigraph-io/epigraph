@@ -608,9 +608,7 @@ pub async fn method_gap_analysis(
     // work done on that connection scales with the request's input, so the input
     // is bounded above, before the acquire. That bound is the FIX; it is stated
     // here as mechanism and its characteristics are not analysed in this
-    // repository. Shard 5 recorded a related item for
-    // `structural.rs::get_structural_features`, which differs in that its round
-    // trips are a fixed number. Nothing here changes what any caller can read.
+    // repository. Nothing here changes what any caller can read.
     let mut read = state.read_as(&viewer).await.map_err(|e| {
         tracing::error!(
             target: "tenancy.scoped_read",

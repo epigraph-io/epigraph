@@ -55,13 +55,6 @@ use std::path::{Path, PathBuf};
 /// `(path relative to epigraph-engine/src, count)`, sorted by path.
 const REGISTER: &[(&str, usize)] = &[
     ("edge_factor.rs", 1),
-    ("matching/blocker/compound_nbhd.rs", 1),
-    ("matching/blocker/content_hash_prefix.rs", 1),
-    ("matching/blocker/embedding_ann.rs", 1),
-    ("matching/blocker/mod.rs", 1),
-    ("matching/blocker/shared_triple.rs", 1),
-    ("matching/blocker/stance_probe.rs", 2),
-    ("matching/blocker/theme_cluster.rs", 1),
     ("matching/contamination.rs", 1),
     ("matching/source_key.rs", 3),
     ("retraction_cascade.rs", 2),
@@ -81,7 +74,10 @@ const REGISTER: &[(&str, usize)] = &[
 /// its 3). Lowered to 24 when `edge_factor.rs`'s source-interval and
 /// `is_current` reads became viewer-spliced `ClaimRepository` reads
 /// (`edge_factor.rs` 3 -> 1; `edge_source_is_intra` keeps its DOI read).
-const HIGH_WATER: usize = 24;
+/// Lowered to 16 when the matching blockers' eight statements moved into
+/// `epigraph_db::repos::match_blocker::MatchBlockerRepository`
+/// (`matching/blocker/*` 8 -> 0, seven rows removed).
+const HIGH_WATER: usize = 16;
 
 /// The token that marks an inline query. Same needle as
 /// `epigraph-api/tests/no_inline_sql_in_routes.rs::QUERY_TOKEN`.

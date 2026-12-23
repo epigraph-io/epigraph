@@ -41,7 +41,8 @@ item in §12.
 - **Notion-to-EpiGraph ingest.** Notion paragraphs do not become claims (A3).
 - **A global node-link render.** Still never (2026-09-15 §2). The Atlas draws
   containment and aggregates; node-link drawing stays local to one claim.
-- **Writes.** The Atlas is read-only. Writes remain Phase 4 of the Explorer spec.
+- **Writes.** The Atlas is read-only. Writes are Phase 4 of the Explorer spec, on
+  the claim page only.
 - **Data cleanup.** Data is shown as stored (A6, §9).
 
 ---
@@ -222,8 +223,10 @@ Upstream: `GET /claims/:id`, `/claims/:id/context` (backlog `cadfc550`),
   hex>` for a claim: its full id in simple form, as `bff/atlas.rs::claim_key` in
   `services/explorer` writes it. `parse_key` there also accepts the hyphenated
   lower-case id, and refuses upper case, a shortened `c-<id8>` and anything else.
-  There is no theme key. `x…` keys in Sources, `tc-` keys in the Timeline and
-  `tour-<id>-<n>` for a tour stop are not served yet (§10). The BFF resolves claim
+  There is no theme key. `#tc-<32 hex>` opens a claim in its theme's Timeline and
+  `#xc-<32 hex>` marks its source in the theme's Sources: both name the claim, not
+  the theme or the source, and the page resolves them through the same `c-` key.
+  `tour-<id>-<n>` for a tour stop is not served yet (§10). The BFF resolves claim
   keys through `/claims/:id/placement`, so links survive re-clustering. Theme ids
   alone are not durable: themes were rebuilt on 2026-10-07 after a probe wiped them
   (backlog `5abe23de`). A link holds only an id, never claim text.
@@ -275,6 +278,7 @@ New enumerated, read-only endpoints in `services/explorer`, following 2026-09-15
 | `GET /bff/atlas/claim/:id` | claim, context, `authored_by`, history |
 | `GET /bff/atlas/sources?theme_id=&after=` | sources overview |
 | `GET /bff/atlas/timeline?theme_id=&from=&to=&after=` | claims timeline plus links among the page |
+| `GET /bff/atlas/timeline/sources?ids=` | the source of each of up to 25 claims, from `authored_by` on `GET /claims/:id` |
 | `GET /bff/atlas/search?q=` | semantic search |
 | `GET /bff/atlas/tour/:id` | Notion database rows, read with the viewer's Notion token |
 | `GET /bff/atlas/resolve/:key` | deep-link key to node, via placement |
@@ -344,8 +348,8 @@ Shown as stored; no cleanup in this work:
 | Phase | Delivers | Needs | Status (tree checked 2026-11-14) |
 |---|---|---|---|
 | P3a | Topics: regions, themes, claims, claim rings, cross-theme bundles, search, deep links | backlog `f9b4a488`, `2b5bd83e`, `4321ae80`, `57917c13`, `7f359a86`, `cadfc550`, `864368a8` | In the tree: `services/explorer` registers `/atlas` and `/bff/atlas/layout`, `/theme/{id}/claims`, `/claim/{id}`, `/links`, `/search`, `/resolve/{key}` |
-| P3b | Provenance panel and Sources view | backlog `fe75ef36`, `da4a8bc1`, `48421526`, `b7354adc` | Partly in the tree: `/bff/atlas/sources` (over `GET /sources/overview`) and a theme's Sources panel (`static/atlas_views.js`, `showSourcesPanel` in `static/atlas.js`), offered only without a map list since it reads the viewer's own claims. The claim panel's Provenance section is built too: `authored_by` from `GET /claims/:id` (`src/bff/atlas_provenance.rs`, `provenanceRows` in `static/atlas_views.js`), with the paper, its authors and the ingestion note. Not built: a Sources tab with its own zoomable view and `x…` keys, and people behind agents. `ClaimContext` still has no `papers` field (`src/upstream/atlas.rs`); the panel takes documents from `authored_by` instead |
-| P3c | Timeline | backlog `ea26d7aa`; history route already on `main` | Partly in the tree: `/bff/atlas/timeline` (over `GET /claims?theme_id=&include_links=true`) and a theme's Timeline panel, one SVG lane with ticks and arcs, offered only without a map list. Not built: a Timeline tab with one lane per theme or source, zoom, `tc-` keys and supersede chains |
+| P3b | Provenance panel and Sources view | backlog `fe75ef36`, `da4a8bc1`, `48421526`, `b7354adc` | Partly in the tree: `/bff/atlas/sources` (over `GET /sources/overview`) and a theme's Sources panel (`static/atlas_views.js`, `showSourcesPanel` in `static/atlas.js`), offered only without a map list since it reads the viewer's own claims. The claim panel's Provenance section is built too: `authored_by` from `GET /claims/:id` (`src/bff/atlas_provenance.rs`, `provenanceRows` in `static/atlas_views.js`), with the paper, its authors and the ingestion note. `#xc-` links mark a claim's source in the panel. Not built: a Sources tab with its own zoomable view, and people behind agents in the list. `ClaimContext` still has no `papers` field (`src/upstream/atlas.rs`); the panel takes documents from `authored_by` instead |
+| P3c | Timeline | backlog `ea26d7aa`; history route already on `main` | Partly in the tree: `/bff/atlas/timeline` (over `GET /claims?theme_id=&include_links=true`) and a theme's Timeline panel with ticks, arcs, button zoom and pan, one lane or one per source (`/bff/atlas/timeline/sources`, `src/bff/atlas_lanes.rs`), and `#tc-` links, offered only without a map list. Not built: a Timeline tab with one lane per theme, arcs between claims of different pages, and supersede chains |
 | P3d | Notion: guest surface, link cards, tours | backlog `1deb9dbf`; a Notion OAuth client for the Explorer | Not in the tree: no `/bff/atlas/tour/{id}` route, nothing named tour or Notion in `static/atlas.js` |
 | P3e | Neighbourhood level | backlog `01e0b839` | Not found in `static/atlas.js` |
 
