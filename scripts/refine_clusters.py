@@ -24,12 +24,8 @@ Usage:
 
 import argparse
 import json
-import os
 import sys
 import uuid
-
-import subprocess
-import time
 
 import numpy as np
 import psycopg2
@@ -40,6 +36,7 @@ from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import normalize
 import umap
 
+from lib.claude_cli import claude_cli_text
 from maintenance_dsn import maintenance_dsn
 import theme_lib
 
@@ -259,9 +256,6 @@ def train_and_apply(conn, cluster_id: int, run_id: str,
     print(json.dumps(result))
 
 
-REFINE_RESULT_DIR = "/tmp/refine_labels"
-
-
 def build_subcluster_label_prompt(samples):
     """Prompt asking the LLM for a concise theme name from sample claims."""
     body = "\n".join(f"- {s[:200]}" for s in samples[:10])
@@ -279,36 +273,18 @@ def parse_subcluster_label(raw):
     return line.strip('"\'').rstrip(".,;:").strip()
 
 
-def llm_label_subcluster(samples, idx):
-    """Label one subcluster via the claude CLI (nested file-write pattern).
-    Falls back to '' on any failure so a CLI outage cannot block a split."""
-    os.makedirs(REFINE_RESULT_DIR, exist_ok=True)
-    result_path = os.path.join(REFINE_RESULT_DIR, f"sub_{idx}.json")
-    if os.path.exists(result_path):
-        os.remove(result_path)
-    prompt = build_subcluster_label_prompt(samples) + (
-        f"\n\nWrite your answer as JSON {{\"label\": \"...\"}} to the file "
-        f"{result_path} using the Write tool."
-    )
+def llm_label_subcluster(samples):
+    """Label one subcluster via the Claude CLI, or '' when it gives no answer,
+    so a CLI outage cannot block a split.
+
+    `samples` is text any public-claim author writes, so the model gets no
+    tool and no credential (lib.claude_cli.claude_cli_text)."""
     try:
-        subprocess.run(
-            ["claude", "-p", prompt, "--output-format", "json", "--max-turns", "1",
-             "--model", "claude-haiku-4-5-20251001", "--dangerously-skip-permissions"],
-            stdin=subprocess.DEVNULL, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            timeout=120, capture_output=True,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return parse_subcluster_label(claude_cli_text(
+            build_subcluster_label_prompt(samples), model="claude-haiku-4-5-20251001"))
+    except (RuntimeError, ValueError, OSError) as e:
+        print(f"  sub-cluster label failed: {e}", file=sys.stderr)
         return ""
-    # subprocess.run is synchronous — the process has already exited and either
-    # wrote the file or did not.  A post-process delay is not needed.
-    if os.path.exists(result_path):
-        import json as _json
-        try:
-            with open(result_path) as fh:
-                return parse_subcluster_label(_json.load(fh).get("label", ""))
-        except Exception:  # noqa: BLE001
-            return ""
-    return ""
 
 
 def auto_refine(conn, cluster_id, run_id, min_sub_size=50, min_silhouette=0.15,
@@ -395,7 +371,7 @@ def auto_refine(conn, cluster_id, run_id, min_sub_size=50, min_silhouette=0.15,
             # Public members' text only (theme_lib.public_label_source).
             samples = [contents[i] for i in range(len(ids))
                        if best_labels[i] == sub and not withheld[i]][:10]
-            label = (llm_label_subcluster(samples, sub) if samples else "") or f"cluster-{new_cid}"
+            label = (llm_label_subcluster(samples) if samples else "") or f"cluster-{new_cid}"
             cur.execute("""
                 UPDATE claim_clusters SET cluster_id = %s, computed_at = NOW()
                 WHERE cluster_run_id = %s AND claim_id = ANY(%s::uuid[])

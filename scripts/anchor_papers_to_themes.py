@@ -37,7 +37,6 @@ import argparse
 import concurrent.futures
 import json
 import os
-import subprocess
 import sys
 from datetime import datetime, timezone
 from typing import Optional
@@ -48,6 +47,7 @@ import psycopg2.extras
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _api_client import EpiGraphClient
 
+from lib.claude_cli import claude_cli_text
 from maintenance_dsn import maintenance_dsn
 import theme_lib
 
@@ -176,16 +176,7 @@ def hnsw_review_l2_candidates(conn, claim_id: str, top_k: int = 8, min_sim: floa
 
 def judge_via_claude(paper_text: str, label: str, description: str) -> dict:
     prompt = JUDGE_PROMPT.format(paper=paper_text[:1500], label=label[:60], description=description[:250])
-    proc = subprocess.run(
-        ["claude", "-p", prompt, "--output-format", "json"],
-        capture_output=True, text=True, timeout=90, check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"claude exit {proc.returncode}: {proc.stderr[:300]}")
-    envelope = json.loads(proc.stdout)
-    text = envelope.get("result") if isinstance(envelope, dict) else None
-    if not text:
-        raise RuntimeError(f"empty claude result: {envelope}")
+    text = claude_cli_text(prompt, timeout_secs=90)
     text = text.strip().strip("`").lstrip("json").strip()
     parsed = json.loads(text)
     if parsed.get("verdict") not in {"yes", "maybe", "no"}:

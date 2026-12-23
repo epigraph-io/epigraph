@@ -1,4 +1,6 @@
 """Unit + integration tests for refine_clusters.py --auto."""
+import itertools
+
 import pytest
 
 from scripts import refine_clusters as R
@@ -39,7 +41,8 @@ def test_auto_refine_splits_cluster(db, script_db, seed_agent, monkeypatch):
     db.commit()
 
     # Avoid real claude: deterministic labels.
-    monkeypatch.setattr(R, "llm_label_subcluster", lambda samples, idx: f"sub-{idx}")
+    names = (f"sub-{i}" for i in itertools.count())
+    monkeypatch.setattr(R, "llm_label_subcluster", lambda samples: next(names))
 
     result = R.auto_refine(script_db, cluster_id=0, run_id=run_id, min_sub_size=5)
     assert result["split"] is True
@@ -96,7 +99,8 @@ def test_auto_refine_no_id_collision_with_sibling(db, script_db, seed_agent, mon
             )
     db.commit()
 
-    monkeypatch.setattr(R, "llm_label_subcluster", lambda samples, idx: f"sub-{idx}")
+    names = (f"sub-{i}" for i in itertools.count())
+    monkeypatch.setattr(R, "llm_label_subcluster", lambda samples: next(names))
     result = R.auto_refine(script_db, cluster_id=0, run_id=run_id, min_sub_size=5)
     assert result["split"] is True
 
