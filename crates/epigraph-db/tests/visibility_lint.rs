@@ -777,6 +777,14 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "analysis.rs",
+        "persist_bundle",
+        "INSERTs one `analyses` row and its `concludes` and `interpreted_by` edges, and returns \
+         the ids it wrote. It reads nothing. Its one caller, `create_analysis`, reads every \
+         concluded claim through the viewer first and passes the transaction `AppState::write_as` \
+         stamped, whose policies decide what may be written (migration 462).",
+    ),
+    (
         "claim_theme.rs",
         "recompute_centroids",
         "Averages EVERY embedded member into the one centroid all readers of a theme share \
@@ -4327,19 +4335,18 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "hypothesis.rs",
         "has_explicit_scope",
         "READ of one boolean: whether an analysis of this hypothesis's own experiments states \
-         `scope_limitations`. `analyses` has no tenancy columns and no row security \
-         (`F-SHARD6-A1`), so there is no predicate to splice on it; `edges` is under forced row \
+         `scope_limitations`. `analyses` (migration 462) and `edges` are under forced row \
          security, so the stamped connection its one caller passes \
          (`epigraph_engine::hypothesis_loop::hypothesis_status`, after reading the hypothesis \
-         through the viewer) decides which edges it sees. Moved from the route and the \
+         through the viewer) decides which rows it sees. Moved from the route and the \
          `hypothesis` command (backlog 2e64b8a2).",
     ),
     (
         "analysis.rs",
         "insert",
-        "INSERT of one `analyses` row. `analyses` has no tenancy columns and no row security \
-         (`F-SHARD6-A1`), so there is no predicate for a viewer to add; the caller gates on the \
-         hypothesis first. Widened from `&PgPool` so \
+        "INSERT of one `analyses` row. It reads nothing: 462's stamp derives the pair from \
+         the conclusions and the row policy admits it only into a group the stamped session \
+         writes. Widened from `&PgPool` so \
          `epigraph_engine::hypothesis_loop::analyze` files the analysis on the transaction that \
          writes its evidence, edges and BBA (backlog 2e64b8a2). SCOPE: executor only; the SQL is \
          unchanged.",

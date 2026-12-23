@@ -736,6 +736,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "assign_claim_to_frame",
         &["FrameRepository::assign_claim"],
     ),
+    // gated / write (backlog 75d6dd3c): each concluded claim is read through the
+    // viewer first (`require_readable_claim`, 404); the analysis and its edges
+    // are written on one `AppState::write_as` transaction, where the row
+    // policies admit them only into a group the caller writes (migration 462).
+    (
+        "crud.rs",
+        "create_analysis",
+        &["AnalysisRepository::persist_bundle"],
+    ),
     // stamped / write (backlog 73d4f7ff): the claim's viewer-spliced
     // pre-read, the author-key read (agents are untenanted), the evidence with
     // its `supports` edge and the best-effort `DERIVED_FROM` edge run on ONE

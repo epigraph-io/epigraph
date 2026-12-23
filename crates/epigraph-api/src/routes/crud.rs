@@ -462,7 +462,7 @@ pub async fn create_evidence(
         let hash = blake3::hash(&content_hash);
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+            &viewer,
             auth,
             "evidence",
             evidence_id,
@@ -604,7 +604,7 @@ pub async fn update_evidence(
         let hash = blake3::hash(id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+            &viewer,
             auth,
             "evidence",
             id,
@@ -813,7 +813,7 @@ pub async fn create_reasoning_trace(
     let hash = blake3::hash(trace_id.as_bytes());
     if let Err(e) = crate::middleware::provenance::record_provenance(
         &state,
-        crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+        &viewer,
         auth,
         "trace",
         trace_id,
@@ -892,8 +892,18 @@ pub struct CreateAnalysisResponse {
 /// Create a new analysis record with links to evidence and claims
 ///
 /// POST /api/v1/analyses
+///
+/// `claim_ids` are the claims the analysis concludes on, and whoever can read
+/// them can read the analysis (migration 462). Without any, it is readable to
+/// the caller's own group only.
+///
+/// # Errors
+/// `404` for a concluded claim the caller cannot read, as for a missing one;
+/// `403` when a concluded claim is private to a group the caller does not
+/// write.
 #[cfg(feature = "db")]
 pub async fn create_analysis(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
     Json(request): Json<CreateAnalysisRequest>,
@@ -931,28 +941,42 @@ pub async fn create_analysis(
 
     let claim_ids = request.claim_ids.unwrap_or_default();
 
-    // Persist analysis + edges atomically
+    for claim_id in &claim_ids {
+        require_readable_claim(&state, &viewer, *claim_id).await?;
+    }
+
+    // Persist analysis + edges atomically, on the caller's stamped
+    // transaction: the row policy admits the analysis only into a group the
+    // caller writes.
     // Its `concludes` / `interpreted_by` edges are attested at INSERT with the
     // API's own key (backlog dae795f8), `None` when this API has none
     // configured.
+    let failed = |e: epigraph_db::DbError| {
+        if super::experiment_loop::row_security_refused("create_analysis", &e) {
+            return crate::errors::write_refused("analysis");
+        }
+        ApiError::DatabaseError {
+            message: format!("Failed to persist analysis bundle: {e}"),
+        }
+    };
+    let mut tx = state.write_as(&viewer, "create_analysis").await?;
     let analysis_id = AnalysisRepository::persist_bundle(
-        &state.db_pool,
+        &mut tx,
         state.edge_signing_key(),
         &analysis,
         &claim_ids,
         &request.input_evidence_ids,
     )
     .await
-    .map_err(|e| ApiError::DatabaseError {
-        message: format!("Failed to persist analysis bundle: {e}"),
-    })?;
+    .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
 
     // Record provenance
     if let Some(axum::Extension(ref auth)) = auth_ctx {
         let hash = blake3::hash(analysis_id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::PublicKindPool(&state.db_pool),
+            &viewer,
             auth,
             "analysis",
             analysis_id,
@@ -1112,7 +1136,7 @@ pub async fn upsert_cluster(
         let hash = blake3::hash(request.claim_id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+            &viewer,
             &auth,
             "claim",
             request.claim_id,
@@ -1211,7 +1235,7 @@ pub async fn assign_claim_to_frame(
         let hash = blake3::hash(request.claim_id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+            &viewer,
             &auth,
             "frame",
             frame_id,

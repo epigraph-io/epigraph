@@ -710,6 +710,57 @@ async fn a_restricted_hypothesis_takes_its_experiments_with_it_and_reverse_resto
     assert_eq!(row(&pool, "experiment_results", res).await, publ(WORLD));
 }
 
+/// Migration 462: an analysis carries the pair its concluded claim decides, so
+/// restricting that claim takes the analysis into the target group and the
+/// reversal makes it public again. The batch's census accounts for the
+/// follow's UPDATE (`tables::RunsFollow`); unpredicted, it would roll the
+/// batch back. (The reversed row stays owned by the target: a public row's
+/// owner is who may write it, and the derivation keeps the one it has.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_restricted_conclusion_takes_its_analysis_with_it_and_reverse_restores_it(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let a: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, \
+                               concluded_claim_ids) \
+         VALUES ('statistical', 'method on A', 'a -> b', $1, ARRAY[$2]) RETURNING id",
+    )
+    .bind(fx.operator)
+    .bind(fx.a)
+    .fetch_one(&pool)
+    .await
+    .expect("seed analysis");
+    let visibility = || async {
+        sqlx::query_scalar::<_, String>("SELECT visibility::text FROM analyses WHERE id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .expect("analysis visibility")
+    };
+    assert_eq!(visibility().await, "public", "calibration");
+
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[fx.a]);
+    let mf = dir.join("m.jsonl");
+    let r = restrict(
+        &pool,
+        Restrict {
+            ids: &ids,
+            target: fx.target,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(row(&pool, "analyses", a).await, grp(fx.target));
+
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_eq!(visibility().await, "public", "reversed");
+}
+
 /// Backlog e7a58564: a run that crashed mid-append leaves its manifest ending
 /// in a torn line with no newline. `reown-reverse` refuses the file as it
 /// stands; with `--allow-truncated-tail` it drops that one line, says so on a

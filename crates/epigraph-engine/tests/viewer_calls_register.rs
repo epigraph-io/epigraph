@@ -344,8 +344,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write, on the caller's transaction (a route's is stamped with this
     // viewer, a command's is the maintenance connection; backlog 2e64b8a2):
-    // the evidence row, the analysis node (`analyses` is untenanted), its
-    // three edges, its BBA and the two statuses, on the hypothesis the
+    // the evidence row, the analysis node (which takes the hypothesis's
+    // tenancy, migration 462), its three edges, its BBA and the two statuses, on the hypothesis the
     // caller's gate read. keyed: `result_row` reads the one result the caller
     // named, which carries its experiment's tenancy under forced row security
     // (migration 426).
@@ -383,9 +383,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["EvidenceRepository::create"],
     ),
     // keyed: a count of the experiments, and one boolean about the analyses,
-    // of the hypothesis just read through the viewer. `experiments` and
-    // `edges` carry its tenancy under forced row security; `analyses` has
-    // none (`F-SHARD6-A1`).
+    // of the hypothesis just read through the viewer. `experiments`,
+    // `edges` and `analyses` carry their tenancy under forced row security.
     (
         "hypothesis_loop.rs",
         "hypothesis_status",

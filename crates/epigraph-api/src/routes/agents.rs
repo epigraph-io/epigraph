@@ -1448,7 +1448,7 @@ pub async fn update_agent(
         let content_hash = blake3::hash(id.as_bytes());
         if let Err(e) = crate::middleware::provenance::record_provenance(
             &state,
-            crate::middleware::provenance::ProvenanceSession::Viewer(&viewer),
+            &viewer,
             auth,
             "agent",
             id,

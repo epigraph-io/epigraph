@@ -958,7 +958,7 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// reached zero.
 /// 107 -> 94 (backlog 95c3f4fc, migration 421): every `record_provenance` row
 /// about a record is written on a transaction stamped from the caller's viewer
-/// (`ProvenanceSession::Viewer`), since 421's row security admits it only for
+/// since 421's row security admits it only for
 /// a session that reads the record (`routes/agents.rs` 5 -> 4,
 /// `routes/claims.rs` 6 -> 4, `routes/crud.rs` 22 -> 17, `routes/edges.rs`
 /// 4 -> 0 and `routes/versioning.rs` 1 -> 0, both keys DELETED:
@@ -1006,7 +1006,10 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// `assign_claim_to_frame` (`routes/crud.rs` 8 -> 2) and `create_perspective`
 /// (`routes/perspective.rs` 1 -> 0, key DELETED: `HIGH_WATER_FILES` falls by
 /// one with it) each write on one `AppState::write_as` transaction.
-const HIGH_WATER: usize = 38;
+/// 38 -> 36 (backlog 75d6dd3c): `create_analysis` writes on the caller's
+/// stamped transactions (`routes/crud.rs` 2 -> 0, key DELETED:
+/// `HIGH_WATER_FILES` falls by one with it).
+const HIGH_WATER: usize = 36;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1095,7 +1098,8 @@ const HIGH_WATER: usize = 38;
 /// 20 -> 19 when `routes/conventions.rs` reached zero (backlog d7368e01).
 /// 19 -> 18 when `routes/timeline.rs` reached zero (backlog 02b9337d).
 /// 18 -> 17 when `routes/perspective.rs` reached zero.
-const HIGH_WATER_FILES: usize = 17;
+/// 17 -> 16 when `routes/crud.rs` reached zero (backlog 75d6dd3c).
+const HIGH_WATER_FILES: usize = 16;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1271,9 +1275,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 22 -> 17 (backlog 95c3f4fc, migration 421): the provenance rows of
     // `create_evidence`, `update_evidence`, `create_reasoning_trace`,
     // `upsert_cluster` and `assign_claim_to_frame` are written on a
-    // transaction stamped from the caller's viewer. `create_analysis`'s stays
-    // on the pool (`ProvenanceSession::PublicKindPool`): 421 stamps an
-    // analysis row public, `analyses` carrying no tenancy.
+    // transaction stamped from the caller's viewer. `create_analysis`'s stayed
+    // on the pool until 462 gave `analyses` its conclusions' tenancy.
     // 17 -> 10 (backlog d7368e01): `reassign_claim` (6 sites) and
     // `assign_unthemed` (1) run on the caller's stamped connections.
     // 10 -> 8 (backlog ea506ff9): `recompute_centroids` reads nothing now; the
@@ -1281,7 +1284,9 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 8 -> 2: `update_evidence` (1), `upsert_cluster` (3) and
     // `assign_claim_to_frame` (2) each run on one `AppState::write_as`
     // transaction.
-    ("routes/crud.rs", 2),
+    // 2 -> 0 (backlog 75d6dd3c, migration 462): `create_analysis` writes the
+    // analysis and its ledger row on transactions stamped from the caller's
+    // viewer, so `routes/crud.rs` is GONE, not zeroed.
     // `routes/edges.rs` was 4 and is GONE (backlog 95c3f4fc, migration 421):
     // the provenance rows of `create_edge`, `delete_edge`, `patch_edge` and
     // `relate_claims`, the last post-commit side effects on the raw pool, are

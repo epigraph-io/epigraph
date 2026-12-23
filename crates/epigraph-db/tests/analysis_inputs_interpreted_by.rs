@@ -90,7 +90,7 @@ async fn analysis_inputs_are_the_interpreted_by_edges_and_the_legacy_array(pool:
 
     // Written today: the edge, and an empty array.
     let edge_only = AnalysisRepository::persist_bundle(
-        &pool,
+        &mut pool.acquire().await.expect("connection"),
         None,
         &record(agent, Vec::new()),
         &[claim],
@@ -99,13 +99,18 @@ async fn analysis_inputs_are_the_interpreted_by_edges_and_the_legacy_array(pool:
     .await
     .expect("edge-only analysis");
     // Legacy: the array, and no edge.
-    let array_only =
-        AnalysisRepository::persist_bundle(&pool, None, &record(agent, vec![ev[1]]), &[claim], &[])
-            .await
-            .expect("array-only analysis");
+    let array_only = AnalysisRepository::persist_bundle(
+        &mut pool.acquire().await.expect("connection"),
+        None,
+        &record(agent, vec![ev[1]]),
+        &[claim],
+        &[],
+    )
+    .await
+    .expect("array-only analysis");
     // Both, overlapping on ev[3].
     let both = AnalysisRepository::persist_bundle(
-        &pool,
+        &mut pool.acquire().await.expect("connection"),
         None,
         &record(agent, vec![ev[2], ev[3]]),
         &[claim],
@@ -152,7 +157,7 @@ async fn an_interpreted_by_edge_the_viewer_cannot_see_is_not_reported(pool: PgPo
     let hidden = fixture::seed_evidence(&pool, hidden_source, "document").await;
 
     let analysis = AnalysisRepository::persist_bundle(
-        &pool,
+        &mut pool.acquire().await.expect("connection"),
         None,
         &record(agent, Vec::new()),
         &[claim],

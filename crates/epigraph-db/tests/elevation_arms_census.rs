@@ -105,6 +105,10 @@ const ARMED_REFUSE_ONLY: &[(&str, &str)] = &[
     // claim settled carries that claim's tenancy; an elevated session reads it
     // as its plain viewer does and writes none.
     ("claim_resolutions", "T-PLAN"),
+    // T-PLAN (migration 462, backlog 75d6dd3c): an analysis carries the tenancy
+    // of the claims it concludes on; an elevated session reads it as its plain
+    // viewer does and writes none, as for experiments.
+    ("analyses", "T-PLAN"),
     // T-PAPER (migration 246, backlog 34864fb5): a paper row carries its
     // ingest's tenancy; an elevated session reads it as its plain viewer does
     // and writes none, as for workflow rows.
@@ -132,6 +136,7 @@ const ARMED_AFTER_126: &[&str] = &[
     "workflow_runs",
     "experiments",
     "experiment_results",
+    "analyses",
     "evidence_embeddings",
     "claim_resolutions",
 ];
@@ -804,6 +809,16 @@ async fn restore_126_tables(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("the 430 undo applies next");
+    // 462 re-states 426's `epigraph_node_tenancy` and 421's record oracle (the
+    // analysis arms), whose bodies their undos check, so its undo runs first.
+    let undo_462 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/462-undo.sql"),
+    )
+    .expect("462-undo.sql");
+    sqlx::raw_sql(&undo_462)
+        .execute(pool)
+        .await
+        .expect("the 462 undo applies at head");
     // 470's follow triggers name columns that 426's and 405's undos drop, so
     // 470's undo runs before theirs.
     let undo_470 = std::fs::read_to_string(
@@ -941,6 +956,7 @@ async fn rerunning_126_changes_nothing(pool: PgPool) {
         .filter(|(t, _)| !t.starts_with("harvester_"))
         .collect();
     // `restore_126_tables` runs 455's and 430's undos, which change no policy, then
+    // 462's, which drops `analyses`'s policies, then
     // 426's, which drops the `experiments` and `experiment_results` policies,
     // then 421's, which drops `provenance_log`'s, 449's, which drops
     // `evidence_embeddings` with its policies, and 420's, which drops
@@ -955,6 +971,7 @@ async fn rerunning_126_changes_nothing(pool: PgPool) {
                         t.as_str(),
                         "claim_embeddings"
                             | "provenance_log"
+                            | "analyses"
                             | "experiments"
                             | "experiment_results"
                             | "evidence_embeddings"

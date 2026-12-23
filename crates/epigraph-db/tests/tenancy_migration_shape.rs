@@ -943,6 +943,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 430 undo applies next");
+    // 462 re-states 426's `epigraph_node_tenancy` and 421's record oracle (the
+    // analysis arms), whose bodies their undos check, so its undo runs first.
+    let undo_462 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/462-undo.sql"),
+    )
+    .expect("462-undo.sql");
+    sqlx::raw_sql(&undo_462)
+        .execute(&pool)
+        .await
+        .expect("the 462 undo applies at head");
     // 470's follow triggers name columns that 426's and 405's undos drop, so
     // 470's undo runs before theirs.
     let undo_470 = std::fs::read_to_string(
@@ -1403,6 +1413,9 @@ async fn every_tier_a_table_has_both_columns(pool: PgPool) {
         // table is created empty and each row takes its resolution claim's
         // pair at INSERT, so there is nothing to back-fill and no ledger row.
         .chain(std::iter::once("claim_resolutions"))
+        // Plus migration 462's `analyses` (backlog 75d6dd3c): that migration
+        // derives every row itself, so it has no ledger row either.
+        .chain(std::iter::once("analyses"))
         .collect();
     assert_eq!(
         observed, expected,

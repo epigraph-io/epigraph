@@ -2301,6 +2301,84 @@ async fn an_experiment_edge_takes_the_exact_meet(pool: PgPool) {
     );
 }
 
+/// An analysis FOLLOWS the claim it concludes on (migration 462), as an
+/// experiment follows its hypothesis: regrouping C carries it to the target
+/// with its `concludes` edge, and an `analyzes` edge onto C's own result, which
+/// has no claim end, goes there too. The analysis of S2, which stays in SRC,
+/// stays, and its edge to C is co-owned and reported. The reversal puts every
+/// row back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_analysis_follows_its_conclusion_with_its_edges(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let c = fixture::seed_group_claim(&pool, fx.operator, fx.src, "C: SRC, concluded on").await;
+    let s2 = fixture::seed_group_claim(&pool, fx.operator, fx.src, "S2: SRC, stays").await;
+    let (_, res, _, _) = seed_experiment(&pool, c, fx.operator).await;
+    let mut analyses = Vec::new();
+    for claim in [c, s2] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, \
+                                   concluded_claim_ids) \
+             VALUES ('statistical', 'regroup method', 'a -> b', $1, ARRAY[$2]) RETURNING id",
+        )
+        .bind(fx.operator)
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("seed analysis");
+        assert_eq!(row(&pool, "analyses", id).await, grp(fx.src));
+        analyses.push(id);
+    }
+    let (a, a2) = (analyses[0], analyses[1]);
+    let e_concludes = typed_edge(&pool, a, "analysis", c, "claim").await;
+    let e_analyzes = typed_edge(&pool, a, "analysis", res, "experiment_result").await;
+    let e_other = typed_edge(&pool, a2, "analysis", c, "claim").await;
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[c]);
+    let mf = dir.join("m.jsonl");
+    let before = snapshot(&pool, true).await;
+    let r = regroup(
+        &pool,
+        Regroup {
+            ids: &ids,
+            src: fx.src,
+            dst: fx.dst,
+            operator: fx.operator,
+            manifest: &mf,
+            apply_count: Some(1),
+            extra: &[],
+        },
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert_eq!(row(&pool, "analyses", a).await, grp(fx.dst));
+    assert_eq!(row(&pool, "analyses", a2).await, grp(fx.src));
+    for e in [e_concludes, e_analyzes] {
+        assert_eq!(
+            edge(&pool, e).await,
+            (fx.dst, "group".to_string(), None),
+            "edge {e} (concludes {e_concludes}, analyzes {e_analyzes}): {}",
+            r.show()
+        );
+    }
+    assert_eq!(
+        edge(&pool, e_other).await,
+        (fx.src, "group".to_string(), Some(fx.dst))
+    );
+    assert!(
+        has_line(
+            &r.stdout,
+            "SOURCE-NODE-EDGE\t",
+            &[&e_other.to_string(), "analysis", &a2.to_string()]
+        ),
+        "{}",
+        r.show()
+    );
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    assert_same(&before, &snapshot(&pool, true).await, "analysis reversed");
+    assert_eq!(row(&pool, "analyses", a).await, grp(fx.src));
+}
+
 /// The node types the tool meets by their own row are exactly the entity
 /// types (other than claim and evidence) whose table has tenancy columns at
 /// head, and every one of them has a test above. A type that gains tenancy
@@ -2327,7 +2405,7 @@ async fn the_node_types_are_every_tenanted_entity_type(pool: PgPool) {
     assert_eq!(r.code, 0, "{}", r.show());
     assert!(
         r.stdout.lines().any(|l| l.starts_with(
-            "NODE-TYPES\tcommunity=communities,context=contexts,\
+            "NODE-TYPES\tanalysis=analyses,community=communities,context=contexts,\
              experiment=experiments,experiment_result=experiment_results,frame=frames,\
              paper=papers,perspective=perspectives,trace=reasoning_traces,\
              workflow=workflows\t"
