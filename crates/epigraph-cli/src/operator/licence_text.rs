@@ -132,7 +132,8 @@ fn is_number(word: &str) -> bool {
 /// non-commercial or no-derivatives element. The licence may be named twice
 /// (`Creative Commons Attribution-NonCommercial 4.0 (CC BY-NC 4.0)`): each
 /// naming must carry its restriction, so `CC BY 4.0 / CC BY-NC 4.0` does not
-/// count.
+/// count. Nor does a text with a number straight after `CC` or `Commons`:
+/// `CC 0` is a dedication, and it has no `BY` to be told apart by.
 fn is_restricted_cc(words: &[&str]) -> bool {
     let restricts = |w: &&str| CC_RESTRICTIONS.contains(w);
     let mut namings = words
@@ -148,6 +149,9 @@ fn is_restricted_cc(words: &[&str]) -> bool {
         && words
             .iter()
             .all(|w| CC_WORDS.contains(w) || restricts(w) || is_number(w))
+        && !words
+            .windows(2)
+            .any(|w| matches!(w[0], "CC" | "COMMONS" | "CREATIVECOMMONS") && is_number(w[1]))
         && namings.peek().is_some()
         && namings.all(|naming| naming.iter().any(restricts))
 }
@@ -230,6 +234,12 @@ mod tests {
                     "CC-NC",
                     "CC-BY-4.0 or CC-BY-NC-4.0",
                     "CC BY 4.0 / CC BY-NC 4.0",
+                    "CC 0",
+                    "CC 0 / CC BY-NC 4.0",
+                    "CC 0 1.0, CC BY-NC-ND 4.0",
+                    "CC BY-NC 4.0 / CC 0 1.0",
+                    "Creative Commons 0 / Creative Commons BY-NC",
+                    "https://creativecommons.org/licenses/by-nc/4.0/ CC 0",
                     "CC-BY-4.0 (figures CC-BY-NC-4.0)",
                     "not CC-BY-NC-4.0",
                     "CC BY 4.0, no NC",

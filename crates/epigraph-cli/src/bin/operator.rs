@@ -1597,11 +1597,15 @@ enum Command {
     /// needs --expect-count (its `to_strip`), --confirm-strip (its digest of
     /// the rows), --manifest-out (ids, hashes and the replaced signatures
     /// only), --reason, --signing-key-file and --signer.
-    /// A row is taken only when its old signature proves its signer, and a bare
-    /// `Page <n>` body only from a --bare-signer.
+    /// A row is taken only when its old signature proves its signer and that
+    /// signer is named: by --marker-signer for a `Source: ... Passage: '...'`
+    /// body, by --bare-signer for a bare `Page <n>` one. With none named,
+    /// nothing is stripped. --confirm-strip covers the signers named.
     /// Pause ingest and licence work first: a batch stops the run (exit 2)
     /// while another session has an open write on papers or edges, or when
-    /// what its rows rest on changed before its commit.
+    /// what its rows rest on changed before it read them again. A change from
+    /// that reading to the end of the commit is not seen: only the pause
+    /// covers it.
     /// NOT REVERSIBLE: ingesting the source again does not restore a stripped
     /// passage on a claim that already exists, only on claims it creates.
     /// Claims and figure rows are never touched.
@@ -1614,7 +1618,9 @@ enum Command {
         expect_count: Option<u64>,
         /// Under `--apply`, the digest the dry run prints over the rows to
         /// strip: their texts and new bodies, what says no licence permits
-        /// them, their signers, and the papers and licences read for them.
+        /// them, their signers, and the papers and licences read for them. Also
+        /// over the signers named and the ids this run takes, so give the dry
+        /// run the same --batch-size and --max-batches.
         #[arg(long)]
         confirm_strip: Option<String>,
         /// Where to write the manifest (must not exist). Required under
@@ -1637,7 +1643,14 @@ enum Command {
         /// signer's are listed with sample ids and left alone.
         #[arg(long = "bare-signer")]
         bare_signers: Vec<Uuid>,
-        /// Literature rows read per transaction.
+        /// An agent whose `Source: ... Passage: '...'` bodies may be stripped:
+        /// one whose signing key is known to be its holder's alone. Repeatable;
+        /// every other signer's are counted and left alone. A row its signature
+        /// does not prove stays, named signer or not.
+        #[arg(long = "marker-signer")]
+        marker_signers: Vec<Uuid>,
+        /// Literature rows read per transaction. The dry run prints the ids each
+        /// batch takes.
         #[arg(long, default_value_t = 1000)]
         batch_size: usize,
         /// Stop after this many committed batches.
@@ -3475,6 +3488,7 @@ async fn main_inner() -> anyhow::Result<i32> {
         signing_key_file,
         signer,
         bare_signers,
+        marker_signers,
         batch_size,
         max_batches,
         lock_timeout,
@@ -3489,7 +3503,10 @@ async fn main_inner() -> anyhow::Result<i32> {
             reason: reason.clone(),
             signing_key_file: signing_key_file.clone(),
             signer: *signer,
-            bare_signers: bare_signers.iter().copied().collect(),
+            named: evidence_strip::Named {
+                bare: bare_signers.iter().copied().collect(),
+                marker: marker_signers.iter().copied().collect(),
+            },
             batch_size: *batch_size,
             max_batches: *max_batches,
             lock_timeout: lock_timeout.clone(),

@@ -16,12 +16,20 @@
 //!   only when its signer is one `--bare-signer` names. The census lists bare
 //!   rows by signer with sample ids to choose from.
 //!
+//! A MARKER row's signer must be named too, with `--marker-signer`: with none
+//! named, no marker row is stripped. Which keys anyone can compute is only
+//! partly recognised, so it is the operator who says whose rows go. Naming adds
+//! nothing to the proof below: a named signer's unproven row is held.
+//!
 //! Any client could have written either shape, and a `signer_id` alone is a
 //! claim, not a proof. So a row of either is HELD unless its old signature
 //! verifies under a key of its signer that the claim and edge verifiers admit
 //! for the row's date ([`admitted_signature_keys`]): not a revoked or pending
-//! key, nor one outside its window. A key that is any agent's `seed-derived`
-//! or placeholder key proves nothing, whatever row carries it.
+//! key, nor one outside its window. And a key recognised as computable proves
+//! nothing, whatever row carries it: an agent's `seed-derived` or placeholder
+//! key, one an agent's recorded name, ORCID or model and prompt hash gives, or a
+//! former built-in default, whatever its `key_kind` says (`Holder::gives`).
+//! That recognition is partial.
 //!
 //! Both only when no paper row under the row's DOI (every stored spelling,
 //! every scope) has a licence that permits retention
@@ -51,6 +59,15 @@
 //! any other text (an open licence in another spelling, a sentence) holds the
 //! row until somebody normalises it. The census prints every distinct text,
 //! how it was read and for how many rows.
+//!
+//! For each reason a row is held the census prints the rows, the distinct
+//! signers they name and how many of each signer's keys are computable, that
+//! is, not its holder's alone ([`Keys`]). It only counts: no option takes a
+//! row held for want of a proof. The same is printed for the signers of the rows
+//! to strip, and for every proven row whether an enrolled key proved it or only
+//! the agent's own ([`Rows`]). It also prints how many prompt snapshots it read
+//! for those signers: a role that may read the table but is shown none of its
+//! rows gets no error, only a count that is too low.
 //!
 //! The strip cannot be undone from the graph, so the match is exact and
 //! everything else is counted and left alone: a sealed row, a row whose
@@ -104,18 +121,23 @@
 //! agent now. Nothing is ever registered. Batches run in evidence-id order,
 //! each in its own transaction; its lines are `fsync`ed to the manifest BEFORE
 //! its COMMIT and a `committed_batch` line follows it. `--max-batches` stops
-//! early, and a re-run (new count, new manifest) takes the rest. A run holds
+//! early, and a re-run (new count, new manifest) takes the rest. The dry run
+//! prints the ids of every batch an apply with its `--batch-size` and
+//! `--max-batches` takes ([`Census::batches`]). A run holds
 //! the advisory lock [`LOCK_NAME`]. One `security_events` row per run.
 //!
-//! `--confirm-strip` takes the digest the dry run printed over every row to
-//! strip: its id, the body it holds, the body it would get, its basis, the
+//! `--confirm-strip` takes the digest the dry run printed over the signers it
+//! named, of either shape, the ids those batches take, and every row to strip:
+//! its id, the body it holds, the body it would get, its basis, the
 //! signature that proved its signer, and the id, key and licence of each paper
 //! row read for it (`Strip::fingerprint`). The papers asserting its claim are
 //! read, and so covered, unless a licence recorded under its DOI answers: then
 //! they do not bear on it. `--apply` takes its own census and refuses unless
 //! the count and the digest are the dry run's; then each batch strips only rows
 //! for which all of it still holds. A row that becomes strippable or rests on
-//! something else meanwhile is counted and left for the next run. In the
+//! something else meanwhile is counted and left for the next run. So is, under
+//! a count of its own, a row the census took unchanged for a later batch than
+//! this run's last, when rows gone before it bring it into a page. In the
 //! other direction, each batch locks its rows, then the paper rows whose
 //! licence it relies on, and only then reads the licences it acts on: one
 //! recorded before that is honoured, and one being recorded is waited for.
@@ -130,9 +152,13 @@
 //! papers, edges and keys and judges its rows a second time: a paper or an
 //! edge committed since stops the run the same way (`recheck`).
 //!
-//! What stays open is the time between that reading and the end of the COMMIT:
-//! one manifest `fsync` and the commit itself. A licensed paper or `asserts`
-//! edge committed in it does not save the passage. Only the pause closes that.
+//! What stays open is the time from the start of that second reading of the
+//! papers to the end of the COMMIT: the reading itself, the edges and keys
+//! read after it, the judging of every row of the batch (each signature
+//! verified), the manifest's `fsync` and the commit. It grows with the batch
+//! and with the number of papers. A licensed paper committed in it does not
+//! save the passage, nor does an `asserts` edge committed after the edges were
+//! read. Only pausing ingest and licence work covers that time.
 //!
 //! The manifest holds ids, hashes and signatures only, never a title or a
 //! passage.
@@ -147,13 +173,18 @@
 use super::licence_text::{self, Reading};
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
+use ed25519_dalek::VerifyingKey;
 use epigraph_crypto::{
-    AgentSigner, ContentHasher, SignatureScheme, SignatureVerifier, SignedEntity,
+    keypair_from_llm_agent_prehashed, AgentSigner, ContentHasher, SignatureScheme,
+    SignatureVerifier, SignedEntity,
 };
+use epigraph_db::repos::agent::KEY_KIND_SEED_DERIVED;
 use epigraph_db::repos::agent_key::{admitted_signature_keys, KeyAdmissionEnd, KeyLifecycle};
+use epigraph_db::repos::agent_lookup::derived_key_evidence;
 use epigraph_db::repos::paper::{
     canonical_document_key, document_identity_key, is_bare_doi, is_placeholder_document_key,
 };
+use epigraph_db::repos::system_agent::SystemAgentRole;
 use epigraph_db::AgentKeyRepository;
 use epigraph_ingest::common::licence::withheld_passage_body;
 use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
@@ -166,6 +197,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use uuid::Uuid;
+
+/// The name the default signer of `ingest-document` was derived from before
+/// backlog bfc2eff8 removed it (`keypair_from_name`).
+pub const LEGACY_DEFAULT_SIGNER_NAME: &str = "document-ingest-cli";
 
 /// The manifest's `manifest` key.
 pub const OPERATION: &str = "strip-evidence-passages";
@@ -184,6 +219,25 @@ pub const NO_TITLE: &str = "title not recorded";
 const PASSAGE_OPEN: &str = "Passage: '";
 const KEY_FILE_MAX_BYTES: u64 = 1024;
 
+/// The signers whose rows a run may strip, by the shape of the row. Naming one
+/// proves nothing about its rows ([`Proof`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// Those whose BARE rows are the CLI's passages, not a note.
+    pub bare: BTreeSet<Uuid>,
+    /// Those whose MARKER rows may go.
+    pub marker: BTreeSet<Uuid>,
+}
+
+impl Named {
+    /// The flags that name them again.
+    fn flags(&self) -> String {
+        let bare = self.bare.iter().map(|a| format!(" --bare-signer {a}"));
+        let marker = self.marker.iter().map(|a| format!(" --marker-signer {a}"));
+        bare.chain(marker).collect()
+    }
+}
+
 /// The run's options.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -195,8 +249,7 @@ pub struct Options {
     pub reason: String,
     pub signing_key_file: Option<PathBuf>,
     pub signer: Option<Uuid>,
-    /// The signers whose BARE rows are the CLI's passages, not a note.
-    pub bare_signers: BTreeSet<Uuid>,
+    pub named: Named,
     pub batch_size: usize,
     pub max_batches: Option<usize>,
     pub lock_timeout: String,
@@ -655,7 +708,8 @@ impl Basis {
 impl Strip {
     /// The BLAKE3 of everything this verdict rests on: the body held and the
     /// body to be written, the shape, the basis, the signature that proved the
-    /// signer, and each paper row read with its key and licence.
+    /// signer and the kind of key it did so under, and each paper row read with
+    /// its key and licence.
     fn fingerprint(&self) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         let mut field = |bytes: &[u8]| {
@@ -668,6 +722,7 @@ impl Strip {
         field(self.basis.label().as_bytes());
         field(self.signer().as_bytes());
         field(self.old_signature.as_deref().unwrap_or_default());
+        field(&[u8::from(self.proof == Proof::Proven { enrolled: true })]);
         for p in &self.read {
             field(p.role.as_bytes());
             field(p.id.as_bytes());
@@ -699,7 +754,7 @@ enum Verdict {
     Leave(&'static str),
     /// Left alone, under this census label, and still holding text no licence
     /// is shown to permit: the row and the BLAKE3 of that text.
-    Held(&'static str, Uuid, [u8; 32]),
+    Held(&'static str, Uuid, [u8; 32], Option<Uuid>),
     Withheld,
 }
 
@@ -708,6 +763,7 @@ const LEAVE_ASSERTER: &str =
     "licensed: its DOI names no paper, and a paper asserting its claim permits retention";
 const HELD_UNNAMED: &str =
     "a bare Page/Full document body whose signer --bare-signer does not name";
+const HELD_UNNAMED_MARKER: &str = "a proven marker body whose signer --marker-signer does not name";
 const HELD_UNSETTLED: &str =
     "placeholder DOI: the papers asserting its claim do not settle its licence";
 
@@ -774,7 +830,7 @@ async fn read_asserters(
 async fn judge(
     conn: &mut PgConnection,
     papers: &Papers,
-    bare_signers: &BTreeSet<Uuid>,
+    named: &Named,
     rows: Vec<EvidenceRow>,
 ) -> anyhow::Result<Vec<Verdict>> {
     // Whose licence its DOI does not answer.
@@ -807,14 +863,7 @@ async fn judge(
                 .twins(&doi)
                 .chain(asserting.iter().flat_map(|a| papers.twins(&a.paper.doi)))
                 .collect();
-            judge_row(
-                r,
-                papers.under(&doi),
-                &twins,
-                asserting,
-                bare_signers,
-                &keys,
-            )
+            judge_row(r, papers.under(&doi), &twins, asserting, named, &keys)
         })
         .collect())
 }
@@ -824,7 +873,7 @@ fn judge_row(
     papers: &[Paper],
     twins: &[&Paper],
     asserting: &[Asserter],
-    bare_signers: &BTreeSet<Uuid>,
+    named: &Named,
     keys: &SignerKeys,
 ) -> Verdict {
     let Some(body) = r.raw_content.as_deref() else {
@@ -837,7 +886,7 @@ fn judge_row(
         return Verdict::Leave("an empty body");
     }
     let text_hash = ContentHasher::hash(body.as_bytes());
-    let held = |label| Verdict::Held(label, r.id, text_hash);
+    let held = |label| Verdict::Held(label, r.id, text_hash, r.signer_id);
     let doi = r.doi.as_deref().unwrap_or("");
     let target = r.target.as_deref().unwrap_or("");
     let shape = classify(body, doi, target);
@@ -907,7 +956,9 @@ fn judge_row(
     };
     let key = canonical_document_key(doi);
     let basis = Basis::of(&key, &answering);
-    let named = kind == "marker" || r.signer_id.is_some_and(|a| bare_signers.contains(&a));
+    let bare = kind == "bare";
+    let of_shape = if bare { &named.bare } else { &named.marker };
+    let is_named = r.signer_id.is_some_and(|a| of_shape.contains(&a));
     let strip = Box::new(Strip {
         id: r.id,
         claim: r.claim_id,
@@ -957,10 +1008,13 @@ fn judge_row(
         Verdict::Kept(HELD_ASSERTER, strip)
     } else if strip.basis.holds() {
         Verdict::Kept(strip.basis.label(), strip)
-    } else if !named {
+    } else if bare && !is_named {
         Verdict::Kept(HELD_UNNAMED, strip)
     } else if let Some(label) = strip.proof.holds() {
         Verdict::Kept(label, strip)
+    } else if !is_named {
+        // After the proof: these are the rows naming their signer would take.
+        Verdict::Kept(HELD_UNNAMED_MARKER, strip)
     } else {
         Verdict::Strip(strip)
     }
@@ -996,10 +1050,14 @@ type Confirmed = BTreeMap<Uuid, [u8; 32]>;
 /// The read-only census.
 #[derive(Debug, Default, Clone)]
 pub struct Census {
+    /// The signers it was taken for.
+    pub named: Named,
     /// Rows `--apply` strips.
     pub to_strip: u64,
     /// Those rows: an applied run strips no other.
     confirmed: Confirmed,
+    /// How many literature rows precede each of them in id order.
+    position: BTreeMap<Uuid, usize>,
     pub by_kind: BTreeMap<&'static str, u64>,
     /// The rows of [`Self::to_strip`], and those a [`Basis`] holds, by basis.
     pub by_basis: BTreeMap<Basis, Answered>,
@@ -1007,7 +1065,7 @@ pub struct Census {
     /// recorded, with how each was read and the rows it was read for.
     pub licences: BTreeMap<(Reading, String), u64>,
     /// Of [`Self::to_strip`], by the agent whose signature is replaced.
-    pub by_signer: BTreeMap<String, u64>,
+    pub by_signer: BTreeMap<Option<Uuid>, Rows>,
     /// Of [`Self::to_strip`], rows whose stored vector is cleared.
     pub vectors: u64,
     /// Of [`Self::to_strip`], rows whose new body names [`NO_TITLE`].
@@ -1017,7 +1075,11 @@ pub struct Census {
     pub left: BTreeMap<&'static str, u64>,
     /// Left alone while holding text no licence is shown to permit: what this
     /// verb does not take and someone still has to settle.
-    pub held: BTreeMap<&'static str, Tally>,
+    pub held: BTreeMap<&'static str, Held>,
+    /// The keys of the signers of [`Self::by_signer`] and [`Self::held`].
+    pub keys: BTreeMap<Uuid, Keys>,
+    /// The distinct prompt snapshots read for them.
+    pub snapshots: usize,
     /// Every row of [`Self::held`]: the hash of the text it holds, and its
     /// label.
     held_rows: BTreeMap<Uuid, (String, &'static str)>,
@@ -1025,6 +1087,54 @@ pub struct Census {
     pub bare: BTreeMap<String, Bare>,
     /// Figure rows holding an image or caption (never touched).
     pub figures: i64,
+}
+
+/// The rows held for one reason.
+#[derive(Debug, Default, Clone)]
+pub struct Held {
+    pub rows: Tally,
+    /// Rows by the signer they name, if any: a claim, not a proof.
+    pub signers: BTreeMap<Option<Uuid>, Rows>,
+}
+
+/// One signer's rows, and how many of them each kind of key proves
+/// ([`Proof::Proven`]); the others are not proven, or were not asked.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Rows {
+    pub n: u64,
+    pub enrolled: u64,
+    pub own: u64,
+}
+
+impl Rows {
+    fn add(&mut self, proof: Option<Proof>) {
+        self.n += 1;
+        if let Some(Proof::Proven { enrolled }) = proof {
+            self.enrolled += u64::from(enrolled);
+            self.own += u64::from(!enrolled);
+        }
+    }
+}
+
+/// How many signing keys an agent has or had, whatever their status, and how
+/// many of them are declared `seed-derived` or recognised as derived
+/// (`Holder::gives`). A derivation from something no longer recorded is not
+/// recognised, so `computable` may be too low.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Keys {
+    pub all: usize,
+    pub computable: usize,
+}
+
+impl std::fmt::Display for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.computable, self.all) {
+            (_, 0) => f.write_str("no signing key"),
+            (0, _) => f.write_str("key not known to be computable"),
+            (c, all) if c == all => f.write_str("key computable"),
+            (c, all) => write!(f, "{c} of {all} keys computable"),
+        }
+    }
 }
 
 /// The rows of one [`Basis`].
@@ -1061,6 +1171,8 @@ pub struct Bare {
 struct AgentKeys {
     /// `agents.public_key`, when it is a signature verifier.
     bare: Option<Vec<u8>>,
+    /// `agents.public_key`, when it is `seed-derived`: it verifies nothing.
+    seed: Option<Vec<u8>>,
     /// (key, type, status, valid from, valid until) of each `agent_keys` row.
     rows: Vec<KeyRow>,
 }
@@ -1079,22 +1191,119 @@ struct SignerKeys {
     of: HashMap<Uuid, AgentKeys>,
     /// Those of them that are some agent's `seed-derived` or placeholder key,
     /// whatever row carries them: anyone can compute the private half of the
-    /// first, and the second has none.
+    /// first, and the second has none. And those of small order.
     no_proof: HashSet<Vec<u8>>,
+    /// Those of them that [`Holder::gives`].
+    derived: HashSet<Vec<u8>>,
+    /// The distinct (agent, model, prompt hash) read of their holders.
+    snapshots: usize,
+}
+
+impl SignerKeys {
+    fn count(&self, agent: Uuid) -> Keys {
+        let keys: HashSet<&Vec<u8>> = self
+            .of
+            .get(&agent)
+            .into_iter()
+            .flat_map(|own| {
+                let own_key = own.bare.iter().chain(&own.seed);
+                own_key.chain(own.rows.iter().map(|row| &row.0))
+            })
+            .collect();
+        let computable = |key: &&&Vec<u8>| {
+            self.no_proof.contains(key.as_slice()) || self.derived.contains(key.as_slice())
+        };
+        Keys {
+            all: keys.len(),
+            computable: keys.iter().filter(computable).count(),
+        }
+    }
+}
+
+/// An agent holding a key, and what its row records that a key may be derived
+/// from.
+#[derive(Debug, sqlx::FromRow)]
+struct Holder {
+    id: Uuid,
+    public_key: Vec<u8>,
+    key_kind: String,
+    display_name: Option<String>,
+    orcid: Option<String>,
+    llm_model: Option<String>,
+    llm_prompt_hash: Option<String>,
+    /// The (model, prompt hash) of each of its prompt snapshots.
+    #[sqlx(skip)]
+    prompts: Vec<(String, String)>,
+}
+
+/// The spellings of an ORCID iD a key may have been derived from: as recorded,
+/// bare, and as a URL.
+fn orcid_forms(recorded: &str) -> Vec<String> {
+    let recorded = recorded.trim();
+    let bare = recorded.trim_end_matches('/');
+    let bare = bare.rsplit('/').next().unwrap_or(bare).to_ascii_uppercase();
+    vec![
+        recorded.to_string(),
+        format!("https://orcid.org/{bare}"),
+        format!("http://orcid.org/{bare}"),
+        bare,
+    ]
+}
+
+impl Holder {
+    /// Whether `key` is the one this agent's recorded name (as an author's or
+    /// an organisation's), ORCID or model and prompt hash gives. `key_kind`
+    /// does not say so of every such key: rows older than it read `ed25519`.
+    /// Recognition is PARTIAL, and meant to be: a `false` does not say that only
+    /// its holder has the key. `--marker-signer` and `--bare-signer` are what
+    /// keeps a signer the operator has not vouched for out of a run.
+    fn gives(&self, key: &[u8]) -> bool {
+        let org = self
+            .display_name
+            .as_deref()
+            .map(|name| format!("org:{}", name.trim()));
+        let orcids = self.orcid.as_deref().map(orcid_forms).unwrap_or_default();
+        let recorded = self.llm_model.as_ref().zip(self.llm_prompt_hash.as_ref());
+        let mut prompts = recorded
+            .into_iter()
+            .chain(self.prompts.iter().map(|(model, hash)| (model, hash)));
+        derived_key_evidence(key, self.display_name.as_deref(), None).0
+            || derived_key_evidence(key, org.as_deref(), None).0
+            || orcids
+                .iter()
+                .any(|orcid| derived_key_evidence(key, None, Some(orcid)).1)
+            || prompts.any(|(model, hash)| {
+                [hash.clone(), hash.trim().to_ascii_lowercase()]
+                    .iter()
+                    .any(|hash| {
+                        let derived = keypair_from_llm_agent_prehashed(model, hash);
+                        derived.public_key().as_slice() == key
+                    })
+            })
+    }
+}
+
+/// Whether `key` is a built-in default: the document ingest's, or a system
+/// agent's from before it had one of its own.
+fn is_builtin_key(key: &[u8]) -> bool {
+    derived_key_evidence(key, Some(LEGACY_DEFAULT_SIGNER_NAME), None).0
+        || SystemAgentRole::REGISTRABLE
+            .iter()
+            .any(|role| role.legacy_public_key().as_slice() == key)
+}
+
+/// Whether `key` is a small-order point: one signature under it can be valid for
+/// any message, so none needs a private key.
+fn is_small_order_key(key: &[u8]) -> bool {
+    <&[u8; 32]>::try_from(key)
+        .ok()
+        .and_then(|key| VerifyingKey::from_bytes(key).ok())
+        .is_some_and(|key| key.is_weak())
 }
 
 async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::Result<SignerKeys> {
     let agents: Vec<Uuid> = agents.iter().copied().collect();
     let mut out = SignerKeys::default();
-    let bare: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, public_key FROM public.agents WHERE id = ANY($1) AND key_kind = 'ed25519'",
-    )
-    .bind(&agents)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (agent, key) in bare {
-        out.of.entry(agent).or_default().bare = Some(key);
-    }
     type Row = (
         Uuid,
         Vec<u8>,
@@ -1102,13 +1311,10 @@ async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::
         String,
         DateTime<Utc>,
         Option<DateTime<Utc>>,
-        bool,
     );
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT k.agent_id, k.public_key, lower(btrim(k.key_type)), lower(btrim(k.status)), \
-                k.valid_from, k.valid_until, \
-                EXISTS (SELECT 1 FROM public.agents a \
-                         WHERE a.public_key = k.public_key AND a.key_kind <> 'ed25519') \
+                k.valid_from, k.valid_until \
            FROM public.agent_keys k \
           WHERE k.agent_id = ANY($1) \
             AND lower(btrim(k.key_type)) IN ('signing', 'identity-legacy') \
@@ -1117,12 +1323,58 @@ async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::
     .bind(&agents)
     .fetch_all(&mut *conn)
     .await?;
-    for (agent, key, key_type, status, from, until, no_proof) in rows {
-        if no_proof {
-            out.no_proof.insert(key.clone());
-        }
+    let enrolled: Vec<&[u8]> = rows.iter().map(|row| row.1.as_slice()).collect();
+    // The agents themselves, and those whose own key one of them enrolled.
+    let mut holders: Vec<Holder> = sqlx::query_as(
+        "SELECT id, public_key, key_kind, display_name, orcid, \
+                properties->>'llm_model' AS llm_model, \
+                properties->>'llm_prompt_hash' AS llm_prompt_hash \
+           FROM public.agents WHERE id = ANY($1) OR public_key = ANY($2)",
+    )
+    .bind(&agents)
+    .bind(&enrolled)
+    .fetch_all(&mut *conn)
+    .await?;
+    let ids: Vec<Uuid> = holders.iter().map(|h| h.id).collect();
+    let snapshots: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT s.agent_id, s.model, s.prompt_hash \
+           FROM public.agent_prompt_snapshots s WHERE s.agent_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    out.snapshots = snapshots.len();
+    let mut prompts: HashMap<Uuid, Vec<(String, String)>> = HashMap::new();
+    for (agent, model, hash) in snapshots {
+        prompts.entry(agent).or_default().push((model, hash));
+    }
+    for holder in &mut holders {
+        holder.prompts = prompts.remove(&holder.id).unwrap_or_default();
+    }
+    for (agent, key, key_type, status, from, until) in rows {
         let keys = out.of.entry(agent).or_default();
         keys.rows.push((key, key_type, status, from, until));
+    }
+    for holder in &holders {
+        if holder.key_kind != "ed25519" {
+            out.no_proof.insert(holder.public_key.clone());
+            if holder.key_kind == KEY_KIND_SEED_DERIVED && agents.contains(&holder.id) {
+                out.of.entry(holder.id).or_default().seed = Some(holder.public_key.clone());
+            }
+        } else if agents.contains(&holder.id) {
+            out.of.entry(holder.id).or_default().bare = Some(holder.public_key.clone());
+        }
+    }
+    for (agent, own) in &out.of {
+        for key in own.bare.iter().chain(own.rows.iter().map(|row| &row.0)) {
+            let gives = |h: &Holder| (h.id == *agent || h.public_key == *key) && h.gives(key);
+            if is_small_order_key(key) {
+                out.no_proof.insert(key.clone());
+            }
+            if is_builtin_key(key) || holders.iter().any(gives) {
+                out.derived.insert(key.clone());
+            }
+        }
     }
     Ok(out)
 }
@@ -1130,12 +1382,19 @@ async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::
 /// Whether a row's signature proves the agent its `signer_id` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Proof {
-    Proven,
+    /// Under a `signing` key enrolled for that agent, or only under the
+    /// agent's own key (`agents.public_key`, now or as recorded when keys were
+    /// first enrolled).
+    Proven {
+        enrolled: bool,
+    },
     Unsigned,
     /// Under no key of that agent.
     NoKey,
     /// Under a key anyone can compute.
     Computable,
+    /// Under a key derived from what is recorded of an agent.
+    Derived,
     /// Under a key of that agent the signature verifiers do not admit for the
     /// row's date.
     NotAdmitted,
@@ -1174,6 +1433,7 @@ impl Proof {
         let Some(key) = own
             .bare
             .iter()
+            .chain(&own.seed)
             .chain(own.rows.iter().map(|row| &row.0))
             .find(|key| signed_by(key))
         else {
@@ -1181,6 +1441,9 @@ impl Proof {
         };
         if keys.no_proof.contains(key) {
             return Self::Computable;
+        }
+        if keys.derived.contains(key) {
+            return Self::Derived;
         }
         let rows: Vec<KeyLifecycle<'_>> = own
             .rows
@@ -1193,25 +1456,32 @@ impl Proof {
                 valid_until: *until,
             })
             .collect();
-        if admitted_signature_keys(&rows, own.bare.as_deref(), r.created_at)
+        let admitted = admitted_signature_keys(&rows, own.bare.as_deref(), r.created_at);
+        let mut by_key = admitted
             .iter()
-            .any(|admitted| admitted.key == key.as_slice())
-        {
-            Self::Proven
-        } else {
-            Self::NotAdmitted
+            .filter(|a| a.key == key.as_slice())
+            .peekable();
+        if by_key.peek().is_none() {
+            return Self::NotAdmitted;
+        }
+        Self::Proven {
+            enrolled: by_key.any(|a| a.kind == "signing"),
         }
     }
 
     /// The label a row without a proof is held under.
     const fn holds(self) -> Option<&'static str> {
         match self {
-            Self::Proven => None,
+            Self::Proven { .. } => None,
             Self::Unsigned => Some("not provably its signer's: unsigned"),
             Self::NoKey => Some("not provably its signer's: signed under no key of that agent"),
             Self::Computable => {
                 Some("not provably its signer's: signed under a key anyone can compute")
             }
+            Self::Derived => Some(
+                "not provably its signer's: signed under a key derived from a recorded name, \
+                 ORCID or model, or a former default",
+            ),
             Self::NotAdmitted => Some(
                 "not provably its signer's: signed under a key of that agent that is revoked, \
                  pending, or outside its window at the row's date",
@@ -1224,24 +1494,80 @@ impl Census {
     /// Rows left alone that still hold text no licence is shown to permit.
     #[must_use]
     pub fn still_holding(&self) -> u64 {
-        self.held.values().map(|t| t.n).sum()
+        self.held.values().map(|h| h.rows.n).sum()
     }
 
-    fn hold(&mut self, label: &'static str, id: Uuid, text_hash: &[u8]) {
-        self.held.entry(label).or_default().add(id);
+    fn hold(
+        &mut self,
+        label: &'static str,
+        id: Uuid,
+        text_hash: &[u8],
+        signer: Option<Uuid>,
+        proof: Option<Proof>,
+    ) {
+        let held = self.held.entry(label).or_default();
+        held.rows.add(id);
+        held.signers.entry(signer).or_default().add(proof);
         self.held_rows.insert(id, (hex::encode(text_hash), label));
     }
 
-    /// Over every row to strip, in id order: its id and everything its verdict
-    /// rests on (`Strip::fingerprint`).
+    /// The rows each committed batch of an apply takes: a batch reads the next
+    /// `size` literature rows, and one that strips none of them does not count
+    /// towards `max`.
     #[must_use]
-    pub fn digest(&self) -> String {
+    pub fn batches(&self, size: usize, max: Option<usize>) -> Vec<Vec<Uuid>> {
+        let mut out: BTreeMap<usize, Vec<Uuid>> = BTreeMap::new();
+        for (id, position) in &self.position {
+            out.entry(position / size.max(1)).or_default().push(*id);
+        }
+        out.into_values().take(max.unwrap_or(usize::MAX)).collect()
+    }
+
+    /// Over the signers named, the ids `batches` take, and every row to strip,
+    /// in id order: its id and everything its verdict rests on
+    /// (`Strip::fingerprint`).
+    #[must_use]
+    pub fn digest(&self, batches: &[Vec<Uuid>]) -> String {
         let mut h = blake3::Hasher::new();
+        for signers in [&self.named.bare, &self.named.marker] {
+            h.update(&(signers.len() as u64).to_le_bytes());
+            for signer in signers {
+                h.update(signer.as_bytes());
+            }
+        }
+        h.update(&(batches.iter().map(Vec::len).sum::<usize>() as u64).to_le_bytes());
+        for id in batches.iter().flatten() {
+            h.update(id.as_bytes());
+        }
         for (id, fingerprint) in &self.confirmed {
             h.update(id.as_bytes());
             h.update(fingerprint);
         }
         h.finalize().to_hex().to_string()
+    }
+
+    /// A line for each signer, most rows first: its rows, its keys, and which
+    /// kind of key proves those of its rows that are proven.
+    fn signer_lines(&self, indent: &str, signers: &BTreeMap<Option<Uuid>, Rows>) -> Vec<String> {
+        let mut signers: Vec<_> = signers.iter().collect();
+        signers.sort_by_key(|(_, rows)| std::cmp::Reverse(rows.n));
+        let line = |(signer, rows): (&Option<Uuid>, &Rows)| {
+            let Some(agent) = signer else {
+                return format!("{indent}no signer: {} row(s)", rows.n);
+            };
+            let keys = self.keys.get(agent).copied().unwrap_or_default();
+            let mut line = format!("{indent}{agent}: {} row(s), {keys}", rows.n);
+            for (n, by) in [
+                (rows.enrolled, "an enrolled key"),
+                (rows.own, "only the agent's own key"),
+            ] {
+                if n > 0 {
+                    line.push_str(&format!("; {n} proven by {by}"));
+                }
+            }
+            line
+        };
+        signers.into_iter().map(line).collect()
     }
 
     fn read_licences(&mut self, s: &Strip) {
@@ -1266,7 +1592,7 @@ impl Census {
         let entry = self.bare.entry(s.signer()).or_default();
         entry.named = named;
         entry.rows.add(s.id);
-        entry.unproven += u64::from(s.proof != Proof::Proven);
+        entry.unproven += u64::from(s.proof.holds().is_some());
     }
 }
 
@@ -1276,7 +1602,7 @@ impl Census {
 /// A statement fails (including `statement_timeout`).
 pub async fn census(
     conn: &mut PgConnection,
-    bare_signers: &BTreeSet<Uuid>,
+    named: &Named,
     statement_timeout: &str,
 ) -> anyhow::Result<Census> {
     let mut tx = conn.begin().await?;
@@ -1297,24 +1623,34 @@ pub async fn census(
         )
         .fetch_one(&mut *tx)
         .await?,
+        named: named.clone(),
         ..Census::default()
     };
     let mut after = Uuid::nil();
+    let mut read = 0;
     loop {
         let rows = page(&mut tx, after, MAX_BATCH).await?;
         let Some(last) = rows.last() else { break };
         after = last.id;
-        let verdicts = judge(&mut tx, &papers, bare_signers, rows).await?;
-        for v in verdicts {
+        let verdicts = judge(&mut tx, &papers, named, rows).await?;
+        // One for each row, in order.
+        for (position, v) in (read..).zip(verdicts) {
+            read = position + 1;
             match v {
                 Verdict::Withheld => c.withheld += 1,
                 Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
-                Verdict::Held(label, id, text) => c.hold(label, id, &text),
+                Verdict::Held(label, id, text, signer) => c.hold(label, id, &text, signer, None),
                 Verdict::Kept(label, s) => {
-                    c.hold(label, s.id, &s.old_content_hash);
+                    c.hold(
+                        label,
+                        s.id,
+                        &s.old_content_hash,
+                        s.old_signer,
+                        Some(s.proof),
+                    );
                     c.read_licences(&s);
                     if s.kind == "bare" {
-                        let named = s.old_signer.is_some_and(|a| bare_signers.contains(&a));
+                        let named = s.old_signer.is_some_and(|a| named.bare.contains(&a));
                         c.add_bare(named, &s);
                     }
                     if label == s.basis.label() {
@@ -1328,15 +1664,25 @@ pub async fn census(
                     }
                     c.to_strip += 1;
                     c.confirmed.insert(s.id, s.fingerprint());
+                    c.position.insert(s.id, position);
                     *c.by_kind.entry(s.kind).or_default() += 1;
                     c.answer(&s);
-                    *c.by_signer.entry(s.signer()).or_default() += 1;
+                    c.by_signer
+                        .entry(s.old_signer)
+                        .or_default()
+                        .add(Some(s.proof));
                     c.vectors += u64::from(s.had_vector);
                     c.untitled += u64::from(s.untitled);
                 }
             }
         }
     }
+    let held = c.held.values().flat_map(|h| h.signers.keys());
+    let signers = held.chain(c.by_signer.keys());
+    let signers: BTreeSet<Uuid> = signers.copied().flatten().collect();
+    let keys = read_keys(&mut tx, &signers).await?;
+    c.keys = signers.iter().map(|a| (*a, keys.count(*a))).collect();
+    c.snapshots = keys.snapshots;
     tx.rollback().await?;
     Ok(c)
 }
@@ -1349,9 +1695,7 @@ pub fn describe(c: &Census) -> Vec<String> {
         out.push(format!("  {kind}: {n}"));
     }
     out.push("  by the signer replaced:".to_string());
-    for (signer, n) in &c.by_signer {
-        out.push(format!("    {signer}: {n}"));
-    }
+    out.extend(c.signer_lines("    ", &c.by_signer));
     out.push("  bare Page/Full document rows, by signer:".to_string());
     for (signer, b) in &c.bare {
         let named = if b.named {
@@ -1432,9 +1776,16 @@ pub fn describe(c: &Census) -> Vec<String> {
         "left alone, STILL HOLDING text no licence is shown to permit: {}",
         c.still_holding()
     ));
-    for (label, t) in &c.held {
-        out.push(format!("  {label}: {}", t.show()));
+    for (label, h) in &c.held {
+        out.push(format!("  {label}: {}", h.rows.show()));
+        let distinct = h.signers.keys().flatten().count();
+        out.push(format!("    signers named: {distinct}"));
+        out.extend(c.signer_lines("      ", &h.signers));
     }
+    out.push(format!(
+        "distinct prompt snapshots read for the signers of the rows to strip and held: {}",
+        c.snapshots
+    ));
     out.push(format!(
         "figure rows holding an image or caption (never touched here): {}",
         c.figures
@@ -1488,6 +1839,9 @@ pub struct Report {
     /// Rows left for another run: not in the opening census, or not resting on
     /// what they rested on there.
     pub late: u64,
+    /// Rows left for another run, as that census read them: in none of this
+    /// run's batches, and read by one because rows before them are gone.
+    pub shifted: u64,
     /// A batch that failed (the run stops there; earlier batches stand).
     pub batch_failure: Option<String>,
 }
@@ -1518,22 +1872,37 @@ pub async fn run(
     };
     let mut conn = pool.acquire().await?;
     let Some((key, agent)) = signing else {
-        let c = census(&mut conn, &o.bare_signers, &o.statement_timeout).await?;
+        let c = census(&mut conn, &o.named, &o.statement_timeout).await?;
         for line in describe(&c) {
             writeln!(out, "{line}")?;
         }
+        let batches = c.batches(o.batch_size, o.max_batches);
+        let limit = o
+            .max_batches
+            .map_or_else(String::new, |m| format!(" --max-batches {m}"));
+        let limit = format!(" --batch-size {}{limit}", o.batch_size);
         writeln!(
             out,
-            "DRY RUN: read-only; nothing was written. --apply --expect-count {} --confirm-strip {}{} --manifest-out \
+            "an apply with{limit} takes {} of these row(s), in {} batch(es):",
+            batches.iter().map(Vec::len).sum::<usize>(),
+            batches.len()
+        )?;
+        for (n, batch) in batches.iter().enumerate() {
+            for id in batch {
+                writeln!(out, "  batch {}: {id}", n + 1)?;
+            }
+        }
+        writeln!(
+            out,
+            "DRY RUN: read-only; nothing was written. --apply --expect-count {} --confirm-strip {}{}{limit} --manifest-out \
              <new file> --signing-key-file <file> --signer <agent> --reason <text> strips the \
-             rows above. Read the sample bare rows before naming a signer with --bare-signer. \
+             rows listed. Read the sample bare rows before naming a signer with --bare-signer, and \
+             name a --marker-signer only when its key is known to be its holder's alone: \
+             \"key not known to be computable\" does not say so. \
              The graph cannot give a stripped passage back.",
             c.to_strip,
-            c.digest(),
-            o.bare_signers
-                .iter()
-                .map(|a| format!(" --bare-signer {a}"))
-                .collect::<String>()
+            c.digest(&batches),
+            o.named.flags()
         )?;
         return Ok(Report {
             census: c,
@@ -1563,7 +1932,7 @@ async fn apply(
     session_user: &str,
     out: &mut impl Write,
 ) -> anyhow::Result<Report> {
-    let c = census(conn, &o.bare_signers, &o.statement_timeout).await?;
+    let c = census(conn, &o.named, &o.statement_timeout).await?;
     for line in describe(&c) {
         writeln!(out, "{line}")?;
     }
@@ -1575,12 +1944,13 @@ async fn apply(
             c.to_strip
         );
     }
-    let digest = c.digest();
+    let batches = c.batches(o.batch_size, o.max_batches);
+    let digest = c.digest(&batches);
     if o.confirm_strip.as_deref() != Some(digest.as_str()) {
         bail!(
             "refusing --apply: --confirm-strip is not the digest of the rows this run would \
-             strip: a row, its text, its new body, or a paper or licence it rests on is not \
-             what the dry run showed; re-run it. \
+             strip: a signer named, a row, its batch, its text, its new body, or a paper or \
+             licence it rests on is not what the dry run showed; re-run it. \
              Nothing was written"
         );
     }
@@ -1598,7 +1968,8 @@ async fn apply(
             "reason": o.reason,
             "census_to_strip": c.to_strip,
             "census_digest": digest,
-            "bare_signers": o.bare_signers,
+            "bare_signers": o.named.bare,
+            "marker_signers": o.named.marker,
             "signer_id": agent,
             "signer_public_key": hex::encode(key.public_key()),
         }),
@@ -1607,16 +1978,40 @@ async fn apply(
         census: c,
         ..Report::default()
     };
+    // The rows of those batches and no other, whatever is inserted meanwhile. A
+    // limited run ends with the last of them; another reads every row, to count
+    // what became strippable.
+    let confirmed: Confirmed = batches
+        .iter()
+        .flatten()
+        .filter_map(|id| Some((*id, *report.census.confirmed.get(id)?)))
+        .collect();
+    let end = confirmed.last_key_value().map(|(id, _)| *id);
     let mut after = Uuid::nil();
-    while o.max_batches.is_none_or(|m| report.batches_committed < m) {
+    while o
+        .max_batches
+        .is_none_or(|m| report.batches_committed < m && end.is_some_and(|end| after < end))
+    {
         let number = report.batches_committed + 1;
         let audit = (number == 1).then_some(session_user);
-        let confirmed = &report.census.confirmed;
-        match batch_from(conn, o, key, agent, after, confirmed, audit, &mut manifest).await {
+        let shown = &report.census.confirmed;
+        let batch = batch_from(
+            conn,
+            o,
+            key,
+            agent,
+            after,
+            &confirmed,
+            shown,
+            audit,
+            &mut manifest,
+        );
+        match batch.await {
             Ok(None) => break,
             Ok(Some(b)) => {
                 after = b.last;
                 report.late += b.late;
+                report.shifted += b.shifted;
                 if b.stripped > 0 {
                     manifest.append(&[json!({ "committed_batch": number })])?;
                     report.batches_committed = number;
@@ -1645,6 +2040,14 @@ async fn apply(
             report.late
         )?;
     }
+    if report.shifted > 0 {
+        writeln!(
+            out,
+            "{} row(s) unchanged since the confirmed census moved into this run's pages from a \
+             later batch: left for another run",
+            report.shifted
+        )?;
+    }
     if let Some(f) = &report.batch_failure {
         writeln!(
             out,
@@ -1659,10 +2062,11 @@ struct Batch {
     last: Uuid,
     stripped: u64,
     late: u64,
+    shifted: u64,
 }
 
-/// Strip what the next page of literature rows holds of `confirmed`. `None`
-/// past the last page.
+/// Strip what the next page of literature rows holds of `confirmed`, which is
+/// all or part of what the census showed (`shown`). `None` past the last page.
 #[allow(clippy::too_many_arguments)]
 async fn batch_from(
     conn: &mut PgConnection,
@@ -1671,6 +2075,7 @@ async fn batch_from(
     agent: Uuid,
     after: Uuid,
     confirmed: &Confirmed,
+    shown: &Confirmed,
     audit: Option<&str>,
     manifest: &mut Manifest,
 ) -> anyhow::Result<Option<Batch>> {
@@ -1691,13 +2096,15 @@ async fn batch_from(
     let Some(last) = rows.last().map(|r| r.id) else {
         return Ok(None);
     };
-    let (found, late) = strips(judge(&mut tx, &papers, &o.bare_signers, rows).await?)
+    let (found, others) = strips(judge(&mut tx, &papers, &o.named, rows).await?)
         .into_iter()
         .partition::<Vec<_>, _>(|s| s.is_confirmed(confirmed));
+    let shifted = others.iter().filter(|s| s.is_confirmed(shown)).count();
     let mut done = Batch {
         last,
         stripped: 0,
-        late: late.len() as u64,
+        late: (others.len() - shifted) as u64,
+        shifted: shifted as u64,
     };
     if found.is_empty() {
         return Ok(Some(done));
@@ -1732,7 +2139,7 @@ async fn batch_from(
     .fetch_all(&mut *tx)
     .await?;
     let held = locked.clone();
-    let (todo, changed) = strips(judge(&mut tx, &papers, &o.bare_signers, locked).await?)
+    let (todo, changed) = strips(judge(&mut tx, &papers, &o.named, locked).await?)
         .into_iter()
         .partition::<Vec<_>, _>(|s| s.is_confirmed(confirmed));
     done.late += changed.len() as u64;
@@ -1793,7 +2200,8 @@ async fn batch_from(
             "session_user": session_user,
             "expect_count": o.expect_count,
             "confirm_strip": o.confirm_strip,
-            "bare_signers": o.bare_signers,
+            "bare_signers": o.named.bare,
+            "marker_signers": o.named.marker,
             "signer_id": agent,
             "manifest": manifest.path.display().to_string(),
         }))
@@ -1815,7 +2223,9 @@ async fn batch_from(
 /// Judge the rows a batch has written again, as it read them, against what is
 /// committed now, and refuse unless every verdict still rests on the same. The
 /// evidence rows and the paper rows read for them are locked; a paper row or an
-/// `asserts` edge that did not exist then is what this looks for.
+/// `asserts` edge that did not exist then is what this looks for. One committed
+/// after its own reading, up to the end of the COMMIT, it does not see: only a
+/// paused ingest covers that.
 async fn recheck(
     conn: &mut PgConnection,
     o: &Options,
@@ -1826,7 +2236,7 @@ async fn recheck(
     refuse_open_writers(conn).await?;
     let papers = read_papers(conn).await?;
     let n = rows.len();
-    let still = strips(judge(conn, &papers, &o.bare_signers, rows).await?)
+    let still = strips(judge(conn, &papers, &o.named, rows).await?)
         .iter()
         .filter(|s| s.is_confirmed(confirmed))
         .count();
@@ -1980,9 +2390,14 @@ pub async fn verify(
     let agent: Uuid = text(&header, "signer_id")?.parse()?;
     let key = <[u8; 32]>::try_from(hex::decode(text(&header, "signer_public_key")?)?.as_slice())
         .map_err(|_| anyhow!("{shown}: signer_public_key is not 32 bytes"))?;
-    let bare_signers: BTreeSet<Uuid> =
-        serde_json::from_value(header.get("bare_signers").cloned().unwrap_or_default())
-            .with_context(|| format!("{shown}: bare_signers"))?;
+    let signers = |k: &str| -> anyhow::Result<BTreeSet<Uuid>> {
+        serde_json::from_value(header.get(k).cloned().unwrap_or_default())
+            .with_context(|| format!("{shown}: {k}"))
+    };
+    let named = Named {
+        bare: signers("bare_signers")?,
+        marker: signers("marker_signers")?,
+    };
     require_admitted(pool, agent, &key).await?;
     let mut recorded: Vec<(Uuid, String, String)> = Vec::new();
     for line in lines {
@@ -2043,7 +2458,7 @@ pub async fn verify(
             }
         }
     }
-    let now = census(&mut conn, &bare_signers, statement_timeout).await?;
+    let now = census(&mut conn, &named, statement_timeout).await?;
     r.remaining = now.to_strip;
     let is_accepted = |id: &Uuid| {
         now.held_rows
@@ -2147,6 +2562,22 @@ mod tests {
         ));
     }
 
+    /// How many ids a run takes is part of the digest: no other split of the
+    /// same bytes, between the ids taken and the rows to strip, has it too.
+    #[test]
+    fn the_digest_says_where_the_ids_taken_end() {
+        let ids = [1, 2, 3].map(Uuid::from_u128);
+        let mut fingerprint = [0; 32];
+        fingerprint[..16].copy_from_slice(ids[1].as_bytes());
+        fingerprint[16..].copy_from_slice(ids[2].as_bytes());
+        let one_row = Census {
+            confirmed: Confirmed::from([(ids[0], fingerprint)]),
+            ..Census::default()
+        };
+        let taken = Census::default().digest(&[ids.to_vec()]);
+        assert_ne!(one_row.digest(&[]), taken);
+    }
+
     #[test]
     fn an_accepted_row_needs_an_id_a_hash_and_a_reason() {
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
@@ -2184,11 +2615,11 @@ mod tests {
         let key = AgentSigner::from_bytes(&[9; 32]).unwrap();
         let own = AgentKeys {
             bare: Some(key.public_key().to_vec()),
-            rows: Vec::new(),
+            ..AgentKeys::default()
         };
         let keys = SignerKeys {
             of: HashMap::from([(signer, own)]),
-            no_proof: HashSet::new(),
+            ..SignerKeys::default()
         };
         let hash = ContentHasher::hash(b"a passage");
         let paper = |title: &str, licence: Option<&str>, visibility: &str, owner| {
@@ -2231,7 +2662,10 @@ mod tests {
                 edge_owner: edge_at.1,
             };
             let merged = paper("Merged", None, "public", world);
-            let named = BTreeSet::from([signer]);
+            let named = Named {
+                bare: BTreeSet::from([signer]),
+                ..Named::default()
+            };
             let Verdict::Strip(s) = judge_row(row, &[merged], &[], &[asserting], &named, &keys)
             else {
                 panic!("not stripped");

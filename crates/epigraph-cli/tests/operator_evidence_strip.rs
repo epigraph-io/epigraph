@@ -41,7 +41,29 @@ impl Run {
     }
 }
 
+/// Run the binary. A strip that names no `--marker-signer` names every agent
+/// here: what most tests are about is not who is named. [`run_as_given`] adds
+/// nothing.
 async fn run_op(pool: &PgPool, args: &[&str]) -> Run {
+    let args = naming_every_agent(pool, args).await;
+    run_as_given(pool, &args.iter().map(String::as_str).collect::<Vec<_>>()).await
+}
+
+async fn naming_every_agent(pool: &PgPool, args: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    if args[0] == "strip-evidence-passages" && !args.iter().any(|a| a == "--marker-signer") {
+        let agents: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM agents ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .expect("agents");
+        for agent in agents {
+            args.extend(["--marker-signer".to_string(), agent.to_string()]);
+        }
+    }
+    args
+}
+
+async fn run_as_given(pool: &PgPool, args: &[&str]) -> Run {
     let url = fixture::database_url_for(pool).await;
     let out = Command::new(BIN)
         .args(args)
@@ -68,14 +90,28 @@ fn digest(dry: &Run) -> String {
         .to_string()
 }
 
+/// The options that say what an apply takes: the dry run needs the same.
+const SCOPE: [&str; 4] = [
+    "--bare-signer",
+    "--marker-signer",
+    "--batch-size",
+    "--max-batches",
+];
+
 /// `args`, an applied run, with the digest of a dry run taken now.
 async fn confirm(pool: &PgPool, args: &[&str]) -> Vec<String> {
+    confirm_as_given(pool, naming_every_agent(pool, args).await).await
+}
+
+/// `args`, an applied run, with the digest of a dry run of the same scope.
+async fn confirm_as_given(pool: &PgPool, mut args: Vec<String>) -> Vec<String> {
     let mut dry = vec!["strip-evidence-passages"];
-    for pair in args.windows(2).filter(|w| w[0] == "--bare-signer") {
-        dry.extend(pair);
+    for pair in args.windows(2) {
+        if SCOPE.contains(&pair[0].as_str()) {
+            dry.extend(pair.iter().map(String::as_str));
+        }
     }
-    let digest = digest(&run_op(pool, &dry).await);
-    let mut args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    let digest = digest(&run_as_given(pool, &dry).await);
     args.extend(["--confirm-strip".to_string(), digest]);
     args
 }
@@ -1165,6 +1201,415 @@ async fn a_row_whose_old_signature_proves_nothing_is_held(pool: PgPool) {
     }
 }
 
+/// A marker row goes only when the operator names its signer: a proven row of
+/// any other is held and counted, a named signer's unproven one stays held, and
+/// an apply takes only the named set the dry run was given.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_marker_body_is_stripped_only_from_a_signer_the_operator_names(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 106).await;
+    let (named, named_key, _) = signer(&pool, &dir, 107).await;
+    let (other, other_key, _) = signer(&pool, &dir, 108).await;
+    let (forged, _, _) = signer(&pool, &dir, 109).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-marker-signer").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: marker signer").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    // The unnamed signer's row is the first in id order.
+    for (n, by, key) in [
+        (1u128, other, &other_key),
+        (2, forged, &other_key),
+        (3, named, &named_key),
+        (4, named, &named_key),
+    ] {
+        let id = old_row(&pool, claim, (by, key), CLOSED, "level_1", &body).await;
+        sqlx::query("UPDATE evidence SET id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(Uuid::from_u128(n))
+            .execute(&pool)
+            .await
+            .expect("an id in order");
+    }
+    guard(&pool, "ENABLE").await;
+    let row = |n: u128| whole(&pool, Uuid::from_u128(n));
+    let before = [row(1).await, row(2).await, row(3).await, row(4).await];
+    let unnamed = |rows: &str| format!("whose signer --marker-signer does not name: {rows}");
+    let no_key = format!("no key of that agent: 1 (e.g. {})", Uuid::from_u128(2));
+
+    let (server, named) = (server.to_string(), named.to_string());
+    let (other, forged) = (other.to_string(), forged.to_string());
+    let strip = "strip-evidence-passages";
+    // Who is named, how many rows go, how many proven ones of others are held.
+    for (scope, takes, held) in [
+        (vec![], 0, Some("3 (e.g. ")),
+        (vec!["--bare-signer", named.as_str()], 0, Some("3 (e.g. ")),
+        (
+            vec!["--marker-signer", forged.as_str()],
+            0,
+            Some("3 (e.g. "),
+        ),
+        (vec!["--marker-signer", named.as_str()], 2, Some("1 (e.g. ")),
+        (
+            vec!["--marker-signer", &named, "--marker-signer", &other],
+            3,
+            None,
+        ),
+    ] {
+        let mut args = vec![strip];
+        args.extend(&scope);
+        let dry = run_as_given(&pool, &args).await;
+        for line in [&format!("to_strip: {takes}\n"), &no_key] {
+            assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+        }
+        match held {
+            Some(n) => assert!(dry.stdout.contains(&unnamed(n)), "{}", dry.show()),
+            None => assert!(!dry.stdout.contains(&unnamed("")), "{}", dry.show()),
+        }
+    }
+
+    let manifest = |n: u8| dir.join(format!("named-{n}.jsonl"));
+    let apply = |n: u8, count: &str, scope: &[&str]| -> Vec<String> {
+        let path = manifest(n);
+        let mut args = vec![strip, "--apply", "--expect-count", count];
+        args.extend(["--manifest-out", s(&path), "--reason", "test"]);
+        args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+        args.extend(["--batch-size", "1", "--max-batches", "1"]);
+        args.extend(scope);
+        args.iter().map(ToString::to_string).collect()
+    };
+    let run = |args: Vec<String>| {
+        let pool = &pool;
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_as_given(pool, &args).await
+        }
+    };
+    // None named.
+    let done = run(confirm_as_given(&pool, apply(0, "0", &[])).await).await;
+    assert!(done.stdout.contains("APPLIED: 0 row(s)"), "{}", done.show());
+    // The same rows to strip, for another set of names.
+    let named_only = ["--marker-signer", named.as_str()];
+    let with = |flag| ["--marker-signer", named.as_str(), flag, forged.as_str()];
+    let (as_marker, as_bare) = (with("--marker-signer"), with("--bare-signer"));
+    // As many names, one of them another agent's, who signed no row.
+    let mut as_other = as_marker;
+    as_other[3] = &server;
+    for (shown, taken) in [
+        (&named_only[..], &as_marker[..]),
+        (&as_marker[..], &named_only[..]),
+        (&as_bare[..], &as_marker[..]),
+        (&named_only[..], &as_bare[..]),
+        (&as_marker[..], &as_other[..]),
+    ] {
+        let mut confirmed = confirm_as_given(&pool, apply(1, "2", shown)).await;
+        let digest = confirmed.pop().expect("the digest");
+        let mut args = apply(1, "2", taken);
+        args.extend(["--confirm-strip".to_string(), digest]);
+        let refused = run(args).await;
+        assert_eq!(refused.code, 1, "{}", refused.show());
+        assert!(
+            refused.stderr.contains("--confirm-strip is not"),
+            "{}",
+            refused.show()
+        );
+        assert!(!manifest(1).exists());
+    }
+    assert_eq!(
+        [row(1).await, row(2).await, row(3).await, row(4).await],
+        before
+    );
+
+    // One small batch takes the named signer's first row, not the first row.
+    let done = run(confirm_as_given(&pool, apply(2, "2", &as_marker)).await).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert!(done.stdout.contains("APPLIED: 1 row(s)"), "{}", done.show());
+    let after = [row(1).await, row(2).await, row(3).await, row(4).await];
+    assert_eq!(
+        [&after[0], &after[1], &after[3]],
+        [&before[0], &before[1], &before[3]]
+    );
+    assert_ne!(after[2], before[2]);
+    // The audit row says who was named, and for which shape.
+    let audited: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_array(details->'marker_signers', details->'bare_signers') \
+           FROM security_events WHERE event_type = 'evidence.passage_strip'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut markers = [named.as_str(), forged.as_str()];
+    markers.sort_unstable();
+    assert_eq!(audited, [json!([markers, []])]);
+    // The verification counts what is left for the same names.
+    let path = manifest(2);
+    let verify = ["verify-evidence-strip", "--manifest", s(&path)];
+    let left = run_op(&pool, &verify).await;
+    assert_eq!(left.code, 3, "{}", left.show());
+    for line in ["to_strip: 1\n", &unnamed("1 (e.g. ")] {
+        assert!(left.stdout.contains(line), "{line:?}: {}", left.show());
+    }
+}
+
+/// The dry run lists the ids an apply with its batch options takes, and the
+/// confirmation holds the apply to them: another limit, or a literature row that
+/// moves a row into another batch, is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_dry_run_lists_the_ids_a_limited_apply_takes(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 115).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 116).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-ids").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: ids").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    paper(&pool, OPEN, "Open", Some("CC-BY-4.0"), None).await;
+    let seed = |n: u128, doi: &'static str| {
+        let (pool, by) = (&pool, (cli, &cli_key));
+        async move {
+            guard(pool, "DISABLE").await;
+            let id = old_row(pool, claim, by, doi, "level_1", &marker("T", doi)).await;
+            sqlx::query("UPDATE evidence SET id = $2 WHERE id = $1")
+                .bind(id)
+                .bind(Uuid::from_u128(n))
+                .execute(pool)
+                .await
+                .expect("an id in order");
+            guard(pool, "ENABLE").await;
+        }
+    };
+    // Two to a batch: one of the first two goes, none of the next two, both of
+    // the two after, and the last.
+    for (n, doi) in [
+        (10, OPEN),
+        (20, CLOSED),
+        (30, OPEN),
+        (40, OPEN),
+        (50, CLOSED),
+        (60, CLOSED),
+        (70, CLOSED),
+    ] {
+        seed(n, doi).await;
+    }
+    let listed = |dry: &Run| -> Vec<(u8, u128)> {
+        let lines = dry
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("  batch "));
+        lines
+            .map(|l| {
+                let (n, id) = l.split_once(": ").expect("an id");
+                (n.parse().unwrap(), id.parse::<Uuid>().unwrap().as_u128())
+            })
+            .collect()
+    };
+    let strip = "strip-evidence-passages";
+    for (limit, want) in [
+        (
+            vec!["--batch-size", "2"],
+            vec![(1, 20), (2, 50), (2, 60), (3, 70)],
+        ),
+        (
+            vec!["--batch-size", "2", "--max-batches", "2"],
+            vec![(1, 20), (2, 50), (2, 60)],
+        ),
+        (
+            vec!["--batch-size", "1", "--max-batches", "1"],
+            vec![(1, 20)],
+        ),
+        (vec!["--max-batches", "0"], vec![]),
+        (vec![], vec![(1, 20), (1, 50), (1, 60), (1, 70)]),
+    ] {
+        let mut args = vec![strip];
+        args.extend(&limit);
+        let dry = run_op(&pool, &args).await;
+        assert_eq!(listed(&dry), want, "{limit:?}: {}", dry.show());
+        let count = format!("takes {} of these row(s)", want.len());
+        assert!(dry.stdout.contains(&count), "{}", dry.show());
+    }
+
+    let (manifest, server) = (dir.join("ids.jsonl"), server.to_string());
+    let apply = |max: &'static str| {
+        let mut args = vec![strip, "--apply", "--expect-count", "4"];
+        args.extend(["--manifest-out", s(&manifest), "--reason", "test"]);
+        args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+        args.extend(["--batch-size", "2", "--max-batches", max]);
+        args.iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    let refused = |args: Vec<String>| {
+        let (pool, manifest) = (&pool, &manifest);
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let run = run_op(pool, &args).await;
+            assert_eq!(run.code, 1, "{}", run.show());
+            assert!(run.stdout.contains("to_strip: 4\n"), "{}", run.show());
+            let why = "--confirm-strip is not";
+            assert!(run.stderr.contains(why), "{}", run.show());
+            assert!(!manifest.exists());
+        }
+    };
+    let args = apply("2");
+    let shown = confirm(&pool, &args.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    // A wider limit than the one shown.
+    let mut wider = shown.clone();
+    let at = wider.iter().position(|a| a == "--max-batches").unwrap();
+    wider[at + 1] = "3".to_string();
+    refused(wider).await;
+    // One licensed row before them all: 50 now shares a batch with 40.
+    seed(5, OPEN).await;
+    refused(shown).await;
+
+    let done = apply_op(&pool, &args.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    let taken: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM evidence WHERE raw_content LIKE '%Passage not retained%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // 5 and 10; then 20 and 30; 40 and 50.
+    assert_eq!(taken, [20, 50].map(Uuid::from_u128), "{}", done.show());
+}
+
+/// The census reads the rows in pages of its own; the batches it lists are
+/// counted across them. The last row of its first page ends one batch and the
+/// row after it starts the next.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_listed_batches_count_on_past_the_censuss_own_page(pool: PgPool) {
+    use epigraph_cli::operator::evidence_strip::MAX_BATCH;
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 119).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-pages").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: pages").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    paper(&pool, OPEN, "Open", Some("CC-BY-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let by = (cli, &cli_key);
+    let page = MAX_BATCH as u128;
+    for (n, doi) in [(1, OPEN), (page, CLOSED), (page + 1, CLOSED)] {
+        let id = old_row(&pool, claim, by, doi, "level_1", &marker("T", doi)).await;
+        sqlx::query("UPDATE evidence SET id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(Uuid::from_u128(n))
+            .execute(&pool)
+            .await
+            .expect("an id in order");
+    }
+    sqlx::query(
+        "INSERT INTO evidence (id, claim_id, evidence_type, content_hash, raw_content, \
+                               signature, signer_id, properties) \
+         SELECT lpad(to_hex(n), 32, '0')::uuid, e.claim_id, e.evidence_type, e.content_hash, \
+                e.raw_content, e.signature, e.signer_id, e.properties \
+           FROM evidence e, generate_series(2, $2) n WHERE e.id = $1",
+    )
+    .bind(Uuid::from_u128(1))
+    .bind(i32::try_from(MAX_BATCH).unwrap() - 1)
+    .execute(&pool)
+    .await
+    .expect("the rest of the page");
+    guard(&pool, "ENABLE").await;
+    let size = MAX_BATCH.to_string();
+    let dry = run_op(&pool, &["strip-evidence-passages", "--batch-size", &size]).await;
+    let [last, next] = [page, page + 1].map(Uuid::from_u128);
+    let listed = format!("  batch 1: {last}\n  batch 2: {next}\n");
+    assert!(dry.stdout.contains(&listed), "{}", dry.show());
+}
+
+/// A limited apply over the marker rows `rows` (id, DOI), two batches of
+/// `size`, that waits at row 1 while `gone` is deleted. It is confirmed for
+/// `count` rows to strip. The run, and the ids it stripped.
+async fn applied_while_one_goes(
+    pool: &PgPool,
+    seed: u8,
+    rows: &[(u128, &str)],
+    (size, count): (&str, &str),
+    gone: u128,
+) -> (Run, Vec<u128>) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(pool, &dir, seed).await;
+    let (cli, cli_key, _) = signer(pool, &dir, seed + 1).await;
+    let (agent, _) = fixture::seed_agent_with_group(pool, "strip-gone").await;
+    let claim = fixture::seed_public_claim(pool, agent, "strip: gone").await;
+    paper(pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    paper(pool, OPEN, "Open", Some("CC-BY-4.0"), None).await;
+    guard(pool, "DISABLE").await;
+    for (n, doi) in rows {
+        let body = marker("T", doi);
+        let id = old_row(pool, claim, (cli, &cli_key), doi, "level_1", &body).await;
+        sqlx::query("UPDATE evidence SET id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(Uuid::from_u128(*n))
+            .execute(pool)
+            .await
+            .expect("an id in order");
+    }
+    guard(pool, "ENABLE").await;
+    let (manifest, server, cli) = (dir.join("gone.jsonl"), server.to_string(), cli.to_string());
+    let mut args = vec!["strip-evidence-passages", "--apply", "--expect-count"];
+    args.extend([count, "--manifest-out", s(&manifest), "--reason", "test"]);
+    args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+    args.extend(["--marker-signer", &cli, "--lock-timeout", "60s"]);
+    args.extend(["--batch-size", size, "--max-batches", "2"]);
+    let args = confirm_as_given(pool, args.iter().map(ToString::to_string).collect()).await;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM evidence WHERE id = $1 FOR UPDATE")
+        .bind(Uuid::from_u128(1))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let done = run_op_blocked_by(pool, &args, holder, async {
+        let deleted = sqlx::query("DELETE FROM evidence WHERE id = $1")
+            .bind(Uuid::from_u128(gone))
+            .execute(pool)
+            .await
+            .expect("a row goes");
+        assert_eq!(deleted.rows_affected(), 1);
+    })
+    .await;
+    let taken: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM evidence WHERE raw_content LIKE '%Passage not retained%' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    (done, taken.iter().map(Uuid::as_u128).collect())
+}
+
+/// A row before it goes while a limited run waits, so a row of a later batch
+/// is read with this run's last: it is not one of the ids shown, and it stays.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_that_moves_into_a_limited_runs_last_page_is_left(pool: PgPool) {
+    // Two to a batch: (1, 2) and (3, 4), then (5, 6).
+    let rows = [
+        (1, CLOSED),
+        (2, OPEN),
+        (3, OPEN),
+        (4, CLOSED),
+        (5, CLOSED),
+        (6, CLOSED),
+    ];
+    let (done, taken) = applied_while_one_goes(&pool, 120, &rows, ("2", "4"), 3).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert_eq!(taken, [1, 4], "{}", done.show());
+    let moved = "\n1 row(s) unchanged since the confirmed census moved into this run's pages";
+    assert!(done.stdout.contains(moved), "{}", done.show());
+    let changed = "became strippable or changed";
+    assert!(!done.stdout.contains(changed), "{}", done.show());
+}
+
+/// A limited run reads no further than the last id shown, also when it has
+/// committed fewer batches than its limit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_limited_run_ends_at_the_last_id_it_showed(pool: PgPool) {
+    let rows = [1, 2, 3, 4, 5].map(|n| (n, CLOSED));
+    let (done, taken) = applied_while_one_goes(&pool, 122, &rows, ("1", "5"), 2).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    assert_eq!(taken, [1], "{}", done.show());
+    // Row 3, read in the place of row 2. Not 4 or 5.
+    let moved = "\n1 row(s) unchanged since the confirmed census moved into this run's pages";
+    assert!(done.stdout.contains(moved), "{}", done.show());
+}
+
 /// The one row of `agent_keys` of `agent`.
 async fn only_key(pool: &PgPool, agent: Uuid, key: &AgentSigner, row: &str) {
     sqlx::query("DELETE FROM agent_keys WHERE agent_id = $1")
@@ -1619,10 +2064,11 @@ async fn a_body_signed_under_a_seed_derived_key_is_held(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("seed-derived");
-    let dry = run_op(&pool, &args).await;
-    assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
-
     let held = |id| format!("signed under a key anyone can compute: 1 (e.g. {id})\n");
+    let dry = run_op(&pool, &args).await;
+    for line in ["to_strip: 0\n", &held(id)] {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+    }
     for key_type in ["identity-legacy", "signing"] {
         let row = format!("'{key_type}', 'active', now() - interval '1 day', NULL, NULL");
         only_key(&pool, cli, &cli_key, &row).await;
@@ -1632,7 +2078,12 @@ async fn a_body_signed_under_a_seed_derived_key_is_held(pool: PgPool) {
         }
     }
 
-    // Nor when another agent enrolled it.
+    // Nor when another agent enrolled it, with no row left that names its own.
+    sqlx::query("DELETE FROM evidence WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("the first row");
     guard(&pool, "DISABLE").await;
     let id = old_row(&pool, claim, (other, &cli_key), CLOSED, "Page 2", PASSAGE).await;
     guard(&pool, "ENABLE").await;
@@ -1644,6 +2095,528 @@ async fn a_body_signed_under_a_seed_derived_key_is_held(pool: PgPool) {
     for line in ["to_strip: 0\n", &held(id)] {
         assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
     }
+}
+
+/// A key proves its signer only when nobody but its holder can have it. One
+/// that a recorded name, ORCID or model and prompt gives, or that was a
+/// built-in default, holds its row under a reason of its own, on an agent
+/// whose `key_kind` says nothing of it and on another that enrolled it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_signer_is_proven_only_by_a_key_of_its_own(pool: PgPool) {
+    use epigraph_crypto::did_key::{keypair_from_name, keypair_from_orcid};
+    use epigraph_crypto::keypair_from_llm_agent_prehashed;
+    let dir = scratch();
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-own-key").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: own key").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    let prompt = blake3::hash(b"prompt").to_hex().to_string();
+    let orcid = "0000-0002-1825-0097";
+    let own = AgentSigner::from_bytes(&[94; 32]).unwrap();
+    let model = keypair_from_llm_agent_prehashed("m", &prompt);
+    let earlier = blake3::hash(b"earlier prompt").to_hex().to_string();
+    let other_hash = blake3::hash(b"another prompt").to_hex().to_string();
+    let by_url = "0000-0002-1694-233X";
+    let url = format!("https://orcid.org/{by_url}");
+    let by_http = "0000-0001-2345-6789";
+    let http = format!("http://orcid.org/{by_http}");
+    let (in_properties, upper) = (Some(prompt.clone()), Some(other_hash.to_uppercase()));
+    // (key, name, ORCID, prompt hash recorded), whether it proves
+    let cases = [
+        (
+            keypair_from_name("Wren Halloway"),
+            "Wren Halloway",
+            None,
+            None,
+            false,
+        ),
+        (
+            keypair_from_name("org:Halloway Lab"),
+            "Halloway Lab",
+            None,
+            None,
+            false,
+        ),
+        (keypair_from_orcid(orcid), "W. H.", Some(orcid), None, false),
+        (
+            keypair_from_orcid(&url),
+            "W. H. Url",
+            Some(by_url),
+            None,
+            false,
+        ),
+        (
+            keypair_from_orcid(&http),
+            "W. H. Http",
+            Some(by_http),
+            None,
+            false,
+        ),
+        (
+            keypair_from_name("document-ingest-cli"),
+            "Loader",
+            None,
+            None,
+            false,
+        ),
+        (
+            keypair_from_name("workflow-ingest-system"),
+            "Flows",
+            None,
+            None,
+            false,
+        ),
+        (model, "model", None, in_properties.clone(), false),
+        (
+            keypair_from_llm_agent_prehashed("m", &other_hash),
+            "upper",
+            None,
+            upper,
+            false,
+        ),
+        (
+            keypair_from_llm_agent_prehashed("m", &earlier),
+            "snapshot",
+            None,
+            in_properties.clone(),
+            false,
+        ),
+        (
+            own,
+            "Wren H",
+            Some("0000-0001-5109-3700"),
+            in_properties,
+            true,
+        ),
+    ];
+    let mut signers = Vec::new();
+    for (key, name, orcid, llm, _) in &cases {
+        let properties = match llm {
+            Some(hash) => json!({"llm_model": "m", "llm_prompt_hash": hash}),
+            None => json!({}),
+        };
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO agents (public_key, agent_type, key_kind, display_name, orcid, \
+                                 properties) \
+             VALUES ($1, 'system', 'ed25519', $2, $3, $4) RETURNING id",
+        )
+        .bind(key.public_key().to_vec())
+        .bind(name)
+        .bind(orcid)
+        .bind(properties)
+        .fetch_one(&pool)
+        .await
+        .expect("signer agent");
+        if *name == "snapshot" {
+            sqlx::query(
+                "INSERT INTO agent_prompt_snapshots (agent_id, context_key, model, prompt_hash, \
+                                                     in_prompt, parts_key) \
+                 VALUES ($1, 'folder', 'm', $2, '{}', \
+                         public.epigraph_prompt_parts_key('{}', '{}', '{}', '{}'))",
+            )
+            .bind(id)
+            .bind(&earlier)
+            .execute(&pool)
+            .await
+            .expect("prompt snapshot");
+        }
+        signers.push(id);
+    }
+    let body = marker("T", CLOSED);
+    let label = "signed under a key derived from a recorded name, ORCID or model, or a former \
+                 default: 1 (e.g. ";
+    let (other, _, _) = signer(&pool, &dir, 95).await;
+    for ((key, name, _, _, proves), id) in cases.iter().zip(signers) {
+        for by in [id, other] {
+            if by == other {
+                let row = "'signing', 'active', now() - interval '1 day', NULL, NULL";
+                only_key(&pool, other, key, row).await;
+            }
+            guard(&pool, "DISABLE").await;
+            let row = old_row(&pool, claim, (by, key), CLOSED, "level_1", &body).await;
+            guard(&pool, "ENABLE").await;
+            let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+            let strips = format!("to_strip: {}\n", u8::from(*proves));
+            assert!(dry.stdout.contains(&strips), "{name}: {}", dry.show());
+            // Its signer's, or those of the agent whose key the signer enrolled.
+            let read = format!("to strip and held: {}\n", u8::from(*name == "snapshot"));
+            assert!(dry.stdout.contains(&read), "{name}: {}", dry.show());
+            let held = dry.stdout.contains(&format!("{label}{row})"));
+            assert_eq!(held, !proves, "{name}: {}", dry.show());
+            sqlx::query("DELETE FROM evidence WHERE id = $1")
+                .bind(row)
+                .execute(&pool)
+                .await
+                .expect("the next case");
+        }
+    }
+}
+
+/// Nor does one its own recorded name gives, enrolled beside its real key: no
+/// agent row carries that key, so only the signer's own record gives it away.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_name_key_enrolled_beside_the_agents_own_key_proves_nothing(pool: PgPool) {
+    use epigraph_crypto::did_key::keypair_from_name;
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 118).await;
+    sqlx::query("UPDATE agents SET display_name = 'Wren Halloway' WHERE id = $1")
+        .bind(cli)
+        .execute(&pool)
+        .await
+        .expect("a name");
+    let by_name = keypair_from_name("Wren Halloway");
+    let row = "'signing', 'active', now() - interval '1 day', NULL, NULL";
+    only_key(&pool, cli, &by_name, row).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-beside").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: beside").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    let held = old_row(&pool, claim, (cli, &by_name), CLOSED, "level_1", &body).await;
+    let own = old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_2", &body).await;
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    for line in [
+        "to_strip: 1\n".to_string(),
+        format!("batch 1: {own}\n"),
+        format!("or a former default: 1 (e.g. {held})"),
+    ] {
+        assert!(dry.stdout.contains(&line), "{line:?}: {}", dry.show());
+    }
+}
+
+/// Nor does a small-order public key, under which a signature needs no private
+/// key: the one here verifies over any message.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_body_signed_under_a_small_order_key_is_held(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 117).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-small-order").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: small order").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    let id = old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_1", &body).await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+
+    let (mut key, mut signature) = ([0u8; 32], [0u8; 64]);
+    (key[0], signature[0]) = (1, 1);
+    for message in [b"one", b"two"] {
+        let digest = blake3::hash(message);
+        let kind = SignedEntity::Evidence;
+        let verified = SignatureVerifier::verify_entity(&key, kind, digest.as_bytes(), &signature);
+        assert!(verified.unwrap().is_some());
+    }
+    sqlx::query("DELETE FROM agent_keys WHERE agent_id = $1")
+        .bind(cli)
+        .execute(&pool)
+        .await
+        .expect("no other key");
+    sqlx::query("UPDATE agents SET public_key = $2 WHERE id = $1")
+        .bind(cli)
+        .bind(key.to_vec())
+        .execute(&pool)
+        .await
+        .expect("the key");
+    sqlx::query("UPDATE evidence SET signature = $2 WHERE id = $1")
+        .bind(id)
+        .bind(signature.to_vec())
+        .execute(&pool)
+        .await
+        .expect("the signature");
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    let held = format!("signed under a key anyone can compute: 1 (e.g. {id})");
+    for line in ["to_strip: 0\n", &held] {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+    }
+}
+
+/// A placeholder DOI is settled only by a RECORDED licence of the work asserting
+/// the claim. A word for "nobody recorded one" on that work is not one, so its
+/// rows keep their passages; with a licence known to refuse they are stripped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_placeholder_licence_settles_no_placeholder_doi(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 96).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-unsettled").await;
+    let words = ["unknown", "n/a", "TBD", "none", "not recorded"];
+    guard(&pool, "DISABLE").await;
+    for (n, word) in words.iter().enumerate() {
+        let claim = fixture::seed_public_claim(&pool, agent, &format!("strip: word {n}")).await;
+        let work = format!("10.5555/work.{n}");
+        paper(&pool, &work, "Work", Some(word), None).await;
+        asserts(&pool, claim, &work).await;
+        let body = marker("W", "unknown");
+        old_row(&pool, claim, (cli, &cli_key), "unknown", "level_3", &body).await;
+    }
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    for line in [
+        "to_strip: 0\n",
+        "the papers asserting its claim do not settle its licence: 5 (e.g. ",
+    ] {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+    }
+    licence(&pool, "10.5555/work.0", "CC-BY-NC-4.0").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+}
+
+/// A paper row under another letter case of the DOI holds the evidence row while
+/// nobody can read its licence, as one that permits does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unread_licence_under_another_letter_case_holds_the_row(pool: PgPool) {
+    const UPPER: &str = "10.5555/TwIn.1";
+    const LOWER: &str = "10.5555/twin.1";
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 97).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-twin-text").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: twin text").await;
+    paper(&pool, UPPER, "Own", Some("CC-BY-NC-4.0"), None).await;
+    paper(&pool, LOWER, "Twin", Some("CC BY 4.0 International"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("W", UPPER);
+    let id = old_row(&pool, claim, (cli, &cli_key), UPPER, "level_3", &body).await;
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    let held = format!("under another spelling of its key may permit retention: 1 (e.g. {id})\n");
+    for line in ["to_strip: 0\n", &held] {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+    }
+    licence(&pool, LOWER, "CC-BY-NC-4.0").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+}
+
+/// A key is judged at the row's date, not today's: one rotated since proves a
+/// row written while it was valid, and one valid today does not prove a row
+/// from before it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_key_is_judged_at_the_date_of_the_row(pool: PgPool) {
+    let dir = scratch();
+    let (cli, _, _) = signer(&pool, &dir, 98).await;
+    let old = AgentSigner::from_bytes(&[99; 32]).unwrap();
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-dated").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: dated").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    let id = old_row(&pool, claim, (cli, &old), CLOSED, "level_1", &body).await;
+    sqlx::query("UPDATE evidence SET created_at = now() - interval '7 days' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("an old row");
+    guard(&pool, "ENABLE").await;
+    let (nine, five) = ("now() - interval '9 days'", "now() - interval '5 days'");
+    for (row, n) in [
+        (format!("'signing', 'rotated', {nine}, {five}, NULL"), 1),
+        (format!("'signing', 'active', {five}, NULL, NULL"), 0),
+    ] {
+        only_key(&pool, cli, &old, &row).await;
+        let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+        let strips = format!("to_strip: {n}\n");
+        assert!(dry.stdout.contains(&strips), "{row}: {}", dry.show());
+        let held = format!("outside its window at the row's date: 1 (e.g. {id})\n");
+        assert_eq!(dry.stdout.contains(&held), n == 0, "{row}: {}", dry.show());
+    }
+}
+
+/// The last look before the commit is for what a row rests on, not only for its
+/// verdict: a paper row that arrives and permits nothing still leaves the row to
+/// strip, on another basis than the one confirmed, and the run stops.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_basis_that_arrives_before_the_commit_stops_the_run(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 100).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 101).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-late-basis").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: late basis").await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("W", GONE);
+    let id = old_row(&pool, claim, (cli, &cli_key), GONE, "level_3", &body).await;
+    guard(&pool, "ENABLE").await;
+    let server = server.to_string();
+    let manifest = dir.join("basis.jsonl");
+    let mut args = vec!["strip-evidence-passages", "--apply", "--expect-count", "1"];
+    args.extend(["--manifest-out", s(&manifest), "--reason", "test"]);
+    args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+    let late = paper(&pool, GONE, "Late", Some("CC-BY-NC-4.0"), None);
+    let run = stopped_before_the_commit(&pool, &args, &[id], late).await;
+    let changed = "what 1 row(s) of this batch rest on changed while it ran";
+    assert!(run.stdout.contains(changed), "{}", run.show());
+    // It is still a row to strip, on what a new dry run shows.
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+}
+
+/// For each reason a row is held the dry run says how many rows, which signers
+/// they name and how many of each signer's keys are computable.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_dry_run_says_who_signed_what_it_holds(pool: PgPool) {
+    use epigraph_crypto::did_key::keypair_from_name;
+    let dir = scratch();
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-signers").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: signers").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    let (own, own_key, _) = signer(&pool, &dir, 102).await;
+    let (mixed, mixed_key, _) = signer(&pool, &dir, 103).await;
+    let (declared, declared_key, _) = signer(&pool, &dir, 104).await;
+    let (none, none_key, _) = signer(&pool, &dir, 105).await;
+    for (id, kind) in [(declared, "seed-derived"), (none, "derived")] {
+        sqlx::query("UPDATE agents SET key_kind = $2 WHERE id = $1")
+            .bind(id)
+            .bind(kind)
+            .execute(&pool)
+            .await
+            .expect("key kind");
+    }
+    let loader = keypair_from_name("document-ingest-cli");
+    let row = "'signing', 'revoked', now() - interval '1 day', NULL, 'replaced'";
+    only_key(&pool, mixed, &loader, row).await;
+    // Its own key a second time is not a second key.
+    let row = "'signing', 'active', now() - interval '1 day', NULL, NULL";
+    only_key(&pool, own, &own_key, row).await;
+
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    for (by, key, n) in [
+        (own, &loader, 3),
+        (mixed, &own_key, 2),
+        (declared, &declared_key, 1),
+        (none, &none_key, 1),
+        (mixed, &loader, 1),
+    ] {
+        for _ in 0..n {
+            old_row(&pool, claim, (by, key), CLOSED, "level_1", &body).await;
+        }
+    }
+    old_row(&pool, claim, (mixed, &mixed_key), CLOSED, "Page 1", PASSAGE).await;
+    for _ in 0..2 {
+        let id = old_row(&pool, claim, (own, &own_key), CLOSED, "level_1", &body).await;
+        sqlx::query("UPDATE evidence SET signature = NULL, signer_id = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("unsigned");
+    }
+    guard(&pool, "ENABLE").await;
+
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
+    // What is printed under the reason, without the rows' own ids.
+    let under = |reason: &str| -> Vec<String> {
+        let mut lines = dry.stdout.lines();
+        lines.find(|l| l.contains(reason)).expect(reason);
+        let own = lines.take_while(|l| l.starts_with("    "));
+        own.map(|l| l.trim().to_string()).collect()
+    };
+    let mixed_keys = "1 of 2 keys computable";
+    let no_key = under("signed under no key of that agent: 6 (e.g. ");
+    assert_eq!(no_key[0], "signers named: 3", "{}", dry.show());
+    assert_eq!(
+        no_key[1..3],
+        [
+            format!("{own}: 3 row(s), key not known to be computable"),
+            format!("{mixed}: 2 row(s), {mixed_keys}"),
+        ],
+        "most rows first: {}",
+        dry.show()
+    );
+    let keyless = [format!("{none}: 1 row(s), no signing key")];
+    assert_eq!(no_key[3..], keyless, "{}", dry.show());
+    let unnamed = "whose signer --bare-signer does not name: 1 (e.g. ";
+    let mixed_own = format!("{mixed_keys}; 1 proven by only the agent's own key");
+    for (reason, who, keys) in [
+        (
+            "a key anyone can compute: 1 (e.g. ",
+            declared,
+            "key computable",
+        ),
+        ("or a former default: 1 (e.g. ", mixed, mixed_keys),
+        (unnamed, mixed, mixed_own.as_str()),
+    ] {
+        let want = vec![
+            "signers named: 1".to_string(),
+            format!("{who}: 1 row(s), {keys}"),
+        ];
+        assert_eq!(under(reason), want, "{reason}: {}", dry.show());
+    }
+    assert_eq!(
+        under("its signer's: unsigned: 2 (e.g. "),
+        ["signers named: 0", "no signer: 2 row(s)"],
+        "{}",
+        dry.show()
+    );
+}
+
+/// The signers of the rows to strip, and those only waiting to be named, are
+/// shown with what the operator chooses by: their rows, their keys, and whether
+/// an enrolled key proved them or only the agent's own. The confirmation covers
+/// which it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_dry_run_says_what_proves_the_signers_it_would_strip(pool: PgPool) {
+    let dir = scratch();
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-proofs").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: proofs").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    let (own, own_key, _) = signer(&pool, &dir, 110).await;
+    let (both, both_key, _) = signer(&pool, &dir, 111).await;
+    let (legacy, _, _) = signer(&pool, &dir, 112).await;
+    let enrolled_key = AgentSigner::from_bytes(&[113; 32]).unwrap();
+    let old_key = AgentSigner::from_bytes(&[114; 32]).unwrap();
+    let since = "now() - interval '1 day', NULL, NULL";
+    let signing = format!("'signing', 'active', {since}");
+    only_key(&pool, both, &enrolled_key, &signing).await;
+    let recorded = format!("'identity-legacy', 'active', {since}");
+    only_key(&pool, legacy, &old_key, &recorded).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    for (by, key, n) in [
+        (own, &own_key, 1),
+        (both, &enrolled_key, 3),
+        (both, &both_key, 1),
+        (legacy, &old_key, 2),
+    ] {
+        for _ in 0..n {
+            old_row(&pool, claim, (by, key), CLOSED, "level_1", &body).await;
+        }
+    }
+    guard(&pool, "ENABLE").await;
+    let known = "key not known to be computable";
+    let lines = |own_proof: &str| {
+        [
+            format!("{both}: 4 row(s), {known}; 3 proven by an enrolled key; 1 proven by only"),
+            format!("{legacy}: 2 row(s), {known}; 2 proven by only the agent's own key"),
+            format!("{own}: 1 row(s), {known}; 1 proven by {own_proof}"),
+        ]
+    };
+    let under = |dry: &Run, reason: &str| -> Vec<String> {
+        let mut lines = dry.stdout.lines();
+        lines.find(|l| l.contains(reason)).expect(reason);
+        let rows = lines.filter(|l| l.contains(" proven by ")).take(3);
+        rows.map(|l| l.trim().to_string()).collect()
+    };
+    let shows = |dry: &Run, reason: &str, own_proof: &str| {
+        let found = under(dry, reason);
+        assert_eq!(found.len(), 3, "{}", dry.show());
+        for (line, want) in found.iter().zip(lines(own_proof)) {
+            assert!(line.starts_with(&want), "{want:?}: {}", dry.show());
+        }
+    };
+    let strip = ["strip-evidence-passages"];
+    let own_only = "only the agent's own key";
+    let unnamed = run_as_given(&pool, &strip).await;
+    shows(&unnamed, "--marker-signer does not name: 7", own_only);
+    let named = run_op(&pool, &strip).await;
+    assert!(named.stdout.contains("to_strip: 7\n"), "{}", named.show());
+    shows(&named, "by the signer replaced:", own_only);
+    // The one's own key, enrolled since: the same rows and signatures.
+    only_key(&pool, own, &own_key, &signing).await;
+    let since = run_op(&pool, &strip).await;
+    shows(&since, "by the signer replaced:", "an enrolled key");
+    assert_ne!(digest(&since), digest(&named));
 }
 
 /// The confirmation is of the rows the dry run showed, not of how many: one

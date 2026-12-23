@@ -1579,8 +1579,10 @@ impl IdentityLinks {
 ///
 /// Also read by `AgentRepository::ensure_for_client`, which refuses to adopt
 /// such a row as an OAuth agent client's principal: its private half is
-/// computable from the name or ORCID.
-pub(crate) fn derived_key_evidence(
+/// computable from the name or ORCID. And by the operator's evidence strip,
+/// which asks it of a key that is to prove a signer.
+#[must_use]
+pub fn derived_key_evidence(
     public_key: &[u8],
     name: Option<&str>,
     orcid: Option<&str>,
