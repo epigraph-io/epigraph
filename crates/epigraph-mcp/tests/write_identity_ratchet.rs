@@ -480,6 +480,133 @@ fn the_workspace_scan_matches_every_spelling_of_the_server_agent() {
     ));
 }
 
+/// Identifiers and single punctuation characters of `text`, with their lines;
+/// `::` is one token. Enough of Rust's lexing to read paths and `use` trees,
+/// whatever their line breaks.
+fn path_tokens(text: &str) -> Vec<(usize, String)> {
+    let mut tokens: Vec<(usize, String)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let mut rest = line;
+        while let Some(c) = rest.chars().next() {
+            let len = if c.is_alphanumeric() || c == '_' {
+                rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len())
+            } else if rest.starts_with("::") {
+                2
+            } else {
+                c.len_utf8()
+            };
+            if !c.is_whitespace() {
+                tokens.push((i + 1, rest[..len].to_string()));
+            }
+            rest = &rest[len..];
+        }
+    }
+    tokens
+}
+
+/// Every path that starts at `tokens[at]`, a `use` tree's groups expanded, as
+/// its segments; a renamed leaf ends in `as`. Returns the index after it.
+fn expand_paths(
+    tokens: &[(usize, String)],
+    mut at: usize,
+    prefix: &[String],
+    out: &mut Vec<Vec<String>>,
+) -> usize {
+    let token = |i: usize| tokens.get(i).map_or("", |(_, t)| t.as_str());
+    let mut path = prefix.to_vec();
+    loop {
+        if token(at) == "{" {
+            at += 1;
+            while !matches!(token(at), "}" | "") {
+                if token(at) == "," {
+                    at += 1;
+                } else {
+                    at = expand_paths(tokens, at, &path, out);
+                }
+            }
+            return at + 1;
+        }
+        path.push(token(at).to_string());
+        at += 1;
+        if token(at) != "::" {
+            break;
+        }
+        at += 1;
+    }
+    if token(at) == "as" {
+        path.push("as".to_string());
+        at += 2;
+    }
+    out.push(path);
+    at
+}
+
+/// The line and spelling of each place in `text` that can name the service
+/// crate's `Ctx` from another crate: the type itself, by path or import,
+/// renamed or not; anything in its module `ctx`; and what would let a later
+/// line name it unseen, that is a glob of the crate's root and a second name
+/// for the crate. `epigraph_mcp` is read the same way, since it could
+/// re-export the type.
+fn service_ctx_paths(text: &str) -> Vec<(usize, String)> {
+    let tokens = path_tokens(text);
+    let mut found = Vec::new();
+    for (i, (line, token)) in tokens.iter().enumerate() {
+        if token != "epigraph_service" && token != "epigraph_mcp" {
+            continue;
+        }
+        let mut paths = Vec::new();
+        expand_paths(&tokens, i, &[], &mut paths);
+        for path in paths {
+            let names: Vec<&str> = path[1..].iter().map(String::as_str).collect();
+            let reaches = names.contains(&"Ctx")
+                || matches!(names[..], ["ctx", ..] | ["*"] | ["as"] | ["self", "as"]);
+            if reaches {
+                found.push((*line, path.join("::")));
+            }
+        }
+    }
+    found
+}
+
+/// The path matcher behind the workspace scan sees every way to name the
+/// context, on one line or several, and passes what the API crate rightly uses.
+#[test]
+fn the_workspace_scan_matches_every_way_to_name_the_service_context() {
+    for text in [
+        "use epigraph_service::Ctx;",
+        "use epigraph_service::Ctx as Aliased;",
+        "use epigraph_service::ctx::Ctx as Aliased;",
+        "use epigraph_service::{errors::ServiceError, Ctx as Aliased};",
+        "use epigraph_service::{\n    claims::{self, EmbeddingSource},\n    ctx::{\n        Ctx,\n    },\n};",
+        "use {uuid::Uuid, epigraph_service::Ctx as Aliased};",
+        "pub use epigraph_service::Ctx;",
+        "type Aliased = epigraph_service::Ctx;",
+        "let c = epigraph_service :: Ctx::new(pool);",
+        "let c = <::epigraph_service::Ctx>::new(pool);",
+        "use epigraph_service::ctx;",
+        "use epigraph_service::ctx as c;",
+        "use epigraph_service::*;",
+        "use epigraph_service as svc;",
+        "extern crate epigraph_service as svc;",
+        "use epigraph_service::{self as svc};",
+        "use epigraph_mcp::server::Ctx;",
+    ] {
+        assert_eq!(service_ctx_paths(text).len(), 1, "{text}");
+    }
+    for text in [
+        "use epigraph_service::{ServiceError, ServiceHost};",
+        "use epigraph_service::rulings_docket::read as core;",
+        "use epigraph_service::recall_context as core;",
+        "use epigraph_service::ingest::{\n    prepare_ingest, IngestHost,\n};",
+        "let s = epigraph_service::catalog::required_scope(tool);",
+        "struct Ctx { map: Uuid } let c = Ctx { map };",
+        "use epigraph_mcp::embed as e;",
+    ] {
+        assert_eq!(service_ctx_paths(text), vec![], "{text}");
+    }
+}
+
 /// Scans 1 and 7 across the WORKSPACE (backlog 30133ca8). Moving the
 /// resolvers to `epigraph_service::Ctx` made them `pub` there, and
 /// `EpiGraphMcpFull` derefs to its `Ctx`, so a crate that is neither this one
@@ -505,24 +632,36 @@ fn the_workspace_scan_matches_every_spelling_of_the_server_agent() {
 /// author-stamped embed in `epigraph_service::claims` (backlog 371bd58a),
 /// which stamps a store as whatever author UUID its caller names.
 ///
+/// A needle such as `Ctx::new(` sees only the type's own name, so the scan also
+/// refuses any path to, import of or other name for the service `Ctx`
+/// ([`service_ctx_paths`]): under an alias, `Aliased::new(` would build a
+/// context that may author as its own agent. A dependency renamed in a
+/// `Cargo.toml` is not seen.
+///
 /// `read_as` is not matched: it stamps a connection with a viewer the caller
 /// already holds, which `epigraph_db::ScopedPool::read_as` (public) does too,
 /// and the API's own `AppState::read_as` would make the needle all noise.
 ///
 /// One reviewed exception, `epigraph-api`'s `mcp_write_host.rs`: the HTTP
 /// twins of the MCP write tools run the service crate's cores, which need a
-/// context. It is built in that file only, exactly once, through `Ctx::for_attesting_signer`, whose
-/// agent is the API's SIGNER; the author is always the request's token's, and
-/// that context refuses to author with no token (backlog fff61b9e). Every other needle still applies to that file.
+/// context. It is built in that file only, exactly once, through
+/// `Ctx::for_attesting_signer`, whose agent is the API's SIGNER; the author is
+/// always the request's token's, and that context refuses to author with no
+/// token (backlog fff61b9e). That file imports the type once, privately and
+/// under its own name. Every other needle still applies to it.
 ///
 /// Verified load-bearing by planting: a call to
 /// `admin_borrowed_server_identity(` in an `epigraph-cli` source file fails
 /// it, and so does `server.agent_id()` there; a second
-/// `Ctx::for_attesting_signer(` in the API write host fails it too.
+/// `Ctx::for_attesting_signer(` in the API write host fails it too, and so do
+/// `use epigraph_service::Ctx as Aliased;` in an API route file and `pub use`
+/// of the type in the write host.
 #[test]
 fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
     const API_WRITE_HOST: &str = "epigraph-api/src/mcp_write_host.rs";
     const FOR_ATTESTING_SIGNER: &str = "Ctx::for_attesting_signer(";
+    const API_WRITE_HOST_IMPORT: &str =
+        "\nuse epigraph_service::{Ctx, ServiceError, ServiceHost};\n";
     const NEEDLES: &[&str] = &[
         "admin_borrowed_server_identity(",
         ".agent_id()",
@@ -573,6 +712,18 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
             scanned += 1;
             let api_write_host = path.ends_with(API_WRITE_HOST);
             let text = strip_line_comments(&std::fs::read_to_string(&path).expect("read"));
+            let mut contexts = service_ctx_paths(&text);
+            if api_write_host {
+                assert!(
+                    text.contains(API_WRITE_HOST_IMPORT),
+                    "{API_WRITE_HOST} imports the service Ctx privately, under its own name"
+                );
+                assert_eq!(contexts.len(), 1, "{API_WRITE_HOST}: {contexts:?}");
+                contexts.clear();
+            }
+            for (line, spelling) in contexts {
+                offenders.push(format!("{}:{line}: {spelling}", path.display()));
+            }
             for (i, line) in text.lines().enumerate() {
                 let reviewed = api_write_host && line.contains(FOR_ATTESTING_SIGNER);
                 api_contexts += usize::from(reviewed);
@@ -595,7 +746,8 @@ fn no_other_crate_borrows_the_stamp_or_resolves_the_server_agent() {
     assert!(
         offenders.is_empty(),
         "a crate other than epigraph-mcp / epigraph-service borrows the server agent's stamp or \
-         resolves the server agent through its Ctx; that needs its own review (scans 1 and 7):\n{}",
+         resolves the server agent through its Ctx, or can name that Ctx at all; that needs its \
+         own review (scans 1 and 7):\n{}",
         offenders.join("\n")
     );
 }
