@@ -4094,7 +4094,7 @@ pub struct QueryTriplesParams {
     )]
     pub object_type: Option<String>,
     #[schemars(
-        description = "Minimum triple confidence threshold, 0.0–1.0 (default 0.0 — no filtering)"
+        description = "Minimum triple confidence threshold, 0.0–1.0 (default 0.0 — no filtering). A value outside that range is refused."
     )]
     pub min_confidence: Option<f64>,
     #[schemars(description = "Maximum results (default 20)")]
