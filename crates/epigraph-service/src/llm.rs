@@ -339,6 +339,17 @@ pub struct AnthropicClient {
 /// Production Anthropic API origin (no trailing slash).
 const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
 
+/// The model a request names when neither the caller nor `ENRICHMENT_MODEL`
+/// does.
+const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
+
+/// `max_tokens` of every request. Thinking counts toward it, and a model that
+/// thinks by default does so even though the request never asks for it, so the
+/// cap leaves room for both the thinking and the JSON answer. An answer that
+/// fitted the earlier 4096 cap is about 5300 tokens on the current tokenizer
+/// (about 30% more for the same text); this is three times that.
+const MAX_OUTPUT_TOKENS: u32 = 16_000;
+
 impl AnthropicClient {
     /// Create a new Anthropic client with an API key
     ///
@@ -354,8 +365,7 @@ impl AnthropicClient {
         Ok(Self {
             auth: AuthMethod::ApiKey(api_key),
             model: model.unwrap_or_else(|| {
-                std::env::var("ENRICHMENT_MODEL")
-                    .unwrap_or_else(|_| "claude-sonnet-4-5-20250929".to_string())
+                std::env::var("ENRICHMENT_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string())
             }),
             http_client: reqwest::Client::new(),
             base_url: ANTHROPIC_API_BASE.to_string(),
@@ -376,8 +386,7 @@ impl AnthropicClient {
         Ok(Self {
             auth: AuthMethod::OAuthToken(token),
             model: model.unwrap_or_else(|| {
-                std::env::var("ENRICHMENT_MODEL")
-                    .unwrap_or_else(|_| "claude-sonnet-4-5-20250929".to_string())
+                std::env::var("ENRICHMENT_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string())
             }),
             http_client: reqwest::Client::new(),
             base_url: ANTHROPIC_API_BASE.to_string(),
@@ -400,7 +409,7 @@ impl AnthropicClient {
     fn build_request_body(&self, prompt: &str) -> serde_json::Value {
         let mut body = serde_json::json!({
             "model": self.model,
-            "max_tokens": 4096,
+            "max_tokens": MAX_OUTPUT_TOKENS,
             "messages": [
                 {
                     "role": "user",
@@ -500,20 +509,28 @@ impl LlmProvider for AnthropicClient {
             });
         }
 
-        // Extract text content from the response
+        // Extract the answer by block type, never by position: a model that
+        // thinks without being asked (`DEFAULT_MODEL` always does) may put
+        // `thinking` blocks before the `text` block.
         let text = resp_json["content"]
             .as_array()
-            .and_then(|arr| arr.first())
+            .and_then(|blocks| blocks.iter().find(|block| block["type"] == "text"))
             .and_then(|block| block["text"].as_str())
             .ok_or_else(|| LlmError::MalformedResponse {
-                message: "No text content in Anthropic response".to_string(),
+                message: format!(
+                    "No text content in Anthropic response (stop_reason {})",
+                    resp_json["stop_reason"]
+                ),
             })?;
 
         // Try to extract JSON from the text (may be wrapped in markdown code blocks)
         let json_str = extract_json_from_text(text);
 
         serde_json::from_str(&json_str).map_err(|e| LlmError::MalformedResponse {
-            message: format!("Failed to parse JSON from LLM response: {e}. Raw text: {json_str}"),
+            message: format!(
+                "Failed to parse JSON from LLM response (stop_reason {}): {e}. Raw text: {json_str}",
+                resp_json["stop_reason"]
+            ),
         })
     }
 }
@@ -723,8 +740,8 @@ mod tests {
         let client = AnthropicClient::new("test-key".to_string(), None).unwrap();
         let body = client.build_request_body("Hello world");
 
-        assert_eq!(body["model"], "claude-sonnet-4-5-20250929");
-        assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["model"], "claude-sonnet-5-6");
+        assert_eq!(body["max_tokens"], 16_000);
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "Hello world");
         // API-key path must NOT inject the Claude Code system prompt.
@@ -792,7 +809,7 @@ mod tests {
     fn test_anthropic_client_with_oauth() {
         let client = AnthropicClient::with_oauth("sk-ant-oat01-test".to_string(), None).unwrap();
         assert!(client.is_oauth());
-        assert_eq!(client.model_name(), "claude-sonnet-4-5-20250929");
+        assert_eq!(client.model_name(), "claude-sonnet-5-6");
     }
 
     #[test]
@@ -833,7 +850,7 @@ mod tests {
             .expect("credentials are set")
             .expect("an Anthropic client");
         assert!(client.is_oauth(), "the OAuth token wins over the API key");
-        assert_eq!(client.model_name(), "claude-sonnet-4-5-20250929");
+        assert_eq!(client.model_name(), "claude-sonnet-5-6");
 
         std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
         std::env::remove_var("ANTHROPIC_API_KEY");
@@ -849,7 +866,7 @@ mod tests {
             .expect("credentials are set")
             .expect("an Anthropic client");
         assert!(!client.is_oauth(), "no OAuth token: the API key is used");
-        assert_eq!(client.model_name(), "claude-sonnet-4-5-20250929");
+        assert_eq!(client.model_name(), "claude-sonnet-5-6");
 
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
@@ -979,6 +996,42 @@ mod tests {
             assert_eq!(got, serde_json::json!({"a": 1}));
         }
 
+        /// A model that thinks by default answers with a `thinking` block
+        /// (empty text, a signature) before the `text` block. The answer is
+        /// the `text` block, wherever it sits.
+        #[tokio::test]
+        async fn json_text_after_a_thinking_block_is_ok() {
+            let got = complete_against(messages_response(
+                "end_turn",
+                serde_json::json!([
+                    {"type": "thinking", "thinking": "", "signature": "sig"},
+                    {"type": "text", "text": "{\"a\": 1}"}
+                ]),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(got, serde_json::json!({"a": 1}));
+        }
+
+        /// Thinking that used up `max_tokens` leaves no `text` block: a
+        /// `MalformedResponse` that names the stop reason, so the operator can
+        /// tell a truncated answer from an empty one.
+        #[tokio::test]
+        async fn thinking_only_answer_is_malformed_and_names_the_stop_reason() {
+            let err = complete_against(messages_response(
+                "max_tokens",
+                serde_json::json!([{"type": "thinking", "thinking": "", "signature": "sig"}]),
+            ))
+            .await
+            .unwrap_err();
+            match err {
+                LlmError::MalformedResponse { message } => {
+                    assert!(message.contains("max_tokens"), "{message:?}");
+                }
+                other => panic!("expected MalformedResponse, got {other:?}"),
+            }
+        }
+
         /// Control: an `end_turn` answer whose text is not JSON is still a
         /// `MalformedResponse` (a parse failure, which a caller may retry).
         #[tokio::test]
@@ -997,7 +1050,8 @@ mod tests {
 
         /// Boundary: only `"refusal"` is terminal. A truncated answer
         /// (`max_tokens`) whose text does not parse stays a `MalformedResponse`,
-        /// so a check widened to "anything but `end_turn`" is caught.
+        /// so a check widened to "anything but `end_turn`" is caught. The message
+        /// names the stop reason, so a truncated answer does not read as bad JSON.
         #[tokio::test]
         async fn max_tokens_with_unparseable_text_is_malformed_not_refusal() {
             let err = complete_against(messages_response(
@@ -1006,10 +1060,13 @@ mod tests {
             ))
             .await
             .unwrap_err();
-            assert!(
-                matches!(err, LlmError::MalformedResponse { .. }),
-                "expected MalformedResponse for a truncated answer, got {err:?}"
-            );
+            match err {
+                LlmError::MalformedResponse { message } => assert!(
+                    message.contains("max_tokens"),
+                    "a truncated answer should name its stop reason, got {message:?}"
+                ),
+                other => panic!("expected MalformedResponse for a truncated answer, got {other:?}"),
+            }
         }
 
         /// Boundary: a response with no `stop_reason` at all is not a refusal;

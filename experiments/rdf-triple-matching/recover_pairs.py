@@ -3,7 +3,6 @@
 (seed 42, same created_at ordering, cached extractions) and print their texts +
 structural metrics so the labels can be human-audited. No claude calls."""
 import sys, json, math, itertools, random, os, re
-sys.path.insert(0, "/home/jeremy/EpigraphV2/scripts/lib")
 import psycopg2, psycopg2.extras
 
 HERE = os.path.dirname(os.path.abspath(__file__))

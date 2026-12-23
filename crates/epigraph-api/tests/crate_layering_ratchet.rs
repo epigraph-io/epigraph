@@ -47,14 +47,23 @@
 //!    by name (`use epigraph_mcp::{a, b};`) counts once per import, not per
 //!    use; the count is a proxy for the import surface, not a call graph.
 //!
+//! 4. **A crate outside the Atlas map pipeline depends on an Atlas crate**
+//!    (backlog f5b980b5). The Atlas is a feature over the kernel, on its way
+//!    out of this workspace, so the arrow points one way: `epigraph-atlas` may
+//!    use the engine and the repositories, and only the crates in
+//!    [`ATLAS_DEPENDENTS`] may use it or its payload contract. Every
+//!    workspace member's dependency tables are read, dev-dependencies
+//!    included.
+//!
 //! A count BELOW its ceiling, or a ceiling whose file is gone, does not fail.
 //! It prints "lower the ceiling" so the step that removed a reference
 //! lowers the number in the same change.
 //!
 //! The checks are pure functions over manifest text and file text, so
-//! [`an_extra_mcp_to_api_edge_fails`], [`a_raised_reference_count_fails`] and
-//! [`a_renamed_or_aliased_front_end_fails`] feed them synthetic input and prove
-//! that each kind of violation is caught.
+//! [`an_extra_mcp_to_api_edge_fails`], [`a_raised_reference_count_fails`],
+//! [`a_renamed_or_aliased_front_end_fails`] and
+//! [`a_kernel_crate_that_depends_on_an_atlas_crate_fails`] feed them synthetic
+//! input and prove that each kind of violation is caught.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -94,6 +103,18 @@ const ALLOWED_EDGES: &[(&str, &str, &str, bool)] = &[
     ("epigraph-cli", "epigraph-mcp", "dependencies", false),
     // The CLI's tests oneshot the real API handlers: test-only composition.
     ("epigraph-cli", "epigraph-api", "dev-dependencies", false),
+];
+
+/// The Atlas crates, each with the only crates that may depend on it (check 4).
+/// The two front ends are the routes that serve the maps and the operator
+/// binaries that build them. Never add a kernel crate: code the kernel needs
+/// does not belong in an Atlas crate.
+const ATLAS_DEPENDENTS: &[(&str, &[&str])] = &[
+    ("epigraph-atlas", &["epigraph-api", "epigraph-cli"]),
+    (
+        "epigraph-atlas-contract",
+        &["epigraph-atlas", "epigraph-api", "epigraph-cli"],
+    ),
 ];
 
 /// Per-file ceilings on the references a front end's source makes to another
@@ -254,6 +275,32 @@ fn edge_violations(
     violations
 }
 
+/// Every dependency in `manifests` on an Atlas crate that
+/// [`ATLAS_DEPENDENTS`] does not allow, one line each (check 4).
+fn atlas_violations(manifests: &[(String, String)], workspace_deps: &toml::Table) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (from, manifest) in manifests {
+        let manifest: Value =
+            toml::from_str(manifest).unwrap_or_else(|e| panic!("parse {from}'s Cargo.toml: {e}"));
+        for (table, deps) in dependency_tables(&manifest) {
+            for (key, spec) in deps {
+                let to = package_of(key, spec, workspace_deps);
+                let refused = ATLAS_DEPENDENTS
+                    .iter()
+                    .any(|(atlas, may)| *atlas == to && !may.contains(&from.as_str()));
+                if refused {
+                    violations.push(format!(
+                        "{from} -> {to} [{table}]: the Atlas is a feature over the kernel, so \
+                         only the crates in ATLAS_DEPENDENTS may depend on it. Move the Atlas \
+                         code into epigraph-atlas (backlog f5b980b5)."
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
 /// Every front-end dependency in `manifests` declared under a key that is not
 /// the package's own name (check 3), one line each. A `workspace = true` entry
 /// inherits its rename, so a renamed `[workspace.dependencies]` key counts too.
@@ -404,6 +451,47 @@ fn no_new_dependency_edge_among_the_front_ends() {
     }
 }
 
+/// Every workspace member's manifest: each crate under `crates/`, and
+/// `tests/engine-integration`.
+fn member_manifests() -> Vec<(String, String)> {
+    let root = workspace_root();
+    let mut out: Vec<(String, String)> = std::fs::read_dir(root.join("crates"))
+        .expect("read crates/")
+        .map(|e| e.expect("dir entry").path())
+        .chain(std::iter::once(root.join("tests/engine-integration")))
+        .filter(|dir| dir.join("Cargo.toml").is_file())
+        .map(|dir| {
+            let name = dir
+                .file_name()
+                .expect("a crate directory")
+                .to_string_lossy();
+            (name.into_owned(), read(&dir.join("Cargo.toml")))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn only_the_atlas_and_its_front_ends_depend_on_the_atlas_crates() {
+    let workspace_deps = workspace_dependencies(&read(&workspace_root().join("Cargo.toml")));
+    let manifests = member_manifests();
+    for (atlas, may) in ATLAS_DEPENDENTS {
+        for name in std::iter::once(atlas).chain(may.iter()) {
+            assert!(
+                manifests.iter().any(|(m, _)| m == name),
+                "ATLAS_DEPENDENTS names {name}, which is not a crate under crates/"
+            );
+        }
+    }
+    let violations = atlas_violations(&manifests, &workspace_deps);
+    assert!(
+        violations.is_empty(),
+        "crate layering (backlog f5b980b5):\n{}",
+        violations.join("\n")
+    );
+}
+
 #[test]
 fn no_front_end_dependency_is_renamed() {
     let root = workspace_root();
@@ -493,6 +581,38 @@ fn an_extra_mcp_to_api_edge_fails() {
         ALLOWED_EDGES
     )
     .is_empty());
+}
+
+/// The Atlas check catches a kernel crate that depends on an Atlas crate: in
+/// any table, behind a renamed key, and through a renamed workspace entry. The
+/// listed dependents pass, and so does an Atlas crate's own kernel dependency.
+#[test]
+fn a_kernel_crate_that_depends_on_an_atlas_crate_fails() {
+    let workspace_deps = workspace_dependencies(
+        "[workspace.dependencies]\n\
+         maps = { path = \"crates/epigraph-atlas\", package = \"epigraph-atlas\" }\n",
+    );
+    let check = |from: &str, m: &str| {
+        atlas_violations(&[(from.to_string(), m.to_string())], &workspace_deps)
+    };
+    for (from, manifest) in [
+        ("epigraph-engine", "[dependencies]\nepigraph-atlas-contract = { workspace = true }\n"),
+        ("epigraph-db", "[dev-dependencies]\nepigraph-atlas = { workspace = true }\n"),
+        ("epigraph-service", "[dependencies]\nmaps = { workspace = true, optional = true }\n"),
+        ("epigraph-mcp", "[target.'cfg(unix)'.dependencies]\nc = { path = \"../x\", package = \"epigraph-atlas-contract\" }\n"),
+        ("epigraph-atlas-contract", "[dependencies]\nepigraph-atlas = { workspace = true }\n"),
+    ] {
+        let v = check(from, manifest);
+        assert_eq!(v.len(), 1, "{from}: {manifest}\n{v:?}");
+    }
+    for (from, manifest) in [
+        ("epigraph-api", "[dependencies]\nepigraph-atlas = { workspace = true, optional = true }\n"),
+        ("epigraph-cli", "[dev-dependencies]\nepigraph-atlas-contract = { workspace = true }\n"),
+        ("epigraph-atlas", "[dependencies]\nepigraph-atlas-contract = { workspace = true }\nepigraph-engine = { workspace = true }\n"),
+    ] {
+        let v = check(from, manifest);
+        assert!(v.is_empty(), "{from}: {manifest}\n{v:?}");
+    }
 }
 
 /// The reference check catches a raised count, a new file, and a service-crate

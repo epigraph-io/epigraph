@@ -89,16 +89,14 @@ pub async fn split_state(pool: &PgPool) -> AppState {
 /// A deterministic 1536d embedding service, and the same provider the test can
 /// query itself.
 ///
-/// Both `voids.rs` handlers return `InternalError` at
-/// `state.embedding_service()` BEFORE any SQL runs, so without this they are
-/// untestable. `search.rs` does not require one, but gets it anyway: with a
+/// `search.rs` does not require one, but gets it anyway: with a
 /// service whose `dimension()` matches the target dim, `generate_query_embedding`
 /// takes the service branch, so the test can compute the EXACT probe vector the
 /// handler will use and seed a claim at cosine similarity ~1.0.
 ///
 /// `MockProvider` does not override `EmbeddingService::generate_query`, whose
 /// default delegates to `generate`, so the vector this returns for a string is
-/// the one both handlers compute for it.
+/// the one the handler computes for it.
 pub fn mock_embedder() -> Arc<MockProvider> {
     Arc::new(MockProvider::new(EmbeddingConfig::openai(DIM)))
 }

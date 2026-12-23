@@ -42,6 +42,7 @@
 use std::collections::HashMap;
 
 use epigraph_db::repos::claim_role::{is_compound_sql, is_procedural_sql};
+use epigraph_db::repos::cluster_neighborhood::{ClusterNeighborhoodRepository, NewNeighborhood};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -78,11 +79,6 @@ pub const SKIP_THRESHOLD_NODES: usize = 50;
 pub const SKIP_THRESHOLD_EDGES: usize = 10;
 
 #[derive(Debug, sqlx::FromRow)]
-struct ThemeRow {
-    id: Uuid,
-}
-
-#[derive(Debug, sqlx::FromRow)]
 struct AtomRow {
     id: Uuid,
     pignistic_prob: Option<f64>,
@@ -116,24 +112,12 @@ pub async fn run_theme_neighborhoods(
     cfg: &Config,
     theme_ids: Option<&[Uuid]>,
 ) -> Result<(), sqlx::Error> {
-    let themes: Vec<ThemeRow> = match theme_ids {
-        None => {
-            sqlx::query_as("SELECT id FROM claim_themes")
-                .fetch_all(pool)
-                .await?
-        }
-        Some(ids) => {
-            sqlx::query_as("SELECT id FROM claim_themes WHERE id = ANY($1)")
-                .bind(ids)
-                .fetch_all(pool)
-                .await?
-        }
-    };
+    let themes = ClusterNeighborhoodRepository::theme_ids(pool, theme_ids).await?;
 
-    for theme in themes {
-        if let Err(e) = run_one_theme(pool, run_id, theme.id, cfg).await {
+    for theme_id in themes {
+        if let Err(e) = run_one_theme(pool, run_id, theme_id, cfg).await {
             tracing::warn!(
-                theme_id = %theme.id,
+                theme_id = %theme_id,
                 error = ?e,
                 "neighborhood pass failed for theme; skipping"
             );
@@ -228,8 +212,7 @@ async fn run_one_theme(
     .map_err(|e| sqlx::Error::Protocol(format!("louvain: {e}")))?;
 
     write_neighborhoods(pool, run_id, theme_id, &atoms, &result.assignments).await?;
-    write_neighborhood_edges(pool, run_id, theme_id).await?;
-    Ok(())
+    ClusterNeighborhoodRepository::write_neighborhood_edges(pool, run_id, theme_id).await
 }
 
 /// Emit a single neighborhood containing all atoms (used when the subgraph is
@@ -240,36 +223,16 @@ async fn write_single_neighborhood(
     theme_id: Uuid,
     atoms: &[AtomRow],
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let neighborhood_id = Uuid::new_v4();
-    let (mean_betp, dominant_frame) = aggregate_neighborhood(atoms, |_| true);
-
-    sqlx::query(
-        r#"INSERT INTO graph_neighborhoods
-           (id, run_id, theme_id, label, size, mean_betp, dominant_frame_id)
-           VALUES ($1, $2, $3, 'neighborhood-1', $4, $5, $6)"#,
-    )
-    .bind(neighborhood_id)
-    .bind(run_id)
-    .bind(theme_id)
-    .bind(atoms.len() as i32)
-    .bind(mean_betp)
-    .bind(dominant_frame)
-    .execute(&mut *tx)
-    .await?;
-
-    for a in atoms {
-        sqlx::query(
-            "INSERT INTO claim_neighborhood_membership (run_id, claim_id, neighborhood_id)
-             VALUES ($1, $2, $3)",
-        )
-        .bind(run_id)
-        .bind(a.id)
-        .bind(neighborhood_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await
+    let (mean_betp, dominant_frame_id) = aggregate_neighborhood(atoms, |_| true);
+    let neighborhood = NewNeighborhood {
+        id: Uuid::new_v4(),
+        label: "neighborhood-1".to_string(),
+        mean_betp,
+        dominant_frame_id,
+        members: atoms.iter().map(|a| a.id).collect(),
+    };
+    ClusterNeighborhoodRepository::write_neighborhoods(pool, run_id, theme_id, &[neighborhood])
+        .await
 }
 
 /// Write Louvain community results to the neighborhoods tables.
@@ -285,93 +248,28 @@ async fn write_neighborhoods(
         groups.entry(*comm).or_default().push(idx);
     }
 
-    let mut tx = pool.begin().await?;
-    for (n_idx, (comm, members)) in groups.iter().enumerate() {
-        let neighborhood_id = Uuid::new_v4();
-        let (mean_betp, dominant_frame) = aggregate_neighborhood(atoms, |i| members.contains(&i));
-        // Always the positional placeholder, never the dominant frame's id
-        // (backlog 01e0b839). The frame is computed over EVERY member, private
-        // ones included, and is stored in its own `dominant_frame_id` column;
-        // a UUID is no name either. `scripts/label_themes_llm.py
-        // --neighborhoods` replaces the placeholder with a name built from
-        // public members only.
-        let label = format!("neighborhood-{}", n_idx + 1);
-
-        sqlx::query(
-            r#"INSERT INTO graph_neighborhoods
-               (id, run_id, theme_id, label, size, mean_betp, dominant_frame_id)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
-        )
-        .bind(neighborhood_id)
-        .bind(run_id)
-        .bind(theme_id)
-        .bind(label)
-        .bind(members.len() as i32)
-        .bind(mean_betp)
-        .bind(dominant_frame)
-        .execute(&mut *tx)
-        .await?;
-
-        for &m in members {
-            sqlx::query(
-                "INSERT INTO claim_neighborhood_membership (run_id, claim_id, neighborhood_id)
-                 VALUES ($1, $2, $3)",
-            )
-            .bind(run_id)
-            .bind(atoms[m].id)
-            .bind(neighborhood_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        // Suppress unused-variable warning for comm — only used as map key.
-        let _ = comm;
-    }
-    tx.commit().await
-}
-
-/// Compute inter-neighborhood edges by summing forward_strength of all
-/// cross-neighborhood edges for this (run_id, theme_id).
-///
-/// Uses `LEAST`/`GREATEST` to canonicalize the (a, b) pair so that the
-/// `neighborhood_edges_check` constraint `neighborhood_a < neighborhood_b`
-/// is always satisfied.
-///
-/// The lateral join on `edge_to_factor_type` evaluates the function once per
-/// row (not once per aggregate call), avoiding the double-evaluation that a
-/// correlated subquery inside `SUM(...)` would cause.
-async fn write_neighborhood_edges(
-    pool: &PgPool,
-    run_id: Uuid,
-    theme_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        r#"
-        INSERT INTO neighborhood_edges (run_id, neighborhood_a, neighborhood_b, weight)
-        SELECT $1::uuid                                          AS run_id,
-               LEAST(ma.neighborhood_id, mb.neighborhood_id)    AS a,
-               GREATEST(ma.neighborhood_id, mb.neighborhood_id) AS b,
-               SUM(COALESCE(ft.forward_strength, 0))            AS weight
-        FROM edges e
-        JOIN claim_neighborhood_membership ma
-          ON ma.claim_id = e.source_id AND ma.run_id = $1
-        JOIN claim_neighborhood_membership mb
-          ON mb.claim_id = e.target_id AND mb.run_id = $1
-        JOIN graph_neighborhoods na
-          ON na.id = ma.neighborhood_id AND na.theme_id = $2
-        JOIN graph_neighborhoods nb
-          ON nb.id = mb.neighborhood_id AND nb.theme_id = $2
-        LEFT JOIN LATERAL edge_to_factor_type(e.relationship) ft ON true
-        WHERE ma.neighborhood_id <> mb.neighborhood_id
-        GROUP BY 1, 2, 3
-        HAVING SUM(COALESCE(ft.forward_strength, 0)) > 0
-        "#,
-    )
-    .bind(run_id)
-    .bind(theme_id)
-    .execute(pool)
-    .await?;
-    Ok(())
+    let neighborhoods: Vec<NewNeighborhood> = groups
+        .values()
+        .enumerate()
+        .map(|(n_idx, members)| {
+            let (mean_betp, dominant_frame_id) =
+                aggregate_neighborhood(atoms, |i| members.contains(&i));
+            NewNeighborhood {
+                id: Uuid::new_v4(),
+                // Always the positional placeholder, never the dominant frame's
+                // id (backlog 01e0b839). The frame is computed over EVERY
+                // member, private ones included, and is stored in its own
+                // `dominant_frame_id` column; a UUID is no name either.
+                // `scripts/label_themes_llm.py --neighborhoods` replaces the
+                // placeholder with a name built from public members only.
+                label: format!("neighborhood-{}", n_idx + 1),
+                mean_betp,
+                dominant_frame_id,
+                members: members.iter().map(|&m| atoms[m].id).collect(),
+            }
+        })
+        .collect();
+    ClusterNeighborhoodRepository::write_neighborhoods(pool, run_id, theme_id, &neighborhoods).await
 }
 
 /// Compute mean pignistic probability and dominant frame for a subset of atoms.

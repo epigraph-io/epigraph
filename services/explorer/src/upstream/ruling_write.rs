@@ -1,12 +1,13 @@
-//! The Explorer's ONE upstream write: recording an operator ruling on a
-//! docket item (backlog f717ae8c ruling form; operator ruling 2026-12-07).
+//! Recording an operator ruling on a docket item (backlog f717ae8c ruling
+//! form; operator ruling 2026-12-07). The Explorer's only other upstream
+//! writes are the three claim actions in [`super::claim_write`].
 //!
 //! `POST /api/v1/rulings/docket/{item_id}/ruling` with `{group_id, choice,
 //! note}`, carrying the viewer's own step-up `claims:write` token
 //! ([`WriteGrant`]), so the operator is the ruling's author and the
 //! configured team its owner. The path is built here and nowhere else, and
-//! this is the only code that sends a write grant's bearer anywhere but
-//! `/oauth/revoke` (pinned by `tests/rulings_write.rs`).
+//! which code may send a write grant's bearer is pinned by
+//! `tests/rulings_write.rs`.
 //!
 //! The call is the bare [`Api::exchange`], not [`Api::post`]: `Api`'s 401
 //! policy refreshes the session's READ token and retries with it, which must
@@ -46,12 +47,12 @@ pub struct RecordedRuling {
     pub was_created: bool,
 }
 
-/// A coded 4xx refusal from the ruling route: the API's `error` kind and the
+/// A coded 4xx refusal from a write route: the API's `error` kind and the
 /// `details.reason` (or `details.field`) it gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub status: u16,
-    /// `ValidationError`, `Forbidden`, `Conflict`, `NotFound`, …
+    /// `ValidationError`, `Forbidden`, `not_owner`, `Conflict`, `NotFound`, …
     pub code: Option<String>,
     /// `details.field` of a validation error.
     pub field: Option<String>,
@@ -108,7 +109,7 @@ fn outcome(x: Exchange) -> Result<RulingOutcome, UpstreamError> {
     }
 }
 
-fn refusal(x: &Exchange) -> Refusal {
+pub(super) fn refusal(x: &Exchange) -> Refusal {
     let body = api_error_body(x);
     let details = body.as_ref().and_then(|b| b.details.as_ref());
     let detail = |k: &str| {

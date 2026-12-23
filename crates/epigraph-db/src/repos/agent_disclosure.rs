@@ -48,7 +48,6 @@ use uuid::Uuid;
 use serde_json::Value as JsonValue;
 
 use crate::errors::DbError;
-use crate::repos::atlas_map::AtlasMap;
 use crate::repos::edge::EdgeRow;
 use crate::repos::ingest_written::{AUTHOR_RECORD_FIELDS, INGEST_WRITTEN_PROPERTY};
 
@@ -274,14 +273,15 @@ impl AgentDisclosureRepository {
         Ok(())
     }
 
-    /// [`Self::names`] for a stored document served to `map`'s whole
-    /// audience rather than to the session that builds it: the public map is
-    /// read by the anonymous outsider, a team map by a member of that team
-    /// (no principal, the team as its one group, never privileged). Calls
-    /// 309's explicit-audience core, which only the maintenance role may
-    /// EXECUTE: run it on the maintenance session the Atlas builder holds. A
-    /// bypass session must never be the audience of a stored document; it
-    /// would name every human in a public map.
+    /// [`Self::names`] for a stored document served to a declared audience
+    /// rather than to the session that builds it. `team` is that audience:
+    /// `Some(group)` is a member of that one group, `None` is the anonymous
+    /// outsider who reads a public document. `None` is the NARROWEST audience,
+    /// never "unrestricted"; neither has a principal and neither is ever
+    /// privileged. Calls 309's explicit-audience core, which only the
+    /// maintenance role may EXECUTE: run it on the maintenance session the
+    /// document's builder holds. A bypass session must never be the audience
+    /// of a stored document; it would name every human in a public one.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails (an application session is
@@ -289,15 +289,12 @@ impl AgentDisclosureRepository {
     pub async fn names_for_audience(
         conn: &mut PgConnection,
         ids: &[Uuid],
-        map: AtlasMap,
+        team: Option<Uuid>,
     ) -> Result<HashMap<Uuid, Option<String>>, DbError> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let groups: Vec<Uuid> = match map {
-            AtlasMap::Public => Vec::new(),
-            AtlasMap::Team(t) => vec![t],
-        };
+        let groups: Vec<Uuid> = team.into_iter().collect();
         let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as(
             "SELECT a.id, CASE WHEN d.named THEN a.display_name \
                                ELSE public.epigraph_unnamed_agent_name(a.id) END \

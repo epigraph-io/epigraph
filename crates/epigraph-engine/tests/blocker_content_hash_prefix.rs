@@ -4,6 +4,9 @@ use epigraph_engine::matching::blocker::{content_hash_prefix::ContentHashBlocker
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
 async fn insert_agent(pool: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(
@@ -37,6 +40,11 @@ async fn insert_claim_with_hash(pool: &PgPool, agent: Uuid, hash_hex: &str) -> U
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn returns_same_hash_cross_agent_pair(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     // Two distinct agents so the UNIQUE(content_hash, agent_id) constraint is satisfied.
     let agent_a = insert_agent(&pool).await;
     let agent_b = insert_agent(&pool).await;
@@ -47,7 +55,10 @@ async fn returns_same_hash_cross_agent_pair(pool: PgPool) {
     let other = insert_claim_with_hash(&pool, agent_b, hash).await;
 
     let b = ContentHashBlocker;
-    let pairs = b.candidates(&pool, &[seed]).await.expect("candidates");
+    let pairs = b
+        .candidates(&mut session, &[seed])
+        .await
+        .expect("candidates");
 
     let expected = if seed < other {
         (seed, other)

@@ -40,7 +40,7 @@
 //! * dedup repairs: `legacy-dedup-residue` / `reverse-legacy-dedup-residue`
 //!   (a conversion is reversed by `unmark_duplicate`),
 //!   `reconcile-hash-agent-duplicates`;
-//! * report-only screens: `hallucination-screen orphans`;
+//! * report-only screens: `hallucination-screen orphans|snowballs`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -265,6 +265,7 @@
 //!         [--apply --manifest-out ags-1-undo.jsonl]
 //!         (exit 3: a line was HELD, changed since the run, or MISSING)
 //!     epigraph-operator hallucination-screen orphans --viewer <agent-uuid> [--run-date YYYY-MM-DD]
+//!     epigraph-operator hallucination-screen snowballs --viewer <agent-uuid> [--run-date YYYY-MM-DD]
 //!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
 //!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
@@ -718,7 +719,10 @@ enum Command {
     /// workflow-ingest system agent. IMMUTABLE once applied: no revoke, no
     /// re-point. Register BEFORE rotating the agent's key and BEFORE arming.
     RegisterSystemAgent {
-        /// The role (`workflow-ingest` or `legacy-ingest`).
+        /// The role (`workflow-ingest`, `legacy-ingest` or `mcp-server`: the
+        /// HTTP MCP server's own agent, whose `claims:admin` borrow migration
+        /// 439 records; pass `--key-not-legacy-ok`, it never held a legacy
+        /// key).
         #[arg(long)]
         role: String,
         /// The agent id that is that role's system agent. Exactly one of
@@ -2317,6 +2321,20 @@ enum HallucinationCheck {
         /// The run date the report is labelled with (YYYY-MM-DD; default
         /// today, UTC). A label only: the screen reads the graph as it is
         /// now, whatever date is given.
+        #[arg(long)]
+        run_date: Option<chrono::NaiveDate>,
+    },
+    /// Check 4, snowballs: chains of three or more current claims, each
+    /// supported by the one before (`supports` edges only), whose ignorance
+    /// (plausibility minus belief) rises at every step, both claims and
+    /// edges as the VIEWER may read them. One chain per end claim, the
+    /// longest. Deterministic JSON, as for `orphans`.
+    Snowballs {
+        /// The agent whose read scope the screen applies (its live groups).
+        #[arg(long)]
+        viewer: Uuid,
+        /// The run date the report is labelled with (YYYY-MM-DD; default
+        /// today, UTC). A label only, as for `orphans`.
         #[arg(long)]
         run_date: Option<chrono::NaiveDate>,
     },
@@ -5362,11 +5380,20 @@ async fn main_inner() -> anyhow::Result<i32> {
             .await?;
             Ok(0)
         }
-        Command::HallucinationScreen {
-            check: HallucinationCheck::Orphans { viewer, run_date },
-        } => {
-            let date = run_date.unwrap_or_else(|| chrono::Utc::now().date_naive());
-            hallucination_screen::print_orphans(db.pool(), viewer, date, &mut stdout).await?;
+        Command::HallucinationScreen { check } => {
+            let today = chrono::Utc::now().date_naive();
+            match check {
+                HallucinationCheck::Orphans { viewer, run_date } => {
+                    let date = run_date.unwrap_or(today);
+                    hallucination_screen::print_orphans(db.pool(), viewer, date, &mut stdout)
+                        .await?;
+                }
+                HallucinationCheck::Snowballs { viewer, run_date } => {
+                    let date = run_date.unwrap_or(today);
+                    hallucination_screen::print_snowballs(db.pool(), viewer, date, &mut stdout)
+                        .await?;
+                }
+            }
             Ok(0)
         }
         Command::MergePapers { .. } => {

@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context};
+use epigraph_atlas::atlas_flow::weigh_leaf_edges;
 use epigraph_atlas_contract::{
     is_relationship_name, ClaimNode, Edge, LeafLevel, Node, NodeKind, PlainNode, MAX_LEAF_EDGES,
     MAX_RELATIONSHIP_CHARS,
@@ -29,7 +30,6 @@ use epigraph_db::repos::atlas_flow::FlowInputs;
 use epigraph_db::repos::atlas_leaf::{
     assemble_leaf, LeafNodeKind, LeafNodeSet, LeafOutcome, LeafRows,
 };
-use epigraph_engine::atlas_flow::weigh_leaf_edges;
 use serde_json::{json, Value};
 use uuid::Uuid;
 

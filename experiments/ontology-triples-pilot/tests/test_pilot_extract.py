@@ -46,9 +46,9 @@ def t(subj, stype, pred, obj, otype, span="x"):
     }
 
 
-def run_script(*args, env=None):
+def run_script(*args, env=None, script=SCRIPT):
     return subprocess.run(
-        [sys.executable, SCRIPT, *args],
+        [sys.executable, script, *args],
         capture_output=True, text=True, env=env, timeout=120,
     )
 
@@ -368,13 +368,23 @@ class SafetyTest(unittest.TestCase):
         self.assertIn("--out", proc.stderr)
 
     def test_an_out_dir_inside_the_repository_is_refused(self):
-        target = os.path.join(PILOT, "tests", "out-must-not-exist")
-        self.addCleanup(shutil.rmtree, target, ignore_errors=True)
-        proc = run_script("--corpus", CORPUS, "--out", target,
-                          "--extractor-command", f"{sys.executable} {FAKE}")
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("inside the repository", proc.stderr)
-        self.assertFalse(os.path.exists(target))
+        # The script finds its repository by a `.git` entry above itself. Run a
+        # copy inside a stand-in repository, so the result does not depend on
+        # whether this checkout has one (a build host may get the tree without).
+        with tempfile.TemporaryDirectory() as root:
+            pilot = os.path.join(root, "experiments", "pilot")
+            shutil.copytree(PILOT, pilot, ignore=shutil.ignore_patterns("__pycache__"))
+            os.mkdir(os.path.join(root, ".git"))
+            script = os.path.join(pilot, "pilot_extract.py")
+            for target in (root, os.path.join(root, "out-must-not-exist")):
+                with self.subTest(target=target):
+                    before = sorted(os.listdir(root))
+                    proc = run_script("--corpus", CORPUS, "--out", target,
+                                      "--extractor-command", f"{sys.executable} {FAKE}",
+                                      script=script)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("inside the repository", proc.stderr)
+                    self.assertEqual(sorted(os.listdir(root)), before)
 
     def test_the_script_imports_no_http_client(self):
         with open(SCRIPT) as f:

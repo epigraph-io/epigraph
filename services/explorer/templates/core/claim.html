@@ -25,6 +25,13 @@
       <a href="{{ view.urls.provenance }}">Derivation chain</a>
       <a href="{{ view.urls.history }}">Version history</a>
     </nav>
+    {%- if !actions.is_empty() %}
+    <nav class="claim__nav" aria-label="Actions on this claim">
+      {%- for (href, text) in actions %}
+      <a href="{{ href }}">{{ text }}</a>
+      {%- endfor %}
+    </nav>
+    {%- endif %}
   </header>
 
   <div class="claim-layout">

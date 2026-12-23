@@ -268,6 +268,36 @@ class JudgeAndScoreTest(unittest.TestCase):
         self.assertAlmostEqual(single_hop["score"], (0.5 + 0.0 + 0.5) / 3)
         self.assertEqual(score["by_category"]["5 adversarial"]["judge"]["score"], 0.0)
 
+    def rescore_with_other_models(self, arm):
+        """Score alone, under a config that names models that wrote no row."""
+        cfg = json.loads(json.dumps(arm.cfg))
+        cfg["llm"]["model"] = cfg["judge"]["model"] = "another-model"
+        path = os.path.join(arm.tmp.name, "other.json")
+        dump_json(path, cfg)
+        return arm.run(phases="score", config=path)
+
+    def test_the_score_names_the_models_that_wrote_the_rows(self):
+        arm = Arm(self, per_category=1)
+        self.assertEqual(arm.run(), 0)
+        self.assertEqual(self.rescore_with_other_models(arm), 0)
+        pins = load_json(os.path.join(arm.out, "score.json"))["pins"]
+        self.assertEqual((pins["model"], pins["judge_model"]),
+                         (arm.cfg["llm"]["model"], arm.cfg["judge"]["model"]))
+
+    def test_score_refuses_rows_from_more_than_one_model(self):
+        for name in ("answers.jsonl", "judge.jsonl"):
+            with self.subTest(name):
+                arm = Arm(self, per_category=1)
+                self.assertEqual(arm.run(phases="observe,answer,judge"), 0)
+                rows = arm.rows(name)
+                rows[0]["model"] = "another-model"
+                with open(os.path.join(arm.out, name), "w") as f:
+                    f.writelines(json.dumps(r) + "\n" for r in rows)
+                with self.assertRaises(SystemExit) as caught:
+                    arm.run(phases="score")
+                self.assertEqual(caught.exception.code, 2)
+                self.assertFalse(os.path.exists(os.path.join(arm.out, "score.json")))
+
     def test_the_judge_is_blind_to_memories(self):
         arm = Arm(self, per_category=1)
         self.assertEqual(arm.run(), 0)

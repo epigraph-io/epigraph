@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [features]
 default = ["db"]
-db = ["dep:epigraph-db", "dep:sqlx", "dep:epigraph-ingest-executor", "dep:epigraph-mcp", "dep:epigraph-service", "dep:epigraph-passkey", "dep:epigraph-atlas-contract"]
+db = ["dep:epigraph-db", "dep:sqlx", "dep:epigraph-ingest-executor", "dep:epigraph-mcp", "dep:epigraph-service", "dep:epigraph-passkey", "dep:epigraph-atlas", "dep:epigraph-atlas-contract"]
 jina = ["epigraph-embeddings/jina"]
 genai = ["db", "dep:epigraph-service", "epigraph-service/llm"]  # LLM-dependent workflows; requires ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN)
 integration = []
@@ -60,6 +60,7 @@ epigraph-jobs = { workspace = true }  # Background job runner + ClusterGraph han
 epigraph-core = { workspace = true }
 # Atlas W10: the nested-level routes serve v1 level documents through `LevelDocument::for_viewer` (db feature).
 epigraph-atlas-contract = { workspace = true, optional = true }
+epigraph-atlas = { workspace = true, optional = true }  # The leaf flow weights those routes serve (db feature)
 epigraph-crypto = { workspace = true }
 epigraph-engine = { workspace = true }
 epigraph-embeddings = { workspace = true }

@@ -53,7 +53,10 @@ const ADMIN_ONLY: &[&str] = &[
 /// 64 -> 61: the REST claim gates (`middleware/scopes.rs::require_owner_or_admin`
 /// and `routes/claims.rs`'s two admin-path decisions) now decide through the
 /// owner-group control grant's `takes_admin_path` (backlog 2e2c3ec3).
-const HIGH_WATER: usize = 61;
+/// 61 -> 59: `get_structural_features`'s two
+/// `check_scopes(&auth, &["claims:admin"])` went with the deleted
+/// structural-features route (backlog a9ef44ac).
+const HIGH_WATER: usize = 59;
 
 /// The gate module: the chokepoint itself spells the scopes.
 const GATE: &str = "epigraph-auth/src/lib.rs";

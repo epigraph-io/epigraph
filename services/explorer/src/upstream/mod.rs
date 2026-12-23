@@ -47,6 +47,7 @@ pub mod atlas_maps;
 pub mod atlas_provenance;
 pub mod atlas_sources;
 pub mod atlas_timeline;
+pub mod claim_write;
 pub mod core;
 pub mod degraded;
 pub mod entities;

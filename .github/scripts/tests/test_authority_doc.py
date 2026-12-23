@@ -134,7 +134,7 @@ COUNT_CLAIMS = [
     ("force_rls", r"FORCED on (\d+) tables"),
     ("definers", r"Owns (\d+) of the (\d+) SECURITY DEFINER functions"),
     ("other_definers", r"the (\d+) definers NOT owned by `epigraph_maintenance`"),
-    ("maintenance_only", r"(\d+) registry write policies that admit a maintenance SESSION only"),
+    ("maintenance_only", r"(\d+) policies that admit a maintenance SESSION only"),
     ("elevated_read", r"`<table>_elevated_read` for `epigraph_app` on (\d+) tables"),
     ("elevated_no_write", r"refuse an elevated write on (\d+) tables"),
     ("read_arm_only",

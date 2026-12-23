@@ -590,9 +590,11 @@ async fn a_reversal_under_a_revoked_operator_is_refused(pool: PgPool) {
     drop_login(&pool, &login).await;
 }
 
-/// Authority over a lineage follows its head's submitter: selecting a
-/// non-head generation alone says so per row (`head=no`, its owner group and
-/// visibility) and WARNs naming the head; selecting the head too does not.
+/// A new generation inherits its lineage head's recorded submitter: selecting
+/// a non-head generation alone says so per row (`head=no`, its owner group and
+/// visibility) and WARNs naming the head; selecting the head too does not. The
+/// WARN speaks of what is inherited, never of authority, which the recorded
+/// submitter does not carry (the owner group does).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_non_head_row_selected_alone_warns_naming_the_head(pool: PgPool) {
     let fx = seed(&pool).await;
@@ -621,6 +623,16 @@ async fn a_non_head_row_selected_alone_warns_naming_the_head(pool: PgPool) {
             .contains(&format!("WARN\tcanonical_name=alpha\thead={}", fx.w_null)),
         "{}",
         alone.show()
+    );
+    let warn = alone
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("WARN\t"))
+        .expect("the WARN line");
+    assert!(
+        warn.contains("the next generation inherits the head's recorded submitter")
+            && !warn.contains("authority"),
+        "{warn}"
     );
     let both = lines_file(
         &dir,
