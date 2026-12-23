@@ -206,3 +206,25 @@ async fn an_unknown_filter_value_is_refused(pool: PgPool) {
         );
     }
 }
+
+/// A `min_truth` above 0 leaves out a compound (its own `truth_value` is not
+/// its belief), as the other truth-gated listings do; without one it is found.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_truth_gate_leaves_out_a_compound(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "compound-owner").await;
+    let compound = claim(&pool, agent, "a compound", 0.9, 1).await;
+    let atom = claim(&pool, agent, "its atom", 0.9, 2).await;
+    for id in [compound, atom] {
+        evidence(&pool, id, "testimony").await;
+        trace(&pool, id, "statistical").await;
+    }
+    common::insert_claim_edge(&pool, compound, atom, "decomposes_to").await;
+    let server = build_test_server(pool.clone());
+    let v = Viewer::resolve(&pool, agent).await.expect("viewer");
+    for (gate, want) in [(0.0, vec![compound, atom]), (0.5, vec![atom])] {
+        let q = serde_json::json!({"evidence_type": "testimony", "min_truth": gate});
+        assert_eq!(by_evidence(&server, &v, q).await, want, "evidence, {gate}");
+        let q = serde_json::json!({"methodology": "statistical", "min_truth": gate});
+        assert_eq!(by_methodology(&server, &v, q).await, want, "method, {gate}");
+    }
+}

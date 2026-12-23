@@ -5491,6 +5491,10 @@ impl ClaimRepository {
     /// The filter runs in the statement, over every readable claim: `limit`
     /// caps the matches, never the claims examined.
     ///
+    /// Under a gate (`min_truth > 0`) a compound (`claim_role::IS_COMPOUND_SQL`)
+    /// is excluded, as every truth-gated claim read excludes it: its own
+    /// `truth_value` is not its belief. At `min_truth <= 0` it is included.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer))]
@@ -5505,24 +5509,24 @@ impl ClaimRepository {
         // The strength is compared as numeric, and only when the stored JSON
         // value is a number: a string, or a number beyond f64, cannot fail the
         // whole read.
+        let compound = is_compound_sql("claims");
         let sql = viewer.splice(
-            concat!(
-                "SELECT ",
-                claim_row_columns!("claims"),
+            &format!(
                 r#"
+            SELECT {columns}
             FROM claims
-            WHERE claims.truth_value >= $2
-              /* {VISIBILITY:claims} */
+            WHERE ($2 <= 0 OR (claims.truth_value >= $2 AND NOT {compound}))
+              /* {{VISIBILITY:claims}} */
               AND EXISTS (
                 SELECT 1 FROM evidence ev
                 WHERE ev.claim_id = claims.id
                   AND ev.evidence_type = $1
-                  /* {VISIBILITY:ev} */
+                  /* {{VISIBILITY:ev}} */
                   AND ($3::float8 IS NULL OR EXISTS (
                     SELECT 1 FROM edges ed
                     WHERE ed.source_id = ev.id AND ed.source_type = 'evidence'
                       AND ed.target_id = claims.id AND ed.target_type = 'claim'
-                      /* {EDGE_VISIBILITY:ed} */
+                      /* {{EDGE_VISIBILITY:ed}} */
                       AND CASE WHEN jsonb_typeof(ed.properties->'strength') = 'number'
                                THEN (ed.properties->>'strength')::numeric >= $3::float8::numeric
                                ELSE false END
@@ -5530,7 +5534,8 @@ impl ClaimRepository {
               )
             ORDER BY claims.created_at DESC, claims.id DESC
             LIMIT $4
-            "#
+            "#,
+                columns = claim_row_columns!("claims"),
             ),
             5,
         );
@@ -5554,6 +5559,10 @@ impl ClaimRepository {
     /// The filter runs in the statement, over every readable claim: `limit`
     /// caps the matches, never the claims examined.
     ///
+    /// Under a gate (`min_truth > 0`) a compound (`claim_role::IS_COMPOUND_SQL`)
+    /// is excluded, as every truth-gated claim read excludes it: its own
+    /// `truth_value` is not its belief. At `min_truth <= 0` it is included.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer))]
@@ -5564,23 +5573,24 @@ impl ClaimRepository {
         min_truth: f64,
         limit: i64,
     ) -> Result<Vec<Claim>, DbError> {
+        let compound = is_compound_sql("claims");
         let sql = viewer.splice(
-            concat!(
-                "SELECT ",
-                claim_row_columns!("claims"),
+            &format!(
                 r#"
+            SELECT {columns}
             FROM claims
-            WHERE claims.truth_value >= $2
-              /* {VISIBILITY:claims} */
+            WHERE ($2 <= 0 OR (claims.truth_value >= $2 AND NOT {compound}))
+              /* {{VISIBILITY:claims}} */
               AND EXISTS (
                 SELECT 1 FROM reasoning_traces rt
                 WHERE rt.id = claims.trace_id
                   AND rt.reasoning_type = ANY($1)
-                  /* {VISIBILITY:rt} */
+                  /* {{VISIBILITY:rt}} */
               )
             ORDER BY claims.created_at DESC, claims.id DESC
             LIMIT $3
-            "#
+            "#,
+                columns = claim_row_columns!("claims"),
             ),
             4,
         );
