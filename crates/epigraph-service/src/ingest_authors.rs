@@ -46,11 +46,10 @@
 //!   added, and the entry stands for the one at its position with nothing new
 //!   for anyone (`action: "kept_ambiguous"`). With more entries than authors,
 //!   or an author this ingester lists by the name alone, the name path runs.
-//!   (An `agent_id` of an agent not known by ORCID is also kept for its exact
-//!   spelling, however many share the name.) Another ingester's attachment,
-//!   pending or not, is that ingester's word and is not kept for the next
-//!   one: the next one's name path runs and the earlier agent is reported in
-//!   `also_at_position`.
+//!   The exact spelling tells no more than another of the same name. Another
+//!   ingester's attachment, pending or not, is that ingester's word and is not
+//!   kept for the next one: the next one's name path runs and the earlier
+//!   agent is reported in `also_at_position`.
 //!   Which ingester made an attachment is read from the edge's
 //!   ingest-written marker, so one written before the marker existed is kept
 //!   for nobody. A name-derived node an operator replacement removed from
@@ -133,7 +132,7 @@ use crate::errors::{internal_error, invalid_params, ServiceError};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
     AgentDisclosureRepository, AgentLookupRepository, AgentRepository, AuthorNode, AuthorRecord,
-    DbError, IngestAuthorRepository, PaperAuthorEdge, PaperRepository, SpeaksFor,
+    DbError, PaperAuthorEdge, PaperRepository, SpeaksFor,
 };
 use epigraph_ingest::common::schema::AuthorEntry;
 
@@ -757,9 +756,9 @@ pub async fn resolve_document_authors(
         .into_iter()
         .filter(|e| !retracted.contains(&e.agent_id))
         .collect();
-    // An explicit attachment an earlier ingest made, by the spelling it was
-    // made for: a name-only entry with that spelling keeps it. Each earlier
-    // edge is kept by at most one entry (the one at its position first), and
+    // An explicit attachment an earlier ingest made, by the name it was made
+    // for: a name-only entry of that name keeps it while the name is
+    // `NameUse::sole`. Each earlier edge is kept by at most one entry, and
     // never when this call names that agent itself, by id or ORCID: a re-run
     // of the same extraction must resolve exactly as the first run did.
     let named = named_agents(
@@ -819,19 +818,6 @@ pub async fn resolve_document_authors(
     // The author THIS ingester matched on an ORCID for this spelling earlier:
     // `(node, ORCID)` by author index, kept while the name is `NameUse::sole`.
     let mut kept_orcid: HashMap<usize, (Uuid, String)> = HashMap::new();
-    // The agents attached by `agent_id` here that the ingest knows by ORCID:
-    // a spelling keeps one of those under the same rule.
-    let attached: Vec<Uuid> = edges
-        .iter()
-        .filter(|e| e.explicit && e.written_by == Some(writer))
-        .map(|e| e.agent_id)
-        .collect();
-    let attached_with_orcid: HashSet<Uuid> =
-        IngestAuthorRepository::recorded_with_orcid_conn(conn, viewer, &attached)
-            .await
-            .map_err(internal_error)?
-            .into_iter()
-            .collect();
     // Entries that are one of the authors this ingester gave under the name,
     // though not which: settled after the entries that are certain.
     let mut unsure: Vec<usize> = Vec::new();
@@ -893,19 +879,13 @@ pub async fn resolve_document_authors(
         } else {
             (false, false)
         };
-        // With several of the name, an `agent_id` was given for one exact
-        // spelling, and an ORCID's author is not told by a spelling at all.
-        let mut found: Vec<&PaperAuthorEdge> = edges
+        // Kept only while `sole`: with several of the name, no spelling, not
+        // even the exact one, says which is meant.
+        let found = edges
             .iter()
             .filter(same_spelling)
-            .filter(|e| e.written_by == Some(writer) && !taken.contains(&e.agent_id))
-            .filter(|e| {
-                sole || (e.author_name.as_deref() == Some(a.name.as_str())
-                    && !attached_with_orcid.contains(&e.agent_id))
-            })
-            .collect();
-        found.sort_by_key(|e| e.position != i64::try_from(i).ok());
-        if let Some(e) = found.first() {
+            .find(|e| sole && e.written_by == Some(writer) && !taken.contains(&e.agent_id));
+        if let Some(e) = found {
             taken.insert(e.agent_id);
             kept.insert(i, e.agent_id);
         } else {

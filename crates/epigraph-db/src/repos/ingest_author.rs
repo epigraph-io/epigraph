@@ -90,34 +90,6 @@ impl IngestAuthorRepository {
         viewer: &Viewer,
         agents: &[Uuid],
     ) -> Result<Vec<Uuid>, DbError> {
-        Self::recorded_by(
-            conn,
-            viewer,
-            agents,
-            &[AUTHOR_ORCID_FIELD, AUTHOR_NAME_FIELD],
-        )
-        .await
-    }
-
-    /// Which of `agents` the ingest recorded as the author of an ORCID, on an
-    /// edge `viewer` may read.
-    ///
-    /// # Errors
-    /// `DbError::QueryFailed` if the read fails.
-    pub async fn recorded_with_orcid_conn(
-        conn: &mut sqlx::PgConnection,
-        viewer: &Viewer,
-        agents: &[Uuid],
-    ) -> Result<Vec<Uuid>, DbError> {
-        Self::recorded_by(conn, viewer, agents, &[AUTHOR_ORCID_FIELD]).await
-    }
-
-    async fn recorded_by(
-        conn: &mut sqlx::PgConnection,
-        viewer: &Viewer,
-        agents: &[Uuid],
-        fields: &[&str],
-    ) -> Result<Vec<Uuid>, DbError> {
         if agents.is_empty() {
             return Ok(Vec::new());
         }
@@ -134,7 +106,7 @@ impl IngestAuthorRepository {
         );
         let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
             .bind(agents)
-            .bind(fields);
+            .bind([AUTHOR_ORCID_FIELD, AUTHOR_NAME_FIELD]);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

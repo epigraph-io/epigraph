@@ -295,13 +295,15 @@ When THIS ingester attached an `agent_id` or gave an `orcid` for the same name
 (case, spacing and ASCII punctuation aside) on an earlier run, that author
 stays (`kept_attached`, `kept_orcid`) while the name is one entry of the
 document and one author of it as this ingester listed them. When this ingester
-gave several authors of the name and the entries are no more than those,
-nothing says which is meant: no author is added, the entry shows the one at its
-position (`kept_ambiguous`, no asserts) and the others in `also_at_position`;
-give the `orcid` or `agent_id` to credit the work. With more entries than
-authors, or an author this ingester lists by the name alone, the entry is an
-author known by name. Another ingester's attachment, pending or
-not, is not kept; it is only listed in `also_at_position`. A name-derived
+gave several authors of the name and the entries are no more than those (an
+author another entry names by `agent_id` or `orcid` counts for that entry
+only), nothing says which is meant, not even the exact spelling: no author is
+added, the entry shows the one at its position (`kept_ambiguous`, no asserts)
+and the others in `also_at_position`; give the `orcid` or `agent_id` to credit
+the work. With more entries than authors, or an author this ingester lists by
+the name alone, the entry is an author known by name. Another ingester's
+attachment, pending or not, is not kept; it is only listed in
+`also_at_position`. A name-derived
 author an operator removed from the paper is never credited again
 (`retracted_name_key`, no asserts).
 
