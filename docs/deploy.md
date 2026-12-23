@@ -3200,9 +3200,10 @@ confirm that act early, because an act expires after 30 minutes.
        --role writer --reason "<why>" [--apply]
    ```
 
-   Then declare its write scopes in the group (see "Declared write scopes"
-   below). Copy the old curator's classes from `agent-scopes list`; do not
-   move its rows, because it must keep working until step 5.
+   Then declare its write scopes in each group it writes, its own personal
+   group included (see "Declared write scopes" below). Copy the old curator's
+   classes from `agent-scopes list`; do not move its rows, because it must
+   keep working until step 5.
 
    ```bash
    epigraph-operator agent-scopes list --agent <old curator>
@@ -3276,12 +3277,14 @@ material, that is these three classes in its personal group:
 ```bash
 epigraph-operator agent-scopes grant --agent <agent> --group <group id> \
     --class claim_write --class evidence_write --class edge_write \
-    [--role-attachment <attachment id>] --reason "<why, as the agent may read it>" \
-    [--apply --manifest-out <file>]
+    --reason "<why, as the agent may read it>" [--apply --manifest-out <file>]
 ```
 
-With `--role-attachment` the rows ride that attachment of the agent, so that
-the handover below carries them.
+For what it writes in a role's group, declare those rows separately and add
+`--role-attachment <attachment id>`: they then ride that attachment of the
+agent, and the handover below carries them. Never put a personal-group row on
+an attachment: the handover would give the next agent a scope in the old
+agent's personal group, which is not its own.
 
 **When an attached agent is replaced**, by the new role holder's agent or by a
 re-registered successor of the same job:
@@ -3306,15 +3309,19 @@ re-registered successor of the same job:
    Each live or not yet open scope is revoked on the old agent and granted to
    the new one with the same group, class and window end; an ended one is only
    revoked. The old agent loses these scopes at once. `NOTICE` marks a scope
-   that lasts longer than the new attachment. If the new agent already holds
+   that lasts longer than the new attachment; revoke it when the attachment
+   ends. If the new agent already holds
    one of the keys other than live on the new attachment, the command lists it
    as `HELD` and writes nothing: revoke that row, then run it again. Scopes the
    old agent holds off the role stay with it.
-3. Detach the old agent (`role-detach`). A detach does not end the scopes
+3. Declare what the handover did not carry: the new agent's classes in its own
+   personal group, as at provisioning, and any off-role scope it still needs
+   (`agent-scopes list --agent <old>` shows the old agent's).
+4. Detach the old agent (`role-detach`). A detach does not end the scopes
    riding it, so a skipped step 2 leaves them on the old agent; step 2 still
-   works after the detach. The reverse of step 2 does not: it can take the
-   scopes from the new agent, but it cannot return them to a detached
-   attachment (`HELD`, exit 3).
+   works after the detach. The reverse of step 2 does not: it takes the
+   scopes from the new agent but cannot return them to a detached attachment
+   (`HELD`, exit 3), so applying it leaves neither agent with them.
 
 #### Role bindings and legacy parents (migrations 179, 180)
 
