@@ -641,7 +641,10 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
     // `UPDATE claims SET labels` became `ClaimRepository::update_labels_conn`
     // on the caller's stamped transaction. `share_skill`'s remains.
     ("conventions.rs", 1),
-    ("hypothesis.rs", 2),
+    // 2 -> 0, key removed (backlog 04ab6607): `create_hypothesis`'s VOI cache
+    // and `promote_hypothesis`'s status flip became
+    // `HypothesisRepository::{set_voi_score_conn, mark_promoted_conn}`
+    // (spliced `{WRITABLE:claims}`) on the same stamped transactions.
     // 4 -> 0, key removed (backlog ec968070): the admin `record_outcome`,
     // `resolve_challenge` (two) and `decay_sweep` `UPDATE claims` were deleted
     // with their handlers.
@@ -681,9 +684,7 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
 ///   same transaction (guarded on `was_created`, or written right after the
 ///   `INSERT`). No existing claim is controlled.
 /// * [`OWNER_GROUP_GATED`]: an existing claim, written on the caller-stamped
-///   transaction after the owner-group gate (`scopes::require_owner_or_admin`,
-///   or for `promote_hypothesis` `promotion_standing_of`, which asks the
-///   viewer's writable set, the rule REST supersede and dedup ask).
+///   transaction after the owner-group gate (`scopes::require_owner_or_admin`).
 /// * [`DOCUMENTED_EXCEPTION`]: an existing claim written without a claim
 ///   control gate, by design, with the reason in the row's comment.
 /// * [`TEST_CODE`]: inside the file's `#[cfg(test)]` module.
@@ -711,11 +712,6 @@ const ROUTE_LAYER_CLAIM_WRITE_CLASSES: &[(&str, &str, usize, &str)] = &[
     // The labels of the workflow claim `share_skill` just created as the
     // system agent.
     ("conventions.rs", "share_skill", 1, CREATED_IN_REQUEST),
-    // The VOI score on the hypothesis this request just created.
-    ("hypothesis.rs", "create_hypothesis", 1, CREATED_IN_REQUEST),
-    // The status flip, after `promotion_standing_of` on the same stamped
-    // transaction refused a caller that does not write the owning group.
-    ("hypothesis.rs", "promote_hypothesis", 1, OWNER_GROUP_GATED),
     ("reasoning.rs", "cleanup", 1, TEST_CODE),
     // Clearing a claim's signature is an operator scope act
     // (`claims:revoke-signature`), audited in `claim_signature_revocations`,

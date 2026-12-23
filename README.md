@@ -21,16 +21,20 @@ the operator's ruling, stored as claims and edges. See
 
 
 Who signs: the MCP server signs the claims its submission tools write with
-its own key, and the HTTP API signs the claims `POST /api/v1/claims` writes
-with the API's own key once `EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no
-key they are unsigned). The signer is recorded apart from the author. This
-route no longer creates sealed claims: `privacy_tier: "fully_private"` is refused, and a claim is
-sealed after it exists, through the privatization seal flow (the server
-holds the plaintext until the seal commits).
-Some other writers (signed-packet submit, hypotheses, conventions) still
-store unsigned claims. `system_stats` (`detailed: true`) and
-`GET /api/v1/stats` report `claims_signed` and `claims_unsigned`: whether a
-row carries a signature, not whether it verifies. See
+its own key, and the HTTP API signs the claims its submission routes write
+(claims, signed packets, hypotheses, conventions) with the API's own key once
+`EPIGRAPH_API_SIGNING_KEY_FILE` is set (with no key they are unsigned). A
+hypothesis is signed when its author is the caller. The signer is recorded
+apart from the author.
+`POST /api/v1/claims` no longer creates sealed claims:
+`privacy_tier: "fully_private"` is refused, and a claim is sealed after it
+exists, through the privatization seal flow (the server holds the plaintext
+until the seal commits). Some other writers (HTTP policy challenges, the
+successor claim a supersede or `evolve_step` inserts, the workflow ingest
+executor, among them) still store unsigned claims. `system_stats`
+(`detailed: true`) and `GET /api/v1/stats` report `claims_signed` and
+`claims_unsigned`: whether a row carries a signature, not whether it
+verifies. See
 [agents and signing](docs/intro/02-concepts.md#2--agents-and-signing).
 
 ## Who this is for
@@ -188,7 +192,9 @@ commit reached `main` through a merge, the PR is given as "via #N".
 - 2026-12-22 (backlog 6c4a5a5b): developers are pointed at the HTTP API and the
   MCP server, not at the Rust crates.
 - 2026-12-22 (backlog e5791910): named decision records as part of the kernel.
-
+- 2026-12-22 (backlog 953d5707): "Who signs" names signed packets,
+  hypotheses and conventions as signed by the HTTP API, and the writers that
+  still store unsigned claims.
 - 2026-11-27 (backlog 953d5707): the opening no longer says each agent signs
   what it asserts. The server attests: MCP with its key, the HTTP claim
   routes with the API's key when one is configured. Added the "Who signs"

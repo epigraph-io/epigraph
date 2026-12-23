@@ -121,11 +121,7 @@ const INLINE_HAS_SCOPE: &[(&str, usize)] = &[
 /// a call nor the tail of an un-aliased `use` path, per `(file, name)`. These
 /// are not scope checks; the register exists so that a NEW non-call mention (an
 /// alias or a function value, which the call counters cannot see) fails.
-const NON_CALL_SCOPE_MENTIONS: &[(&str, &str, usize)] = &[
-    // `let has_scope: (bool,) = ..` and `has_scope.0`: a query result, not
-    // `AuthContext::has_scope`.
-    ("hypothesis.rs", "has_scope", 2),
-];
+const NON_CALL_SCOPE_MENTIONS: &[(&str, &str, usize)] = &[];
 
 fn scopes_rs_raw() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/middleware/scopes.rs");

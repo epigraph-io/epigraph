@@ -138,6 +138,30 @@ impl FrameRepository {
         Ok(row)
     }
 
+    /// The id of the frame called `name`, if `viewer` may read it.
+    ///
+    /// Reads the id alone, so a row whose nullable columns (`is_refinable`)
+    /// [`FrameRow`] cannot decode still resolves.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn id_by_name<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        name: &str,
+    ) -> Result<Option<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT id FROM frames WHERE name = $1 /* {VISIBILITY:frames} */",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(name);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?)
+    }
+
     /// List frames with pagination
     ///
     /// # Errors

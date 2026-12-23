@@ -80,6 +80,7 @@ pub mod graph_view;
 pub mod group;
 pub mod group_key_epoch;
 pub mod group_membership;
+pub mod hypothesis;
 pub mod ingest_written;
 pub mod instance_admin;
 pub mod job;
@@ -292,6 +293,7 @@ pub use graph_view::{
     InducedEdgeRow, NeighborhoodEdgeRow, StructuralEdgeRow, SubgraphClaimRow, SubgraphEdgeRow,
     SubgraphEvidenceRow, SubgraphTraceRow,
 };
+pub use hypothesis::{HypothesisRepository, NewHypothesis};
 pub use ingest_written::{
     create_ingest_written_edge_if_absent_conn, ingest_written_by_sql, ingest_written_edge_sql,
     record_author_replacement_signed_conn, same_ingest_sql, without_ingest_marker,

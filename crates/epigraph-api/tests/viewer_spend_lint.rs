@@ -1154,35 +1154,35 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write on a transaction stamped with the caller's viewer (the new claim
-    // and its frame binding); the neighbourhood read is viewer-spliced.
+    // and its frame binding); the neighbourhood read is viewer-spliced. The
+    // raw connection declares the caller's home group, a definer that may create
+    // it, and then resolves that caller's own viewer again (`resolve_conn`).
     (
         "hypothesis.rs",
         "create_hypothesis",
         &[
-            "ClaimRepository::default_decl_for_author_pool",
+            "ClaimRepository::default_decl_for_author",
+            "HypothesisRepository::bind_frame_conn",
+            "HypothesisRepository::insert_claim_conn",
             "MassFunctionRepository::store_with_perspective",
-            "sqlx::query(INSERT).execute",
-            "sqlx::query(UPDATE).execute",
-            "sqlx::query_as(INSERT).fetch_one",
-            "sqlx::query_as(SELECT).fetch_one",
+            "Viewer::resolve_conn",
+            "db_pool.acquire",
         ],
     ),
-    // gated (`content_and_properties`): experiments (row-policy filtered since 426), the frame by
-    // name, and an EXISTS over the gated claim's analyses, all stamped.
+    // gated (`content_and_properties`): experiments (row-policy filtered since 426) and an
+    // EXISTS over the gated claim's analyses, both stamped.
     (
         "hypothesis.rs",
         "hypothesis_status",
         &[
             "ExperimentRepository::get_for_hypothesis",
-            "sqlx::query_as(SELECT).fetch_one",
-            "sqlx::query_as(SELECT).fetch_optional",
+            "HypothesisRepository::has_explicit_scope",
         ],
     ),
     // gated: the status re-check calls `hypothesis_status` with a scoped copy
     // of the caller's own viewer (`detach_scoped`), then writes on ONE
     // transaction stamped with that viewer (`write_as`, backlog b9c4e809), so
-    // row security decides every statement below; the SELECT is the target
-    // frame by name. The factor move (migration 345, backlog 9a9d6850) and the BBA
+    // row security decides every statement below. The factor move (migration 345, backlog 9a9d6850) and the BBA
     // move (migration 422, backlog 4146768d) are definers that read that
     // stamp: each refuses a session that does not write the promoted claim.
     (
@@ -1190,18 +1190,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "promote_hypothesis",
         &[
             "FactorRepository::promote_hypothesis_factors",
+            "HypothesisRepository::bind_frame_conn",
             "MassFunctionRepository::promote_hypothesis_bbas",
             "hypothesis_status",
-            "sqlx::query(INSERT).execute",
-            "sqlx::query(UPDATE).execute",
-            "sqlx::query_as(SELECT).fetch_one",
         ],
     ),
     // untenanted: methods.
     ("methods.rs", "get_method", &["MethodRepository::get"]),
     // (`papers.rs::list_papers` left this list with backlog 34864fb5's review:
-    // its four `papers` statements now bind the viewer's predicate as well as
-    // running on the caller's stamped connection.)
+    // its `papers` reads bind the viewer's predicate as well as running on the
+    // caller's stamped connection, in `PaperRepository::list_visible*`.)
     // stamped write (migration 246): the caller's home group (a definer
     // answer on the pool, as every claim-writing handler resolves it), then
     // the public paper row written and read back on the caller's stamped

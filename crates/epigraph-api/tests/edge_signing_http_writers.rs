@@ -1136,6 +1136,74 @@ async fn submit_packet_attests_its_structural_edges() {
     assert_attested(&pool, uses[0], signer_id, "packet USES_EVIDENCE").await;
 }
 
+/// A packet for `author` stating `content`, with no evidence.
+fn bare_packet(author: Uuid, content: &str) -> serde_json::Value {
+    serde_json::json!({
+        "claim": { "content": content, "initial_truth": 0.5, "agent_id": author },
+        "evidence": [],
+        "reasoning_trace": {
+            "methodology": "deductive", "inputs": [],
+            "confidence": 0.5, "explanation": "test", "signature": null
+        },
+        "visibility": "public",
+        "signature": "0".repeat(128)
+    })
+}
+
+/// Backlog 953d5707: `POST /api/v1/submit/packet` attests the claim row it
+/// INSERTS with the API's own key, under the API's signer agent and not the
+/// packet's author, and the HTTP verifier reports it signed and valid.
+#[tokio::test(flavor = "multi_thread")]
+async fn submit_packet_attests_its_claim_row() {
+    let (url, pool) = pool().await;
+    let (signer, signer_id) = api_signer(&pool).await;
+    let (addr, _shutdown) = spawn_signed(&url, signer).await;
+    let author = common::seed_system_agent(&pool).await;
+    let token = common::mint_token_with_agent(&["claims:write", "claims:read"], author);
+    let content = format!("953d5707: a packet's claim is attested {}", Uuid::new_v4());
+    let out = post(
+        addr,
+        &token,
+        "/api/v1/submit/packet",
+        bare_packet(author, &content),
+    )
+    .await;
+    let claim = id_of(&out, "claim_id");
+    let (sig, signer) = stored_claim_signature(&pool, claim).await;
+    assert_eq!(sig.map(|s| s.len()), Some(64), "the row stores a signature");
+    assert_eq!(signer, Some(signer_id), "the API's agent signs");
+    assert_ne!(signer, Some(author), "the signer is not the author");
+    let v = verify_claim(addr, &token, claim).await;
+    assert_eq!(v["signed"], serde_json::json!(true), "{v}");
+    assert_eq!(v["signature_valid"], serde_json::json!(true), "{v}");
+    assert_eq!(v["signature_scheme"], serde_json::json!("v1"), "{v}");
+}
+
+/// A duplicate packet returns the row an earlier write inserted and signs
+/// nothing onto it: written with no key, it stays unsigned when a keyed
+/// server matches it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplicate_packet_is_not_attested_after_the_fact() {
+    let (url, pool) = pool().await;
+    let (unsigned_addr, _a) = common::spawn_app(&url).await;
+    let (signer, _) = api_signer(&pool).await;
+    let (signed_addr, _b) = spawn_signed(&url, signer).await;
+    let author = common::seed_system_agent(&pool).await;
+    let token = common::mint_token_with_agent(&["claims:write"], author);
+    let content = format!("953d5707: a matched packet row {}", Uuid::new_v4());
+    let path = "/api/v1/submit/packet";
+    let first = post(unsigned_addr, &token, path, bare_packet(author, &content)).await;
+    let claim = id_of(&first, "claim_id");
+    assert_eq!(
+        stored_claim_signature(&pool, claim).await,
+        (None, None),
+        "written by a server with no key"
+    );
+    let again = post(signed_addr, &token, path, bare_packet(author, &content)).await;
+    assert_eq!(id_of(&again, "claim_id"), claim, "{again}");
+    assert_eq!(stored_claim_signature(&pool, claim).await, (None, None));
+}
+
 /// `POST /api/v1/frames/:id/evidence` (`submit_evidence`): its WITHIN_FRAME
 /// edge (claim -> frame, structural), SCOPED_BY (claim -> an applied context)
 /// and CONTRIBUTES_TO (perspective -> claim), each under the stamped

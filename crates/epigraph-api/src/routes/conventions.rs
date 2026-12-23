@@ -264,6 +264,9 @@ pub async fn learn_convention(
 
     let mut claim = epigraph_core::Claim::new(request.content.clone(), agent_id, pub_key, truth);
     claim.content_hash = epigraph_crypto::ContentHasher::hash(request.content.as_bytes());
+    // The server attests the row it inserts (backlog 953d5707); `pub_key`
+    // stays the author's for the evidence and the trace below.
+    let signer_id = crate::edge_signer::attest_claim(state.edge_signing_key(), &mut claim);
 
     // ('public', the caller's home group). Resolved on the stamped transaction,
     // so a rollback takes anything the resolution provisioned with it.
@@ -272,9 +275,10 @@ pub async fn learn_convention(
     // row, which is another write's: labelling it, or attaching this
     // request's evidence and trace to it, would write onto a claim this
     // request did not create. Refused, with nothing written.
-    let (_, inserted) =
-        epigraph_db::ClaimRepository::create_signed_reporting_conn(&mut tx, &claim, decl, None)
-            .await?;
+    let (_, inserted) = epigraph_db::ClaimRepository::create_signed_reporting_conn(
+        &mut tx, &claim, decl, signer_id,
+    )
+    .await?;
     if !inserted {
         return Err(ApiError::Conflict {
             reason: "a claim with this content already exists".to_string(),
