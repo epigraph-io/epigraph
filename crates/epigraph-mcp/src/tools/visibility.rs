@@ -73,6 +73,8 @@ fn target_of(
 }
 
 fn respond(report: ActReport, dry_run: bool) -> Result<CallToolResult, McpError> {
+    let changed = report.changed();
+    let next_step = report.next_step(dry_run);
     let plan = report
         .plan
         .map(|p| serde_json::to_value(p).map_err(internal_error))
@@ -86,8 +88,13 @@ fn respond(report: ActReport, dry_run: bool) -> Result<CallToolResult, McpError>
             .map(|o| VisibilityActItem {
                 claim_id: o.claim_id.to_string(),
                 outcome: o.outcome,
+                revision_of: o.revision_of.map(|id| id.to_string()),
             })
             .collect(),
+        changed,
+        next_step,
+        undo: report.undo,
+        revisions_left_behind: report.revisions_left_behind,
     })
 }
 
@@ -125,7 +132,7 @@ fn require_person(auth: Option<&epigraph_auth::AuthContext>, act: &str) -> Resul
 
 /// `publicize_claims`: group → public, team admins only (D-V2), all or nothing.
 /// By explicit ids, or by a selection walked from a root (backlog 02d9e9a1);
-/// `dry_run` returns the plan and changes nothing.
+/// `dry_run`, the default, returns the plan and changes nothing.
 ///
 /// # Errors
 /// `INVALID_PARAMS` for a bad request or a claim the caller cannot read (as if
@@ -139,7 +146,7 @@ pub async fn publicize_claims(
 ) -> Result<CallToolResult, McpError> {
     require_person(auth, "publicize_claims")?;
     let target = target_of(&params.claim_ids, params.selection.as_ref())?;
-    let dry_run = params.dry_run.unwrap_or(false);
+    let dry_run = params.dry_run.unwrap_or(true);
     let caller = server.write_identity(auth, viewer).await?;
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, caller, "publicize_claims").await?;
@@ -163,7 +170,8 @@ pub async fn publicize_claims(
 }
 
 /// `share_claims_with_team`: private → a team the caller writes. By explicit
-/// ids or by a selection; `dry_run` as [`publicize_claims`].
+/// ids or by a selection, with their saved revisions unless `hull` is false;
+/// `dry_run` as [`publicize_claims`].
 ///
 /// # Errors
 /// As [`publicize_claims`].
@@ -175,7 +183,7 @@ pub async fn share_claims_with_team(
 ) -> Result<CallToolResult, McpError> {
     require_person(auth, "share_claims_with_team")?;
     let target = target_of(&params.claim_ids, params.selection.as_ref())?;
-    let dry_run = params.dry_run.unwrap_or(false);
+    let dry_run = params.dry_run.unwrap_or(true);
     let group = Uuid::parse_str(params.group_id.trim())
         .map_err(|_| invalid_params(format!("group_id {:?} is not a uuid", params.group_id)))?;
     let caller = server.write_identity(auth, viewer).await?;
@@ -185,7 +193,10 @@ pub async fn share_claims_with_team(
     let report = visibility_act::act(
         &mut tx,
         viewer,
-        WideningAct::ShareWithTeam { group_id: group },
+        WideningAct::ShareWithTeam {
+            group_id: group,
+            hull: params.hull.unwrap_or(true),
+        },
         &target,
         &params.reason,
         dry_run,
@@ -230,13 +241,21 @@ pub async fn narrow_claims(
     let caller = server.write_identity(auth, viewer).await?;
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, caller, "narrow_claims").await?;
-    let outcomes =
-        visibility_act::narrow_claims(&mut tx, &ids, to, &params.reason, is_own_sign_in(auth))
-            .await
-            .map_err(act_error)?;
+    let report = visibility_act::narrow_claims(
+        &mut tx,
+        viewer,
+        &ids,
+        to,
+        &params.reason,
+        is_own_sign_in(auth),
+    )
+    .await
+    .map_err(act_error)?;
     tx.commit().await.map_err(internal_error)?;
     success_json(&NarrowClaimsResponse {
-        results: outcomes
+        revisions_left_behind: report.revisions_left_behind,
+        results: report
+            .results
             .into_iter()
             .map(|o| NarrowClaimsItem {
                 claim_id: o.claim_id.to_string(),

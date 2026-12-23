@@ -249,7 +249,7 @@ async fn publicize_over_http_is_for_team_admins(pool: PgPool) {
     )
     .await;
     let c: Uuid = body["id"].as_str().expect("id").parse().unwrap();
-    let req = json!({"claim_ids": [c], "reason": "publish"});
+    let req = json!({"claim_ids": [c], "dry_run": false, "reason": "publish"});
 
     let (status, body) = send(
         addr,
@@ -572,7 +572,7 @@ async fn publicize_over_http_refolds_the_belief_for_the_public(pool: PgPool) {
         reqwest::Method::POST,
         "/api/v1/claims/publicize",
         eve,
-        json!({"claim_ids": [c], "reason": "publish"}),
+        json!({"claim_ids": [c], "dry_run": false, "reason": "publish"}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -803,8 +803,9 @@ async fn only_a_registered_persons_own_token_shares_or_publicizes(pool: PgPool) 
     let agents = common::mint_token_with_agent(&scopes, alice);
     let unregistered = common::mint_person_token(&scopes, bob);
     let own = common::mint_person_token(&scopes, alice);
-    let share = |id: Uuid| json!({"claim_ids": [id], "group_id": t, "reason": "test"});
-    let publish = |id: Uuid| json!({"claim_ids": [id], "reason": "test"});
+    let share =
+        |id: Uuid| json!({"claim_ids": [id], "group_id": t, "dry_run": false, "reason": "test"});
+    let publish = |id: Uuid| json!({"claim_ids": [id], "dry_run": false, "reason": "test"});
     const SHARE: &str = "/api/v1/claims/share-with-team";
     const PUBLISH: &str = "/api/v1/claims/publicize";
     for (token, id, group) in [(&agents, mine, home), (&unregistered, bobs, bobs_home)] {
@@ -819,6 +820,75 @@ async fn only_a_registered_persons_own_token_shares_or_publicizes(pool: PgPool) 
         assert_eq!(status, 200, "{path}: {body}");
     }
     assert_eq!(tenancy(&pool, mine).await, ("public".to_string(), t));
+}
+
+/// Over HTTP: no `dry_run` previews; a share takes the saved revision along
+/// and returns the undo; `hull: false` leaves it and says so; a revision in a
+/// third group the caller reads is a 409.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_over_http_previews_by_default_and_takes_revisions_along(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let t = team(&pool, "http-revisions").await;
+    let other = team(&pool, "http-third").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-alice").await;
+    add_member(&pool, t, alice, "admin").await;
+    add_member(&pool, other, alice, "writer").await;
+    let mut pairs = Vec::new();
+    for n in 0..3 {
+        let v1 = fixture::seed_group_claim(&pool, alice, home, &format!("{n}, v1")).await;
+        let v2 = fixture::seed_group_claim(&pool, alice, home, &format!("{n}, v2")).await;
+        sqlx::query("UPDATE claims SET supersedes = $2 WHERE id = $1")
+            .bind(v2)
+            .bind(v1)
+            .execute(&pool)
+            .await
+            .expect("v2 supersedes v1");
+        pairs.push((v1, v2));
+    }
+    let path = "/api/v1/claims/share-with-team";
+    let post = |body: Value| send(addr, reqwest::Method::POST, path, alice, body);
+
+    let (v1, v2) = pairs[0];
+    let (status, body) = post(json!({"claim_ids": [v2], "group_id": t, "reason": "r"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (&body["dry_run"], &body["changed"]),
+        (&json!(true), &json!(false)),
+        "{body}"
+    );
+    assert_eq!(tenancy(&pool, v2).await, ("group".to_string(), home));
+
+    let (status, body) =
+        post(json!({"claim_ids": [v2], "group_id": t, "dry_run": false, "reason": "r"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(
+        body["undo"]["claim_ids"].as_array().map(Vec::len),
+        Some(2),
+        "{body}"
+    );
+    assert_eq!(tenancy(&pool, v1).await, ("group".to_string(), t));
+
+    let (v1, v2) = pairs[1];
+    let (status, body) = post(json!({
+        "claim_ids": [v2], "group_id": t, "dry_run": false, "hull": false, "reason": "r"
+    }))
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["revisions_left_behind"], json!([v1]), "{body}");
+    assert_eq!(tenancy(&pool, v1).await, ("group".to_string(), home));
+
+    let (v1, v2) = pairs[2];
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(v1)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .expect("v1 is with another team");
+    let (status, body) =
+        post(json!({"claim_ids": [v2], "group_id": t, "dry_run": false, "reason": "r"})).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(tenancy(&pool, v2).await, ("group".to_string(), home));
 }
 
 /// Taking back a share or a publicize needs the sign-in the act needs: on an
@@ -849,11 +919,11 @@ async fn only_a_registered_persons_own_token_takes_back_an_act(pool: PgPool) {
     for (path, body) in [
         (
             "/api/v1/claims/share-with-team",
-            json!({"claim_ids": [shared], "group_id": solo, "reason": "test"}),
+            json!({"claim_ids": [shared], "group_id": solo, "dry_run": false, "reason": "test"}),
         ),
         (
             "/api/v1/claims/publicize",
-            json!({"claim_ids": [public], "reason": "test"}),
+            json!({"claim_ids": [public], "dry_run": false, "reason": "test"}),
         ),
     ] {
         let (status, body) = send_as(addr, reqwest::Method::POST, path, &own, body).await;

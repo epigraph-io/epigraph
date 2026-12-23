@@ -532,6 +532,7 @@ async fn publicize(
         PublicizeClaimsParams {
             claim_ids: ids.iter().map(Uuid::to_string).collect(),
             reason: "ready for the open-science core".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&token(agent)),
@@ -860,6 +861,7 @@ async fn a_private_claim_is_shared_with_a_team_the_author_writes(pool: PgPool) {
         claim_ids: ids.iter().map(Uuid::to_string).collect(),
         group_id: g.to_string(),
         reason: "share the draft".to_string(),
+        dry_run: Some(false),
         ..Default::default()
     };
 
@@ -1158,6 +1160,7 @@ async fn share_decides_on_the_owner_a_concurrent_change_commits(pool: PgPool) {
         claim_ids: vec![c.to_string()],
         group_id: t.to_string(),
         reason: "share the draft".to_string(),
+        dry_run: Some(false),
         ..Default::default()
     };
     let bearer = token(alice);
@@ -1768,7 +1771,8 @@ async fn only_a_persons_own_token_shares_or_publicizes(pool: PgPool) {
             ShareClaimsWithTeamParams {
                 claim_ids: vec![c.to_string()],
                 selection: None,
-                dry_run: None,
+                dry_run: Some(false),
+                hull: None,
                 group_id: t.to_string(),
                 reason: "test".to_string(),
             },
@@ -1782,7 +1786,7 @@ async fn only_a_persons_own_token_shares_or_publicizes(pool: PgPool) {
             PublicizeClaimsParams {
                 claim_ids: vec![c.to_string()],
                 selection: None,
-                dry_run: None,
+                dry_run: Some(false),
                 reason: "test".to_string(),
             },
             auth,
@@ -1809,6 +1813,177 @@ async fn only_a_persons_own_token_shares_or_publicizes(pool: PgPool) {
     publish(Some(&own)).await.expect("and publishes");
 }
 
+/// `v2`, superseding `v1`, both private to `alice`.
+async fn two_versions(pool: &PgPool, alice: Uuid, home: Uuid) -> (Uuid, Uuid) {
+    let v1 = fixture::seed_group_claim(pool, alice, home, "first version").await;
+    let v2 = fixture::seed_group_claim(pool, alice, home, "second version").await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(v1)
+        .execute(pool)
+        .await
+        .expect("retire v1");
+    sqlx::query("UPDATE claims SET supersedes = $2 WHERE id = $1")
+        .bind(v2)
+        .bind(v1)
+        .execute(pool)
+        .await
+        .expect("v2 supersedes v1");
+    (v1, v2)
+}
+
+/// A call that does not say `dry_run` previews: it names the revisions that
+/// would move, says it changed nothing and how to go ahead, and offers no undo.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_call_that_does_not_say_dry_run_previews(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
+    let t = team(&pool, "a team").await;
+    add_member(&pool, t, alice, "admin").await;
+    let (v1, v2) = two_versions(&pool, alice, home).await;
+    let av = viewer(&pool, alice).await;
+    let body = first_text(
+        &share_claims_with_team(
+            &s.server,
+            &av,
+            ShareClaimsWithTeamParams {
+                claim_ids: vec![v2.to_string()],
+                group_id: t.to_string(),
+                reason: "test".to_string(),
+                ..Default::default()
+            },
+            Some(&token(alice)),
+        )
+        .await
+        .expect("a preview"),
+    );
+    assert_eq!(body["dry_run"], true, "{body}");
+    assert_eq!(body["changed"], false, "{body}");
+    assert_eq!(body["results"], serde_json::json!([]), "{body}");
+    assert!(body.get("undo").is_none(), "nothing to undo: {body}");
+    assert!(
+        body["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("dry_run")),
+        "{body}"
+    );
+    let mut planned: Vec<(&str, Option<&str>)> = body["plan"]["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .map(|c| {
+            (
+                c["claim_id"].as_str().expect("id"),
+                c["revision_of"].as_str(),
+            )
+        })
+        .collect();
+    let (one, two) = (v1.to_string(), v2.to_string());
+    let mut expected = vec![(two.as_str(), None), (one.as_str(), Some(two.as_str()))];
+    // The plan is in claim id order, and ids are random.
+    planned.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(planned, expected, "{body}");
+
+    let body = first_text(
+        &publicize_claims(
+            &s.server,
+            &av,
+            PublicizeClaimsParams {
+                claim_ids: vec![v2.to_string()],
+                reason: "test".to_string(),
+                ..Default::default()
+            },
+            Some(&token(alice)),
+        )
+        .await
+        .expect("a preview"),
+    );
+    assert_eq!(body["changed"], false, "{body}");
+    assert_eq!(
+        body["plan"]["effects"]["revisions_left_behind"],
+        serde_json::json!([one]),
+        "publishing takes no revisions, and says so: {body}"
+    );
+    for c in [v1, v2] {
+        assert_eq!(
+            tenancy(&pool, "claims", c).await,
+            ("group".to_string(), home)
+        );
+    }
+}
+
+/// The share answers with the call that takes it back: revisions and a claim
+/// someone else wrote included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_undo_a_share_returns_takes_every_moved_claim_back(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
+    let (carol, _) = fixture::seed_human_operator(&pool, "carol").await;
+    let t = team(&pool, "a team").await;
+    add_member(&pool, t, alice, "admin").await;
+    add_member(&pool, t, carol, "reader").await;
+    add_member(&pool, home, carol, "writer").await;
+    let (v1, v2) = two_versions(&pool, alice, home).await;
+    let carols = fixture::seed_group_claim(&pool, carol, home, "carol's, in alice's space").await;
+    let av = viewer(&pool, alice).await;
+    let body = first_text(
+        &share_claims_with_team(
+            &s.server,
+            &av,
+            ShareClaimsWithTeamParams {
+                claim_ids: vec![v2.to_string(), carols.to_string()],
+                dry_run: Some(false),
+                group_id: t.to_string(),
+                reason: "test".to_string(),
+                ..Default::default()
+            },
+            Some(&token(alice)),
+        )
+        .await
+        .expect("shared"),
+    );
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(body["undo"]["to"], "private", "{body}");
+    let ids: Vec<String> =
+        serde_json::from_value(body["undo"]["claim_ids"].clone()).expect("undo ids");
+    assert_eq!(
+        ids.iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [v1.to_string(), v2.to_string(), carols.to_string()].into(),
+        "{body}"
+    );
+
+    let own = token(alice);
+    let agent_client = AuthContext {
+        client_type: ClientType::Agent,
+        ..token(alice)
+    };
+    let undo = |claim_ids: Vec<String>, auth| {
+        epigraph_mcp::tools::visibility::narrow_claims(
+            &s.server,
+            &av,
+            epigraph_mcp::types::NarrowClaimsParams {
+                claim_ids,
+                to: "private".to_string(),
+                reason: "undo".to_string(),
+            },
+            Some(auth),
+        )
+    };
+    let err = undo(vec![v1.to_string()], &agent_client)
+        .await
+        .expect_err("a revision taken along was shared too: its undo needs alice's own sign-in");
+    assert!(err.message.contains("Sign in as yourself"), "{err:?}");
+    undo(ids, &own).await.expect("the undo as it was returned");
+    for c in [v1, v2, carols] {
+        assert_eq!(
+            tenancy(&pool, "claims", c).await,
+            ("group".to_string(), home)
+        );
+    }
+}
+
 /// An act PostgreSQL aborts to break a deadlock with another change answers
 /// as a refusal that says to retry, not as a server fault; nothing moved, and
 /// the retry then goes through.
@@ -1829,6 +2004,7 @@ async fn a_share_that_lost_a_deadlock_asks_for_a_retry(pool: PgPool) {
             &v,
             ShareClaimsWithTeamParams {
                 claim_ids: vec![a.to_string(), b.to_string()],
+                dry_run: Some(false),
                 group_id: t.to_string(),
                 reason: "test".to_string(),
                 ..Default::default()

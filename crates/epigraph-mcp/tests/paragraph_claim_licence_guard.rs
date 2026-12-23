@@ -205,6 +205,7 @@ async fn publicize(
         PublicizeClaimsParams {
             claim_ids: ids.iter().map(Uuid::to_string).collect(),
             reason: "publish the paper's reading".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&token(agent)),
@@ -481,6 +482,7 @@ async fn a_shared_paragraph_is_refused_to_the_teams_admin(pool: PgPool) {
             claim_ids: vec![paragraph.to_string()],
             group_id: team.to_string(),
             reason: "read it together".to_string(),
+            dry_run: Some(false),
             ..Default::default()
         },
         Some(&token(alice)),

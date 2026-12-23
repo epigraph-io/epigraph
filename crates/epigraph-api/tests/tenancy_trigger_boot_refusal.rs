@@ -44,6 +44,15 @@ async fn a_database_at_head_boots(pool: PgPool) {
 /// database below 354 that holds harvester rows, see 354's header.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_below_354_boots(pool: PgPool) {
+    // 456 re-states 455's share, so its undo runs first of all.
+    let undo_456 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/456-undo.sql"),
+    )
+    .expect("456-undo.sql");
+    sqlx::raw_sql(&undo_456)
+        .execute(&pool)
+        .await
+        .expect("the 456 undo applies at head");
     // 455 re-states 430's share, 413's publicize and 396's narrow, so its undo
     // runs before theirs (its runbook's ORDER note).
     let undo_455 = std::fs::read_to_string(
@@ -53,7 +62,7 @@ async fn a_database_below_354_boots(pool: PgPool) {
     sqlx::raw_sql(&undo_455)
         .execute(&pool)
         .await
-        .expect("the 455 undo applies at head");
+        .expect("the 455 undo applies next");
     // 430 re-states 406's share (and 253's legacy re-own), and 406's undo
     // refuses a share body that is not 406's, so 430's undo runs next (its
     // runbook's ORDER note).

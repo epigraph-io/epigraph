@@ -342,7 +342,7 @@ async fn moving_a_claim_into_a_team_bumps_that_team_only(pool: PgPool) {
     let scoped = app_scoped(&pool).await;
     let v = Viewer::resolve(&pool, m).await.expect("viewer");
     let mut tx = scoped.begin_as(&v).await.expect("stamped tx");
-    ClaimRepository::share_with_team_conn(&mut tx, &[c], a, "share the draft")
+    ClaimRepository::share_with_team_conn(&mut tx, &[c], a, "share the draft", true)
         .await
         .expect("shared into A");
     tx.commit().await.expect("commit");

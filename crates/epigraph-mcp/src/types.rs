@@ -3561,7 +3561,7 @@ pub struct PublicizeClaimsParams {
     pub selection: Option<SelectionParams>,
 
     #[schemars(
-        description = "true: change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept), measured by running it and rolling it back. Run it first on a selection."
+        description = "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, revisions_left_behind, undo), measured by running it and rolling it back. false: do it. Show the person the preview before you send false."
     )]
     #[serde(default)]
     pub dry_run: Option<bool>,
@@ -3587,10 +3587,16 @@ pub struct ShareClaimsWithTeamParams {
     pub selection: Option<SelectionParams>,
 
     #[schemars(
-        description = "true: change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept), measured by running it and rolling it back. Run it first on a selection."
+        description = "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, revisions_left_behind, undo), measured by running it and rolling it back. false: do it. Show the person the preview before you send false."
     )]
     #[serde(default)]
     pub dry_run: Option<bool>,
+
+    #[schemars(
+        description = "true (the default): the claims' saved revisions (the earlier and later versions a supersede links, and a workflow step's) that are private to the same home group move with them, so the team can open the history. A revision that cannot move (sealed, or in a third group you read) refuses the call. false: move only the claims named; a revision left behind is listed in revisions_left_behind."
+    )]
+    #[serde(default)]
+    pub hull: Option<bool>,
 
     #[schemars(
         description = "UUID of the team to move the claims into. You need your own live writer or admin membership of it."
@@ -3624,6 +3630,10 @@ pub struct NarrowClaimsParams {
 #[derive(Debug, Serialize)]
 pub struct NarrowClaimsResponse {
     pub results: Vec<NarrowClaimsItem>,
+    /// Saved revisions of these claims that are still with the wider audience;
+    /// narrow them too to take the history back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revisions_left_behind: Vec<uuid::Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3702,12 +3712,27 @@ pub struct VisibilityActResponse {
     /// Per-claim outcome: `publicized` / `already_public`, or `shared`. Empty
     /// on a dry run.
     pub results: Vec<VisibilityActItem>,
+    /// Whether anything was changed.
+    pub changed: bool,
+    /// On a dry run, how to go ahead or why the call would be refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<&'static str>,
+    /// The `narrow_claims` call that takes the act back
+    /// (`epigraph_engine::visibility_act::Undo`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo: Option<epigraph_engine::visibility_act::Undo>,
+    /// Saved revisions you read that the new audience cannot open.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revisions_left_behind: Vec<uuid::Uuid>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct VisibilityActItem {
     pub claim_id: String,
     pub outcome: String,
+    /// Set for a saved revision that moved along: the claim it belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_of: Option<String>,
 }
 
 // ── Batch / Staging / Stats ──

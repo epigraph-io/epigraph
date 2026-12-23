@@ -489,6 +489,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "stored_and_roles",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
+    // write: 396's definer decides which of the claims the stamped session may
+    // take back; the revisions left behind are read through the viewer.
+    (
+        "visibility_act.rs",
+        "narrow_claims",
+        &["ClaimRepository::narrow_conn"],
+    ),
     // write: the act, after `scoped_keys` read the claims through the viewer;
     // the repo act decides the caller's authority itself.
     (
@@ -506,7 +513,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "visibility_act.rs",
         "plan",
-        &["preview", "preview", "preview"],
+        &[
+            "classify_for_walk",
+            "classify_for_walk",
+            "preview",
+            "preview",
+        ],
     ),
     // session: the savepoint a dry run's trial of the act runs in, always
     // rolled back and released (backlog 02d9e9a1); the act and the reads
@@ -536,11 +548,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "refold_moved",
         &["ClaimRepository::claims_not_writable_on_session"],
     ),
-    // write
+    // write, after the act's own preview names the revisions it will take
+    // (their scoped keys are read through the viewer before it runs).
     (
         "visibility_act.rs",
         "share_claims_with_team",
-        &["ClaimRepository::share_with_team_conn"],
+        &[
+            "ClaimRepository::preview_share_with_team_conn",
+            "ClaimRepository::share_with_team_conn",
+        ],
     ),
 ];
 

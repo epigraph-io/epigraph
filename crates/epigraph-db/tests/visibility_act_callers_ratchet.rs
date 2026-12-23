@@ -69,7 +69,7 @@ const REGISTER_DATA: &[(&str, &str)] = &[
     ),
     (
         "crates/epigraph-engine/tests/viewer_calls_register.rs",
-        "&[\"ClaimRepository::share_with_team_conn\"],",
+        "\"ClaimRepository::share_with_team_conn\",",
     ),
 ];
 
@@ -284,7 +284,7 @@ fn the_register_data_exemption_admits_only_its_exact_lines() {
     files.insert(
         "crates/epigraph-engine/tests/viewer_calls_register.rs".to_string(),
         "        &[\"ClaimRepository::publicize_conn\"],\n\
-         &[\"ClaimRepository::share_with_team_conn\"],\n\
+         \"ClaimRepository::share_with_team_conn\",\n\
          let o = ClaimRepository::publicize_conn(&mut tx, &ids, r).await?;\n\
          &[\"ClaimRepository::share_with_team_conn\", \"sqlx::query(X).execute\"],\n"
             .to_string(),

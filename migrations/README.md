@@ -7611,6 +7611,20 @@ the commit that closes it. No block is open.
   **Deploy order:** either; register every person who shares BEFORE it
   (`epigraph-operator register-human-operator`), they are refused otherwise. **Validated on a throwaway
   database when written.**
+- **456**: `share_lineage_hull` (share-with-team P1, `docs/tenancy/share-with-team.md` ruling R9).
+  Adds `epigraph_share_claims_with_team(uuid[], uuid, text, boolean)`: 455's act, which with
+  `p_hull` also moves the claims' saved revisions (the `supersedes` chain both ways and the
+  step-lineage siblings, to a fixed point) that are private to the same home group, all or nothing,
+  500 rows in all, each round locked before the next is read; such shares take turns per home group
+  (an advisory lock, held to the end of the transaction). It answers
+  `(claim_id, outcome, reached_from)`. New refusal `refused_lineage_elsewhere`: the caller reads a
+  revision next to the claim in a third group. The audit row's `claim_ids` names every moved id and
+  gains `named_claim_ids` and `hull`. The three-argument form becomes a wrapper with `p_hull`
+  false. md5-gated on 455's body (55000 over any other). No row is rewritten. Pinned by
+  `epigraph-db/tests/share_lineage_hull_456.rs`. Undo: `docs/runbooks/456-undo.sql` (guarded; run
+  it before 455-undo). **Deploy order: this migration BEFORE the binary built with it**, which
+  calls the four-argument form; an older binary keeps working on the wrapper. **Validated on a throwaway
+  database when written.**
 - **457**: `provenance_patch_rows_keep_tenancy` (backlog 4e88eb1c, the open question of 95c3f4fc).
   421 re-stamps a `provenance_log` row whenever its record's pair changes, in both directions, so
   publishing a group claim also published its earlier patches (and its edges'), whose

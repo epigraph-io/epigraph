@@ -4267,6 +4267,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_share_claims_with_team(uuid[], uuid, text)",
         true,
     ),
+    // 456: the act itself; the three-argument form above is its wrapper for
+    // an older binary.
+    (
+        "epigraph_share_claims_with_team",
+        "public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)",
+        true,
+    ),
     // 209: the private-default read runs on every claim write that names
     // no visibility (a missing grant is 42501 on every default write); the
     // setter is the API, MCP and operator-CLI default surface.

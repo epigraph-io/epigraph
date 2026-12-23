@@ -211,6 +211,24 @@
 //!
 //! Workflow lineages are not walked (their moves stay an operator act).
 //!
+//! # Saved revisions (migration 456, ruling R9)
+//!
+//! A share takes each claim's saved revisions along (`hull`, the front ends'
+//! default): the definer finds and moves the ones private to the same home
+//! group, and answers them with the claim each belongs to. A selection still
+//! stops at a superseded claim it REACHES over an edge; a revision comes with
+//! its claim, not by an edge. A claim whose revision may not move is a
+//! boundary (`because_of_revision`). Publicize takes no revision along. Both
+//! acts report the revisions the caller reads that the new audience will not
+//! (`revisions_left_behind`), and [`narrow_claims`] those still with the
+//! wider one.
+//!
+//! # Taking an act back
+//!
+//! The answer carries the `narrow_claims` call that reverses the act
+//! ([`Undo`]), in the preview too: every moved claim, whoever wrote it, since
+//! the undo window belongs to the person who acted (ruling R12).
+//!
 //! # Narrowing (migration 396, backlog c83619e4)
 //!
 //! [`narrow_claims`] is the inverse act: a PERSON takes their OWN claims
@@ -311,7 +329,8 @@ pub async fn publicize_claims(
 }
 
 /// `share_claims_with_team` (migration 215 section 5), then the refold of
-/// every claim it shared. See the module doc.
+/// every claim it shared, the saved revisions it took along (`hull`,
+/// migration 456) included. See the module doc.
 ///
 /// # Errors
 /// As [`publicize_claims`].
@@ -321,10 +340,24 @@ pub async fn share_claims_with_team(
     claim_ids: &[Uuid],
     group_id: Uuid,
     reason: &str,
+    hull: bool,
 ) -> Result<Vec<VisibilityActOutcome>, VisibilityActError> {
-    let scoped = scoped_keys(&mut *conn, viewer, claim_ids).await?;
+    // The scoped keys are read before the act deletes the rows, so the
+    // revisions it will take along are asked for first.
+    let taken: Vec<Uuid> = if hull {
+        ClaimRepository::preview_share_with_team_conn(&mut *conn, claim_ids, group_id, hull)
+            .await?
+            .into_iter()
+            .filter(|o| o.outcome != "not_found")
+            .map(|o| o.claim_id)
+            .collect()
+    } else {
+        claim_ids.to_vec()
+    };
+    let scoped = scoped_keys(&mut *conn, viewer, &taken).await?;
     let outcomes =
-        ClaimRepository::share_with_team_conn(&mut *conn, claim_ids, group_id, reason).await?;
+        ClaimRepository::share_with_team_conn(&mut *conn, claim_ids, group_id, reason, hull)
+            .await?;
     refold_moved(
         &mut *conn,
         viewer,
@@ -354,20 +387,37 @@ pub async fn share_claims_with_team(
 /// a one is refused here, as the act it reverses would be. The rest pass.
 pub async fn narrow_claims(
     conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
     claim_ids: &[Uuid],
     to: NarrowTo,
     reason: &str,
     own_sign_in: bool,
-) -> Result<Vec<NarrowOutcome>, VisibilityActError> {
-    let outcomes = ClaimRepository::narrow_conn(conn, claim_ids, to, reason).await?;
+) -> Result<NarrowReport, VisibilityActError> {
+    let results = ClaimRepository::narrow_conn(&mut *conn, claim_ids, to, reason).await?;
     if !own_sign_in {
         if let Some(refused) =
-            epigraph_db::repos::claim_visibility::undo_needs_own_sign_in(&outcomes)
+            epigraph_db::repos::claim_visibility::undo_needs_own_sign_in(&results)
         {
             return Err(refused.into());
         }
     }
-    Ok(outcomes)
+    let narrowed: Vec<Uuid> = results.iter().map(|o| o.claim_id).collect();
+    let revisions_left_behind =
+        ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &narrowed, false).await?;
+    Ok(NarrowReport {
+        results,
+        revisions_left_behind,
+    })
+}
+
+/// [`narrow_claims`]'s answer.
+#[derive(Debug, Clone)]
+pub struct NarrowReport {
+    /// The definer's per-claim outcomes.
+    pub results: Vec<NarrowOutcome>,
+    /// Saved revisions of the narrowed claims, among those the caller reads,
+    /// that are still with the wider audience.
+    pub revisions_left_behind: Vec<Uuid>,
 }
 
 /// The `ds_combined_beliefs` keys of each of `claim_ids` the caller reads,
@@ -768,6 +818,8 @@ pub enum WideningAct {
     ShareWithTeam {
         /// The team.
         group_id: Uuid,
+        /// Take the claims' saved revisions along (migration 456).
+        hull: bool,
     },
 }
 
@@ -787,10 +839,76 @@ impl WideningAct {
     ) -> Result<Vec<VisibilityActOutcome>, DbError> {
         match self {
             Self::Publicize => ClaimRepository::preview_publicize_conn(conn, ids).await,
-            Self::ShareWithTeam { group_id } => {
-                ClaimRepository::preview_share_with_team_conn(conn, ids, group_id).await
+            Self::ShareWithTeam { group_id, hull } => {
+                ClaimRepository::preview_share_with_team_conn(conn, ids, group_id, hull).await
             }
         }
+    }
+
+    /// Whether the act takes saved revisions along with the claims it names.
+    const fn takes_revisions(self) -> bool {
+        matches!(self, Self::ShareWithTeam { hull: true, .. })
+    }
+
+    /// `narrow_claims`' `to` for this act's inverse.
+    const fn inverse(self) -> NarrowTo {
+        match self {
+            Self::Publicize => NarrowTo::Group,
+            Self::ShareWithTeam { .. } => NarrowTo::Private,
+        }
+    }
+
+    /// The definer's classification of `ids` for a selection, which acts on
+    /// the claims it may move and stops at the others. A claim whose saved
+    /// revision may not move cannot move either (the act is all or nothing),
+    /// so it is answered with the revision's refusal and
+    /// [`VisibilityActOutcome::revision_of`] naming THAT revision. One row
+    /// per id of `ids` the definer answered.
+    async fn classify_for_walk(
+        self,
+        conn: &mut sqlx::PgConnection,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, VisibilityActOutcome>, DbError> {
+        let mut out: HashMap<Uuid, VisibilityActOutcome> = HashMap::new();
+        let mut asked: Vec<Uuid> = ids.to_vec();
+        // Each round drops at least one id, so it ends. It asks again because
+        // a revision answers under ONE claim, and may hold back another too.
+        while !asked.is_empty() {
+            let rows = self.preview(&mut *conn, &asked).await?;
+            let parent: HashMap<Uuid, Uuid> = rows
+                .iter()
+                .filter_map(|o| o.revision_of.map(|p| (o.claim_id, p)))
+                .collect();
+            let mut dropped: HashMap<Uuid, VisibilityActOutcome> = HashMap::new();
+            for o in rows.iter().filter(|o| !accepted(&o.outcome)) {
+                let mut named = o.claim_id;
+                while let Some(p) = parent.get(&named) {
+                    named = *p;
+                }
+                let of = (named != o.claim_id).then_some(o.claim_id);
+                let entry = dropped
+                    .entry(named)
+                    .or_insert_with(|| VisibilityActOutcome {
+                        claim_id: named,
+                        outcome: o.outcome.clone(),
+                        revision_of: of,
+                    });
+                // Its own refusal says more than its revision's.
+                if of.is_none() && entry.revision_of.is_some() {
+                    entry.outcome.clone_from(&o.outcome);
+                    entry.revision_of = None;
+                }
+            }
+            if dropped.is_empty() || !self.takes_revisions() {
+                for o in rows.into_iter().filter(|o| o.revision_of.is_none()) {
+                    out.insert(o.claim_id, o);
+                }
+                break;
+            }
+            asked.retain(|id| !dropped.contains_key(id));
+            out.extend(dropped);
+        }
+        Ok(out)
     }
 }
 
@@ -818,6 +936,10 @@ pub struct PlannedClaim {
     pub depth: u32,
     /// The definer's classification: `publicize`, `already_public` or `share`.
     pub outcome: String,
+    /// Set for a saved revision the act takes along: the claim it is a
+    /// revision of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_of: Option<Uuid>,
     /// The claim the walk came from, absent at depth 0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reached_from: Option<Uuid>,
@@ -843,6 +965,10 @@ pub struct PlanBoundary {
     /// The reason in words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<&'static str>,
+    /// The reason is this saved revision's, not the claim's own: the claim
+    /// does not move without it (`hull: false` shares it alone).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub because_of_revision: Option<Uuid>,
     /// The claim the walk came from, absent at depth 0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reached_from: Option<Uuid>,
@@ -1014,6 +1140,13 @@ pub struct PlanEffects {
     /// More than [`MAX_EFFECT_ROWS`] incident edges or evidence rows: the
     /// lists cover the first of them by id only.
     pub truncated: bool,
+    /// Saved revisions of the planned claims, among those the caller reads,
+    /// that would stay in their group, so the new audience could not open
+    /// them.
+    pub revisions_left_behind: Vec<Uuid>,
+    /// How the act could be taken back: every claim it would move, whoever
+    /// wrote it.
+    pub undo: Undo,
 }
 
 /// The most incident edges, and evidence rows, a dry run's trial reports.
@@ -1024,6 +1157,24 @@ impl VisibilityPlan {
     #[must_use]
     pub fn claim_ids(&self) -> Vec<Uuid> {
         self.claims.iter().map(|c| c.claim_id).collect()
+    }
+
+    /// The claims to hand the act: [`Self::claims`] less the saved revisions,
+    /// which the act finds again itself.
+    fn named_ids(&self) -> Vec<Uuid> {
+        self.claims
+            .iter()
+            .filter(|c| c.revision_of.is_none())
+            .map(|c| c.claim_id)
+            .collect()
+    }
+
+    fn movers(&self) -> Vec<Uuid> {
+        self.claims
+            .iter()
+            .filter(|c| moves(&c.outcome))
+            .map(|c| c.claim_id)
+            .collect()
     }
 }
 
@@ -1036,6 +1187,90 @@ pub struct ActReport {
     pub plan: Option<VisibilityPlan>,
     /// The act's per-claim outcomes; empty on a dry run.
     pub results: Vec<VisibilityActOutcome>,
+    /// How to take the act back; `None` on a dry run (whose plan carries it,
+    /// [`PlanEffects::undo`]) and when nothing moved.
+    pub undo: Option<Undo>,
+    /// Saved revisions the caller reads that the new audience does not: they
+    /// stayed in their group ([`PlanEffects::revisions_left_behind`] on a dry
+    /// run).
+    pub revisions_left_behind: Vec<Uuid>,
+    /// A dry run whose act would go ahead; `false` when it would be refused
+    /// or has nothing to move, and after an act.
+    would_act: bool,
+}
+
+impl ActReport {
+    /// Whether the act ran.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.results.iter().any(|o| o.outcome != "already_public")
+    }
+
+    /// On a dry run, what to do next, in words; `None` after an act.
+    #[must_use]
+    pub fn next_step(&self, dry_run: bool) -> Option<&'static str> {
+        if !dry_run {
+            return None;
+        }
+        Some(if self.would_act {
+            "Nothing was changed: this is a preview. To go ahead, make the same call with \
+             dry_run: false."
+        } else if self.plan.as_ref().is_some_and(|p| p.capped) {
+            "Nothing was changed, and the call would be refused as it stands: it reaches more \
+             claims than one call moves (plan.capped). Select or name fewer claims."
+        } else {
+            "Nothing was changed, and the call would be refused as it stands: plan.boundaries \
+             lists each claim in the way and why."
+        })
+    }
+}
+
+/// How to take a widening act back inside the undo window: the
+/// `narrow_claims` call that reverses it. A widened paper stays widened.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Undo {
+    /// `narrow_claims`' `to`.
+    pub to: String,
+    /// `narrow_claims`' `claim_ids`: every moved claim, saved revisions
+    /// included.
+    pub claim_ids: Vec<Uuid>,
+}
+
+fn undo_of(act: WideningAct, moved: &[Uuid]) -> Undo {
+    Undo {
+        to: act.inverse().as_str().to_string(),
+        claim_ids: moved.to_vec(),
+    }
+}
+
+/// The report of an act that ran.
+async fn done(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    act: WideningAct,
+    plan: Option<VisibilityPlan>,
+    results: Vec<VisibilityActOutcome>,
+) -> Result<ActReport, VisibilityActError> {
+    let moved: Vec<Uuid> = results
+        .iter()
+        .filter(|o| o.outcome != "already_public")
+        .map(|o| o.claim_id)
+        .collect();
+    let (undo, revisions_left_behind) = if moved.is_empty() {
+        (None, Vec::new())
+    } else {
+        (
+            Some(undo_of(act, &moved)),
+            ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &moved, true).await?,
+        )
+    };
+    Ok(ActReport {
+        plan,
+        results,
+        undo,
+        revisions_left_behind,
+        would_act: false,
+    })
 }
 
 fn boundary(
@@ -1049,6 +1284,7 @@ fn boundary(
         depth,
         reason: o.outcome.clone(),
         detail: o.refusal_text(),
+        because_of_revision: o.revision_of,
         reached_from,
         relationship,
     }
@@ -1088,13 +1324,17 @@ pub async fn plan(
                         claim_id: o.claim_id,
                         depth: 0,
                         outcome: o.outcome.clone(),
+                        revision_of: o.revision_of,
                         reached_from: None,
                         relationship: None,
                     })
                     .collect(),
                 boundaries: boundaries
                     .into_iter()
-                    .map(|o| boundary(o, 0, None, None))
+                    .map(|o| PlanBoundary {
+                        because_of_revision: None,
+                        ..boundary(o, 0, o.revision_of, None)
+                    })
                     .collect(),
                 capped: ids.len() > MAX_ACT_CLAIMS,
                 effects: None,
@@ -1111,10 +1351,10 @@ pub async fn plan(
         effects: None,
     };
     // The root first: unreadable answers as missing, exactly as the id form.
-    let root = act
-        .preview(&mut *conn, std::slice::from_ref(&selection.root))
+    let mut root = act
+        .classify_for_walk(&mut *conn, std::slice::from_ref(&selection.root))
         .await?;
-    let Some(root) = root.into_iter().find(|o| o.claim_id == selection.root) else {
+    let Some(root) = root.remove(&selection.root) else {
         return Err(DbError::NotFound {
             entity: "claim".to_string(),
             id: selection.root,
@@ -1141,6 +1381,7 @@ pub async fn plan(
             depth: 0,
             reason: NOT_CURRENT.to_string(),
             detail: Some(NOT_CURRENT_DETAIL),
+            because_of_revision: None,
             reached_from: None,
             relationship: None,
         });
@@ -1149,6 +1390,7 @@ pub async fn plan(
             claim_id: root.claim_id,
             depth: 0,
             outcome: root.outcome,
+            revision_of: None,
             reached_from: None,
             relationship: None,
         });
@@ -1196,17 +1438,13 @@ pub async fn plan(
                 depth,
                 reason: NOT_CURRENT.to_string(),
                 detail: Some(NOT_CURRENT_DETAIL),
+                because_of_revision: None,
                 reached_from: Some(from),
                 relationship: Some(relationship),
             });
         }
         let ids: Vec<Uuid> = reached.iter().map(|r| r.0).collect();
-        let classified: HashMap<Uuid, VisibilityActOutcome> = act
-            .preview(&mut *conn, &ids)
-            .await?
-            .into_iter()
-            .map(|o| (o.claim_id, o))
-            .collect();
+        let classified = act.classify_for_walk(&mut *conn, &ids).await?;
         let mut next = Vec::new();
         for (to, from, relationship) in reached {
             let o = classified
@@ -1215,12 +1453,14 @@ pub async fn plan(
                 .unwrap_or_else(|| VisibilityActOutcome {
                     claim_id: to,
                     outcome: "not_found".to_string(),
+                    revision_of: None,
                 });
             if accepted(&o.outcome) {
                 out.claims.push(PlannedClaim {
                     claim_id: to,
                     depth,
                     outcome: o.outcome,
+                    revision_of: None,
                     reached_from: Some(from),
                     relationship: Some(relationship),
                 });
@@ -1235,6 +1475,30 @@ pub async fn plan(
             break;
         }
         frontier = next;
+    }
+    if act.takes_revisions() && !out.capped && !out.claims.is_empty() {
+        let depth_of: HashMap<Uuid, u32> =
+            out.claims.iter().map(|c| (c.claim_id, c.depth)).collect();
+        for o in act.preview(&mut *conn, &out.named_ids()).await? {
+            if o.revision_of.is_some() && accepted(&o.outcome) {
+                out.claims.push(PlannedClaim {
+                    claim_id: o.claim_id,
+                    depth: o
+                        .revision_of
+                        .and_then(|of| depth_of.get(&of).copied())
+                        .unwrap_or_default(),
+                    outcome: o.outcome,
+                    revision_of: o.revision_of,
+                    reached_from: None,
+                    relationship: None,
+                });
+            }
+        }
+        // A superseded claim the walk met and the act takes as a revision is
+        // not a boundary.
+        let taken: HashSet<Uuid> = out.claims.iter().map(|c| c.claim_id).collect();
+        out.boundaries
+            .retain(|b| b.reason != NOT_CURRENT || !taken.contains(&b.claim_id));
     }
     Ok(out)
 }
@@ -1260,10 +1524,8 @@ pub async fn act(
     dry_run: bool,
 ) -> Result<ActReport, VisibilityActError> {
     if let (ActTarget::Ids(ids), false) = (target, dry_run) {
-        return Ok(ActReport {
-            plan: None,
-            results: apply(conn, viewer, act, ids, reason).await?,
-        });
+        let results = apply(&mut *conn, viewer, act, ids, reason).await?;
+        return done(conn, viewer, act, None, results).await;
     }
     let planned = plan(&mut *conn, viewer, act, target).await?;
     if dry_run {
@@ -1276,12 +1538,7 @@ pub async fn act(
             // `already_public` claim (someone else's, as like as not) is
             // passed to the act, which leaves it, and is no part of the
             // report. With nothing to move there is nothing to try.
-            let movers: Vec<Uuid> = planned
-                .claims
-                .iter()
-                .filter(|c| moves(&c.outcome))
-                .map(|c| c.claim_id)
-                .collect();
+            let movers = planned.movers();
             planned.effects = Some(if movers.is_empty() {
                 PlanEffects::default()
             } else {
@@ -1289,7 +1546,7 @@ pub async fn act(
                     &mut *conn,
                     viewer,
                     act,
-                    &planned.claim_ids(),
+                    &planned.named_ids(),
                     &movers,
                     reason,
                 )
@@ -1297,8 +1554,11 @@ pub async fn act(
             });
         }
         return Ok(ActReport {
+            would_act,
             plan: Some(planned),
             results: Vec::new(),
+            undo: None,
+            revisions_left_behind: Vec::new(),
         });
     }
     if planned.capped {
@@ -1337,8 +1597,10 @@ pub async fn act(
             .iter()
             .filter(|b| b.depth == 0)
             .map(|b| VisibilityActOutcome {
-                claim_id: b.claim_id,
+                // The revision's refusal names the revision and its claim.
+                claim_id: b.because_of_revision.unwrap_or(b.claim_id),
                 outcome: b.reason.clone(),
+                revision_of: b.because_of_revision.map(|_| b.claim_id),
             })
             .collect();
         return Err(epigraph_db::preview_refusal(act.name(), &root)
@@ -1348,11 +1610,8 @@ pub async fn act(
             })
             .into());
     }
-    let results = apply(conn, viewer, act, &planned.claim_ids(), reason).await?;
-    Ok(ActReport {
-        plan: Some(planned),
-        results,
-    })
+    let results = apply(&mut *conn, viewer, act, &planned.named_ids(), reason).await?;
+    done(conn, viewer, act, Some(planned), results).await
 }
 
 /// Run the act on `ids` (the whole plan, exactly what the act would be
@@ -1389,9 +1648,15 @@ async fn trial(
         .execute(&mut *conn)
         .await
         .map_err(DbError::from)?;
-    let (edges_after, evidence_after) = ran?;
+    let Trial {
+        edges: edges_after,
+        evidence: evidence_after,
+        revisions_left_behind,
+    } = ran?;
 
     let mut out = PlanEffects {
+        revisions_left_behind,
+        undo: undo_of(act, movers),
         truncated: edges_before.len() > MAX_EFFECT_ROWS || evidence_before.len() > MAX_EFFECT_ROWS,
         ..PlanEffects::default()
     };
@@ -1463,6 +1728,13 @@ fn widens(before: &StoredTenancy, after: &StoredTenancy) -> bool {
     !required(before).is_subset(&required(after))
 }
 
+/// What [`trial_body`] read after the act.
+struct Trial {
+    edges: Vec<epigraph_db::IncidentEdgeTenancy>,
+    evidence: Vec<epigraph_db::EvidenceTenancy>,
+    revisions_left_behind: Vec<Uuid>,
+}
+
 /// [`trial`]'s act on `ids` and its reads of `movers` after, inside the
 /// savepoint.
 async fn trial_body(
@@ -1473,19 +1745,19 @@ async fn trial_body(
     movers: &[Uuid],
     reason: &str,
     limit: i64,
-) -> Result<
-    (
-        Vec<epigraph_db::IncidentEdgeTenancy>,
-        Vec<epigraph_db::EvidenceTenancy>,
-    ),
-    VisibilityActError,
-> {
+) -> Result<Trial, VisibilityActError> {
     apply(&mut *conn, viewer, act, ids, reason).await?;
     let edges =
         EdgeRepository::tenancy_incident_to_claims(&mut *conn, viewer, movers, limit).await?;
     let evidence =
         EvidenceRepository::tenancy_for_claims(&mut *conn, viewer, movers, limit).await?;
-    Ok((edges, evidence))
+    let revisions_left_behind =
+        ClaimRepository::revisions_apart_conn(&mut *conn, viewer, movers, true).await?;
+    Ok(Trial {
+        edges,
+        evidence,
+        revisions_left_behind,
+    })
 }
 
 async fn apply(
@@ -1497,8 +1769,8 @@ async fn apply(
 ) -> Result<Vec<VisibilityActOutcome>, VisibilityActError> {
     match act {
         WideningAct::Publicize => publicize_claims(conn, viewer, ids, reason).await,
-        WideningAct::ShareWithTeam { group_id } => {
-            share_claims_with_team(conn, viewer, ids, group_id, reason).await
+        WideningAct::ShareWithTeam { group_id, hull } => {
+            share_claims_with_team(conn, viewer, ids, group_id, reason, hull).await
         }
     }
 }
@@ -1506,6 +1778,30 @@ async fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hint of a dry run that would be refused names the reason: too many
+    /// claims, or the claims in the way.
+    #[test]
+    fn a_dry_run_over_the_cap_says_so() {
+        let report = |capped| ActReport {
+            plan: Some(VisibilityPlan {
+                selection: None,
+                claims: Vec::new(),
+                boundaries: Vec::new(),
+                capped,
+                effects: None,
+            }),
+            results: Vec::new(),
+            undo: None,
+            revisions_left_behind: Vec::new(),
+            would_act: false,
+        };
+        let hint = |capped| report(capped).next_step(true).expect("a dry run");
+        assert!(hint(true).contains("plan.capped"), "{}", hint(true));
+        assert!(!hint(true).contains("plan.boundaries"), "{}", hint(true));
+        assert!(hint(false).contains("plan.boundaries"), "{}", hint(false));
+        assert!(report(true).next_step(false).is_none());
+    }
 
     /// A deadlock during the refold, which reports text, asks for a retry as
     /// one inside the definer does; any other failed refold stays one.
