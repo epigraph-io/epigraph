@@ -87,18 +87,51 @@ impl IngestAuthorRepository {
         viewer: &Viewer,
         agents: &[Uuid],
     ) -> Result<Vec<Uuid>, DbError> {
+        Self::recorded_by(
+            conn,
+            viewer,
+            agents,
+            &[AUTHOR_ORCID_FIELD, AUTHOR_NAME_FIELD],
+        )
+        .await
+    }
+
+    /// Which of `agents` the ingest recorded as the author of an ORCID, on an
+    /// edge `viewer` may read.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn recorded_with_orcid_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        agents: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        Self::recorded_by(conn, viewer, agents, &[AUTHOR_ORCID_FIELD]).await
+    }
+
+    async fn recorded_by(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        agents: &[Uuid],
+        fields: &[&str],
+    ) -> Result<Vec<Uuid>, DbError> {
+        if agents.is_empty() {
+            return Ok(Vec::new());
+        }
         let sql = viewer.splice(
             &format!(
                 "SELECT DISTINCT e.source_id FROM edges e \
                   WHERE e.source_id = ANY($1::uuid[]) AND e.source_type = 'agent' \
                     AND e.target_type = 'paper' AND e.relationship = 'authored' \
                     AND (e.properties -> '{INGEST_WRITTEN_PROPERTY}') \
-                        ?| ARRAY['{AUTHOR_ORCID_FIELD}', '{AUTHOR_NAME_FIELD}'] \
+                        ?| $2::text[] \
                     /* {{EDGE_VISIBILITY:e}} */"
             ),
-            2,
+            3,
         );
-        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(agents);
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(agents)
+            .bind(fields);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

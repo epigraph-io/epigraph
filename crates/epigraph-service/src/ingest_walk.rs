@@ -2982,7 +2982,8 @@ pub struct IngestAuthorReport {
     /// not shown to be the ingest's own: it stays as it is and gets no new
     /// edge; give the author's `orcid` to credit the work), `reused_orcid` or
     /// `created_orcid` (matched on the entry's `orcid`), `kept_orcid` (no
-    /// `orcid` now, but this ingester gave one for this spelling earlier), or
+    /// `orcid` now, but this ingester gave one for this spelling earlier, and
+    /// the name is one entry and one author of the document), or
     /// `retracted_orcid` (as `retracted_name_key`, for an ORCID's node).
     pub action: &'static str,
     /// Who vouches for THIS ingester's attribution (each ingest principal

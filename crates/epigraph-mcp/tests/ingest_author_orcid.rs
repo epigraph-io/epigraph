@@ -327,6 +327,68 @@ async fn two_orcids_are_two_authors_whatever_the_names(pool: PgPool) {
     assert_eq!(next[0]["action"], "reused_name_key", "{next:?}");
 }
 
+/// An entry that gives only a name keeps the author this ingester matched on
+/// an ORCID while that is the one author, and the one entry, of the name. With
+/// two of the name it is an author known by name, whatever the position.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_name_only_entry_keeps_an_orcid_author_only_when_no_other_has_the_name(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-keep").await;
+    let a = json!({"name": "Wei Zhang", "orcid": ORCID_A});
+    let b = json!({"name": "Wei Zhang", "orcid": ORCID_B});
+    let by_name = json!({"name": "Wei Zhang"});
+    let li = json!({"name": "Li Orme"});
+    let seed = ingest(&pool, &server, who, "10.9999/orcid-keep-seed", json!([a])).await;
+    let node_a = node(&seed[0]);
+    let attached = json!({"name": "Wei Zhang", "agent_id": node_a.to_string()});
+
+    for (n, first, then, entry, kept) in [
+        // The name's one entry and one author, wherever it stands.
+        (1, json!([a]), json!([by_name]), 0, true),
+        (2, json!([a]), json!([li, by_name]), 1, true),
+        // A name-only author of the name is listed.
+        (3, json!([by_name, a]), json!([by_name, b]), 0, false),
+        (4, json!([a, by_name]), json!([by_name]), 0, false),
+        // A second entry of the name.
+        (5, json!([a]), json!([by_name, b]), 0, false),
+        (
+            6,
+            json!([a]),
+            json!([by_name, {"name": "wei zhang"}]),
+            0,
+            false,
+        ),
+        // Two authors of the name.
+        (7, json!([a, b]), json!([by_name]), 0, false),
+        // The ORCID's author, attached by its id.
+        (8, json!([attached]), json!([by_name, b]), 0, false),
+    ] {
+        let doi = format!("10.9999/orcid-keep-{n}");
+        let was = ingest(&pool, &server, who, &doi, first).await;
+        let had = credit(&pool, node_a, &doi).await;
+        let now = ingest(&pool, &server, who, &doi, then).await;
+        let report = &now[entry];
+        if kept {
+            assert_eq!(node(report), node_a, "case {n}: {report}");
+            assert_eq!(report["action"], "kept_orcid", "case {n}: {report}");
+            continue;
+        }
+        assert_ne!(node(report), node_a, "case {n}: {report}");
+        assert_eq!(report["attribution"], "name_derived", "case {n}: {report}");
+        assert!(report.get("orcid").is_none(), "case {n}: {report}");
+        assert_eq!(credit(&pool, node_a, &doi).await, had, "case {n}");
+        assert!(
+            report["also_at_position"]
+                .as_array()
+                .is_some_and(|l| l.contains(&json!(node_a.to_string()))),
+            "case {n}: the other author is reported: {report}"
+        );
+        if n == 3 {
+            assert_eq!(node(report), node(&was[0]), "the listed name-only author");
+        }
+    }
+}
+
 /// The ORCID alone decides who the author is. A node that carries another
 /// name keeps it, the ingest says so, and each paper lists its own spelling.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1132,11 +1194,16 @@ async fn a_later_orcid_leaves_another_ingesters_author_beside_it(pool: PgPool) {
     );
     assert_eq!(credit(&pool, by_orcid, doi).await.0, 1);
 
-    // The second ingester's name-only re-run keeps the ORCID it gave; the
-    // first one's keeps its own author.
+    // The document now lists a name-only author of the name, so a name-only
+    // entry is that author, whoever ingests it, and the other one is named.
     let again = ingest(&pool, &server, other, doi, json!([{"name": "Ines Hoff"}])).await;
-    assert_eq!(again[0]["action"], "kept_orcid", "{again:?}");
-    assert_eq!(node(&again[0]), by_orcid);
+    assert_eq!(again[0]["action"], "reused_name_key", "{again:?}");
+    assert_eq!(node(&again[0]), by_name);
+    assert_eq!(
+        again[0]["also_at_position"],
+        json!([by_orcid.to_string()]),
+        "{again:?}"
+    );
     let own = ingest(&pool, &server, who, doi, json!([{"name": "Ines Hoff"}])).await;
     assert_eq!(node(&own[0]), by_name, "{own:?}");
 }

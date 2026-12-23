@@ -39,8 +39,10 @@
 //!   document whose author THIS ingester attached by `agent_id` or `orcid`
 //!   earlier: the name-only entry with that same spelling keeps that author
 //!   (`action: "kept_attached"` / `"kept_orcid"`) instead of adding a
-//!   name-only node beside it. Another ingester's attachment, pending or not,
-//!   is that ingester's word and is not kept for the next one: the next one's name
+//!   name-only node beside it. An author known by ORCID is kept only while
+//!   the name is one entry of the document and one author of it: with two,
+//!   nothing says which is meant, and the name path runs. Another ingester's
+//!   attachment, pending or not, is that ingester's word and is not kept for the next one: the next one's name
 //!   path runs and the earlier agent is reported in `also_at_position`.
 //!   Which ingester made an attachment is read from the edge's
 //!   ingest-written marker, so one written before the marker existed is kept
@@ -124,7 +126,7 @@ use crate::errors::{internal_error, invalid_params, ServiceError};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
     AgentDisclosureRepository, AgentLookupRepository, AgentRepository, AuthorNode, AuthorRecord,
-    DbError, PaperAuthorEdge, PaperRepository, SpeaksFor,
+    DbError, IngestAuthorRepository, PaperAuthorEdge, PaperRepository, SpeaksFor,
 };
 use epigraph_ingest::common::schema::AuthorEntry;
 
@@ -572,6 +574,41 @@ pub async fn preflight_document_authors(
     Ok(())
 }
 
+/// Whether `name` is one entry of this document and one author of the document
+/// as `writer` listed it by `agent_id` or ORCID: then a name-only entry of
+/// that spelling is that same entry, given with less. Two people can share a
+/// spelling, and neither it nor a position in the list tells them apart, so
+/// with a second entry or a second author of the name nothing is kept for an
+/// ORCID. (An author listed by name alone is the caller's to rule out,
+/// [`listed_by_name`].)
+fn sole_author_of_spelling(
+    authors: &[AuthorEntry],
+    edges: &[PaperAuthorEdge],
+    writer: Uuid,
+    name: &str,
+) -> bool {
+    let identity = name_identity(name);
+    let entries = authors
+        .iter()
+        .filter(|a| !a.is_placeholder() && name_identity(&a.name) == identity)
+        .count();
+    let listed: HashSet<Uuid> = edges
+        .iter()
+        .filter(|e| e.written_by == Some(writer))
+        .filter(|e| {
+            [&e.author_name, &e.orcid_spelling]
+                .into_iter()
+                .flatten()
+                .any(|n| name_identity(n) == identity)
+        })
+        .map(|e| e.agent_id)
+        .collect();
+    let by_name = edges
+        .iter()
+        .any(|e| e.recorded_name.as_deref() == Some(identity.as_str()));
+    entries == 1 && listed.len() == 1 && !by_name
+}
+
 /// Which entries, and what to do; not which node they share or what it is
 /// known by.
 fn two_entries_one_agent(first: usize, second: usize) -> ServiceError {
@@ -680,8 +717,21 @@ pub async fn resolve_document_authors(
     let mut declined: HashMap<usize, Vec<Uuid>> =
         beside.into_iter().map(|(i, id)| (i, vec![id])).collect();
     // The author THIS ingester matched on an ORCID for this spelling earlier:
-    // `(node, ORCID)` by author index, kept like an `agent_id` it gave.
+    // `(node, ORCID)` by author index, kept while `sole_author_of_spelling`.
     let mut kept_orcid: HashMap<usize, (Uuid, String)> = HashMap::new();
+    // The agents attached by `agent_id` here that the ingest knows by ORCID:
+    // a spelling keeps one of those under the same rule.
+    let attached: Vec<Uuid> = edges
+        .iter()
+        .filter(|e| e.explicit && e.written_by == Some(writer))
+        .map(|e| e.agent_id)
+        .collect();
+    let attached_with_orcid: HashSet<Uuid> =
+        IngestAuthorRepository::recorded_with_orcid_conn(conn, viewer, &attached)
+            .await
+            .map_err(internal_error)?
+            .into_iter()
+            .collect();
     for (i, a) in authors.iter().enumerate() {
         if explicit.contains_key(&i) || orcids[i].is_some() || a.is_placeholder() {
             continue;
@@ -702,44 +752,63 @@ pub async fn resolve_document_authors(
                 && e.author_name.as_deref() == Some(a.name.as_str())
                 && !this_call.contains(&e.agent_id)
         };
+        // The author THIS ingester matched on an ORCID under this spelling,
+        // unless another entry of this call is that author.
+        let mine: Vec<(&PaperAuthorEdge, &String)> = edges
+            .iter()
+            .filter(|e| {
+                e.written_by == Some(writer)
+                    && e.orcid_spelling.as_deref() == Some(a.name.as_str())
+                    && !this_call.contains(&e.agent_id)
+            })
+            .filter_map(|e| Some((e, e.orcid.as_ref()?)))
+            .filter(|(_, orcid)| !orcids.iter().flatten().any(|o| o == *orcid))
+            .collect();
+        let by_orcid_here = !mine.is_empty()
+            || edges
+                .iter()
+                .filter(same_spelling)
+                .any(|e| attached_with_orcid.contains(&e.agent_id));
+        let sole = by_orcid_here
+            && sole_author_of_spelling(authors, &edges, writer, &a.name)
+            && listed_by_name(
+                conn,
+                viewer,
+                &Document {
+                    scope,
+                    edges: &edges,
+                    removed: &HashSet::new(),
+                },
+                &a.name,
+            )
+            .await?
+            .is_none();
         let mut found: Vec<&PaperAuthorEdge> = edges
             .iter()
             .filter(same_spelling)
             .filter(|e| e.written_by == Some(writer) && !taken.contains(&e.agent_id))
+            .filter(|e| sole || !attached_with_orcid.contains(&e.agent_id))
             .collect();
         found.sort_by_key(|e| e.position != i64::try_from(i).ok());
         if let Some(e) = found.first() {
             taken.insert(e.agent_id);
             kept.insert(i, e.agent_id);
         } else {
-            let others: Vec<Uuid> = edges
+            let mut others: Vec<Uuid> = edges
                 .iter()
                 .filter(same_spelling)
                 .filter(|e| e.written_by == Some(writer) || named_to_caller.contains(&e.agent_id))
                 .map(|e| e.agent_id)
                 .collect();
+            match mine.first() {
+                Some((e, orcid)) if sole => {
+                    taken.insert(e.agent_id);
+                    kept_orcid.insert(i, (e.agent_id, (*orcid).clone()));
+                }
+                _ => others.extend(mine.iter().map(|(e, _)| e.agent_id)),
+            }
             if !others.is_empty() {
                 declined.insert(i, others);
-            }
-            let mine: Vec<(&PaperAuthorEdge, &String)> = edges
-                .iter()
-                .filter(|e| {
-                    e.written_by == Some(writer)
-                        && e.orcid_spelling.as_deref() == Some(a.name.as_str())
-                        && !this_call.contains(&e.agent_id)
-                        && !taken.contains(&e.agent_id)
-                })
-                .filter_map(|e| Some((e, e.orcid.as_ref()?)))
-                .filter(|(_, orcid)| !orcids.iter().flatten().any(|o| o == *orcid))
-                .collect();
-            // Two people of one spelling: only the position tells which.
-            let here = mine
-                .iter()
-                .find(|(e, _)| e.position == i64::try_from(i).ok());
-            let only = if mine.len() == 1 { mine.first() } else { None };
-            if let Some((e, orcid)) = here.or(only) {
-                taken.insert(e.agent_id);
-                kept_orcid.insert(i, (e.agent_id, (*orcid).clone()));
             }
         }
     }
