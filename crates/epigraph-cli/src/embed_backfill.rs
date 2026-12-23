@@ -157,9 +157,26 @@ pub async fn backfill_workflow_goal_embeddings(
     summary
 }
 
+/// Refuses a space whose vectors are not computed from claims (`holds`,
+/// migration 449): this backfill embeds claim text, and every claim would be
+/// counted as missing from such a space.
+///
+/// # Errors
+/// As above.
+pub fn refuse_unless_it_holds_claims(space: &RegisteredSpace) -> anyhow::Result<()> {
+    if !space.holds_claims() {
+        bail!(
+            "embedding space {} holds {}, not claims",
+            space.name,
+            space.holds
+        );
+    }
+    Ok(())
+}
+
 /// The provider of the local embedding space `space`, checked against it.
 ///
-/// Refuses a space that is not `local` or is retired, and whatever
+/// Refuses a space that does not hold claims, is not `local` or is retired, and whatever
 /// [`LoopbackProvider::connect`] refuses. It never selects another provider.
 ///
 /// # Errors
@@ -168,6 +185,7 @@ pub async fn connect_local_space(
     space: &RegisteredSpace,
     settings: &LoopbackSettings,
 ) -> anyhow::Result<LoopbackProvider> {
+    refuse_unless_it_holds_claims(space)?;
     if space.retired_at.is_some() {
         bail!("embedding space {} is retired", space.name);
     }

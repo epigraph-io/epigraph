@@ -21,7 +21,7 @@ use anyhow::{anyhow, Context};
 use clap::Parser;
 use epigraph_cli::embed_backfill::{
     backfill_claims, backfill_space, backfill_workflow_goal_embeddings, connect_local_space,
-    WorkflowBackfillSummary,
+    refuse_unless_it_holds_claims, WorkflowBackfillSummary,
 };
 use epigraph_db::{
     ClaimRepository, ClaimVectorRepository, EmbeddingSpaceRepository, WorkflowRepository,
@@ -198,6 +198,8 @@ async fn run_space(
         .await
         .context("read the embedding space")?
         .ok_or_else(|| anyhow!("no embedding space named {name:?} is registered"))?;
+    // Before the dry run, whose count would be every embeddable claim.
+    refuse_unless_it_holds_claims(&space)?;
     if cli.dry_run {
         let claims =
             ClaimVectorRepository::find_claims_missing(pool, viewer, space.id, None, cli.limit)

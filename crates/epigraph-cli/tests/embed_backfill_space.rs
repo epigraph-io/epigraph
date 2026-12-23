@@ -16,10 +16,10 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use epigraph_cli::embed_backfill::backfill_space;
+use epigraph_cli::embed_backfill::{backfill_space, connect_local_space};
 use epigraph_core::ClaimId;
 use epigraph_db::{ClaimRepository, EmbeddingSpaceRepository};
-use epigraph_embeddings::{EmbeddingError, EmbeddingService, TokenUsage};
+use epigraph_embeddings::{EmbeddingError, EmbeddingService, LoopbackSettings, TokenUsage};
 use sqlx::PgPool;
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
@@ -335,6 +335,47 @@ async fn an_unknown_an_external_and_a_retired_space_are_refused(pool: PgPool) {
         .expect("retire the space");
     let out = world.run(&["--space", SPACE]).await;
     world.assert_refused(&out, "is retired").await;
+}
+
+/// A live local space that serves the right model and weights, but holds
+/// evidence vectors, takes no claim: neither a dry run (which would count every
+/// claim as missing) nor a real one, and the provider refuses it on its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_space_that_holds_evidence_is_refused(pool: PgPool) {
+    const EVIDENCE_SPACE: &str = "local-evidence-4";
+    const WHY: &str = "local-evidence-4 holds evidence, not claims";
+    let world = World::new(&pool, MODEL).await;
+    seed_claim(&pool).await;
+    sqlx::query(
+        "INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash, holds) \
+         VALUES (gen_random_uuid(), $1, 'local', $2, 4, $3, 'evidence')",
+    )
+    .bind(EVIDENCE_SPACE)
+    .bind(MODEL)
+    .bind(WEIGHTS_HASH)
+    .execute(&pool)
+    .await
+    .expect("register the evidence space");
+
+    let dry = world.run(&["--space", EVIDENCE_SPACE, "--dry-run"]).await;
+    world.assert_refused(&dry, WHY).await;
+    let real = world.run(&["--space", EVIDENCE_SPACE]).await;
+    world.assert_refused(&real, WHY).await;
+
+    let space = EmbeddingSpaceRepository::by_name(&pool, EVIDENCE_SPACE)
+        .await
+        .expect("read the space")
+        .expect("registered");
+    let settings = LoopbackSettings {
+        base_url: world.server.uri(),
+        weights_path: world.weights.clone(),
+    };
+    let refused = connect_local_space(&space, &settings)
+        .await
+        .expect_err("refused")
+        .to_string();
+    assert!(refused.contains(WHY), "{refused}");
+    assert_eq!(world.sent().await, Vec::<String>::new());
 }
 
 /// The text of a claim outside the embeddable population when the run starts

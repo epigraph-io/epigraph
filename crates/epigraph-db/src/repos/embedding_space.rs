@@ -215,7 +215,7 @@ impl EmbeddingSpaceRepository {
         name: &str,
     ) -> Result<Option<RegisteredSpace>, DbError> {
         Ok(sqlx::query_as(
-            "SELECT id, name, provider, model, dimension, weights_hash, retired_at \
+            "SELECT id, name, provider, model, dimension, weights_hash, retired_at, holds \
                FROM embedding_spaces WHERE name = $1",
         )
         .bind(name)

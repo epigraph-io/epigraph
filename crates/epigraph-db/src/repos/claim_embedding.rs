@@ -21,6 +21,18 @@ pub struct RegisteredSpace {
     /// Set for a `local` space and only for one.
     pub weights_hash: Option<String>,
     pub retired_at: Option<DateTime<Utc>>,
+    /// What the vectors are computed from: `claims` or `evidence` (migration
+    /// 449).
+    pub holds: String,
+}
+
+impl RegisteredSpace {
+    /// Whether the space's vectors are computed from claims. Anything else is
+    /// not a claim space, including a kind this build does not know.
+    #[must_use]
+    pub fn holds_claims(&self) -> bool {
+        self.holds == "claims"
+    }
 }
 
 /// The leading CTE of every statement that retires claims: it deletes their
