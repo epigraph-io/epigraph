@@ -2653,6 +2653,35 @@ how many of them are public claims now (`skipped_still_public`). Read it before
 relying on `applied`: that state means every item was decided, not that every
 claim is private. The job's output has the same reasons.
 
+#### What moves with a claim, and what a revert gives back
+
+Rows that inherit a claim's tenancy (its evidence, its edges' meet) follow it in
+both directions.
+
+**A plan's `workflows` row** moves only when it is public and every claim it
+executes at levels 0 to 2 now stands in the target group. A `workflows` row that
+is already private stays with the group that owns it, also under `reassign`: its
+claims can then belong to the target group while the row belongs to the other
+one. Move the row separately if the two should stay together.
+
+**A revert after `reassign` returns each row to the group it came from**, with
+everything that follows it. It needs the revert's own authority (a platform
+custodian who is an admin of the target group) and asks nothing of the group the
+rows go back to: the agent who reverts need not belong to it. Tell that group
+before you revert.
+
+**A revert restores a row only while the plan's own move is the newest decision
+about it.** The rest stay as they are, item state `skipped`:
+
+- `decided_later`: a later plan moved the row, or somebody published, shared or
+  narrowed it after this plan did. If a later plan holds it, revert that plan.
+- `left_target`: the row is no longer in the target group.
+
+A `workflows` row stays private while one of its claims was left private this
+way; an `item.skip` audit row records it. The operator tools that re-own rows in
+bulk record no claim ids, so a row one of them moved back into the target group
+still looks like this plan's.
+
 After an apply, a rescan looks for claims that restate the applied rows and are
 not in the plan. If it finds some, the plan lands in `applied_with_drift` and a
 follow-up plan is previewed. If the rescan **cannot complete**, the plan is still
