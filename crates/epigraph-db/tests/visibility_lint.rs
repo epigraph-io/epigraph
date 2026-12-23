@@ -6480,6 +6480,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Self::list",
             "sqlx::query_as(dynamic).fetch_one",
             "sqlx::query_scalar(SELECT).fetch_one",
+            "sqlx::query_scalar(SELECT).fetch_one",
+            "sqlx::query_scalar(SELECT).fetch_one",
         ],
     ),
     // exempt: a write path in EXPECTED_EXEMPTIONS.

@@ -95,6 +95,12 @@ const SEAL: &str = "INSERT INTO claim_encryption (claim_id, group_id, epoch, pri
                     SELECT id, owner_group_id, 0, 'fully_private', decode('0badc0de', 'hex') \
                       FROM claims WHERE id = $1";
 
+const SEAL_EVIDENCE: &str = "INSERT INTO evidence_encryption (evidence_id, group_id, epoch, \
+                                                              privacy_tier, encrypted_content) \
+                             SELECT id, owner_group_id, 0, 'fully_private', \
+                                    decode('0badc0de', 'hex') \
+                               FROM evidence WHERE id = $1";
+
 async fn cancel_outbox(pool: &PgPool) {
     sqlx::query(
         "UPDATE jobs SET state = 'cancelled' \
@@ -323,15 +329,7 @@ async fn sealed_evidence_fails_the_run_and_an_opted_out_plan_is_owed_nothing(poo
         .expect("seed evidence");
         evidence.push(id);
     }
-    past_the_guards(
-        &pool,
-        "INSERT INTO evidence_encryption (evidence_id, group_id, epoch, privacy_tier, \
-                                          encrypted_content) \
-         SELECT id, owner_group_id, 0, 'fully_private', decode('0badc0de', 'hex') \
-           FROM evidence WHERE id = $1",
-        evidence[0],
-    )
-    .await;
+    past_the_guards(&pool, SEAL_EVIDENCE, evidence[0]).await;
     cancel_outbox(&pool).await;
 
     let (code, report, stderr) = audit(&pool).await;
@@ -351,4 +349,105 @@ async fn sealed_evidence_fails_the_run_and_an_opted_out_plan_is_owed_nothing(poo
     }
     assert_eq!(code, Some(3), "{stderr}");
     assert_eq!(claude_md_live_missing(&pool).await, 1);
+}
+
+fn sealed_evidence(report: &Value, space: &str) -> Value {
+    report
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|r| r["space"] == space)
+        .unwrap_or_else(|| panic!("no {space} in {report}"))["sealed_evidence_with_embedding"]
+        .clone()
+}
+
+/// A sealed evidence row with a vector in the per-space evidence store fails
+/// the run, and is counted in the space that holds it.
+///
+/// No migration on this branch creates `evidence_embeddings`, so the test
+/// creates the columns the audit reads when the schema has none. With the real
+/// table, `IF NOT EXISTS` leaves it alone and the same rows go in.
+#[sqlx::test(migrations = "../../migrations")]
+async fn sealed_evidence_in_a_stored_space_fails_the_run(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let claim = seed_claim(&pool, agent, "the claim of two figures").await;
+    let mut spaces = Vec::new();
+    for name in ["image-8", "other-8"] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO embedding_spaces (id, name, provider, model, dimension, weights_hash) \
+             VALUES (gen_random_uuid(), $1, 'local', 'test-model', 8, 'sha256:00') RETURNING id",
+        )
+        .bind(name)
+        .fetch_one(&pool)
+        .await
+        .expect("register space");
+        spaces.push(id);
+    }
+    let mut evidence = Vec::new();
+    for text in ["sealed figure", "plain figure"] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO evidence (claim_id, evidence_type, content_hash, raw_content) \
+             VALUES ($1, 'document', sha256($2::bytea), $2) RETURNING id",
+        )
+        .bind(claim)
+        .bind(text)
+        .fetch_one(&pool)
+        .await
+        .expect("seed evidence");
+        evidence.push(id);
+    }
+    past_the_guards(&pool, SEAL_EVIDENCE, evidence[0]).await;
+    cancel_outbox(&pool).await;
+
+    let existed: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.evidence_embeddings') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("look for the store");
+    let (code, report, stderr) = audit(&pool).await;
+    let none_yet = if existed { Value::from(0) } else { Value::Null };
+    assert_eq!(sealed_evidence(&report, "image-8"), none_yet, "{report}");
+    assert_eq!(code, Some(0), "{stderr}");
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS evidence_embeddings ( \
+             evidence_id uuid NOT NULL REFERENCES evidence(id) ON DELETE CASCADE, \
+             space_id uuid NOT NULL REFERENCES embedding_spaces(id), \
+             vector vector NOT NULL, \
+             owner_group_id uuid NOT NULL, \
+             visibility varchar(16) NOT NULL, \
+             PRIMARY KEY (evidence_id, space_id))",
+    )
+    .execute(&pool)
+    .await
+    .expect("the evidence store");
+    // Both rows in image-8, the plain one alone in other-8.
+    for (id, space) in [
+        (evidence[0], spaces[0]),
+        (evidence[1], spaces[0]),
+        (evidence[1], spaces[1]),
+    ] {
+        past_the_guards(
+            &pool,
+            &format!(
+                "INSERT INTO evidence_embeddings \
+                     (evidence_id, space_id, vector, owner_group_id, visibility) \
+                 SELECT id, '{space}'::uuid, '{}'::vector, owner_group_id, visibility \
+                   FROM evidence WHERE id = $1",
+                vector(8)
+            ),
+            id,
+        )
+        .await;
+    }
+    let (code, report, stderr) = audit(&pool).await;
+    for (space, sealed) in [
+        ("image-8", 1),
+        ("other-8", 0),
+        ("openai-3-small-1536", 0),
+        ("openai-3-large-3072", 0),
+    ] {
+        assert_eq!(sealed_evidence(&report, space), sealed, "{space}: {report}");
+    }
+    assert_eq!(code, Some(3), "{stderr}");
 }

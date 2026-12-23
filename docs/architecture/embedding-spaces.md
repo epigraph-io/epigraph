@@ -222,6 +222,12 @@ than the default counts EVERY embeddable claim, and is null for a retired space.
 spaces, stale and sealed rows are counted in the column and in `claim_embeddings`; missing is
 counted in the column, which is what their readers read.
 
+The report also counts sealed evidence that still has a vector: in `evidence.embedding` or
+`embedding_3072` for a column space, and in `evidence_embeddings` for any other, once that table
+exists (null before). The registry does not record whether a space holds claims or evidence, so
+`live_missing` for a space of evidence vectors (images) is overstated: it counts every embeddable
+claim.
+
 ## Migration path from today's columns
 
 1. Add the registry, and register the existing columns as two spaces: `openai-3-small-1536`

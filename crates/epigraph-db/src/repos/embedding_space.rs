@@ -170,8 +170,9 @@ pub struct EmbeddingSpaceAudit {
     /// Sealed claims that still carry a vector in the space. Must be zero.
     pub sealed_with_embedding: i64,
     /// Evidence rows whose own content is sealed and that still carry a vector
-    /// in the space. Must be zero. `None` for a space stored in
-    /// `claim_embeddings`, which holds claims only.
+    /// in the space. Must be zero. Read from the evidence column of a column
+    /// space and from `evidence_embeddings` for any other; `None` for the
+    /// latter on a schema without that table.
     pub sealed_evidence_with_embedding: Option<i64>,
 }
 
@@ -274,8 +275,9 @@ impl EmbeddingSpaceRepository {
     /// of that space read the column.
     ///
     /// `live_missing` for a space other than the default counts EVERY
-    /// embeddable claim: which groups are configured for which space is not
-    /// recorded anywhere yet.
+    /// embeddable claim: which groups are configured for which space, and
+    /// whether a space holds claims or evidence, is not recorded anywhere yet.
+    /// It is overstated for a space of evidence vectors.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] if a query fails.
@@ -288,6 +290,12 @@ impl EmbeddingSpaceRepository {
             "the embedding audits are corpus-wide; a Scoped viewer would report other \
              tenants' gaps and sealed vectors as zero"
         );
+        // The per-space evidence store is a later migration than this audit, and
+        // a sealed vector in it must not go unreported once it is there.
+        let evidence_store: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.evidence_embeddings') IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await?;
         let mut audits = Vec::new();
         for space in Self::list(&mut *conn).await? {
             let row = format!(
@@ -333,7 +341,18 @@ impl EmbeddingSpaceRepository {
             // Keyed on the row's own ciphertext, not its claim's: a sealed claim
             // can keep another group's plaintext evidence.
             let sealed_evidence_with_embedding = match space.column() {
-                None => None,
+                None if !evidence_store => None,
+                None => Some(
+                    sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM evidence_embeddings v \
+                          WHERE v.space_id = $1 \
+                            AND EXISTS (SELECT 1 FROM evidence_encryption ee \
+                                         WHERE ee.evidence_id = v.evidence_id)",
+                    )
+                    .bind(space.id)
+                    .fetch_one(&mut *conn)
+                    .await?,
+                ),
                 Some(column) => Some(
                     sqlx::query_scalar(&format!(
                         "SELECT COUNT(*) FROM evidence e \
