@@ -2001,6 +2001,9 @@ evidence row, its BBA and a CORROBORATED edge), or inserts the caller's own
 claim when it may not attach; the outcomes and the MCP-only transport rule
 are on the module doc of `crates/epigraph-mcp/src/tools/novelty_gate.rs`.
 The pre-trim text below says such a hit writes nothing, which is stale.
+After an attach, `truth_value` and `content_hash` are null when the write
+succeeded but reading the existing claim back failed: the evidence is
+recorded, so do not retry.
 
 **Re-assertions are CORROBORATED (ownership spec P4).** Only the creating
 submission writes `AUTHORED`. A content-hash resubmit of the caller's own
@@ -2057,6 +2060,8 @@ evidence row, its BBA and a CORROBORATED edge), or inserts the caller's own
 claim when it may not attach; the outcomes and the MCP-only transport rule
 are on the module doc of `crates/epigraph-mcp/src/tools/novelty_gate.rs`.
 The pre-trim text below says such a hit writes nothing, which is stale.
+After an attach, `truth_value` is null when the write succeeded but reading
+the existing claim back failed: the evidence is recorded, so do not retry.
 
 **Re-assertions are CORROBORATED (ownership spec P4).** Only the creating
 submission writes `AUTHORED`. A content-hash resubmit of the caller's own
