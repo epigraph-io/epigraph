@@ -299,6 +299,69 @@ async fn several_conclusions_never_widen_each_other(pool: PgPool) {
     assert_eq!(pair(&pool, "analyses", two).await, grp(w.group));
 }
 
+/// A deleted conclusion still counts. The owner of two private claims deletes
+/// one and publishes the other with the product act: the analysis of both stays
+/// closed, in its agent's personal group, while the one whose claims all exist
+/// behaves as before. The same after a public conclusion is narrowed and
+/// published again, and when the claim left is private to one group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deleted_conclusion_never_opens_the_analysis(pool: PgPool) {
+    let w = world(&pool).await;
+    let (third, third_group) = fixture::seed_agent_with_group(&pool, "ana-third").await;
+    let publish = |claim: Uuid| {
+        let w = &w;
+        async move {
+            let mut tx = w.scoped.begin_as(&w.member).await.expect("tx");
+            let outcome: String = sqlx::query_scalar(
+                "SELECT outcome FROM public.epigraph_publicize_claims(ARRAY[$1], 'open it up')",
+            )
+            .bind(claim)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("publicize");
+            tx.commit().await.expect("commit");
+            outcome
+        }
+    };
+
+    let kept = fixture::seed_group_claim(&pool, w.author, w.group, "kept").await;
+    let gone = fixture::seed_group_claim(&pool, w.author, w.group, "gone").await;
+    let control = seeded(&pool, "control", third, &[kept]).await;
+    let named_gone = seeded(&pool, "names a deleted claim", third, &[kept, gone]).await;
+    let was_public = seeded(&pool, "was public", third, &[w.public, w.private]).await;
+    assert_eq!(pair(&pool, "analyses", named_gone).await, grp(w.group));
+
+    let mut tx = w.scoped.begin_as(&w.member).await.expect("tx");
+    for claim in [gone, w.private] {
+        let n = sqlx::query("DELETE FROM claims WHERE id = $1")
+            .bind(claim)
+            .execute(&mut *tx)
+            .await
+            .expect("the owner deletes its claim")
+            .rows_affected();
+        assert_eq!(n, 1);
+    }
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        pair(&pool, "analyses", named_gone).await,
+        grp(w.group),
+        "the deletion itself moves nothing"
+    );
+
+    assert_eq!(publish(kept).await, "publicized");
+    assert_eq!(pair(&pool, "analyses", control).await.0, "public");
+    assert_eq!(pair(&pool, "analyses", named_gone).await, grp(third_group));
+
+    // One claim left, private to one group: that group alone does not decide.
+    set_claim_visibility(&pool, w.public, "group").await;
+    assert_eq!(pair(&pool, "analyses", was_public).await, grp(third_group));
+    assert_eq!(publish(w.public).await, "publicized");
+    assert_eq!(pair(&pool, "analyses", was_public).await, grp(third_group));
+
+    assert_eq!(read_as(&w, &w.stranger).await, ["control"]);
+    assert_eq!(read_unstamped(&w).await, ["control"]);
+}
+
 /// Two conclusions narrowed by two concurrent transactions: the second waits
 /// for the first and derives from both.
 #[sqlx::test(migrations = "../../migrations")]

@@ -3600,7 +3600,9 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
     follows the claims it concludes on (migration 472) in the same way. One
     that concludes on private claims of which a batch moves only some may end
     in another group than the batch predicts; the batch then refuses and
-    writes nothing, so move those claims together.
+    writes nothing, so move those claims together. Once a claim it concludes
+    on has been deleted, the next change of another of its claims puts an
+    analysis in its agent's personal group, never in public.
     A later act that re-tenants the claim again (another regroup, a
     restriction, the privatization pipeline's re-meet) puts such an edge back
     on the trigger's meet.

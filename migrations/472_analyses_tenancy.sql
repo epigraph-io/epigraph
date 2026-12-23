@@ -27,6 +27,10 @@
 --   groups                           agent: one owner column cannot say
 --                                    "members of both"
 --   no conclusion named              group-visible to the writer's own group
+--   a named claim no longer exists   as several groups: the personal group of
+--                                    the analysis's agent. The claim may have
+--                                    been private to any group, so the row is
+--                                    never public and goes to no other group
 --
 -- "The writer's own group" is `epigraph_writer_group()` (114) and, for a
 -- session without a principal, the personal group of the analysis's agent.
@@ -172,8 +176,10 @@ ALTER TABLE public.analyses
 -- ===================================================================
 -- `p_owner` is the group that owns a result no single group decides: the
 -- writer's own at INSERT, the row's current owner when a claim is re-tenanted,
--- NULL in the backfill and for a session without a principal. Claims that do
--- not exist are ignored; the INSERT stamp refuses them first. VOLATILE, so a
+-- NULL in the backfill and for a session without a principal. A named claim
+-- that does not exist counts as a group of its own, so the answer is the
+-- agent's personal group, never `public`: only a claim deleted after the
+-- INSERT is one, since the INSERT stamp refuses a missing one. VOLATILE, so a
 -- caller that has just waited for a row lock reads what the other transaction
 -- committed. Not granted: it would answer for any claim id.
 CREATE FUNCTION public.epigraph_analysis_conclusion_tenancy(
@@ -181,20 +187,21 @@ CREATE FUNCTION public.epigraph_analysis_conclusion_tenancy(
 RETURNS TABLE (g uuid, v character varying(16))
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE n_found bigint; private_groups uuid[]; own uuid;
+DECLARE n_found bigint; private_groups uuid[]; own uuid; gone boolean;
 BEGIN
     SELECT count(*),
            COALESCE(array_agg(DISTINCT c.owner_group_id)
                         FILTER (WHERE c.visibility <> 'public'), '{}'::uuid[])
       INTO n_found, private_groups
       FROM public.claims c WHERE c.id = ANY (p_claims);
+    gone := n_found < (SELECT count(DISTINCT u.id) FROM unnest(p_claims) AS u(id));
 
-    IF cardinality(private_groups) = 1 THEN
+    IF cardinality(private_groups) = 1 AND NOT gone THEN
         RETURN QUERY SELECT private_groups[1], 'group'::character varying(16);
         RETURN;
     END IF;
 
-    IF cardinality(private_groups) = 0 AND p_owner IS NOT NULL THEN
+    IF cardinality(private_groups) = 0 AND NOT gone AND p_owner IS NOT NULL THEN
         own := p_owner;
     ELSE
         -- Looked up before it is minted: `epigraph_ensure_personal_group`
@@ -208,7 +215,7 @@ BEGIN
         END IF;
     END IF;
     RETURN QUERY SELECT own,
-        (CASE WHEN n_found > 0 AND cardinality(private_groups) = 0
+        (CASE WHEN n_found > 0 AND cardinality(private_groups) = 0 AND NOT gone
               THEN 'public' ELSE 'group' END)::character varying(16);
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_analysis_conclusion_tenancy(uuid[], uuid, uuid)
@@ -601,4 +608,5 @@ COMMENT ON COLUMN public.analyses.owner_group_id IS
     'Derived from concluded_claim_ids at INSERT and again when one of those claims changes its '
     'pair (migration 472, epigraph_analysis_conclusion_tenancy). Never declared by a writer.';
 COMMENT ON COLUMN public.analyses.visibility IS
-    'public when every concluded claim is public, else group; see owner_group_id (migration 472).';
+    'public when every concluded claim exists and is public, else group; see owner_group_id '
+    '(migration 472).';

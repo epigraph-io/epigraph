@@ -7833,7 +7833,8 @@ the commit that closes it. No block is open.
   `owner_group_id` / `visibility` (062's tier-A shape), derived by
   `epigraph_analysis_conclusion_tenancy`: every conclusion public, public, owned by the writer's
   own group; one private group among the conclusions, that group; several, the personal group of
-  the analysis's agent; none named, group-visible to the writer's own group. The backfill takes
+  the analysis's agent; none named, group-visible to the writer's own group; one that has been
+  deleted since, as several groups (never public). The backfill takes
   the conclusions from the `concludes` edges and the `provides_evidence` ones the experiment
   command once wrote in their place; it refuses (ANL01) a migrator that cannot read
   every row. A BEFORE INSERT definer stamps the pair over any declaration (a conclusion that names
