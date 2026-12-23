@@ -36,6 +36,17 @@
 //!   `foreign_attach`); once `H` only reads `T`, once the link is retired, and
 //!   on another team's public claim, `A` is a non-owner (labels refused,
 //!   evidence its own, truth unmoved);
+//! * the same body attached to a public `T` claim before migration 466 and
+//!   again after it is one piece of evidence: the second attach is refused and
+//!   moves nothing;
+//! * on a public `T` claim, with 370's scopes armed, each half follows its own
+//!   class: `edge_write` alone gives `T` the link's factor and leaves the
+//!   evidence `A`'s own, `evidence_write` alone the reverse;
+//! * `A`'s BBA on a `T` claim, private or public, is `T`'s: `retract_bba` by `A`
+//!   is refused by name and `H` retracts it; `A`'s deleted edge between two
+//!   public `T` claims leaves its factor to the maintenance replay;
+//! * `submit_ds_evidence` at `A`'s own key once `H` only reads `T` is refused
+//!   `not_writer`, nothing written, on a private and a public claim;
 //! * `share_claims_with_team` and `publicize_claims` by `A` stay refused
 //!   `refused_not_human` (migration 242), the grant notwithstanding.
 //!
@@ -52,6 +63,10 @@
 //! verdict label is a belief cache column). With the edge-factor attribution
 //! arm dropped, `link_epistemic`'s edge wiring is refused by row security and
 //! swallowed (`belief_wired: false`), so the armed link test finds no factor.
+//! With `EvidenceRepository`'s look at the session's own `writer_owned` rows
+//! removed, the body attached before 466 lands again and moves the truth. With
+//! `submit_ds_evidence`'s row-security mapping removed, the demoted operator's
+//! agent gets an internal error.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -62,15 +77,17 @@ use common::*;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools::bba_retract::{retract_bba, RetractBbaParams};
 use epigraph_mcp::tools::claims::{patch_claim, update_labels, update_with_evidence};
 use epigraph_mcp::tools::ds::submit_ds_evidence;
 use epigraph_mcp::tools::ds_auto::ensure_binary_frame;
+use epigraph_mcp::tools::edge_mutation::do_delete_edge;
 use epigraph_mcp::tools::link_epistemic::link_epistemic;
 use epigraph_mcp::tools::link_hierarchical::link_hierarchical;
 use epigraph_mcp::tools::visibility::{publicize_claims, share_claims_with_team};
 use epigraph_mcp::types::{
-    LinkEpistemicParams, LinkHierarchicalParams, PatchClaimParams, PublicizeClaimsParams,
-    ShareClaimsWithTeamParams, SubmitDsEvidenceParams, UpdateLabelsParams,
+    DeleteEdgeParams, LinkEpistemicParams, LinkHierarchicalParams, PatchClaimParams,
+    PublicizeClaimsParams, ShareClaimsWithTeamParams, SubmitDsEvidenceParams, UpdateLabelsParams,
     UpdateWithEvidenceParams,
 };
 use rmcp::model::ErrorCode;
@@ -631,6 +648,30 @@ async fn declare_scope(pool: &PgPool, agent: Uuid, group: Uuid, class: &str) {
     r.expect("declare the scope");
 }
 
+/// Revoke every scope `agent` holds in `group`, as a maintenance session does.
+async fn revoke_scopes(pool: &PgPool, agent: Uuid, group: Uuid) {
+    let live: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM agent_scopes \
+          WHERE agent_id = $1 AND group_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(agent)
+    .bind(group)
+    .fetch_all(pool)
+    .await
+    .expect("live scopes");
+    fixture::as_role(pool, "epigraph_maintenance", |mut m| async move {
+        for scope in live {
+            sqlx::query("SELECT public.epigraph_agent_scope_revoke($1, 'test')")
+                .bind(scope)
+                .execute(&mut *m)
+                .await
+                .expect("revoke the scope");
+        }
+        (m, ())
+    })
+    .await;
+}
+
 /// `(BBA rows, pignistic_prob, belief)` of `claim`, unfiltered.
 async fn ds_state_of(pool: &PgPool, claim: Uuid) -> (i64, Option<f64>, Option<f64>) {
     sqlx::query_as(
@@ -1111,6 +1152,228 @@ async fn a_body_attached_before_466_is_not_counted_again_after_it(pool: PgPool) 
             .contains(&(w.team, false)),
         "as the team's"
     );
+}
+
+/// Give `source` a belief interval, so an edge out of it carries a factor.
+async fn give_belief(pool: &PgPool, source: Uuid) {
+    sqlx::query(
+        "UPDATE claims SET belief = 0.8, plausibility = 0.9, pignistic_prob = 0.85 WHERE id = $1",
+    )
+    .bind(source)
+    .execute(pool)
+    .await
+    .expect("give the source a belief");
+}
+
+/// `A` links two fresh public team claims; answers `(edge, target)`.
+async fn link_public(pool: &PgPool, w: &World, v: &Viewer) -> (Uuid, Uuid) {
+    let source = public_team_claim(pool, w.human, w.team, "link-source").await;
+    let target = public_team_claim(pool, w.human, w.team, "link-target").await;
+    give_belief(pool, source).await;
+    link_epistemic(
+        &w.server,
+        v,
+        LinkEpistemicParams {
+            source_claim_id: source.to_string(),
+            target_claim_id: target.to_string(),
+            relationship: "supports".to_string(),
+            properties: None,
+        },
+        None,
+    )
+    .await
+    .expect("link two public team claims");
+    let edge = sqlx::query_scalar("SELECT id FROM edges WHERE source_id = $1 AND target_id = $2")
+        .bind(source)
+        .bind(target)
+        .fetch_one(pool)
+        .await
+        .expect("the edge");
+    (edge, target)
+}
+
+/// `(owner, writer_owned)` of the factor BBAs keyed on `edge`.
+async fn factors_of(pool: &PgPool, edge: Uuid) -> Vec<(Uuid, bool)> {
+    sqlx::query_as(
+        "SELECT owner_group_id, writer_owned FROM mass_functions \
+          WHERE slot_kind = 'edge' AND slot_id = $1",
+    )
+    .bind(edge)
+    .fetch_all(pool)
+    .await
+    .expect("edge factors")
+}
+
+/// On public team claims, with 370's scopes armed, a declared class in the
+/// team decides its own half and only that: the tools' answers agree with what
+/// the trigger stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn armed_scopes_split_a_public_team_claims_halves_by_class(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    arm_scopes(&pool).await;
+    let own: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT group_id FROM group_memberships WHERE agent_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(w.agent)
+    .fetch_all(&pool)
+    .await
+    .expect("the agent's own groups");
+    for g in own {
+        for class in ["evidence_write", "edge_write"] {
+            declare_scope(&pool, w.agent, g, class).await;
+        }
+    }
+    // Each class declared alone in the team, in turn.
+    for class in ["edge_write", "evidence_write"] {
+        revoke_scopes(&pool, w.agent, w.team).await;
+        declare_scope(&pool, w.agent, w.team, class).await;
+        let evidence_is_teams = class == "evidence_write";
+
+        let claim = public_team_claim(&pool, w.human, w.team, class).await;
+        let (_, before, ..) = state_of(&pool, claim).await;
+        update_with_evidence(&w.server, &v, evidence_params(claim, &[]), None)
+            .await
+            .unwrap_or_else(|e| panic!("{class}: the attach lands: {e:?}"));
+        let (_, truth, ..) = state_of(&pool, claim).await;
+        let owners = attached_owners(&pool, claim).await;
+        assert!(!owners.is_empty(), "{class}: rows were attached");
+        if evidence_is_teams {
+            assert!(
+                owners.iter().all(|row| *row == (w.team, false)),
+                "{class}: the team's: {owners:?}"
+            );
+            assert!(truth > before, "{class}: the truth moved");
+        } else {
+            assert!(
+                owners.iter().all(|(o, own)| *own && *o != w.team),
+                "{class}: the writer's own: {owners:?}"
+            );
+            assert!(
+                (truth - before).abs() < f64::EPSILON,
+                "{class}: a non-owner does not move the truth"
+            );
+        }
+
+        let (edge, _) = link_public(&pool, &w, &v).await;
+        let factors = factors_of(&pool, edge).await;
+        assert_eq!(factors.len(), 1, "{class}: the edge's factor");
+        assert_eq!(
+            factors[0] == (w.team, false),
+            !evidence_is_teams,
+            "{class}: the factor follows edge_write: {factors:?}"
+        );
+    }
+}
+
+/// `A`'s own BBA on a team claim is the team's row, on a group-visible claim
+/// (392) and on a public one (466) alike: `A` cannot retract it and is told so,
+/// it can re-file it at its key, and a writer of the team can retract it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_agents_bba_on_a_team_claim_is_retracted_by_a_team_writer(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    let frame = ensure_binary_frame(&mut pool.acquire().await.expect("acquire"), &v)
+        .await
+        .expect("binary frame");
+    let url = fixture::database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let public = public_team_claim(&pool, w.human, w.team, "retract").await;
+    for (what, claim) in [("private", w.claim), ("public", public)] {
+        submit_ds_evidence(&w.server, &v, ds_params(claim, frame), None)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: file: {e:?}"));
+        let (bba, owner): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT id, owner_group_id FROM mass_functions \
+              WHERE claim_id = $1 AND source_agent_id = $2",
+        )
+        .bind(claim)
+        .bind(w.agent)
+        .fetch_one(&pool)
+        .await
+        .expect("the agent's BBA");
+        assert_eq!(owner, w.team, "{what}: the team's row");
+        let before = ds_state_of(&pool, claim).await;
+        let retract = || RetractBbaParams {
+            mass_function_id: bba.to_string(),
+            reason: "filed in error".to_string(),
+        };
+        let e = retract_bba(&w.server, &v, retract(), None)
+            .await
+            .expect_err("the agent does not write the team");
+        assert_eq!(e.code, ErrorCode::INVALID_PARAMS, "{what}: {e:?}");
+        assert!(
+            e.message
+                .contains("only a writer of the mass function's owning group"),
+            "{what}: {e:?}"
+        );
+        assert_eq!(ds_state_of(&pool, claim).await, before, "{what}: unchanged");
+
+        let mut corrected = ds_params(claim, frame);
+        corrected.masses = serde_json::json!({"0": 0.4, "~": 0.6});
+        submit_ds_evidence(&w.server, &v, corrected, None)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: the agent corrects its own BBA: {e:?}"));
+        let after = ds_state_of(&pool, claim).await;
+        assert_eq!(after.0, before.0, "{what}: replaced, not added");
+        assert_ne!(after, before, "{what}: the belief follows the correction");
+
+        // The team's own writer: the same row, through the repository the tool
+        // calls, on a session stamped as the operator.
+        let hv = viewer(&pool, w.human).await;
+        let mut tx = scoped.begin_as(&hv).await.expect("begin as the operator");
+        epigraph_db::MassFunctionRepository::retract_conn(&mut tx, bba, "filed in error", None)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: a team writer retracts it: {e:?}"));
+        tx.rollback().await.expect("rollback");
+    }
+}
+
+/// `A` withdraws its own edge between two public team claims. The edge is
+/// `A`'s and goes at once; its factor is the team's, handed to the maintenance
+/// replay by the deferral recorded in the same act, which removes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_deleted_edges_team_factor_is_removed_by_the_maintenance_replay(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    let (edge, target) = link_public(&pool, &w, &v).await;
+    assert_eq!(
+        factors_of(&pool, edge).await,
+        vec![(w.team, false)],
+        "PREMISE: the factor is the team's"
+    );
+    do_delete_edge(
+        &w.server,
+        &v,
+        DeleteEdgeParams {
+            edge_id: edge.to_string(),
+        },
+        None,
+    )
+    .await
+    .expect("the agent deletes its own edge");
+    let deferred: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events WHERE event_type = 'cascade.deferred' \
+            AND details->>'cause' = 'edge_retract' \
+            AND details->'trigger'->>'subject_id' = $1",
+    )
+    .bind(edge.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("deferrals");
+    assert_eq!(deferred, 1, "the act handed the factor to the replay");
+    assert_eq!(factors_of(&pool, edge).await.len(), 1, "until it runs");
+
+    let mut conn = pool.acquire().await.expect("maintenance");
+    let removed = epigraph_db::EdgeRepository::remove_withdrawn_edge_bbas_conn(&mut conn, edge)
+        .await
+        .expect("the replay's removal");
+    assert!(removed.withdrawn);
+    assert_eq!((removed.deleted, removed.claims), (1, vec![target]));
+    assert!(factors_of(&pool, edge).await.is_empty());
 }
 
 /// `A` re-files at its own key once its operator only reads the team: refused
