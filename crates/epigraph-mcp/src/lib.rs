@@ -15,6 +15,7 @@ pub mod http_listener;
 pub mod log_filter;
 pub mod maintenance;
 pub mod operator;
+pub mod pool_settings;
 pub mod role_gate;
 pub mod scope_map;
 pub mod server;
