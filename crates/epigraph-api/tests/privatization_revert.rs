@@ -245,6 +245,11 @@ async fn a_revert_leaves_a_claim_another_decision_now_owns_alone(pool: PgPool) {
             .is_empty(),
         "and it must not claim in the audit trail to have moved a row it did not move"
     );
+    assert_eq!(
+        fx::items(&pool, plan).await[0].2,
+        "skipped",
+        "nor in the item's state"
+    );
 }
 
 /// A revert un-applies only the items this plan actually MOVED, not every item
@@ -333,8 +338,95 @@ async fn a_revert_unapplies_only_the_items_this_plan_actually_moved(pool: PgPool
     );
 }
 
+/// A revert restores a row only while this plan's own move is the newest
+/// decision about it.
+///
+/// The claim is moved by one plan, published by its owner through the shipped
+/// publicize, and moved again by a second plan against the same group. It then
+/// stands exactly where the first plan put it, and it stands there by the
+/// second plan's decision. Reverting the first plan must leave it and say so;
+/// reverting the second puts it back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_leaves_a_claim_a_later_plan_moved(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "twice private").await;
+    let here = ("group".to_string(), world.target_group);
+
+    let (first, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    fx::run_plan(&pool, &world, &scoped, first, "applying").await;
+    fx::publicize(&pool, &world, claim).await;
+    let (second, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    fx::run_plan(&pool, &world, &scoped, second, "applying").await;
+    assert_eq!(fx::items(&pool, second).await[0].2, "applied");
+    assert_eq!(fx::tenancy(&pool, claim).await, here, "CALIBRATION");
+
+    let output = fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(
+        fx::tenancy(&pool, claim).await,
+        here,
+        "the second plan's decision stands"
+    );
+    assert_eq!(fx::plan_state(&pool, first).await, "reverted");
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(fx::items(&pool, first).await[0].2, "skipped");
+    assert!(fx::audit_pairs(&pool, first, claim, "item.revert")
+        .await
+        .is_empty());
+    assert_eq!(
+        fx::audit_pairs(&pool, first, claim, "item.skip")
+            .await
+            .len(),
+        1
+    );
+
+    let output = fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 0, "{output}");
+    assert_eq!(
+        fx::tenancy(&pool, claim).await.0,
+        "public",
+        "the plan that made the newest move can still be reverted"
+    );
+}
+
+/// The newest decision need not be a plan's. The owner publishes the claim and
+/// takes it back with the shipped acts, so it stands in the target group by the
+/// owner's choice, and the revert leaves it there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_leaves_a_claim_its_owner_took_back(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "taken back").await;
+    let control = viewer_fixture::seed_public_claim(&pool, world.actor, "untouched").await;
+    let here = ("group".to_string(), world.target_group);
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim, control]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    fx::publicize(&pool, &world, claim).await;
+    let outcome = fx::visibility_act(
+        &pool,
+        &world,
+        "SELECT outcome FROM public.epigraph_narrow_claims($1::uuid[], 'group', 'test')",
+        claim,
+    )
+    .await;
+    assert_eq!(outcome, "narrowed", "CALIBRATION");
+    assert_eq!(fx::tenancy(&pool, claim).await, here, "CALIBRATION");
+
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, claim).await, here);
+    assert_eq!(output["skipped"]["decided_later"], 1, "{output}");
+    assert_eq!(
+        fx::tenancy(&pool, control).await.0,
+        "public",
+        "the claim nobody else decided about goes back"
+    );
+}
+
 /// An apply moves only the rows that still stand where the preview froze them,
-/// so a revert has a true pre-image for every row it restores.
+/// so the pre-image of every row it moved is where the row came from. Whether a
+/// revert may still use that pre-image is a second question, which
+/// `a_revert_leaves_a_claim_a_later_plan_moved` asks.
 ///
 /// Two rows are frozen `public`. Between the preview and the apply another
 /// decision takes one over (it is now private to another group) and re-owns the

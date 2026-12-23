@@ -1744,6 +1744,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "revertible_plan_items_conn",
+        "Row LOCK and a sort of the plan's own done items, for the revert's maintenance \
+         transaction. It decides which claims `restore_claims_conn` may write back, from the \
+         append-only audit and not from a value anybody can see, and returns ids only. A viewer \
+         predicate would drop a claim from every one of its three lists, so the revert would \
+         neither restore it nor report that it was left.",
+    ),
+    (
+        "privatization.rs",
         "restore_claims_conn",
         "WRITE of `claims.visibility` and `claims.owner_group_id`, restoring the values the freeze \
          captured. Same argument as `restrict_claims_conn` and one addition: it sets \

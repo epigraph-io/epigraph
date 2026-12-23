@@ -117,7 +117,7 @@ use uuid::Uuid;
 
 use epigraph_db::repos::privatization::{
     ConflictPolicy, ConflictVerdict, ItemAuditBatch, ItemAuditDirection, PlanAuditEntry, PlanRow,
-    PlanTransition, PrivatizationRepository, SelectionError, DRIFT_UNKNOWN_ACTION,
+    PlanTransition, PrivatizationRepository, SelectionError, SkipReason, DRIFT_UNKNOWN_ACTION,
 };
 use epigraph_db::repos::security_event::SecurityEventRepository;
 use epigraph_db::visibility::SystemReason;
@@ -820,40 +820,44 @@ async fn check(
     Ok(None)
 }
 
-/// Why an apply left items where they were, as counts, in the job's output.
+/// Why a run left items where they were, as counts, in the job's output.
 ///
 /// COUNTS THIS RUN DECIDED. A run resumed after a crash reports its own
 /// batches; the whole plan's answer is the item states and their `error` text.
 /// Never ids: a job row is not a `FORCE`-protected table.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 struct SkippedItems {
-    /// The row already stood in the target group.
+    /// [`SkipReason::AlreadyInTarget`].
     already_in_target: u64,
-    /// The row's tenancy is no longer the one the preview froze.
+    /// [`SkipReason::ChangedSincePreview`].
     changed_since_preview: u64,
-    /// Another group privately owns the row and `on_conflict` left it there.
+    /// [`SkipReason::OwnedByAnotherGroup`].
     owned_by_another_group: u64,
+    /// [`SkipReason::DecidedLater`].
+    decided_later: u64,
+    /// [`SkipReason::LeftTarget`].
+    left_target: u64,
 }
 
 impl SkippedItems {
+    fn count(&mut self, reason: SkipReason, items: u64) {
+        *match reason {
+            SkipReason::AlreadyInTarget => &mut self.already_in_target,
+            SkipReason::ChangedSincePreview => &mut self.changed_since_preview,
+            SkipReason::OwnedByAnotherGroup => &mut self.owned_by_another_group,
+            SkipReason::DecidedLater => &mut self.decided_later,
+            SkipReason::LeftTarget => &mut self.left_target,
+        } += items;
+    }
+
     fn add(&mut self, other: Self) {
         self.already_in_target += other.already_in_target;
         self.changed_since_preview += other.changed_since_preview;
         self.owned_by_another_group += other.owned_by_another_group;
+        self.decided_later += other.decided_later;
+        self.left_target += other.left_target;
     }
 }
-
-/// The `error` text of an item whose row already stood in the target group.
-const SKIPPED_ALREADY_IN_TARGET: &str =
-    "the row already carried this plan's tenancy; this plan changed nothing about it";
-
-/// The `error` text of an item whose row moved between preview and apply.
-const SKIPPED_CHANGED_SINCE_PREVIEW: &str =
-    "the row's visibility or owner changed after the preview; this plan left it as it stands";
-
-/// The `error` text of an item `on_conflict` left with its owner.
-const SKIPPED_OWNED_BY_ANOTHER_GROUP: &str =
-    "another group privately owns the row and on_conflict left it with that group";
 
 /// The `security_events.event_type` of a row an apply took out of another
 /// group's private set (`on_conflict = 'reassign'`): one per item, in the
@@ -974,9 +978,9 @@ async fn run_batch(
             let moved = moves.moved;
             let reassigned: Vec<Uuid> = moves.reassigned.iter().map(|c| c.claim_id).collect();
             let passed_over = vec![
-                (moves.already_in_target, SKIPPED_ALREADY_IN_TARGET),
-                (moves.changed_since_preview, SKIPPED_CHANGED_SINCE_PREVIEW),
-                (moves.conflicts_left, SKIPPED_OWNED_BY_ANOTHER_GROUP),
+                (moves.already_in_target, SkipReason::AlreadyInTarget),
+                (moves.changed_since_preview, SkipReason::ChangedSincePreview),
+                (moves.conflicts_left, SkipReason::OwnedByAnotherGroup),
             ];
             PrivatizationRepository::record_item_audit_conn(
                 &mut tx,
@@ -1032,22 +1036,37 @@ async fn run_batch(
             (changed, passed_over, moved_workflows)
         }
         Direction::Revert => {
-            PrivatizationRepository::record_item_audit_conn(
-                &mut tx,
-                audit(&ids, "item.revert", ItemAuditDirection::Revert),
-            )
-            .await?;
-            PrivatizationRepository::restore_claims_conn(
+            let found = PrivatizationRepository::revertible_plan_items_conn(
                 &mut tx,
                 plan.id,
                 &ids,
                 plan.target_group_id,
             )
             .await?;
-            // A revert's terminal per-item state ends the item's life in this
-            // plan, and nothing reads it back to decide a later write, so the
-            // apply direction's distinction buys nothing here.
-            (ids.clone(), Vec::new(), Vec::new())
+            let passed_over = vec![
+                (found.decided_later, SkipReason::DecidedLater),
+                (found.left_target, SkipReason::LeftTarget),
+            ];
+            for (skipped, _) in &passed_over {
+                PrivatizationRepository::record_item_audit_conn(
+                    &mut tx,
+                    audit(skipped, "item.skip", ItemAuditDirection::Skip),
+                )
+                .await?;
+            }
+            PrivatizationRepository::record_item_audit_conn(
+                &mut tx,
+                audit(&found.revertible, "item.revert", ItemAuditDirection::Revert),
+            )
+            .await?;
+            PrivatizationRepository::restore_claims_conn(
+                &mut tx,
+                plan.id,
+                &found.revertible,
+                plan.target_group_id,
+            )
+            .await?;
+            (found.revertible, passed_over, Vec::new())
         }
     };
 
@@ -1078,7 +1097,8 @@ async fn run_batch(
     // item marked `applied` on the strength of having been read would put this
     // plan's selection-time pre-image, and `epigraph.allow_declassify`, over a
     // row this plan never touched. `skipped` is migration 080's own vocabulary
-    // for the difference, and the item's `error` says which case it was.
+    // for the difference, and the item's `error` says which case it was. A
+    // revert says the same of the rows it left: `reverted` is a row it put back.
     let moved = PrivatizationRepository::mark_items_conn(
         &mut tx,
         plan.id,
@@ -1089,6 +1109,7 @@ async fn run_batch(
     )
     .await?;
     let mut decided = moved;
+    let mut skipped = SkippedItems::default();
     for (ids, why) in &passed_over {
         decided += PrivatizationRepository::mark_items_conn(
             &mut tx,
@@ -1096,22 +1117,11 @@ async fn run_batch(
             "claim",
             ids,
             "skipped",
-            Some(why),
+            Some(why.text()),
         )
         .await?;
+        skipped.count(*why, ids.len() as u64);
     }
-    let count = |why: &str| -> u64 {
-        passed_over
-            .iter()
-            .filter(|(_, w)| *w == why)
-            .map(|(ids, _)| ids.len() as u64)
-            .sum()
-    };
-    let skipped = SkippedItems {
-        already_in_target: count(SKIPPED_ALREADY_IN_TARGET),
-        changed_since_preview: count(SKIPPED_CHANGED_SINCE_PREVIEW),
-        owned_by_another_group: count(SKIPPED_OWNED_BY_ANOTHER_GROUP),
-    };
     // A batch that selected items and decided none of them is a non-terminating
     // loop, not a quiet no-op: `run` would re-select the same rows forever while
     // holding the global privatization lock. `next_batch_conn` and

@@ -342,3 +342,43 @@ async fn reassign_needs_an_admin_of_both_groups_and_is_recorded(pool: PgPool) {
         ("group".to_string(), other)
     );
 }
+
+/// A move its own plan has reverted is undone, and does not stand between an
+/// older plan and its revert.
+///
+/// The claim goes from public into one group, then by `reassign` into a second
+/// one, and back by the second plan's revert. The first plan's move is the
+/// newest one again, so its revert gives the claim back too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reverted_reassign_does_not_hold_the_older_plan(pool: PgPool) {
+    let first_world = fx::World::seed(&pool).await;
+    let state = fx::split_state(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let second_group = other_group(&pool, &first_world, "cf-second", Some("admin")).await;
+    sqlx::query("UPDATE groups SET created_at = now() - interval '48 hours' WHERE id = $1")
+        .bind(second_group)
+        .execute(&pool)
+        .await
+        .expect("backdate the second group");
+    fx::add_admin(&pool, second_group, "cf-second-co").await;
+    let second_world = fx::World {
+        actor: first_world.actor,
+        target_group: second_group,
+    };
+    let claim = viewer_fixture::seed_public_claim(&pool, first_world.actor, "there and back").await;
+
+    let (first, _) = fx::create_plan(&pool, &first_world, &[claim]).await;
+    fx::run_plan(&pool, &first_world, &scoped, first, "applying").await;
+    let second = preview(&pool, &state, &second_world, vec![claim], Some("reassign")).await;
+    fx::run_plan(&pool, &second_world, &scoped, second.plan_id, "applying").await;
+    assert_eq!(fx::tenancy(&pool, claim).await.1, second_group);
+    fx::run_plan(&pool, &second_world, &scoped, second.plan_id, "reverting").await;
+    assert_eq!(
+        fx::tenancy(&pool, claim).await,
+        ("group".to_string(), first_world.target_group)
+    );
+
+    let output = fx::run_plan(&pool, &first_world, &scoped, first, "reverting").await;
+    assert_eq!(output["skipped"]["decided_later"], 0, "{output}");
+    assert_eq!(fx::tenancy(&pool, claim).await.0, "public");
+}

@@ -462,3 +462,37 @@ async fn a_privatized_plans_edges_follow_its_row_and_a_revert_restores_them(pool
         "the revert restores every edge on the row to its pre-apply tuple"
     );
 }
+
+/// A `workflows` row does not go back to public over a claim of its plan the
+/// revert left private.
+///
+/// Both claims of the workflow are moved, and the row with them. One claim is
+/// then published and moved again by a second plan, so the first plan's revert
+/// leaves it. The row stays with it, and the audit trail says it was kept.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_keeps_the_row_of_a_plan_it_could_not_fully_restore(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let kept = structural_claim(&pool, &world, "step decided again", 2).await;
+    let freed = structural_claim(&pool, &world, "step put back", 2).await;
+    let workflow = workflow_row(&pool, "wf-kept", "public", Uuid::nil()).await;
+    executes(&pool, workflow, kept, 2).await;
+    executes(&pool, workflow, freed, 2).await;
+    let here = ("group".to_string(), world.target_group);
+
+    let first = apply(&pool, &world, &scoped, &[kept, freed]).await;
+    assert_eq!(row(&pool, workflow).await, here, "CALIBRATION");
+    fx::publicize(&pool, &world, kept).await;
+    apply(&pool, &world, &scoped, &[kept]).await;
+
+    fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, kept).await, here, "CALIBRATION");
+    assert_eq!(fx::tenancy(&pool, freed).await.0, "public", "CALIBRATION");
+    assert_eq!(row(&pool, workflow).await, here);
+    let actions: Vec<String> = workflow_audit(&pool, first)
+        .await
+        .into_iter()
+        .map(|a| a.0)
+        .collect();
+    assert_eq!(actions, ["item.apply", "item.skip"]);
+}

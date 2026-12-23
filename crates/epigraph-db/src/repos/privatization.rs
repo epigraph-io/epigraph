@@ -625,6 +625,88 @@ pub struct PlanItemMoves {
     pub reassigned: Vec<PlanConflict>,
 }
 
+/// What one revert batch did with each of its items
+/// ([`PrivatizationRepository::revertible_plan_items_conn`]). The lists are
+/// disjoint and together name every id the batch was given.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanItemReverts {
+    /// Rows whose newest tenancy decision is this plan's move: the ones a
+    /// revert puts back.
+    pub revertible: Vec<Uuid>,
+    /// Rows that stand in the target group by a LATER decision than this
+    /// plan's: another plan, or a publicize, share or narrow.
+    pub decided_later: Vec<Uuid>,
+    /// Rows that no longer stand in the target group, or no longer exist.
+    pub left_target: Vec<Uuid>,
+}
+
+/// Why a plan left an item's row as it stood.
+///
+/// [`Self::text`] is what the item's `error` column holds and [`Self::key`] is
+/// what a count of it is called, so a reader of the plan and a reader of the
+/// job's output see the same reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkipReason {
+    /// Apply: the row already stood in the target group.
+    AlreadyInTarget,
+    /// Apply: the row's tenancy is no longer the one the preview froze.
+    ChangedSincePreview,
+    /// Apply: another group privately owns the row and `on_conflict` left it.
+    OwnedByAnotherGroup,
+    /// Revert: [`PlanItemReverts::decided_later`].
+    DecidedLater,
+    /// Revert: [`PlanItemReverts::left_target`].
+    LeftTarget,
+}
+
+impl SkipReason {
+    /// Every reason.
+    pub const ALL: [Self; 5] = [
+        Self::AlreadyInTarget,
+        Self::ChangedSincePreview,
+        Self::OwnedByAnotherGroup,
+        Self::DecidedLater,
+        Self::LeftTarget,
+    ];
+
+    /// The reason's name in a count.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::AlreadyInTarget => "already_in_target",
+            Self::ChangedSincePreview => "changed_since_preview",
+            Self::OwnedByAnotherGroup => "owned_by_another_group",
+            Self::DecidedLater => "decided_later",
+            Self::LeftTarget => "left_target",
+        }
+    }
+
+    /// The item's `error` text.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::AlreadyInTarget => {
+                "the row already carried this plan's tenancy; this plan changed nothing about it"
+            }
+            Self::ChangedSincePreview => {
+                "the row's visibility or owner changed after the preview; this plan left it as it \
+                 stands"
+            }
+            Self::OwnedByAnotherGroup => {
+                "another group privately owns the row and on_conflict left it with that group"
+            }
+            Self::DecidedLater => {
+                "a later decision than this plan's put the row where it stands; the revert left it \
+                 there"
+            }
+            Self::LeftTarget => {
+                "the row no longer stands in this plan's target group; the revert left it as it \
+                 stands"
+            }
+        }
+    }
+}
+
 /// One pending plan item that is private to a group other than the plan's
 /// target, and still stands as the preview froze it.
 ///
@@ -3484,6 +3566,11 @@ impl PrivatizationRepository {
     /// that still carries this plan's stamp, `('group', target_group_id)`, is
     /// restored; a row some later decision re-tenanted is left alone.
     ///
+    /// A row also stays while a claim of its plan (levels 0..2) that this plan
+    /// moved was left private by the revert
+    /// ([`Self::revertible_plan_items_conn`]): the row would name a private
+    /// step to every reader. It gets an `item.skip` audit row instead.
+    ///
     /// The revert handler calls this once its claims are all back (the batch
     /// that finds no `applied` item left), so an interrupted or aborted revert
     /// leaves the row private, never public over private claims.
@@ -3510,18 +3597,38 @@ impl PrivatizationRepository {
                    AND a.before_owner_group_id IS NOT NULL
                  ORDER BY a.entity_id, a.id
             ), stamped AS (
-                SELECT w.id, r.before_visibility, r.before_owner_group_id
+                SELECT w.id, r.before_visibility, r.before_owner_group_id,
+                       EXISTS (
+                           SELECT 1
+                             FROM public.edges e
+                             JOIN public.claims c ON c.id = e.target_id
+                             JOIN public.privatization_plan_items i
+                               ON i.plan_id = $1 AND i.kind = 'claim' AND i.entity_id = c.id
+                            WHERE e.source_id = w.id
+                              AND e.source_type = 'workflow' AND e.target_type = 'claim'
+                              AND e.relationship = 'executes'
+                              AND btrim(c.properties->>'level') ~ '^[+]?0*[0-2]$'
+                              AND c.visibility <> 'public'
+                              AND i.error = ANY($5)) AS held
                   FROM public.workflows w
                   JOIN recorded r ON r.entity_id = w.id
                  WHERE w.visibility = 'group' AND w.owner_group_id = $2
                  ORDER BY w.id
                    FOR UPDATE OF w
+            ), kept AS (
+                INSERT INTO public.privatization_audit
+                       (plan_id, actor_agent_id, action, kind, entity_id,
+                        before_visibility, before_owner_group_id,
+                        after_visibility, after_owner_group_id, correlation_id)
+                SELECT $1, $3, 'item.skip', 'workflow', k.id, 'group', $2, 'group', $2, $4
+                  FROM stamped k
+                 WHERE k.held
             ), restored AS (
                 UPDATE public.workflows w
                    SET visibility = k.before_visibility,
                        owner_group_id = k.before_owner_group_id
                   FROM stamped k
-                 WHERE w.id = k.id
+                 WHERE w.id = k.id AND NOT k.held
                 RETURNING w.id, k.before_visibility, k.before_owner_group_id
             )
             INSERT INTO public.privatization_audit
@@ -3538,6 +3645,10 @@ impl PrivatizationRepository {
         .bind(target_group_id)
         .bind(actor_agent_id)
         .bind(correlation_id)
+        .bind(vec![
+            SkipReason::DecidedLater.text(),
+            SkipReason::LeftTarget.text(),
+        ])
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
@@ -3552,7 +3663,94 @@ impl PrivatizationRepository {
         Ok(restored.len() as u64)
     }
 
+    /// Lock one revert batch's claims and say which of them this plan's revert
+    /// may put back.
+    ///
+    /// # The target group is not enough
+    ///
+    /// A row can leave the target group and come back to it by another
+    /// decision: published and then moved by a second plan, or published and
+    /// taken back by its owner. It then looks exactly like the row this plan
+    /// moved, but this plan's pre-image is older than the decision that put it
+    /// there. So a row is revertible only when the NEWEST decision about it is
+    /// this plan's own move:
+    ///
+    /// * the newest `item.apply` or `item.reassign` record of the row, over
+    ///   every plan, is this plan's. A move whose own plan has since reverted
+    ///   it does not count: it is undone, and the move before it is the newest
+    ///   again;
+    /// * no publicize, share or narrow has named the row since that record
+    ///   (`security_events`, which migration 396 lets only those acts write).
+    ///
+    /// A row with no record of a move by this plan is not revertible. A change
+    /// of tenancy that leaves neither record (an operator's own SQL) is seen
+    /// only when the row is no longer in the target group.
+    ///
+    /// Lock, then classify, for the reason
+    /// [`Self::restrict_plan_items_conn`] gives.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn revertible_plan_items_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+        claim_ids: &[Uuid],
+        target_group_id: Uuid,
+    ) -> Result<PlanItemReverts, DbError> {
+        if claim_ids.is_empty() {
+            return Ok(PlanItemReverts::default());
+        }
+        Self::lock_claims_in_id_order_conn(conn, claim_ids).await?;
+        let sql = format!(
+            "SELECT u.id,
+                    COALESCE({ROW_IN_TARGET}, false),
+                    COALESCE(newest.plan_id = $1, false)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM public.security_events e
+                         WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team',
+                                                'claim.narrowed')
+                           AND e.success
+                           AND e.created_at >= newest.created_at
+                           AND (e.details -> 'claim_ids') @> jsonb_build_array(u.id))
+               FROM unnest($3::uuid[]) AS u(id)
+               LEFT JOIN public.claims c ON c.id = u.id
+               LEFT JOIN LATERAL (
+                    SELECT a.plan_id, a.created_at
+                      FROM public.privatization_audit a
+                     WHERE a.entity_id = u.id AND a.kind = 'claim'
+                       AND a.action IN ('item.apply', 'item.reassign')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM public.privatization_audit r
+                            WHERE r.entity_id = a.entity_id AND r.kind = 'claim'
+                              AND r.action = 'item.revert'
+                              AND r.plan_id = a.plan_id AND r.id > a.id)
+                     ORDER BY a.id DESC
+                     LIMIT 1) newest ON true
+              ORDER BY u.id"
+        );
+        let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(&sql)
+            .bind(plan_id)
+            .bind(target_group_id)
+            .bind(claim_ids)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|source| DbError::QueryFailed { source })?;
+        let mut out = PlanItemReverts::default();
+        for (id, in_target, newest_is_ours) in rows {
+            match (in_target, newest_is_ours) {
+                (true, true) => out.revertible.push(id),
+                (true, false) => out.decided_later.push(id),
+                (false, _) => out.left_target.push(id),
+            }
+        }
+        Ok(out)
+    }
+
     /// Restore a batch of claims to the tenancy the freeze recorded.
+    ///
+    /// The revert batch passes the ids
+    /// [`Self::revertible_plan_items_conn`] returned.
     ///
     /// The `before_visibility` / `before_owner_group_id` columns were read from
     /// `claims` in the same statement that wrote the item row
