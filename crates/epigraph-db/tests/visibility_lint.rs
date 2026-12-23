@@ -782,6 +782,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          a session that is not privileged instead, so it always reads the whole corpus.",
     ),
     (
+        "claim_theme.rs",
+        "existing_split_parts",
+        "READ of `claim_themes` ids only (no tenancy columns): which of the ids a theme-cap \
+         split's manifest names exist. It returns a subset of the ids it was given, no label, \
+         no count and nothing of any claim.",
+    ),
+    (
         "job.rs",
         "insert_unless_pending_of_type",
         "INSERT into `jobs` unless one of its type is pending. `jobs` has no visibility or \

@@ -2,6 +2,7 @@
 //! incremental run (see the module documentation of [`super`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use anyhow::{ensure, Context};
 use epigraph_atlas_contract::{Hierarchy, LevelDocument, SCHEMA_VERSION};
@@ -23,7 +24,7 @@ use uuid::Uuid;
 use super::incremental::{shape_of, to_wire, update_links, update_meaning, Shape};
 use super::leaves::{contract_edges, fill_leaf, leaf_claims, leaf_shape, node_set, RenamedNames};
 use super::links::{fill_cross_links, LinksReport};
-use super::offbox::OffBox;
+use super::offbox::{read_manifest, OffBox, SplitManifest};
 use super::previous::{by_theme, prev_tree, PrevTree};
 use crate::atlas_layout::fill::{fill_positions, LayoutRecord, PreviousRun};
 use crate::atlas_links::graph::{
@@ -1152,13 +1153,99 @@ async fn enqueue_rebuild(conn: &mut PgConnection) -> Value {
     }
 }
 
+/// `(theme, members)` rows as the summary lists them.
+fn listed(themes: &[(Uuid, i64)]) -> Vec<Value> {
+    themes
+        .iter()
+        .map(|(t, n)| json!({"theme_id": t, "members": n}))
+        .collect()
+}
+
+/// The manifest at `path` when its split committed: the new themes it names
+/// are in the database. The script writes it before its commit, so the file
+/// alone does not say.
+async fn committed_split(
+    conn: &mut PgConnection,
+    path: &Path,
+) -> anyhow::Result<Option<SplitManifest>> {
+    let Some(m) = read_manifest(path)? else {
+        return Ok(None);
+    };
+    let there = ClaimThemeRepository::existing_split_parts(conn, &m.parents, &m.parts).await?;
+    Ok((!there.is_empty()).then_some(m))
+}
+
+/// W1's split of `ids` (all over `theme_cap`) through the off-box hook, and
+/// what a committed one needs next. Returns the summary's `themes.split` and
+/// whether every step worked; nothing here ends the night.
+async fn split_over_cap(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    off: &OffBox,
+    ids: &[Uuid],
+    theme_cap: i64,
+) -> (Value, bool) {
+    let run = match off.split_themes(ids, theme_cap).await {
+        Ok(run) => run,
+        Err(e) => {
+            let error = format!("{e:#}");
+            return (
+                json!({"status": "failed", "error": error, "committed": false}),
+                false,
+            );
+        }
+    };
+    let mut ok = true;
+    let mut split = match run.report {
+        // The script's own status: "applied", or "nothing to split" when no
+        // exported theme needed (or could take) a split.
+        Ok(r) => json!({"status": r["status"].as_str().unwrap_or("applied"), "report": r}),
+        Err(e) => {
+            ok = false;
+            json!({"status": "failed", "error": format!("{e:#}")})
+        }
+    };
+    // Whether it committed is read from its manifest and the database, not
+    // from its exit: a script may fail, or be killed, after its commit.
+    match committed_split(conn, &run.manifest).await {
+        Ok(Some(_)) => {
+            split["committed"] = json!(true);
+            let rebuild = enqueue_rebuild(conn).await;
+            ok &= rebuild["status"] != "failed";
+            split["cluster_graph"] = rebuild;
+        }
+        Ok(None) => {
+            split["committed"] = json!(false);
+            if split["status"] == "applied" {
+                ok = false;
+                split["committed_error"] =
+                    json!("the script reports a split, but the database holds none of its parts");
+            }
+        }
+        Err(e) => {
+            ok = false;
+            split["committed"] = json!("unknown");
+            split["committed_error"] = json!(format!("{e:#}"));
+            split["manifest"] = json!(run.manifest);
+        }
+    }
+    match AtlasMeaningRepository::themes_over_member_cap(conn, viewer, theme_cap).await {
+        Ok(left) => split["still_over_cap"] = json!(listed(&left)),
+        Err(e) => {
+            ok = false;
+            split["still_over_cap_error"] = json!(format!("{e:#}"));
+        }
+    }
+    (split, ok)
+}
+
 /// The whole night: the theme assignment (and, with the off-box hook, W1's
 /// split of the themes over the cap), then every map. Returns the summary
 /// and whether every map succeeded and every configured off-box call worked
 /// (a failure is reported and the night goes on).
 ///
 /// # Errors
-/// A database error in the theme step (before any map is built).
+/// A database error in the theme assignment (before any map is built).
 pub async fn run_night(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -1194,13 +1281,13 @@ pub async fn run_night(
             }
         }
     }
-    let over_cap =
-        AtlasMeaningRepository::themes_over_member_cap(conn, viewer, opts.theme_cap).await?;
-    let listed = |v: &[(Uuid, i64)]| {
-        v.iter()
-            .map(|(t, n)| json!({"theme_id": t, "members": n}))
-            .collect::<Vec<_>>()
-    };
+    // A failed read is reported, not returned: the summary still says what the
+    // steps above committed, and no theme is split.
+    let (over_cap, over_cap_error) =
+        match AtlasMeaningRepository::themes_over_member_cap(conn, viewer, opts.theme_cap).await {
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+        };
     let mut themes = json!({
         "seal_emptied": emptied,
         "unthemed_embedded": unthemed,
@@ -1208,6 +1295,10 @@ pub async fn run_night(
         "over_cap": listed(&over_cap),
         "theme_cap": opts.theme_cap,
     });
+    if let Some(e) = over_cap_error {
+        ok = false;
+        themes["over_cap_error"] = json!(e);
+    }
     // 1b. W1's split of the themes over the cap, through the off-box hook,
     //     BEFORE the maps are read: the new parts are new themes, which the
     //     map step then builds (through the same hook) tonight.
@@ -1215,35 +1306,9 @@ pub async fn run_night(
         Some(_) if over_cap.is_empty() => {}
         Some(off) if opts.apply => {
             let ids: Vec<Uuid> = over_cap.iter().map(|(t, _)| *t).collect();
-            let split = off.split_themes(&ids, opts.theme_cap).await;
-            let left = AtlasMeaningRepository::themes_over_member_cap(conn, viewer, opts.theme_cap)
-                .await?;
-            // Whether a split committed. A script that failed may have been
-            // killed AFTER its commit: then a theme it was given is no longer
-            // over the cap.
-            let committed = match &split {
-                Ok(r) => r["status"] == "applied",
-                Err(_) => ids.iter().any(|t| !left.iter().any(|(l, _)| l == t)),
-            };
-            match split {
-                Ok(r) => {
-                    // The script's own status: "applied", or "nothing to
-                    // split" when no exported theme needed (or could take) a
-                    // split.
-                    let status = r["status"].as_str().unwrap_or("applied").to_string();
-                    themes["split"] = json!({"status": status, "report": r,
-                                             "still_over_cap": listed(&left)});
-                }
-                Err(e) => {
-                    ok = false;
-                    themes["split"] = json!({"status": "failed", "error": format!("{e:#}")});
-                }
-            }
-            if committed {
-                let rebuild = enqueue_rebuild(conn).await;
-                ok &= rebuild["status"] != "failed";
-                themes["split"]["cluster_graph"] = rebuild;
-            }
+            let (split, worked) = split_over_cap(conn, viewer, off, &ids, opts.theme_cap).await;
+            ok &= worked;
+            themes["split"] = split;
         }
         Some(_) => {
             themes["split"] = json!({"status": "dry_run",

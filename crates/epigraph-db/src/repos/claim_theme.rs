@@ -1726,6 +1726,49 @@ impl ClaimThemeRepository {
         Ok(done)
     }
 
+    /// Which of `parts`, the new themes of a theme-cap split of `parents`,
+    /// exist: all of them when the split's one transaction committed, none
+    /// when it did not.
+    ///
+    /// The split locks each parent row `FOR UPDATE` until its transaction
+    /// ends, so this first waits for those rows (30 seconds at most): a split
+    /// whose process has died while the server still ends its transaction is
+    /// read after that end, not before it.
+    ///
+    /// # Errors
+    /// [`DbError`] for a failed statement, the lock timeout included.
+    pub async fn existing_split_parts(
+        conn: &mut sqlx::PgConnection,
+        parents: &[Uuid],
+        parts: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        // READ COMMITTED, whatever the login's default: the read of the parts
+        // must not use the snapshot of the statement that waits.
+        let mut tx = conn
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+            .map_err(DbError::from)?;
+        sqlx::query("SET LOCAL lock_timeout = '30s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(DbError::from)?;
+        sqlx::query(
+            "SELECT id FROM public.claim_themes WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
+        )
+        .bind(parents)
+        .execute(&mut *tx)
+        .await
+        .map_err(DbError::from)?;
+        let found =
+            sqlx::query_scalar("SELECT id FROM public.claim_themes WHERE id = ANY($1) ORDER BY id")
+                .bind(parts)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(DbError::from)?;
+        tx.commit().await.map_err(DbError::from)?;
+        Ok(found)
+    }
+
     /// One page of the themes overview for `viewer`: every theme with at least
     /// one CURRENT member the viewer can read, with that live count, ordered
     /// `member_count DESC, id ASC` (backlog 57917c13).

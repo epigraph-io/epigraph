@@ -226,7 +226,14 @@ At the top level:
   cap): `status` `applied` or `nothing to split` (the script's own status; its
   `report`, with `skipped_changed`, `touched_theme_ids` and `rebuild_next`,
   and `still_over_cap` after it), `failed` (with `error`) or `dry_run`
-  (`would_split`). After a split that committed, `cluster_graph` says what
+  (`would_split`). `committed` says whether the split is in the database,
+  also for a `failed` one (a script can fail after its commit): `true` when
+  the new parts its manifest names exist, `false` when they do not, `unknown`
+  when that could not be read (`committed_error`, and `manifest`: check its
+  `new_parts` against `claim_themes` by hand; the exit status is 1). An error
+  reading the themes over the cap is reported (`themes.over_cap_error`, or
+  `still_over_cap_error` here), fails the exit status and stops nothing else.
+  After a split that committed, `cluster_graph` says what
   became of the clustering job it needs: `enqueued` (with `job_id`),
   `already_pending`, or `failed` (with `error`; the exit status is 1). See
   "After a theme-cap split" for the steps still owed.

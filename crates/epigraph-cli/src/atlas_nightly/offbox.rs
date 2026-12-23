@@ -73,6 +73,59 @@ pub struct ThemeCapSplit {
     pub script: PathBuf,
 }
 
+/// One run of the split script ([`OffBox::split_themes`]).
+#[derive(Debug)]
+pub struct SplitRun {
+    /// Where the script writes its manifest, just before its one commit: a
+    /// run that failed may have written it, and may have committed.
+    pub manifest: PathBuf,
+    /// The script's JSON report, or why the run failed.
+    pub report: anyhow::Result<Value>,
+}
+
+/// What a split's manifest says it changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SplitManifest {
+    /// The themes that were split.
+    pub parents: Vec<Uuid>,
+    /// The new themes, by the ids the script's transaction gave them.
+    pub parts: Vec<Uuid>,
+}
+
+/// Read a split's manifest; `None` when the script wrote none, so it cannot
+/// have committed.
+///
+/// # Errors
+/// A file that cannot be read, or that is not a manifest.
+pub fn read_manifest(path: &Path) -> anyhow::Result<Option<SplitManifest>> {
+    #[derive(serde::Deserialize)]
+    struct Part {
+        theme_id: Uuid,
+    }
+    #[derive(serde::Deserialize)]
+    struct Theme {
+        parent_id: Uuid,
+        new_parts: Vec<Part>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        themes: Vec<Theme>,
+    }
+    let text = match std::fs::read(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let doc: Doc = serde_json::from_slice(&text)
+        .with_context(|| format!("{} is not a split manifest", path.display()))?;
+    let mut out = SplitManifest::default();
+    for t in doc.themes {
+        out.parents.push(t.parent_id);
+        out.parts.extend(t.new_parts.iter().map(|p| p.theme_id));
+    }
+    Ok(Some(out))
+}
+
 /// The configured hook.
 #[derive(Debug, Clone)]
 pub struct OffBox {
@@ -310,17 +363,20 @@ impl OffBox {
     /// `theme_cap_split.py offbox`: its export, this command, and its apply
     /// (which writes a manifest `reverse` restores from). The script runs on
     /// the box with the nightly's environment (it needs the maintenance
-    /// DSN); it gives the command the same cleared environment. Returns the
-    /// script's JSON report.
+    /// DSN); it gives the command the same cleared environment. Returns where
+    /// its manifest is and its JSON report, or why the run failed (it exited
+    /// non-zero, timed out, or left no readable report): a failed run may
+    /// still have committed, which its manifest and the database tell.
     ///
     /// # Errors
-    /// No split configured, a work directory [`check_work_dir`] refuses, or
-    /// a failed, timed-out or unreadable script run.
-    pub async fn split_themes(&self, themes: &[Uuid], theme_cap: i64) -> anyhow::Result<Value> {
+    /// The script was not started: no split configured, or a work directory
+    /// [`check_work_dir`] refuses.
+    pub async fn split_themes(&self, themes: &[Uuid], theme_cap: i64) -> anyhow::Result<SplitRun> {
         let Some(split) = &self.theme_cap_split else {
             bail!("no theme split is configured");
         };
         let dir = run_dir(&self.work_dir, KIND_THEME_CAP)?;
+        let manifest = dir.join("manifest.json");
         let mut cmd = tokio::process::Command::new(&split.python);
         cmd.arg(&split.script)
             .arg("offbox")
@@ -333,7 +389,7 @@ impl OffBox {
             .arg("--timeout")
             .arg(self.timeout.as_secs().max(1).to_string())
             .arg("--manifest")
-            .arg(dir.join("manifest.json"));
+            .arg(&manifest);
         for t in themes {
             cmd.arg("--theme-id").arg(t.to_string());
         }
@@ -348,8 +404,10 @@ impl OffBox {
         .await;
         // The script deletes its export itself, unless it was killed at the
         // backstop above (its `finally` never ran): then it is deleted here.
-        remove_export(&dir.join("export"))?;
-        serde_json::from_slice(&out?).context("the theme split's report is not JSON")
+        let report = remove_export(&dir.join("export")).and(out).and_then(|o| {
+            serde_json::from_slice(&o).context("the theme split's report is not JSON")
+        });
+        Ok(SplitRun { manifest, report })
     }
 }
 
@@ -460,6 +518,8 @@ exec sleep 30
         let err = off
             .split_themes(&[Uuid::new_v4()], 10)
             .await
+            .unwrap()
+            .report
             .unwrap_err()
             .to_string();
         assert!(err.contains("did not finish"), "{err}");
