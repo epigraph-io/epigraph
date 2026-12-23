@@ -2286,9 +2286,12 @@ pub async fn recompute_claim_cached_belief(
 /// is set to full ignorance otherwise. A claim with no cache still gets none.
 ///
 /// Returns whether `truth_value` should take the cached value: the cache was
-/// written (refolded or vacated), or it already was the fold of an input the
-/// new audience may read. `false` for a kept cache that folds ingest template
-/// rows alone, a claim with no cache, and a write the database declined.
+/// written (refolded or vacated), or it already was a fold of what the new
+/// audience may read. A template's own cache counts: nothing the caller reads
+/// shows that a `truth_value` was authored and is no copy of an earlier fold
+/// (an input can be deleted, retracted, or out of the caller's sight).
+/// `false` for a claim with no cache, and for a cache that is no such fold
+/// and whose write the database declined.
 ///
 /// # Errors
 /// As [`recompute_claim_cached_belief`].
@@ -2313,7 +2316,7 @@ pub async fn recompute_widened_claim_cached_belief(
         .ok_or_else(|| format!("frame {owner} not found"))?;
     let frame = FrameOfDiscernment::new(row.name.clone(), row.hypotheses.clone())
         .map_err(|e| format!("build frame {}: {e}", row.name))?;
-    recompute_combined_belief(
+    let written = recompute_combined_belief(
         &mut *conn,
         viewer,
         claim_id,
@@ -2322,7 +2325,11 @@ pub async fn recompute_widened_claim_cached_belief(
         crate::belief_profile::overrides_in(&row.properties),
         VacateGate::OwnerFrame,
     )
-    .await
+    .await?;
+    // Not written because it already is a fold the new audience may read:
+    // `truth_value` takes it all the same.
+    Ok(written
+        || judge_widened_cache(&mut *conn, viewer, claim_id).await? == WidenedCache::Admissible)
 }
 
 /// [`recompute_widened_claim_cached_belief`] for a claim with no cache-owner
@@ -2341,16 +2348,9 @@ async fn settle_widened_unowned_cache(
     viewer: &epigraph_db::visibility::Viewer,
     claim_id: Uuid,
 ) -> Result<bool, String> {
-    use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
     match judge_widened_cache(&mut *conn, viewer, claim_id).await? {
         WidenedCache::Nothing => Ok(false),
-        // A template is no input: the claim's `truth_value` is no copy of it.
-        WidenedCache::Admissible => {
-            DerivationScopeRepository::combine_input_ids_for_claim(&mut *conn, viewer, claim_id)
-                .await
-                .map(|inputs| !inputs.is_empty())
-                .map_err(|e| format!("combine_input_ids_for_claim: {e}"))
-        }
+        WidenedCache::Admissible => Ok(true),
         WidenedCache::Unproven => {
             if write_vacuous_cache(&mut *conn, viewer, claim_id).await? {
                 Ok(true)

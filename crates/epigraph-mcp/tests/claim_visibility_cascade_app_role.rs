@@ -1574,6 +1574,195 @@ async fn publicize_brings_truth_value_into_line_with_a_kept_cache(pool: PgPool) 
     );
 }
 
+/// An input beside an ingest template, as the act's caller finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    Retracted,
+    HiddenFromTheCaller,
+    InadmissibleOnTheOwnerFrame,
+}
+
+/// Leave `claim` with one ingest template row and the cache that is its fold.
+async fn template_cache(pool: &PgPool, claim: Uuid, agent: Uuid) -> Cache {
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) \
+         VALUES ('research_validity', ARRAY['supported', 'unsupported']) \
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("the template's frame");
+    let masses = serde_json::json!({"0": 0.1, "0,1": 0.9});
+    MassFunctionRepository::store(
+        pool,
+        claim,
+        frame,
+        Some(agent),
+        &masses,
+        None,
+        None,
+        None,
+        "unknown",
+        None,
+    )
+    .await
+    .expect("the template row");
+    sqlx::query(
+        "UPDATE mass_functions SET source_strength = 0.3 WHERE claim_id = $1 AND frame_id = $2",
+    )
+    .bind(claim)
+    .bind(frame)
+    .execute(pool)
+    .await
+    .expect("the template's strength");
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    let fold = epigraph_engine::edge_factor::preview_claim_belief_on_frame(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        claim,
+        frame,
+    )
+    .await
+    .expect("preview")
+    .expect("a fold");
+    sqlx::query(
+        "UPDATE claims SET belief = $2, plausibility = $3, pignistic_prob = $4, \
+                mass_on_empty = $5, mass_on_missing = $6, open_world_mass = $7, \
+                classification = $8, belief_frame_id = $9 WHERE id = $1",
+    )
+    .bind(claim)
+    .bind(fold.belief)
+    .bind(fold.plausibility)
+    .bind(fold.pignistic_prob)
+    .bind(fold.conflict_k)
+    .bind(fold.missing_mass)
+    .bind(fold.open_world_mass)
+    .bind(&fold.classification)
+    .bind(frame)
+    .execute(pool)
+    .await
+    .expect("the template's cache");
+    cache(pool, claim).await
+}
+
+/// Take away the BBAs the submit wrote.
+async fn drop_bbas(pool: &PgPool, claim: Uuid) {
+    sqlx::query("DELETE FROM mass_functions WHERE claim_id = $1")
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("drop the submit's BBAs");
+}
+
+/// A template's cache stays, and `truth_value` takes it, when the claim also
+/// has an input that is retracted, that the caller cannot read, or that sits
+/// on the owner frame and stays behind.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_gives_truth_value_the_templates_cache_beside_another_input(pool: PgPool) {
+    const COPIED: f64 = 0.17;
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let other = team(&pool, "another team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "tpl-admin").await;
+    let (mate, _) = fixture::seed_human_operator(&pool, "tpl-mate").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "tpl-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    add_member(&pool, other, mate, "admin").await;
+    let mut wrong = Vec::new();
+    for beside in [
+        Beside::Retracted,
+        Beside::HiddenFromTheCaller,
+        Beside::InadmissibleOnTheOwnerFrame,
+    ] {
+        let hidden = beside == Beside::HiddenFromTheCaller;
+        let c = write(&pool, &s, eve, &format!("{beside:?}"), "team", Some(t)).await;
+        drop_bbas(&pool, c).await;
+        let (by, home) = if hidden { (mate, other) } else { (eve, t) };
+        let source = format!("the source of {beside:?}");
+        let source = write(&pool, &s, by, &source, "team", Some(home)).await;
+        wire_refutation(&pool, source, by, c).await;
+        let row: Uuid = sqlx::query_scalar(
+            "UPDATE mass_functions SET visibility = 'group', owner_group_id = $2 \
+              WHERE claim_id = $1 RETURNING id",
+        )
+        .bind(c)
+        .bind(home)
+        .fetch_one(&pool)
+        .await
+        .expect("the edge's BBA, owned by its source's team");
+        let mut tx = s
+            .scoped
+            .begin_as(&viewer(&pool, eve).await)
+            .await
+            .expect("the admin's own");
+        if beside == Beside::Retracted {
+            MassFunctionRepository::retract_conn(&mut tx, row, "fixture", None)
+                .await
+                .expect("retract");
+        }
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM mass_functions WHERE claim_id = $1 AND retracted_at IS NULL",
+        )
+        .bind(c)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count");
+        tx.commit().await.expect("commit");
+        assert_eq!(
+            live,
+            i64::from(beside == Beside::InadmissibleOnTheOwnerFrame),
+            "PREMISE: the live inputs the caller reads, {beside:?}"
+        );
+        let kept = template_cache(&pool, c, eve).await;
+        sqlx::query("UPDATE claims SET truth_value = $2 WHERE id = $1")
+            .bind(c)
+            .bind(COPIED)
+            .execute(&pool)
+            .await
+            .expect("a copy of the input's fold");
+
+        publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+        let served = served_cache(&pool, &s, carol, c).await;
+        assert!(
+            same(&served, &kept),
+            "{beside:?}: {kept:?}, read {served:?}"
+        );
+        let (truth_served, betp) = served_truth(&pool, &s, carol, c).await;
+        if betp.is_none_or(|p| (p - truth_served).abs() > 1e-12) {
+            wrong.push((beside, truth_served, betp));
+        }
+    }
+    assert!(wrong.is_empty(), "truth_value beside the cache: {wrong:?}");
+}
+
+/// An authored `truth_value` on a claim that has no cache survives the act:
+/// there is no fold to put in its place.
+#[sqlx::test(migrations = "../../migrations")]
+async fn publicize_keeps_an_authored_truth_value_where_there_is_no_cache(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "authored-admin").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "authored-stranger").await;
+    add_member(&pool, t, eve, "admin").await;
+    let c = write(&pool, &s, eve, "an authored confidence", "team", Some(t)).await;
+    drop_bbas(&pool, c).await;
+    sqlx::query(
+        "UPDATE claims SET truth_value = 0.83, belief = NULL, plausibility = NULL, \
+                pignistic_prob = NULL, belief_frame_id = NULL \
+          WHERE id = $1",
+    )
+    .bind(c)
+    .execute(&pool)
+    .await
+    .expect("no cache");
+
+    publicize(&pool, &s, eve, &[c]).await.expect("publicized");
+
+    let served = served_truth(&pool, &s, carol, c).await;
+    assert_eq!(served, (0.83, None));
+}
+
 /// The same for a compound that was marked a duplicate: retired, no longer a
 /// compound, its cache kept for the un-mark. Published, it serves full
 /// ignorance.

@@ -134,12 +134,10 @@
 //!   claim's next ordinary recompute hands the cache to that other frame
 //!   (the admissible-first owner rule, backlog 8d720490 (1)).
 //! * `claims.truth_value` follows the cache where the act wrote it, or found it
-//!   to be the fold of an input the new audience may read. A claim whose kept
-//!   cache folds ingest template rows alone, or that has no cache, keeps its
-//!   `truth_value`: a value no fold of a combine input wrote (authored). A
-//!   value some other writer put there without writing the cache (a
-//!   propagation, `batch_update_truth_values`, which folds neighbours'
-//!   influence in whatever the cache holds) is not told apart and is kept. A
+//!   to be a fold of what the new audience may read, an ingest template's
+//!   included. An authored value is replaced there too: nothing stored tells
+//!   it from a copy of an input since deleted, or out of the caller's sight. A
+//!   claim with no cache keeps its `truth_value`: there is no value to take. A
 //!   claim at the deprecation marker keeps it (see "`truth_value`").
 //! * Claims moved by 206 before this ran keep the value folded then. Claims
 //!   moved before the Beta-track rebuild existed keep the track they carried

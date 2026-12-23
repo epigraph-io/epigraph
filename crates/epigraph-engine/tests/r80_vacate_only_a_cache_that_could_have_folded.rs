@@ -473,8 +473,7 @@ async fn an_input_the_caller_cannot_read_does_not_clear_a_cache_on_widening(pool
 }
 
 /// A cache folded from the claim's ingest template is kept by a widening act,
-/// private input beside it or not, and `truth_value` is left alone: a
-/// template is no input.
+/// private input beside it or not, and `truth_value` is to take it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_template_cache_survives_a_widening_recompute(pool: PgPool) {
     let w = world(&pool).await;
@@ -483,16 +482,16 @@ async fn a_template_cache_survives_a_widening_recompute(pool: PgPool) {
     let template_frame = template_row(&pool, alone, w.author).await;
     let before = fold_onto(&pool, &w, alone, template_frame).await;
     assert!(!is_vacuous(&before), "PREMISE: {before:?}");
-    assert_eq!(widen(&pool, &w.bypass, alone).await, (false, before));
+    assert_eq!(widen(&pool, &w.bypass, alone).await, (true, before));
     // Recording no frame, it is compared on the frames the claim has rows on.
     let unframed = on_frame(&pool, alone, None).await;
-    assert_eq!(widen(&pool, &w.bypass, alone).await, (false, unframed));
+    assert_eq!(widen(&pool, &w.bypass, alone).await, (true, unframed));
 
     // The owner frame of a wired claim is the wire's; the cache still records
     // the template's, and is still its fold.
     template_row(&pool, wired, w.author).await;
     let before = fold_onto(&pool, &w, wired, template_frame).await;
-    assert_eq!(widen(&pool, &w.bypass, wired).await.1, before);
+    assert_eq!(widen(&pool, &w.bypass, wired).await, (true, before));
 }
 
 /// A value a propagation wrote over a template claim's cache is no fold of the
