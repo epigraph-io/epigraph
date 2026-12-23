@@ -654,6 +654,34 @@ async fn analyzing_refuses_a_direction_it_does_not_know() {
     assert_eq!(status, 200, "calibration: `refutes` is analyzed: {body}");
 }
 
+/// `start` moves a designed experiment to `running` and never one that is past
+/// it: a complete experiment stays complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_a_complete_experiment_is_a_conflict() {
+    let w = world("restart").await;
+    let start = |experiment: Uuid| {
+        post(
+            w.addr,
+            w.owner,
+            RW,
+            format!("/api/v1/experiments/{experiment}/start"),
+            serde_json::json!({}),
+        )
+    };
+    let (complete, _) = seed_experiment(&w.pool, w.hypothesis, w.owner, "complete").await;
+    let (status, body) = start(complete).await;
+    assert_eq!(
+        status, 409,
+        "a complete experiment is not restarted: {body}"
+    );
+    assert_eq!(experiment_status(&w.pool, complete).await, "complete");
+
+    let (designed, _) = seed_experiment(&w.pool, w.hypothesis, w.owner, "designed").await;
+    let (status, body) = start(designed).await;
+    assert_eq!(status, 200, "calibration: a designed one starts: {body}");
+    assert_eq!(experiment_status(&w.pool, designed).await, "running");
+}
+
 // ── Who may write: the writable-group rule, and nothing else ──────────────
 //
 // Every other arm's admitted caller (`owner`) is the hypothesis's author AND

@@ -93,6 +93,9 @@ pub enum LoopError {
     /// read the hypothesis writable.
     #[error("the status write on hypothesis {0} was refused; nothing was written")]
     StatusWriteRefused(Uuid),
+    /// The experiment is past `running`: it holds results, or it ended.
+    #[error("experiment {id} is {status} and cannot be started; nothing was written")]
+    NotStartable { id: Uuid, status: String },
     /// A measurement names the hypothesis as its own source.
     #[error(
         "Circularity rejected: measurement source references the hypothesis itself. \
@@ -524,6 +527,46 @@ pub async fn create_experiment(
     .await
     .map_err(writing("Failed to create tests_hypothesis edge"))?;
     Ok(id)
+}
+
+/// Start an experiment: `designed` becomes `running`. Starting a running one
+/// again changes nothing.
+///
+/// # Errors
+/// [`LoopError::NotFound`] when there is no such experiment;
+/// [`LoopError::NotStartable`] when it is past `running`; [`LoopError::Db`]
+/// when a statement fails or the write was refused.
+pub async fn start_experiment(
+    conn: &mut PgConnection,
+    experiment_id: Uuid,
+) -> Result<(), LoopError> {
+    const START: &str = "Failed to start experiment";
+    if ExperimentRepository::start(&mut *conn, experiment_id)
+        .await
+        .map_err(writing(START))?
+    {
+        return Ok(());
+    }
+    let status = ExperimentRepository::get(&mut *conn, experiment_id)
+        .await
+        .map_err(reading("Failed to read the experiment"))?
+        .ok_or(LoopError::NotFound {
+            entity: "experiment",
+            id: experiment_id,
+        })?
+        .status;
+    if matches!(status.as_str(), "designed" | "running") {
+        // Startable and not written: the database kept this session from it.
+        return Err(writing(START)(DbError::WriteRefused {
+            entity: "experiment".to_string(),
+            id: experiment_id,
+            action: "update".to_string(),
+        }));
+    }
+    Err(LoopError::NotStartable {
+        id: experiment_id,
+        status,
+    })
 }
 
 /// File a result of `experiment_id` with its `result_of` edge, and mark the

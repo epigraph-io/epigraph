@@ -331,9 +331,11 @@ pub(crate) fn loop_failed(e: LoopError) -> ApiError {
         },
         LoopError::NotWritable(id) => hypothesis_not_writable(id, "promote"),
         LoopError::StatusWriteRefused(id) => crate::routes::hypothesis::status_write_refused(id),
-        e @ LoopError::AlreadyPromoted { .. } => ApiError::Conflict {
-            reason: e.to_string(),
-        },
+        e @ (LoopError::AlreadyPromoted { .. } | LoopError::NotStartable { .. }) => {
+            ApiError::Conflict {
+                reason: e.to_string(),
+            }
+        }
         e @ (LoopError::NotReady(_)
         | LoopError::CircularSource
         | LoopError::UngroundedSources(_)) => ApiError::BadRequest {
@@ -407,6 +409,8 @@ pub async fn create_experiment(
 }
 
 /// POST /api/v1/experiments/:id/start
+///
+/// `409` for an experiment past `running` (it holds results, or it ended).
 #[cfg(feature = "db")]
 pub async fn start_experiment(
     ViewerExtractor(viewer): ViewerExtractor,
@@ -425,9 +429,9 @@ pub async fn start_experiment(
     )
     .await?;
     let mut tx = state.write_as(&viewer, "start_experiment").await?;
-    epigraph_db::ExperimentRepository::update_status(&mut *tx, id, "running")
+    hypothesis_loop::start_experiment(&mut tx, id)
         .await
-        .map_err(|e| stamped_write_failed("Failed to start experiment", e))?;
+        .map_err(loop_failed)?;
     tx.commit()
         .await
         .map_err(|e| commit_failed("start_experiment", e))?;

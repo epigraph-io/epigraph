@@ -1,5 +1,6 @@
 //! What the `experiment` command answers: `search-methods` reports the outcome
-//! of the `method_search` it runs, and `analyze` takes one of two directions.
+//! of the `method_search` it runs, `analyze` takes one of two directions, and
+//! `start` says whether an experiment was started.
 //!
 //! The real binaries run against the `#[sqlx::test]` database, with both DSN
 //! variables set explicitly. No test here reaches a model: the credentials are
@@ -182,5 +183,54 @@ async fn analyze_refuses_a_direction_it_does_not_know(pool: PgPool) {
         written().await,
         3,
         "one analysis, one evidence row, one BBA"
+    );
+}
+
+/// `start` starts a designed experiment. An unknown one and one that is past
+/// running are refused, and the row is left as it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn start_refuses_what_it_cannot_start(pool: PgPool) {
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "start").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "a hypothesis to start on").await;
+    let url = fixture::database_url_for(&pool).await;
+    let start = |id: Uuid| experiment(&url, built_bins(), &["start", &id.to_string()]);
+    let row = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<chrono::DateTime<chrono::Utc>>)>(
+                "SELECT status, started_at FROM experiments WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the experiment")
+        }
+    };
+
+    let unknown = Uuid::new_v4();
+    let out = start(unknown);
+    assert!(!out.status.success(), "an unknown experiment is refused");
+    assert!(stderr(&out).contains("not found"), "{}", stderr(&out));
+
+    for status in ["collecting", "analyzing", "complete", "failed"] {
+        let id = seed_experiment(&pool, agent, claim, status).await;
+        let out = start(id);
+        assert!(!out.status.success(), "a {status} experiment is refused");
+        assert!(stderr(&out).contains(status), "{}", stderr(&out));
+        assert_eq!(row(id).await, (status.to_string(), None), "unchanged");
+    }
+
+    let id = seed_experiment(&pool, agent, claim, "designed").await;
+    let out = start(id);
+    assert!(out.status.success(), "a designed one: {}", stderr(&out));
+    let started = row(id).await;
+    assert_eq!(started.0, "running");
+    assert!(started.1.is_some(), "the start time is recorded");
+    let out = start(id);
+    assert!(out.status.success(), "again: {}", stderr(&out));
+    assert_eq!(
+        row(id).await,
+        started,
+        "a repeat keeps the first start time"
     );
 }

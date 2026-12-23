@@ -60,7 +60,8 @@ enum Command {
         #[arg(long)]
         gap: Option<String>,
     },
-    /// Start an experiment (set status to running)
+    /// Start a designed experiment (set status to running). One that holds
+    /// results or has ended is refused
     Start {
         /// Experiment UUID
         experiment_id: Uuid,
@@ -202,9 +203,9 @@ async fn run(
             }
         }
         Command::Start { experiment_id } => {
-            // update_status already sets started_at when status = "running"
-            epigraph_db::ExperimentRepository::update_status(&pool, experiment_id, "running")
-                .await?;
+            let mut tx = pool.begin().await?;
+            hypothesis_loop::start_experiment(&mut tx, experiment_id).await?;
+            tx.commit().await?;
             println!("Experiment {experiment_id} started");
             Ok(())
         }
