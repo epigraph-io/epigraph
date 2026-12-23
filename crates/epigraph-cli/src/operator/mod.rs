@@ -332,6 +332,7 @@ pub mod hide;
 pub mod human;
 pub mod legacy;
 pub mod legacy_dedup_residue;
+pub mod licence_text;
 pub mod link;
 pub mod manifest;
 pub mod merge_papers;

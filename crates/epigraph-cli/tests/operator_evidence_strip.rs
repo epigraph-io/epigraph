@@ -221,7 +221,7 @@ async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes
         &pool,
         PRIVATE,
         GROUP_TITLE,
-        Some("Group licence note"),
+        Some("CC-BY-NC-ND-2.0"),
         Some(group),
     )
     .await;
@@ -273,7 +273,7 @@ async fn an_unlicensed_passage_becomes_a_signed_locator_and_nothing_else_changes
             row(private, PRIVATE, "Full document", bare()).await,
             format!(
                 "Source: {GROUP_TITLE} (DOI: {PRIVATE}). Locator: full document, {nv}. Passage \
-                 BLAKE3: {hash}. Passage not retained (licence: Group licence note)."
+                 BLAKE3: {hash}. Passage not retained (licence: CC-BY-NC-ND-2.0)."
             ),
         ),
         (
@@ -1207,12 +1207,134 @@ async fn a_licensed_work_asserting_the_claim_holds_a_row_nobody_licensed(pool: P
     let id = old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_3", &body).await;
     guard(&pool, "ENABLE").await;
     let dry = run_op(&pool, &["strip-evidence-passages"]).await;
-    let held = format!("a paper asserting its claim permits retention: 1 (e.g. {id})\n");
+    let held = format!("a paper asserting its claim may permit retention: 1 (e.g. {id})\n");
     assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
     assert!(dry.stdout.contains(&held), "{}", dry.show());
     licence(&pool, CLOSED, "CC-BY-NC-4.0").await;
     let dry = run_op(&pool, &["strip-evidence-passages"]).await;
     assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+}
+
+/// The dry run's line of the licence text `text`.
+fn read_as(text: &str, rows: u32, reading: &str) -> String {
+    format!("  {text:?}: {rows} row(s), {reading}")
+}
+
+/// A licence text is free text, and a strip rests only on one known to refuse:
+/// an open licence in another spelling holds its row, on the DOI's own paper
+/// and on a paper asserting the claim, and the dry run prints every text.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_licence_text_nobody_can_read_holds_the_row(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 80).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-texts").await;
+    let texts = [
+        "CC BY 4.0 International",
+        "https://creativecommons.org/licenses/by/4.0/",
+        "MIT",
+        "a letter from the publisher",
+    ];
+    guard(&pool, "DISABLE").await;
+    let mut held = Vec::new();
+    for (n, text) in texts.iter().enumerate() {
+        let claim = fixture::seed_public_claim(&pool, agent, &format!("strip: text {n}")).await;
+        let doi = format!("10.5555/text.{n}");
+        paper(&pool, &doi, "T", Some(text), None).await;
+        let body = marker("W", &doi);
+        held.push(old_row(&pool, claim, (cli, &cli_key), &doi, "level_3", &body).await);
+    }
+    // No licence under the DOI, and a work asserting the claim has such a text;
+    // so has the only work asserting a placeholder's claim.
+    paper(
+        &pool,
+        OPEN,
+        "Work",
+        Some("open access, see the letter"),
+        None,
+    )
+    .await;
+    for doi in [GONE, "unknown"] {
+        let claim = fixture::seed_public_claim(&pool, agent, &format!("strip: {doi}")).await;
+        asserts(&pool, claim, OPEN).await;
+        let body = marker("W", doi);
+        held.push(old_row(&pool, claim, (cli, &cli_key), doi, "level_3", &body).await);
+    }
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: known").await;
+    paper(
+        &pool,
+        CLOSED,
+        "Closed",
+        Some("CC BY-NC 4.0 International"),
+        None,
+    )
+    .await;
+    let body = marker("W", CLOSED);
+    for target in ["level_1", "level_2"] {
+        old_row(&pool, claim, (cli, &cli_key), CLOSED, target, &body).await;
+    }
+    guard(&pool, "ENABLE").await;
+
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    let holds = "NOT RECOGNISED, holds its rows until normalised\n";
+    let mut lines: Vec<String> = texts.iter().map(|t| read_as(t, 1, holds)).collect();
+    lines.extend([
+        "to_strip: 2\n".to_string(),
+        format!("permit: {}\n", held.len()),
+        "it may permit retention until normalised: 5 (e.g. ".to_string(),
+        "a paper asserting its claim may permit retention: 1 (e.g. ".to_string(),
+        read_as("open access, see the letter", 2, holds),
+        read_as(
+            "CC BY-NC 4.0 International",
+            2,
+            "does not permit retention\n",
+        ),
+    ]);
+    for line in &lines {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+    }
+}
+
+/// A word for "nobody recorded one" is not a recorded licence: a licensed work
+/// asserting the claim still holds the row, and a key that is not a DOI is
+/// still held.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_placeholder_licence_records_nothing(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 81).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-no-licence").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: no licence").await;
+    let asserted = fixture::seed_public_claim(&pool, agent, "strip: asserted").await;
+    paper(&pool, OPEN, "Work", Some("CC-BY-4.0"), None).await;
+    asserts(&pool, asserted, OPEN).await;
+    guard(&pool, "DISABLE").await;
+    let words = ["unknown", "n/a", "TBD", "none", "not recorded"];
+    for (n, word) in words.iter().enumerate() {
+        for (claim, doi) in [
+            (asserted, format!("10.5555/word.{n}")),
+            (claim, format!("urn:epigraph:doc:note-{n}")),
+            (claim, format!("https://example.org/note-{n}")),
+        ] {
+            paper(&pool, &doi, "T", Some(word), None).await;
+            let body = marker("W", &doi);
+            old_row(&pool, claim, (cli, &cli_key), &doi, "level_3", &body).await;
+        }
+    }
+    paper(&pool, CLOSED, "T", Some("unknown"), None).await;
+    let body = marker("W", CLOSED);
+    old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_3", &body).await;
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    for line in [
+        "to_strip: 1\n".to_string(),
+        "NO licence recorded: a DOI with a paper row: 1 row(s)".to_string(),
+        "NO licence recorded: a urn: key: 5 row(s)".to_string(),
+        "NO licence recorded: a URL key: 5 row(s)".to_string(),
+        "a paper asserting its claim may permit retention: 5 (e.g. ".to_string(),
+        read_as("unknown", 4, "read as no licence recorded\n"),
+        read_as("TBD", 3, "read as no licence recorded\n"),
+    ] {
+        assert!(dry.stdout.contains(&line), "{line:?}: {}", dry.show());
+    }
 }
 
 /// Another client's note under the named signer's id: the id is a claim, the

@@ -20,7 +20,7 @@
 //!
 //! Both only when no paper row under the row's DOI (every stored spelling,
 //! every scope) has a licence that permits retention
-//! ([`passage_retention_permitted`]), which is migration 349's rule. When NO
+//! (`passage_retention_permitted`), which is migration 349's rule. When NO
 //! paper row has the DOI (a re-keyed paper), a paper asserting the claim
 //! (now, or in a retracted `asserts` edge) keeps the row if its licence
 //! permits; with none of those the licence is unknown. When the DOI has paper
@@ -33,6 +33,13 @@
 //! there. Such a row is stripped only when the papers asserting its claim
 //! settle it: at least one, each under its own key, each with a RECORDED
 //! licence, none permitting. Anything less is counted and left alone.
+//!
+//! A licence is free text, and the guard reads every spelling it does not know
+//! as "not permitted". Here only a text KNOWN to refuse is a recorded refusal
+//! ([`super::licence_text`]): a word such as `unknown` records nothing, and
+//! any other text (an open licence in another spelling, a sentence) holds the
+//! row until somebody normalises it. The census prints every distinct text,
+//! how it was read and for how many rows.
 //!
 //! The strip cannot be undone from the graph, so the match is exact and
 //! everything else is counted and left alone: a sealed row, a row whose
@@ -117,6 +124,7 @@
 //! not for one it converges onto. Only a backup holds a stripped row's text;
 //! the manifest's hashes identify the exact passage and body each row held.
 
+use super::licence_text::{self, Reading};
 use anyhow::{anyhow, bail, Context};
 use epigraph_crypto::{
     AgentSigner, ContentHasher, SignatureScheme, SignatureVerifier, SignedEntity,
@@ -124,7 +132,7 @@ use epigraph_crypto::{
 use epigraph_db::repos::agent_key::KeyAdmissionEnd;
 use epigraph_db::repos::paper::{canonical_document_key, is_bare_doi, is_placeholder_document_key};
 use epigraph_db::AgentKeyRepository;
-use epigraph_ingest::common::licence::{passage_retention_permitted, withheld_passage_body};
+use epigraph_ingest::common::licence::withheld_passage_body;
 use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -347,6 +355,7 @@ struct Paper {
     id: Uuid,
     title: Option<String>,
     licence: Option<String>,
+    reading: Reading,
     visibility: String,
     owner: Uuid,
 }
@@ -362,6 +371,7 @@ impl Paper {
         let filled = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
         Self {
             id,
+            reading: licence_text::read(licence.as_deref()),
             title: filled(title),
             licence: filled(licence),
             visibility,
@@ -370,7 +380,14 @@ impl Paper {
     }
 
     fn permits(&self) -> bool {
-        passage_retention_permitted(self.licence.as_deref())
+        self.reading == Reading::Permits
+    }
+
+    /// The licence that refuses, as recorded.
+    fn refusal(&self) -> Option<&str> {
+        self.licence
+            .as_deref()
+            .filter(|_| self.reading == Reading::Refuses)
     }
 
     /// Whether every reader of a row in this tenancy may read the paper row.
@@ -477,6 +494,8 @@ struct Strip {
     basis: Basis,
     /// The paper rows [`Self::basis`] is about.
     answered_by: Vec<Uuid>,
+    /// The licence texts recorded on the papers read for it.
+    licences: BTreeSet<(Reading, String)>,
     /// Why the old signature does not prove the old signer, if it does not.
     unproven: Option<&'static str>,
 }
@@ -484,7 +503,8 @@ struct Strip {
 /// What says that no licence permits a row's passage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Basis {
-    /// A paper row that answers has a recorded licence, and none permits.
+    /// A paper row that answers has a licence known to refuse, and none may
+    /// permit.
     /// Under a placeholder DOI those are the papers asserting the claim.
     Recorded,
     /// Its key is a DOI whose paper row has no licence recorded.
@@ -511,7 +531,7 @@ impl Basis {
 
     /// Of a row whose canonical key is `key` and whom `papers` answer.
     fn of(key: &str, papers: &[&Paper]) -> Self {
-        if papers.iter().any(|p| p.licence.is_some()) {
+        if papers.iter().any(|p| p.refusal().is_some()) {
             Self::Recorded
         } else if is_bare_doi(key) {
             if papers.is_empty() {
@@ -589,7 +609,9 @@ const HELD_UNSETTLED: &str =
     "placeholder DOI: the papers asserting its claim do not settle its licence";
 
 const HELD_ASSERTER: &str =
-    "its DOI's paper has no licence recorded, and a paper asserting its claim permits retention";
+    "its DOI has no licence recorded, and a paper asserting its claim may permit retention";
+const HELD_UNRECOGNISED: &str =
+    "a licence text that is not recognised: it may permit retention until normalised";
 
 /// A paper asserting a row's claim.
 #[derive(Debug, Clone)]
@@ -660,7 +682,8 @@ async fn judge(
         .iter()
         .filter(|r| {
             r.has_placeholder_doi()
-                || of_doi(r).is_none_or(|papers| papers.iter().all(|p| p.licence.is_none()))
+                || of_doi(r)
+                    .is_none_or(|papers| papers.iter().all(|p| p.reading == Reading::Unrecorded))
         })
         .map(|r| r.claim_id)
         .collect();
@@ -712,14 +735,6 @@ fn judge_row(
     if doi.trim().is_empty() {
         return Verdict::Held("no DOI", r.id);
     }
-    if placeholder
-        && (asserting.is_empty()
-            || asserting
-                .iter()
-                .any(|a| !a.keyed || a.paper.licence.is_none()))
-    {
-        return Verdict::Held(HELD_UNSETTLED, r.id);
-    }
     if r.evidence_type != "reference" {
         return Verdict::Held("not a reference row", r.id);
     }
@@ -751,7 +766,7 @@ fn judge_row(
         return Verdict::Held("content_hash is not its body's BLAKE3", r.id);
     }
     let passage_hash = ContentHasher::to_hex(&ContentHasher::hash(passage.as_bytes()));
-    let licence = readable().find_map(|p| p.licence.as_deref());
+    let licence = readable().find_map(|p| p.refusal());
     let title = title.filter(|t| !t.trim().is_empty() && !t.contains(PASSAGE_OPEN));
     let new_body = withheld_passage_body(
         title.unwrap_or(NO_TITLE),
@@ -790,16 +805,34 @@ fn judge_row(
         key,
         basis,
         answered_by: answering.iter().map(|p| p.id).collect(),
+        licences: papers
+            .iter()
+            .chain(asserting.iter().map(|a| &a.paper))
+            .filter_map(|p| Some((p.reading, p.licence.clone()?)))
+            .collect(),
         unproven: unproven(&r, keys),
         old_content_hash: r.content_hash,
         old_signature: r.signature,
         old_signer: r.signer_id,
     });
-    if !placeholder
-        && papers.iter().all(|p| p.licence.is_none())
-        && asserting.iter().any(|a| a.paper.permits())
+    let answers = asserting.iter().filter(|_| placeholder).map(|a| &a.paper);
+    if papers
+        .iter()
+        .chain(answers)
+        .any(|p| p.reading == Reading::Unrecognised)
     {
-        // No paper row at all was answered above.
+        Verdict::Kept(HELD_UNRECOGNISED, strip)
+    } else if placeholder
+        && (asserting.is_empty()
+            || asserting
+                .iter()
+                .any(|a| !a.keyed || a.paper.refusal().is_none()))
+    {
+        Verdict::Kept(HELD_UNSETTLED, strip)
+    } else if !placeholder
+        && basis != Basis::Recorded
+        && asserting.iter().any(|a| a.paper.reading.may_permit())
+    {
         Verdict::Kept(HELD_ASSERTER, strip)
     } else if strip.basis.holds() {
         Verdict::Kept(strip.basis.label(), strip)
@@ -850,6 +883,9 @@ pub struct Census {
     pub by_kind: BTreeMap<&'static str, u64>,
     /// The rows of [`Self::to_strip`], and those a [`Basis`] holds, by basis.
     pub by_basis: BTreeMap<Basis, Answered>,
+    /// The licence texts read for the rows of a shape this verb takes, as
+    /// recorded, with how each was read and the rows it was read for.
+    pub licences: BTreeMap<(Reading, String), u64>,
     /// Of [`Self::to_strip`], by the agent whose signature is replaced.
     pub by_signer: BTreeMap<String, u64>,
     /// Of [`Self::to_strip`], rows whose stored vector is cleared.
@@ -986,6 +1022,12 @@ impl Census {
         h.finalize().to_hex().to_string()
     }
 
+    fn read_licences(&mut self, s: &Strip) {
+        for text in &s.licences {
+            *self.licences.entry(text.clone()).or_default() += 1;
+        }
+    }
+
     fn answer(&mut self, s: &Strip) {
         let a = self.by_basis.entry(s.basis).or_default();
         a.rows.add(s.id);
@@ -1043,15 +1085,17 @@ pub async fn census(
                 Verdict::Held(label, id) => c.hold(label, id),
                 Verdict::Kept(label, s) => {
                     c.hold(label, s.id);
+                    c.read_licences(&s);
                     if s.kind == "bare" {
                         let named = s.old_signer.is_some_and(|a| bare_signers.contains(&a));
                         c.add_bare(named, &s);
                     }
-                    if s.basis.holds() {
+                    if label == s.basis.label() {
                         c.answer(&s);
                     }
                 }
                 Verdict::Strip(s) => {
+                    c.read_licences(&s);
                     if s.kind == "bare" {
                         c.add_bare(true, &s);
                     }
@@ -1134,6 +1178,13 @@ pub fn describe(c: &Census) -> Vec<String> {
             out.push(format!("      keys, e.g. {}", keys.join(", ")));
             out.push(format!("      rows, e.g. {}", ids.join(", ")));
         }
+    }
+    out.push(format!(
+        "licence texts recorded for the rows above and the rows held: {}",
+        c.licences.len()
+    ));
+    for ((reading, text), n) in &c.licences {
+        out.push(format!("  {text:?}: {n} row(s), {}", reading.label()));
     }
     // Several works can share such a key (a page's URL), and then one paper
     // row answers for all of them: every key is listed, not a sample.
