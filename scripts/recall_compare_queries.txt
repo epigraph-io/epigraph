@@ -1,0 +1,35 @@
+# The fixed query set for comparing POST /api/v1/search/semantic with
+# POST /api/v1/recall (backlog 29b93cd6): one query per line, general knowledge
+# only. Read by scripts/recall_route_ab.py and by
+# crates/epigraph-api/tests/semantic_search_vs_recall.rs, whose seeded corpus
+# (fixtures/recall_compare_corpus.txt) is written for these queries.
+why do lithium battery anodes grow dendrites
+combining conflicting evidence from two sensors
+how do approximate nearest neighbour indexes trade recall for speed
+protein folding prediction accuracy
+gold electrode double layer capacitance
+effects of sleep loss on memory
+row level security in a shared database
+causes of ocean acidification
+transformer attention cost on long sequences
+retry storms after a service outage
+antibiotic resistance spread between bacteria
+DNA origami staple design
+reducing cement emissions
+detecting duplicate records with fuzzy matching
+earthquake early warning limits
+vaccine immunity waning over time
+perovskite solar cell stability
+reproducibility of psychology studies
+signing and verifying content with public keys
+wildfire smoke health effects
+graph community detection resolution
+quantum error correction overhead
+soil carbon storage in farmland
+calibration of language model confidence
+database backup and point in time recovery
+microplastics in drinking water
+scanning probe atom manipulation
+knowledge graph provenance tracking
+urban heat island mitigation
+gene editing off target effects

@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+
+{% block title %}{{ s.title }} · {{ ctx.product_name() }}{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ ctx.static_url("entities.css") }}">
+<link rel="stylesheet" href="{{ ctx.static_url("claim_write.css") }}">
+<meta name="robots" content="noindex">
+{%- endblock %}
+
+{% block content %}
+<header class="entity-head">
+  <p class="entity-kind"><a href="{{ s.claim_url }}">Claim <span class="mono">{{ s.short }}</span></a></p>
+  <h1>{{ s.title }}</h1>
+  {% include "claim_write/quote.html" %}
+</header>
+
+<section class="section" aria-label="{{ s.title }}">
+  <p>{{ s.effect }}</p>
+  {%- if let Some(e) = error %}
+  <p class="notice notice--warn" role="alert">{{ e }}</p>
+  {%- endif %}
+  <form class="write-form" method="post" action="{{ s.action_url }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {%- match s.action %}
+    {%- when ClaimAction::Challenge %}
+    <fieldset class="write-form__options">
+      <legend>What is wrong with it?</legend>
+      {%- for t in types %}
+      <label class="write-form__option"><input type="radio" name="challenge_type" value="{{ t.value }}" required{% if t.checked %} checked{% endif %}> {{ t.label }}</label>
+      {%- endfor %}
+    </fieldset>
+    <label for="write-explanation">Explanation</label>
+    <textarea id="write-explanation" name="explanation" rows="8" maxlength="{{ max_reason }}" required>
+{{ input.explanation }}</textarea>
+    {%- when ClaimAction::Label %}
+    {%- if !labels.is_empty() %}
+    <fieldset class="write-form__options">
+      <legend>Remove</legend>
+      {%- for l in labels %}
+      <label class="write-form__option"><input type="checkbox" name="remove" value="{{ l.label }}"{% if l.removed %} checked{% endif %}> <span class="mono">{{ l.label }}</span></label>
+      {%- endfor %}
+    </fieldset>
+    {%- endif %}
+    <label for="write-add">Add, one label per line</label>
+    <textarea id="write-add" name="add" rows="4">
+{{ input.add }}</textarea>
+    {%- when ClaimAction::Supersede %}
+    <label for="write-content">New text</label>
+    <textarea id="write-content" name="content" rows="10" maxlength="{{ max_content }}" required>
+{{ input.content }}</textarea>
+    <label for="write-truth">Truth value, from 0 to 1</label>
+    <input id="write-truth" name="truth_value" type="number" min="0" max="1" step="any" value="{{ input.truth_value }}" required>
+    <label for="write-reason">Why it replaces the current claim</label>
+    <textarea id="write-reason" name="reason" rows="5" maxlength="{{ max_reason }}" required>
+{{ input.reason }}</textarea>
+    {%- endmatch %}
+    <p class="write-form__actions"><button class="button" type="submit">Review</button> <a href="{{ s.claim_url }}">Cancel</a></p>
+  </form>
+  <p class="small muted">Nothing is sent until you confirm on the next page. This session may write until {{ grant_until }}.</p>
+</section>
+{%- endblock %}

@@ -21,7 +21,7 @@
 //! These four sites carry no new behavioural assertion of their own.
 //! `crates/epigraph-db/tests/viewer_fixture.rs` has no `contexts` seeder, and
 //! authoring one was outside this shard's shape; the shard's mutation proof is
-//! carried by `routes/structural.rs`, over relations the fixture can already
+//! carried by the then `routes/structural.rs` (since deleted), over relations the fixture can already
 //! reach. Recorded rather than glossed.
 //!
 //! [`AppState::read_as`]: crate::AppState::read_as

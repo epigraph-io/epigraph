@@ -86,7 +86,9 @@ const REGISTER: &[(&str, usize)] = &[
     // the public claim's pool call is the one `let _` left.
     ("claims.rs", 1),
     ("community.rs", 1),
-    ("conflicts.rs", 2),
+    // `conflicts.rs` (2) is gone (backlog 30c84267): `resolve_conflict`'s
+    // lesson propagates its error on the stamped transaction, and its event is
+    // logged under a savepoint (`EventRepository::publish_or_log_conn`).
     // 5 before batch W12b moved `forget_convention`'s REFUTES edge onto the
     // caller-stamped transaction. That write is STILL best-effort (`if let
     // Ok(tx)` / `.is_ok()` before `let _ = tx.commit()`), a form this register
@@ -108,10 +110,7 @@ const REGISTER: &[(&str, usize)] = &[
     // gone.
     ("perspective.rs", 1),
     ("reasoning.rs", 3),
-    // 3 -> 2 (backlog 1dea9589): `create_span`'s `let _ =` attributed_to edge
-    // moved onto the caller-stamped transaction, best-effort through a
-    // savepoint. `close_span`'s two remain.
-    ("spans.rs", 2),
+    // `spans.rs` (2) is gone: the span routes were deleted (backlog a9ef44ac).
     // The two `events` INSERTs after `store_workflow` and `deprecate_workflow`
     // commit. `events` has no row security; best-effort by design.
     ("workflows.rs", 2),
@@ -119,8 +118,9 @@ const REGISTER: &[(&str, usize)] = &[
 
 /// Ceiling on the total, so growth fails structurally even if a row and the
 /// total were raised together.
-/// 46 until U024 removed four of `belief.rs`'s rows.
-const HIGH_WATER: usize = 41;
+/// 46 until U024 removed four of `belief.rs`'s rows. 41 -> 8 (backlogs
+/// a9ef44ac, 30c84267): the sum of the rows above.
+const HIGH_WATER: usize = 8;
 
 fn routes_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes")

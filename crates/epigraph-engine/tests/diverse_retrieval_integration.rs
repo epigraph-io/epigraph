@@ -15,7 +15,7 @@
 mod fixture;
 
 use epigraph_engine::diverse_retrieval::{
-    find_similar_themes_at_dim, run_diverse_pipeline, DiverseRetrievalConfig,
+    find_similar_themes_at_dim, run_diverse_pipeline_conn, DiverseRetrievalConfig,
     DEFAULT_CANDIDATE_POOL,
 };
 use sqlx::PgPool;
@@ -153,6 +153,17 @@ async fn seed_claim_in_theme(
     id
 }
 
+/// The pipeline on one plain connection of the test pool.
+async fn run_on_a_connection(
+    pool: &PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+    query: &str,
+    config: DiverseRetrievalConfig,
+) -> Result<Vec<(Uuid, String, f64)>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    run_diverse_pipeline_conn(&mut conn, viewer, query, config).await
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn run_diverse_pipeline_returns_empty_when_no_themes(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
@@ -167,7 +178,7 @@ async fn run_diverse_pipeline_returns_empty_when_no_themes(pool: PgPool) {
         paragraph_only: true,
         since: None,
     };
-    let result = run_diverse_pipeline(&pool, &viewer, &query, config)
+    let result = run_on_a_connection(&pool, &viewer, &query, config)
         .await
         .expect("pipeline should succeed against empty themes table");
     assert!(
@@ -193,7 +204,7 @@ async fn run_diverse_pipeline_returns_empty_when_themes_have_no_claims(pool: PgP
         paragraph_only: true,
         since: None,
     };
-    let result = run_diverse_pipeline(&pool, &viewer, &query, config)
+    let result = run_on_a_connection(&pool, &viewer, &query, config)
         .await
         .expect("pipeline should succeed when themes have no claims");
     assert!(
@@ -330,7 +341,7 @@ async fn diverse_selection_spreads_across_themes_when_flat_would_not(pool: PgPoo
         paragraph_only: true,
         since: None,
     };
-    let selected = run_diverse_pipeline(&pool, &viewer, &query, config)
+    let selected = run_on_a_connection(&pool, &viewer, &query, config)
         .await
         .expect("diverse pipeline");
     assert!(!selected.is_empty(), "diverse pipeline must return results");
@@ -407,7 +418,7 @@ async fn candidate_pool_small_value_truncates_sql_input(pool: PgPool) {
         paragraph_only: true,
         since: None,
     };
-    let selected = run_diverse_pipeline(&pool, &viewer, &query, config)
+    let selected = run_on_a_connection(&pool, &viewer, &query, config)
         .await
         .expect("pipeline");
 
@@ -478,7 +489,7 @@ async fn candidate_pool_large_value_widens_diverse_select_input(pool: PgPool) {
         paragraph_only: true,
         since: None,
     };
-    let selected = run_diverse_pipeline(&pool, &viewer, &query, config)
+    let selected = run_on_a_connection(&pool, &viewer, &query, config)
         .await
         .expect("pipeline");
 
@@ -523,7 +534,7 @@ async fn paragraph_only_filter_excludes_non_paragraph_claims(pool: PgPool) {
         paragraph_only: true,
         since: None,
     };
-    let strict = run_diverse_pipeline(&pool, &viewer, &query, config_strict)
+    let strict = run_on_a_connection(&pool, &viewer, &query, config_strict)
         .await
         .expect("paragraph_only=true");
     let strict_ids: std::collections::HashSet<Uuid> = strict.iter().map(|(id, _, _)| *id).collect();
@@ -546,7 +557,7 @@ async fn paragraph_only_filter_excludes_non_paragraph_claims(pool: PgPool) {
         paragraph_only: false,
         since: None,
     };
-    let lax = run_diverse_pipeline(&pool, &viewer, &query, config_lax)
+    let lax = run_on_a_connection(&pool, &viewer, &query, config_lax)
         .await
         .expect("paragraph_only=false");
     let lax_ids: std::collections::HashSet<Uuid> = lax.iter().map(|(id, _, _)| *id).collect();
@@ -589,7 +600,7 @@ async fn coverage_probe_failure_falls_back_instead_of_erroring(pool: PgPool) {
         since: None,
     };
 
-    let control = run_diverse_pipeline(&pool, &viewer, &query, config())
+    let control = run_on_a_connection(&pool, &viewer, &query, config())
         .await
         .expect("control run must succeed");
     assert_eq!(
@@ -607,7 +618,7 @@ async fn coverage_probe_failure_falls_back_instead_of_erroring(pool: PgPool) {
         .await
         .expect("rename embedding");
 
-    let result = run_diverse_pipeline(&pool, &viewer, &query, config()).await;
+    let result = run_on_a_connection(&pool, &viewer, &query, config()).await;
     match result {
         Ok(selected) => assert!(
             selected.is_empty(),
@@ -674,12 +685,12 @@ async fn run_diverse_pipeline_refuses_the_offline_3072_columns_even_when_populat
         since: None,
     };
 
-    let control = run_diverse_pipeline(&pool, &viewer, &cluster_pgvec(0, 1.0), config(1536))
+    let control = run_on_a_connection(&pool, &viewer, &cluster_pgvec(0, 1.0), config(1536))
         .await
         .expect("the 1536-d pipeline runs");
     assert_eq!(control.len(), 3, "control: the 1536-d page is served");
 
-    let refused = run_diverse_pipeline(&pool, &viewer, &cluster_pgvec_3072(), config(3072)).await;
+    let refused = run_on_a_connection(&pool, &viewer, &cluster_pgvec_3072(), config(3072)).await;
     match refused {
         Err(e) => assert!(
             e.to_string().contains("offline-only"),

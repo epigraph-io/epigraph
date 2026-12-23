@@ -62,7 +62,9 @@ downstream product's federated tool.
 ## Adding HTTP routes from a downstream product
 
 The MCP surface is extended by federation (above). The REST surface is
-extended in-process: an embedder that runs `epigraph-api` as a library passes
+extended in-process, for an embedder only: a new plugin does not use this seam,
+because it links kernel crates (next section). An embedder that runs
+`epigraph-api` as a library passes
 `RouterExtension`s to `create_router_with_extensions`, and each is mounted at
 `/api/v1/ext/<name>` inside the authenticated router (bearer, per-access
 recorder, body limit, rate limit). The recorder logs an extension access
@@ -74,6 +76,24 @@ and tenancy are the extension's own job; see
 `crates/epigraph-api/src/routes/extensions.rs`.
 Never register a first-party route under `/api/v1/ext`
 (`tests/router_extension_seam_lint.rs` fails if you do).
+
+## Plugins reach kernel data over REST and MCP only
+
+A plugin (a product built on EpiGraph, or a component split out of it) reads
+and writes kernel data only through the public REST and MCP APIs. A new plugin
+links no kernel crate, by git rev or otherwise, and never reads or writes a
+kernel table. Direct database access covers its own tables only, relying on
+nothing but a versioned tenancy contract it checks at boot. No kernel change
+may be made conditional on a plugin's state. The rule, and what EpiScience
+still has to move, are in `docs/architecture/plugin-integration.md`.
+
+## Rulings Docket: a kernel governance surface
+
+Decision records (docket items, dossiers and rulings) are kernel scope: the
+`/api/v1/rulings` routes, the `docket_*` MCP tools and the
+`epigraph-service` module behind them stay in this repository, not in a
+plugin. What the surface is, and what keeps it small, is in
+`docs/architecture/rulings-docket.md`.
 
 ## Crate layering
 
@@ -759,11 +779,15 @@ only the non-merge commits a change adds. It refuses:
 It only warns about a subject outside `<type>(<scope>): <text>` (W2) and a
 message with none of the three sections (W3). A `style` commit (formatting
 only: rustfmt, whitespace) is a valid type whose one-line body is not warned
-about (no W3); E1-E6 still apply to it. Output is redacted, never the
-offending value.
+about (no W3); E1-E6 still apply to it. It also warns about a `fix` or
+`security` commit that does not name what it addresses (W5): add a line
+`Refs: <id>[, <id>...]`, where an id is a backlog claim or ruling id (the UUID
+or its first 8 hex characters), a numbered ruling (`R-25`) or an issue or pull
+request (`#12`, `owner/repo#12`). Output is redacted, never the offending
+value.
 
 The job is in the `needs` of the required `test` check, so an E-class finding
-(E1-E6) turns `test` red and blocks the merge; warnings (W2-W4) do not.
+(E1-E6) turns `test` red and blocks the merge; warnings (W2-W5) do not.
 
 **Pull request title and body.** The `PR text lint` workflow
 (`.github/workflows/pr-text-lint.yml`, `commit-message-lint.py --pr-text`)

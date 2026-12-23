@@ -32,19 +32,11 @@
 //! - Job handlers are stateless and idempotent
 //! - Graceful shutdown waits for in-flight jobs
 //!
-//! # Tasks vs Jobs
+//! # What a job is
 //!
-//! EpiGraph distinguishes between **tasks** and **jobs**:
-//!
-//! - **Tasks** (epigraph-orchestrator + epigraph-db repos/task.rs): Agent-facing work items
-//!   within workflows. Assigned to specific agents, have priorities, parent-child hierarchies,
-//!   and track results. Exposed via REST API. Think: "Agent X, validate this claim."
-//!
-//! - **Jobs** (this crate): System-facing background work. Fire-and-forget, processed by
-//!   worker pools, retried with exponential backoff. Not agent-assigned. Think: "Recompute
-//!   embeddings for claim Y" or "Recompute the graph clusters."
-//!
-//! Tasks are the coordination layer; jobs are the execution layer.
+//! System-facing background work: fire-and-forget, processed by worker pools, retried with
+//! exponential backoff, never assigned to an agent. Think: "Recompute embeddings for claim Y"
+//! or "Recompute the graph clusters."
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

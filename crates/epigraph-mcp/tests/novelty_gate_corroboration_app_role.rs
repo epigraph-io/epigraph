@@ -438,6 +438,153 @@ async fn a_public_paraphrase_corroborates_the_public_claim_it_duplicates(pool: P
     assert!(applied.contains("evidence_data"), "{b_body}");
 }
 
+/// Revoking a source acts on its BBA, not on the claim it shares (backlog
+/// 610068df, `docs/conventions/revoke-a-source.md`). Papers A and B state one
+/// fact in different words: A's submission creates the claim, B's paraphrase
+/// corroborates it. Retracting A's BBA leaves the claim current, B's BBA live
+/// and the cached belief equal to B's evidence alone, although A was the
+/// first writer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn revoking_the_first_source_keeps_the_claim_and_the_second_sources_support(pool: PgPool) {
+    binary_truth(&pool).await;
+    let (a, a_home) = fixture::seed_agent_with_group(&pool, "revoke-a").await;
+    let (b, _) = fixture::seed_agent_with_group(&pool, "revoke-b").await;
+    let server = app_server(&pool).await;
+    let paper_b = "https://doi.org/10.9999/610068df-gate-b";
+    let from = |mut params: SubmitClaimParams, url: &str| {
+        params.source_url = Some(url.to_string());
+        params
+    };
+
+    let a_body = submit_as(
+        &pool,
+        &server,
+        a,
+        from(
+            submit(
+                "The alloy softens above four hundred kelvin",
+                "paper A, table 2",
+                "public",
+                None,
+                &[],
+            ),
+            "https://doi.org/10.9999/610068df-gate-a",
+        ),
+    )
+    .await;
+    let claim = parse_uuid_field(&a_body, "claim_id");
+    let b_body = submit_as(
+        &pool,
+        &server,
+        b,
+        from(
+            submit(
+                "Above four hundred kelvin the alloy softens",
+                "paper B, figure 5",
+                "public",
+                None,
+                &[],
+            ),
+            paper_b,
+        ),
+    )
+    .await;
+    assert_eq!(b_body["claim_id"], claim.to_string(), "{b_body}");
+    assert_eq!(b_body["deduplicated"]["by"], "novelty_gate", "{b_body}");
+    let (bbas_a, bbas_b) = (
+        bbas_by(&pool, claim, a).await,
+        bbas_by(&pool, claim, b).await,
+    );
+    assert_eq!((bbas_a.len(), bbas_b.len()), (1, 1), "one BBA per paper");
+    let with_both = cached_belief(&pool, claim).await;
+
+    let out = tools::bba_retract::retract_bba(
+        &server,
+        &viewer(&pool, a).await,
+        tools::bba_retract::RetractBbaParams {
+            mass_function_id: bbas_a[0].0.to_string(),
+            reason: "paper A was withdrawn".to_string(),
+        },
+        Some(&token(a)),
+    )
+    .await
+    .map(|r| first_text(&r))
+    .expect("A retracts its own BBA");
+    assert_eq!(out["belief_recomputed"], true, "{out}");
+    assert_eq!(out["belief_vacated"], false, "{out}");
+
+    let live: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM mass_functions WHERE claim_id = $1 AND retracted_at IS NULL",
+    )
+    .bind(claim)
+    .fetch_all(&pool)
+    .await
+    .expect("live BBAs");
+    assert_eq!(live, [bbas_b[0].0], "only B's BBA is live");
+    let (current, retired): (bool, Option<String>) =
+        sqlx::query_as("SELECT is_current, retired_kind::text FROM claims WHERE id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("claim row");
+    assert!(
+        current && retired.is_none(),
+        "the claim stays current: {current}, {retired:?}"
+    );
+
+    // The oracle: B's evidence on a claim of A's that never had A's BBA.
+    let control: Uuid = sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ('610068df gate control', $1, 0.5, $2, true, 'public', $3) RETURNING id",
+    )
+    .bind(ContentHasher::hash(b"610068df gate control").as_slice())
+    .bind(a)
+    .bind(a_home)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the control");
+    tools::claims::update_with_evidence(
+        &server,
+        &viewer(&pool, b).await,
+        epigraph_mcp::types::UpdateWithEvidenceParams {
+            canonical_name: None,
+            step_index: None,
+            claim_id: control.to_string(),
+            evidence_type: "empirical".to_string(),
+            evidence_data: "paper B, figure 5".to_string(),
+            source_url: Some(paper_b.to_string()),
+            supports: true,
+            strength: 0.8,
+            labels: vec![],
+        },
+        Some(&token(b)),
+    )
+    .await
+    .expect("B's evidence on the control");
+    let (left, only_b) = (
+        cached_belief(&pool, claim).await,
+        cached_belief(&pool, control).await,
+    );
+    assert!(
+        (left - only_b).abs() < 1e-9,
+        "left {left}, B alone {only_b}"
+    );
+    assert!(
+        only_b > 0.0 && with_both > only_b + 1e-9,
+        "CALIBRATION: each paper moves the belief (both {with_both}, B {only_b})"
+    );
+}
+
+async fn cached_belief(pool: &PgPool, claim: Uuid) -> f64 {
+    sqlx::query_scalar::<_, Option<f64>>("SELECT belief FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("claim row")
+        .expect("a cached belief")
+}
+
 /// Migration 438's `COR02` guard admits every MCP dedup hit on the
 /// application role: `submit_claim`, `memorize` and `batch_submit_claims`,
 /// each resubmitting the caller's own content, as an HTTP caller and as the

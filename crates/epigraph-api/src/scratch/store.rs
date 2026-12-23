@@ -19,6 +19,7 @@
 //!   naturally idempotent.
 //! * `put_agents` is keyed by agent id. A known id only gains the aliases it
 //!   did not have (a set union), so a replay changes nothing.
+//!   `put_atoms_with_agents` applies the same rule to the agents it carries.
 //! * `relate` is keyed by relation id.
 //!
 //! # Agents (slice 1b, operator ruling R1)
@@ -36,8 +37,10 @@
 //! The store checks every reference: an atom naming an unknown agent is
 //! refused. Agent names are chat text: no error detail ever carries one.
 //!
-//! A batch (`put_atoms`, `add_edges`) is validated whole before any item is
-//! applied, so a rejected batch changes nothing.
+//! A batch (`put_agents`, `put_atoms`, `add_edges`, `relate`) is validated
+//! whole before any item is applied, so a rejected batch changes nothing.
+//! `put_atoms_with_agents` validates its agents and its atoms before it
+//! applies either, so a refused atom leaves no agent behind.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -114,7 +117,7 @@ pub struct ScratchAgent {
     pub aliases: Vec<String>,
 }
 
-/// An agent as the runner sends it in `put_agents`.
+/// An agent as the runner sends it, in `put_agents` or with `put_atoms`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewAgent {
@@ -382,6 +385,22 @@ impl std::error::Error for StoreError {}
 pub struct BatchOutcome {
     pub inserted: usize,
     pub existing: usize,
+}
+
+/// What [`ScratchStore::put_atoms_with_agents`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AtomsOutcome {
+    pub atoms: BatchOutcome,
+    pub agents: BatchOutcome,
+    /// Known agents that gained an alias.
+    pub agents_updated: usize,
+}
+
+impl AtomsOutcome {
+    /// Whether the write changed the graph, in its atoms or its agents.
+    pub fn changed(&self) -> bool {
+        self.atoms.inserted > 0 || self.agents.inserted > 0 || self.agents_updated > 0
+    }
 }
 
 /// How a candidate was found.
@@ -652,7 +671,17 @@ impl ScratchStore {
         agents: Vec<NewAgent>,
         now: DateTime<Utc>,
     ) -> Result<(BatchOutcome, usize), StoreError> {
-        for agent in &agents {
+        self.check_agents(&agents)?;
+        let (outcome, updated) = self.apply_agents(agents);
+        if outcome.inserted > 0 || updated > 0 {
+            self.touch(now);
+        }
+        Ok((outcome, updated))
+    }
+
+    /// Whether `agents` may be stored; changes nothing.
+    fn check_agents(&self, agents: &[NewAgent]) -> Result<(), StoreError> {
+        for agent in agents {
             if !valid_name(&agent.display_name) {
                 return Err(StoreError::InvalidValue("agent.display_name"));
             }
@@ -667,6 +696,12 @@ impl ScratchStore {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Store agents [`Self::check_agents`] accepted; cannot fail. The caller
+    /// stamps `built_at`.
+    fn apply_agents(&mut self, agents: Vec<NewAgent>) -> (BatchOutcome, usize) {
         let mut outcome = BatchOutcome::default();
         let mut updated = 0;
         for agent in agents {
@@ -713,10 +748,7 @@ impl ScratchStore {
                 }
             }
         }
-        if outcome.inserted > 0 || updated > 0 {
-            self.touch(now);
-        }
-        Ok((outcome, updated))
+        (outcome, updated)
     }
 
     /// Add agent↔agent relations; an id already stored is counted
@@ -807,6 +839,26 @@ impl ScratchStore {
         atoms: Vec<NewAtom>,
         now: DateTime<Utc>,
     ) -> Result<BatchOutcome, StoreError> {
+        self.put_atoms_with_agents(Vec::new(), atoms, now)
+            .map(|out| out.atoms)
+    }
+
+    /// Add `agents` (as [`Self::put_agents`] does) and `atoms` (as
+    /// [`Self::put_atoms`] does) in one write. An atom may name an agent of
+    /// this batch. Both lists are validated before either is applied, so a
+    /// refused atom leaves no agent, and no alias, behind.
+    ///
+    /// Every agent of an accepted batch is stored, cited or not: a later
+    /// `relate` may be what names it. Leaving out an agent nothing names is
+    /// the caller's part.
+    pub fn put_atoms_with_agents(
+        &mut self,
+        agents: Vec<NewAgent>,
+        atoms: Vec<NewAtom>,
+        now: DateTime<Utc>,
+    ) -> Result<AtomsOutcome, StoreError> {
+        self.check_agents(&agents)?;
+        let incoming: BTreeSet<Uuid> = agents.iter().map(|a| a.id).collect();
         let mut checked = Vec::with_capacity(atoms.len());
         for atom in &atoms {
             if atom.epoch != self.epoch {
@@ -819,7 +871,7 @@ impl ScratchStore {
                 return Err(StoreError::InvalidValue("text"));
             }
             for agent in std::iter::once(&atom.speaker_agent).chain(atom.about.iter()) {
-                if !self.agents.contains_key(agent) {
+                if !self.agents.contains_key(agent) && !incoming.contains(agent) {
                     return Err(StoreError::UnknownAgent(*agent));
                 }
             }
@@ -830,6 +882,7 @@ impl ScratchStore {
             let at = atom.at.as_deref().map(normalise_at).transpose()?;
             checked.push((validate_seed(atom.seed)?, at));
         }
+        let (agents, agents_updated) = self.apply_agents(agents);
         let mut outcome = BatchOutcome::default();
         let created_at = timestamp(now);
         for (atom, ((confidence, reliability), at)) in atoms.into_iter().zip(checked) {
@@ -872,10 +925,15 @@ impl ScratchStore {
             );
             outcome.inserted += 1;
         }
-        if outcome.inserted > 0 {
+        let out = AtomsOutcome {
+            atoms: outcome,
+            agents,
+            agents_updated,
+        };
+        if out.changed() {
             self.touch(now);
         }
-        Ok(outcome)
+        Ok(out)
     }
 
     /// Combine a second seed onto `target` and append its evidence (the

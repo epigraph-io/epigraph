@@ -112,7 +112,7 @@ pub struct AtlasServeRepository;
 /// (its counts are those of the edges and nodes; it is no built leaf, so
 /// nothing is capped); `inputs` holds each claim-to-claim row's
 /// stored strength and the mass rows behind each evidence-to-claim row that
-/// the viewer's session reads. `epigraph_engine::atlas_flow::weigh_leaf_edges`
+/// the viewer's session reads. `epigraph_atlas::atlas_flow::weigh_leaf_edges`
 /// turns the pair into contract edges, collapsing rows by (source, target,
 /// lower-cased relationship) as for a stored leaf.
 #[derive(Debug, Clone, PartialEq)]

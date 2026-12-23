@@ -11,8 +11,9 @@ export const meta = {
 }
 
 const PR = (args && args.pr) || 'PR-01'
-const S = '/private/tmp/claude-501/-Users-jeremynano-Projects-epigraph/6e343bd8-4322-4255-b803-c10131bb6624/scratchpad'
-const REPO = '/Users/jeremynano/Projects/epigraph'
+// Placeholders: the scratch directory holding env.sh and plan/, and the checkout.
+const S = '<scratch>'
+const REPO = '<checkout>'
 const PLAN = S + '/plan/FINAL-PLAN.md'
 
 const ENV = `

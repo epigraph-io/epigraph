@@ -204,6 +204,109 @@ impl SecurityEventRepository {
         Ok(())
     }
 
+    /// The `event_type` of the row [`Self::record_admin_borrow`] writes.
+    pub const ADMIN_BORROW: &'static str = "claims.admin_borrow";
+
+    /// Record a `claims:admin` BORROW of this MCP server's stamp on the
+    /// borrowed transaction itself, through migration 439's SECURITY DEFINER
+    /// `epigraph_record_admin_borrow`, so the record commits or rolls back
+    /// with the act it admits.
+    ///
+    /// `conn` must be the borrowed transaction: stamped as the MCP server's
+    /// own agent, which must be the registered `mcp-server` system agent. The
+    /// definer re-checks that `client_id` (the token's `sub`, an
+    /// `oauth_clients.id`) is active, bound to `caller` and grants
+    /// `claims:admin` (migration 111's `ADM02` predicate), writes one
+    /// [`Self::ADMIN_BORROW`] `security_events` row attributed to `caller`,
+    /// and one `admin_borrow_acts` row for (this transaction, `claim`). Once
+    /// the operator binding is armed, the claims trigger reads that row: a
+    /// successor of `claim` written on this transaction and credited to
+    /// `caller` is bound on `caller` (`OPL01`), still needs `caller`'s own
+    /// declared claim_write scope (`AGS01`) and role-holder rule (`ROL01`),
+    /// and is relieved only of the membership test of `caller`'s writer
+    /// scope (`OPL02`). Row security still holds the act to the server
+    /// agent's writable groups.
+    ///
+    /// The callers are the MCP server's `tools::supersede::begin_claim_act`,
+    /// and `mark_duplicates_onto` for the further sources of a batch
+    /// (`crates/epigraph-mcp/tests/write_identity_ratchet.rs` pins them).
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` carrying the definer's refusal, nothing
+    /// written: `42501` (`ABR02`) when the session principal is not the
+    /// registered `mcp-server` agent, `42501` (`ADM02`) when the client grants
+    /// `caller` no live `claims:admin`, and `23505` for a second record of
+    /// `claim` on the same transaction.
+    pub async fn record_admin_borrow(
+        conn: &mut sqlx::PgConnection,
+        caller: Uuid,
+        client_id: Uuid,
+        claim: Uuid,
+    ) -> Result<(), DbError> {
+        sqlx::query("SELECT public.epigraph_record_admin_borrow($1, $2, $3)")
+            .bind(caller)
+            .bind(client_id)
+            .bind(claim)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Write the [`Self::ADMIN_BORROW`] audit row of an UN-MARK admitted by a
+    /// `claims:admin` borrow, on the un-mark's own transaction, and return
+    /// whether it was written.
+    ///
+    /// `conn` must be the MAINTENANCE transaction the un-mark commits on. The
+    /// request's gate already recorded the borrow through
+    /// [`Self::record_admin_borrow`], which refuses any principal but the
+    /// registered MCP server agent (`ABR02`), and rolled back; this connection
+    /// carries no principal, so it cannot call the recorder. It inserts the
+    /// row directly, which migration 439's
+    /// `security_events_admin_borrow_privileged` admits from a privileged
+    /// session only: on an application session the INSERT is refused.
+    ///
+    /// The row is the recorder's, plus `details.act = 'unmark_duplicate'`. It
+    /// is written only while `server_agent` is the registered `mcp-server`
+    /// system agent and `client_id` is active, bound to `caller` and grants
+    /// `claims:admin` (the recorder's own `ADM02` predicate); otherwise
+    /// `false`, nothing written, and the caller must refuse the un-mark. No
+    /// `admin_borrow_acts` row is written: that record lends authority to a
+    /// stamped transaction, and nothing is borrowed on this one.
+    ///
+    /// The one caller is the MCP server's `tools::supersede`
+    /// `BorrowedUnmarkAudit` (`write_identity_ratchet.rs` pins it).
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the INSERT fails or is refused.
+    pub async fn audit_admin_borrowed_unmark(
+        conn: &mut sqlx::PgConnection,
+        caller: Uuid,
+        client_id: Uuid,
+        claim: Uuid,
+        server_agent: Uuid,
+    ) -> Result<bool, DbError> {
+        let done = sqlx::query(
+            "INSERT INTO public.security_events (event_type, agent_id, success, details) \
+             SELECT $1, $2, true, jsonb_build_object( \
+                        'admin_agent_id', $2, 'client_id', $3, 'claim_id', $4, \
+                        'server_agent_id', $5, 'txid', pg_catalog.txid_current(), \
+                        'act', 'unmark_duplicate') \
+              WHERE EXISTS (SELECT 1 FROM public.system_agents s \
+                             WHERE s.agent_id = $5 AND s.role = 'mcp-server') \
+                AND EXISTS (SELECT 1 FROM public.oauth_clients c \
+                             WHERE c.id = $3 AND c.agent_id = $2 AND c.status = 'active' \
+                               AND 'claims:admin' = ANY (c.granted_scopes))",
+        )
+        .bind(Self::ADMIN_BORROW)
+        .bind(caller)
+        .bind(client_id)
+        .bind(claim)
+        .bind(server_agent)
+        .execute(&mut *conn)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     /// The `event_type` of [`Self::workflow_caller_write`]'s row.
     pub const WORKFLOW_CALLER_WRITE: &'static str = "workflows.caller_write";
 

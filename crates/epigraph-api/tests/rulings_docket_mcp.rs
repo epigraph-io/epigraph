@@ -413,8 +413,9 @@ async fn an_mcp_filed_item_is_on_the_http_docket_and_a_non_writer_files_nothing(
 
 /// `docket_record_ruling` is the operator's: a team-writer agent over HTTP, an
 /// agent client's token naming the human operator, a human client's token for
-/// an agent that is not a registered operator, and a stdio server agent
-/// operated by a team-writer human are refused with nothing written; the
+/// an agent that is not a registered operator, a stdio server agent operated
+/// by a team-writer human, and a delegated token naming the human operator
+/// are refused with nothing written; the
 /// human operator, signed in as themselves, records the ruling and the HTTP
 /// docket shows it as current.
 #[sqlx::test(migrations = "../../migrations")]
@@ -471,6 +472,31 @@ async fn a_ruling_without_operator_authority_is_refused_and_the_operator_rules(p
         assert!(msg.contains("human operator"), "{label}: {msg}");
         assert!(msg.contains("nothing was written"), "{label}: {msg}");
     }
+    // A DELEGATED human-type token naming the registered operator: every other
+    // check admits it (the viewer is the operator's own), so only the
+    // tool's "undelegated" condition refuses it. The grant mints agent-type
+    // tokens for operated agents, so this shape is the tool's own second
+    // line; a minted run token is refused over the wire in
+    // `run_token_grant.rs`.
+    let hana_delegated = AuthContext {
+        delegated_by: Some(alice),
+        ..auth(hana, ClientType::Human)
+    };
+    let hana_viewer =
+        epigraph_mcp::tools::viewer::request_viewer(&server, Some(&auth(hana, ClientType::Human)))
+            .await
+            .expect("the operator's viewer");
+    let (code, msg) = refusal(
+        docket::docket_record_ruling(
+            &server,
+            &hana_viewer,
+            serde_json::from_value(ruling.clone()).expect("ruling params"),
+            Some(&hana_delegated),
+        )
+        .await,
+    );
+    assert_eq!(code, ErrorCode::INVALID_REQUEST, "delegated: {msg}");
+    assert!(msg.contains("human operator"), "delegated: {msg}");
     assert_eq!(
         count_labelled(&pool, "operator-ruling").await,
         0,

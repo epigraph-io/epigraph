@@ -7,7 +7,7 @@
 //! it were a belief:
 //!
 //! * every **gated** reader (`list_by_labels`, `list_filtered` /
-//!   `count_filtered`, `rag_hybrid_context`, `list_active_network`,
+//!   `count_filtered`, `rag_hybrid_context`,
 //!   `get_claims_attributed_to` / `count_claims_attributed_to`) FAILS CLOSED
 //!   on a compound: under a non-vacuous truth gate a compound is excluded,
 //!   whatever its cached value; under a vacuous one (`min_truth <= 0`,
@@ -20,7 +20,7 @@
 //!   `edges:write` caller adds is inert, so an outsider can no longer flip a
 //!   claim's role, in either direction, by decomposing it;
 //! * the **ordering** readers (`list_filtered`'s truth sort,
-//!   `rag_hybrid_context`'s score, `list_active_network`,
+//!   `rag_hybrid_context`'s score,
 //!   `get_claims_for_analysis`) rank non-compounds by truth and put every
 //!   compound after them, with no belief term of its own;
 //! * the role is decided on the CALLER's connection, so a reader whose row
@@ -38,7 +38,7 @@ use std::collections::BTreeSet;
 
 use epigraph_db::{
     AnalysisRecord, AnalysisRepository, ClaimListFilter, ClaimRepository, ClaimSortField,
-    ClaimSortOrder, EdgeRepository, LabelQuery, PolicyRepository,
+    ClaimSortOrder, EdgeRepository, LabelQuery,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -481,45 +481,6 @@ async fn attribution_truth_gate_excludes_compounds(pool: PgPool) {
         "with no gate every attributed claim is listed"
     );
     assert_eq!(all_total, 3);
-}
-
-// ── list_active_network ────────────────────────────────────────────────────
-
-/// Policy claims (an allow list): under a gate only atoms that reach it are
-/// listed, by truth DESC. A compound is excluded whatever its cached value,
-/// so a `decomposes_to` edge any `edges:write` caller can add cannot re-list
-/// a policy an admin drove below the gate (fail closed). At `0` every policy
-/// is listed, the compounds after the atoms.
-#[sqlx::test(migrations = "../../migrations")]
-async fn list_active_network_gate_fails_closed_on_compounds(pool: PgPool) {
-    let a = agent(&pool).await;
-    let labels = ["policy:active", "policy:network"];
-    let atom_high = claim(&pool, a, "policy atom high", 0.9, &labels).await;
-    let atom_mid = claim(&pool, a, "policy atom mid", 0.7, &labels).await;
-    let atom_low = claim(&pool, a, "policy atom low", 0.2, &labels).await;
-    let compound_low = compound(&pool, a, "policy compound low", 0.1, &labels).await;
-    let compound_high = compound(&pool, a, "policy compound high", 0.95, &labels).await;
-
-    let rows = PolicyRepository::list_active_network(&pool, 0.5)
-        .await
-        .expect("list_active_network");
-    assert_eq!(
-        ids(&rows, |(id, _, _)| *id),
-        vec![atom_high, atom_mid],
-        "the low atom ({atom_low}) and both compounds ({compound_low}, {compound_high}) \
-         are out"
-    );
-
-    let rows = PolicyRepository::list_active_network(&pool, 0.0)
-        .await
-        .expect("list_active_network");
-    let got = ids(&rows, |(id, _, _)| *id);
-    assert_eq!(
-        got[..3],
-        [atom_high, atom_mid, atom_low],
-        "atoms first, by truth DESC"
-    );
-    assert_eq!(set(&got[3..]), set(&[compound_low, compound_high]));
 }
 
 // ── get_claims_for_analysis ────────────────────────────────────────────────

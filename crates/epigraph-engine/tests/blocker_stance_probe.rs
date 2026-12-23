@@ -235,11 +235,16 @@ fn test_config() -> MatcherConfig {
 /// Blocker level: the seed's own ANN misses C; the probe search finds it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn probe_retrieves_contradiction_the_seed_ann_misses(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let f = fixture(&pool).await;
     let want = canonical(f.seed, f.contra).unwrap();
 
     let ann = EmbeddingAnnBlocker::new(TOP_K)
-        .candidates(&pool, &[f.seed])
+        .candidates(&mut session, &[f.seed])
         .await
         .expect("ann");
     assert!(
@@ -248,7 +253,7 @@ async fn probe_retrieves_contradiction_the_seed_ann_misses(pool: PgPool) {
     );
 
     let embedder = LookupEmbedder::probes_for_seed();
-    let (probe, stats) = StanceProbeBlocker::prepare(&pool, &embedder, &[f.seed], TOP_K)
+    let (probe, stats) = StanceProbeBlocker::prepare(&mut session, &embedder, &[f.seed], TOP_K)
         .await
         .expect("prepare");
     assert_eq!(
@@ -259,7 +264,10 @@ async fn probe_retrieves_contradiction_the_seed_ann_misses(pool: PgPool) {
             seeds_skipped: 0,
         }
     );
-    let got = probe.candidates(&pool, &[f.seed]).await.expect("probe");
+    let got = probe
+        .candidates(&mut session, &[f.seed])
+        .await
+        .expect("probe");
     assert!(got.contains(&want), "probe must retrieve C, got {got:?}");
     for (a, b) in &got {
         assert!(a < b, "pair not canonical: ({a}, {b})");
@@ -271,6 +279,7 @@ async fn probe_retrieves_contradiction_the_seed_ann_misses(pool: PgPool) {
         vec![Box::new(EmbeddingAnnBlocker::new(TOP_K)), Box::new(probe)];
     let (pairs, bs) = union_block_with_stats(
         &pool,
+        &mut session,
         &blockers,
         &[f.seed],
         test_config().filter,
@@ -387,6 +396,11 @@ async fn embedding_failure_aborts_before_any_write(pool: PgPool) {
 /// seed with no stored embedding is not probed.
 #[sqlx::test(migrations = "../../migrations")]
 async fn dimension_mismatch_and_unembedded_seed_are_skipped(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let f = fixture(&pool).await;
     let agent = insert_agent(&pool).await;
     let unembedded = insert_claim(&pool, agent, "Compound K is toxic", "10.1/u", None).await;
@@ -394,7 +408,7 @@ async fn dimension_mismatch_and_unembedded_seed_are_skipped(pool: PgPool) {
     let mut embedder = LookupEmbedder::probes_for_seed();
     embedder.dim = 768;
     let (probe, stats) =
-        StanceProbeBlocker::prepare(&pool, &embedder, &[f.seed, unembedded], TOP_K)
+        StanceProbeBlocker::prepare(&mut session, &embedder, &[f.seed, unembedded], TOP_K)
             .await
             .expect("a dimension mismatch is a skip, not an error");
     assert_eq!(
@@ -406,7 +420,7 @@ async fn dimension_mismatch_and_unembedded_seed_are_skipped(pool: PgPool) {
         }
     );
     let got = probe
-        .candidates(&pool, &[f.seed, unembedded])
+        .candidates(&mut session, &[f.seed, unembedded])
         .await
         .expect("no query errors");
     assert!(got.is_empty(), "{got:?}");

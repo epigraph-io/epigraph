@@ -5,8 +5,8 @@
 // `cfg(not(feature = "db"))` counterpart in the same commit or CI fails.
 //
 // Their behaviour is NOT uniform. The previous version of this note claimed
-// they "return 501 Not Implemented"; that was false. Eight sites return 501
-// (spans.rs, entities.rs) and a few return 503 (clusters.rs, versioning.rs),
+// they "return 501 Not Implemented"; that was false. Five sites return 501
+// (entities.rs) and a few return 503 (clusters.rs, versioning.rs),
 // but many FABRICATE placeholder data -- e.g. `claims::get_claim` returns
 // "Placeholder claim content" with an invented truth_value and a random
 // agent_id. A no-db binary therefore serves synthetic epistemic data through
@@ -86,8 +86,6 @@ pub mod experiment_loop;
 pub mod experiments;
 pub mod extensions;
 #[cfg(feature = "db")]
-pub mod gaps;
-#[cfg(feature = "db")]
 pub mod graph;
 /// The Atlas layout and its bundle drill-down (migration 197).
 #[cfg(feature = "db")]
@@ -154,14 +152,9 @@ pub mod search;
 #[cfg(feature = "db")]
 pub mod sketch_search;
 pub mod sources;
-pub mod spans;
-pub mod staging;
 #[cfg(feature = "db")]
 pub mod stats;
-pub mod structural;
 pub mod submit;
-#[cfg(feature = "db")]
-pub mod tasks;
 /// Person-facing keyless team groups and consented invitations (migration 263).
 #[cfg(feature = "db")]
 pub mod team_groups;
@@ -170,8 +163,6 @@ pub(crate) mod text;
 #[cfg(feature = "db")]
 pub mod timeline;
 pub mod versioning;
-#[cfg(feature = "db")]
-pub mod voids;
 pub mod webhooks;
 #[cfg(feature = "db")]
 pub mod workflows;
@@ -516,6 +507,10 @@ pub fn create_router(state: AppState) -> Router {
 ///    resource-metadata setting that does not parse. `AppState`'s default JWT
 ///    config applies the JWT key gate only when `EPIGRAPH_ENV` is set to
 ///    anything but a known non-production name; the binary applies it always.
+///    Install what it returns: [`AppState::with_jwt_config`] and
+///    [`AppState::with_search_cursor_key`]. A state not given the second
+///    draws a random key, so a search cursor is refused by every other
+///    process and after a restart.
 /// 2. **The session-GUC probe**, on the `ScopedPool` the state is built from
 ///    (`epigraph_db::ScopedPool::probe_session_gucs`, unless the pool runs in
 ///    transaction GUC mode).
@@ -663,16 +658,7 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/provenance",
             post(provenance::set_provenance),
         )
-        .route("/api/v1/staging/ingest/json", post(staging::ingest_json))
-        .route("/api/v1/staging/ingest/git", post(staging::ingest_git))
-        .route("/api/v1/staging/merge", post(staging::merge_staging))
-        .route(
-            "/api/v1/staging/analyze-rejection",
-            post(staging::analyze_rejection),
-        )
         .route("/api/v1/events", post(events::create_event))
-        .route("/api/v1/spans", post(spans::create_span))
-        .route("/api/v1/spans/:id/close", put(spans::close_span))
         .route("/api/v1/activities", post(activities::create_activity))
         .route(
             "/api/v1/activities/:id/complete",
@@ -792,9 +778,6 @@ pub fn create_router_with_extensions(
             "/api/v1/experiments/:eid/results/:rid/analyze",
             post(experiment_loop::analyze_result),
         )
-        .route("/api/v1/voids/detect", post(voids::detect_voids))
-        .route("/api/v1/gaps/surface", post(gaps::surface_gaps))
-        .route("/api/v1/gaps/analysis", post(gaps::gap_analysis))
         .route("/api/v1/bp/propagate", post(computation::propagate_beliefs))
         .route(
             "/api/v1/sheaf/reconcile",
@@ -914,11 +897,6 @@ pub fn create_router_with_extensions(
             "/api/v1/triples/batch",
             post(entities::batch_create_triples),
         )
-        // Task management — write endpoints
-        .route("/api/v1/tasks", post(tasks::create_task))
-        .route("/api/v1/tasks/:id/assign", post(tasks::assign_task))
-        .route("/api/v1/tasks/:id/complete", post(tasks::complete_task))
-        .route("/api/v1/tasks/:id/fail", post(tasks::fail_task))
         // Security audit log — requires audit:read scope
         .route("/api/v1/audit/security", get(audit::query_security_events))
         // D4 admin privatization (FINAL-PLAN §6.5.7). PROTECTED, never public:
@@ -1266,7 +1244,6 @@ pub fn create_router_with_extensions(
             get(edges::contradicting_evidence),
         )
         .route("/api/v1/activities/:id", get(activities::get_activity))
-        .route("/api/v1/spans", get(spans::list_spans))
         .route("/api/v1/claims/:id/belief", get(belief::get_claim_belief))
         .route("/api/v1/claims/by-belief", get(belief::claims_by_belief))
         .route("/api/v1/claims/by-labels", get(claims::list_by_labels))
@@ -1323,10 +1300,6 @@ pub fn create_router_with_extensions(
             get(belief::frame_refinements),
         )
         .route("/api/v1/frames/:id/ancestry", get(belief::frame_ancestry))
-        .route(
-            "/api/v1/structural-features/:owner_id",
-            get(structural::get_structural_features),
-        )
         .route("/api/v1/workflows", get(workflows::list_workflows))
         .route("/api/v1/workflows/search", get(workflows::search_workflows))
         .route(
@@ -1339,10 +1312,6 @@ pub fn create_router_with_extensions(
             get(workflows::get_workflow_plan),
         )
         .route(
-            "/api/v1/policies/network",
-            get(policies::list_network_policies),
-        )
-        .route(
             "/api/v1/policy-challenges/:id",
             get(policies::get_challenge),
         )
@@ -1351,7 +1320,6 @@ pub fn create_router_with_extensions(
             "/api/v1/methods/gap-analysis",
             get(experiments::method_gap_analysis),
         )
-        .route("/api/v1/voids/density", get(voids::embedding_density))
         .route(
             "/api/v1/embeddings/neighborhood-density",
             post(embeddings::neighborhood_density),
@@ -1394,9 +1362,6 @@ pub fn create_router_with_extensions(
             "/api/v1/agents/:id/epistemic-profile",
             get(agents::epistemic_profile),
         )
-        // Task management — read endpoints
-        .route("/api/v1/tasks", get(tasks::list_tasks))
-        .route("/api/v1/tasks/:id", get(tasks::get_task))
         // MCP tool discovery. Moved behind auth: the same catalog is
         // available to an authenticated caller over MCP `list_tools`, so an
         // anonymous copy only gave a scanner a free capability map.
@@ -1817,16 +1782,7 @@ pub fn create_router_with_extensions(
             "/api/v1/analyze/unconstrained",
             post(analyze::unconstrained_analysis),
         )
-        .route("/api/v1/staging/ingest/json", post(staging::ingest_json))
-        .route("/api/v1/staging/ingest/git", post(staging::ingest_git))
-        .route("/api/v1/staging/merge", post(staging::merge_staging))
-        .route(
-            "/api/v1/staging/analyze-rejection",
-            post(staging::analyze_rejection),
-        )
         .route("/api/v1/events", post(events::create_event))
-        .route("/api/v1/spans", post(spans::create_span))
-        .route("/api/v1/spans/:id/close", put(spans::close_span))
         .route("/api/v1/activities", post(activities::create_activity))
         .route(
             "/api/v1/activities/:id/complete",
@@ -1942,7 +1898,6 @@ pub fn create_router_with_extensions(
             get(edges::contradicting_evidence),
         )
         .route("/api/v1/activities/:id", get(activities::get_activity))
-        .route("/api/v1/spans", get(spans::list_spans))
         .route("/api/v1/claims/:id/belief", get(belief::get_claim_belief))
         .route("/api/v1/claims/by-belief", get(belief::claims_by_belief))
         .route("/api/v1/claims/by-labels", get(claims::list_by_labels))
@@ -1990,10 +1945,6 @@ pub fn create_router_with_extensions(
             get(belief::frame_refinements),
         )
         .route("/api/v1/frames/:id/ancestry", get(belief::frame_ancestry))
-        .route(
-            "/api/v1/structural-features/:owner_id",
-            get(structural::get_structural_features),
-        )
         // D4 admin privatization. Registered in BOTH `create_router` variants so
         // the two chains do not diverge on an admin surface; the handlers here
         // are the `#[cfg(not(feature = "db"))]` arms and answer 503.
