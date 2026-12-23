@@ -938,7 +938,22 @@ pub async fn resolve_document_authors(
         }
     }
     let kept_ids: Vec<Uuid> = kept.values().copied().collect();
-    let kept_how = attributions(conn, writer, &kept_ids).await?;
+    let shown: Vec<Uuid> = kept.values().chain(kept_unsure.values()).copied().collect();
+    let kept_how = attributions(conn, writer, &shown).await?;
+    // How each author an unsure entry shows was given: `(attribution, who
+    // named it while pending)`, reported only.
+    let unsure_how: HashMap<Uuid, (&'static str, Option<Uuid>)> = own
+        .iter()
+        .filter(|e| e.written_by == Some(writer))
+        .filter_map(|e| {
+            let how = *kept_how.get(&e.agent_id)?;
+            if e.orcid.is_some() {
+                return Some((e.agent_id, (ATTRIBUTION_ORCID, None)));
+            }
+            let (how, _, by) = effective_attribution(how, Some(e), writer);
+            Some((e.agent_id, (how, by)))
+        })
+        .collect();
     let kept_nodes: HashMap<Uuid, AuthorNode> = AgentLookupRepository::author_nodes(
         conn,
         &kept_ids[..kept_ids
@@ -1113,6 +1128,14 @@ pub async fn resolve_document_authors(
             (Found::Node { .. }, false) if created => "created_name_key",
             (Found::Node { .. }, false) => "reused_name_key",
         };
+        let (attribution, pending_by) = if orcid.is_some() {
+            (ATTRIBUTION_ORCID, None)
+        } else {
+            kept_unsure
+                .get(&idx)
+                .and_then(|id| unsure_how.get(id).copied())
+                .unwrap_or((ATTRIBUTION_NAME_DERIVED, None))
+        };
         // The report is filled in below, once the whole list is resolved:
         // one candidates statement per document, not one per author.
         out.push(ResolvedAuthor {
@@ -1130,14 +1153,10 @@ pub async fn resolve_document_authors(
                 position: idx,
                 status: if created { "created" } else { "matched" },
                 action,
-                attribution: if orcid.is_some() {
-                    ATTRIBUTION_ORCID
-                } else {
-                    ATTRIBUTION_NAME_DERIVED
-                },
+                attribution,
                 orcid,
                 asserts_claims: asserts,
-                pending_ingested_by: None,
+                pending_ingested_by: pending_by.map(|u| u.to_string()),
                 display_name: None,
                 stored_name: None,
                 replaced: replaced.remove(&idx),

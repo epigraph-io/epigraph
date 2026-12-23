@@ -522,6 +522,12 @@ async fn an_agent_given_for_a_name_others_share_is_not_told_by_the_spelling(pool
                 assert_eq!(node(report), given[*author], "case {n} run {run}: {now:?}");
                 assert_eq!(report["action"], "kept_ambiguous", "case {n}: {report}");
                 assert_eq!(report["asserts_claims"], false, "case {n}: {report}");
+                let how = match node(report) {
+                    id if id == who => "caller",
+                    id if id == other => "pending_countersign",
+                    _ => "orcid",
+                };
+                assert_eq!(report["attribution"], how, "case {n}: {report}");
             }
             for i in 0..2 {
                 let has = credit(&pool, given[i], &doi).await;
@@ -602,6 +608,14 @@ async fn a_name_two_orcid_authors_share_adds_no_author_and_credits_neither(pool:
                 assert_eq!(report["action"], "kept_ambiguous", "case {n}: {report}");
                 assert_eq!(report["asserts_claims"], false, "case {n}: {report}");
                 assert!(report.get("orcid").is_none(), "case {n}: {report}");
+                let by_agent_id = first[0].get("agent_id").is_some();
+                let (how, by) = if by_agent_id {
+                    ("pending_countersign", json!(who.to_string()))
+                } else {
+                    ("orcid", Value::Null)
+                };
+                assert_eq!(report["attribution"], how, "case {n}: {report}");
+                assert_eq!(report["pending_ingested_by"], by, "case {n}: {report}");
                 let i = usize::from(*author == node_b);
                 assert_eq!(
                     credit(&pool, *author, &doi).await,

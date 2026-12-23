@@ -396,7 +396,8 @@ as it would be without the key, under `added_authors`, or under
   `created_orcid` | `kept_orcid` | `retracted_orcid` | `reused_name_key` |
   `created_name_key` | `kept_unverified` | `kept_ambiguous` | `retracted_name_key`;
 - `attribution`: `name_derived` | `orcid` | `caller` | `operated_by_caller` |
-  `confirmed` | `pending_countersign`;
+  `confirmed` | `pending_countersign`; on `kept_ambiguous`, how this ingester
+  gave the author shown;
 - `asserts_claims`;
 - `pending_ingested_by` (pending only), `display_name` (explicit only);
 - `orcid` (matched on ORCID only) and `stored_name` (only when the ORCID's

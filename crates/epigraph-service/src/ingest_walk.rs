@@ -3003,8 +3003,8 @@ pub struct IngestAuthorReport {
     /// pending author in this ingester's listing of the paper and asserts
     /// none of its claims; the named agent, or its live operator, confirms
     /// or declines it with `countersign_authorship`). Another ingester's
-    /// row, pending or not,
-    /// never decides this one.
+    /// row, pending or not, never decides this one. On `kept_ambiguous` it says
+    /// how this ingester gave the author shown.
     pub attribution: &'static str,
     /// True when this agent's `asserts` edges onto the document's claims were
     /// written by this call: only when this ingester speaks for the agent
