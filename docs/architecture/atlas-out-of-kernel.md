@@ -2,7 +2,8 @@
 
 **Status:** Proposed (backlog 96a671a2; 2026-12-23). Nothing here is built.
 The choices in section 2 are open; the rest of the document assumes the
-recommended answers and says where another answer would change it.
+recommended answers and says where another answer would change it. For C6 there is
+no recommendation here.
 
 Atlas draws maps of the claim graph: a shared public layout of themes, and
 nested maps (one public, one per team) that open from themes to groups to
@@ -21,8 +22,8 @@ added to.
   MCP API ([plugin-integration.md](plugin-integration.md); backlog f5b980b5,
   6c4a5a5b).
 - **Stage 1 comes first.** This document assumes it is merged; it reaches `main`
-  with staging batch B. After it, the engine no longer names Atlas types, and the counters
-  that say "a reader lost a row" are a neutral kernel table,
+  with staging batch B. After it, the engine no longer names Atlas types, and the
+  counters that say "a reader lost a row" are a neutral kernel table,
   `readable_set_epochs` (migration 452). That table and its triggers stay in the
   kernel for good.
 - **The privacy rule does not change:** a map stops being served as soon as a
@@ -32,7 +33,7 @@ added to.
 - **The largest gap is not the table move.** The builders read the whole of a
   team's data, embeddings included, over a database login that bypasses row
   security. A plugin may not do that, and today's REST API cannot replace it.
-  Three of the choices below (C3, C4, C5) come from this.
+  Choices C3, C4 and C5 below come from this.
 - The kernel's own Atlas tables are dropped **last**, after the Explorer has run
   against the plugin for a while. Until the kernel release that removes Atlas,
   going back is one configuration change **and a fresh build of the kernel's
@@ -40,25 +41,23 @@ added to.
 
 ## 2. Choices the operator must make
 
-Work on step 1 of the plan (section 10) can start before any of these is
-answered. C2 is needed before step 2, C3 to C6 and C11 before step 3, C1 and C7
-before step 4, C8 to C10 before the Explorer switches.
+Seven choices are open. Step 1 of the plan (section 10) can start before any is
+answered. C4, C5 and C6 are needed before step 3, C1 before step 4, C3 before
+step 6, C9 and C10 before the Explorer switches. The numbers are those of the first
+draft; the missing ones are already ruled and listed below.
 
 | # | Question | Recommendation |
 |---|---|---|
 | C1 | Where does the plugin's code live? | In this repository under `services/atlas`, as its own workspace |
-| C2 | Same database as the kernel, or its own? | Same database, own schema |
-| C3 | Under whose authority is a team's map built? | A read-only service account that is a member of each team that wants a map |
+| C3 | One read-only builder account for all teams, or one per team? | One per team |
 | C4 | May raw embeddings leave the kernel over REST? | Yes, through one bulk route with a scope of its own |
-| C5 | Are the new kernel read routes of section 7 acceptable? | Yes, each under a product-neutral name |
-| C6 | What happens to the layout and link routes? | The layout moves; theme-to-theme links stay in the kernel; `placement` loses its `layout` field |
-| C7 | May a build read without one database snapshot? | Yes, with the "counters first" protocol of section 6 |
-| C8 | Copy the stored maps, or build them again? | Build them again |
+| C5 | Which shape do the new kernel read routes get? | No new route for K1; one new route each for K2, K3, K4 and K5 |
+| C6 | What happens to the per-reader placement of themes the layout does not know? | None here: the options meet an earlier ruling, see below |
 | C9 | How long do both sides exist before the kernel tables are dropped? | At least 14 days with clean nightly runs |
-| C10 | When is the nightly job installed? | The plugin's nightly after the move; the kernel's theme upkeep as soon as step 1 lands |
-| C11 | May the plugin receive the reader's own kernel token? | Yes, used for the request and never stored |
+| C10 | When is a nightly job installed? | The kernel's theme upkeep as soon as step 1 lands; the map job once, from the plugin |
 
-**C1. Where the code lives.**
+**C1. Where the code lives.** The ruling asks for a workspace of its own and does
+not say where.
 (a) `services/atlas`, a separate workspace in this repository, as the Explorer
 is: a change to a route, the plugin and the Explorer can be tested together in
 one place. (b) A repository of its own: a stronger boundary, but the
@@ -66,90 +65,103 @@ cross-process privacy test then needs a pinned kernel, and every contract change
 takes two pull requests. *Recommended: (a)*, with a CI check that refuses any
 path or git dependency on a kernel crate, and with the plugin's own workflow
 **not required** for kernel changes, so that no kernel change waits for the
-plugin. Moving later from (a) to (b) is cheap.
+plugin. Moving later from (a) to (b) is cheap. With (a), section 5 of
+[plugin-integration.md](plugin-integration.md), which assumes that a plugin has its
+own repository, needs a sentence for this case; step 4 adds it.
 
-**C2. Which database.**
-(a) The kernel's database, in a schema named `atlas`. The map and the counters
-are then read in one SQL statement, and a restore brings both back to the same
-moment. (b) A database of its own. The counters must then travel over HTTP, and
-restoring one database without the other can make an outdated map look current
-(section 9, R3). *Recommended: (a).*
-
-**C3. Authority to build a team's map.**
-(a) A service account, registered as an OAuth client, that is added as a
-**reader** to each team that wants a map. The team sees it in its member list,
-and removing it stops the builds. (b) The bypass login the builders use today:
-it breaks the plugin rule. (c) A kernel function that exports a team's rows to
-the plugin: no membership is needed, but it is a second way around row security
-that serves one product. *Recommended: (a).* Consequence: a team has a map only
-once it has admitted the account, whereas today's builders can map any team. The
-account must count its *direct* memberships only: an account operated by a person
-also reads that person's teams, and those have not asked for a map.
+**C3. The builder's account.** A team's map is built by a service account,
+registered as an OAuth client, that the team admits as a **reader** (the pattern
+ruled for a pipeline agent in 5a84b09d). The team sees it in its member list, and
+removing it stops the builds. So a team has a map only once it has admitted an
+account. (a) One account for all teams: one client and one secret to look after,
+but a stolen secret opens every team that admitted it, and only the scoping of each
+read (K2) keeps two teams apart during a build. (b) One account per team, and one
+without a team for the public map and the layout: a stolen secret opens one team,
+and a build cannot read another team's rows even by mistake. The price is one
+registration and one secret per team; and since all secrets lie on the plugin's
+host, it does not help against someone who controls that host. *Recommended: (b)*,
+because it adds a second barrier to the privacy rule. The scoping of K2 and its
+tests are needed in both cases.
 
 **C4. Embeddings over REST.**
 The builders cluster on the 1536-number embedding vectors. The kernel stopped
 returning those over REST on purpose, because text can be partly recovered from
 a vector (`crates/epigraph-api/src/routes/crud.rs::get_theme_embeddings` now
 returns two numbers per claim). (a) A bulk route that returns vectors for rows
-the caller can read, behind a new scope that only the builder account holds,
+the caller can read, behind a new scope that only the builder accounts hold,
 with an audit event per export. (b) The kernel computes the theme clusters and
 returns group ids: Atlas computation then stays in the kernel. (c) The plugin
 embeds the claim text itself: this costs money, and its vectors drift from the
 kernel's. *Recommended: (a).* The account can read the claim text anyway, so the
 vectors tell it nothing new. This partly reverses an earlier tightening, so it
-should be an explicit decision.
+should be an explicit decision. The rule on theme averages (749aa96a: no centroid
+for a reader who can read none or fewer than half of a theme's claims) is about a
+different disclosure and stays as it is.
 
-**C5. New kernel routes.** Section 7 lists five reads the public API cannot do
-today. Each is described without reference to Atlas and is usable by any client.
-*Recommended: accept all five.* If one is refused, section 7 says what Atlas
-loses.
+**C5. Shape of the new routes.** That some new reads are needed follows from the
+REST-only rule. What is open is their shape; section 7 has the details.
+- *K1:* (a) use `/groups/mine` as it is; a delegated run token then sees fewer team
+  maps. (b) A new route that also covers those tokens. *Recommended: (a)*, and (b)
+  when someone needs it.
+- *K3:* (a) one new route with all themes the reader can read. (b) Read all pages of
+  the existing overview, which then needs the creation time added; every
+  layout request costs one call per 200 themes. *Recommended: (a).*
+- *K2, K4, K5:* one route each, described without reference to Atlas and usable by any
+  client. *Recommended: accept.* If one is refused, section 7 says what Atlas
+  loses.
 
-**C6. Layout, links and placement.**
-- `GET /api/v1/graph/themes/layout`, and its guest version, serve Atlas's own
-  table. *Recommended: move both to the plugin.*
-- `GET /api/v1/graph/links` lists live edges between two themes, or between
-  regions of a layout. Between themes it is a plain kernel read. *Recommended:
-  it stays in the kernel and takes sets of theme ids; the plugin turns a region
-  into its themes.*
-- `GET /api/v1/claims/:id/placement` has a `layout` block that reads the layout
-  tables. *Recommended: the kernel drops the block and the Explorer asks the
-  plugin for it.* This removes a field from a published response.
-- A theme the layout does not know is placed today in the region nearest to the
-  reader's own claims. That needs an average vector per reader. *Recommended: list
-  such themes as "not placed" until the next build*, instead of adding a route.
+**C6. Per-reader placement.** The layout is computed from public rows, so it does not
+know a theme without a public claim. Today the reader sees such a theme in the region
+nearest to the average vector of the claims they can read, without exact
+coordinates (`AtlasLayoutRepository::viewer_regions`). *The conflict:* the plugin does
+not have that average, while an earlier ruling (4df9ec4b, confirmed by
+f342e24c and f012b909) lets the shipped placement stand; only an exact per-reader
+*position* waits for the per-viewer view. The options:
+- (i) *Keep it with a neutral kernel route.* The caller sends a few points and theme
+  ids, and the kernel answers, for each theme, which point is nearest to the
+  average of the claims the caller can read. No vector leaves the kernel. It is one
+  more route, and it has to respect the threshold of 749aa96a.
+- (ii) *Keep it in the kernel until the per-viewer view exists.* Nothing changes for
+  readers, but the kernel keeps the layout tables and some Atlas code, so steps 9
+  and 10 cannot be finished.
+- (iii) *Drop it.* Such themes are listed as "not placed". This is the least work and
+  takes something away from readers. It needs a new ruling that replaces the
+  earlier one.
 
-**C7. Builds without one snapshot.** Today a build reads everything in one
-REPEATABLE READ transaction. Over REST that is impossible. Section 6 keeps
-privacy exact without it. The price is that a build may mix two moments (a link
-count can be off by the edges written during the build), and that a build during
-heavy tenancy changes is thrown away more often. *Recommended: accept.*
-
-**C8. Copy or rebuild.** Every stored map can be computed again from the kernel's
-claims, so nothing is lost by starting empty. Copying would carry kernel foreign
-keys and counters into the plugin and would need its own test. *Recommended:
-rebuild*, after counting the stored rows at that time. If there are by then
-many maps with generated names, the cost is one full naming pass.
+This document does not choose. Sections 3 to 10 are written so that each option fits;
+where one makes a difference, they say so.
 
 **C9. Overlap.** *Recommended: at least 14 days* of the Explorer running on the
 plugin, with a clean nightly run each night and no fall-back, before the kernel
-tables are dropped. The drop is the only step that a configuration change cannot
-undo.
+tables are dropped. The drop is the only step that cannot be undone by going
+back to the previous release and building the maps again.
 
-**C10. Nightly job.** The kernel's `atlas_nightly` is not installed by anything
-in the repository (backlog f6e4cf25). *Recommended: do not install it.* Step 1
-splits off the part that maintains the kernel's own themes; that part can be
-scheduled at once. The map part is installed once, from the plugin.
+**C10. Nightly job.** The kernel's `atlas_nightly` is not installed by anything in
+the repository (backlog f6e4cf25, open). *Recommended: do not install it.* Step 1
+splits off the part that maintains the kernel's own themes; an operator can install
+that job once step 1 is merged. The map part is installed once, from the plugin.
+Until then the maps are refreshed by hand.
 
-**C11. The reader's token.** The plugin must ask the kernel, as the reader, what
-the reader may see.
-(a) The Explorer forwards the reader's token, as it already does to the kernel.
-The plugin rule allows a "caller's token", but whoever controls the plugin could
-act as the reader until the token expires. (b) The kernel's token exchange gives
-out narrower tokens, but only for MCP extensions, and every kernel route refuses
-them, so this would need a new kind of token that a few read routes accept.
-*Recommended: (a)*, with the plugin on the same host and under the same operator as
-the kernel, and (b) as a later improvement. If the plugin is ever run by someone
-else, (b) must come first.
+### Already ruled
+
+| What | Settled by |
+|---|---|
+| Atlas becomes a stand-alone plugin in two stages; its tables, routes and builders move, the shared layout among them | f5b980b5, option a |
+| Same database as the kernel, own schema (C2). The plugin reads the counters through a function on its contract list, so map and counters are compared in one SQL statement, and a restore brings both back to the same moment | f5b980b5 |
+| Kernel data only over REST or MCP, no kernel crate (6c4a5a5b). The bypass login of today's builders is therefore not available to the plugin | 6c4a5a5b |
+| A build has no single database snapshot (C7). Section 6 keeps privacy exact without one. The price: a build can mix two moments, so a link count can be off by what was written meanwhile, and a build during many tenancy changes is thrown away more often | follows from 6c4a5a5b |
+| The plugin may receive the reader's own token (C11), uses it for that request and never stores it. This holds for a plugin on the kernel's host under the same operator. If someone else runs it, a narrower kind of token must come first | 6c4a5a5b; [plugin-integration.md](plugin-integration.md), section 1 |
+| The stored maps are built again, not copied (C8). They are derived data; the stored rows are counted once more before the switch | follows from f5b980b5 |
+| Theme ids are valid for one theme run only. The plugin does not treat a stored theme id as lasting, and every map is built again after the themes are rebuilt | 07e0ec9a |
+| Claim counts per theme are counted for the reader (K3) | 749aa96a |
+| The kernel does not wait for a plugin. Phases E and F (section 9) are the **one exception**: the kernel's Atlas code and tables leave only after the plugin serves, because the ruled two stages require that order. No other kernel change waits | [plugin-integration.md](plugin-integration.md), section 1; exception: f5b980b5 |
+
+Two details follow and are not choices. Links between two themes
+(`GET /api/v1/graph/links`) are a plain kernel read and stay in the kernel; the route
+takes sets of theme ids, and the plugin turns a region into its themes. And
+`GET /api/v1/claims/:id/placement` loses its `layout` block, which reads the layout
+tables; the Explorer asks the plugin for it. That removes a field from a published
+response, so the release notes say so.
 
 ## 3. What is left in the kernel after stage 1
 
@@ -350,7 +362,7 @@ a group's data changes.
 | Today | In the plugin |
 |---|---|
 | Deleting a group deletes its maps | The function returns no row for the group, so its maps are withheld at once; the next nightly run deletes them. The same holds for a deprovisioned group |
-| Deleting a theme deletes its levels and its place in the layout | The theme list and the layout keep only themes in which the reader can read a claim (K3), so a deleted theme disappears from them. A level opened by its id stays until the next build. That is outdated, not a leak: hiding a theme's claims raises the counters |
+| Deleting a theme deletes its levels and its place in the layout | The theme list and the layout keep only themes in which the reader can read a claim (K3), so a deleted theme disappears from them. A level opened by its id stays until the next build. That is outdated, not a leak: hiding a theme's claims raises the counters. A rebuild of the kernel's themes gives new ids (07e0ec9a), so the nightly checks whether the stored theme ids still exist and, after a rebuild, builds the layout and every map again |
 
 **Row security in the plugin.** The run and level tables keep forced row
 security: a reader's session sees public maps and its own groups' maps. The kernel's
@@ -365,8 +377,8 @@ without row security, as now.
 **The rule.** A stored map contains totals, names and links computed from rows.
 When a reader loses access to one of those rows, or to its text, every map that
 counted it must stop being served, for every reader and on every route, from the
-moment the change commits. Filtering single claims out of a leaf is not enough, because the
-totals above it still include them.
+moment the change commits. Filtering single claims out of a leaf is not enough,
+because the totals above it still include them.
 
 **How it works today.** A change of tenancy raises a counter in the same
 transaction, by the triggers of migration 452. A build stores the counters it saw.
@@ -391,8 +403,8 @@ build. Counters `n` say that a rebuild is due and never affect serving.
    "whatever the builder's account can read".
 3. Compute, and write the run as unfinished.
 4. Take the map's publish lock and read the counters again. If a compared counter
-   (`left_n`, or `narrowed_n` for the layout) moved, discard the run. If not, mark it finished **with the values of
-   step 1**.
+   (`left_n`, or `narrowed_n` for the layout) moved, discard the run. If not, mark
+   it finished **with the values of step 1**.
 
 This is exact without a shared snapshot. Take any claim, edge or evidence row that
 leaves the map's readable set, or any claim whose text is sealed, and call the
@@ -408,7 +420,7 @@ Four conditions carry this argument, and each gets a test:
 
 - *The stored values are those of step 1.* Storing the values of step 4 would hide
   a change made during the build. Step 4 only saves work.
-- *The reads are scoped to the map.* The builder's account is in several teams. A
+- *The reads are scoped to the map.* An account may be in several teams (C3). A
   row moved from team A to team B stays readable to the account, so an unscoped
   read would keep it in A's map. The scope covers names as well as rows. A map
   stores the ids of agents, not their names; the name is looked up for each reader
@@ -432,10 +444,10 @@ Four conditions carry this argument, and each gets a test:
    finished run, the document and the counters. Withhold unless the comparisons
    above hold.
 3. For a leaf, ask the kernel which of its nodes this reader can read, and under
-   which name agents are shown to this reader (K4). Fill in the names and
-   drop the nodes the reader cannot read, as `LevelDocument::for_viewer` does today. "Can read" means
-   the text, not only the row: a sealed claim is not readable to a reader who
-   would get no plain text for it.
+   which name agents are shown to this reader (K4). Fill in the names and drop the
+   nodes the reader cannot read, as `LevelDocument::for_viewer` does today. "Can
+   read" means the text, not only the row: a sealed claim is not readable to a
+   reader who would get no plain text for it.
 4. Compare the counters once more, directly before answering. Step 3 is a network
    call, so more time passes than today.
 
@@ -493,8 +505,8 @@ Rules for these routes:
 - Names, documentation and tests do not mention Atlas.
 - Guests need K3 for public rows. The guest overview route
   (`/api/v1/guest/graph/themes/overview`) has those counts, page by page.
-- There is deliberately no route for the per-reader placement of C6
-  (`AtlasLayoutRepository::viewer_regions`).
+- The per-reader placement (`AtlasLayoutRepository::viewer_regions`) has no row in the
+  table. If C6 is answered with option (i), it becomes K6.
 
 ## 8. The Explorer
 
@@ -509,8 +521,8 @@ schemas under `services/explorer/contract/`. The switch is therefore small:
 - A claim's place in the layout comes from the plugin instead of from
   `placement`. The page already works when that block is missing.
 - The plugin keeps the kernel's paths and bodies, so the same fixtures test both.
-- The Explorer passes the reader's token on (C11). The plugin neither stores nor
-  logs it.
+- The Explorer passes the reader's token on (section 2, already ruled). The plugin
+  neither stores nor logs it.
 
 If the plugin is down, the Atlas pages say so and the rest of the Explorer works.
 The Explorer does **not** fall back to the kernel by itself: two sources that
@@ -558,6 +570,10 @@ Rules that hold in every phase:
   removes the plugin's logins from the role and then drops the function. It drops
   the role only when no other database of the cluster uses it. A plugin that
   is still running then refuses to serve.
+- **E and F wait for the plugin; nothing else does.** This is the exception ruled in
+  f5b980b5 (section 2). A kernel change that is not one of these two is never held
+  back for the plugin. With option (ii) of C6, the layout tables stay out of
+  phase F until the per-viewer view exists.
 - **Release before drop.** Phase F runs only when no installed program names the
   tables. The drop checks for unexpected dependent objects and does not use
   CASCADE beyond the six tables.
@@ -573,7 +589,7 @@ Rules that hold in every phase:
 |---|---|---|
 | R1 | A map is served after a reader lost a row | Section 6; the cross-process test of step 7 with its negative cases |
 | R2 | A build reads more than its map may show | The kernel applies the set (K2); a test with an account in two teams |
-| R3 | After a restore, a counter is behind the maps, and an outdated map matches again | One database (C2), restored as a whole. After any partial restore, delete all runs and rebuild; the plugin's runbook says so |
+| R3 | After a restore, a counter is behind the maps, and an outdated map matches again | One database, restored as a whole. After any partial restore, delete all runs and rebuild; the plugin's runbook says so |
 | R4 | Private text is copied: level documents contain claim labels and group names | True today as well. The tables stay in the same database and backups, under forced row security. The nightly also deletes runs that can no longer be served |
 | R5 | Pages get slower: one or two more HTTP calls for each leaf | Not measured. The existing latency tests (`crates/epigraph-api/tests/atlas_latency_gate.rs`, `services/explorer/tests/atlas_latency.rs`) are run against the plugin before the switch, with unchanged limits |
 | R6 | The plugin's copy of the relationship weights drifts from the engine's | A file of test vectors, exported from the engine and checked on both sides; a difference is reported, and no kernel change waits for it |
@@ -586,9 +602,9 @@ Rules that hold in every phase:
 ### 9.3 To be measured before the move
 
 None of this was measured for this document: the number of runs and levels stored,
-per map; the size of the largest team's export; the time of a full build over
-REST; the time of a full build by the kernel's own builders, which is the time
-going back takes; the time of a leaf request with the added calls; how often `left_n` changes
+per map; the size of the largest team's export; the time of a full build over REST;
+the time of a full build by the kernel's own builders, which is the time going back
+takes; the time of a leaf request with the added calls; how often `left_n` changes
 in one night.
 
 ## 10. Plan, one pull request per step
@@ -601,12 +617,12 @@ own right and do not depend on the plugin being finished.
 | 0 | This document | link check |
 | 1 | **Kernel: theme upkeep leaves `atlas_nightly`.** A job of its own (details below); `unthemed_embedded_count` and `themes_over_member_cap` move to `ClaimThemeRepository` | the existing nightly theme tests against the new job; `atlas_nightly` no longer writes `claim_themes`; both jobs respect one lock; a map build that starts before the night's theme upkeep has finished waits or stops; emptied themes are still settled after a seal |
 | 2 | **Kernel: contract function and role** (one migration, undo script, authority snapshot, contract page) | own group, foreign group, deleted and deprovisioned group, a group of a kind without counters (no row), never-changed group, NULL counter; sealing a claim raises `left_n` of its set in the same transaction; PUBLIC cannot execute; undo restores the catalogue |
-| 3 | **Kernel: read routes K1 to K5**, one pull request each, and theme sets on `/graph/links` | a non-member gets nothing; a two-team member gets one set only; co-owned rows are not in a group's set; a two-team member gets names as the requested set may see them; a sealed claim comes without text; belief rows outside the requested set are left out; K3 lists a theme that the caller did not name; a cursor walk returns each row once; vectors need the new scope; a revoked token is refused |
-| 4 | **Plugin: workspace, ledger, contract check, `migrate`, `verify`** | no kernel crate in the dependency tree; no start when an entry of the contract is missing; the kernel's migrator still runs on the shared database |
+| 3 | **Kernel: read routes K2 to K5** (K1 exists; K6 if C6 asks for it), one pull request each, and theme sets on `/graph/links` | a non-member gets nothing; a two-team member gets one set only; co-owned rows are not in a group's set; a two-team member gets names as the requested set may see them; a sealed claim comes without text; belief rows outside the requested set are left out; K3 lists a theme that the caller did not name; a cursor walk returns each row once; vectors need the new scope; a revoked token is refused |
+| 4 | **Plugin: workspace, ledger, contract check, `migrate`, `verify`** | no kernel crate in the dependency tree; plugin-integration.md covers a plugin in this repository (C1); no start when an entry of the contract is missing; the kernel's migrator still runs on the shared database |
 | 5 | **Plugin: tables and undo script** | row security with two teams; the serving login cannot read `claims`; up, down and up again gives the same catalogue |
 | 6 | **Plugin: contract crate, computation and builders on REST** | the existing builder tests, moved; the same input gives the same document as the kernel's builder, except that agents carry no name; the four conditions of section 6, each with a version that breaks it (for the fourth: a carried theme with a row that left, and one with a changed label); no map for a group of a kind without counters |
 | 7 | **Plugin: routes, and the cross-process privacy test** (below) | the existing route tests, moved; the four properties of section 3.2; latency limits |
-| 8 | **Explorer: `EPIGRAPH_ATLAS_URL`** | unset means no change; set, every Atlas page works with a plugin; plugin down gives a clear message; parity of both sources on one data set, except the per-reader placement (C6) |
+| 8 | **Explorer: `EPIGRAPH_ATLAS_URL`** | unset means no change; set, every Atlas page works with a plugin; plugin down gives a clear message; parity of both sources on one data set, the per-reader placement included unless C6 drops it |
 | | *Switch (phase D), then the overlap of C9* | |
 | 9 | **Kernel: remove routes, builders, crates, hooks** (sections 3.2 to 3.5), and the `layout` block | a search for `atlas` in `crates/` finds only migration history; `readable_set_epochs` tests unchanged |
 | 10 | **Kernel: drop the six tables** (one migration, undo script) | upgrade from a filled database; undo gives empty, protected tables; the counters are untouched |
@@ -649,8 +665,9 @@ one PostgreSQL. It carries over the cases of
 6. A claim of a counted team is sealed: its map is refused on every route, and the
    next build holds neither the text nor a name made from it, also when the
    theme is carried over from the run before.
-7. A deleted group, a deprovisioned group, a missing world row, a NULL counter, a revoked EXECUTE
-   permission and a stopped kernel: refused each time, with the usual body.
+7. A deleted group, a deprovisioned group, a missing world row, a NULL counter, a
+   revoked EXECUTE permission and a stopped kernel: refused each time, with the
+   usual body.
 
 **The item is finished** when step 10 is installed: the kernel has no Atlas crate,
 route, table or builder, the Explorer's Atlas pages run on the plugin, and this test
