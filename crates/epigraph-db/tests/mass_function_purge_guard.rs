@@ -1766,7 +1766,8 @@ async fn j_the_precondition_accepts_only_117s_body_on_the_two_paths(pool: PgPool
     assert_ne!(md5, MD5_117, "194 re-bodied the definer");
     assert_eq!(
         config,
-        vec!["search_path=pg_catalog, public, pg_temp".to_string()]
+        vec!["search_path=pg_catalog, pg_temp".to_string()],
+        "at head the path is 447's"
     );
 }
 
@@ -1800,8 +1801,8 @@ async fn j3_the_precondition_accepts_117s_body_on_the_pre_190_path(pool: PgPool)
     assert_ne!(md5, MD5_117, "194 re-bodied the definer");
     assert_eq!(
         config,
-        vec!["search_path=pg_catalog, public, pg_temp".to_string()],
-        "the re-body states pg_temp last over the pre-190 path too"
+        vec!["search_path=pg_catalog, pg_temp".to_string()],
+        "194 states a path 447 accepts, and 447 pins its own, over the pre-190 path too"
     );
 }
 
@@ -1827,16 +1828,13 @@ async fn j2_the_precondition_refuses_an_absent_definer(pool: PgPool) {
 }
 
 /// At head (194 applied over slot 190's path, as on every fresh database), the re-body
-/// states `pg_catalog, public, pg_temp` (SPEC §7.1 SF-12) and the new objects
-/// are on 172's form.
+/// (SPEC §7.1 SF-12), whose path 447 later moved, and the new objects are all
+/// on 172's form.
 #[sqlx::test(migrations = "../../migrations")]
 async fn at_head_the_rebody_and_the_new_definers_pin_pg_temp_last(pool: PgPool) {
     proc_exists(&pool, PURGE_DEFINER).await;
     let (_, config) = cascade_definer_facts(&pool).await;
-    assert_eq!(
-        config,
-        vec!["search_path=pg_catalog, public, pg_temp".to_string()]
-    );
+    assert_eq!(config, vec!["search_path=pg_catalog, pg_temp".to_string()]);
     for (sig, definer, volatility) in [
         (PURGE_DEFINER, true, "v"),
         (GRANT_HELPER, true, "s"),

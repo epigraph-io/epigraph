@@ -1510,7 +1510,12 @@ async fn the_253_undo_restores_120s_body_on_190s_path(pool: PgPool) {
     let path = vec!["search_path=pg_catalog, public, pg_temp".to_string()];
     let head = read(pool.clone()).await;
     assert_ne!(head.0, BODY_120, "at head the body is 430's, not 120's");
-    assert_eq!((head.1.as_str(), &head.2), ("epigraph_maintenance", &path));
+    let head_path = vec!["search_path=pg_catalog, pg_temp".to_string()];
+    assert_eq!(
+        (head.1.as_str(), &head.2),
+        ("epigraph_maintenance", &head_path),
+        "447's path; the undo files state the older one"
+    );
 
     let undo_430 = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),

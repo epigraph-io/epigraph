@@ -165,7 +165,8 @@ async fn at_head_the_mark_arm_consumes_a_retract_grant(pool: PgPool) {
     assert_eq!(owner, "epigraph_maintenance");
     assert_eq!(
         config,
-        vec!["search_path=pg_catalog, public, pg_temp".to_string()]
+        vec!["search_path=pg_catalog, pg_temp".to_string()],
+        "447's path"
     );
     assert!(
         src.contains(
