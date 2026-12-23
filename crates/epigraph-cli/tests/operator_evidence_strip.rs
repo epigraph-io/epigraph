@@ -2089,6 +2089,8 @@ async fn a_signer_is_proven_only_by_a_key_of_its_own(pool: PgPool) {
     let other_hash = blake3::hash(b"another prompt").to_hex().to_string();
     let by_url = "0000-0002-1694-233X";
     let url = format!("https://orcid.org/{by_url}");
+    let by_http = "0000-0001-2345-6789";
+    let http = format!("http://orcid.org/{by_http}");
     let (in_properties, upper) = (Some(prompt.clone()), Some(other_hash.to_uppercase()));
     // (key, name, ORCID, prompt hash recorded), whether it proves
     let cases = [
@@ -2111,6 +2113,13 @@ async fn a_signer_is_proven_only_by_a_key_of_its_own(pool: PgPool) {
             keypair_from_orcid(&url),
             "W. H. Url",
             Some(by_url),
+            None,
+            false,
+        ),
+        (
+            keypair_from_orcid(&http),
+            "W. H. Http",
+            Some(by_http),
             None,
             false,
         ),
