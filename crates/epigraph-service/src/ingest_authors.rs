@@ -587,33 +587,50 @@ pub async fn preflight_document_authors(
 struct NameUse {
     /// This call's entries of the name.
     entries: usize,
+    /// Those that do not name one of `given` by `agent_id` or ORCID.
+    open_entries: usize,
     /// The authors `writer` gave by `agent_id` or ORCID under it.
     given: HashSet<Uuid>,
+    /// How many of them no entry of this call names, under any spelling.
+    open_given: usize,
     /// `writer` also lists an author known by the name alone.
     by_name: bool,
 }
 
 impl NameUse {
     /// `own` is every edge not known to be another ingester's, and
-    /// `listed_by_name` whether [`listed_by_name`] finds one of them.
+    /// `listed_by_name` whether [`listed_by_name`] finds one of them. `named`
+    /// is the agent of each entry that names a known one ([`named_agents`]).
     fn of(
         authors: &[AuthorEntry],
+        named: &HashMap<usize, Uuid>,
         own: &[PaperAuthorEdge],
         writer: Uuid,
         name: &str,
         listed_by_name: bool,
     ) -> Self {
         let identity = name_identity(name);
+        let given: HashSet<Uuid> = own
+            .iter()
+            .filter(|e| e.written_by == Some(writer) && given_under(e, &identity))
+            .map(|e| e.agent_id)
+            .collect();
+        let entries: Vec<usize> = (0..authors.len())
+            .filter(|i| {
+                !authors[*i].is_placeholder() && name_identity(&authors[*i].name) == identity
+            })
+            .collect();
         Self {
-            entries: authors
+            entries: entries.len(),
+            open_entries: entries
                 .iter()
-                .filter(|a| !a.is_placeholder() && name_identity(&a.name) == identity)
+                .filter(|i| !named.get(i).is_some_and(|id| given.contains(id)))
                 .count(),
-            given: own
+            open_given: given
                 .iter()
-                .filter(|e| e.written_by == Some(writer) && given_under(e, &identity))
-                .map(|e| e.agent_id)
-                .collect(),
+                .filter(|id| !named.values().any(|n| n == *id))
+                .count(),
+            given,
             by_name: listed_by_name
                 || own
                     .iter()
@@ -622,16 +639,18 @@ impl NameUse {
     }
 
     /// One entry and one author: a name-only entry is that same entry, given
-    /// with less.
+    /// with less. The authors other entries name count too: an entry is not
+    /// credited as the one author left over.
     fn sole(&self) -> bool {
         self.entries == 1 && self.given.len() == 1 && !self.by_name
     }
 
-    /// Every entry can be one of the authors already given, though which one
-    /// is not said: two people can share a spelling, and a list can be
-    /// reordered. No entry needs an author of its own, and none is credited.
+    /// Every entry can be one of the authors already given that no other entry
+    /// names, though which one is not said: two people can share a spelling,
+    /// and a list can be reordered. No entry needs an author of its own, and
+    /// none is credited.
     fn no_new_author(&self) -> bool {
-        self.entries <= self.given.len() && !self.by_name
+        self.open_entries <= self.open_given && !self.by_name
     }
 }
 
@@ -641,6 +660,39 @@ fn given_under(e: &PaperAuthorEdge, identity: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|n| name_identity(n) == identity)
+}
+
+/// The agent each entry names by `agent_id`, or by an ORCID the ingest already
+/// has an author for: no other entry of the call is that author. The ORCIDs
+/// are looked up only when `writer` gave an author of the document earlier:
+/// nothing else is kept for a name-only entry.
+async fn named_agents(
+    conn: &mut sqlx::PgConnection,
+    viewer: &Viewer,
+    doc: &Document<'_>,
+    authors: &[AuthorEntry],
+    explicit: &HashMap<usize, ExplicitAuthor>,
+    orcids: &[Option<String>],
+    writer: Uuid,
+) -> Result<HashMap<usize, Uuid>, ServiceError> {
+    let mut named: HashMap<usize, Uuid> = explicit.iter().map(|(i, e)| (*i, e.node.id)).collect();
+    if !doc
+        .edges
+        .iter()
+        .any(|e| e.written_by == Some(writer) && (e.explicit || e.orcid_spelling.is_some()))
+    {
+        return Ok(named);
+    }
+    for (i, orcid) in orcids.iter().enumerate() {
+        if orcid.is_none() {
+            continue;
+        }
+        let identity = Identity::of(&authors[i].name, orcid.as_deref());
+        if let Some(found) = find(conn, viewer, doc, &identity, &authors[i].name).await? {
+            named.insert(i, found.id());
+        }
+    }
+    Ok(named)
 }
 
 /// Which entries, and what to do; not which node they share or what it is
@@ -708,9 +760,23 @@ pub async fn resolve_document_authors(
     // An explicit attachment an earlier ingest made, by the spelling it was
     // made for: a name-only entry with that spelling keeps it. Each earlier
     // edge is kept by at most one entry (the one at its position first), and
-    // never when this call names that agent explicitly itself: a re-run of the
-    // same extraction must resolve exactly as the first run did.
-    let this_call: HashSet<Uuid> = explicit.values().map(|e| e.node.id).collect();
+    // never when this call names that agent itself, by id or ORCID: a re-run
+    // of the same extraction must resolve exactly as the first run did.
+    let named = named_agents(
+        conn,
+        viewer,
+        &Document {
+            scope,
+            edges: &edges,
+            removed: &HashSet::new(),
+        },
+        authors,
+        &explicit,
+        &orcids,
+        writer,
+    )
+    .await?;
+    let this_call: HashSet<Uuid> = named.values().copied().collect();
     // Authors an operator replacement removed from this paper (the
     // replacement's own record names them, `retracted_author_ids_conn`) and
     // that hold no in-force authorship of it now: the name path never
@@ -822,7 +888,7 @@ pub async fn resolve_document_authors(
                 removed: &HashSet::new(),
             };
             let by_name = listed_by_name(conn, viewer, &doc, &a.name).await?.is_some();
-            let used = NameUse::of(authors, &own, writer, &a.name, by_name);
+            let used = NameUse::of(authors, &named, &own, writer, &a.name, by_name);
             (used.sole(), used.no_new_author())
         } else {
             (false, false)
@@ -871,20 +937,6 @@ pub async fn resolve_document_authors(
     let mut kept_unsure: HashMap<usize, Uuid> = HashMap::new();
     if !unsure.is_empty() {
         taken.extend(&this_call);
-        let doc = Document {
-            scope,
-            edges: &edges,
-            removed: &HashSet::new(),
-        };
-        for (a, orcid) in authors.iter().zip(&orcids) {
-            if orcid.is_none() {
-                continue;
-            }
-            let identity = Identity::of(&a.name, orcid.as_deref());
-            if let Some(found) = find(conn, viewer, &doc, &identity, &a.name).await? {
-                taken.insert(found.id());
-            }
-        }
         // Those at an author's own position first, so none takes another's.
         for at_position in [true, false] {
             for &i in &unsure {

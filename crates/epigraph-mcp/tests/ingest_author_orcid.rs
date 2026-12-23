@@ -604,6 +604,58 @@ async fn a_name_two_orcid_authors_share_adds_no_author_and_credits_neither(pool:
     }
 }
 
+/// An author another entry of the same list names, by ORCID and under another
+/// spelling, is not one a name-only entry can be: the list ingests, and the
+/// same list again gives the same authors.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_name_only_entry_is_never_the_author_another_entry_names(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-named-elsewhere").await;
+    let a = json!({"name": "Wei Zhang", "orcid": ORCID_A});
+    let b = json!({"name": "Wei Zhang", "orcid": ORCID_B});
+    let a_respelled = json!({"name": "W. Zhang", "orcid": ORCID_A});
+    let by_name = json!({"name": "Wei Zhang"});
+    let doi = "10.9999/orcid-named-seed";
+    let seeded = ingest(&pool, &server, who, doi, json!([a, b])).await;
+    let given = [node(&seeded[0]), node(&seeded[1])];
+    let a_by_id = json!({"name": "Wei Zhang", "agent_id": given[0].to_string()});
+
+    for (n, first, then) in [
+        // Two entries, and one of the two authors is named by the third.
+        (1, json!([a, b]), json!([by_name, by_name, a_respelled])),
+        // The one author of the name is named by the other entry.
+        (
+            2,
+            json!([a_by_id]),
+            json!([{"name": "wei  zhang"}, a_respelled]),
+        ),
+    ] {
+        let doi = format!("10.9999/orcid-named-{n}");
+        ingest(&pool, &server, who, &doi, first).await;
+        let had = credit(&pool, given[1], &doi).await;
+        let mut runs = Vec::new();
+        for run in 0..2 {
+            let now = ingest_more(&pool, &server, who, &doi, then.clone(), "New atom").await;
+            let (named, others) = now.split_last().expect("entries");
+            assert_eq!(node(named), given[0], "case {n} run {run}: {now:?}");
+            for report in others {
+                assert!(
+                    !given.contains(&node(report)),
+                    "case {n} run {run}: {now:?}"
+                );
+                assert_eq!(report["attribution"], "name_derived", "case {n}: {report}");
+            }
+            assert_eq!(credit(&pool, given[1], &doi).await, had, "case {n}");
+            let nodes: Vec<Uuid> = now.iter().map(node).collect();
+            runs.push((nodes, authors_of(&pool, &doi).await));
+        }
+        assert_eq!(
+            runs[0], runs[1],
+            "case {n}: a re-run gives the same authors"
+        );
+    }
+}
+
 /// Another ingester's name-only entry says nothing about this one's: the
 /// ORCID author it gave stays its author, whoever ingested first.
 #[sqlx::test(migrations = "../../migrations")]
