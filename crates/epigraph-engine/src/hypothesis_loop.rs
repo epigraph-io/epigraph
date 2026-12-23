@@ -48,14 +48,24 @@ use crate::voi::{compute_voi, Neighbor, VoiResult};
 /// How many grounded neighbours a VOI score is computed from at most.
 const VOI_NEIGHBOR_LIMIT: i64 = 50;
 
+/// What a failed statement was doing ([`LoopError::Db`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Read,
+    Write,
+}
+
 /// Why a step of the loop did not happen. Nothing the failed call wrote
 /// survives, because the caller's transaction is not committed.
 #[derive(Debug, thiserror::Error)]
 pub enum LoopError {
-    /// A statement failed. `what` names the step.
+    /// A statement failed. `what` names the step, and `step` says whether it
+    /// read or wrote: a refused WRITE is an answer about the caller's
+    /// authority, a refused read (a missing grant) is a fault of the instance.
     #[error("{what}: {source}")]
     Db {
         what: &'static str,
+        step: Step,
         #[source]
         source: DbError,
     },
@@ -102,12 +112,25 @@ pub enum LoopError {
     MassFunction(String),
 }
 
-/// Name the step a database error stopped.
-fn at(what: &'static str) -> impl FnOnce(DbError) -> LoopError {
-    move |source| LoopError::Db { what, source }
+/// Name the read a database error stopped.
+fn reading(what: &'static str) -> impl FnOnce(DbError) -> LoopError {
+    move |source| LoopError::Db {
+        what,
+        step: Step::Read,
+        source,
+    }
 }
 
-/// [`at`] for the belief fold, whose errors are strings.
+/// Name the write a database error stopped.
+fn writing(what: &'static str) -> impl FnOnce(DbError) -> LoopError {
+    move |source| LoopError::Db {
+        what,
+        step: Step::Write,
+        source,
+    }
+}
+
+/// [`reading`] for the belief fold, whose errors are strings.
 fn folding(what: &'static str) -> impl FnOnce(String) -> LoopError {
     move |reason| LoopError::Fold { what, reason }
 }
@@ -119,7 +142,7 @@ async fn frame_named(
 ) -> Result<Uuid, LoopError> {
     FrameRepository::get_by_name(&mut *conn, viewer, name)
         .await
-        .map_err(at("Failed to read the hypothesis's frame"))?
+        .map_err(reading("Failed to read the hypothesis's frame"))?
         .map(|f| f.id)
         .ok_or(LoopError::FrameMissing(name))
 }
@@ -190,7 +213,7 @@ pub async fn create_hypothesis(
         new.decl,
     )
     .await
-    .map_err(at(CLAIM))?;
+    .map_err(writing(CLAIM))?;
     ClaimRepository::set_properties_conn(
         &mut *conn,
         ClaimId::from_uuid(id),
@@ -201,14 +224,14 @@ pub async fn create_hypothesis(
         }),
     )
     .await
-    .map_err(at(CLAIM))?;
+    .map_err(writing(CLAIM))?;
     if new.store_vector {
         let stored =
             ClaimRepository::store_embedding_if_unsealed(&mut *conn, viewer, id, new.vector)
                 .await
-                .map_err(at("Failed to store the hypothesis's embedding"))?;
+                .map_err(writing("Failed to store the hypothesis's embedding"))?;
         if !stored {
-            return Err(at("Failed to store the hypothesis's embedding")(
+            return Err(writing("Failed to store the hypothesis's embedding")(
                 DbError::WriteRefused {
                     entity: "claim".to_string(),
                     id,
@@ -221,7 +244,7 @@ pub async fn create_hypothesis(
     let frame_id = frame_named(&mut *conn, viewer, HYPOTHESIS_ASSESSMENT_FRAME).await?;
     HypothesisRepository::bind_frame_conn(&mut *conn, id, frame_id)
         .await
-        .map_err(at("Failed to bind claim to frame"))?;
+        .map_err(writing("Failed to bind claim to frame"))?;
     MassFunctionRepository::store_with_perspective(
         &mut *conn,
         id,
@@ -237,7 +260,7 @@ pub async fn create_hypothesis(
         None,      // vacuous prior: no evidence row (issue #197 Phase 3)
     )
     .await
-    .map_err(at("Failed to store prior mass function"))?;
+    .map_err(writing("Failed to store prior mass function"))?;
 
     let neighbors: Vec<Neighbor> = ClaimRepository::grounded_neighborhood(
         &mut *conn,
@@ -249,7 +272,7 @@ pub async fn create_hypothesis(
         new.decl.audience_group(),
     )
     .await
-    .map_err(at("Failed to query neighborhood"))?
+    .map_err(reading("Failed to query neighborhood"))?
     .iter()
     .map(|n| Neighbor {
         belief: n.belief.unwrap_or(0.0),
@@ -260,7 +283,7 @@ pub async fn create_hypothesis(
     let voi = compute_voi(&neighbors);
     HypothesisRepository::set_voi_score_conn(&mut *conn, viewer, id, voi.score)
         .await
-        .map_err(at("Failed to cache the VOI score"))?;
+        .map_err(writing("Failed to cache the VOI score"))?;
 
     Ok(CreatedHypothesis { id, frame_id, voi })
 }
@@ -295,7 +318,7 @@ pub async fn hypothesis_status(
 ) -> Result<HypothesisStatus, LoopError> {
     let (content, properties) = ClaimRepository::content_and_properties(&mut *conn, viewer, id)
         .await
-        .map_err(at("Failed to fetch hypothesis"))?
+        .map_err(reading("Failed to fetch hypothesis"))?
         .ok_or(LoopError::NotFound {
             entity: "hypothesis",
             id,
@@ -307,7 +330,7 @@ pub async fn hypothesis_status(
 
     let experiments = ExperimentRepository::get_for_hypothesis(&mut *conn, id)
         .await
-        .map_err(at("Failed to read the hypothesis's experiments"))?
+        .map_err(reading("Failed to read the hypothesis's experiments"))?
         .len();
 
     // The fold, not one row (backlog 4146768d), by the pipeline that writes
@@ -316,7 +339,7 @@ pub async fn hypothesis_status(
     let frame =
         FrameRepository::get_by_name(&mut *conn, viewer, status_belief_frame(status.as_deref()))
             .await
-            .map_err(at("Failed to read the hypothesis's frame"))?;
+            .map_err(reading("Failed to read the hypothesis's frame"))?;
     let (bel_supported, bel_unsupported) = match frame {
         Some(frame) => preview_claim_belief_on_frame(&mut *conn, viewer, id, frame.id)
             .await
@@ -328,10 +351,10 @@ pub async fn hypothesis_status(
     let completed_with_analysis =
         ExperimentRepository::count_completed_with_analysis(&mut *conn, viewer, id)
             .await
-            .map_err(at("Failed to count the analyzed experiments"))?;
+            .map_err(reading("Failed to count the analyzed experiments"))?;
     let has_explicit_scope = HypothesisRepository::has_explicit_scope(&mut *conn, id)
         .await
-        .map_err(at("Failed to read the analyses' scope"))?;
+        .map_err(reading("Failed to read the analyses' scope"))?;
 
     Ok(HypothesisStatus {
         id,
@@ -373,7 +396,7 @@ async fn require_promotable_after(
 ) -> Result<(), LoopError> {
     match ClaimRepository::promotion_standing_of(&mut *conn, viewer, id)
         .await
-        .map_err(at("Failed to read the hypothesis's standing"))?
+        .map_err(reading("Failed to read the hypothesis's standing"))?
     {
         PromotionStanding::Promotable => Ok(()),
         PromotionStanding::NotFound => Err(LoopError::NotFound {
@@ -421,7 +444,7 @@ pub async fn promote(
     // waited on another one that has since committed changes nothing.
     let flipped = HypothesisRepository::mark_promoted_conn(&mut *conn, viewer, id)
         .await
-        .map_err(at("Failed to update status"))?;
+        .map_err(writing("Failed to update status"))?;
     if flipped != 1 {
         // The standing above read it promotable, so either a promotion
         // committed meanwhile (a new statement sees it) or the database would
@@ -436,13 +459,13 @@ pub async fn promote(
     // refuse a session that does not write this, now promoted, claim.
     MassFunctionRepository::promote_hypothesis_bbas(&mut *conn, id)
         .await
-        .map_err(at("Failed to move the hypothesis's BBAs"))?;
+        .map_err(writing("Failed to move the hypothesis's BBAs"))?;
     HypothesisRepository::bind_frame_conn(&mut *conn, id, frame_id)
         .await
-        .map_err(at("Failed to add to frame"))?;
+        .map_err(writing("Failed to add to frame"))?;
     FactorRepository::promote_hypothesis_factors(&mut *conn, id)
         .await
-        .map_err(at("Failed to move the hypothesis's factors"))?;
+        .map_err(writing("Failed to move the hypothesis's factors"))?;
 
     // The cache follows the evidence, so `get_belief` serves the fold the gate
     // read.
@@ -475,7 +498,7 @@ pub async fn create_experiment(
         None,
     )
     .await
-    .map_err(at("Failed to create experiment"))?;
+    .map_err(writing("Failed to create experiment"))?;
     EdgeRepository::create_signed_conn(
         &mut *conn,
         key,
@@ -489,7 +512,7 @@ pub async fn create_experiment(
         None,
     )
     .await
-    .map_err(at("Failed to create tests_hypothesis edge"))?;
+    .map_err(writing("Failed to create tests_hypothesis edge"))?;
     Ok(id)
 }
 
@@ -513,7 +536,7 @@ pub async fn submit_results(
         measurements.len() as i32,
     )
     .await
-    .map_err(at("Failed to create result"))?;
+    .map_err(writing("Failed to create result"))?;
     EdgeRepository::create_signed_conn(
         &mut *conn,
         key,
@@ -527,10 +550,10 @@ pub async fn submit_results(
         None,
     )
     .await
-    .map_err(at("Failed to create result_of edge"))?;
+    .map_err(writing("Failed to create result_of edge"))?;
     ExperimentRepository::update_status(&mut *conn, experiment_id, "collecting")
         .await
-        .map_err(at("Failed to update experiment status"))?;
+        .map_err(writing("Failed to update experiment status"))?;
     Ok(result_id)
 }
 
@@ -553,7 +576,7 @@ pub async fn add_measurements(
         &serde_json::Value::Null,
     )
     .await
-    .map_err(at("Failed to add measurements"))?;
+    .map_err(writing("Failed to add measurements"))?;
     Ok(result_row(conn, result_id).await?.measurement_count)
 }
 
@@ -563,7 +586,7 @@ async fn result_row(
 ) -> Result<ExperimentResultRow, LoopError> {
     ExperimentResultRepository::get(&mut *conn, result_id)
         .await
-        .map_err(at("Failed to read the result"))?
+        .map_err(reading("Failed to read the result"))?
         .ok_or(LoopError::NotFound {
             entity: "result",
             id: result_id,
@@ -695,7 +718,7 @@ pub async fn analyze(
         },
     )
     .await
-    .map_err(at("Failed to create analysis"))?;
+    .map_err(writing("Failed to create analysis"))?;
 
     EdgeRepository::create_signed_conn(
         &mut *conn,
@@ -710,7 +733,7 @@ pub async fn analyze(
         None,
     )
     .await
-    .map_err(at("Failed to create analyzes edge"))?;
+    .map_err(writing("Failed to create analyzes edge"))?;
     EdgeRepository::create_signed_conn(
         &mut *conn,
         key,
@@ -724,7 +747,7 @@ pub async fn analyze(
         None,
     )
     .await
-    .map_err(at("Failed to create interpreted_by edge"))?;
+    .map_err(writing("Failed to create interpreted_by edge"))?;
     EdgeRepository::create_signed_conn(
         &mut *conn,
         key,
@@ -745,13 +768,13 @@ pub async fn analyze(
         None,
     )
     .await
-    .map_err(at("Failed to create concludes edge"))?;
+    .map_err(writing("Failed to create concludes edge"))?;
 
     // The frame the hypothesis's readers read: `hypothesis_assessment`, or
     // `research_validity` once it is promoted (operator ruling R-8).
     let frame_name = hypothesis_evidence_frame(&mut *conn, viewer, hypothesis_id)
         .await
-        .map_err(at("Failed to read the hypothesis's status"))?;
+        .map_err(reading("Failed to read the hypothesis's status"))?;
     let frame_id = frame_named(&mut *conn, viewer, frame_name).await?;
     MassFunctionRepository::store_in_slot(
         &mut *conn,
@@ -771,17 +794,17 @@ pub async fn analyze(
         None,      // error-derived BBA has no evidence row (issue #197 Phase 3)
     )
     .await
-    .map_err(at("Failed to store the mass function"))?;
+    .map_err(writing("Failed to store the mass function"))?;
     recompute_claim_cached_belief(&mut *conn, viewer, hypothesis_id)
         .await
         .map_err(folding("Failed to refold the hypothesis's belief"))?;
 
     ExperimentResultRepository::update_status(&mut *conn, result_id, "complete")
         .await
-        .map_err(at("Failed to update result status"))?;
+        .map_err(writing("Failed to update result status"))?;
     ExperimentRepository::update_status(&mut *conn, experiment_id, "complete")
         .await
-        .map_err(at("Failed to update experiment status"))?;
+        .map_err(writing("Failed to update experiment status"))?;
     Ok((analysis_id, mass))
 }
 
@@ -888,15 +911,15 @@ async fn file_result_evidence(
                 content_hash.as_slice(),
             )
             .await
-            .map_err(at("Failed to read the result's evidence"))?
+            .map_err(reading("Failed to read the result's evidence"))?
             .ok_or_else(|| {
-                at(
+                reading(
                     "The result's evidence is a duplicate of a row that is not readable on the \
                     hypothesis",
                 )(duplicate)
             })
         }
-        Err(e) => Err(at("Failed to file the result as evidence")(e)),
+        Err(e) => Err(writing("Failed to file the result as evidence")(e)),
     }
 }
 

@@ -38,7 +38,7 @@ use crate::middleware::bearer::ViewerExtractor;
 #[cfg(feature = "db")]
 use crate::state::AppState;
 #[cfg(feature = "db")]
-use epigraph_engine::hypothesis_loop::{self, LoopError};
+use epigraph_engine::hypothesis_loop::{self, LoopError, Step};
 
 #[cfg(feature = "db")]
 #[derive(Debug, Deserialize)]
@@ -254,23 +254,20 @@ pub async fn promote_hypothesis(
     })))
 }
 
-/// The answer to a promotion that did not happen. A write the database refused
-/// this caller is the `403` of an unwritable hypothesis, whichever statement
-/// it stopped, and a definer's refusal of state is a `409`; the rest is
+/// The answer to a promotion that did not happen. A write row security refused
+/// this caller is the `403` of an unwritable hypothesis, whichever statement it
+/// stopped; the rest is
 /// [`loop_failed`](crate::routes::experiment_loop::loop_failed)'s.
 #[cfg(feature = "db")]
 fn promotion_failed(id: Uuid, e: LoopError) -> ApiError {
     match e {
-        LoopError::StatusWriteRefused(id) => status_write_refused(id),
-        LoopError::Db { source, .. } if crate::errors::db_is_insufficient_privilege(&source) => {
+        LoopError::Db {
+            what,
+            step: Step::Write,
+            source,
+        } if crate::routes::experiment_loop::row_security_refused(what, &source) => {
             status_write_refused(id)
         }
-        LoopError::Db {
-            source: epigraph_db::DbError::Refused { message, .. },
-            ..
-        } => ApiError::Conflict {
-            reason: format!("{message}; nothing was written"),
-        },
         e => crate::routes::experiment_loop::loop_failed(e),
     }
 }

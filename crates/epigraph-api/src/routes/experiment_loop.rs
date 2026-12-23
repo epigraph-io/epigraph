@@ -35,7 +35,7 @@ use crate::middleware::bearer::ViewerExtractor;
 #[cfg(feature = "db")]
 use crate::state::AppState;
 #[cfg(feature = "db")]
-use epigraph_engine::hypothesis_loop::{self, LoopError};
+use epigraph_engine::hypothesis_loop::{self, LoopError, Step};
 
 #[cfg(feature = "db")]
 #[derive(Debug, Deserialize)]
@@ -259,19 +259,51 @@ async fn require_experiment_hypothesis(
 ///   operator binding) is the coded `403` `From<DbError>` answers, with the
 ///   database's text kept in the log. The stamp runs those checks with the
 ///   real principal, so they fire here where the unstamped pool never did;
-/// * the database's `42501` row-security refusal is `403` naming the
-///   hypothesis;
-/// * anything else is the `500` naming `what` that the handler answered before.
+/// * a repository's or a definer's `Refused` is answered by its kind: input
+///   `400`, authority `403`, state `409`;
+/// * a write row security stopped ([`row_security_refused`]) is `403` naming
+///   the hypothesis;
+/// * anything else is the `500` naming `what`.
+///
+/// Every arm logs the database's error: `From<DbError>` and
+/// [`row_security_refused`] as a warning, the `500` when it is rendered.
 #[cfg(feature = "db")]
 fn stamped_write_failed(what: &str, e: epigraph_db::DbError) -> ApiError {
-    if e.is_write_authority_refusal() {
-        return ApiError::from(e);
-    }
-    if crate::errors::db_is_insufficient_privilege(&e) {
+    if row_security_refused(what, &e) {
         return crate::errors::write_refused("hypothesis");
     }
-    ApiError::InternalError {
-        message: format!("{what}: {e}"),
+    step_failed(what, e)
+}
+
+/// Whether `e`, the failure of a WRITE, is row security refusing this caller:
+/// the database's `42501`, or a write that matched no row the caller can read
+/// (`DbError::WriteRefused`). Logs the error when it is, because the `403` it
+/// becomes does not carry it and a `42501` may also be a missing grant.
+#[cfg(feature = "db")]
+pub(crate) fn row_security_refused(what: &str, e: &epigraph_db::DbError) -> bool {
+    let refused = !e.is_write_authority_refusal()
+        && (crate::errors::db_is_insufficient_privilege(e)
+            || matches!(e, epigraph_db::DbError::WriteRefused { .. }));
+    if refused {
+        tracing::warn!(target: "tenancy.scoped_write", error = %e, what, "write refused");
+    }
+    refused
+}
+
+/// The arms of [`stamped_write_failed`] a read shares. A `42501` on a read is
+/// a grant the instance lacks, not the caller's authority: `500`.
+#[cfg(feature = "db")]
+fn step_failed(what: &str, e: epigraph_db::DbError) -> ApiError {
+    use epigraph_db::DbError;
+    match e {
+        e if e.is_write_authority_refusal() => ApiError::from(e),
+        DbError::Refused { kind, message } => ApiError::from(DbError::Refused {
+            kind,
+            message: format!("{message}; nothing was written"),
+        }),
+        e => ApiError::InternalError {
+            message: format!("{what}: {e}"),
+        },
     }
 }
 
@@ -279,7 +311,16 @@ fn stamped_write_failed(what: &str, e: epigraph_db::DbError) -> ApiError {
 #[cfg(feature = "db")]
 pub(crate) fn loop_failed(e: LoopError) -> ApiError {
     match e {
-        LoopError::Db { what, source } => stamped_write_failed(what, source),
+        LoopError::Db {
+            what,
+            step: Step::Write,
+            source,
+        } => stamped_write_failed(what, source),
+        LoopError::Db {
+            what,
+            step: Step::Read,
+            source,
+        } => step_failed(what, source),
         LoopError::NotFound { entity, id } => ApiError::NotFound {
             entity: entity.into(),
             id: id.to_string(),
@@ -686,5 +727,54 @@ mod caller_author_tests {
             reason.starts_with("agent_id must be the authenticated caller's own"),
             "calibration: another agent's id is the named-author refusal: {reason}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "db"))]
+mod step_failure_tests {
+    use super::{loop_failed, LoopError, Step};
+    use axum::response::IntoResponse;
+    use epigraph_db::{DbError, RefusalKind};
+    use uuid::Uuid;
+
+    fn status(step: Step, source: DbError) -> u16 {
+        loop_failed(LoopError::Db {
+            what: "a step",
+            step,
+            source,
+        })
+        .into_response()
+        .status()
+        .as_u16()
+    }
+
+    /// A `Refused` is answered by its kind (operator ruling R-55).
+    #[test]
+    fn a_refusal_is_answered_by_its_kind() {
+        for (kind, wanted) in [
+            (RefusalKind::Input, 400),
+            (RefusalKind::Authority, 403),
+            (RefusalKind::State, 409),
+        ] {
+            let refused = DbError::Refused {
+                kind,
+                message: "no".into(),
+            };
+            assert_eq!(status(Step::Write, refused), wanted, "{kind:?}");
+        }
+    }
+
+    /// A write that matched no row the caller can read is the `403` of a
+    /// row-security refusal. The `42501` arms need a database:
+    /// `hypothesis_promote_standing_app_role.rs`.
+    #[test]
+    fn a_write_that_matched_no_row_is_403() {
+        let refused = || DbError::WriteRefused {
+            entity: "claim".into(),
+            id: Uuid::new_v4(),
+            action: "update".into(),
+        };
+        assert_eq!(status(Step::Write, refused()), 403);
+        assert_eq!(status(Step::Read, refused()), 500);
     }
 }
