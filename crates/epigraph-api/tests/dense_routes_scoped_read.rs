@@ -23,8 +23,7 @@
 //! `&state.db_pool` changes not one observable row.
 //!
 //! That is why the pre-existing HTTP binaries over these endpoints —
-//! `structural_features_authz.rs`, `graph_neighborhoods_test.rs`,
-//! `tenant_isolation_http.rs` — **are this shard's COUNTERFACTUAL and not its
+//! `graph_neighborhoods_test.rs`, `tenant_isolation_http.rs` — **are this shard's COUNTERFACTUAL and not its
 //! instrument.** They stay green on a planted tree by construction, which is
 //! precisely what makes them useful: they show the control added here is
 //! load-bearing rather than redundant.
@@ -37,9 +36,9 @@
 //!
 //! # Coverage, stated per HANDLER because the fraction is ambiguous
 //!
-//! Two arms drive 4 of the shard's converted sites — but note the unit
+//! One arm drives 3 of the shard's converted sites — but note the unit
 //! before re-deriving that number. It counts `.db_pool` SITES, the unit the
-//! ratchet uses (3 + 1 across the two arms below); counted as repo
+//! ratchet uses; counted as repo
 //! FUNCTIONS driven it is a different integer, and an earlier revision of this
 //! section left which one it meant to inference.
 //!
@@ -65,7 +64,8 @@
 //! kernel (backlog bd13e0e0) and its arms here (`claim_genealogy` twice,
 //! `compare_agents`) went with it; `epistemic_profile`, the one handler a
 //! kernel client reads, moved to `routes/agents.rs` (backlog a1dd9225) and
-//! keeps its arm.
+//! keeps its arm. `structural.rs` and its arm were deleted too (backlog
+//! a9ef44ac).
 //!
 //! The asymmetry runs the other way too, and the blanket file-level claim was
 //! CONSERVATIVE for one of them: `graph_neighborhood.rs::expand` is driven
@@ -77,7 +77,6 @@
 //! | route | sites driven | arm |
 //! |---|---|---|
 //! | `agents.rs::epistemic_profile` (moved from `political.rs`, backlog a1dd9225) | `AgentRepository::get_by_id`, `AgentProfileRepository::{get_agent_profile_claims, get_agent_evidence_distribution}` | [`epistemic_profile_counts_the_viewers_own_group_private_claim`] |
-//! | `structural.rs::get_structural_features` | nine `StructuralRepository` reads on one connection | [`structural_features_counts_the_viewers_own_group_private_claim`] |
 //!
 //! # What IS and is NOT proven here
 //!
@@ -106,9 +105,7 @@ mod viewer_fixture;
 use axum::extract::{Path, Query, State};
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::routes::agents::{epistemic_profile, EpistemicProfileParams};
-use epigraph_api::routes::structural::{get_structural_features, StructuralFeaturesQuery};
 use epigraph_api::state::{ApiConfig, AppState};
-use epigraph_auth::{AuthContext, ClientType};
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
@@ -214,33 +211,6 @@ async fn viewer_for(pool: &PgPool, agent: Uuid) -> epigraph_db::visibility::View
         .expect("resolve")
 }
 
-/// An `AuthContext` carrying `claims:admin`, which is what
-/// `get_structural_features` requires to answer with EXACT counts.
-///
-/// Exact counts are not a convenience here, they are what makes the arm an
-/// assertion at all: with the differential-privacy mechanism engaged the
-/// response's count fields are Laplace-perturbed, and a noised count cannot
-/// distinguish "the viewer's own group-private claim was suppressed" from "the
-/// noise happened to subtract one". The scope also does NOT widen the viewer —
-/// the handler's own doc says so, and the assertions below depend on that:
-/// an admin still holds a `Scoped` viewer and still sees only its own visible
-/// set.
-fn admin_auth(agent: Uuid) -> AuthContext {
-    AuthContext {
-        client_id: Uuid::new_v4(),
-        agent_id: Some(agent),
-        owner_id: None,
-        client_type: ClientType::Agent,
-        scopes: vec!["claims:read".to_string(), "claims:admin".to_string()],
-        jti: Uuid::new_v4(),
-        family_id: None,
-        elevation_claim: None,
-        elevation: None,
-        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
-        delegated_by: None,
-    }
-}
-
 // ── agents.rs::epistemic_profile (moved out of political.rs, backlog a1dd9225) ──
 
 /// `GET /api/v1/agents/:id/epistemic-profile` — the arm that drives the
@@ -300,65 +270,5 @@ async fn epistemic_profile_counts_the_viewers_own_group_private_claim(pool: PgPo
         out.claim_count > 0,
         "over-suppression check: a conversion that refuses every caller passes any \
          negative assertion, so the positive direction is asserted explicitly"
-    );
-}
-
-// ── structural.rs ──
-
-/// `GET /api/v1/structural-features/:owner_id` — the shard's densest single
-/// conversion: one alias fanning into NINE sequential `StructuralRepository`
-/// round-trips, now all on one stamped connection.
-///
-/// `node_counts` is the field asserted because it is the one whose SQL reaches
-/// `claims` directly under a `{VISIBILITY:c}` marker, so the RLS policy and the
-/// in-query predicate are both live on it. `epsilon = 0.0` with `claims:admin`
-/// turns the differential-privacy noise OFF — a noised count cannot distinguish
-/// suppression from perturbation, which would make this arm unfalsifiable.
-#[sqlx::test(migrations = "../../migrations")]
-async fn structural_features_counts_the_viewers_own_group_private_claim(pool: PgPool) {
-    let (agent, group) = seed_agent_with_group(&pool, "s5-sf-mine").await;
-
-    seed_public_claim(&pool, agent, "s5 sf: my public claim").await;
-    seed_group_claim(&pool, agent, group, "s5 sf: my group-private claim").await;
-
-    let state = split_state(&pool).await;
-    let viewer = viewer_for(&pool, agent).await;
-
-    let out = get_structural_features(
-        State(state),
-        axum::Extension(admin_auth(agent)),
-        ViewerExtractor(viewer),
-        Path(agent),
-        Query(StructuralFeaturesQuery { epsilon: 0.0 }),
-    )
-    .await
-    .expect(
-        "the caller holds claims:admin and is asking about its own subgraph, so this \
-         must SERVE. A failure here is the conversion itself: either `read_as` refused \
-         because the AppState carries no ScopedPool, or one of the nine statements \
-         errored on the stamped connection",
-    )
-    .0;
-
-    let claim_nodes = out
-        .node_counts
-        .iter()
-        .find(|c| c.node_type == "claim")
-        .map(|c| c.count)
-        .unwrap_or(0);
-
-    assert_eq!(
-        claim_nodes, 2,
-        "CALIBRATION: this agent's own subgraph contains both its public claim and the \
-         group-private claim it authored in a group it belongs to, and with epsilon=0 \
-         under claims:admin the count is EXACT. A count of 1 is the fail-closed drift \
-         this arm exists to catch — the viewer's group is bound into $V on that same \
-         statement, so only a row-level policy on an unstamped session can have removed \
-         the row. got node_counts {:?}",
-        out.node_counts
-    );
-    assert_eq!(
-        out.owner_id, agent,
-        "the response must describe the owner that was asked about"
     );
 }

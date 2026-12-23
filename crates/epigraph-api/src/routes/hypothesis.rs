@@ -82,14 +82,14 @@ pub async fn create_hypothesis(
     })?;
 
     // A hypothesis is authored by its caller, or by an agent the caller
-    // operates (`attributed_agent`, the rule spans, events and
+    // operates (`attributed_agent`, the rule events and
     // `POST /api/v1/edges` share). Any other `agent_id` is a 403 here, before
     // the statement is embedded and before anything is written. The caller
     // itself needs no binding read.
     let author = match request.agent_id {
         Some(named) if named != principal => {
             let mut read = state.read_as(&viewer).await?;
-            crate::routes::spans::attributed_agent(&mut read, &viewer, Some(named)).await?
+            crate::routes::events::attributed_agent(&mut read, &viewer, Some(named)).await?
         }
         _ => principal,
     };

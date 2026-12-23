@@ -4,8 +4,8 @@
 //! including extraction adjustments for pipeline improvement.
 
 use crate::errors::DbError;
+use crate::visibility::Viewer;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 /// Learning event row.
@@ -26,8 +26,8 @@ pub struct LearningEventRepository;
 impl LearningEventRepository {
     /// Insert a learning event from conflict resolution.
     #[allow(clippy::too_many_arguments)]
-    pub async fn insert(
-        pool: &PgPool,
+    pub async fn insert<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         challenge_id: Uuid,
         claim_a_id: Option<Uuid>,
         claim_b_id: Option<Uuid>,
@@ -48,67 +48,67 @@ impl LearningEventRepository {
         .bind(resolution)
         .bind(lesson)
         .bind(extraction_adjustments)
-        .execute(pool)
+        .execute(executor)
         .await?;
         Ok(id)
     }
 
-    /// Query learning events by challenge, claim, or text search.
-    pub async fn list(
-        pool: &PgPool,
+    /// Query learning events by challenge, claim, or text search. The first
+    /// of the three that is given selects the rows; with none, the newest.
+    ///
+    /// `lesson` and `resolution` are free text about a challenge over two
+    /// claims, and the table has no tenancy columns or row security of its
+    /// own, so this predicate is the only control on the read. A row is
+    /// returned only when `viewer` can read its challenge, the challenged
+    /// claim, and each conflict claim it names (a NULL one names nothing). It
+    /// filters before the `LIMIT`, so a hidden row takes no slot.
+    pub async fn list<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
         challenge_id: Option<Uuid>,
         claim_id: Option<Uuid>,
         search_text: Option<&str>,
         limit: i64,
     ) -> Result<Vec<LearningEventRow>, DbError> {
-        if let Some(cid) = challenge_id {
-            sqlx::query_as::<_, LearningEventRow>(
-                "SELECT id, challenge_id, conflict_claim_a, conflict_claim_b, resolution, lesson, \
-                        extraction_adjustments, created_at \
-                 FROM learning_events WHERE challenge_id = $1 ORDER BY created_at DESC LIMIT $2",
-            )
-            .bind(cid)
-            .bind(limit)
-            .fetch_all(pool)
-            .await
-            .map_err(DbError::from)
-        } else if let Some(cid) = claim_id {
-            sqlx::query_as::<_, LearningEventRow>(
-                "SELECT id, challenge_id, conflict_claim_a, conflict_claim_b, resolution, lesson, \
-                        extraction_adjustments, created_at \
-                 FROM learning_events \
-                 WHERE conflict_claim_a = $1 OR conflict_claim_b = $1 \
-                 ORDER BY created_at DESC LIMIT $2",
-            )
-            .bind(cid)
-            .bind(limit)
-            .fetch_all(pool)
-            .await
-            .map_err(DbError::from)
-        } else if let Some(text) = search_text {
-            let pattern = format!("%{text}%");
-            sqlx::query_as::<_, LearningEventRow>(
-                "SELECT id, challenge_id, conflict_claim_a, conflict_claim_b, resolution, lesson, \
-                        extraction_adjustments, created_at \
-                 FROM learning_events \
-                 WHERE lesson ILIKE $1 OR resolution ILIKE $1 \
-                 ORDER BY created_at DESC LIMIT $2",
-            )
-            .bind(pattern)
-            .bind(limit)
-            .fetch_all(pool)
-            .await
-            .map_err(DbError::from)
+        // Exactly one filter arm, over `$1`.
+        let filter = if challenge_id.is_some() {
+            "le.challenge_id = $1::uuid"
+        } else if claim_id.is_some() {
+            "(le.conflict_claim_a = $1::uuid OR le.conflict_claim_b = $1::uuid)"
+        } else if search_text.is_some() {
+            "(le.lesson ILIKE $1 OR le.resolution ILIKE $1)"
         } else {
-            sqlx::query_as::<_, LearningEventRow>(
-                "SELECT id, challenge_id, conflict_claim_a, conflict_claim_b, resolution, lesson, \
-                        extraction_adjustments, created_at \
-                 FROM learning_events ORDER BY created_at DESC LIMIT $1",
-            )
-            .bind(limit)
-            .fetch_all(pool)
-            .await
-            .map_err(DbError::from)
+            "$1::text IS NULL"
+        };
+        let sql = viewer.splice(
+            &format!(
+                "SELECT le.id, le.challenge_id, le.conflict_claim_a, le.conflict_claim_b, \
+                        le.resolution, le.lesson, le.extraction_adjustments, le.created_at \
+                 FROM learning_events le \
+                 WHERE {filter} \
+                   AND EXISTS (SELECT 1 FROM challenges ch JOIN claims c ON c.id = ch.claim_id \
+                               WHERE ch.id = le.challenge_id \
+                               /* {{VISIBILITY:ch}} */ /* {{VISIBILITY:c}} */) \
+                   AND (le.conflict_claim_a IS NULL \
+                        OR EXISTS (SELECT 1 FROM claims a WHERE a.id = le.conflict_claim_a \
+                                   /* {{VISIBILITY:a}} */)) \
+                   AND (le.conflict_claim_b IS NULL \
+                        OR EXISTS (SELECT 1 FROM claims b WHERE b.id = le.conflict_claim_b \
+                                   /* {{VISIBILITY:b}} */)) \
+                 ORDER BY le.created_at DESC LIMIT $2"
+            ),
+            3,
+        );
+        let mut q = sqlx::query_as::<_, LearningEventRow>(&sql);
+        q = if let Some(id) = challenge_id.or(claim_id) {
+            q.bind(id)
+        } else {
+            q.bind(search_text.map(|text| format!("%{text}%")))
+        };
+        q = q.bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
         }
+        q.fetch_all(executor).await.map_err(DbError::from)
     }
 }

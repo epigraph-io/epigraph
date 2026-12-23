@@ -27,7 +27,7 @@ mod fixture;
 
 use epigraph_core::SemanticLinkType;
 use epigraph_db::repos::SemanticLinkRepository;
-use epigraph_db::{ClaimRepository, EvidenceRepository, MatchCandidateRepo, StructuralRepository};
+use epigraph_db::{ClaimRepository, EvidenceRepository, MatchCandidateRepo};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -319,44 +319,6 @@ async fn evidence_by_relationship_sees_both_spellings(pool: PgPool) {
         read["CONTRADICTS"],
         BTreeSet::from([e_contra]),
         "the contradicting-evidence route must see a lower-case `contradicts` edge"
-    );
-}
-
-/// `StructuralRepository::edge_counts` filters on `COARSE_EDGE_TYPES`
-/// (SCREAMING_SNAKE) and groups by the stored spelling. Both spellings of a
-/// folded relationship must land in ONE coarse bucket; a non-folded pair
-/// (`relates_to` vs `RELATES_TO`) is a different relationship and stays out.
-#[sqlx::test(migrations = "../../migrations")]
-async fn edge_counts_merge_spellings_into_one_coarse_bucket(pool: PgPool) {
-    let (owner, _) = fixture::seed_agent_with_group(&pool, "spelling-structural").await;
-    let a = public_claim(&pool, owner, "structural a", None).await;
-    let b = public_claim(&pool, owner, "structural b", None).await;
-    let c = public_claim(&pool, owner, "structural c", None).await;
-    let none = serde_json::json!({});
-    edge(&pool, a, "claim", b, "claim", "SUPPORTS", none.clone()).await;
-    edge(&pool, a, "claim", c, "claim", "supports", none.clone()).await;
-    edge(&pool, b, "claim", c, "claim", "contradicts", none.clone()).await;
-    edge(&pool, a, "claim", b, "claim", "RELATES_TO", none.clone()).await;
-    edge(&pool, a, "claim", c, "claim", "relates_to", none).await;
-
-    let viewer = fixture::public_viewer(&pool).await;
-    let counts: Vec<(String, i64)> = StructuralRepository::edge_counts(&pool, &viewer, owner)
-        .await
-        .expect("edge_counts");
-
-    // Compared as a Vec, not a map: the merge re-sorts after folding (the SQL
-    // `ORDER BY count DESC` saw `SUPPORTS` and `supports` as 1 each), so the
-    // order contract (count descending, name ascending on a tie) is the
-    // merge's to keep.
-    assert_eq!(
-        counts,
-        vec![
-            ("SUPPORTS".to_string(), 2),
-            ("CONTRADICTS".to_string(), 1),
-            ("RELATES_TO".to_string(), 1),
-        ],
-        "folded spellings share one bucket, ordered by count then name; \
-         lower-case relates_to is not a coarse type"
     );
 }
 

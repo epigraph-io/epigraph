@@ -95,12 +95,14 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "embedding_service_from_env",
         "operator decision D9",
     ),
-    // Owned by 70a92fc5 (the JWT secret's two readers).
-    ("state.rs", "default_jwt_config", "owned by 70a92fc5"),
+    // The constructors' JWT default (backlog 70a92fc5). bin/server.rs serves
+    // with `boot::check_env_gates`' config instead; this read stands for a
+    // library caller that installs none, and carries the refusal of the dev
+    // secret under a production EPIGRAPH_ENV.
     (
-        "routes/search.rs",
-        "key_cursor_mac_key",
-        "owned by 70a92fc5",
+        "state.rs",
+        "default_jwt_config",
+        "the constructors' fail-closed default (70a92fc5)",
     ),
     // `AppState::new(config)`: the lazy-pool constructor documented to panic
     // without DATABASE_URL. No backlog item moves it yet (378ee0c0 names the
@@ -439,4 +441,28 @@ pub fn after_inline() -> String {
             .any(|s| s.file.starts_with("routes/") && s.text.contains("DATABASE_URL")),
         "a #[cfg(test)] module's DATABASE_URL read was scanned"
     );
+}
+
+/// `bin/server.rs` serves with what the boot gates built (backlog 70a92fc5).
+/// Dropping either call still compiles and still boots: the state would keep
+/// its constructor's own JWT default, or a random cursor key that makes every
+/// search cursor a 400 on any other process and after each restart.
+#[test]
+fn the_server_installs_the_gates_jwt_config_and_cursor_key() {
+    let src = std::fs::read_to_string(src_root().join("bin/server.rs")).expect("read server.rs");
+    let code: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+        .collect();
+    for call in [
+        ".with_jwt_config(env.jwt_config)",
+        ".with_search_cursor_key(env.search_cursor_key)",
+    ] {
+        assert_eq!(
+            code.matches(call).count(),
+            1,
+            "bin/server.rs must call `{call}` once"
+        );
+    }
 }

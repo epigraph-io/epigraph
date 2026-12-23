@@ -4,6 +4,9 @@ use epigraph_engine::matching::blocker::{compound_nbhd::CompoundNbhdBlocker, Blo
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
 async fn insert_agent(pool: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(
@@ -50,6 +53,11 @@ async fn insert_cluster_row(pool: &PgPool, claim_id: Uuid, cluster_id: i32, clus
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn returns_co_cluster_candidates(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
     let agent = insert_agent(&pool).await;
     let seed = insert_claim(&pool, agent).await;
     let other1 = insert_claim(&pool, agent).await;
@@ -62,7 +70,10 @@ async fn returns_co_cluster_candidates(pool: PgPool) {
     insert_cluster_row(&pool, other2, cluster_id, cluster_run_id).await;
 
     let b = CompoundNbhdBlocker::new(50);
-    let pairs = b.candidates(&pool, &[seed]).await.expect("candidates");
+    let pairs = b
+        .candidates(&mut session, &[seed])
+        .await
+        .expect("candidates");
 
     let p1 = if seed < other1 {
         (seed, other1)

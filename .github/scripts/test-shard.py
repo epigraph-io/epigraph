@@ -136,7 +136,7 @@ LIGHT_BRANCHES = ("fix/triage-*",)
 # What the light plan runs, in the `source-scans` shard: the ratchets and
 # registers that a parallel burndown PR most often breaks (the ones the staging
 # runs of 2026-11-23..27 had to re-derive or fix), all source scans or catalog
-# checks that run in seconds once built. Their cost is compiling five
+# checks that run in seconds once built. Their cost is compiling six
 # packages' test targets, not running them. A name here that is not a test
 # target of its package fails `check`, so a renamed ratchet fails `plan`
 # instead of the shard.
@@ -147,6 +147,7 @@ LIGHT_TARGETS = {
         "viewer_route_table_lint",
         "viewer_spend_lint",
     ),
+    "epigraph-atlas": ("viewer_calls_register",),
     "epigraph-db": (
         "bba_retract_read_lint",
         "definer_search_path_ratchet",
@@ -228,6 +229,8 @@ WALKERS = {
     "crates/epigraph-crypto/tests/entity_signing_sites.rs": ("crates/*/src/*",),
     # Every read of agent identity columns in every crate's src.
     "crates/epigraph-db/tests/agent_name_disclosure_lint.rs": ("crates/*/src/*",),
+    # No crate's src may name the session setting migration 440 retired.
+    "crates/epigraph-db/tests/borrow_is_only_the_record.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/belief_lint/mod.rs": ("crates/*/src/*", "scripts/*"),
     "crates/epigraph-db/tests/custodian_role.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/edge_writer_signing_ratchet.rs": ("crates/*/src/*",),

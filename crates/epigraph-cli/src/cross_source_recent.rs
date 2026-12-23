@@ -32,7 +32,8 @@
 //! claim whose embed-on-write failed would get only the non-embedding
 //! blockers and then be stamped, hiding it from the default sweep for 7 days
 //! after `embed_backfill` gives it a vector; left unstamped, it stays due
-//! until it is embedded or ages out to the default sweep.
+//! until it is embedded. The default sweep passes over it for the same reason
+//! (see [`select_due_seeds`]), so ageing out of the window does not lose it.
 //!
 //! The selection and the run-then-stamp step live here, not in the binary, so
 //! a test can drive exactly what the binary runs with a mock verifier.
@@ -139,8 +140,8 @@ pub async fn select_recent_seeds(
     .await
 }
 
-/// The default sweep's seed selection: current claims never scanned or last
-/// scanned over 7 days ago, newest first, at most `limit`. Recent claims go
+/// The default sweep's seed selection: current, embedded claims never scanned
+/// or last scanned over 7 days ago, newest first, at most `limit`. Recent claims go
 /// first so newly ingested material gets attention before the older
 /// unscanned tail, which a backfill pass can take.
 ///
@@ -151,6 +152,12 @@ pub async fn select_recent_seeds(
 /// stamped either, so `find_cross_source_matches` keeps reporting it as
 /// never swept, which it is.
 ///
+/// A claim with no `embedding` is not taken either. The nearest-neighbour
+/// blocker has no vector to rank by for it and returns arbitrary claims, and
+/// the stamp would then hide it for 7 days after its embedding arrives. Left
+/// unstamped, it is due as soon as it is embedded. `embedding` is the column
+/// the matcher reads; `embedding_3072` does not make a claim matchable.
+///
 /// # Errors
 /// The query failing.
 pub async fn select_due_seeds(pool: &PgPool, limit: i64) -> sqlx::Result<Vec<Uuid>> {
@@ -159,6 +166,7 @@ pub async fn select_due_seeds(pool: &PgPool, limit: i64) -> sqlx::Result<Vec<Uui
          WHERE COALESCE(is_current, true) = true
            AND (last_match_scan_at IS NULL
                 OR last_match_scan_at < now() - INTERVAL '7 days')
+           AND embedding IS NOT NULL
            AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($2::text[]))
          ORDER BY created_at DESC
          LIMIT $1",
@@ -185,8 +193,9 @@ pub struct SweepInputs {
 
 /// Run the matcher over `seeds`, then (when `inputs.stamp`) stamp them so the
 /// next sweep moves forward. A pipeline error returns before the stamp, so a
-/// failed run leaves its seeds due. The pair scorer reads on `scorer`, the
-/// sweep's maintenance session (its connection and bypass viewer together).
+/// failed run leaves its seeds due. The blockers and the pair scorer both read
+/// on `scorer`, the sweep's maintenance session (its connection and bypass
+/// viewer together).
 ///
 /// # Errors
 /// `run_pipeline` failing, or the stamp update failing.

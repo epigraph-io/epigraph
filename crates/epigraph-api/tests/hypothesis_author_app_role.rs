@@ -1,7 +1,7 @@
 //! A hypothesis is authored by its caller (backlog 2e64b8a2), on the
 //! APPLICATION ROLE.
 //!
-//! `POST /api/v1/hypothesis` takes `agent_id` by the rule spans, events and
+//! `POST /api/v1/hypothesis` takes `agent_id` by the rule events and
 //! `POST /api/v1/edges` apply (`AgentRepository::speaks_for`):
 //!
 //! * omitted, or the caller itself: the caller is the author;

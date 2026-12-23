@@ -977,7 +977,7 @@ impl EvidenceRepository {
     /// `/* {EDGE_VISIBILITY:ed} */` spelling (PR-13) while `e` — `evidence`, not
     /// `edges` — keeps the plain one. This statement is the reason the edge
     /// fragment needs its own marker rather than an alias-keyed dispatch: `e`
-    /// names `evidence` here and `edges` in `repos/structural.rs`.
+    /// names `evidence` here and `edges` in `repos/atlas_leaf.rs`.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.

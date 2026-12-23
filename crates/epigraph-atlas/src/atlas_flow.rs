@@ -15,7 +15,7 @@
 //! The strength of one stored edge row is its own stored strength
 //! (`properties.strength`, a number in [0, 1]) when it has one, else the
 //! belief engine's per-relationship transmission factor
-//! ([`crate::sheaf::restriction_kind`], the profile the edge-factor wire
+//! ([`epigraph_engine::sheaf::restriction_kind`], the profile the edge-factor wire
 //! uses). Several stored rows of one (source, target, relationship) take the
 //! largest weight among them.
 //!
@@ -55,10 +55,9 @@ use epigraph_db::repos::atlas_flow::{EvidenceMassRow, FlowInputs};
 use epigraph_db::repos::atlas_leaf::{LeafEdgeOrigin, LeafNodeKind, LeafNodeSet};
 use epigraph_db::repos::atlas_map::AtlasMap;
 use epigraph_db::{AtlasFlowRepository, DbError, Viewer};
+use epigraph_engine::edge_factor::resolve_hypothesis_index;
+use epigraph_engine::sheaf::{restriction_kind, RestrictionKind};
 use uuid::Uuid;
-
-use crate::edge_factor::resolve_hypothesis_index;
-use crate::sheaf::{restriction_kind, RestrictionKind};
 
 /// Claim-to-claim relationships whose belief flows forward (sign +1),
 /// lower-cased.

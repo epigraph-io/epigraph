@@ -39,7 +39,6 @@ const QUERY_ONLY: &[(&str, usize, &str)] = &[
         2,
         "the similar-claims and method-search query vectors",
     ),
-    ("routes/gaps.rs", 1, "the gap-analysis search vector"),
     (
         "routes/mcp_twins.rs",
         1,
@@ -62,7 +61,6 @@ const QUERY_ONLY: &[(&str, usize, &str)] = &[
         "the neighbourhood query; the shared create stores the vector only under \
          may_store_embeddings() (checked below)",
     ),
-    ("routes/voids.rs", 2, "the void and density query vectors"),
     (
         "routes/workflows.rs",
         2,

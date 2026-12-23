@@ -29,7 +29,7 @@
 //!   every HTTP route and MCP tool that returns evidence content reaches it
 //!   through one of these, with the request's `Viewer`
 //!   (`routes/crud.rs`, `routes/edges.rs`, `routes/rag.rs`, `routes/claims.rs`,
-//!   `routes/graph_query_utils.rs`, `routes/staging.rs`). PROBED below.
+//!   `routes/graph_query_utils.rs`). PROBED below.
 //! * a `derived_from` edge from a survivor claim to every evidence row of the
 //!   old claim, hidden ones included (what the since-removed
 //!   `ClaimRepository::inherit_evidence` wrote); PROBED in

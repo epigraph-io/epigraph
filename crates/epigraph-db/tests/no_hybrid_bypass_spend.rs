@@ -162,6 +162,8 @@ const FOREIGN_POOLS: &[&str] = &[
 /// version of this.
 const SCAN_ROOTS: &[&str] = &[
     "../epigraph-api/src",
+    // `atlas_flow`, moved out of `epigraph-engine/src` (backlog f5b980b5).
+    "../epigraph-atlas/src",
     "../epigraph-cli/src",
     "../epigraph-db/src",
     "../epigraph-embeddings/src",

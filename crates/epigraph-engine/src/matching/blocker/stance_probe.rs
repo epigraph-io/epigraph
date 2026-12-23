@@ -15,9 +15,10 @@
 
 use super::{canonical, Blocker, CandidatePair};
 use async_trait::async_trait;
+use epigraph_db::repos::match_blocker::MatchBlockerRepository;
+use epigraph_db::MaintenanceSession;
 use epigraph_embeddings::EmbeddingService;
 use regex::{Captures, Regex};
-use sqlx::PgPool;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use uuid::Uuid;
@@ -360,7 +361,7 @@ impl StanceProbeBlocker {
     /// seeds as scanned on success, so a skipped probe stage would hide those
     /// seeds' contradictions until their next scan.
     pub async fn prepare(
-        pool: &PgPool,
+        session: &mut MaintenanceSession<'_>,
         embedder: &dyn EmbeddingService,
         seeds: &[Uuid],
         top_k: usize,
@@ -369,12 +370,8 @@ impl StanceProbeBlocker {
         if seeds.is_empty() {
             return Ok((Self::from_probe_vectors(top_k, Vec::new()), stats));
         }
-        let rows: Vec<(Uuid, String, Option<i32>)> = sqlx::query_as(
-            "SELECT id, content, vector_dims(embedding) FROM claims WHERE id = ANY($1)",
-        )
-        .bind(seeds)
-        .fetch_all(pool)
-        .await?;
+        let (conn, viewer) = session.split();
+        let rows = MatchBlockerRepository::probe_seeds(conn, viewer, seeds).await?;
 
         // (seed, seed's stored dimension, probe text)
         let mut texts: Vec<(Uuid, usize, String)> = Vec::new();
@@ -429,7 +426,7 @@ impl StanceProbeBlocker {
 impl Blocker for StanceProbeBlocker {
     async fn candidates(
         &self,
-        pool: &PgPool,
+        session: &mut MaintenanceSession<'_>,
         seeds: &[Uuid],
     ) -> Result<Vec<CandidatePair>, sqlx::Error> {
         let wanted: HashSet<Uuid> = seeds.iter().copied().collect();
@@ -438,21 +435,16 @@ impl Blocker for StanceProbeBlocker {
             if !wanted.contains(seed) {
                 continue;
             }
-            // Same shape as `EmbeddingAnnBlocker`: a constant operand against
-            // `embedding` so the planner can use the HNSW cosine index.
-            let neighbors: Vec<(Uuid,)> = sqlx::query_as(
-                "SELECT id FROM claims
-                 WHERE id <> $1
-                   AND embedding IS NOT NULL
-                 ORDER BY embedding <=> $2::vector
-                 LIMIT $3",
+            let (conn, viewer) = session.split();
+            let neighbors = MatchBlockerRepository::nearest_to_vector(
+                conn,
+                viewer,
+                *seed,
+                &epigraph_db::pgvector_literal(vector),
+                i64::try_from(self.top_k).unwrap_or(i64::MAX),
             )
-            .bind(seed)
-            .bind(epigraph_db::pgvector_literal(vector))
-            .bind(i64::try_from(self.top_k).unwrap_or(i64::MAX))
-            .fetch_all(pool)
             .await?;
-            for (nbr,) in neighbors {
+            for nbr in neighbors {
                 if let Some(p) = canonical(*seed, nbr) {
                     out.push(p);
                 }

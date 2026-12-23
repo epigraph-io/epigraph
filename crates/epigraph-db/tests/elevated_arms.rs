@@ -1171,6 +1171,59 @@ async fn applied_cascade_rows_are_read_by_custodians_not_by_their_trigger(pool: 
     );
 }
 
+/// Migration 445 (backlog ab53f23d): no custodian's application session reads
+/// the record of the themes a privatization seal touched: unarmed, armed, or
+/// ELEVATED. Elevated is the arm that needs its own test: 126's
+/// `security_events_elevated_read` is a permissive policy beside
+/// `security_events_read`, so a narrowing written into the latter alone would
+/// leave it open. The other unattributed event is the calibration that each
+/// session's admin arm answers.
+///
+/// Verified to fail without 445 (P reads the record unarmed), and with 445's
+/// read policy replaced by the same conjunct inside `security_events_read`
+/// (P elevated reads it).
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_custodian_session_reads_a_seals_touched_theme_record(pool: PgPool) {
+    let p = holder(&pool, "seal-record-p", 23).await;
+    let mut ids = Vec::new();
+    for event_type in [
+        epigraph_db::repos::privatization::SEAL_THEMES_TOUCHED_EVENT,
+        "test.seal_record_control",
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO security_events (event_type, agent_id, success, details) \
+             VALUES ($1, NULL, true, '{}'::jsonb) RETURNING id",
+        )
+        .bind(event_type)
+        .fetch_one(&pool)
+        .await
+        .expect("an unattributed event");
+        ids.push(id);
+    }
+    let s = scoped(&pool).await;
+    let live = session(&pool, &p).await;
+    let (elevated, plain) = viewers(&pool, &p, live).await;
+
+    let mut conn = app_conn(&s, &plain).await;
+    let unarmed = read_events(&mut conn, &ids).await;
+    release(conn).await;
+    assert_eq!(
+        unarmed,
+        [0, 1],
+        "unarmed, P reads the control event and not the seal's record"
+    );
+
+    set_switch(&pool, true).await;
+    let mut conn = app_conn(&s, &elevated).await;
+    let armed_elevated = read_events(&mut conn, &ids).await;
+    release(conn).await;
+    assert_eq!(
+        armed_elevated,
+        [0, 1],
+        "armed, P elevated reads the control event and not the seal's record"
+    );
+}
+
 // =====================================================================
 // ADM02 follows the admin-scope switch (plan EL-10)
 // =====================================================================

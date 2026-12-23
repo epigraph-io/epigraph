@@ -52,7 +52,8 @@ from maintenance_dsn import maintenance_dsn
 import theme_lib
 
 
-JUDGE_MODEL = "claude-haiku-4-5"  # informational only; the CLI picks the model
+# The model the judge runs on, and the `judge_model` stored on each edge.
+JUDGE_MODEL = "claude-haiku-5-5"
 
 # The anchor_label stored on an INSTANTIATES edge when the paper claim or its
 # target's text is not public (stored_anchor_label). Not derived from any text.
@@ -177,7 +178,7 @@ def hnsw_review_l2_candidates(conn, claim_id: str, top_k: int = 8, min_sim: floa
 def judge_via_claude(paper_text: str, label: str, description: str) -> dict:
     prompt = JUDGE_PROMPT.format(paper=paper_text[:1500], label=label[:60], description=description[:250])
     proc = subprocess.run(
-        ["claude", "-p", prompt, "--output-format", "json"],
+        ["claude", "-p", prompt, "--output-format", "json", "--model", JUDGE_MODEL],
         capture_output=True, text=True, timeout=90, check=False,
     )
     if proc.returncode != 0:
@@ -252,7 +253,14 @@ def mark_anchored(api: EpiGraphClient, claim_id: str) -> None:
 
 
 def anchor_one(conn, api: EpiGraphClient, claim: dict, layer: str, top_k: int, min_sim: float,
-               maybe_threshold: float, dry_run: bool) -> None:
+               maybe_threshold: float, dry_run: bool) -> tuple[int, int]:
+    """Judge one claim's candidates and store the anchors.
+
+    Returns (judge calls made, judge calls failed). A failed call is not a
+    verdict, so a claim with one keeps no `anchored_at` and stays on the
+    work-list. The anchors its other candidates earned are still stored; the
+    edges are idempotent, so the re-run can repeat them.
+    """
     cid = str(claim["id"])
     content = claim["content"] or ""
     doc_type = claim["doc_type"] or "frontier"
@@ -269,26 +277,32 @@ def anchor_one(conn, api: EpiGraphClient, claim: dict, layer: str, top_k: int, m
         print(f"[noshort] {cid} :: {content[:60]}")
         if not dry_run:
             mark_anchored(api, cid)
-        return
+        return 0, 0
 
+    failed = 0
     verdicts: list[tuple[str, dict, dict]] = []
     for layer_name, cand in targets:
         try:
             v = judge_via_claude(content, cand["label"] or "", cand["description"] or "")
         except Exception as e:
             print(f"[err] {cid} -> {cand['id']}: {e}", file=sys.stderr)
+            failed += 1
             continue
         verdicts.append((layer_name, cand, v))
+    if failed:
+        print(f"[unjudged] {cid}: {failed} of {len(targets)} judge calls failed; "
+              "not marked as anchored", file=sys.stderr)
 
     yes_or_strong_maybe = [
         (ln, c, v) for ln, c, v in verdicts
         if v["verdict"] == "yes" or (v["verdict"] == "maybe" and float(v.get("confidence", 0)) >= maybe_threshold)
     ]
     if not yes_or_strong_maybe:
-        print(f"[noanchor] {cid} :: {content[:60]}")
-        if not dry_run:
-            mark_anchored(api, cid)
-        return
+        if not failed:
+            print(f"[noanchor] {cid} :: {content[:60]}")
+            if not dry_run:
+                mark_anchored(api, cid)
+        return len(targets), failed
 
     yes_or_strong_maybe.sort(key=lambda t: float(t[2].get("confidence", 0)), reverse=True)
     primary_layer, primary_cand, primary_verdict = yes_or_strong_maybe[0]
@@ -298,7 +312,7 @@ def anchor_one(conn, api: EpiGraphClient, claim: dict, layer: str, top_k: int, m
           f"{primary_verdict.get('refined_anchor_label', '')[:50]}")
 
     if dry_run:
-        return
+        return len(targets), failed
 
     # Primary: textbook theme → theme_id; review L2 → INSTANTIATES only (no theme_id flip).
     if primary_layer == "textbook":
@@ -325,11 +339,13 @@ def anchor_one(conn, api: EpiGraphClient, claim: dict, layer: str, top_k: int, m
                                  float(v.get("confidence", 0.5)),
                                  stored_anchor_label(claim, cand, v))
 
-    mark_anchored(api, cid)
+    if not failed:
+        mark_anchored(api, cid)
+    return len(targets), failed
 
 
-def anchor_worker(claim: dict, args: argparse.Namespace, api: EpiGraphClient) -> None:
-    """Worker for one paper claim.
+def anchor_worker(claim: dict, args: argparse.Namespace, api: EpiGraphClient) -> tuple[int, int]:
+    """Worker for one paper claim. Returns anchor_one's judge-call counts.
 
     Opens its own psycopg2 connection (psycopg2 connections are not
     thread-safe). The shared EpiGraphClient is safe to share across threads
@@ -340,8 +356,8 @@ def anchor_worker(claim: dict, args: argparse.Namespace, api: EpiGraphClient) ->
     conn.autocommit = False
     try:
         try:
-            anchor_one(conn, api, claim, args.layer, args.top_k, args.min_sim,
-                       args.maybe_threshold, args.dry_run)
+            return anchor_one(conn, api, claim, args.layer, args.top_k, args.min_sim,
+                              args.maybe_threshold, args.dry_run)
         except Exception:
             conn.rollback()
             raise
@@ -381,16 +397,23 @@ def main() -> int:
     print(f"Anchoring {len(claims)} paper L{args.level} claims (layer={args.layer}). "
           f"Concurrency: {args.concurrency}")
 
+    judged = failed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as ex:
         futures = {ex.submit(anchor_worker, c, args, api): c for c in claims}
         for fut in concurrent.futures.as_completed(futures):
             try:
-                fut.result()
+                claim_judged, claim_failed = fut.result()
+                judged += claim_judged
+                failed += claim_failed
             except Exception as e:
                 cid = str(futures[fut].get("id", "?"))
                 print(f"[fatal] {cid}: {e}", file=sys.stderr)
 
-    return 0
+    if failed:
+        print(f"{failed} of {judged} judge calls failed; the claims they belong to "
+              "are not marked and the next run judges them again.", file=sys.stderr)
+    # No verdict at all means the judge is unavailable, not that nothing matched.
+    return 1 if judged and failed == judged else 0
 
 
 if __name__ == "__main__":

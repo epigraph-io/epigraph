@@ -2318,9 +2318,9 @@ async fn app_view(
 /// unchanged.
 ///
 /// The session is the seal target group's member (the fixture's author, who
-/// is not an instance admin). An instance admin's session reads every
-/// `security_events` row, this one included (see
-/// `SEAL_THEMES_TOUCHED_EVENT`); that is not covered here.
+/// is not an instance admin). An instance admin's is
+/// `an_instance_admin_does_not_read_the_themes_its_seal_touched`, and an
+/// elevated one's is in `elevated_arms.rs`.
 ///
 /// Calibrations: the member's application session reads the theme row (so
 /// "unchanged" is not "unreadable") and reads its OWN security events (so
@@ -2403,15 +2403,299 @@ async fn a_seal_records_the_themes_it_touched_where_only_maintenance_reads_them(
     );
 }
 
-/// The relabel script reads the record the seal writes: its event type and
-/// details key are the Rust constants' text (backlog ab53f23d). The script's
+/// Migration 445 (backlog ab53f23d): the seal routes require an instance
+/// admin, and that admin's own application session does not read which themes
+/// the seal touched, though it reads every other unattributed event. The seal
+/// itself runs as `epigraph_maintenance` here, under row security, so this
+/// also proves that 445's insert policy admits the real writer, and its read
+/// policy the relabel run's session.
+///
+/// Verified to fail without 445: the admin's session reads the record.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_instance_admin_does_not_read_the_themes_its_seal_touched(pool: PgPool) {
+    use epigraph_db::repos::privatization::SEAL_THEMES_TOUCHED_EVENT;
+    const CONTROL_EVENT: &str = "test.ab53f23d_admin_control";
+
+    let world = seed_world(&pool).await;
+    viewer_fixture::make_custodian(&pool, world.author).await;
+    let sealed = seed_sealable_claim(&pool, &world, "sealed by an instance admin").await;
+    let touched = seed_theme(&pool, "seal-record-admin").await;
+    place_in_theme(&pool, sealed, touched, 0).await;
+    recompute(&pool, touched).await;
+    let items = [seal_payload(&pool, sealed).await];
+    // The migrations grant the role no DELETE on the tables a seal empties
+    // (`docs/deploy.md`, "The maintenance role's grants"); the deployment's
+    // sealing login has it. Row security still applies to the role.
+    sqlx::query("GRANT DELETE ON ALL TABLES IN SCHEMA public TO epigraph_maintenance")
+        .execute(&pool)
+        .await
+        .expect("what a sealing login holds beyond the migrations' grants");
+
+    let group = world.group;
+    let recorded: i64 =
+        viewer_fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            let done =
+                PrivatizationRepository::seal_claims_conn(&mut tx, group, EPOCH, &items, None)
+                    .await
+                    .expect("the maintenance role seals under row security");
+            assert_eq!(done, vec![sealed]);
+            sqlx::query(
+                "INSERT INTO security_events (event_type, agent_id, success, details) \
+                 VALUES ($1, NULL, true, '{}'::jsonb)",
+            )
+            .bind(CONTROL_EVENT)
+            .execute(&mut *tx)
+            .await
+            .expect("an unattributed control event");
+            tx.commit().await.expect("commit the seal");
+            let n =
+                sqlx::query_scalar("SELECT count(*) FROM security_events WHERE event_type = $1")
+                    .bind(SEAL_THEMES_TOUCHED_EVENT)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("read the record as the maintenance role");
+            (conn, n)
+        })
+        .await;
+    assert_eq!(recorded, 1, "the maintenance role reads the seal's record");
+
+    let (_, control) = app_view(&pool, world.author, touched, CONTROL_EVENT).await;
+    assert_eq!(
+        control, 1,
+        "CALIBRATION: the custodian's application session reads an unattributed event, so its \
+         standing admin arm is live"
+    );
+    let (_, record) = app_view(&pool, world.author, touched, SEAL_THEMES_TOUCHED_EVENT).await;
+    assert_eq!(
+        record, 0,
+        "the sealing admin's own application session must not read which themes the seal touched"
+    );
+}
+
+/// Migration 445 (backlog ab53f23d): an application session cannot write a
+/// touched-theme record, unattributed or as itself, nor a look-alike that
+/// differs in case or surrounding blanks. Calibration: the same session
+/// writes the same unattributed row under another `privatization.` type, so
+/// neither the grant nor the prefix is what refuses.
+///
+/// Verified to fail without 445: every one of the inserts is admitted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_application_session_cannot_forge_a_touched_theme_record(pool: PgPool) {
+    use epigraph_db::repos::privatization::{
+        SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
+    };
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "seal-record-forger").await;
+    for (event_type, author, admitted) in [
+        ("privatization.test_control".to_string(), None, true),
+        (SEAL_THEMES_TOUCHED_EVENT.to_string(), None, false),
+        (SEAL_THEMES_TOUCHED_EVENT.to_string(), Some(agent), false),
+        (SEAL_THEMES_TOUCHED_EVENT.to_uppercase(), None, false),
+        (format!(" {SEAL_THEMES_TOUCHED_EVENT} "), None, false),
+    ] {
+        let p = pool.clone();
+        let label = format!("{event_type:?} as {author:?}");
+        let result = viewer_fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+            stamp_as(&mut conn, &p, agent).await;
+            let r = sqlx::query(
+                "INSERT INTO security_events (event_type, agent_id, success, details) \
+                 VALUES ($1, $2, true, jsonb_build_object($3::text, jsonb_build_array($4::uuid)))",
+            )
+            .bind(event_type)
+            .bind(author)
+            .bind(SEAL_TOUCHED_THEME_IDS_KEY)
+            .bind(Uuid::new_v4())
+            .execute(&mut *conn)
+            .await;
+            (conn, r)
+        })
+        .await;
+        let code = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.as_database_error())
+            .and_then(|e| e.code().map(|c| c.to_string()));
+        if admitted {
+            assert!(
+                result.is_ok(),
+                "CALIBRATION: {label} is admitted: {result:?}"
+            );
+        } else {
+            assert_eq!(code.as_deref(), Some("42501"), "{label}: {result:?}");
+        }
+    }
+}
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+/// Migrate `pool` through `max`.
+async fn migrate_to(pool: &PgPool, max: i64) {
+    let migrator = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= max)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    };
+    let mut conn = pool.acquire().await.expect("acquire");
+    migrator.run(&mut *conn).await.expect("migrate");
+    // 001's pg_dump header leaves session-level SETs behind.
+    sqlx::query("RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("RESET ALL");
+}
+
+/// Every policy on `security_events`, with its kind, command, roles and both
+/// expressions.
+async fn security_event_policies(pool: &PgPool) -> std::collections::BTreeSet<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT p.polname || ' ' || p.polcmd::text || ' ' || p.polpermissive::text || ' ' \
+                || p.polroles::text || ' ' \
+                || coalesce(pg_get_expr(p.polqual, p.polrelid), '-') || ' ' \
+                || coalesce(pg_get_expr(p.polwithcheck, p.polrelid), '-') \
+           FROM pg_policy p WHERE p.polrelid = 'public.security_events'::regclass",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("policies")
+    .into_iter()
+    .collect()
+}
+
+/// `docs/runbooks/445-undo.sql`, run twice, returns `security_events`'
+/// policies to those below 445, and 445 re-applies to the same state, twice.
+/// 445 only adds policies: every one that existed is unchanged.
+#[sqlx::test(migrations = false)]
+async fn the_445_undo_restores_the_policies_below_445(pool: PgPool) {
+    let repo_file = |rel: &str| {
+        let path = format!("{}/../../{rel}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    migrate_to(&pool, 444).await;
+    let before = security_event_policies(&pool).await;
+    migrate_to(&pool, 445).await;
+    let through = security_event_policies(&pool).await;
+    assert!(before.is_subset(&through), "445 changes no existing policy");
+    assert_eq!(
+        through.difference(&before).count(),
+        2,
+        "CALIBRATION: 445 adds two policies"
+    );
+
+    let undo = repo_file("docs/runbooks/445-undo.sql");
+    for run in ["first", "second"] {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
+        assert_eq!(security_event_policies(&pool).await, before, "{run} run");
+    }
+    let up = repo_file("migrations/445_seal_theme_record_maintenance_only.sql");
+    for run in ["first", "second"] {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::raw_sql(&up)
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} re-run of 445 applies: {e}"));
+        tx.commit().await.expect("commit");
+        assert_eq!(
+            security_event_policies(&pool).await,
+            through,
+            "{run} re-run"
+        );
+    }
+}
+
+/// A seal stamps its record with the time it writes it, not with its
+/// transaction's start (backlog ab53f23d): a clock reading taken AFTER the
+/// seal's transaction began and before it took the privatization lock is
+/// earlier than the record. That is what lets a relabel run hand its own
+/// reading to the next run as the cutoff. The lock is the one the script
+/// takes: it is free before `begin_batch_conn` and held until the commit.
+///
+/// Verified to fail with the column default (`now()`) as the stamp.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_stamps_its_theme_record_when_it_writes_it(pool: PgPool) {
+    use epigraph_db::repos::privatization::{PRIVATIZATION_LOCK_KEY, SEAL_THEMES_TOUCHED_EVENT};
+
+    /// Whether another session could take the privatization lock now.
+    async fn lock_is_free(pool: &PgPool) -> bool {
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext($1))")
+            .bind(PRIVATIZATION_LOCK_KEY)
+            .fetch_one(pool)
+            .await
+            .expect("try the lock")
+    }
+
+    let world = seed_world(&pool).await;
+    let sealed = seed_sealable_claim(&pool, &world, "sealed by a slow transaction").await;
+    let touched = seed_theme(&pool, "seal-record-stamp").await;
+    place_in_theme(&pool, sealed, touched, 0).await;
+    recompute(&pool, touched).await;
+    let items = [seal_payload(&pool, sealed).await];
+
+    let mut tx = pool.begin().await.expect("begin the seal");
+    sqlx::query("SELECT now()")
+        .execute(&mut *tx)
+        .await
+        .expect("fix the seal transaction's start");
+    assert!(lock_is_free(&pool).await, "no batch holds the lock yet");
+    let cutoff: String = sqlx::query_scalar("SELECT clock_timestamp()::text")
+        .fetch_one(&pool)
+        .await
+        .expect("a relabel run's cutoff, on another connection");
+    PrivatizationRepository::begin_batch_conn(&mut tx)
+        .await
+        .expect("take the privatization lock");
+    PrivatizationRepository::seal_claims_conn(&mut tx, world.group, EPOCH, &items, None)
+        .await
+        .expect("seal");
+    assert!(
+        !lock_is_free(&pool).await,
+        "the seal holds the lock past the record's write"
+    );
+    let began_before: bool = sqlx::query_scalar("SELECT now() < $1::timestamptz")
+        .bind(&cutoff)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the seal's start");
+    tx.commit().await.expect("commit the seal");
+    assert!(
+        began_before,
+        "CALIBRATION: the seal's transaction began before the cutoff"
+    );
+
+    let selected: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events \
+          WHERE event_type = $1 AND created_at >= $2::timestamptz",
+    )
+    .bind(SEAL_THEMES_TOUCHED_EVENT)
+    .bind(&cutoff)
+    .fetch_one(&pool)
+    .await
+    .expect("read the record from the cutoff");
+    assert_eq!(
+        selected, 1,
+        "the next run's cutoff selects the seal's record"
+    );
+}
+
+/// The relabel script reads the record the seal writes: its event type,
+/// details key and lock are the Rust constants' text (backlog ab53f23d). The script's
 /// own test (`tests/theme/test_label_sealed_since.py`) seeds rows with the
 /// script's constants, so without this pin the two halves could each pass
 /// while naming different records.
 #[test]
 fn the_relabel_script_reads_the_record_the_seal_writes() {
     use epigraph_db::repos::privatization::{
-        SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
+        PRIVATIZATION_LOCK_KEY, SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
     };
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -2421,6 +2705,7 @@ fn the_relabel_script_reads_the_record_the_seal_writes() {
     for (name, want) in [
         ("SEAL_THEMES_TOUCHED_EVENT", SEAL_THEMES_TOUCHED_EVENT),
         ("SEAL_TOUCHED_THEME_IDS_KEY", SEAL_TOUCHED_THEME_IDS_KEY),
+        ("PRIVATIZATION_LOCK_KEY", PRIVATIZATION_LOCK_KEY),
     ] {
         let prefix = format!("{name} = \"");
         let line = text

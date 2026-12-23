@@ -2,7 +2,8 @@
 
 use super::{canonical, Blocker, CandidatePair};
 use async_trait::async_trait;
-use sqlx::PgPool;
+use epigraph_db::repos::match_blocker::MatchBlockerRepository;
+use epigraph_db::MaintenanceSession;
 use uuid::Uuid;
 
 pub struct CompoundNbhdBlocker {
@@ -19,25 +20,20 @@ impl CompoundNbhdBlocker {
 impl Blocker for CompoundNbhdBlocker {
     async fn candidates(
         &self,
-        pool: &PgPool,
+        session: &mut MaintenanceSession<'_>,
         seeds: &[Uuid],
     ) -> Result<Vec<CandidatePair>, sqlx::Error> {
         let mut out = Vec::new();
         for &seed in seeds {
-            let nbrs: Vec<(Uuid,)> = sqlx::query_as(
-                "SELECT cc2.claim_id
-                 FROM claim_clusters cc1
-                 JOIN claim_clusters cc2
-                      ON cc2.cluster_id = cc1.cluster_id
-                     AND cc2.claim_id <> cc1.claim_id
-                 WHERE cc1.claim_id = $1
-                 LIMIT $2",
+            let (conn, viewer) = session.split();
+            let nbrs = MatchBlockerRepository::cluster_mates(
+                conn,
+                viewer,
+                seed,
+                self.per_cluster_cap as i64,
             )
-            .bind(seed)
-            .bind(self.per_cluster_cap as i64)
-            .fetch_all(pool)
             .await?;
-            for (n,) in nbrs {
+            for n in nbrs {
                 if let Some(p) = canonical(seed, n) {
                     out.push(p);
                 }

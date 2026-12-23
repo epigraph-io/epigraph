@@ -167,7 +167,6 @@ const REGISTER: &[(&str, &str, Tag)] = &[
     ("crates/epigraph-api/src/routes/belief.rs", "top_divergence", Tag::Todo { pr: "PR-R1b", why: "REST top divergence lists compound BetP divergence rows; SPEC §7.2 derived, see leaves" }),
     ("crates/epigraph-api/src/routes/computation.rs", "apply_bp_updates", Tag::Writer("BP apply writes the cache columns from BP marginals; PR-1 refuses it by default and skips compounds (SPEC D4)")),
     ("crates/epigraph-api/src/routes/experiments.rs", "hypothesize", Tag::Todo { pr: "PR-R5", why: "reads Bel/Pl of semantic_search_flat rows; SPEC §7.2 atoms by cache, compounds by BeliefView" }),
-    ("crates/epigraph-api/src/routes/gaps.rs", "gap_analysis", Tag::Todo { pr: "PR-R5", why: "picks work by ignorance from semantic_search_flat rows with a truth_value fallback; SPEC §7.2 excludes compounds" }),
     ("crates/epigraph-api/src/routes/graph.rs", "expand", Tag::Todo { pr: "PR-R3", why: "graph expand serves cluster node BetP; SPEC §7.2 graph view derives compound nodes per viewer" }),
     ("crates/epigraph-api/src/routes/graph_neighborhood.rs", "atomic_response", Tag::Todo { pr: "PR-R3", why: "graph neighbourhood node BetP; SPEC §7.2 graph view" }),
     ("crates/epigraph-api/src/routes/graph_neighborhood.rs", "compound_response", Tag::Todo { pr: "PR-R3", why: "graph neighbourhood compound node BetP is the compound's own cache; SPEC §7.2 derived per viewer" }),
@@ -217,7 +216,6 @@ const REGISTER: &[(&str, &str, Tag)] = &[
     ("crates/epigraph-db/src/repos/scoped_belief.rs", "upsert", Tag::Writer("writes ds_combined_beliefs rows (SPEC §8 T3 floor-row writer); reads none")),
     ("crates/epigraph-db/src/repos/sheaf.rs", "get_claim_neighbor_betp_pairs", Tag::Todo { pr: "PR-M1", why: "sheaf neighbour BetP pairs include compound endpoints; SPEC §7.2" }),
     ("crates/epigraph-db/src/repos/sheaf.rs", "get_epistemic_edge_pairs", Tag::Todo { pr: "PR-M1", why: "sheaf edge pairs include compound endpoints; SPEC §7.2" }),
-    ("crates/epigraph-db/src/repos/structural.rs", "belief_intervals", Tag::Todo { pr: "PR-M2", why: "structural belief intervals over claims, compounds included; SPEC §7.2 excludes compounds" }),
     ("crates/epigraph-db/src/repos/supersede_delta.rs", "claim_cache_rows", Tag::ByDesign("operator ruling (2026-11-17) and backlog 5a4d94b7 (2026-11-24): stays role-blind by design; the supersede dry-run delta (supersede SPEC §11 K0) must read the raw cache the supersede cascade's repair recomputes, compounds included, to report old beside new (the read moved out of epigraph-engine's delta_block by backlog c6a964f8); it serves no belief")),
     ("crates/epigraph-db/src/repos/workflow.rs", "find_by_embedding", Tag::ByDesign("operator ruling (2026-11-17): stays role-blind by design; procedural: a workflow claim's truth_value is a lifecycle marker, not a belief, and workflow trees are out of the atom-level belief program (SPEC §4.1 W11); workflow search gated and scored on it")),
     ("crates/epigraph-db/src/repos/workflow.rs", "find_by_text", Tag::ByDesign("operator ruling (2026-11-17): stays role-blind by design; procedural: a workflow claim's truth_value is a lifecycle marker, not a belief, and workflow trees are out of the atom-level belief program (SPEC §4.1 W11); workflow search gated and scored on it")),
@@ -932,9 +930,8 @@ fn the_scan_reads_both_trees() {
 }
 
 /// Every reader SPEC §7.2 names by path, and that reads belief on this tree,
-/// is measured. (`voids.rs` is named there too but reads only similarity and
-/// statement text from its `semantic_search_flat` rows, so it is absent by
-/// measurement, not by omission.)
+/// is measured. (`gaps.rs`, `voids.rs` and `structural.rs` are named there too
+/// and are absent because they were deleted, backlog a9ef44ac.)
 #[test]
 fn the_spec_named_readers_are_measured() {
     let measured = measure(&rust_sources(), &script_sources());
@@ -943,7 +940,6 @@ fn the_spec_named_readers_are_measured() {
             "crates/epigraph-api/src/routes/search.rs",
             "semantic_search",
         ),
-        ("crates/epigraph-api/src/routes/gaps.rs", "gap_analysis"),
         (
             "crates/epigraph-api/src/routes/experiments.rs",
             "hypothesize",
@@ -991,10 +987,6 @@ fn the_spec_named_readers_are_measured() {
         (
             "crates/epigraph-db/src/repos/sheaf.rs",
             "get_epistemic_edge_pairs",
-        ),
-        (
-            "crates/epigraph-db/src/repos/structural.rs",
-            "belief_intervals",
         ),
         (
             "crates/epigraph-db/src/repos/method.rs",

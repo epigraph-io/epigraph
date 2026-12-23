@@ -92,7 +92,6 @@
 //! (85c03e90).
 
 pub mod admin_cascade;
-pub mod atlas_flow;
 pub mod atom_items;
 pub mod bayesian;
 pub mod bba;

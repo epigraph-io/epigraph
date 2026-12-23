@@ -1,21 +1,25 @@
-//! **The inherited-successor writer pin** (backlog 1a54283d, ruling R-85).
+//! **The inherited-successor writer pin** (backlog 1a54283d, ruling R-85;
+//! backlog 09c2f9d0).
 //!
-//! Once the operator binding is armed, migration 185 checks the INSERT of an
-//! inherited successor (a new claim naming `supersedes`, restating a retired
-//! predecessor under that predecessor's author and group) on its writer alone:
-//! the author it restates is no longer attributed to the writer's human. A
-//! `BEFORE INSERT` trigger recognises that row by its shape; it cannot see the
-//! `AUTHORED` act edge the act writes after the claim. The relief is sound
-//! because the only application code that writes a claim naming `supersedes`
-//! is the supersede act, which records its actor as the successor's act edge,
-//! and `evolve_step`, which authors the caller (its principal is its author,
-//! so the relieved branch is not reached).
+//! Once the operator binding is armed, the claims trigger checks every INSERT
+//! that names `supersedes` on its writer: bound, a writer of the owner group,
+//! and, when the writer is not the successor's author, attributable to the
+//! writer's human. Since migration 439 an inherited successor (a new claim
+//! restating a retired predecessor under that predecessor's author and group)
+//! gets no relief from the attribution check; the only exception the trigger
+//! makes on such an INSERT is a borrow RECORDED by
+//! `epigraph_record_admin_borrow` on the same transaction for that
+//! predecessor, which credits the recorded caller. A `BEFORE INSERT` trigger
+//! recognises the row by its shape and cannot see the `AUTHORED` act edge the
+//! act writes after the claim, so the application code that writes a claim
+//! naming `supersedes` stays a reviewed set: the supersede act, which credits
+//! and records its actor, and `evolve_step`, which authors the caller.
 //!
 //! This file holds that: every SQL literal in `crates/*/src` (outside
 //! `#[cfg(test)]` items) that inserts into `claims` and mentions `supersedes`
 //! anywhere in the statement must sit in one of the registered functions. A
-//! new writer of that shape fails here until it is reviewed against 185 and
-//! registered. The match is deliberately broad (any mention of the column in
+//! new writer of that shape fails here until it is reviewed against the
+//! trigger and registered. The match is deliberately broad (any mention of the column in
 //! the statement), so it over-reports rather than misses; a statement built
 //! from several literals or with `format!` is out of its reach and needs the
 //! same review.
@@ -31,8 +35,8 @@ use std::collections::BTreeSet;
 /// Every non-test site that inserts a claim naming `supersedes`, keyed
 /// `(path, fn)`, measured on this branch.
 const REGISTER: &[(&str, &str)] = &[
-    // The supersede act: restates the predecessor under its author and group
-    // and records the actor as the successor's `AUTHORED` act edge.
+    // The supersede act: restates the predecessor in its group, credits the
+    // actor and records it as the successor's `AUTHORED` act edge.
     (
         "crates/epigraph-db/src/repos/claim.rs",
         "supersede_act_conn",

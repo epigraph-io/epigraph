@@ -2,7 +2,8 @@
 
 use super::{canonical, Blocker, CandidatePair};
 use async_trait::async_trait;
-use sqlx::PgPool;
+use epigraph_db::repos::match_blocker::MatchBlockerRepository;
+use epigraph_db::MaintenanceSession;
 use uuid::Uuid;
 
 pub struct ContentHashBlocker;
@@ -11,21 +12,14 @@ pub struct ContentHashBlocker;
 impl Blocker for ContentHashBlocker {
     async fn candidates(
         &self,
-        pool: &PgPool,
+        session: &mut MaintenanceSession<'_>,
         seeds: &[Uuid],
     ) -> Result<Vec<CandidatePair>, sqlx::Error> {
         let mut out = Vec::new();
         for &seed in seeds {
-            let nbrs: Vec<(Uuid,)> = sqlx::query_as(
-                "SELECT c2.id
-                 FROM claims c1
-                 JOIN claims c2 ON c2.content_hash = c1.content_hash AND c2.id <> c1.id
-                 WHERE c1.id = $1",
-            )
-            .bind(seed)
-            .fetch_all(pool)
-            .await?;
-            for (n,) in nbrs {
+            let (conn, viewer) = session.split();
+            let nbrs = MatchBlockerRepository::content_hash_twins(conn, viewer, seed).await?;
+            for n in nbrs {
                 if let Some(p) = canonical(seed, n) {
                     out.push(p);
                 }

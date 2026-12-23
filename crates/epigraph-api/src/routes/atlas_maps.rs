@@ -75,6 +75,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use epigraph_atlas::atlas_flow::weigh_leaf_edges;
 use epigraph_atlas_contract::{
     ClaimLeaf, Hierarchy, LevelDocument, MapScope, Node, CLAIM_LEAF_SCHEMA_VERSION, SCHEMA_VERSION,
 };
@@ -82,7 +83,6 @@ use epigraph_db::repos::atlas_leaf::LeafNode;
 use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, MapLevel};
 use epigraph_db::repos::atlas_serve::ThemeRoot;
 use epigraph_db::{AtlasMapRepository, AtlasServeRepository, Viewer};
-use epigraph_engine::atlas_flow::weigh_leaf_edges;
 use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;

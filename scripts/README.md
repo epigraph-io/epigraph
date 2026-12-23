@@ -216,6 +216,56 @@ After --execute, run `reconcile_sheaf` (or wait for the next nightly
 graph-integrity task) so beliefs re-aggregate against the new
 discount weights. Idempotent — re-runs only touch rows still NULL.
 
+## recall_route_ab.py
+
+Replays a query set through two retrieval arms over the HTTP API and prints one
+JSON report: page overlap, latency (median and p95) and, for `route=auto`, how
+often the theme leg ran and what it added. It answers two open questions:
+whether recall's default route should change (backlog a47df8ed), and how far
+`/api/v1/search/semantic` and `/api/v1/recall` differ (backlog 29b93cd6).
+
+```bash
+export EPIGRAPH_API_BASE=http://<staging-host>:<port>
+export EPIGRAPH_TOKEN=...                        # claims:read, not elevated
+
+# similarity against auto, over a stored query set
+python3 scripts/recall_route_ab.py --queries stored.jsonl
+
+# recall against semantic search, over the committed query set; min_truth 0
+# because semantic search has no belief gate
+python3 scripts/recall_route_ab.py --queries scripts/recall_compare_queries.txt \
+  --candidate semantic --min-truth 0
+```
+
+Set `EPIGRAPH_API_BASE`: unset, it falls back to `http://127.0.0.1:8080`, which
+on a production host is the production API.
+
+Run it on staging: each recall call writes a `recall_events` row with the query
+text (two per recall arm and query), so a replay also skews any count taken
+from that table afterwards. The server needs its real embedder; without one
+every query lands in `no_dense_leg` and the run exits 1. A 429 is waited out.
+The report names a query by its line number only, but a stored query set is
+other people's query text: keep the file out of the repository. For `auto`,
+read `theme_leg_fired`, not the overall mean (the script's docstring says why).
+Its `share` is also the only true measure of how often recall pages are sparse:
+`recall_events` records the claims returned after `min_truth`, and not the best
+similarity, which is the other half of the server's sparse test.
+
+`stored.jsonl` is one `{"query", "limit"}` object per line. On a database whose
+`recall_events` you may read, this selects the calls `auto` could serve (it is
+refused with tags, an agent, a theme or an offset), one row per distinct query:
+
+```sql
+SELECT json_build_object('query', query_text, 'limit', max((params->>'limit')::int))
+FROM recall_events
+WHERE tool = 'recall' AND created_at >= now() - interval '30 days'
+  AND query_embedding_hash IS NOT NULL
+  AND coalesce(jsonb_array_length(params->'tags'), 0) = 0
+  AND params->>'agent_filter' IS NULL AND params->>'theme_id' IS NULL
+  AND coalesce((params->>'offset')::int, 0) = 0
+GROUP BY query_text ORDER BY md5(query_text) LIMIT 300;
+```
+
 ## git_ingest_reconciler.py
 
 Server-side git-ingest reconciler (Plan 3). Discovers newly-merged PRs

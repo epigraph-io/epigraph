@@ -1,5 +1,4 @@
-//! `routes/search.rs::semantic_search`, `routes/voids.rs::{detect_voids,
-//! embedding_density}` and `routes/methods.rs::get_method` each serve every
+//! `routes/search.rs::semantic_search` and `routes/methods.rs::get_method` each serve every
 //! statement of their request on ONE viewer-stamped connection, and every read
 //! that HAS a viewer to spend suppresses on it.
 //!
@@ -7,14 +6,15 @@
 //!
 //! PR-29 is conversion shard 3 against
 //! `D-PR17-request-path-never-stamps-session-gucs`, and the first MULTI-FILE
-//! shard: 11 sites across three route files. It copies the template PR-28
+//! shard: 11 sites across three route files. The third, `routes/voids.rs`, was
+//! deleted with its arms (backlog a9ef44ac); the file name keeps its history. It copies the template PR-28
 //! established in `crates/epigraph-api/tests/claims_query_scoped_read.rs` —
 //! direct `async fn` invocation, a CALIBRATION arm on every negative assertion,
 //! and `viewer_fixture::downgraded_pool` for `AppState.db_pool`.
 //!
-//! # Why ONE file for three routes
+//! # Why ONE file for two routes
 //!
-//! The brief asks for filtered-session coverage of each of the three converted
+//! The brief asks for filtered-session coverage of each of the converted
 //! files, which this has: every arm below names the route it drives, and no
 //! route is left to be inferred from another's. It is one FILE because
 //! [`split_state`] is the instrument and `F-PR28-viewer-fixture-duplication` is
@@ -42,7 +42,7 @@
 //!
 //! PR-29 converted 11; one of them, an inline `frac_3072` read on
 //! `claim_themes`, was deleted with the 3072 auto-detect (backlog c54590e7),
-//! so 10 remain.
+//! and three left with `voids.rs`, so 7 remain.
 //!
 //! | route | site | driven by |
 //! |---|---|---|
@@ -51,9 +51,6 @@
 //! | `search.rs` | inline `full_sql` claim fetch | the same |
 //! | `search.rs` | `ClaimRepository::semantic_graph_neighbors` | the same |
 //! | `search.rs` | `ClaimRepository::semantic_search_flat` | [`the_flat_path_serves_the_viewers_own_group_private_claim`] and [`the_diverse_path_falls_through_to_flat_on_the_same_connection`] |
-//! | `voids.rs` | `ClaimRepository::semantic_search_flat` | [`detect_voids_covers_the_concept_the_viewer_can_actually_see`] |
-//! | `voids.rs` | `ClaimRepository::embedding_density_stats` | [`embedding_density_separates_its_two_reads`] |
-//! | `voids.rs` | `ClaimRepository::semantic_search_flat` | the same |
 //! | `methods.rs` | `MethodRepository::get_evidence_strength` | [`method_evidence_counts_only_the_claims_the_viewer_can_see`] |
 //! | `methods.rs` | `MethodRepository::get` | [`method_lookup_serves_on_the_stamped_connection`] and [`method_lookup_fails_when_the_unstamped_role_cannot_read_methods`] |
 //!
@@ -105,13 +102,10 @@
 mod search_fixture;
 mod viewer_fixture;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::routes::methods::get_method;
-use epigraph_api::routes::voids::{
-    detect_voids, embedding_density, DensityQuery, DetectVoidsRequest,
-};
 use search_fixture::*;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -394,132 +388,6 @@ async fn the_diverse_path_runs_the_theme_lookup_on_the_stamped_connection(pool: 
         "CALIBRATION: the diverse branch must have run — the theme lookup is the site \
          under test and lives in it; got {:?}",
         out.centroid_dim_used
-    );
-}
-
-// ── voids.rs ──
-
-/// `detect_voids` — `ClaimRepository::semantic_search_flat`.
-///
-/// The differential is a BUCKET MIGRATION, not a count: with the viewer's own
-/// claim at similarity ~1.0 the concept is `covered` and carries a
-/// `nearest_claim`. Reverted to the raw pool, RLS empties the result, `sim`
-/// falls to the hard-coded `0.0`, and the same concept appears under
-/// `void_concepts` with `nearest_claim: null`.
-#[sqlx::test(migrations = "../../migrations")]
-async fn detect_voids_covers_the_concept_the_viewer_can_actually_see(pool: PgPool) {
-    let (agent, group) = seed_agent_with_group(&pool, "svm-voids-mine").await;
-
-    let embedder = mock_embedder();
-    let concept = "photothermal ablation threshold";
-    let vec = probe(&embedder, concept).await;
-
-    let mine = seed_group_claim(&pool, agent, group, "voids: my claim").await;
-    set_embedding(&pool, mine, &vec).await;
-
-    let state = split_state_with_embedder(&pool, embedder).await;
-    let viewer = viewer_for(&pool, agent).await;
-    let out = detect_voids(
-        ViewerExtractor(viewer),
-        State(state),
-        axum::Json(DetectVoidsRequest {
-            concepts: vec![concept.to_string()],
-            threshold: None,
-        }),
-    )
-    .await
-    .expect("detect_voids must serve on the stamped connection")
-    .0;
-
-    let covered = out["covered_concepts"]
-        .as_array()
-        .expect("covered_concepts is an array");
-    assert_eq!(
-        covered.len(),
-        1,
-        "the viewer's own group-private claim sits at the probe point, so the concept \
-         must be COVERED. An empty `covered_concepts` means the nearest-claim read ran \
-         on a session that could not see it and the concept fell into `void_concepts`; \
-         got {out}"
-    );
-    assert!(
-        !covered[0]["nearest_claim"].is_null(),
-        "a covered concept must carry the excerpt of the claim that covers it; a null \
-         here is the same reversion showing up as a missing row rather than a moved \
-         bucket; got {out}"
-    );
-    assert_eq!(
-        out["void_concepts"].as_array().map(Vec::len),
-        Some(0),
-        "CALIBRATION: nothing may be in `void_concepts` — that is the bucket the \
-         reverted implementation puts this concept in; got {out}"
-    );
-}
-
-/// `embedding_density` — BOTH of its sites, separated by ONE response.
-///
-/// `claim_count` comes from `embedding_density_stats` and `nearest_claim` from
-/// `semantic_search_flat`, so reverting either one alone is individually
-/// visible: only the count drops, or only the excerpt goes null. That is the
-/// "revert one site alone" requirement satisfied without a second test.
-#[sqlx::test(migrations = "../../migrations")]
-async fn embedding_density_separates_its_two_reads(pool: PgPool) {
-    let (agent, group) = seed_agent_with_group(&pool, "svm-density-mine").await;
-    let (stranger, stranger_group) = seed_agent_with_group(&pool, "svm-density-theirs").await;
-
-    let embedder = mock_embedder();
-    let query = "density probe";
-    let vec = probe(&embedder, query).await;
-
-    let mine = seed_group_claim(&pool, agent, group, "density: my claim").await;
-    let theirs = seed_group_claim(&pool, stranger, stranger_group, "density: their claim").await;
-    set_embedding(&pool, mine, &vec).await;
-    set_embedding(&pool, theirs, &vec).await;
-
-    let state = split_state_with_embedder(&pool, embedder).await;
-    let viewer = viewer_for(&pool, agent).await;
-    let out = embedding_density(
-        ViewerExtractor(viewer),
-        State(state),
-        Query(DensityQuery {
-            query: query.to_string(),
-            radius: None,
-        }),
-    )
-    .await
-    .expect("embedding_density must serve on the stamped connection")
-    .0;
-
-    assert_eq!(
-        out["claim_count"].as_i64(),
-        Some(1),
-        "`claim_count` is the READER's count, from `embedding_density_stats`. Both \
-         claims sit at the probe point, so a 2 means the stats read saw the stranger's \
-         claim and a 0 means it saw neither — the second is what a reversion to the raw \
-         pool produces; got {out}"
-    );
-    assert!(
-        !out["nearest_claim"].is_null(),
-        "`nearest_claim` comes from a DIFFERENT statement than `claim_count`. A null \
-         here with the count intact pins `semantic_search_flat` alone; got {out}"
-    );
-    let nearest = out["nearest_claim"].as_str().unwrap_or_default();
-    assert!(
-        nearest.starts_with("density: my claim"),
-        "the nearest VISIBLE claim must be the viewer's own, not the stranger's, even \
-         though both are equidistant from the probe; got {nearest:?}"
-    );
-
-    // Guard against the arm passing because the stranger's row was never seeded.
-    let seeded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM claims WHERE id = ANY($1)")
-        .bind(vec![mine, theirs])
-        .fetch_one(&pool)
-        .await
-        .expect("count seeded claims");
-    assert_eq!(
-        seeded, 2,
-        "CALIBRATION: both claims must exist, or `claim_count == 1` is arithmetic \
-         rather than suppression"
     );
 }
 

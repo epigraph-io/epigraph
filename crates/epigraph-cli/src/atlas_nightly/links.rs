@@ -67,11 +67,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
+use epigraph_atlas::atlas_flow::link_sign;
 use epigraph_atlas_contract::{
     Bundle, Hierarchy, LevelDocument, LinkTarget, Node, Outgoing, MAX_GROUP_BUNDLES,
     MAX_GROUP_TARGETS, MAX_LEAF_OUTGOING,
 };
-use epigraph_engine::atlas_flow::link_sign;
 use serde::Serialize;
 use uuid::Uuid;
 
