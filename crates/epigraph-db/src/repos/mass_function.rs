@@ -2456,10 +2456,12 @@ impl MassFunctionRepository {
     /// COMMITTED, the default) its reads after the wait see the first one's
     /// committed rows.
     ///
-    /// **Lock order: the claim, then its `mass_functions` rows.** It is the
+    /// **Lock order: the claim, then its `claim_frames` and `mass_functions`
+    /// rows** (both are written by upserts, which lock the row). It is the
     /// order the seal and publicize acts take, and the one migration 114's
     /// attach trigger takes for a non-owner. A path that writes an EXISTING
-    /// BBA row first and locks the claim after can deadlock with them.
+    /// row of either table first and locks the claim after can deadlock with
+    /// them.
     ///
     /// The lock is `FOR NO KEY UPDATE`, the mode the cache's own UPDATE takes:
     /// it does not block a reader or a foreign-key check. A locking read
