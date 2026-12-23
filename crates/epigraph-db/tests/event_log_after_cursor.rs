@@ -1,4 +1,4 @@
-//! Migration 448 (`events.written_xact`, backlog 5dbfa597): what it does to the
+//! Migration 464 (`events.written_xact`, backlog 5dbfa597): what it does to the
 //! rows and the table that were there, and what
 //! `EventRepository::list_after` reads from it. Exactly-once delivery beside
 //! concurrent writers is pinned through the MCP tool, in
@@ -11,13 +11,13 @@ use epigraph_db::{EventAfter, EventPage, EventQuery, EventRepository, Viewer};
 use sqlx::{Executor, PgPool};
 use uuid::Uuid;
 
-const UP: &str = include_str!("../../../migrations/448_events_written_xact.sql");
-const UNDO: &str = include_str!("../../../docs/runbooks/448-undo.sql");
+const UP: &str = include_str!("../../../migrations/464_events_written_xact.sql");
+const UNDO: &str = include_str!("../../../docs/runbooks/464-undo.sql");
 
 async fn apply_448(pool: &PgPool) {
     let mut tx = pool.begin().await.expect("begin");
-    sqlx::raw_sql(UP).execute(&mut *tx).await.expect("448");
-    tx.commit().await.expect("commit 448");
+    sqlx::raw_sql(UP).execute(&mut *tx).await.expect("464");
+    tx.commit().await.expect("commit 464");
 }
 
 async fn event(pool: &PgPool, actor: Uuid, n: i32) -> Uuid {
@@ -75,16 +75,16 @@ async fn relfilenode(pool: &PgPool) -> i64 {
         .expect("relfilenode")
 }
 
-/// Rows written before 448 page in insertion order, ahead of later ones; the
-/// table is not rewritten; the undo removes both objects, twice, and 448
+/// Rows written before 464 page in insertion order, ahead of later ones; the
+/// table is not rewritten; the undo removes both objects, twice, and 464
 /// applies again.
 ///
-/// The table before 448 is made by the undo on a fully migrated database, not
+/// The table before 464 is made by the undo on a fully migrated database, not
 /// by stopping the migrations at 447: `list_after` may read what a later
 /// migration adds.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
-    pool.execute(UNDO).await.expect("448-undo");
+    pool.execute(UNDO).await.expect("464-undo");
     let (agent, _g) = fixture::seed_agent_with_group(&pool, "evlog-upgrade").await;
     // Ids fall as `graph_version` rises, so id order cannot pass for it.
     let mut expected = Vec::new();
@@ -104,7 +104,7 @@ async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
     let before = relfilenode(&pool).await;
 
     apply_448(&pool).await;
-    assert_eq!(relfilenode(&pool).await, before, "448 rewrote the table");
+    assert_eq!(relfilenode(&pool).await, before, "464 rewrote the table");
     for n in 5..7 {
         expected.push(event(&pool, agent, n).await);
     }
@@ -112,7 +112,7 @@ async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
     assert_eq!(log(&pool, &viewer, 7).await, expected);
 
     for _ in 0..2 {
-        pool.execute(UNDO).await.expect("448-undo");
+        pool.execute(UNDO).await.expect("464-undo");
     }
     let left: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM pg_attribute \
@@ -125,7 +125,7 @@ async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
     .expect("count");
     assert_eq!(left, 0, "the undo left the column or its index");
 
-    // The logical-restore repair: undo, then 448 again. One block, same order.
+    // The logical-restore repair: undo, then 464 again. One block, same order.
     apply_448(&pool).await;
     assert_eq!(log(&pool, &viewer, 7).await, expected);
 }
@@ -199,7 +199,7 @@ async fn a_cursor_does_not_move_back_when_the_newest_events_are_deleted(pool: Pg
 /// A page examines a bounded number of events and says so, and following its
 /// cursor still serves each event once: across the budget's edge, through two
 /// events that share a `graph_version` there, and through a page that matches
-/// nothing. All in ONE transaction, the shape of every row older than 448.
+/// nothing. All in ONE transaction, the shape of every row older than 464.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_page_stops_at_the_scan_budget_and_its_cursor_skips_nothing(pool: PgPool) {
     const B: i64 = EventRepository::LOG_SCAN_BUDGET;

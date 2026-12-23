@@ -1,4 +1,4 @@
--- Migration 448: `events.written_xact`, the transaction that wrote an event,
+-- Migration 464: `events.written_xact`, the transaction that wrote an event,
 -- so a consumer can page the event log exactly once (backlog 5dbfa597).
 --
 -- ===================================================================
@@ -61,14 +61,14 @@
 -- A LOGICAL RESTORE INTO ANOTHER CLUSTER also needs the rows repaired. The stored ids belong to this cluster's transaction counter. A pg_dump
 -- restored into a cluster with a LOWER counter carries ids that are still in
 -- the future there, and the reader withholds those rows until the counter
--- passes them. After such a restore run docs/runbooks/448-undo.sql and then
+-- passes them. After such a restore run docs/runbooks/464-undo.sql and then
 -- this file's statements again (all rows become one block, in
 -- `graph_version` order), and restart consumers as above.
 --
 -- No grant or policy change: a new column is covered by the table's grants,
 -- and `events` has no row security.
 --
--- Undo: docs/runbooks/448-undo.sql.
+-- Undo: docs/runbooks/464-undo.sql.
 SET LOCAL lock_timeout = '3s';
 
 -- Drift guard: a column this file did not create is a shape it must not
@@ -79,7 +79,7 @@ BEGIN
                 WHERE table_schema = 'public'
                   AND table_name = 'events'
                   AND column_name = 'written_xact') THEN
-        RAISE EXCEPTION '448: public.events.written_xact already exists, a shape 448 did not create';
+        RAISE EXCEPTION '464: public.events.written_xact already exists, a shape 464 did not create';
     END IF;
 END $$;
 
@@ -90,6 +90,6 @@ CREATE INDEX idx_events_written_xact
     ON public.events USING btree (written_xact, graph_version, id);
 
 COMMENT ON COLUMN public.events.written_xact IS
-  'Top-level transaction that wrote the event (migration 448, backlog 5dbfa597). Set by the '
-  'default, never by a writer. Rows that existed before 448 carry 448''s own transaction. '
-  'Compare only with this cluster''s ids: see 448''s header for restores.';
+  'Top-level transaction that wrote the event (migration 464, backlog 5dbfa597). Set by the '
+  'default, never by a writer. Rows that existed before 464 carry 464''s own transaction. '
+  'Compare only with this cluster''s ids: see 464''s header for restores.';
