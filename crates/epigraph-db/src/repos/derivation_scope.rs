@@ -107,8 +107,7 @@ const VIEWER_DERIVED_PREDICATE: &str = "(mf.evidence_id IS NULL \
                                          /* {VISIBILITY:s} */))))";
 
 /// A cached belief as [`DerivationScopeRepository::cache_to_judge`] reads it:
-/// the columns a fold writes, the frame it recorded, and whether its value is
-/// known to come from something other than a fold of a hidden input.
+/// the columns a fold writes, and the frames it may be a fold on.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct CacheToJudge {
     pub belief: Option<f64>,
@@ -118,15 +117,10 @@ pub struct CacheToJudge {
     pub mass_on_missing: Option<f64>,
     pub open_world_mass: Option<f64>,
     pub classification: Option<String>,
-    pub belief_frame_id: Option<Uuid>,
-    /// The claim holds an ingest template row, on the recorded frame when the
-    /// cache records one, and has never stored anything else there (a
-    /// retracted row counts).
-    pub from_template: bool,
-    /// The cache records no frame, so no fold since migration 100 wrote it; the
-    /// claim is current and no compound; and the cache was written before
-    /// every one of the inputs the caller named (ruling R-80, migration 415).
-    pub predates_inputs: bool,
+    /// The frame the cache records. When it records none: for a current
+    /// non-compound, every frame its rows sit on; for a compound or a retired
+    /// claim, none.
+    pub frames: Vec<Uuid>,
 }
 
 /// Repository for derivation-scoped belief reads.
@@ -410,9 +404,11 @@ impl DerivationScopeRepository {
     /// claim that was a compound when its cache was kept answers like one that
     /// still is.
     ///
-    /// `hidden`: the claim's combine inputs the new audience may not read. A
-    /// retracted input counts with them. The compound role is read with
-    /// definer rights, as in [`Self::claim_has_fold_cache`].
+    /// Nothing here says where the value came from, because nothing stored does:
+    /// a propagation writes the value columns and leaves the recorded frame, a
+    /// fold's input can be deleted, and a row the viewer cannot read is not
+    /// seen. Compare the value with a fold instead. The compound role is read
+    /// with definer rights, as in [`Self::claim_has_fold_cache`].
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails.
@@ -420,28 +416,19 @@ impl DerivationScopeRepository {
         executor: E,
         viewer: &Viewer,
         claim_id: Uuid,
-        hidden: &[Uuid],
     ) -> Result<Option<CacheToJudge>, DbError> {
         let sql = viewer.splice(
             &format!(
                 "SELECT c.belief, c.plausibility, c.pignistic_prob, c.mass_on_empty, \
                         c.mass_on_missing, c.open_world_mass, c.classification, \
-                        c.belief_frame_id, \
-                        COALESCE((SELECT bool_and({template}) FROM mass_functions mf \
-                                    JOIN frames f ON f.id = mf.frame_id \
-                                   WHERE mf.claim_id = c.id \
-                                     AND NOT {cached} \
-                                     AND (c.belief_frame_id IS NULL \
-                                          OR mf.frame_id = c.belief_frame_id)), false) \
-                            AS from_template, \
-                        (c.belief_frame_id IS NULL AND c.is_current \
-                         AND NOT (SELECT {is_compound}) \
-                         AND c.belief_folded_at IS NOT NULL \
-                         AND NOT EXISTS (SELECT 1 FROM mass_functions mf \
-                                          WHERE mf.claim_id = c.id \
-                                            AND (mf.id = ANY($2) OR mf.retracted_at IS NOT NULL) \
-                                            AND mf.first_stored_at <= c.belief_folded_at)) \
-                            AS predates_inputs \
+                        CASE WHEN c.belief_frame_id IS NOT NULL \
+                                 THEN ARRAY[c.belief_frame_id] \
+                             WHEN c.is_current AND NOT (SELECT {is_compound}) \
+                                 THEN ARRAY(SELECT DISTINCT mf.frame_id \
+                                              FROM mass_functions mf \
+                                             WHERE mf.claim_id = c.id \
+                                             ORDER BY mf.frame_id) \
+                             ELSE ARRAY[]::uuid[] END AS frames \
                    FROM claims c \
                   WHERE c.id = $1 \
                     AND (c.belief IS NOT NULL OR c.plausibility IS NOT NULL \
@@ -450,12 +437,10 @@ impl DerivationScopeRepository {
                 // Named in code, as in `claim_has_fold_cache`, so the
                 // role-blind belief-read lint sees the role dispatch.
                 is_compound = IS_COMPOUND_DEFINER_CALL,
-                cached = cached_combination_predicate("mf."),
-                template = ingest_template_predicate("mf.", "f."),
             ),
-            3,
+            2,
         );
-        let mut q = sqlx::query_as(&sql).bind(claim_id).bind(hidden);
+        let mut q = sqlx::query_as(&sql).bind(claim_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

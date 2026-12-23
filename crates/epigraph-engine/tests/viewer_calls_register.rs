@@ -310,13 +310,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // calibration
     ("edge_factor.rs", "frame_fold_profile", &["fold_profile"]),
-    // narrows: tells the inputs the new audience may not read from the ones it may, over ids
-    // read with the viewer; a hidden one is only ever a reason not to keep a cache.
-    (
-        "edge_factor.rs",
-        "judge_widened_cache",
-        &["DerivationScopeRepository::cache_admissible"],
-    ),
     // write: the cache of a claim the fn folded through its viewer.
     (
         "edge_factor.rs",

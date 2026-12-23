@@ -2038,13 +2038,13 @@ enum VacateGate {
     /// input ([`crate::derivation_scope::must_vacate_cache`]). An admissible
     /// input on another frame leaves the cache as it was.
     ClaimWide,
-    /// A widening act (publicize, share with a team): unless the cache is
-    /// shown to hold nothing the new audience may not read
-    /// ([`judge_widened_cache`]). The act has just widened the audience the
-    /// cached value is served to, and that value was folded under the OLD
-    /// audience. When no input of the owner frame may reach the new audience,
-    /// keeping it can serve what stayed behind to readers who may not see it,
-    /// whatever another frame holds.
+    /// A widening act (publicize, share with a team): unless the cache is a
+    /// fold of what the new audience may read ([`judge_widened_cache`]). The
+    /// act has just widened the audience the cached value is served to, and
+    /// that value was computed under the OLD audience. When no input of the
+    /// owner frame may reach the new audience, keeping it can serve what
+    /// stayed behind to readers who may not see it, whatever another frame
+    /// holds.
     OwnerFrame,
 }
 
@@ -2282,15 +2282,13 @@ pub async fn recompute_claim_cached_belief(
 /// admits no input of the owner frame for the claim's new audience, or the
 /// claim has no owner frame), the cache is JUDGED, by one rule for every claim
 /// ([`judge_widened_cache`], backlogs 31285392, 0d9dfd24, 34ce3bac): it
-/// survives only when it is shown to hold nothing the new audience may not
-/// read, and is set to full ignorance otherwise. A claim with no cache still
-/// gets none.
+/// survives only when it equals a fold of what the new audience may read, and
+/// is set to full ignorance otherwise. A claim with no cache still gets none.
 ///
-/// Returns whether the cache now holds a value computed from what the new
-/// audience may read alone: it was written (refolded or vacated), or it already
-/// was that fold. `truth_value` may then take it. `false` for a cache that was
-/// kept for another reason, a claim with none, and a write the database
-/// declined.
+/// Returns whether `truth_value` should take the cached value: the cache was
+/// written (refolded or vacated), or it already was the fold of an input the
+/// new audience may read. `false` for a kept cache that folds ingest template
+/// rows alone, a claim with no cache, and a write the database declined.
 ///
 /// # Errors
 /// As [`recompute_claim_cached_belief`].
@@ -2343,9 +2341,16 @@ async fn settle_widened_unowned_cache(
     viewer: &epigraph_db::visibility::Viewer,
     claim_id: Uuid,
 ) -> Result<bool, String> {
+    use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
     match judge_widened_cache(&mut *conn, viewer, claim_id).await? {
-        WidenedCache::Admissible => Ok(true),
-        WidenedCache::Nothing | WidenedCache::Unfolded => Ok(false),
+        WidenedCache::Nothing => Ok(false),
+        // A template is no input: the claim's `truth_value` is no copy of it.
+        WidenedCache::Admissible => {
+            DerivationScopeRepository::combine_input_ids_for_claim(&mut *conn, viewer, claim_id)
+                .await
+                .map(|inputs| !inputs.is_empty())
+                .map_err(|e| format!("combine_input_ids_for_claim: {e}"))
+        }
         WidenedCache::Unproven => {
             if write_vacuous_cache(&mut *conn, viewer, claim_id).await? {
                 Ok(true)
@@ -2364,71 +2369,53 @@ async fn settle_widened_unowned_cache(
 enum WidenedCache {
     /// The claim has no cache.
     Nothing,
-    /// It is the fold of the inputs the new audience may read.
+    /// It equals a fold of the rows the new audience may read.
     Admissible,
-    /// It comes from an ingest template, or was written on no recorded frame
-    /// before any input the new audience may not read existed.
-    Unfolded,
-    /// None of these: it may have folded an input the act leaves behind, or
-    /// one that is gone.
+    /// It does not: it may carry an input the act leaves behind, or one that
+    /// is gone.
     Unproven,
 }
 
-/// Judge the cache of `claim_id` for its new audience. The BBAs still stored do
-/// not say what a cache folded: the retraction cascade deletes an edge's BBA
-/// and keeps a compound's cache, and the claim may be no compound any more. So
-/// neither the claim's role nor the age of the inputs that are left clears a
-/// cache a fold recorded a frame on. Every fold records one (migration 100); a
-/// cache with none is judged by its age (ruling R-80), for a current
-/// non-compound only.
+/// Judge the cache of `claim_id` for its new audience, by its VALUE alone. Every
+/// other sign can mislead: the retraction cascade deletes an edge's BBA and
+/// keeps a compound's cache, the claim may be no compound any more, a
+/// propagation (`apply_bp_updates`) writes a value from the neighbours and
+/// leaves the recorded frame, and the caller may not see every row. So neither
+/// the claim's role, nor the age or kind of the rows that are left, nor a
+/// missing frame clears a cache. A fold on the frame takes in the frame's
+/// ingest template rows, so a template's cache is compared like any other.
 async fn judge_widened_cache(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     claim_id: Uuid,
 ) -> Result<WidenedCache, String> {
     use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
-    let inputs =
-        DerivationScopeRepository::combine_input_ids_for_claim(&mut *conn, viewer, claim_id)
-            .await
-            .map_err(|e| format!("combine_input_ids_for_claim: {e}"))?;
-    let admissible = DerivationScopeRepository::cache_admissible(&mut *conn, &inputs)
+    let Some(cache) = DerivationScopeRepository::cache_to_judge(&mut *conn, viewer, claim_id)
         .await
-        .map_err(|e| format!("derivation scope read: {e}"))?;
-    let hidden: Vec<Uuid> = inputs
-        .into_iter()
-        .filter(|id| !admissible.contains(id))
-        .collect();
-    let Some(cache) =
-        DerivationScopeRepository::cache_to_judge(&mut *conn, viewer, claim_id, &hidden)
-            .await
-            .map_err(|e| format!("cache_to_judge: {e}"))?
+        .map_err(|e| format!("cache_to_judge: {e}"))?
     else {
         return Ok(WidenedCache::Nothing);
     };
-    if cache.from_template || cache.predates_inputs {
-        return Ok(WidenedCache::Unfolded);
-    }
-    if is_admissible_fold(&mut *conn, viewer, claim_id, &cache).await? {
-        return Ok(WidenedCache::Admissible);
+    for &frame_id in &cache.frames {
+        if is_admissible_fold(&mut *conn, viewer, claim_id, frame_id, &cache).await? {
+            return Ok(WidenedCache::Admissible);
+        }
     }
     Ok(WidenedCache::Unproven)
 }
 
-/// Whether `cache` is what folding `claim_id`'s cache-admissible BBAs on the
-/// frame it records gives ([`preview_claim_belief_on_frame_vacating`]), in
-/// every column a fold writes (a cache may lack the two later columns,
+/// Whether `cache` is what folding `claim_id`'s cache-admissible BBAs on
+/// `frame_id` gives ([`preview_claim_belief_on_frame_vacating`]), in every
+/// column a fold writes (a cache may lack the two later columns,
 /// `open_world_mass` and `classification`: NULL says nothing). `false` when
-/// the cache records no frame, or one `viewer` cannot read, or nothing
-/// admissible folds there.
+/// `viewer` cannot read the frame, or nothing admissible folds there.
 async fn is_admissible_fold(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     claim_id: Uuid,
+    frame_id: Uuid,
     cache: &epigraph_db::repos::derivation_scope::CacheToJudge,
 ) -> Result<bool, String> {
-    let Some(frame_id) = cache.belief_frame_id else {
-        return Ok(false);
-    };
     if FrameRepository::get_by_id(&mut *conn, viewer, frame_id)
         .await
         .map_err(|e| format!("frame get_by_id: {e}"))?
