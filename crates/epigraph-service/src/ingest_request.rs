@@ -338,8 +338,9 @@ impl PreparedIngest {
     /// `ScopedPool`, the privileged-pool declaration). With an empty agent
     /// cell the task would resolve the process's agent again, once per ingest.
     /// It is tracked ([`crate::background`]), so a front end that drains its
-    /// tasks at shutdown waits for it; one that does not loses the walk whole
-    /// (it is one transaction).
+    /// tasks at shutdown waits for it. One that does not cuts it at exit: before
+    /// the walk's commit nothing is written; after it the claims stay and the
+    /// belief rows, a second transaction, are lost.
     ///
     /// `held` is dropped when the walk ends, whichever way it ends: a front end
     /// that limits its walks passes the walk's permit, any other `()`.

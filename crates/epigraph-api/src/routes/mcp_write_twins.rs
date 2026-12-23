@@ -35,9 +35,14 @@
 //! `Retry-After`. The embeddings a walk leaves behind do not count: they take a
 //! connection only to store each vector.
 //!
-//! The API does not
-//! drain detached tasks at shutdown, so a queued walk still running when the
-//! process stops is lost WHOLE (it is one transaction) and must be sent again.
+//! # When the process stops
+//!
+//! A request whose client is still connected gets the server's grace period to
+//! finish. The API waits for no other walk, so a queued one, or one whose client
+//! has gone, is cut at exit. Before the walk's commit nothing is written and the
+//! document must be sent again. After it the claims stay, and their vectors with
+//! them (the database queued an embedding job for each), but the belief rows,
+//! which a second transaction writes, are lost.
 //!
 //! # Not routed
 //!
@@ -166,7 +171,8 @@ fn walk_permit(walks: &IngestWalks, author: Option<Uuid>) -> Result<WalkPermit, 
 /// the handler's future. A walk awaited in it would stop at whatever point it
 /// had reached, and past the commit that leaves claims whose belief rows and
 /// embeddings were never written. Dropping a `JoinHandle` detaches the task
-/// instead, so a walk that started always finishes, as the tool's does.
+/// instead, so the walk goes on without its client, as the tool's does. Only the
+/// process stopping cuts it (module docs).
 ///
 /// The task keeps `permit`, so a walk whose request is gone still counts
 /// against the limit while it runs.
