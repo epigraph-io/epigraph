@@ -42,7 +42,8 @@
 //! * dedup repairs: `legacy-dedup-residue` / `reverse-legacy-dedup-residue`
 //!   (a conversion is reversed by `unmark_duplicate`),
 //!   `reconcile-hash-agent-duplicates`;
-//! * report-only screens: `hallucination-screen orphans|snowballs`;
+//! * report-only screens: `hallucination-screen orphans|snowballs`,
+//!   `list-split-plans`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -292,9 +293,9 @@ use epigraph_cli::operator::{
     factor_audit, frame_belief_profile, group_role, hallucination_screen, hash_agent_duplicates,
     hide, human, legacy, legacy_dedup_residue, link, merge_papers, paper_correct, passkey,
     privatization, reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows,
-    restrict, retire_link, reverse, role_agent, role_restore, split_paper, system_agent,
-    team_authority_reader, team_group, type_retirements, withdraw_claims, workflow_edges,
-    workflow_submitter, write_scopes,
+    restrict, retire_link, reverse, role_agent, role_restore, split_paper, split_plans,
+    system_agent, team_authority_reader, team_group, type_retirements, withdraw_claims,
+    workflow_edges, workflow_submitter, write_scopes,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1693,6 +1694,15 @@ enum Command {
         reason: String,
         #[arg(long)]
         apply: bool,
+    },
+    /// List the workflows whose row, claims and `executes` edges do not share
+    /// one visibility and owner group (backlog 159c1462), those whose readers
+    /// differ first. Operation atoms are left out: workflows share them.
+    /// Read-only; it repairs nothing.
+    ListSplitPlans {
+        /// Also list retired workflows.
+        #[arg(long)]
+        include_retired: bool,
     },
     /// Reverse a `reown-workflow-edges` run from its manifest: each recorded
     /// edge still at its recorded post tuple goes back to its prior tuple
@@ -5186,6 +5196,17 @@ async fn main_inner() -> anyhow::Result<i32> {
                 manifest_out,
             };
             workflow_edges::run(&mut conn, &opts, &who, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::ListSplitPlans { include_retired } => {
+            let rows = split_plans::list(&mut conn, include_retired).await?;
+            for row in &rows {
+                println!("{row}");
+            }
+            println!(
+                "SPLIT-PLANS {} (read-only; nothing was changed)",
+                rows.len()
+            );
             Ok(0)
         }
         Command::ReverseWorkflowEdges {

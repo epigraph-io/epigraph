@@ -356,6 +356,7 @@ pub mod reverse;
 pub mod role_agent;
 pub mod role_restore;
 pub mod split_paper;
+pub mod split_plans;
 pub mod system_agent;
 pub mod tables;
 pub mod team_authority_reader;
