@@ -80,7 +80,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `bridge_sweep` | experiment | Bridges many disconnected components, with a combined spine-destination report. |
 | `calibrate_matcher` | experiment | SciFact-driven calibration harness for the cross-source matcher thresholds. |
 | `contamination_split` | experiment | Post-sweep contamination split of a cross-source run's pairs. |
-| `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. |
+| `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. Needs `OPENAI_API_KEY`. |
 | `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. |
 | `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. |
 | `method_search` | experiment | Web search for experimental method evidence for a hypothesis. |

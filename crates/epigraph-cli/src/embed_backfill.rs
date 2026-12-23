@@ -157,6 +157,44 @@ pub async fn backfill_workflow_goal_embeddings(
     summary
 }
 
+/// Whether `--allow-mock` may run against the database named `database`:
+/// only a test database, i.e. one whose name ends in `_test`, or any
+/// database when `EPIGRAPH_ENV` is exactly `test` (backlog bb710d7b).
+///
+/// The backfills (`embed_backfill`, `reembed`) select rows whose embedding is
+/// NULL, so a mock vector written to a real vector column is
+/// never replaced, and every recall search ranks it as if it were real. The
+/// flag used to log a WARN and write them wherever it pointed.
+#[must_use]
+pub fn mock_allowed(database: &str, epigraph_env: Option<&str>) -> bool {
+    database.ends_with("_test") || epigraph_env == Some("test")
+}
+
+/// Refuse `--allow-mock` unless [`mock_allowed`] admits the database `pool`
+/// is connected to: the maintenance connection, which is the one that
+/// writes (`MAINTENANCE_DATABASE_URL` overrides `--database-url`). Runs
+/// before anything is read, and refuses whether or not a key is set: the
+/// flag is the hazard (an empty `OPENAI_API_KEY` falls back to mock).
+///
+/// # Errors
+/// The refusal, or a failure to read the database's name.
+pub async fn refuse_mock_outside_tests(pool: &PgPool) -> anyhow::Result<()> {
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(pool)
+        .await
+        .context("read the database name for the --allow-mock check")?;
+    let env = std::env::var("EPIGRAPH_ENV").ok();
+    if mock_allowed(&database, env.as_deref()) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "--allow-mock refused: database {database:?} is not a test database (its name \
+         does not end in _test and EPIGRAPH_ENV is not test). Mock vectors written there \
+         would be served by recall as real embeddings and never refilled; set \
+         OPENAI_API_KEY instead. Nothing was read or written."
+    )
+}
+
 /// Refuses a space whose vectors are not computed from claims (`holds`,
 /// migration 449): this backfill embeds claim text, and every claim would be
 /// counted as missing from such a space.
@@ -363,4 +401,31 @@ async fn embed_and_store(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mock_allowed;
+
+    /// Backlog bb710d7b: `--allow-mock` runs on a test database only.
+    #[test]
+    fn allow_mock_is_admitted_on_a_test_database_only() {
+        assert!(mock_allowed("epigraph_test", None));
+        assert!(mock_allowed("x_test", Some("production")));
+        assert!(mock_allowed("_sqlx_test_1", Some("test")));
+        assert!(mock_allowed("epigraph", Some("test")));
+        for (db, env) in [
+            ("epigraph", None),
+            ("epigraph", Some("production")),
+            ("epigraph", Some("development")),
+            ("epigraph", Some("Test")),
+            ("epigraph", Some("")),
+            ("_sqlx_test_1", None),
+            ("x_test_y", None),
+            ("test", None),
+            ("epigraph_TEST", None),
+        ] {
+            assert!(!mock_allowed(db, env), "{db:?} with EPIGRAPH_ENV={env:?}");
+        }
+    }
 }
