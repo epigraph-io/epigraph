@@ -129,19 +129,18 @@ async fn run(
         if let Some(method_ids) = &exp.method_ids {
             for mid in method_ids {
                 if let Some(method) = epigraph_db::MethodRepository::get(pool, *mid).await? {
-                    let (score, sources) =
-                        epigraph_db::MethodRepository::evidence_strength_for_audience(
-                            pool, viewer, method.id, audience,
-                        )
-                        .await?;
+                    let evidence = epigraph_db::MethodRepository::evidence_strength_for_audience(
+                        pool, viewer, method.id, audience,
+                    )
+                    .await?;
                     method_context.push(serde_json::json!({
                         "name": method.name,
                         "technique_type": method.technique_type,
                         "typical_conditions": method.typical_conditions,
                         "measures": method.measures,
                         "limitations": method.limitations,
-                        "evidence_score": score,
-                        "source_claim_count": sources,
+                        "evidence_score": evidence.avg_belief,
+                        "source_claim_count": evidence.claim_count,
                     }));
                 }
             }

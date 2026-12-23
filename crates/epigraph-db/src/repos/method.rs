@@ -442,6 +442,30 @@ impl MethodRepository {
         viewer: &crate::visibility::Viewer,
         method_id: Uuid,
     ) -> Result<MethodEvidenceStrength, DbError> {
+        Self::evidence_strength(executor, viewer, method_id, false, None).await
+    }
+
+    /// [`Self::get_evidence_strength`] over the rows a whole audience may
+    /// read, for text stored where that audience reads it: public ones and,
+    /// with `Some(group)`, that group's. It narrows what `viewer` admits, as
+    /// [`crate::ClaimRepository::grounded_neighborhood`] does.
+    pub async fn evidence_strength_for_audience<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        method_id: Uuid,
+        audience: Option<Uuid>,
+    ) -> Result<MethodEvidenceStrength, DbError> {
+        Self::evidence_strength(executor, viewer, method_id, true, audience).await
+    }
+
+    /// `narrowed` applies `audience`; without it `viewer` alone decides.
+    async fn evidence_strength<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        method_id: Uuid,
+        narrowed: bool,
+        audience: Option<Uuid>,
+    ) -> Result<MethodEvidenceStrength, DbError> {
         // One row per CLAIM, then the papers counted on their own. Joining the
         // asserting edges onto the claims and aggregating the product counted
         // and averaged each claim once per asserting row (backlog 11402482):
@@ -459,6 +483,7 @@ impl MethodRepository {
                  CROSS JOIN LATERAL unnest(m.source_claim_ids) AS scid \
                  JOIN claims c ON c.id = scid \
                  WHERE m.id = $1 /* {VISIBILITY:c} */ \
+                   AND (NOT $2 OR c.visibility = 'public' OR c.owner_group_id = $3) \
              ) \
              SELECT \
                  AVG(mc.belief) AS avg_belief, \
@@ -466,11 +491,18 @@ impl MethodRepository {
                  (SELECT COUNT(DISTINCT e.source_id) \
                     FROM edges e JOIN method_claims ec ON ec.id = e.target_id \
                    WHERE e.source_type = 'paper' AND e.relationship = 'asserts' \
-                     /* {EDGE_VISIBILITY:e} */) AS source_count \
+                     /* {EDGE_VISIBILITY:e} */ \
+                     AND (NOT $2 OR e.visibility = 'public' \
+                          OR (e.owner_group_id = $3 \
+                              AND (e.co_owner_group_id IS NULL \
+                                   OR e.co_owner_group_id = $3)))) AS source_count \
              FROM method_claims mc",
-            2,
+            4,
         );
-        let mut q = sqlx::query_as::<_, MethodEvidenceStrengthRow>(&sql).bind(method_id);
+        let mut q = sqlx::query_as::<_, MethodEvidenceStrengthRow>(&sql)
+            .bind(method_id)
+            .bind(narrowed)
+            .bind(audience);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
@@ -488,39 +520,6 @@ impl MethodRepository {
                 source_count: r.source_count,
             },
         ))
-    }
-
-    /// The average belief of a method's source claims and how many there are,
-    /// over the claims a whole audience may read: public ones and, with
-    /// `Some(group)`, that group's. For text stored where that audience reads
-    /// it; the same narrowing as
-    /// [`crate::ClaimRepository::grounded_neighborhood`]. `(0.0, 0)` when none
-    /// is readable.
-    pub async fn evidence_strength_for_audience<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        viewer: &crate::visibility::Viewer,
-        method_id: Uuid,
-        audience: Option<Uuid>,
-    ) -> Result<(f64, i64), DbError> {
-        let sql = viewer.splice(
-            "SELECT COALESCE(AVG(mc.belief), 0)::float8, COUNT(*) FROM ( \
-                 SELECT DISTINCT c.id, COALESCE(c.pignistic_prob, c.truth_value) AS belief \
-                 FROM methods m \
-                 CROSS JOIN LATERAL unnest(m.source_claim_ids) AS scid \
-                 JOIN claims c ON c.id = scid \
-                 WHERE m.id = $1 \
-                   AND (c.visibility = 'public' OR c.owner_group_id = $2) \
-                   /* {VISIBILITY:c} */ \
-             ) mc",
-            3,
-        );
-        let mut q = sqlx::query_as::<_, (f64, i64)>(&sql)
-            .bind(method_id)
-            .bind(audience);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        Ok(q.fetch_one(executor).await?)
     }
 
     /// Get source papers for a method: the papers that `asserts` one of the
