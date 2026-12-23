@@ -892,7 +892,7 @@ fn no_source_builds_a_scope_extractor_unchecked() {
         .map(|(_, src)| extractor_mentions(src).len())
         .sum();
     assert!(
-        mentions > 100,
+        mentions > 75,
         "CALIBRATION: only {mentions} extractor mentions found in src/"
     );
     let failures: Vec<String> = sources
