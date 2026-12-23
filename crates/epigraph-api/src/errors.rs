@@ -1,5 +1,8 @@
 use axum::{
-    http::{header::WWW_AUTHENTICATE, HeaderValue, StatusCode},
+    http::{
+        header::{RETRY_AFTER, WWW_AUTHENTICATE},
+        HeaderValue, StatusCode,
+    },
     response::{IntoResponse, Response},
     Json,
 };
@@ -204,6 +207,15 @@ pub enum ApiError {
 
     #[error("Service unavailable: {service}")]
     ServiceUnavailable { service: String },
+
+    /// A 503 that says when to come back: the server is at a limit of its own
+    /// (`Retry-After`, in seconds), and the same request can succeed later.
+    /// The text is `&'static`, so it is always designed text.
+    #[error("Service unavailable: {service}")]
+    Busy {
+        service: &'static str,
+        retry_after_secs: u32,
+    },
 
     #[error("Forbidden: {reason}")]
     Forbidden { reason: String },
@@ -713,6 +725,17 @@ impl IntoResponse for ApiError {
                 "ServiceUnavailable",
                 Some(serde_json::json!({ "service": service })),
             ),
+            ApiError::Busy {
+                service,
+                retry_after_secs,
+            } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailable",
+                Some(serde_json::json!({
+                    "service": service,
+                    "retry_after_seconds": retry_after_secs,
+                })),
+            ),
             ApiError::Forbidden { reason } => (
                 StatusCode::FORBIDDEN,
                 "Forbidden",
@@ -807,6 +830,15 @@ impl IntoResponse for ApiError {
         };
 
         let mut response = (status, Json(body)).into_response();
+
+        if let ApiError::Busy {
+            retry_after_secs, ..
+        } = &self
+        {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(*retry_after_secs));
+        }
 
         if needs_challenge {
             // The `Some` URL is validated at boot

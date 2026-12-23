@@ -5,6 +5,10 @@
 //! The API gets a separate key, held by a separate signer agent, so an HTTP
 //! edge is attested too and an API signature is never an MCP one.
 //!
+//! The HTTP twins of the MCP write tools (`crate::mcp_write_host`, backlog
+//! fff61b9e) sign with this key too, their CLAIMS as well as their edges, and
+//! answer a 503 when it is not configured.
+//!
 //! # Configuration
 //!
 //! [`ENV_KEY_FILE`] (`EPIGRAPH_API_SIGNING_KEY_FILE`) names a file holding the
@@ -126,13 +130,16 @@ pub const SIGNER_DISPLAY_NAME: &str = "epigraph-api-signer";
 /// The boot line when no key is configured.
 pub const UNSIGNED_AT_BOOT: &str = "EPIGRAPH_API_SIGNING_KEY_FILE is not set: HTTP edge \
      writers insert their edges UNSIGNED, and the HTTP claim writers (claims, signed packets, \
-     hypotheses, conventions, shared skills) insert their claims UNSIGNED. Provision \
-     the API's own signing key to attest them (ruling R-50).";
+     hypotheses, conventions, shared skills) insert their claims UNSIGNED. The document-ingest \
+     routes (POST /api/v1/ingest/document and /api/v1/ingest/document/spine) sign what they \
+     write, so they answer 503. Provision the API's own signing key to attest them (ruling R-50).";
 
 /// The API's edge signing key: its signer and the agent recorded as
 /// `edges.signer_id`.
 pub struct ApiEdgeSigner {
-    signer: AgentSigner,
+    // Shared, so the write context the HTTP twins of the MCP write tools run on
+    // (`crate::mcp_write_host`) can hold the same key without a second copy.
+    signer: Arc<AgentSigner>,
     signer_id: Uuid,
 }
 
@@ -151,7 +158,10 @@ impl ApiEdgeSigner {
     /// [`load`] construct it.
     #[must_use]
     pub fn new(signer: AgentSigner, signer_id: Uuid) -> Self {
-        Self { signer, signer_id }
+        Self {
+            signer: Arc::new(signer),
+            signer_id,
+        }
     }
 
     /// The key the edge insert primitives take.
@@ -161,6 +171,12 @@ impl ApiEdgeSigner {
             signer: &self.signer,
             signer_id: self.signer_id,
         }
+    }
+
+    /// The key itself, shared: what a [`epigraph_service::Ctx`] signs with.
+    #[must_use]
+    pub(crate) fn shared_key(&self) -> Arc<AgentSigner> {
+        Arc::clone(&self.signer)
     }
 
     /// The agent recorded as `edges.signer_id`.

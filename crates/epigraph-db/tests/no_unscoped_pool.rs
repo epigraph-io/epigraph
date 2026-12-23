@@ -431,11 +431,13 @@ const SCAN_ROOT: &str = "crates/epigraph-api/src";
 /// inherit. A new site now forces its author to re-state that the reason covers
 /// it.
 ///
-/// Three classes are represented, and they are different arguments:
+/// Four classes are represented, and they are different arguments:
 /// pre-authentication (no principal exists yet — establishing one is the
-/// endpoint's purpose), boot/observability (no request exists), and detached
-/// long-lived tasks (the request that spawned them is gone). One entry —
-/// `bin/server.rs` — is deliberately a MIXED argument and says so.
+/// endpoint's purpose), boot/observability (no request exists), detached
+/// long-lived tasks (the request that spawned them is gone), and the bootstrap
+/// of an author's stamp (`mcp_write_host.rs`: the pool resolves the viewer the
+/// write is then stamped from). One entry — `bin/server.rs` — is deliberately
+/// a MIXED argument and says so.
 const EXEMPT: &[(&str, usize, &str)] = &[
     (
         "bin/server.rs",
@@ -480,6 +482,23 @@ const EXEMPT: &[(&str, usize, &str)] = &[
          122, 149) that do not depend on the session's stamp, and returns only the named \
          delegator's and principal's own binding, link and membership answers. extract_viewer \
          reuses its answer from the request's extensions and reads nothing for it.",
+    ),
+    (
+        "mcp_write_host.rs",
+        1,
+        "One db_pool.clone() handed to the service crate's `Ctx`, which the HTTP twins of the MCP \
+         write tools run on. The same circularity as middleware/bearer.rs, one step later: the \
+         write is stamped from the AUTHOR's viewer, and `epigraph_service::ctx::\
+         author_write_authority` resolves that viewer (`Viewer::resolve`), so it cannot come from a \
+         connection stamped with it. The post-commit embedding store \
+         (`claims::store_embedding_author_stamped_for`) resolves its author by the same call, for the \
+         same reason. The one other use a document ingest makes of this pool is \
+         `resolve_ingest_visibility`, which picks the owner group BEFORE the stamp because a team \
+         write grant is part of the stamp; its reads are SECURITY DEFINER functions. No statement \
+         on a tenancy-partitioned table runs on it: reads go through `Ctx::read_as`, writes through \
+         the author-stamped transaction, and `McpWriteHost::from_state` refuses to build a context \
+         without a ScopedPool, so no arm falls back to this pool. A core that would run a tenancy \
+         statement on `ctx.pool` does not inherit this reason.",
     ),
     (
         "middleware/rate_limit.rs",

@@ -961,6 +961,8 @@ pub fn to_service(e: &McpError) -> ServiceError {
 ///   crate's contract), sent as written: [`invalid_params`], [`denied`], or
 ///   [`internal_error_text`]. These three
 ///   are the inverse of [`to_service`].
+/// * [`ServiceError::NoWriteAuthority`]: [`internal_error_text`], the code these
+///   refusals had before they were told apart from a fault for HTTP's 403.
 /// * [`ServiceError::InternalLogged`]: [`internal_error_logged`], its message
 ///   to the caller and its cause to the server log.
 /// * [`ServiceError::Repository`]: classified from the repository error's type
@@ -981,7 +983,7 @@ pub fn from_service(e: ServiceError) -> McpError {
     match e {
         ServiceError::InvalidParams(m) => invalid_params(m),
         ServiceError::Denied(m) => denied(m),
-        ServiceError::Internal(m) => internal_error_text(m),
+        ServiceError::NoWriteAuthority(m) | ServiceError::Internal(m) => internal_error_text(m),
         ServiceError::InternalLogged { message, cause } => internal_error_logged(message, cause),
         ServiceError::Repository(e) => crate::claim_helper::visibility_caller_error(e),
         ServiceError::Write(e) => db_caller_error(e),

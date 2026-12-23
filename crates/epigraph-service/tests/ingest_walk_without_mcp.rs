@@ -195,3 +195,93 @@ async fn a_ctx_host_ingests_a_private_document_with_no_mcp_server(pool: PgPool) 
     assert!(asserted > 0, "the paper asserts the claims the walk wrote");
     assert_eq!(foreign, 0, "every claim the paper asserts is the group's");
 }
+
+/// A context that only attests (the HTTP API's) never authors as its signer:
+/// with no token the write identity and the whole ingest are refused with
+/// nothing written, and so is the borrowed-stamp door for an admin token. The
+/// same context with the caller's token writes as the caller.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_attesting_context_never_authors_as_its_signer(pool: PgPool) {
+    let (author, _) = seed_author(&pool).await;
+    let (signer_id, _) = seed_author(&pool).await;
+    let scoped = epigraph_db::ScopedPool::connect(
+        &database_url_for(&pool).await,
+        epigraph_db::SessionGucMode::Session,
+    )
+    .await
+    .expect("ScopedPool::connect");
+    let signer = Arc::new(AgentSigner::from_bytes(&[0x16u8; 32]).expect("signer"));
+    let host = Host {
+        ctx: Ctx::for_attesting_signer(pool.clone(), scoped, signer, signer_id),
+    };
+    let refused = |what: &str, e: ServiceError| match e {
+        ServiceError::Denied(m) => assert!(m.contains("authors none"), "{what}: {m}"),
+        other => panic!("{what}: expected a denial, got {other:?}"),
+    };
+
+    // The signer's own viewer: the one under which a missing token would
+    // otherwise be answered with the signer's full write authority.
+    let own = Viewer::resolve(&pool, signer_id).await.expect("viewer");
+    refused(
+        "no token",
+        host.ctx
+            .write_identity(None, &own)
+            .await
+            .expect_err("no token: refused"),
+    );
+    let doi = "10.9999/service-walk-attesting";
+    let ingest = extraction(doi);
+    refused(
+        "an ingest with no token",
+        do_ingest_document(&host, &own, &ingest, None, VisibilityChoice::Private)
+            .await
+            .expect_err("no token: refused"),
+    );
+    let mut admin = caller_token(author);
+    admin.scopes.push("claims:admin".to_string());
+    let mut conn = pool.acquire().await.expect("a connection");
+    refused(
+        "the borrowed stamp",
+        host.ctx
+            .admin_borrowed_server_identity(&admin, &mut conn)
+            .await
+            .expect_err("no borrowed stamp: refused"),
+    );
+    drop(conn);
+    let papers = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM papers WHERE doi = $1")
+            .bind(doi)
+            .fetch_one(&pool)
+            .await
+            .expect("papers")
+    };
+    assert_eq!(papers().await, 0, "nothing was written");
+
+    let viewer = Viewer::resolve(&pool, author).await.expect("viewer");
+    let token = caller_token(author);
+    do_ingest_document(
+        &host,
+        &viewer,
+        &ingest,
+        Some(&token),
+        VisibilityChoice::Private,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the caller's own ingest failed: {e}"));
+    assert_eq!(papers().await, 1);
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE agent_id = $2 AND signer_id = $3) \
+           FROM claims WHERE $1 = ANY(labels)",
+    )
+    .bind(format!("doi:{doi}"))
+    .bind(author)
+    .bind(signer_id)
+    .fetch_one(&pool)
+    .await
+    .expect("claims");
+    assert!(rows.0 > 0, "claims were written");
+    assert_eq!(
+        rows.0, rows.1,
+        "authored by the caller, signed by the signer"
+    );
+}

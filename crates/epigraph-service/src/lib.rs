@@ -54,7 +54,9 @@
 //! * [`ingest`]: the cores of the MCP tools `structure_source` and
 //!   `check_already_ingested`, which their HTTP twins (`epigraph-api`'s
 //!   `routes::mcp_twins`) run too, with their parameter and response types
-//!   (backlog 22c9321e). The document walkers stay in `epigraph-mcp`.
+//!   (backlog 22c9321e); the document walk; and the request around it, which
+//!   MCP `ingest_document_inline` and `ingest_document_spine` share with
+//!   their HTTP twins (`routes::mcp_write_twins`, backlog fff61b9e).
 //! * [`claims_read`]: the cores of `query_undecomposed_claims` and
 //!   `verify_claim` with their types (and `ClaimResponse`, the claim row every
 //!   MCP claim read answers with), and [`key_binding`], the claim-signature

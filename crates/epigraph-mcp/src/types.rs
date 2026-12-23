@@ -79,25 +79,6 @@ where
     }
 }
 
-fn deserialize_document_extraction<'de, D>(
-    d: D,
-) -> Result<epigraph_ingest::document::schema::DocumentExtraction, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Either {
-        Object(Box<epigraph_ingest::document::schema::DocumentExtraction>),
-        Str(String),
-    }
-
-    match Either::deserialize(d)? {
-        Either::Object(e) => Ok(*e),
-        Either::Str(s) => serde_json::from_str(&s).map_err(serde::de::Error::custom),
-    }
-}
-
 fn deserialize_workflow_extraction<'de, D>(
     d: D,
 ) -> Result<epigraph_ingest::workflow::WorkflowExtraction, D::Error>
@@ -2160,87 +2141,9 @@ pub struct IngestDocumentParams {
     pub refuse_other_scope_copy: Option<bool>,
 }
 
-/// Inline counterpart to `IngestDocumentParams`. Where `ingest_document`
-/// takes a `file_path` to an opaque JSON file, this carries the typed
-/// `DocumentExtraction` directly, so the full hierarchical shape is
-/// self-documenting in the tool schema — the fix for MCP-only agents that
-/// cannot write a file first and otherwise have to guess the JSON shape.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct IngestDocumentInlineParams {
-    #[schemars(
-        description = "Hierarchical document extraction passed inline (no file): source (title, doi/uri, source_type, authors, journal, year, metadata), thesis, thesis_derivation, sections (each with a title + optional heading_span {start,end} and paragraphs, where each paragraph has text (verbatim source), optional span {start,end}, atoms, generality, confidence, methodology, evidence_type), relationships, an optional top-level source_text, and an optional top-level `labels` array of caller labels (e.g. a stage tag) applied to every claim the ingest writes or resolves to, in addition to the writer's own `doi:<document key>` label (a claim another agent authored that the ingest converges onto gets the doi: label only). When source_text is present the writer re-runs the verbatim guard, re-verifying each paragraph's text against its span; when it is absent — the case for AUTHORED records (an ELN entry, run summary, or anything with no external source to quote) — the guard is skipped and each paragraph's text is trusted as-is, so this is a supported SINGLE-CALL path with no `structure_source` / `ingest_document_spine` prerequisite. Lands the same graph as `ingest_document` — paper node, claims at every level down to atoms, decomposes_to / section_follows / supports edges, evidence, traces, embeddings, and CDST mass functions for atoms. Idempotent per document: structural nodes (thesis/section/paragraph) are keyed on (document title, structural path, text) and atoms on content hash, so re-ingesting an abstract then the full paper is safe — existing nodes are reused and only new content is written. Structural nodes are NOT shared between documents; atoms still converge across documents by design."
-    )]
-    #[serde(deserialize_with = "deserialize_document_extraction")]
-    pub extraction: epigraph_ingest::document::schema::DocumentExtraction,
-    /// Synchronous by default (backlog 81d8afe0): `None`/`true` waits for the
-    /// walk; `false` is the explicit fire-and-forget opt-in.
-    #[schemars(
-        description = "Optional, default true: the call waits for the all-or-nothing walk and returns its result (claims_ingested, claims_skipped_dedup, relationships_created, ...) or its error; a failed walk writes nothing, the papers row included, so retrying is safe; a dropped or timed-out connection is not a failed walk (it may still commit), so check query_paper before treating it as one. false = fire-and-forget: returns {status: 'queued', paper_id, document_key} and a failed walk reaches only the server log."
-    )]
-    #[serde(default)]
-    pub wait: Option<bool>,
-
-    #[schemars(
-        description = "Who may read the claim: \"team\" (the default), \"private\" or \"public\". Omitted: PRIVATE if your own default is private (set_default_group private: true), else your default team (set_default_group) while you may still write it, else your human operator's default (private, or its team on the same condition), else your only team, else PRIVATE with a visibility_note saying why; never public unless you ask for it. \"team\" writes into group_id, or your default team, and needs a live writer or admin membership of that team, yours or your human operator's (a reader membership is refused and nothing is written). \"private\" is readable only by your home group (your personal group, or your operator's). \"public\" is readable by every authenticated agent. A public ingest of a paper whose recorded licence does not permit republishing its text (an unset licence does not) is refused whole with LIC05 and writes nothing, because its paragraph claims carry the paragraphs verbatim: ingest it to a team or private instead, or have an operator record a permitting licence on the paper first (with wait: false the refusal reaches only the server log). Applies to every claim this ingest creates; their evidence, traces and asserts edges inherit it. It also scopes the paper's own record (title, DOI, journal): a team or private ingest writes a paper row only that group reads, so its processed_by stamp and its authored and asserts edges (including onto already-public claims it converges onto) are the group's too, and to anyone outside the group check_already_ingested and query_paper answer as for an unknown document. Another group's private copy of the same document is a separate paper. Still readable by every agent whatever you pass: the author agents themselves (an author's name), and an author's asserts edge onto an already-public claim the ingest converges onto (which ties that name to that claim, though not to the document), so do not ingest a document whose author list is itself confidential. Publicizing or sharing the claims later does not yet widen the paper row. Claims the ingest converges onto (existing atoms) keep their own visibility. If the same content already exists from you with another visibility, the existing claim is returned unchanged and visibility_note says so. publicize_claims (team admins) and share_claims_with_team change it later."
-    )]
-    #[serde(default)]
-    pub visibility: Option<String>,
-
-    #[schemars(
-        description = "Team group UUID for visibility \"team\" (naming it implies \"team\" when visibility is omitted). Refused beside \"private\" or \"public\"."
-    )]
-    #[serde(default)]
-    pub group_id: Option<String>,
-
-    #[schemars(
-        description = "Optional: the ingest workflow this ingest follows, as a `workflows` row UUID (what ingest_workflow returns and get_workflow_plan takes). Recorded, with the ingesting agent, the human it is bound to, its prompt snapshot and the time, on the paper's ingest entry (GET /api/v1/papers: `workflow_id`, `derived: false`), shown only to readers who may read that workflow. Only the first ingest of a paper by an agent is recorded. A workflow you cannot read is refused and nothing is written."
-    )]
-    #[serde(default)]
-    pub workflow_id: Option<String>,
-
-    #[schemars(
-        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
-    )]
-    #[serde(default)]
-    pub refuse_other_scope_copy: Option<bool>,
-}
-
-/// Parameters for the `ingest_document_spine` MCP tool. Phase 1 of the
-/// two-phase ingest flow: writes thesis + sections + paragraphs (levels 0–2)
-/// and returns which paragraph paths are NEW so the caller can atomize only
-/// those before calling `ingest_document_inline` with atoms.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct IngestDocumentSpineParams {
-    #[schemars(
-        description = "DocumentExtraction whose `atoms` fields are EMPTY (e.g. the output of `structure_source`). Writes thesis + sections + paragraphs into the graph (structural nodes are scoped to this document, not shared with other papers that share a heading); atom fields are ignored. Returns `new_paragraph_paths` — the subset of paragraph paths that are NEW to this ingest. Atomize only those paragraphs, fill their atoms, then call `ingest_document_inline` with the full extraction. Two-phase ingest: spine first → atomize new paragraphs only → inline with atoms. An optional top-level `labels` array of caller labels (e.g. a stage tag) is applied to every node this call writes, in addition to the writer's own `doi:<document key>` label; a node another agent authored gets the doi: label only."
-    )]
-    #[serde(deserialize_with = "deserialize_document_extraction")]
-    pub extraction: epigraph_ingest::document::schema::DocumentExtraction,
-
-    #[schemars(
-        description = "Who may read the claim: \"team\" (the default), \"private\" or \"public\". Omitted: PRIVATE if your own default is private (set_default_group private: true), else your default team (set_default_group) while you may still write it, else your human operator's default (private, or its team on the same condition), else your only team, else PRIVATE with a visibility_note saying why; never public unless you ask for it. \"team\" writes into group_id, or your default team, and needs a live writer or admin membership of that team, yours or your human operator's (a reader membership is refused and nothing is written). \"private\" is readable only by your home group (your personal group, or your operator's). \"public\" is readable by every authenticated agent. A public ingest of a paper whose recorded licence does not permit republishing its text (an unset licence does not) is refused whole with LIC05 and writes nothing, because its paragraph claims carry the paragraphs verbatim: ingest it to a team or private instead, or have an operator record a permitting licence on the paper first. Applies to every claim this ingest creates; their evidence, traces and asserts edges inherit it. It also scopes the paper's own record (title, DOI, journal): a team or private ingest writes a paper row only that group reads, so its processed_by stamp and its authored and asserts edges (including onto already-public claims it converges onto) are the group's too, and to anyone outside the group check_already_ingested and query_paper answer as for an unknown document. Another group's private copy of the same document is a separate paper. Still readable by every agent whatever you pass: the author agents themselves (an author's name), and an author's asserts edge onto an already-public claim the ingest converges onto (which ties that name to that claim, though not to the document), so do not ingest a document whose author list is itself confidential. Publicizing or sharing the claims later does not yet widen the paper row. Claims the ingest converges onto (existing atoms) keep their own visibility. If the same content already exists from you with another visibility, the existing claim is returned unchanged and visibility_note says so. publicize_claims (team admins) and share_claims_with_team change it later."
-    )]
-    #[serde(default)]
-    pub visibility: Option<String>,
-
-    #[schemars(
-        description = "Team group UUID for visibility \"team\" (naming it implies \"team\" when visibility is omitted). Refused beside \"private\" or \"public\"."
-    )]
-    #[serde(default)]
-    pub group_id: Option<String>,
-
-    #[schemars(
-        description = "Optional: the ingest workflow this ingest follows, as a `workflows` row UUID (what ingest_workflow returns and get_workflow_plan takes). Recorded, with the ingesting agent, the human it is bound to, its prompt snapshot and the time, on the paper's ingest entry (GET /api/v1/papers: `workflow_id`, `derived: false`), shown only to readers who may read that workflow. Only the first ingest of a paper by an agent is recorded. A workflow you cannot read is refused and nothing is written."
-    )]
-    #[serde(default)]
-    pub workflow_id: Option<String>,
-
-    #[schemars(
-        description = "Default false. Refuse, writing nothing, an ingest that would create this scope's papers row beside a readable row in another scope; otherwise it proceeds with other_scope_warning."
-    )]
-    #[serde(default)]
-    pub refuse_other_scope_copy: Option<bool>,
-}
+// The inline and spine ingests' parameters: defined in the service crate with
+// the request both the MCP tools and their HTTP twins run (backlog fff61b9e).
+pub use epigraph_service::ingest::{IngestDocumentInlineParams, IngestDocumentSpineParams};
 
 // The document walk's answers: defined in the service crate with the walk
 // (backlog 15f37caf).
