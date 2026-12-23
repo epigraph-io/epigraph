@@ -291,6 +291,9 @@ pub struct PlanPreview {
     pub sample: Vec<SampleItem>,
     /// The boundary survey.
     pub boundary_edges: BoundaryEdges,
+    /// The items another group privately owns, as far as the ACTOR can read
+    /// them; up to 100. The rest are in `counts`.
+    pub conflicts: Vec<ConflictItem>,
     /// Operator-facing warnings.
     pub warnings: Vec<String>,
     /// `item_count > 1000 OR authors_losing_count > 0`.
@@ -415,8 +418,33 @@ pub struct PreviewCounts {
     pub authors_losing_own_claims: i64,
     /// **A COUNT, with no ids and no content** (sec F7).
     pub not_visible_to_actor: i64,
+    /// How many items another group privately owns. What an apply does with
+    /// them is the plan's `on_conflict`.
+    pub conflicts: usize,
+    /// How many of those the actor cannot read. **A COUNT**: neither their ids
+    /// nor their owners are in the response.
+    pub conflicts_not_visible_to_actor: i64,
     /// `depth -> count`.
     pub by_depth: std::collections::BTreeMap<i32, i64>,
+}
+
+/// One entry of `conflicts`, in the preview and in the refusal an apply gives
+/// for it (FINAL-PLAN §6.5.2). Present ONLY because the actor can read the
+/// claim.
+#[derive(Serialize, Debug)]
+pub struct ConflictItem {
+    /// Always `claim`.
+    pub kind: &'static str,
+    /// The claim.
+    pub id: Uuid,
+    /// The group that owns it now.
+    pub current_owner_group_id: Uuid,
+    /// That group's name, when the actor can read the group.
+    pub current_owner_display_name: Option<String>,
+    /// Its visibility now.
+    pub current_visibility: String,
+    /// How the operator resolves it.
+    pub resolution_required: &'static str,
 }
 
 /// One rendered sample item. Present ONLY because the actor can read it.
@@ -859,6 +887,12 @@ const DEFAULT_PAGE: i64 = 100;
 #[cfg(feature = "db")]
 const SAMPLE_SIZE: usize = 25;
 
+/// How many conflicts a response names. The counts beside them are complete.
+const CONFLICT_SAMPLE: i64 = 100;
+
+/// `ConflictItem::resolution_required`.
+const CONFLICT_RESOLUTION: &str = "on_conflict=abort|skip|reassign";
+
 /// How many boundary edge ids the preview's `boundary_edges.sample` carries.
 #[cfg(feature = "db")]
 const BOUNDARY_SAMPLE: i64 = 25;
@@ -1054,7 +1088,6 @@ pub async fn create_plan(
     let authors_losing = selection
         .authors_losing_own_claims(&mut *maint, bypass, body.target_group_id)
         .await?;
-    let boundary_counts = selection.boundary_edge_counts(&mut *maint, bypass).await?;
     let omitted = selection
         .omitted_edge_types(&mut *maint, bypass, &edge_types)
         .await?;
@@ -1130,6 +1163,23 @@ pub async fn create_plan(
                     .to_string(),
         });
     }
+
+    // The items another group privately owns, read from the rows the freeze just
+    // wrote. A `skip` plan leaves them where they are, so the boundary it cuts
+    // is that of the selection without them.
+    let conflicts: Vec<Uuid> =
+        PrivatizationRepository::plan_conflicts_conn(&mut tx, plan_id, body.target_group_id)
+            .await?
+            .into_iter()
+            .map(|c| c.claim_id)
+            .collect();
+    let surveyed = if on_conflict == "skip" {
+        selection.without(&conflicts)
+    } else {
+        selection.clone()
+    };
+    let boundary_counts = surveyed.boundary_edge_counts(&mut tx, bypass).await?;
+
     // The custodial act, in the plan's own transaction (migration 123).
     record_custodial_act(
         &mut tx,
@@ -1164,7 +1214,9 @@ pub async fn create_plan(
         .render_previews(&mut read, &viewer, SAMPLE_SIZE)
         .await
         .map_err(selection_error)?;
-    let boundary_sample = selection
+    let (conflict_items, conflicts_not_visible) =
+        render_conflicts(&mut read, &viewer, &conflicts).await?;
+    let boundary_sample = surveyed
         .render_boundary_edges(&mut read, &viewer, BOUNDARY_SAMPLE)
         .await
         .map_err(selection_error)?;
@@ -1185,6 +1237,19 @@ pub async fn create_plan(
         warnings.push(format!(
             "{not_visible} selected items are not visible to you; they are counted but not \
              enumerated"
+        ));
+    }
+    if !conflicts.is_empty() {
+        warnings.push(format!(
+            "{} selected items are private to another group; {}",
+            conflicts.len(),
+            match on_conflict {
+                "skip" => "on_conflict=skip leaves them there",
+                "reassign" =>
+                    "on_conflict=reassign moves them, and needs the agent who applies the plan \
+                     to administer every group that owns one",
+                _ => "on_conflict=abort refuses to apply this plan while there are any",
+            }
         ));
     }
     if authors_losing > 0 {
@@ -1209,6 +1274,8 @@ pub async fn create_plan(
             frozen,
             authors_losing_own_claims: authors_losing,
             not_visible_to_actor: not_visible,
+            conflicts: conflicts.len(),
+            conflicts_not_visible_to_actor: conflicts_not_visible,
             by_depth: selection.by_depth(),
         },
         sample: sample
@@ -1226,6 +1293,7 @@ pub async fn create_plan(
                 .collect(),
             sample: boundary_sample,
         },
+        conflicts: conflict_items,
         warnings,
         requires_second_approver: selection.item_count() > SECOND_APPROVER_ITEM_THRESHOLD
             || authors_losing > 0,
@@ -1628,8 +1696,11 @@ pub async fn approve_plan(
 /// # Errors
 ///
 /// `401` no auth context; `403` any of FINAL-PLAN §6.6's four conditions;
-/// `404` no such plan, or one the caller may not read; `409` a stale digest or a
-/// plan that is not `previewed`/`approved`; `410` a plan older than the preview
+/// `404` no such plan, or one the caller may not read; `409` a stale digest, a
+/// plan that is not `previewed`/`approved`, or (`privatization_conflicts`) an
+/// `on_conflict=abort` plan holding items another group privately owns; `403`
+/// `privatization_reassign_not_authorized` for a `reassign` plan holding items
+/// of a group the caller does not administer; `410` a plan older than the preview
 /// TTL; `428` a plan that needs a second approver or an author-loss
 /// acknowledgement; `500` a database fault.
 #[cfg(feature = "db")]
@@ -1703,6 +1774,8 @@ pub async fn apply_plan(
                 .to_string(),
         });
     }
+
+    refuse_unresolved_conflicts(&state, &viewer, &plan, authority.agent_id).await?;
 
     dispatch(
         &state,
@@ -3231,6 +3304,102 @@ fn refuse_stale_digest(
         return Err(stale());
     }
     Ok(())
+}
+
+/// The conflicts the actor can read, and how many it cannot.
+#[cfg(feature = "db")]
+async fn render_conflicts(
+    read: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    conflicts: &[Uuid],
+) -> Result<(Vec<ConflictItem>, i64), ApiError> {
+    use epigraph_db::repos::privatization::PrivatizationRepository;
+
+    let visible = PrivatizationRepository::count_visible(&mut *read, viewer, conflicts)
+        .await
+        .map_err(selection_error)?;
+    let named =
+        PrivatizationRepository::visible_conflicts(&mut *read, viewer, conflicts, CONFLICT_SAMPLE)
+            .await
+            .map_err(selection_error)?;
+    let items = named
+        .into_iter()
+        .map(|c| ConflictItem {
+            kind: "claim",
+            id: c.claim_id,
+            current_owner_group_id: c.current_owner_group_id,
+            current_owner_display_name: c.current_owner_display_name,
+            current_visibility: c.current_visibility,
+            resolution_required: CONFLICT_RESOLUTION,
+        })
+        .collect();
+    let total = i64::try_from(conflicts.len()).unwrap_or(i64::MAX);
+    Ok((items, total - visible))
+}
+
+/// Refuse an apply the plan's `on_conflict` does not allow: `409` with the
+/// conflict list under `abort`, `403` under `reassign` when the caller does not
+/// administer every group that owns a conflicting item.
+///
+/// The job handler asks the same question of the same function
+/// (`judge_conflicts_conn`) before its first batch; this is where the caller
+/// learns the answer. The list is rendered under the actor's own viewer, so an
+/// item it cannot read is in `conflict_count` and `not_visible_to_actor` and
+/// nowhere else.
+#[cfg(feature = "db")]
+async fn refuse_unresolved_conflicts(
+    state: &AppState,
+    viewer: &epigraph_db::visibility::Viewer,
+    plan: &epigraph_db::repos::privatization::PlanRow,
+    actor: Uuid,
+) -> Result<(), ApiError> {
+    use crate::errors::RefusalStatus;
+    use epigraph_db::repos::privatization::{ConflictVerdict, PrivatizationRepository};
+
+    let verdict = {
+        let mut session = maintenance(state).await?;
+        let (maint, _bypass) = session.split();
+        PrivatizationRepository::judge_conflicts_conn(maint, plan, actor).await?
+    };
+    let (status, error, conflicts) = match verdict {
+        ConflictVerdict::Resolved => return Ok(()),
+        ConflictVerdict::Abort(c) => (RefusalStatus::Conflict, "privatization_conflicts", c),
+        ConflictVerdict::NotAdministered(c) => (
+            RefusalStatus::Forbidden,
+            "privatization_reassign_not_authorized",
+            c,
+        ),
+    };
+    let ids: Vec<Uuid> = conflicts.iter().map(|c| c.claim_id).collect();
+    let mut read = state.read_as(viewer).await.map_err(scoped_read_error)?;
+    let (items, not_visible) = render_conflicts(&mut read, viewer, &ids).await?;
+    read.commit().await.map_err(scoped_read_error)?;
+
+    let message = match status {
+        RefusalStatus::Conflict => format!(
+            "{} of this plan's items are private to another group and its on_conflict is \
+             'abort'. Preview again with on_conflict=skip or on_conflict=reassign, or without \
+             those items",
+            ids.len()
+        ),
+        _ => format!(
+            "{} of this plan's items are private to groups you do not administer. \
+             on_conflict=reassign needs an admin of both the group that owns an item and the \
+             target group",
+            ids.len()
+        ),
+    };
+    Err(ApiError::refused_with(
+        status,
+        error,
+        message,
+        serde_json::json!({
+            "on_conflict": plan.on_conflict,
+            "conflict_count": ids.len(),
+            "not_visible_to_actor": not_visible,
+            "conflicts": items,
+        }),
+    ))
 }
 
 /// Which job a dispatch enqueues.

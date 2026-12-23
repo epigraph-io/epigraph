@@ -604,7 +604,88 @@ pub struct PlanItemMoves {
     /// Rows whose visibility or owner is no longer the item's `before_*` pair,
     /// or that no longer exist.
     pub changed_since_preview: Vec<Uuid>,
+    /// Conflicts ([`PrivatizationRepository::plan_conflicts_conn`]) the policy
+    /// did not resolve, left with the group that owns them.
+    pub conflicts_left: Vec<Uuid>,
+    /// Conflicts moved into the target group under
+    /// [`ConflictPolicy::ReassignAs`]. Disjoint from [`Self::moved`].
+    pub reassigned: Vec<PlanConflict>,
 }
+
+/// One pending plan item that is private to a group other than the plan's
+/// target, and still stands as the preview froze it.
+///
+/// Read on the maintenance connection, so it names rows the actor may not be
+/// able to read. It carries no `Serialize`: what a response may say about it
+/// comes from [`PrivatizationRepository::visible_conflicts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct PlanConflict {
+    /// The claim.
+    pub claim_id: Uuid,
+    /// The group that owns it now.
+    pub owner_group_id: Uuid,
+}
+
+/// A conflict the ACTOR can read, as the preview's `conflicts[]` renders it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct VisibleConflict {
+    /// The claim.
+    pub claim_id: Uuid,
+    /// Its `visibility` now.
+    pub current_visibility: String,
+    /// The group that owns it now.
+    pub current_owner_group_id: Uuid,
+    /// That group's name, when the actor's session can read the group row.
+    pub current_owner_display_name: Option<String>,
+}
+
+/// What an apply batch does with an item another group privately owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    /// Leave it with its owner (`on_conflict` = `skip`, and `abort`, whose
+    /// plan is refused before its first batch when it has any).
+    Leave,
+    /// Move it, when this agent is a live admin of the group that owns it
+    /// (`on_conflict = 'reassign'`); otherwise leave it.
+    ReassignAs(Uuid),
+}
+
+impl ConflictPolicy {
+    /// The policy of a plan's `on_conflict` when `dispatcher` applies it.
+    #[must_use]
+    pub fn of(on_conflict: &str, dispatcher: Uuid) -> Self {
+        if on_conflict == "reassign" {
+            Self::ReassignAs(dispatcher)
+        } else {
+            Self::Leave
+        }
+    }
+}
+
+/// Whether a plan's conflicts let it be applied
+/// ([`PrivatizationRepository::judge_conflicts_conn`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictVerdict {
+    /// There is none, or `on_conflict` says what to do with each.
+    Resolved,
+    /// `on_conflict = 'abort'` and these exist.
+    Abort(Vec<PlanConflict>),
+    /// `on_conflict = 'reassign'` and the dispatcher is not a live admin of
+    /// the groups that own these.
+    NotAdministered(Vec<PlanConflict>),
+}
+
+/// SQL: does claim `c` already stand in the target group (`$2`)?
+const ROW_IN_TARGET: &str = "(c.visibility = 'group' AND c.owner_group_id = $2)";
+
+/// SQL: does claim `c` still carry item `i`'s frozen pre-image?
+const ROW_AS_PREVIEWED: &str =
+    "(c.visibility = i.before_visibility AND c.owner_group_id = i.before_owner_group_id)";
+
+/// SQL: is claim `c` private? A private row outside the target group is
+/// another group's, which is what makes an item a CONFLICT (FINAL-PLAN
+/// §6.5.2). A public row is not one, whoever owns it: every reader has it.
+const ROW_IS_PRIVATE: &str = "(c.visibility <> 'public')";
 
 /// A `workflows` row an apply batch moved into the target group with its
 /// plan, and the tenancy it had before
@@ -784,7 +865,7 @@ pub struct ItemAuditBatch<'a> {
     pub plan_id: Uuid,
     /// The agent the batch is attributed to.
     pub actor_agent_id: Uuid,
-    /// `item.apply`, `item.skip` or `item.revert`.
+    /// `item.apply`, `item.reassign`, `item.skip` or `item.revert`.
     pub action: &'a str,
     /// The entities in this batch.
     pub entity_ids: &'a [Uuid],
@@ -2982,6 +3063,14 @@ impl PrivatizationRepository {
     /// preview described, and its frozen pair is not where it came from, so it
     /// is left alone and reported in [`PlanItemMoves::changed_since_preview`].
     ///
+    /// # A row another group privately owns moves only by `policy`
+    ///
+    /// The plan-level answer ([`Self::judge_conflicts_conn`]) is given before
+    /// the first batch; this is the row-level one, on the locked row. Under
+    /// [`ConflictPolicy::ReassignAs`] the agent's admin membership in each
+    /// owning group is read again here, so a membership that ends mid-run stops
+    /// the rows it covered from moving.
+    ///
     /// # Lock, then classify, then write
     ///
     /// Three statements on purpose. The classification must see the rows as
@@ -2999,44 +3088,206 @@ impl PrivatizationRepository {
         plan_id: Uuid,
         claim_ids: &[Uuid],
         target_group_id: Uuid,
+        policy: ConflictPolicy,
     ) -> Result<PlanItemMoves, DbError> {
         if claim_ids.is_empty() {
             return Ok(PlanItemMoves::default());
         }
         Self::lock_claims_in_id_order_conn(conn, claim_ids).await?;
         // LEFT JOIN: an item whose claim is gone still gets an answer.
-        let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
-            r#"
-            SELECT i.entity_id,
-                   COALESCE(c.visibility = 'group' AND c.owner_group_id = $3, false),
-                   COALESCE(c.visibility = i.before_visibility
-                            AND c.owner_group_id = i.before_owner_group_id, false)
-              FROM public.privatization_plan_items i
-              LEFT JOIN public.claims c ON c.id = i.entity_id
-             WHERE i.plan_id = $1 AND i.kind = 'claim' AND i.entity_id = ANY($2)
-             ORDER BY i.entity_id
-            "#,
-        )
-        .bind(plan_id)
-        .bind(claim_ids)
-        .bind(target_group_id)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|source| DbError::QueryFailed { source })?;
+        let sql = format!(
+            "SELECT i.entity_id, c.owner_group_id,
+                    COALESCE({ROW_IN_TARGET}, false),
+                    COALESCE({ROW_AS_PREVIEWED}, false),
+                    COALESCE({ROW_IS_PRIVATE}, false)
+               FROM public.privatization_plan_items i
+               LEFT JOIN public.claims c ON c.id = i.entity_id
+              WHERE i.plan_id = $1 AND i.kind = 'claim' AND i.entity_id = ANY($3)
+              ORDER BY i.entity_id"
+        );
+        let rows: Vec<(Uuid, Option<Uuid>, bool, bool, bool)> = sqlx::query_as(&sql)
+            .bind(plan_id)
+            .bind(target_group_id)
+            .bind(claim_ids)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|source| DbError::QueryFailed { source })?;
 
         let mut out = PlanItemMoves::default();
         let mut movable = Vec::with_capacity(rows.len());
-        for (id, in_target, as_previewed) in rows {
-            if in_target {
-                out.already_in_target.push(id);
-            } else if as_previewed {
-                movable.push(id);
-            } else {
-                out.changed_since_preview.push(id);
+        let mut conflicts = Vec::new();
+        for (claim_id, owner, in_target, as_previewed, private) in rows {
+            match owner {
+                Some(_) if in_target => out.already_in_target.push(claim_id),
+                Some(owner_group_id) if as_previewed && private => conflicts.push(PlanConflict {
+                    claim_id,
+                    owner_group_id,
+                }),
+                Some(_) if as_previewed => movable.push(claim_id),
+                _ => out.changed_since_preview.push(claim_id),
             }
         }
         out.moved = Self::restrict_claims_conn(conn, &movable, target_group_id).await?;
+
+        let left = match policy {
+            ConflictPolicy::Leave => conflicts.clone(),
+            ConflictPolicy::ReassignAs(agent) => {
+                Self::conflicts_not_administered_conn(conn, &conflicts, agent).await?
+            }
+        };
+        conflicts.retain(|c| !left.contains(c));
+        out.conflicts_left = left.iter().map(|c| c.claim_id).collect();
+        let ids: Vec<Uuid> = conflicts.iter().map(|c| c.claim_id).collect();
+        Self::restrict_claims_conn(conn, &ids, target_group_id).await?;
+        out.reassigned = conflicts;
         Ok(out)
+    }
+
+    /// The plan's CONFLICTS (FINAL-PLAN §6.5.2): pending items whose claim is
+    /// private to a group other than the target, and still stands as the
+    /// preview froze it.
+    ///
+    /// One predicate, shared with the apply batch's own classification, so the
+    /// preview, the apply route, the job's re-validation and the batch agree on
+    /// what a conflict is. A row that became another group's AFTER the preview
+    /// is not one: it is a row the apply leaves alone under every policy
+    /// ([`PlanItemMoves::changed_since_preview`]). Counting it here would turn
+    /// a re-delivered `abort` run into a refusal half way through its batches.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn plan_conflicts_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+        target_group_id: Uuid,
+    ) -> Result<Vec<PlanConflict>, DbError> {
+        sqlx::query_as::<_, PlanConflict>(&format!(
+            "SELECT i.entity_id AS claim_id, c.owner_group_id
+               FROM public.privatization_plan_items i
+               JOIN public.claims c ON c.id = i.entity_id
+              WHERE i.plan_id = $1 AND i.kind = 'claim' AND i.state = 'pending'
+                AND {ROW_IS_PRIVATE} AND NOT {ROW_IN_TARGET} AND {ROW_AS_PREVIEWED}
+              ORDER BY i.entity_id"
+        ))
+        .bind(plan_id)
+        .bind(target_group_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// The members of `conflicts` whose owning group `agent` is not a live
+    /// admin of.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn conflicts_not_administered_conn(
+        conn: &mut PgConnection,
+        conflicts: &[PlanConflict],
+        agent: Uuid,
+    ) -> Result<Vec<PlanConflict>, DbError> {
+        let owners: std::collections::BTreeSet<Uuid> =
+            conflicts.iter().map(|c| c.owner_group_id).collect();
+        let mut administered = std::collections::BTreeSet::new();
+        for owner in owners {
+            if Self::is_live_group_admin_conn(conn, owner, agent).await? {
+                administered.insert(owner);
+            }
+        }
+        Ok(conflicts
+            .iter()
+            .copied()
+            .filter(|c| !administered.contains(&c.owner_group_id))
+            .collect())
+    }
+
+    /// May `dispatcher` apply this plan, given its conflicts and its
+    /// `on_conflict`?
+    ///
+    /// `abort` needs there to be none; `reassign` needs `dispatcher` to be a
+    /// live admin of every group that owns one (the caller has established the
+    /// target group and `instance:admin`); `skip` needs nothing, because its
+    /// conflicts stay where they are.
+    ///
+    /// The apply route asks this to refuse with a reason, and the job handler
+    /// asks it again, which is the answer that counts.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn judge_conflicts_conn(
+        conn: &mut PgConnection,
+        plan: &PlanRow,
+        dispatcher: Uuid,
+    ) -> Result<ConflictVerdict, DbError> {
+        if plan.on_conflict == "skip" {
+            return Ok(ConflictVerdict::Resolved);
+        }
+        let conflicts = Self::plan_conflicts_conn(conn, plan.id, plan.target_group_id).await?;
+        if conflicts.is_empty() {
+            return Ok(ConflictVerdict::Resolved);
+        }
+        if plan.on_conflict != "reassign" {
+            return Ok(ConflictVerdict::Abort(conflicts));
+        }
+        let open = Self::conflicts_not_administered_conn(conn, &conflicts, dispatcher).await?;
+        Ok(if open.is_empty() {
+            ConflictVerdict::Resolved
+        } else {
+            ConflictVerdict::NotAdministered(open)
+        })
+    }
+
+    /// The conflicts among `candidates` the ACTOR can read, for a response.
+    ///
+    /// A RENDERING pass, like [`Self::visible_previews`]: `viewer` is the
+    /// actor's own and a bypass viewer is refused, and the caller reports the
+    /// ones absent from the answer as a count. `conn` should be the actor's
+    /// stamped connection, whose policy on `groups` decides whether the owner
+    /// is named.
+    ///
+    /// # Errors
+    ///
+    /// [`SelectionRefusal::BypassViewerInRenderingPass`] for a bypass viewer;
+    /// [`DbError`] for a query fault.
+    pub async fn visible_conflicts(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        candidates: &[Uuid],
+        limit: i64,
+    ) -> Result<Vec<VisibleConflict>, SelectionError> {
+        if viewer.is_bypass() {
+            return Err(SelectionRefusal::BypassViewerInRenderingPass.into());
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = viewer.splice(
+            r#"
+            SELECT c.id AS claim_id, c.visibility::text AS current_visibility,
+                   c.owner_group_id AS current_owner_group_id,
+                   g.display_name::text AS current_owner_display_name
+              FROM public.claims c
+              LEFT JOIN public.groups g ON g.id = c.owner_group_id
+             WHERE c.id = ANY($1)
+               /* {VISIBILITY:c} */
+             ORDER BY c.id
+             LIMIT $2
+            "#,
+            3,
+        );
+        let mut query = sqlx::query_as::<_, VisibleConflict>(&sql)
+            .bind(candidates)
+            .bind(limit);
+        if let Some(groups) = viewer.group_bind() {
+            query = query.bind(groups);
+        }
+        Ok(query
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|source| DbError::QueryFailed { source })?)
     }
 
     /// `restrict`, the plan half: move into the target group every PUBLIC
@@ -6029,6 +6280,21 @@ impl UnfilteredSelection {
         viewer: &Viewer,
     ) -> Result<i64, SelectionError> {
         PrivatizationRepository::count_visible(conn, viewer, &self.ids()).await
+    }
+
+    /// This selection minus `ids`: what stays selected when a plan's conflicts
+    /// are skipped. For the boundary survey only; the frozen set keeps them.
+    #[must_use]
+    pub fn without(&self, ids: &[Uuid]) -> Self {
+        let drop: std::collections::BTreeSet<Uuid> = ids.iter().copied().collect();
+        Self {
+            items: self
+                .items
+                .iter()
+                .filter(|i| !drop.contains(&i.claim_id))
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Freeze the selection into `privatization_plan_items`.

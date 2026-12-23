@@ -1686,6 +1686,28 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "plan_conflicts_conn",
+        "READ of `privatization_plan_items` joined to `claims`: the plan's items another group \
+         privately owns. Unfiltered because a conflict the actor cannot read must still refuse or \
+         be counted; a filtered answer would let an `abort` plan proceed over exactly those rows. \
+         Its ids reach a response only through `visible_conflicts`, under the actor's `Viewer`.",
+    ),
+    (
+        "privatization.rs",
+        "conflicts_not_administered_conn",
+        "READ of the group roster through `is_live_group_admin_conn`, and the same argument: it \
+         asks about the DISPATCHER on the maintenance connection. Returns a subset of its input.",
+    ),
+    (
+        "privatization.rs",
+        "judge_conflicts_conn",
+        "Composes `plan_conflicts_conn` and `conflicts_not_administered_conn` into the plan's \
+         apply verdict, for the apply route and the job handler's re-validation. Same connection \
+         and the same reason: a filtered verdict would clear a plan because its conflicts are \
+         hidden.",
+    ),
+    (
+        "privatization.rs",
         "restrict_plan_workflows_conn",
         "WRITE of `workflows.visibility` and `workflows.owner_group_id`: the plan half of \
          `restrict` (ruling R-98 Q8(a)), moving a PUBLIC row into the target group only when \

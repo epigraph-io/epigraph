@@ -2617,6 +2617,26 @@ cover — `pg_dump`, physical and logical replicas, filesystem backups, anyone
 with the database role — is a **hosting** problem, and hosting has answers for
 it that apply uniformly and cost less than per-row application cryptography.
 
+#### What an apply does with a row that is not where the preview froze it
+
+An apply moves the rows that still stand where the preview froze them, so the
+captured pre-image is the state a revert restores. The rest stay as they are:
+
+- **Changed since the preview** (visibility or owner): left alone, item state
+  `skipped`, whatever the plan's `on_conflict`. A revert does not touch it.
+- **Privately owned by another group when the preview was taken.** This is a
+  conflict, and the plan's `on_conflict` decides. The preview lists the ones the
+  caller can read and counts the rest.
+  - `abort` (the default): the apply is refused with `409` and moves nothing.
+  - `skip`: those rows stay with their group; everything else moves.
+  - `reassign`: those rows move too, if the agent applying the plan administers
+    every group that owns one; otherwise `403`. Each move writes an
+    `item.reassign` audit row and a security event.
+
+  The job judges the same condition again before its first batch.
+
+The job's output counts the skipped rows by reason.
+
 ### `seal` is for data whose confidentiality must survive the operator
 
 `seal` is `restrict` **plus** client-side encryption: regulatory holds, NDA

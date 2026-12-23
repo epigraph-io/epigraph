@@ -34,6 +34,12 @@
 //!    `security_events` row with this `correlation_id` is attributed to that
 //!    same agent.
 //!
+//! An APPLY has a seventh, from §6.5.2's `on_conflict`: no pending item is
+//! private to another group under `abort`, and the dispatcher is a live admin
+//! of every group that owns one under `reassign`
+//! (`PrivatizationRepository::judge_conflicts_conn`). Under `skip` those items
+//! stay with their owner.
+//!
 //! **Every refusal writes `privatization_audit(action='plan.abort')` and sets
 //! `state='failed'`**, commits that, and only then returns
 //! [`JobError::PermanentFailure`] — a refusal is not a transient fault and must
@@ -110,7 +116,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use epigraph_db::repos::privatization::{
-    ItemAuditBatch, ItemAuditDirection, PlanAuditEntry, PlanRow, PlanTransition,
+    ConflictPolicy, ConflictVerdict, ItemAuditBatch, ItemAuditDirection, PlanAuditEntry, PlanRow, PlanTransition,
     PrivatizationRepository, SelectionError,
 };
 use epigraph_db::repos::security_event::SecurityEventRepository;
@@ -238,7 +244,7 @@ const REFUSABLE_PLAN_STATES: [&str; 6] = [
     "reverting",
 ];
 
-/// Why a run was refused. Each variant is one of §6.5.5's six conditions.
+/// Why a run was refused. Each variant is one of [`check`]'s conditions.
 ///
 /// The `Display` text is what lands in `privatization_audit` and in the job's
 /// failure message. It names the condition and NOT the values that failed it: a
@@ -264,6 +270,12 @@ pub enum Refusal {
     /// Condition 6.
     #[error("the dispatch is not attributed to an audited request")]
     DispatchUnattributed,
+    /// Condition 7, `on_conflict = 'abort'`.
+    #[error("the plan holds items another group privately owns and on_conflict is 'abort'")]
+    ConflictsUnresolved,
+    /// Condition 7, `on_conflict = 'reassign'`.
+    #[error("the dispatcher does not administer every group that owns a conflicting item")]
+    ReassignNotAuthorized,
 }
 
 /// Apply a frozen privatization plan.
@@ -679,7 +691,8 @@ async fn validate(
     Ok(Ok(plan))
 }
 
-/// The six conditions themselves, in §6.5.5's order.
+/// The conditions themselves: §6.5.5's six in its order, then the apply's
+/// `on_conflict`.
 ///
 /// Every arm returns `Some(_)` for "no". There is no arm that returns `None`
 /// because a check could not be performed: a database fault propagates as the
@@ -764,6 +777,21 @@ async fn check(
         return Ok(Some(Refusal::DispatchUnattributed));
     }
 
+    // 7. Apply only: a revert restores rows this plan moved and takes nothing
+    //    from anybody.
+    if direction == Direction::Apply {
+        match PrivatizationRepository::judge_conflicts_conn(conn, plan, dispatched_by)
+            .await
+            .map_err(processing_failed)?
+        {
+            ConflictVerdict::Resolved => {}
+            ConflictVerdict::Abort(_) => return Ok(Some(Refusal::ConflictsUnresolved)),
+            ConflictVerdict::NotAdministered(_) => {
+                return Ok(Some(Refusal::ReassignNotAuthorized))
+            }
+        }
+    }
+
     Ok(None)
 }
 
@@ -778,12 +806,15 @@ struct SkippedItems {
     already_in_target: u64,
     /// The row's tenancy is no longer the one the preview froze.
     changed_since_preview: u64,
+    /// Another group privately owns the row and `on_conflict` left it there.
+    owned_by_another_group: u64,
 }
 
 impl SkippedItems {
     fn add(&mut self, other: Self) {
         self.already_in_target += other.already_in_target;
         self.changed_since_preview += other.changed_since_preview;
+        self.owned_by_another_group += other.owned_by_another_group;
     }
 }
 
@@ -794,6 +825,15 @@ const SKIPPED_ALREADY_IN_TARGET: &str =
 /// The `error` text of an item whose row moved between preview and apply.
 const SKIPPED_CHANGED_SINCE_PREVIEW: &str =
     "the row's visibility or owner changed after the preview; this plan left it as it stands";
+
+/// The `error` text of an item `on_conflict` left with its owner.
+const SKIPPED_OWNED_BY_ANOTHER_GROUP: &str =
+    "another group privately owns the row and on_conflict left it with that group";
+
+/// The `security_events.event_type` of a row an apply took out of another
+/// group's private set (`on_conflict = 'reassign'`): one per item, in the
+/// batch's own transaction.
+pub const REASSIGN_EVENT_TYPE: &str = "privatization_reassign";
 
 /// What one batch transaction concluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -903,18 +943,37 @@ async fn run_batch(
                 plan.id,
                 &ids,
                 plan.target_group_id,
+                ConflictPolicy::of(&plan.on_conflict, dispatched_by),
             )
             .await?;
-            let changed = moves.moved;
+            let moved = moves.moved;
+            let reassigned: Vec<Uuid> = moves.reassigned.iter().map(|c| c.claim_id).collect();
             let passed_over = vec![
                 (moves.already_in_target, SKIPPED_ALREADY_IN_TARGET),
                 (moves.changed_since_preview, SKIPPED_CHANGED_SINCE_PREVIEW),
+                (moves.conflicts_left, SKIPPED_OWNED_BY_ANOTHER_GROUP),
             ];
             PrivatizationRepository::record_item_audit_conn(
                 &mut tx,
-                audit(&changed, "item.apply", ItemAuditDirection::Apply),
+                audit(&moved, "item.apply", ItemAuditDirection::Apply),
             )
             .await?;
+            PrivatizationRepository::record_item_audit_conn(
+                &mut tx,
+                audit(&reassigned, "item.reassign", ItemAuditDirection::Apply),
+            )
+            .await?;
+            for conflict in &moves.reassigned {
+                record_reassignment_conn(
+                    &mut tx,
+                    plan,
+                    dispatched_by,
+                    correlation_id,
+                    conflict.owner_group_id,
+                )
+                .await?;
+            }
+            let changed: Vec<Uuid> = moved.iter().chain(&reassigned).copied().collect();
             for (skipped, _) in &passed_over {
                 PrivatizationRepository::record_item_audit_conn(
                     &mut tx,
@@ -1026,6 +1085,7 @@ async fn run_batch(
     let skipped = SkippedItems {
         already_in_target: count(SKIPPED_ALREADY_IN_TARGET),
         changed_since_preview: count(SKIPPED_CHANGED_SINCE_PREVIEW),
+        owned_by_another_group: count(SKIPPED_OWNED_BY_ANOTHER_GROUP),
     };
     // A batch that selected items and decided none of them is a non-terminating
     // loop, not a quiet no-op: `run` would re-select the same rows forever while
@@ -1065,6 +1125,42 @@ async fn run_batch(
         items: decided,
         skipped,
     })
+}
+
+/// One [`REASSIGN_EVENT_TYPE`] row, naming the two groups and not the item.
+///
+/// `security_events` is read by any instance admin, and an entity id is only
+/// for an admin of the plan's target group (migration 083's split); the item is
+/// on the `item.reassign` audit row with the same correlation id.
+async fn record_reassignment_conn(
+    conn: &mut sqlx::PgConnection,
+    plan: &PlanRow,
+    dispatched_by: Uuid,
+    correlation_id: &str,
+    from_group_id: Uuid,
+) -> Result<(), epigraph_db::DbError> {
+    use epigraph_db::repos::security_event::SecurityEventRow;
+
+    SecurityEventRepository::log_conn(
+        conn,
+        &SecurityEventRow {
+            id: Uuid::new_v4(),
+            event_type: REASSIGN_EVENT_TYPE.to_string(),
+            agent_id: Some(dispatched_by),
+            success: Some(true),
+            details: serde_json::json!({
+                DISPATCH_SUBJECT_KEY: plan.id,
+                "from_group_id": from_group_id,
+                "target_group_id": plan.target_group_id,
+            }),
+            ip_address: None,
+            user_agent: None,
+            correlation_id: Some(correlation_id.to_string()),
+            created_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 /// The post-apply drift rescan (sec F9). Returns how many drifted ids it found.

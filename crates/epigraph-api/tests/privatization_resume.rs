@@ -26,6 +26,7 @@
 mod fx;
 
 use epigraph_db::repos::privatization::{
+    ConflictPolicy,
     ItemAuditBatch, ItemAuditDirection, PlanTransition, PrivatizationRepository,
 };
 use epigraph_db::visibility::SystemReason;
@@ -110,10 +111,16 @@ async fn commit_one_batch(
         .await
         .expect("next batch");
     let ids: Vec<Uuid> = items.iter().map(|i| i.entity_id).collect();
-    let changed = PrivatizationRepository::restrict_plan_items_conn(&mut tx, plan_id, &ids, group)
-        .await
-        .expect("restrict")
-        .moved;
+    let changed = PrivatizationRepository::restrict_plan_items_conn(
+        &mut tx,
+        plan_id,
+        &ids,
+        group,
+        ConflictPolicy::Leave,
+    )
+    .await
+    .expect("restrict")
+    .moved;
     PrivatizationRepository::record_item_audit_conn(
         &mut tx,
         ItemAuditBatch {
