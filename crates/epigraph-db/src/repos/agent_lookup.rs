@@ -159,6 +159,13 @@ pub fn d4_operator_gate(agent_expr: &str, principal_bind: usize, admin_bind: usi
         .replace("$A", &format!("${admin_bind}"))
 }
 
+/// Whether the agent row `a` is an author record of its own, not one that was
+/// merged into another (migration 476): a merged row's key is derived from its
+/// id, so it is recognised without reading the merges, which no application
+/// session may.
+const NOT_MERGED_AWAY_SQL: &str = "(a.scoped_name_key IS NULL OR a.scoped_name_key <> \
+     pg_catalog.sha256(pg_catalog.convert_to('epigraph:merged-author:' || a.id::text, 'UTF8')))";
+
 /// The accent-, case- and punctuation-folding of a text expression, in SQL.
 ///
 /// NFD-decompose, drop the combining marks (U+0300..U+036F), spell out the
@@ -723,6 +730,7 @@ impl AgentLookupRepository {
                         {fold_name} AS fname, \
                         {ident_orcid} AS orcid_k, {ident_ror} AS ror_k, false AS alt \
                    FROM agents a \
+                  WHERE {NOT_MERGED_AWAY_SQL} \
                  UNION ALL \
                  SELECT p.id, p.display_name, a.created_at, {fold_placeholder} AS fname, \
                         NULL::text AS orcid_k, NULL::text AS ror_k, true AS alt \
@@ -1154,7 +1162,7 @@ impl AgentLookupRepository {
                  SELECT a.id, a.display_name, a.created_at, a.public_key, {fold_name} AS fname, \
                         false AS alt \
                    FROM agents a \
-                  WHERE a.agent_type <> 'role' \
+                  WHERE a.agent_type <> 'role' AND {NOT_MERGED_AWAY_SQL} \
                     AND NOT EXISTS (SELECT 1 FROM system_agents s WHERE s.agent_id = a.id) \
                  UNION ALL \
                  SELECT p.id, p.display_name, a.created_at, a.public_key, \

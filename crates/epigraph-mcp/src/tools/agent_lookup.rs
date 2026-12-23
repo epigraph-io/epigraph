@@ -77,6 +77,11 @@ pub async fn get_agent(
         .read_as(viewer)
         .await
         .map_err(internal_error)?;
+    // A merged author record answers as the one it was merged into.
+    let id = epigraph_db::AgentRepository::merged_into(&mut *read, id)
+        .await
+        .map_err(internal_error)?
+        .unwrap_or(id);
     let card = epigraph_db::AgentLookupRepository::card(&mut read, viewer, id)
         .await
         .map_err(internal_error)?;
