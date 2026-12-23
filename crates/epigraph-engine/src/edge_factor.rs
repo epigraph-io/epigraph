@@ -2441,6 +2441,7 @@ async fn is_admissible_fold(
     else {
         return Ok(false);
     };
+    // belief-profile: allow-literal (rounding tolerance when comparing two folds)
     let same = |held: Option<f64>, value: f64| held.is_some_and(|h| (h - value).abs() <= 1e-9);
     Ok(same(cache.belief, fold.belief)
         && same(cache.plausibility, fold.plausibility)
