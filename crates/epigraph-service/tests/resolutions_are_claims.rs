@@ -2899,3 +2899,56 @@ async fn a_seal_takes_the_vector_the_challenge_text_and_the_lesson(pool: PgPool)
     );
     assert_eq!(said(settled[1]).await, whole, "another claim's stay");
 }
+
+/// A vector that is being written while its claim is sealed goes too, and the
+/// two do not lock each other out.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_takes_a_vector_written_while_it_waits(pool: PgPool) {
+    const STORE: &str =
+        "INSERT INTO claim_embeddings (claim_id, space_id, vector, owner_group_id, visibility) \
+         SELECT $1, s.id, array_fill(0.1::real, ARRAY[s.dimension])::vector, $2, 'group' \
+           FROM embedding_spaces s ORDER BY s.id LIMIT 1 \
+         ON CONFLICT (claim_id, space_id) DO UPDATE SET vector = EXCLUDED.vector";
+    let w = world(pool).await;
+    for again in [false, true] {
+        let claim = w.private(w.team, &format!("c {again}")).await;
+        let ch = w.challenge(w.bob, claim).await;
+        let r = w.settle(w.alice, ch, "accepted").await.resolution_claim_id;
+        let store = || sqlx::query(STORE).bind(r).bind(w.team);
+        let mut writer = w.pool.begin().await.expect("begin");
+        if again {
+            store().execute(&w.pool).await.expect("a first vector");
+            sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(r)
+                .execute(&mut *writer)
+                .await
+                .expect("hold the claim");
+        } else {
+            store().execute(&mut *writer).await.expect("a vector");
+        }
+        let seal = w.seal(claim, w.team);
+        tokio::pin!(seal);
+        tokio::select! {
+            () = &mut seal => panic!("again {again}: the seal did not wait"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+        // The seal keeps waiting on its own connection meanwhile.
+        let write = async {
+            if again {
+                store()
+                    .execute(&mut *writer)
+                    .await
+                    .expect("the vector anew");
+            }
+            writer.commit().await.expect("commit");
+        };
+        tokio::join!(write, seal);
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM claim_embeddings WHERE claim_id = $1")
+                .bind(r)
+                .fetch_one(&w.pool)
+                .await
+                .expect("count");
+        assert_eq!(left, 0, "again {again}");
+    }
+}

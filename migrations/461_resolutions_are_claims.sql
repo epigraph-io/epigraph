@@ -1192,7 +1192,6 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    DELETE FROM public.claim_embeddings v WHERE v.claim_id = ANY (v_mine);
     PERFORM 1 FROM public.claims c WHERE c.id = ANY (v_mine) ORDER BY c.id FOR UPDATE;
     UPDATE public.claims c
        SET content = '[sealed:x' || replace(c.id::text, '-', '') || ']',
@@ -1201,6 +1200,9 @@ BEGIN
            signature = NULL, signer_id = NULL, embedding = NULL, embedding_3072 = NULL,
            properties = '{}'
      WHERE c.id = ANY (v_mine);
+    -- After the claim rows are locked: whoever writes a vector holds its claim,
+    -- so one under way has committed by now and is seen here.
+    DELETE FROM public.claim_embeddings v WHERE v.claim_id = ANY (v_mine);
     UPDATE public.claim_versions v
        SET content = '[sealed:x' || replace(v.claim_id::text, '-', '') || ']'
      WHERE v.claim_id = ANY (v_mine);
