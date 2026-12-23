@@ -364,3 +364,17 @@ def test_pipeline_cli_takes_the_flag_and_exits_nonzero_on_a_refusal(monkeypatch,
     with pytest.raises(SystemExit):
         T.main()
     assert seen["confirm"] is True
+
+
+def test_label_refuses_dry_run_before_it_connects(monkeypatch, capsys):
+    """`label` relabels every theme and used to ignore --dry-run."""
+    import pytest
+
+    monkeypatch.setattr(T.theme_lib, "connect", lambda url: pytest.fail("connected"))
+    monkeypatch.setattr(T, "run_label_step", lambda url: pytest.fail("relabelled"))
+    monkeypatch.setattr(T.sys, "argv", ["theme_pipeline.py", "label", "--dry-run",
+                                        "--database-url", "postgres://u:p@localhost/x"])
+    with pytest.raises(SystemExit) as exc:
+        T.main()
+    assert exc.value.code == 2
+    assert "label has no dry run" in capsys.readouterr().err
