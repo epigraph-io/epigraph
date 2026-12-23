@@ -7736,6 +7736,34 @@ the commit that closes it. No block is open.
   hold). **Deploy order:** migrate, then the kernel binaries, then a host that sends `parts`; hosts
   and APIs from before 459 keep working on it. **Validated on a throwaway
   database when written.**
+- **462**: `analyses_tenancy` (backlog 75d6dd3c, the `analyses` slice of NRS T1). `analyses` had
+  no tenancy and no row security, `epigraph_node_tenancy` met an `analysis` edge endpoint as
+  ('public', world), and 421 stamped the ledger rows about an analysis public. By operator ruling
+  (2026-12-22, "readers of the conclusion") whoever can read the claim an analysis concludes on
+  can read the analysis, whatever its inputs. Adds `concluded_claim_ids` (stated by the writer at
+  INSERT, never read from the `concludes` edges, which can be written later by others) and
+  `owner_group_id` / `visibility` (062's tier-A shape), derived by
+  `epigraph_analysis_conclusion_tenancy`: every conclusion public, public, owned by the writer's
+  own group; one private group among the conclusions, that group; several, the personal group of
+  the analysis's agent; none named, group-visible to the writer's own group. The backfill takes
+  the conclusions from the `concludes` edges and the `provides_evidence` ones the experiment
+  command once wrote in their place; it refuses (ANL01) a migrator that cannot read
+  every row. A BEFORE INSERT definer stamps the pair over any declaration (a conclusion that names
+  no claim is ANL02, 23503); an AFTER UPDATE follow on `claims` derives it again when a conclusion
+  is re-tenanted; a row guard refuses an application change of the conclusions or the visibility
+  (ANL03); 115's owner guard is installed. Row security is 426's policy set.
+  `epigraph_node_tenancy` (426's body) and `epigraph_provenance_record_tenancy` (421's), both
+  md5-guarded, gain the arm, the ledger rows about an analysis follow it, and a one-time re-meet
+  narrows the existing edges onto group-visible analyses. `entity_types` marks `analysis`
+  `columns`. `epigraph_propagate_tenancy` is NOT changed, and an analysis's non-claim edges are not
+  re-met when a conclusion is later re-tenanted (426's residual). Registered in `state.rs`
+  (`FORCE_PROTECTED_SET` and the marker-gated `TENANCY_TRIGGERS_462` boot check),
+  `docs/runbooks/079-undo.sql`, the tenancy ratchets, the tenancy backfill CLI and the operator
+  CLI's `tables::RunsFollow` census. Pinned by `epigraph-db/tests/analyses_tenancy.rs`. Undo:
+  `docs/runbooks/462-undo.sql` (roll the binary back FIRST; run it before 426's and 421's undos,
+  since it restores their bodies). **Deploy order:** migrate, then restart on the binary without a
+  pause (`docs/deploy.md`, row 462, has the repair of an analysis recorded in between). **Validated
+  on a throwaway database when written.**
 
 ## `-- no-transaction` migrations
 

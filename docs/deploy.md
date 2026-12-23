@@ -3464,7 +3464,7 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
     trigger does not re-meet them.
   - An edge whose other end is a NODE with its own tenancy (the `NODE-TYPES`
     line lists them; at head a workflow, frame, context, perspective,
-    community, reasoning trace, experiment or experiment result) is met with
+    community, reasoning trace, experiment, experiment result or analysis) is met with
     the node's own tuple. The
     trigger and `epigraph_node_tenancy` count such a node as public, so left
     alone an `executes` edge from a source-private workflow would go to the
@@ -3481,7 +3481,11 @@ epigraph-operator reown-reverse --manifest regroup-1.jsonl [--apply]
     one holds the claim, `public-row`). An experiment of a moving hypothesis
     and its result (migration 426) follow it the same way: edges onto them,
     the result-to-experiment edge included, are re-met by the batch that
-    moves the hypothesis, and the reversal restores them with it.
+    moves the hypothesis, and the reversal restores them with it. An analysis
+    follows the claims it concludes on (migration 462) in the same way. One
+    that concludes on private claims of which a batch moves only some may end
+    in another group than the batch predicts; the batch then refuses and
+    writes nothing, so move those claims together.
     A later act that re-tenants the claim again (another regroup, a
     restriction, the privatization pipeline's re-meet) puts such an edge back
     on the trigger's meet.
@@ -5485,9 +5489,39 @@ here. Each migration's header is authoritative and holds its full undo.
 | 450 | An edge event is listed only to a reader of its edge, and an edge's private declaration is always recorded and is not widened by its endpoint or by a plain UPDATE (284's `unmet` rule is unchanged); a declared owner must be a group the writer can write. **Binding order: migrate first.** A 450 binary's event list, graph snapshot and webhook fan-out call `epigraph_edge_tenancy_by_ids(uuid[])` and fail (`42883`: a 500, no page; a suppressed delivery) without it; an older binary runs unchanged over 450. **Precondition** (`55000`, nothing changed): `epigraph_edges_record_declaration()` is still 260's body (`md5(prosrc)` `8310ef58797fcf7412743ba9aa61fb0b`) and `epigraph_edge_declared_meet` 284's (`896adc06993258dc5ced92c77bf46196`). **Measure first** those two md5s, and the time of the newest-50 event list for an ordinary viewer before and after: it runs one more definer call per event examined. No row is changed. Creating the triggers and the policy takes a brief exclusive lock on `edges` and gives up after 3 s (retry at a quiet moment). Undo: `docs/runbooks/450-undo.sql`, after the binary is rolled back and before 284's or 260's undo. |
 | 455 | `share_claims_with_team` and `publicize_claims` ask for a registered person, hold a claim with sealed rows, a rejected proposal or (share) a home-group reader who does not read the team, and `narrow_claims` lets that person take their own act back. **Before**, register everyone who shares, publishes or takes an act back (`epigraph-operator register-human-operator`): anyone else is refused afterwards. A precondition refuses (`55000`, nothing changed) unless share is 430's body, publicize 413's and narrow 396's, by md5 of `prosrc`. No order against the binaries; that an undo needs the person's own token, not an agent client's naming them, holds once the binary built with it serves. Undo: `docs/runbooks/455-undo.sql`, before `430-undo.sql`. |
 | 456 | A share takes the claims' saved revisions along: `epigraph_share_claims_with_team` gains a four-argument form, and the three-argument one becomes a wrapper that takes none. **Apply before the binary built with it,** which calls the four-argument form and answers `share_claims_with_team` with an error without it; an older binary keeps working on the wrapper. That binary previews a share or a publicize unless the call says `dry_run: false`, so tell every caller first. A precondition refuses (`55000`, nothing changed) unless the share is 455's body, by md5 of `prosrc`. Undo: `docs/runbooks/456-undo.sql` after rolling the binary back, and before `455-undo.sql`. |
+| 462 | `analyses` carries the tenancy of the claims it concludes on (`concluded_claim_ids`, `owner_group_id`, `visibility`) under FORCEd row security, and follows them when they are re-tenanted; an edge onto an analysis and a ledger row about one take the analysis's own pair. Apply as the maintenance role or a superuser (`ANL01` otherwise, when the table holds rows), in a write-quiet window: it holds ACCESS EXCLUSIVE on `analyses` and SHARE ROW EXCLUSIVE on `claims` through the backfill (`lock_timeout` 3s; re-run on a timeout). **Measure first:** `SELECT count(*) FROM analyses` and how many have neither a `concludes` nor a `provides_evidence` edge onto a claim (those become readable to their agent's personal group only); `epigraph_node_tenancy` must still have 426's body and `epigraph_provenance_record_tenancy` 421's (`55000` otherwise, nothing changed). **Migrate, then restart on the binary built with it without a pause:** that binary lists the table in `FORCE_PROTECTED_SET` and writes the new column; an older binary's `POST /api/v1/analyses` is refused, an analysis its experiment loop records stays readable to its writer's own group only, and an older operator CLI rolls back a batch over a claim with analyses. See [An analysis recorded between 462 and its binary](#an-analysis-recorded-between-462-and-its-binary). Undo: `docs/runbooks/462-undo.sql` after rolling the binary back, and before 426's and 421's undos. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.
+
+### An analysis recorded between 462 and its binary
+
+A binary built before 462 names no conclusions, so an analysis it records on a
+462 database is readable to its writer's own group only. The simplest way to
+have none is to stop the API and MCP servers across the migration. Otherwise,
+once the new binary runs, repair them as the maintenance role (dry run first:
+the inner `SELECT` alone lists them):
+
+```sql
+UPDATE analyses a
+   SET concluded_claim_ids = k.ids, owner_group_id = d.g, visibility = d.v
+  FROM (SELECT e.source_id AS id, array_agg(DISTINCT c.id ORDER BY c.id) AS ids
+          FROM edges e
+          JOIN claims c ON c.id = e.target_id
+          JOIN analyses x ON x.id = e.source_id AND x.concluded_claim_ids = '{}'
+         WHERE e.source_type = 'analysis' AND e.target_type = 'claim'
+           AND e.relationship = 'concludes'
+           AND x.created_at >= '<when 462 was applied>'
+           AND e.created_at <= x.created_at + interval '1 minute'
+         GROUP BY e.source_id) k
+ CROSS JOIN LATERAL (SELECT x.agent_id, x.owner_group_id FROM analyses x WHERE x.id = k.id) o
+ CROSS JOIN LATERAL epigraph_analysis_conclusion_tenancy(k.ids, o.agent_id, o.owner_group_id) d
+ WHERE a.id = k.id;
+```
+
+The time bounds matter: a `concludes` edge written later, by anyone who may
+write an edge, must not decide who reads the analysis. The analysis's edges stay
+readable to its writer's own group only.
 
 ### Releasing 439 and 440
 

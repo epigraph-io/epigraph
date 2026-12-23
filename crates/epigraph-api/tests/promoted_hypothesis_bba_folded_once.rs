@@ -664,15 +664,17 @@ async fn make_promotable_by_legacy_rows(
     .await
     .expect("seed result");
     let analysis: Uuid = sqlx::query_scalar(
-        "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, properties) \
+        "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id, properties, \
+                               concluded_claim_ids) \
          VALUES ('automated', 'Error-derived mass function from experimental measurements', \
-                 'novel', $1, $2) RETURNING id",
+                 'novel', $1, $2, ARRAY[$3]) RETURNING id",
     )
     .bind(analyst)
     .bind(serde_json::json!({
         "scope_limitations": [{"type": "small_sample_size"}],
         "supports_hypothesis": true,
     }))
+    .bind(claim)
     .fetch_one(pool)
     .await
     .expect("seed analysis");

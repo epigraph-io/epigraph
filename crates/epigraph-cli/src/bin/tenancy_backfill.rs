@@ -1293,6 +1293,8 @@ const MET_ENDPOINTS: &[(&str, &str, &str)] = &[
     // experiment's.
     ("experiment", "experiments", "q"),
     ("experiment_result", "experiment_results", "k"),
+    // 462: an analysis carries the tenancy of the claims it concludes on.
+    ("analysis", "analyses", "y"),
 ];
 
 /// The `(group, visibility)` expressions of one [`MET_ENDPOINTS`] join alias,
@@ -1317,11 +1319,12 @@ fn endpoint_tenancy_cols(ty: &str, alias: &str) -> (String, String) {
 }
 
 /// Which of the oracle's later arms a database has, read from the catalog:
-/// 246's `paper` arm, 258's four registry arms, 405's `agent` arm and 426's
-/// `experiment` and `experiment_result` arms. A type whose arm is absent is
+/// 246's `paper` arm, 258's four registry arms, 405's `agent` arm, 426's
+/// `experiment` and `experiment_result` arms and 462's `analysis` arm. A type whose arm is absent is
 /// met as `('public', world)`, as that database's oracle meets it (and, below
 /// 246, `papers` has no tenancy columns to read; below 405, `agents` has no
-/// `scope_group_id`; below 426, neither experiment table has tenancy columns).
+/// `scope_group_id`; below 426, neither experiment table has tenancy columns;
+/// below 462, `analyses` has none).
 #[derive(Debug, Clone, Copy)]
 struct OracleArms {
     /// 246's `paper` arm ([`paper_endpoints_met`]).
@@ -1334,6 +1337,8 @@ struct OracleArms {
     /// 426's `experiment` and `experiment_result` arms
     /// ([`experiment_endpoints_met`]).
     experiments: bool,
+    /// 462's `analysis` arm ([`analysis_endpoints_met`]).
+    analyses: bool,
 }
 
 impl OracleArms {
@@ -1343,6 +1348,7 @@ impl OracleArms {
             registries: registry_endpoints_met(pool).await?,
             agents: agent_endpoints_met(pool).await?,
             experiments: experiment_endpoints_met(pool).await?,
+            analyses: analysis_endpoints_met(pool).await?,
         })
     }
 
@@ -1355,6 +1361,8 @@ impl OracleArms {
             self.agents
         } else if ty == "experiment" || ty == "experiment_result" {
             self.experiments
+        } else if ty == "analysis" {
+            self.analyses
         } else {
             true
         }
@@ -1578,6 +1586,20 @@ async fn experiment_endpoints_met(pool: &PgPool) -> anyhow::Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p \
                          WHERE p.oid = to_regprocedure('public.epigraph_node_tenancy(uuid, text)') \
                            AND p.prosrc LIKE '%p_type = ''experiment''%')",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether migration 462 is applied: `epigraph_node_tenancy` meets an
+/// `analysis` endpoint with its own row. Read from the catalog (the oracle's
+/// body), as [`registry_endpoints_met`]; below 462 `analyses` has no tenancy
+/// columns to read.
+async fn analysis_endpoints_met(pool: &PgPool) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p \
+                         WHERE p.oid = to_regprocedure('public.epigraph_node_tenancy(uuid, text)') \
+                           AND p.prosrc LIKE '%p_type = ''analysis''%')",
     )
     .fetch_one(pool)
     .await?)
@@ -3252,6 +3274,17 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // CLIs' `tables::RunsFollow` check would notice.
     ("epigraph_claim_experiments_follow", 426),
     ("epigraph_experiment_results_follow", 426),
+    // 462 (backlog 75d6dd3c), the pair an analysis's concluded claims decide,
+    // its INSERT stamp and its follow of a re-tenanted claim. They read the
+    // FORCEd `claims`, `groups` and `analyses` through
+    // `epigraph_definer_bypass()` (the owner). Under a non-member owner the
+    // stamp refuses 23503 a conclusion the session cannot read: fail CLOSED
+    // (loud). The follow, on a re-tenant from a session without a bypass,
+    // matches no row and raises nothing: fail OPEN (quiet), and the write-up of
+    // a narrowed conclusion stays readable to its old readers.
+    ("epigraph_analysis_conclusion_tenancy", 462),
+    ("epigraph_analysis_inherit_tenancy", 462),
+    ("epigraph_claim_analyses_follow", 462),
     // 449 (backlog 770e32e0), the per-space evidence vector store's row guard,
     // its commit-time seal check, its stamp and its follow. Each reads or
     // writes the FORCEd `evidence`, `evidence_encryption` and
@@ -3870,6 +3903,13 @@ async fn verify_definer_ownership(pool: &PgPool) -> anyhow::Result<usize> {
 /// checked. Module scope so the tests can hold it against
 /// [`DEFERRED_DEFINER_FUNCTIONS`] (backlog a2b079a1).
 const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
+    // 462: what an analysis's conclusions decide. It answers for any claim id,
+    // so only the maintenance-owned definers and the operator tools call it.
+    (
+        "epigraph_analysis_conclusion_tenancy",
+        "public.epigraph_analysis_conclusion_tenancy(uuid[], uuid, uuid)",
+        false,
+    ),
     // 439: records a `claims:admin` borrow. The MCP server calls it on the
     // borrowed act's own stamped transaction, which the application role runs.
     (
@@ -7165,6 +7205,9 @@ mod definer_register_tests {
         "epigraph_experiment_result_inherit_tenancy",
         "epigraph_claim_experiments_follow",
         "epigraph_experiment_results_follow",
+        // 462: the analysis tenancy stamp and its follow.
+        "epigraph_analysis_inherit_tenancy",
+        "epigraph_claim_analyses_follow",
         // 449: the evidence-vector guard, its seal check, its stamp and follow.
         "epigraph_evidence_embedding_guard",
         "epigraph_sealed_evidence_has_no_embeddings",
@@ -7461,6 +7504,7 @@ mod met_endpoints_tests {
             registries: true,
             agents: true,
             experiments: true,
+            analyses: true,
         };
         let sql = endpoint_side_sql("source", "s", all);
         assert!(
@@ -7488,6 +7532,7 @@ mod met_endpoints_tests {
             registries: true,
             agents: true,
             experiments: true,
+            analyses: true,
         };
         let sql = endpoint_side_sql("target", "t", all);
         assert!(
@@ -7510,5 +7555,30 @@ mod met_endpoints_tests {
         };
         let sql = endpoint_side_sql("target", "t", below_426);
         assert!(!sql.contains("public.experiment"), "{sql}");
+    }
+
+    /// The `analysis` arm reads the row's own pair, and only on a database
+    /// whose oracle has it (462).
+    #[test]
+    fn the_analysis_arm_reads_its_row_and_only_where_the_oracle_has_it() {
+        let all = OracleArms {
+            papers: true,
+            registries: true,
+            agents: true,
+            experiments: true,
+            analyses: true,
+        };
+        let sql = endpoint_side_sql("source", "s", all);
+        assert!(
+            sql.contains("LEFT JOIN public.analyses sy ON e2.source_type = 'analysis'"),
+            "{sql}"
+        );
+        assert!(sql.contains("sy.owner_group_id"), "{sql}");
+        let below_462 = OracleArms {
+            analyses: false,
+            ..all
+        };
+        let sql = endpoint_side_sql("source", "s", below_462);
+        assert!(!sql.contains("public.analyses"), "{sql}");
     }
 }

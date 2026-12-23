@@ -958,7 +958,7 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// reached zero.
 /// 107 -> 94 (backlog 95c3f4fc, migration 421): every `record_provenance` row
 /// about a record is written on a transaction stamped from the caller's viewer
-/// (`ProvenanceSession::Viewer`), since 421's row security admits it only for
+/// since 421's row security admits it only for
 /// a session that reads the record (`routes/agents.rs` 5 -> 4,
 /// `routes/claims.rs` 6 -> 4, `routes/crud.rs` 22 -> 17, `routes/edges.rs`
 /// 4 -> 0 and `routes/versioning.rs` 1 -> 0, both keys DELETED:
@@ -997,7 +997,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// one with it).
 /// 53 -> 52 (backlog 2e64b8a2): `create_hypothesis` reads its VOI neighborhood
 /// on the claim's stamped transaction.
-const HIGH_WATER: usize = 52;
+/// 52 -> 50 (backlog 75d6dd3c): `create_analysis` writes on the caller's
+/// stamped transactions.
+const HIGH_WATER: usize = 50;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1258,12 +1260,14 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 22 -> 17 (backlog 95c3f4fc, migration 421): the provenance rows of
     // `create_evidence`, `update_evidence`, `create_reasoning_trace`,
     // `upsert_cluster` and `assign_claim_to_frame` are written on a
-    // transaction stamped from the caller's viewer. `create_analysis`'s stays
-    // on the pool (`ProvenanceSession::PublicKindPool`): 421 stamps an
-    // analysis row public, `analyses` carrying no tenancy.
+    // transaction stamped from the caller's viewer. `create_analysis`'s stayed
+    // on the pool until 462 gave `analyses` its conclusions' tenancy.
     // 17 -> 10 (backlog d7368e01): `reassign_claim` (6 sites) and
     // `assign_unthemed` (1) run on the caller's stamped connections.
-    ("routes/crud.rs", 10),
+    // 10 -> 8 (backlog 75d6dd3c, migration 462): `create_analysis` writes the
+    // analysis and its ledger row on transactions stamped from the caller's
+    // viewer.
+    ("routes/crud.rs", 8),
     // `routes/edges.rs` was 4 and is GONE (backlog 95c3f4fc, migration 421):
     // the provenance rows of `create_edge`, `delete_edge`, `patch_edge` and
     // `relate_claims`, the last post-commit side effects on the raw pool, are

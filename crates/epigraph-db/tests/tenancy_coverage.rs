@@ -612,7 +612,7 @@ async fn tenancy_tier_has_no_default(pool: PgPool) {
     assert_eq!(default, None, "tenancy_tier must have no column_default");
 }
 
-/// Every seeded type is classified, and the split is the measured 8/1/15.
+/// Every seeded type is classified, and the split is the measured 9/1/14.
 ///
 /// # 16 -> 17 derived, and it is a claim about migration 101, not a slackening
 ///
@@ -641,6 +641,11 @@ async fn tenancy_tier_has_no_default(pool: PgPool) {
 /// is still its parent's (the hypothesis claim's), stamped and followed by
 /// that migration's triggers, so no new owner is invented; the move is the
 /// review this ratchet asks for, recorded with the migration.
+///
+/// # 8 -> 9 columns, 15 -> 14 derived: migration 462, a reviewed move
+///
+/// Migration 462 (backlog 75d6dd3c) gives `analyses` the NOT NULL pair and
+/// FORCEd row security; the pair is what the concluded claims decide.
 #[sqlx::test(migrations = "../../migrations")]
 async fn all_24_core_types_are_classified(pool: PgPool) {
     let unclassified: i64 = sqlx::query_scalar(
@@ -679,21 +684,21 @@ async fn all_24_core_types_are_classified(pool: PgPool) {
     assert_eq!(
         histogram,
         vec![
-            ("columns".to_string(), 8),
-            ("derived".to_string(), 15),
+            ("columns".to_string(), 9),
+            ("derived".to_string(), 14),
             ("identity".to_string(), 1),
         ],
         "the 23 types seeded by migration 054, plus `method` from migration 101, must \
-         split 8 columns / 15 derived / 1 identity (since migration 426 moved \
-         `experiment` and `experiment_result` to columns). A new core type added by a later \
+         split 9 columns / 14 derived / 1 identity (since migrations 426 and 462 moved \
+         `experiment`, `experiment_result` and `analysis` to columns). A new core type added by a later \
          migration must classify itself and bump this — and a bump in `columns` or \
          `identity` is a new tenancy ROOT and needs review, not a number change."
     );
 
-    // The eight `columns` types are named, not merely counted: a migration that
+    // The nine `columns` types are named, not merely counted: a migration that
     // demoted `claim` to `derived` and promoted something else would keep the
-    // count at eight. (Six until migration 426 added `experiment` and
-    // `experiment_result`.)
+    // count at nine. (Six until migration 426 added `experiment` and
+    // `experiment_result`, eight until 462 added `analysis`.)
     let columns_types: Vec<String> = sqlx::query_scalar(
         "SELECT type_name FROM entity_types \
           WHERE is_core = true AND tenancy_tier = 'columns' ORDER BY 1",
@@ -704,6 +709,7 @@ async fn all_24_core_types_are_classified(pool: PgPool) {
     assert_eq!(
         columns_types,
         vec![
+            "analysis",
             "claim",
             "community",
             "context",

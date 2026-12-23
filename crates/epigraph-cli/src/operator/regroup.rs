@@ -66,12 +66,13 @@
 //!   (`CO-OWNED-EDGE` lines and a count).
 //! * an edge whose other end is a NODE with its own tenancy (at head: a
 //!   workflow, frame, context, perspective, community, reasoning trace,
-//!   experiment or experiment result; every entity type whose table has
+//!   experiment, experiment result or analysis; every entity type whose table has
 //!   `owner_group_id` and `visibility`, read from the schema at start and
 //!   printed as `NODE-TYPES`) is met with the node's OWN tuple (a reasoning
 //!   trace that follows a moved claim counts as moved, and so do an
 //!   experiment of a moved hypothesis and its result, which follow it through
-//!   migration 426's triggers). An edge to such a trace (or experiment, or
+//!   migration 426's triggers, and an analysis that concludes on a moved
+//!   claim, which follows it through migration 462's). An edge to such a trace (or experiment, or
 //!   result) is read through it as well as through its other end, as an
 //!   evidence edge is read through the evidence: the batch that moves the
 //!   trace re-meets it whichever batch moved its other end, and an edge from a claim outside the run to a moving trace
@@ -559,9 +560,15 @@ type Followers = BTreeMap<(String, Uuid), Uuid>;
 /// experiment or result `ids` name, each mapped to its hypothesis. Empty
 /// below 426 (neither type is in `nodes`).
 ///
+/// Migration 462: an analysis carries the pair its concluded claims decide, so
+/// it is a follower too, mapped to the lowest id among its group-visible
+/// conclusions (all of its conclusions when none is). For an analysis with
+/// several, a batch that moves some of them only can predict another pair than
+/// the follow writes; its checks then refuse the batch and nothing is written.
+///
 /// # Errors
 /// The read fails.
-async fn experiment_followers(
+async fn claim_followers(
     conn: &mut PgConnection,
     nodes: &NodeTypes,
     claims: &[Uuid],
@@ -583,6 +590,13 @@ async fn experiment_followers(
                JOIN public.experiments x ON x.id = r.experiment_id \
               WHERE x.hypothesis_id = ANY($1) OR r.id = ANY($2)",
         ),
+        (
+            "analysis",
+            "SELECT DISTINCT ON (a.id) a.id, c.id FROM public.analyses a \
+               JOIN public.claims c ON c.id = ANY(a.concluded_claim_ids) \
+              WHERE a.concluded_claim_ids && $1 OR a.id = ANY($2) \
+              ORDER BY a.id, (c.visibility = 'public'), c.id",
+        ),
     ] {
         if !nodes.contains_key(ty) {
             continue;
@@ -600,11 +614,11 @@ async fn experiment_followers(
     Ok(out)
 }
 
-/// The experiment and result endpoints of `ends` ([`experiment_followers`]).
+/// The experiment, result and analysis endpoints of `ends` ([`claim_followers`]).
 fn follower_endpoints(ends: &BTreeMap<String, EdgeEnds>) -> Vec<Uuid> {
     ends.values()
         .flat_map(|e| [&e.source, &e.target])
-        .filter(|(_, ty)| ty == "experiment" || ty == "experiment_result")
+        .filter(|(_, ty)| matches!(ty.as_str(), "experiment" | "experiment_result" | "analysis"))
         .map(|(id, _)| *id)
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -682,7 +696,7 @@ type NodeEdgeRow = (
 /// (node or evidence) and each endpoint that is a claim in `in_set`; a claim
 /// endpoint outside `in_set` is a neighbour. Keys in `skip` (already read
 /// through a claim or evidence endpoint) are left out. Every `followers` node
-/// (an experiment or result, migration 426) whose claim is in `in_set` is
+/// (an experiment, a result or an analysis) whose claim is in `in_set` is
 /// read like an attached node row: an edge between an experiment and its
 /// result has no claim end and is reached only through them.
 ///
@@ -1142,7 +1156,7 @@ async fn classify_rows(
     let ev_edges = fetch_evidence_edges(conn, &ev_claim, cands, &claim_edge_keys).await?;
     attached.extend(ev_edges);
     let seen: BTreeSet<RowKey> = attached.keys().cloned().collect();
-    let followers = experiment_followers(conn, ctx.nodes, &cand_ids, &[]).await?;
+    let followers = claim_followers(conn, ctx.nodes, &cand_ids, &[]).await?;
     let node_edges = fetch_node_edges(conn, ctx.nodes, &attached, &followers, cands, &seen).await?;
     attached.extend(node_edges);
     let keys: BTreeSet<RowKey> = attached.keys().cloned().collect();
@@ -1165,7 +1179,7 @@ async fn classify_rows(
                     && !cl.pinned.contains(&pk)
             }
             // A node row that follows a candidate (a reasoning trace, or an
-            // experiment or result of one, migration 426).
+            // experiment, result or analysis of one).
             other => {
                 ctx.nodes
                     .get(other)
@@ -1442,7 +1456,7 @@ async fn run_batch(
     }
     let claim_ids: Vec<Uuid> = eligible.iter().map(|c| c.id).collect();
     let moving: BTreeSet<Uuid> = claim_ids.iter().copied().collect();
-    let followers = experiment_followers(conn, ctx.nodes, &claim_ids, &[]).await?;
+    let followers = claim_followers(conn, ctx.nodes, &claim_ids, &[]).await?;
     let s0: Snapshot = cl
         .attached
         .iter()
@@ -2591,18 +2605,17 @@ async fn reverse_batch(
     // trace): the later batch of a run settles an edge between a claim of an
     // earlier batch and its trace.
     let seen: BTreeSet<RowKey> = attached.keys().cloned().collect();
-    let reach = experiment_followers(conn, rc.nodes, &cand_vec, &[]).await?;
+    let reach = claim_followers(conn, rc.nodes, &cand_vec, &[]).await?;
     let node_edges = fetch_node_edges(conn, rc.nodes, &attached, &reach, &cand_ids, &seen).await?;
     attached.extend(node_edges);
     let all_keys: BTreeSet<RowKey> = attached.keys().cloned().collect();
     lock_rows(conn, "evidence", &evidence_ids(&attached)).await?;
     lock_rows(conn, "edges", &edge_ids(&all_keys)).await?;
     let ends_now = ends_of(conn, rc.nodes, &edge_ids(&all_keys)).await?;
-    // Every experiment or result endpoint, with the claim it follows: its
-    // prior is that claim's (426 stamps it from the claim, and nothing else
-    // moves it), whichever batch of the manifest moved the claim.
-    let followers =
-        experiment_followers(conn, rc.nodes, &[], &follower_endpoints(&ends_now)).await?;
+    // Every experiment, result or analysis endpoint, with the claim it
+    // follows: its prior is that claim's (426 and 462 derive it from the claim,
+    // and nothing else moves it), whichever batch of the manifest moved the claim.
+    let followers = claim_followers(conn, rc.nodes, &[], &follower_endpoints(&ends_now)).await?;
     let follower_claim = |(id, ty): &Pair| followers.get(&(ty.clone(), *id)).copied();
 
     // The manifest's recorded prior of an edge endpoint it moved: a claim its

@@ -1623,7 +1623,8 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// 421 re-states none of them, but its `agents` follow trigger names 405's
 /// `scope_group_id`, which 405's undo drops, so 421's runbook goes before
 /// 405's. 426 re-states 405's oracle (the experiment arms), so its runbook
-/// goes before 421's; 430 re-states 406's share (whose body 406's undo
+/// goes before 421's; 462 re-states 426's oracle and 421's (the analysis arms),
+/// so its runbook goes before both; 430 re-states 406's share (whose body 406's undo
 /// checks), so its runbook goes before 426's; 455 re-states 430's share and
 /// 413's publicize, so its runbook goes before those; 456 re-states
 /// 455's share, so its runbook goes first of all. 457's INSERT trigger
@@ -1639,6 +1640,7 @@ async fn undo_to_below_258(pool: &PgPool) {
         "../../docs/runbooks/456-undo.sql",
         "../../docs/runbooks/455-undo.sql",
         "../../docs/runbooks/430-undo.sql",
+        "../../docs/runbooks/462-undo.sql",
         "../../docs/runbooks/426-undo.sql",
         "../../docs/runbooks/457-undo.sql",
         "../../docs/runbooks/421-undo.sql",

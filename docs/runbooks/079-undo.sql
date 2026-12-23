@@ -191,6 +191,9 @@ DECLARE t text;
           -- FORCEd by 426 with their tenancy columns, same precedent and reason.
           'experiments',
           'experiment_results',
+          -- ---- analyses (462) --------------------------------------------
+          -- FORCEd by 462 with its tenancy columns, same precedent and reason.
+          'analyses',
           -- ---- recorded claims:admin borrows (439) -----------------------
           -- FORCEd by 439 at creation, same precedent and reason.
           'admin_borrow_acts',
