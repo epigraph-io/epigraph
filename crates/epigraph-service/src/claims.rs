@@ -3,14 +3,20 @@
 //! the tenancy it landed in and its DS wiring, all on the caller's
 //! transaction, and the post-commit, author-stamped embedding store.
 //!
-//! They were the MCP server's `claim_helper` functions and moved here
-//! verbatim; `epigraph-mcp`'s `claim_helper` re-exports them, so every call
-//! site there is unchanged. The embed helpers are generic over a
-//! [`ServiceHost`] that can also generate an embedding ([`EmbeddingSource`]):
-//! the MCP server is one, and answers through its own embedder. The others
-//! take a bare connection and answer a [`ServiceError`] that keeps the typed
-//! cause, which a front end maps into its own error (the MCP server's
-//! `from_service` answers each exactly as its own mapping did).
+//! They came from the MCP server. The claim create, its tenancy report and DS
+//! wiring, the verb-edge emit and the embed store were `claim_helper`
+//! functions, which `epigraph-mcp`'s `claim_helper` still re-exports;
+//! [`write_submission`] and [`submission_evidence`] were `tools/claims.rs`
+//! functions, which it calls from here. The steps are unchanged; the error
+//! type is not, so a call site there maps it.
+//!
+//! The embed helpers are generic over a [`ServiceHost`] that can also
+//! generate an embedding ([`EmbeddingSource`]): the MCP server is one, and
+//! answers through its own embedder. The others take a connection and answer a
+//! [`ServiceError`] that keeps the typed cause, which a front end maps into
+//! its own error (the MCP server's `from_service` answers each exactly as its
+//! own mapping did); [`write_submission`] wraps it in a
+//! [`WriteSubmissionError`], which adds one coded refusal.
 //!
 //! What decides WHETHER a claim is written stays in the MCP server: the
 //! exact-resubmit probe, the novelty gate and the truth seeding (the REST
