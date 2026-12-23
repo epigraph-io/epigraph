@@ -1978,51 +1978,77 @@ async fn a_signer_is_proven_only_by_a_key_of_its_own(pool: PgPool) {
     let orcid = "0000-0002-1825-0097";
     let own = AgentSigner::from_bytes(&[94; 32]).unwrap();
     let model = keypair_from_llm_agent_prehashed("m", &prompt);
-    // (key, name, ORCID, model recorded), whether it proves
+    let earlier = blake3::hash(b"earlier prompt").to_hex().to_string();
+    let other_hash = blake3::hash(b"another prompt").to_hex().to_string();
+    let by_url = "0000-0002-1694-233X";
+    let url = format!("https://orcid.org/{by_url}");
+    let (in_properties, upper) = (Some(prompt.clone()), Some(other_hash.to_uppercase()));
+    // (key, name, ORCID, prompt hash recorded), whether it proves
     let cases = [
         (
             keypair_from_name("Wren Halloway"),
             "Wren Halloway",
             None,
-            false,
+            None,
             false,
         ),
         (
             keypair_from_name("org:Halloway Lab"),
             "Halloway Lab",
             None,
-            false,
+            None,
             false,
         ),
+        (keypair_from_orcid(orcid), "W. H.", Some(orcid), None, false),
         (
-            keypair_from_orcid(orcid),
-            "W. H.",
-            Some(orcid),
-            false,
+            keypair_from_orcid(&url),
+            "W. H. Url",
+            Some(by_url),
+            None,
             false,
         ),
         (
             keypair_from_name("document-ingest-cli"),
             "Loader",
             None,
-            false,
+            None,
             false,
         ),
         (
             keypair_from_name("workflow-ingest-system"),
             "Flows",
             None,
-            false,
+            None,
             false,
         ),
-        (model, "model", None, true, false),
-        (own, "Wren H", Some("0000-0001-5109-3700"), true, true),
+        (model, "model", None, in_properties.clone(), false),
+        (
+            keypair_from_llm_agent_prehashed("m", &other_hash),
+            "upper",
+            None,
+            upper,
+            false,
+        ),
+        (
+            keypair_from_llm_agent_prehashed("m", &earlier),
+            "snapshot",
+            None,
+            in_properties.clone(),
+            false,
+        ),
+        (
+            own,
+            "Wren H",
+            Some("0000-0001-5109-3700"),
+            in_properties,
+            true,
+        ),
     ];
     let mut signers = Vec::new();
     for (key, name, orcid, llm, _) in &cases {
         let properties = match llm {
-            true => json!({"llm_model": "m", "llm_prompt_hash": prompt}),
-            false => json!({}),
+            Some(hash) => json!({"llm_model": "m", "llm_prompt_hash": hash}),
+            None => json!({}),
         };
         let id: Uuid = sqlx::query_scalar(
             "INSERT INTO agents (public_key, agent_type, key_kind, display_name, orcid, \
@@ -2036,6 +2062,18 @@ async fn a_signer_is_proven_only_by_a_key_of_its_own(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .expect("signer agent");
+        if *name == "snapshot" {
+            sqlx::query(
+                "INSERT INTO agent_prompt_snapshots (agent_id, group_folder, model, prompt_hash, \
+                                                     in_prompt) \
+                 VALUES ($1, 'folder', 'm', $2, '{}')",
+            )
+            .bind(id)
+            .bind(&earlier)
+            .execute(&pool)
+            .await
+            .expect("prompt snapshot");
+        }
         signers.push(id);
     }
     let body = marker("T", CLOSED);
@@ -2062,6 +2100,54 @@ async fn a_signer_is_proven_only_by_a_key_of_its_own(pool: PgPool) {
                 .await
                 .expect("the next case");
         }
+    }
+}
+
+/// Nor does a small-order public key, under which a signature needs no private
+/// key: the one here verifies over any message.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_body_signed_under_a_small_order_key_is_held(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 117).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-small-order").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: small order").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("T", CLOSED);
+    let id = old_row(&pool, claim, (cli, &cli_key), CLOSED, "level_1", &body).await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+
+    let (mut key, mut signature) = ([0u8; 32], [0u8; 64]);
+    (key[0], signature[0]) = (1, 1);
+    for message in [b"one", b"two"] {
+        let digest = blake3::hash(message);
+        let kind = SignedEntity::Evidence;
+        let verified = SignatureVerifier::verify_entity(&key, kind, digest.as_bytes(), &signature);
+        assert!(verified.unwrap().is_some());
+    }
+    sqlx::query("DELETE FROM agent_keys WHERE agent_id = $1")
+        .bind(cli)
+        .execute(&pool)
+        .await
+        .expect("no other key");
+    sqlx::query("UPDATE agents SET public_key = $2 WHERE id = $1")
+        .bind(cli)
+        .bind(key.to_vec())
+        .execute(&pool)
+        .await
+        .expect("the key");
+    sqlx::query("UPDATE evidence SET signature = $2 WHERE id = $1")
+        .bind(id)
+        .bind(signature.to_vec())
+        .execute(&pool)
+        .await
+        .expect("the signature");
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    let held = format!("signed under a key anyone can compute: 1 (e.g. {id})");
+    for line in ["to_strip: 0\n", &held] {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
     }
 }
 

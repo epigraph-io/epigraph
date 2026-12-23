@@ -25,11 +25,11 @@
 //! claim, not a proof. So a row of either is HELD unless its old signature
 //! verifies under a key of its signer that the claim and edge verifiers admit
 //! for the row's date ([`admitted_signature_keys`]): not a revoked or pending
-//! key, nor one outside its window. The key must also be one only its holder
-//! can have: one that is any agent's `seed-derived` or placeholder key proves
-//! nothing, whatever row carries it, and neither does one an agent's recorded
-//! name, ORCID or model and prompt hash gives, or a former built-in default,
-//! whatever its `key_kind` says (`Holder::gives`).
+//! key, nor one outside its window. And a key recognised as computable proves
+//! nothing, whatever row carries it: an agent's `seed-derived` or placeholder
+//! key, one an agent's recorded name, ORCID or model and prompt hash gives, or a
+//! former built-in default, whatever its `key_kind` says (`Holder::gives`).
+//! That recognition is partial.
 //!
 //! Both only when no paper row under the row's DOI (every stored spelling,
 //! every scope) has a licence that permits retention
@@ -168,6 +168,7 @@
 use super::licence_text::{self, Reading};
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
+use ed25519_dalek::VerifyingKey;
 use epigraph_crypto::{
     keypair_from_llm_agent_prehashed, AgentSigner, ContentHasher, SignatureScheme,
     SignatureVerifier, SignedEntity,
@@ -1181,7 +1182,7 @@ struct SignerKeys {
     of: HashMap<Uuid, AgentKeys>,
     /// Those of them that are some agent's `seed-derived` or placeholder key,
     /// whatever row carries them: anyone can compute the private half of the
-    /// first, and the second has none.
+    /// first, and the second has none. And those of small order.
     no_proof: HashSet<Vec<u8>>,
     /// Those of them that [`Holder::gives`].
     derived: HashSet<Vec<u8>>,
@@ -1219,28 +1220,55 @@ struct Holder {
     orcid: Option<String>,
     llm_model: Option<String>,
     llm_prompt_hash: Option<String>,
+    /// The (model, prompt hash) of each of its prompt snapshots.
+    #[sqlx(skip)]
+    prompts: Vec<(String, String)>,
+}
+
+/// The spellings of an ORCID iD a key may have been derived from: as recorded,
+/// bare, and as a URL.
+fn orcid_forms(recorded: &str) -> Vec<String> {
+    let recorded = recorded.trim();
+    let bare = recorded.trim_end_matches('/');
+    let bare = bare.rsplit('/').next().unwrap_or(bare).to_ascii_uppercase();
+    vec![
+        recorded.to_string(),
+        format!("https://orcid.org/{bare}"),
+        format!("http://orcid.org/{bare}"),
+        bare,
+    ]
 }
 
 impl Holder {
     /// Whether `key` is the one this agent's recorded name (as an author's or
     /// an organisation's), ORCID or model and prompt hash gives. `key_kind`
     /// does not say so of every such key: rows older than it read `ed25519`.
-    /// A name or prompt changed since is not recognised.
+    /// Recognition is PARTIAL, and meant to be: a `false` does not say that only
+    /// its holder has the key. `--marker-signer` and `--bare-signer` are what
+    /// keeps a signer the operator has not vouched for out of a run.
     fn gives(&self, key: &[u8]) -> bool {
         let org = self
             .display_name
             .as_deref()
             .map(|name| format!("org:{}", name.trim()));
-        let (by_name, by_orcid) =
-            derived_key_evidence(key, self.display_name.as_deref(), self.orcid.as_deref());
-        by_name
-            || by_orcid
+        let orcids = self.orcid.as_deref().map(orcid_forms).unwrap_or_default();
+        let recorded = self.llm_model.as_ref().zip(self.llm_prompt_hash.as_ref());
+        let mut prompts = recorded
+            .into_iter()
+            .chain(self.prompts.iter().map(|(model, hash)| (model, hash)));
+        derived_key_evidence(key, self.display_name.as_deref(), None).0
             || derived_key_evidence(key, org.as_deref(), None).0
-            || matches!(
-                (&self.llm_model, &self.llm_prompt_hash),
-                (Some(model), Some(prompt))
-                    if keypair_from_llm_agent_prehashed(model, prompt).public_key().as_slice() == key
-            )
+            || orcids
+                .iter()
+                .any(|orcid| derived_key_evidence(key, None, Some(orcid)).1)
+            || prompts.any(|(model, hash)| {
+                [hash.clone(), hash.trim().to_ascii_lowercase()]
+                    .iter()
+                    .any(|hash| {
+                        let derived = keypair_from_llm_agent_prehashed(model, hash);
+                        derived.public_key().as_slice() == key
+                    })
+            })
     }
 }
 
@@ -1251,6 +1279,15 @@ fn is_builtin_key(key: &[u8]) -> bool {
         || SystemAgentRole::REGISTRABLE
             .iter()
             .any(|role| role.legacy_public_key().as_slice() == key)
+}
+
+/// Whether `key` is a small-order point: one signature under it can be valid for
+/// any message, so none needs a private key.
+fn is_small_order_key(key: &[u8]) -> bool {
+    <&[u8; 32]>::try_from(key)
+        .ok()
+        .and_then(|key| VerifyingKey::from_bytes(key).ok())
+        .is_some_and(|key| key.is_weak())
 }
 
 async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::Result<SignerKeys> {
@@ -1277,7 +1314,7 @@ async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::
     .await?;
     let enrolled: Vec<&[u8]> = rows.iter().map(|row| row.1.as_slice()).collect();
     // The agents themselves, and those whose own key one of them enrolled.
-    let holders: Vec<Holder> = sqlx::query_as(
+    let mut holders: Vec<Holder> = sqlx::query_as(
         "SELECT id, public_key, key_kind, display_name, orcid, \
                 properties->>'llm_model' AS llm_model, \
                 properties->>'llm_prompt_hash' AS llm_prompt_hash \
@@ -1287,6 +1324,21 @@ async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::
     .bind(&enrolled)
     .fetch_all(&mut *conn)
     .await?;
+    let ids: Vec<Uuid> = holders.iter().map(|h| h.id).collect();
+    let snapshots: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT s.agent_id, s.model, s.prompt_hash \
+           FROM public.agent_prompt_snapshots s WHERE s.agent_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut prompts: HashMap<Uuid, Vec<(String, String)>> = HashMap::new();
+    for (agent, model, hash) in snapshots {
+        prompts.entry(agent).or_default().push((model, hash));
+    }
+    for holder in &mut holders {
+        holder.prompts = prompts.remove(&holder.id).unwrap_or_default();
+    }
     for (agent, key, key_type, status, from, until) in rows {
         let keys = out.of.entry(agent).or_default();
         keys.rows.push((key, key_type, status, from, until));
@@ -1304,6 +1356,9 @@ async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::
     for (agent, own) in &out.of {
         for key in own.bare.iter().chain(own.rows.iter().map(|row| &row.0)) {
             let gives = |h: &Holder| (h.id == *agent || h.public_key == *key) && h.gives(key);
+            if is_small_order_key(key) {
+                out.no_proof.insert(key.clone());
+            }
             if is_builtin_key(key) || holders.iter().any(gives) {
                 out.derived.insert(key.clone());
             }
