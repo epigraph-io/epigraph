@@ -15,21 +15,27 @@ Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
    apply refuses a review that lacks the fields it checks.
 2. **Stop every graph writer, for D2 as well**, and run no match retirement,
    claim retirement or restore, or other operator verb until the last apply
-   has been checked.
+   has been checked. This is required.
    - An apply and a reversal lock `edges`, then claims, then factors. An
-     ordinary writer may take them in another order: retiring a match deletes
-     factors, then writes edges. PostgreSQL breaks such a deadlock by failing
-     one of the two, and it may be the writer.
+     ordinary writer may take them in another order: one that updates a
+     claim and then writes an edge can deadlock with an apply, and so can
+     retiring a match, which deletes factors, then writes edges. PostgreSQL
+     breaks a deadlock by failing one of the two, and it may be the writer.
    - A D2 apply does not lock `edges`, so it does not hold writers off. One
      later change to a factor it re-keyed ends the undo of the whole run.
-3. Run `EXPLAIN` on the dry run's statements if the graph is large: their cost
-   grows with `edges` and `factors`.
+3. On a large graph, time the dry run of step 4 first: its cost grows with
+   `edges` and `factors`, and an apply repeats its reads while it holds its
+   locks. Give it a short `--statement-timeout` if it must not run long; it
+   then stops and has written nothing.
 
 ## The runs
 
 4. Dry run of every class. Keep its manifest as the baseline: its header names
    the in-force edges that can hold a factor and have none
    (`uncoupled_edge_ids`), and the output counts them (`UNCOUPLED-EDGES`).
+   An edge counts as coupled when ANY factor holds its type and pair. That
+   includes a `decomposes_to` row and a framed factor with no source edge,
+   from which belief propagation serves nothing for that edge.
 
        epigraph-operator factor-audit --class A,A2,B,C1,C2,C3,D,D2,E --operator <person> --manifest-out baseline.jsonl
 
@@ -44,14 +50,18 @@ Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
    - `REKEY-READERS`: every `wider`, `narrower` or `different` re-key changes
      who can read the factor, and someone has to accept that.
 6. After EACH apply, repeat step 4 into a new file. The applied class must be
-   0, and no edge may be in its `uncoupled_edge_ids` that is in neither the
+   0 or, after `--class A --unframed-only`, equal to that run's `FRAMED-KEPT`.
+   No edge may be in its `uncoupled_edge_ids` that is in neither the
    baseline's nor the review's `freed_slot_edge_ids`. The apply names each new
    one (`UNCOUPLED-NEW`). `SELECTED-FACTORS 0` and `FREED-SLOT-EDGES 0` alone do
    not show an edge without a factor.
 7. Then the other classes, each with its own dry run, review and decision, one
    at a time. `--class A --unframed-only` keeps the framed factors
    (`FRAMED-KEPT` counts them). Stop if `FREED-SLOT-EDGES` is not 0: the
-   review names the in-force edges that would lose their only factor.
+   review names the in-force edges that would be left with no
+   factor keyed to them. This also catches a slot that a framed factor with no source
+   edge still holds, which `UNCOUPLED-EDGES` does not. Neither number shows a
+   slot held by a `decomposes_to` row.
 
 Resume the writers only after the last check, and after deciding whether to
 undo. Keep the review and the apply manifest of every run.
@@ -60,11 +70,14 @@ undo. Keep the review and the apply manifest of every run.
 
     epigraph-operator factor-audit-reverse --manifest <apply manifest> --operator <person> --reason <text> [--apply]
 
+Run it without `--apply` first and read each `UNCOUPLED-NEW` line: an edge it
+would leave with no factor, one written since the run included. The reversal
+reports these and does not refuse.
+
 It is all or nothing: if any factor the run minted or re-keyed has changed or
 gone since, the whole manifest is refused. It takes the same locks and the same
-`--lock-timeout` and `--statement-timeout` as an apply. It names each edge it
-leaves with no factor (`UNCOUPLED-NEW`), one written since the run included.
-Undo runs in the reverse of the order they were applied.
+`--lock-timeout` and `--statement-timeout` as an apply. Undo runs in the
+reverse of the order they were applied.
 
 ## If a run stops
 
