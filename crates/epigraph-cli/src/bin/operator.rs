@@ -1597,7 +1597,9 @@ enum Command {
         expect_count: Option<u64>,
         /// Under `--apply`, the digest the dry run prints over the rows to
         /// strip: their texts and new bodies, what says no licence permits
-        /// them, their signers, and the papers and licences read for them.
+        /// them, their signers, and the papers and licences read for them. Also
+        /// over the signers named and the ids this run takes, so give the dry
+        /// run the same --batch-size and --max-batches.
         #[arg(long)]
         confirm_strip: Option<String>,
         /// Where to write the manifest (must not exist). Required under
@@ -1626,7 +1628,8 @@ enum Command {
         /// does not prove stays, named signer or not.
         #[arg(long = "marker-signer")]
         marker_signers: Vec<Uuid>,
-        /// Literature rows read per transaction.
+        /// Literature rows read per transaction. The dry run prints the ids each
+        /// batch takes.
         #[arg(long, default_value_t = 1000)]
         batch_size: usize,
         /// Stop after this many committed batches.

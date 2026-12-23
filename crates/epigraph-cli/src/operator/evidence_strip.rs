@@ -118,11 +118,14 @@
 //! agent now. Nothing is ever registered. Batches run in evidence-id order,
 //! each in its own transaction; its lines are `fsync`ed to the manifest BEFORE
 //! its COMMIT and a `committed_batch` line follows it. `--max-batches` stops
-//! early, and a re-run (new count, new manifest) takes the rest. A run holds
+//! early, and a re-run (new count, new manifest) takes the rest. The dry run
+//! prints the ids of every batch an apply with its `--batch-size` and
+//! `--max-batches` takes ([`Census::batches`]). A run holds
 //! the advisory lock [`LOCK_NAME`]. One `security_events` row per run.
 //!
 //! `--confirm-strip` takes the digest the dry run printed over the signers it
-//! named, of either shape, and every row to strip: its id, the body it holds, the body it would get, its basis, the
+//! named, of either shape, the ids those batches take, and every row to strip:
+//! its id, the body it holds, the body it would get, its basis, the
 //! signature that proved its signer, and the id, key and licence of each paper
 //! row read for it (`Strip::fingerprint`). The papers asserting its claim are
 //! read, and so covered, unless a licence recorded under its DOI answers: then
@@ -1045,6 +1048,8 @@ pub struct Census {
     pub to_strip: u64,
     /// Those rows: an applied run strips no other.
     confirmed: Confirmed,
+    /// How many literature rows precede each of them in id order.
+    position: BTreeMap<Uuid, usize>,
     pub by_kind: BTreeMap<&'static str, u64>,
     /// The rows of [`Self::to_strip`], and those a [`Basis`] holds, by basis.
     pub by_basis: BTreeMap<Basis, Answered>,
@@ -1439,16 +1444,33 @@ impl Census {
         self.held_rows.insert(id, (hex::encode(text_hash), label));
     }
 
-    /// Over the signers named and every row to strip, in id order: its id and
-    /// everything its verdict rests on (`Strip::fingerprint`).
+    /// The rows each committed batch of an apply takes: a batch reads the next
+    /// `size` literature rows, and one that strips none of them does not count
+    /// towards `max`.
     #[must_use]
-    pub fn digest(&self) -> String {
+    pub fn batches(&self, size: usize, max: Option<usize>) -> Vec<Vec<Uuid>> {
+        let mut out: BTreeMap<usize, Vec<Uuid>> = BTreeMap::new();
+        for (id, position) in &self.position {
+            out.entry(position / size.max(1)).or_default().push(*id);
+        }
+        out.into_values().take(max.unwrap_or(usize::MAX)).collect()
+    }
+
+    /// Over the signers named, the ids `batches` take, and every row to strip,
+    /// in id order: its id and everything its verdict rests on
+    /// (`Strip::fingerprint`).
+    #[must_use]
+    pub fn digest(&self, batches: &[Vec<Uuid>]) -> String {
         let mut h = blake3::Hasher::new();
         for signers in [&self.named.bare, &self.named.marker] {
             h.update(&(signers.len() as u64).to_le_bytes());
             for signer in signers {
                 h.update(signer.as_bytes());
             }
+        }
+        h.update(&(batches.iter().map(Vec::len).sum::<usize>() as u64).to_le_bytes());
+        for id in batches.iter().flatten() {
+            h.update(id.as_bytes());
         }
         for (id, fingerprint) in &self.confirmed {
             h.update(id.as_bytes());
@@ -1538,12 +1560,15 @@ pub async fn census(
         ..Census::default()
     };
     let mut after = Uuid::nil();
+    let mut read = 0;
     loop {
         let rows = page(&mut tx, after, MAX_BATCH).await?;
         let Some(last) = rows.last() else { break };
         after = last.id;
         let verdicts = judge(&mut tx, &papers, named, rows).await?;
-        for v in verdicts {
+        // One for each row, in order.
+        for (position, v) in (read..).zip(verdicts) {
+            read = position + 1;
             match v {
                 Verdict::Withheld => c.withheld += 1,
                 Verdict::Leave(label) => *c.left.entry(label).or_default() += 1,
@@ -1572,6 +1597,7 @@ pub async fn census(
                     }
                     c.to_strip += 1;
                     c.confirmed.insert(s.id, s.fingerprint());
+                    c.position.insert(s.id, position);
                     *c.by_kind.entry(s.kind).or_default() += 1;
                     c.answer(&s);
                     c.by_signer
@@ -1775,16 +1801,32 @@ pub async fn run(
         for line in describe(&c) {
             writeln!(out, "{line}")?;
         }
+        let batches = c.batches(o.batch_size, o.max_batches);
+        let limit = o
+            .max_batches
+            .map_or_else(String::new, |m| format!(" --max-batches {m}"));
+        let limit = format!(" --batch-size {}{limit}", o.batch_size);
         writeln!(
             out,
-            "DRY RUN: read-only; nothing was written. --apply --expect-count {} --confirm-strip {}{} --manifest-out \
+            "an apply with{limit} takes {} of these row(s), in {} batch(es):",
+            batches.iter().map(Vec::len).sum::<usize>(),
+            batches.len()
+        )?;
+        for (n, batch) in batches.iter().enumerate() {
+            for id in batch {
+                writeln!(out, "  batch {}: {id}", n + 1)?;
+            }
+        }
+        writeln!(
+            out,
+            "DRY RUN: read-only; nothing was written. --apply --expect-count {} --confirm-strip {}{}{limit} --manifest-out \
              <new file> --signing-key-file <file> --signer <agent> --reason <text> strips the \
-             rows above. Read the sample bare rows before naming a signer with --bare-signer, and \
+             rows listed. Read the sample bare rows before naming a signer with --bare-signer, and \
              name a --marker-signer only when its key is known to be its holder's alone: \
              \"key not known to be computable\" does not say so. \
              The graph cannot give a stripped passage back.",
             c.to_strip,
-            c.digest(),
+            c.digest(&batches),
             o.named.flags()
         )?;
         return Ok(Report {
@@ -1827,12 +1869,13 @@ async fn apply(
             c.to_strip
         );
     }
-    let digest = c.digest();
+    let batches = c.batches(o.batch_size, o.max_batches);
+    let digest = c.digest(&batches);
     if o.confirm_strip.as_deref() != Some(digest.as_str()) {
         bail!(
             "refusing --apply: --confirm-strip is not the digest of the rows this run would \
-             strip: a signer named, a row, its text, its new body, or a paper or licence it \
-             rests on is not what the dry run showed; re-run it. \
+             strip: a signer named, a row, its batch, its text, its new body, or a paper or \
+             licence it rests on is not what the dry run showed; re-run it. \
              Nothing was written"
         );
     }
@@ -1860,12 +1903,23 @@ async fn apply(
         census: c,
         ..Report::default()
     };
+    // The rows of those batches and no other, whatever is inserted meanwhile. A
+    // limited run ends with the last of them; another reads every row, to count
+    // what became strippable.
+    let confirmed: Confirmed = batches
+        .iter()
+        .flatten()
+        .filter_map(|id| Some((*id, *report.census.confirmed.get(id)?)))
+        .collect();
+    let end = confirmed.last_key_value().map(|(id, _)| *id);
     let mut after = Uuid::nil();
-    while o.max_batches.is_none_or(|m| report.batches_committed < m) {
+    while o
+        .max_batches
+        .is_none_or(|m| report.batches_committed < m && end.is_some_and(|end| after < end))
+    {
         let number = report.batches_committed + 1;
         let audit = (number == 1).then_some(session_user);
-        let confirmed = &report.census.confirmed;
-        match batch_from(conn, o, key, agent, after, confirmed, audit, &mut manifest).await {
+        match batch_from(conn, o, key, agent, after, &confirmed, audit, &mut manifest).await {
             Ok(None) => break,
             Ok(Some(b)) => {
                 after = b.last;

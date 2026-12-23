@@ -90,6 +90,14 @@ fn digest(dry: &Run) -> String {
         .to_string()
 }
 
+/// The options that say what an apply takes: the dry run needs the same.
+const SCOPE: [&str; 4] = [
+    "--bare-signer",
+    "--marker-signer",
+    "--batch-size",
+    "--max-batches",
+];
+
 /// `args`, an applied run, with the digest of a dry run taken now.
 async fn confirm(pool: &PgPool, args: &[&str]) -> Vec<String> {
     confirm_as_given(pool, naming_every_agent(pool, args).await).await
@@ -99,7 +107,7 @@ async fn confirm(pool: &PgPool, args: &[&str]) -> Vec<String> {
 async fn confirm_as_given(pool: &PgPool, mut args: Vec<String>) -> Vec<String> {
     let mut dry = vec!["strip-evidence-passages"];
     for pair in args.windows(2) {
-        if ["--bare-signer", "--marker-signer"].contains(&pair[0].as_str()) {
+        if SCOPE.contains(&pair[0].as_str()) {
             dry.extend(pair.iter().map(String::as_str));
         }
     }
@@ -1302,6 +1310,169 @@ async fn a_marker_body_is_stripped_only_from_a_signer_the_operator_names(pool: P
     for line in ["to_strip: 1\n", &unnamed("1 (e.g. ")] {
         assert!(left.stdout.contains(line), "{line:?}: {}", left.show());
     }
+}
+
+/// The dry run lists the ids an apply with its batch options takes, and the
+/// confirmation holds the apply to them: another limit, or a literature row that
+/// moves a row into another batch, is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_dry_run_lists_the_ids_a_limited_apply_takes(pool: PgPool) {
+    let dir = scratch();
+    let (server, _, key_file) = signer(&pool, &dir, 115).await;
+    let (cli, cli_key, _) = signer(&pool, &dir, 116).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-ids").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: ids").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    paper(&pool, OPEN, "Open", Some("CC-BY-4.0"), None).await;
+    let seed = |n: u128, doi: &'static str| {
+        let (pool, by) = (&pool, (cli, &cli_key));
+        async move {
+            guard(pool, "DISABLE").await;
+            let id = old_row(pool, claim, by, doi, "level_1", &marker("T", doi)).await;
+            sqlx::query("UPDATE evidence SET id = $2 WHERE id = $1")
+                .bind(id)
+                .bind(Uuid::from_u128(n))
+                .execute(pool)
+                .await
+                .expect("an id in order");
+            guard(pool, "ENABLE").await;
+        }
+    };
+    // Two to a batch: one of the first two goes, none of the next two, both of
+    // the two after, and the last.
+    for (n, doi) in [
+        (10, OPEN),
+        (20, CLOSED),
+        (30, OPEN),
+        (40, OPEN),
+        (50, CLOSED),
+        (60, CLOSED),
+        (70, CLOSED),
+    ] {
+        seed(n, doi).await;
+    }
+    let listed = |dry: &Run| -> Vec<(u8, u128)> {
+        let lines = dry
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("  batch "));
+        lines
+            .map(|l| {
+                let (n, id) = l.split_once(": ").expect("an id");
+                (n.parse().unwrap(), id.parse::<Uuid>().unwrap().as_u128())
+            })
+            .collect()
+    };
+    let strip = "strip-evidence-passages";
+    for (limit, want) in [
+        (
+            vec!["--batch-size", "2"],
+            vec![(1, 20), (2, 50), (2, 60), (3, 70)],
+        ),
+        (
+            vec!["--batch-size", "2", "--max-batches", "2"],
+            vec![(1, 20), (2, 50), (2, 60)],
+        ),
+        (
+            vec!["--batch-size", "1", "--max-batches", "1"],
+            vec![(1, 20)],
+        ),
+        (vec!["--max-batches", "0"], vec![]),
+        (vec![], vec![(1, 20), (1, 50), (1, 60), (1, 70)]),
+    ] {
+        let mut args = vec![strip];
+        args.extend(&limit);
+        let dry = run_op(&pool, &args).await;
+        assert_eq!(listed(&dry), want, "{limit:?}: {}", dry.show());
+        let count = format!("takes {} of these row(s)", want.len());
+        assert!(dry.stdout.contains(&count), "{}", dry.show());
+    }
+
+    let (manifest, server) = (dir.join("ids.jsonl"), server.to_string());
+    let apply = |max: &'static str| {
+        let mut args = vec![strip, "--apply", "--expect-count", "4"];
+        args.extend(["--manifest-out", s(&manifest), "--reason", "test"]);
+        args.extend(["--signing-key-file", s(&key_file), "--signer", &server]);
+        args.extend(["--batch-size", "2", "--max-batches", max]);
+        args.iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    let refused = |args: Vec<String>| {
+        let (pool, manifest) = (&pool, &manifest);
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let run = run_op(pool, &args).await;
+            assert_eq!(run.code, 1, "{}", run.show());
+            assert!(run.stdout.contains("to_strip: 4\n"), "{}", run.show());
+            let why = "--confirm-strip is not";
+            assert!(run.stderr.contains(why), "{}", run.show());
+            assert!(!manifest.exists());
+        }
+    };
+    let args = apply("2");
+    let shown = confirm(&pool, &args.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    // A wider limit than the one shown.
+    let mut wider = shown.clone();
+    let at = wider.iter().position(|a| a == "--max-batches").unwrap();
+    wider[at + 1] = "3".to_string();
+    refused(wider).await;
+    // One licensed row before them all: 50 now shares a batch with 40.
+    seed(5, OPEN).await;
+    refused(shown).await;
+
+    let done = apply_op(&pool, &args.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    assert_eq!(done.code, 0, "{}", done.show());
+    let taken: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM evidence WHERE raw_content LIKE '%Passage not retained%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // 5 and 10; then 20 and 30; 40 and 50.
+    assert_eq!(taken, [20, 50].map(Uuid::from_u128), "{}", done.show());
+}
+
+/// The census reads the rows in pages of its own; the batches it lists are
+/// counted across them. The last row of its first page ends one batch and the
+/// row after it starts the next.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_listed_batches_count_on_past_the_censuss_own_page(pool: PgPool) {
+    use epigraph_cli::operator::evidence_strip::MAX_BATCH;
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 119).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-pages").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: pages").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    paper(&pool, OPEN, "Open", Some("CC-BY-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let by = (cli, &cli_key);
+    let page = MAX_BATCH as u128;
+    for (n, doi) in [(1, OPEN), (page, CLOSED), (page + 1, CLOSED)] {
+        let id = old_row(&pool, claim, by, doi, "level_1", &marker("T", doi)).await;
+        sqlx::query("UPDATE evidence SET id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(Uuid::from_u128(n))
+            .execute(&pool)
+            .await
+            .expect("an id in order");
+    }
+    sqlx::query(
+        "INSERT INTO evidence (id, claim_id, evidence_type, content_hash, raw_content, \
+                               signature, signer_id, properties) \
+         SELECT lpad(to_hex(n), 32, '0')::uuid, e.claim_id, e.evidence_type, e.content_hash, \
+                e.raw_content, e.signature, e.signer_id, e.properties \
+           FROM evidence e, generate_series(2, $2) n WHERE e.id = $1",
+    )
+    .bind(Uuid::from_u128(1))
+    .bind(i32::try_from(MAX_BATCH).unwrap() - 1)
+    .execute(&pool)
+    .await
+    .expect("the rest of the page");
+    guard(&pool, "ENABLE").await;
+    let size = MAX_BATCH.to_string();
+    let dry = run_op(&pool, &["strip-evidence-passages", "--batch-size", &size]).await;
+    let [last, next] = [page, page + 1].map(Uuid::from_u128);
+    let listed = format!("  batch 1: {last}\n  batch 2: {next}\n");
+    assert!(dry.stdout.contains(&listed), "{}", dry.show());
 }
 
 /// The one row of `agent_keys` of `agent`.
