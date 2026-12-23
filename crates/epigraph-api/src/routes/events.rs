@@ -783,7 +783,8 @@ pub async fn create_event(
 /// `event_count` is now viewer-dependent (it counts the events *this* caller
 /// may see, not the events that exist), and an event whose payload names a
 /// claim the caller cannot read is absent from the replay. An event naming a
-/// uuid that resolves to no `claims` row is deliberately **kept** — see
+/// uuid that resolves to no `claims` row is deliberately **kept** (an `edge.*`
+/// event whose own edge is gone excepted, migration 450) — see
 /// `EventRepository::list` — so snapshot fidelity does not depend on
 /// referential integrity.
 ///
@@ -805,8 +806,9 @@ pub async fn create_event(
 /// it covers the event rows, NOT `SnapshotResponse.current_version`, which comes
 /// from the viewer-less `EventRepository::get_latest_version` and is a single
 /// global write counter over an un-tenanted table (see that function's doc); and
-/// the predicate itself classifies payload uuids against `claims` only, so a
-/// payload naming a row in another tenanted table is not classified — recorded
+/// the predicate itself classifies payload uuids against `claims` and, since
+/// migration 450, `edges`, so a payload naming a row in another tenanted table
+/// is not classified — recorded
 /// as `F-PR25-event-suppression-is-claims-keyed-only`.
 ///
 /// The `version + 1` limit below fetches a superset and filters client-side.

@@ -7585,6 +7585,32 @@ the commit that closes it. No block is open.
   included (the seal deletes from the table; an older operator CLI does not count the vectors that
   follow their evidence, and its batches roll back). **Validated on a throwaway
   database when written.**
+- **450**: `edge_event_and_declaration_privacy` (no backlog item; both gaps are described in
+  PR #1408).
+  **The event log.** NEW `epigraph_edge_tenancy_by_ids(uuid[])`: the tenancy label (id,
+  visibility, owner, co-owner) of caller-named edges, never content (086's shape for `edges`: a
+  `STABLE` maintenance-owned definer on `pg_catalog, pg_temp`, EXECUTE for `epigraph_app` only).
+  `EventRepository::list_query` (`GET /api/v1/events`, `GET /api/v1/graph/snapshot/:version`, MCP
+  `list_events`) returns an event only to a viewer who may read every edge its payload names, as it
+  already did for claims, and hides an `edge.*` event whose edge no longer exists from everyone but
+  a maintenance reader; the webhook fan-out asks `EdgeRepository::hidden_edge_ids`.
+  **The declaration.** 260 recorded an edge's declared private tuple only between two public
+  endpoints; declared on a private endpoint it had no record, and widening the endpoint made the
+  edge public. NEW trigger `edges_declaration_capture` (BEFORE INSERT, ahead of `edges_tenancy`)
+  takes the tuple the INSERT bound; `epigraph_edges_record_declaration()` (260's, re-stated under an
+  md5 guard) keeps it and adds a declared group the endpoints' meet does not name as the CO-OWNER
+  (the endpoints' group stays the owner), or refuses a declaration that needs a third owner
+  (`TEN07`, 23514). NEW restrictive INSERT policy `edges_declared_by_a_writer`: a declared owner must
+  be a group the writer can write. NEW `edges_tenancy_declared_guard` refuses
+  an UPDATE that would make a declared edge readable beyond its declaration (`TEN08`, 42501). An
+  edge nobody declared follows its endpoints as before. 284's `unmet` rule is unchanged (LIMITS in
+  the header). **No backfill:** an older row does not say whether its tuple was declared. Pinned by `epigraph-db/tests/edge_declaration_recorded_450.rs`;
+  the event half by
+  `epigraph-db/tests/event_edge_visibility_450.rs`, `epigraph-api/tests/edge_event_privacy.rs` and
+  `epigraph-mcp/tests/list_events_cursor.rs`. **Deploy order:** migrate BEFORE the binary, whose
+  event reads fail (42883) without the function. Undo: `docs/runbooks/450-undo.sql`, after the
+  binary is rolled back and before 284's or 260's undo. **Validated on a throwaway
+  database when written.**
 - **452**: `readable_set_epochs` (backlog f5b980b5). "Has the set of rows a group's readers see
   changed?" is a kernel question, but its counters sat in two Atlas-named tables moved by five
   Atlas-named triggers. One kernel table replaces 197's `atlas_layout_epoch` and 210's

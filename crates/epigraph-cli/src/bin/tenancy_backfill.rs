@@ -3313,6 +3313,16 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // so each reopen of a retired claim that carries a record (the workflow
     // revival, for one) fails CLOSED (loud, 42501).
     ("epigraph_claims_reopen_audit", 446),
+    // 450, 086's function for `edges`: what the event list and the webhook
+    // fan-out classify an event's edges by. Under a non-member owner it is
+    // RLS-filtered and returns FEWER rows with no error, so an event naming a
+    // private edge in a field other than an `edge.*` event's own `edge_id` is
+    // delivered: fail OPEN (quiet), which only this entry reports.
+    ("epigraph_edge_tenancy_by_ids", 450),
+    // 450, the declared-edge guard. It calls `epigraph_edge_declared_meet`,
+    // revoked from PUBLIC: under a non-member owner every UPDATE that changes
+    // a declared edge's tenancy is refused 42501 (loud, fail CLOSED).
+    ("epigraph_edges_declared_guard", 450),
     // 452 (backlog f5b980b5), the readable-set epochs (197's and 210's bumps
     // before it). These are the only writers of the FORCEd
     // `readable_set_epochs` (the application role holds SELECT only). Under an
@@ -5178,6 +5188,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_revoke_team_authority_reader(uuid, text)",
         false,
     ),
+    // 450: the event list and the webhook fan-out call it as the request DSN;
+    // without EXECUTE every event read fails (42501).
+    (
+        "epigraph_edge_tenancy_by_ids",
+        "public.epigraph_edge_tenancy_by_ids(uuid[])",
+        true,
+    ),
     // 452: the readable-set epoch bump is reached only from its maintenance-
     // owned triggers; an app grant would let the request DSN mark any group's
     // stored aggregates stale.
@@ -5945,6 +5962,9 @@ mod definer_register_tests {
         // trigger, propagation, publicize and share definers. EXECUTE is the
         // maintenance role's alone.
         "epigraph_edge_declared_meet",
+        // 450: the declaration capture. It reads the row being inserted and
+        // nothing else; its owner changes no answer.
+        "epigraph_edges_capture_declaration",
         // 319: the role projection edge guard. It MUST run as the caller: it
         // admits a write when the session is a maintenance member or the
         // current frame is a maintenance-owned definer, which a definer body
@@ -7108,6 +7128,8 @@ mod definer_register_tests {
         "epigraph_events_assessment_guard",
         // 260: the edge declaration recorder.
         "epigraph_edges_record_declaration",
+        // 450: the declared-edge guard.
+        "epigraph_edges_declared_guard",
         // 285: an anchored passkey's anchor, recorded and kept.
         "epigraph_person_authenticators_anchor",
         // 315: the binding trigger that re-owns a role's projection edges.

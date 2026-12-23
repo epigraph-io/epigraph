@@ -601,6 +601,11 @@ pub const CALLER_REFUSAL_CODES: &[&str] = &[
     "TEN04", "TEN05",
     // epigraph_root_require_tenancy: an undeclared INSERT into a root (23502).
     "TEN06",
+    // Migration 450, the edges triggers. Neither message names an id.
+    // epigraph_edges_record_declaration: a declaration that needs a third
+    // owning group (23514). epigraph_edges_declared_guard: an UPDATE that
+    // would widen a declared edge (42501).
+    "TEN07", "TEN08",
 ];
 
 /// The supersede architecture's caller-reachable refusal codes (SPEC section

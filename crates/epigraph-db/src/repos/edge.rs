@@ -453,6 +453,39 @@ async fn lock_executes_target(
 }
 
 impl EdgeRepository {
+    /// The subset of `ids` that name an edge `viewer` cannot read: the edge
+    /// twin of [`crate::ClaimRepository::hidden_claim_ids`], over migration
+    /// 450's `epigraph_edge_tenancy_by_ids` and the viewer's own edge predicate
+    /// (a co-owned edge is read by a member of BOTH groups).
+    ///
+    /// For callers holding event payloads in memory (the webhook fan-out);
+    /// `EventRepository::list_query` applies the same rule in SQL. An id that
+    /// names no edge is not reported. The definer classifies the rows, so the
+    /// answer does not depend on how `executor`'s session is stamped.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors; a caller deciding a
+    /// disclosure must treat that as hidden.
+    pub async fn hidden_edge_ids<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, DbError> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let sql = viewer.splice(
+            "SELECT ed.id FROM public.epigraph_edge_tenancy_by_ids($1) ed \
+              WHERE (true /* {EDGE_VISIBILITY:ed} */) IS NOT TRUE",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?.into_iter().collect())
+    }
+
     /// The database clock: `now()` on `executor`, the clock [`EDGE_IN_FORCE`]
     /// and every retirement check in SQL compare `valid_to` against. Inside a
     /// transaction it is the transaction's start time, as `now()` is there.
