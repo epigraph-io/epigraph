@@ -742,6 +742,7 @@ pub async fn resolve_document_authors(
         if explicit.contains_key(&i) || orcids[i].is_some() || a.is_placeholder() {
             continue;
         }
+        let identity = name_identity(&a.name);
         // An explicit attachment is the word of the ingester that made it:
         // kept only for that ingester (the edge's ingest-written marker names
         // it). Anyone else's name-only re-ingest takes the name path, as
@@ -755,7 +756,9 @@ pub async fn resolve_document_authors(
         // (the name path below only declines to credit the removed node).
         let same_spelling = |e: &&PaperAuthorEdge| {
             e.explicit
-                && e.author_name.as_deref() == Some(a.name.as_str())
+                && e.author_name
+                    .as_deref()
+                    .is_some_and(|n| name_identity(n) == identity)
                 && !this_call.contains(&e.agent_id)
         };
         // The author THIS ingester matched on an ORCID under this spelling,
@@ -764,18 +767,20 @@ pub async fn resolve_document_authors(
             .iter()
             .filter(|e| {
                 e.written_by == Some(writer)
-                    && e.orcid_spelling.as_deref() == Some(a.name.as_str())
+                    && e.orcid_spelling
+                        .as_deref()
+                        .is_some_and(|n| name_identity(n) == identity)
                     && !this_call.contains(&e.agent_id)
             })
             .filter_map(|e| Some((e, e.orcid.as_ref()?)))
             .filter(|(_, orcid)| !orcids.iter().flatten().any(|o| o == *orcid))
             .collect();
-        let by_orcid_here = !mine.is_empty()
+        let given_here = !mine.is_empty()
             || edges
                 .iter()
                 .filter(same_spelling)
-                .any(|e| attached_with_orcid.contains(&e.agent_id));
-        let sole = by_orcid_here
+                .any(|e| e.written_by == Some(writer));
+        let sole = given_here
             && sole_author_of_spelling(authors, &own, writer, &a.name)
             && listed_by_name(
                 conn,
@@ -793,7 +798,10 @@ pub async fn resolve_document_authors(
             .iter()
             .filter(same_spelling)
             .filter(|e| e.written_by == Some(writer) && !taken.contains(&e.agent_id))
-            .filter(|e| sole || !attached_with_orcid.contains(&e.agent_id))
+            .filter(|e| {
+                sole || (e.author_name.as_deref() == Some(a.name.as_str())
+                    && !attached_with_orcid.contains(&e.agent_id))
+            })
             .collect();
         found.sort_by_key(|e| e.position != i64::try_from(i).ok());
         if let Some(e) = found.first() {

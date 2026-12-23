@@ -427,6 +427,51 @@ fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
     ids
 }
 
+/// Case, spacing and ASCII punctuation do not make another name: the author
+/// this ingester gave stays the only one, and the first document still ingests.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_given_earlier_is_kept_whatever_the_case_and_spacing(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-respelled").await;
+    for (n, given, action) in [
+        (
+            1,
+            json!({"name": "Lena Orr", "orcid": ORCID_A}),
+            "kept_orcid",
+        ),
+        (
+            2,
+            json!({"name": "Lena Orr", "agent_id": who.to_string()}),
+            "kept_attached",
+        ),
+    ] {
+        let doi = format!("10.9999/orcid-respelled-{n}");
+        let first = ingest(&pool, &server, who, &doi, json!([given])).await;
+        let author = node(&first[0]);
+        for (m, name) in ["lena  orr", "LENA ORR.", " Lena Orr"].iter().enumerate() {
+            let had = credit(&pool, author, &doi).await;
+            let again = ingest_more(
+                &pool,
+                &server,
+                who,
+                &doi,
+                json!([{"name": name}]),
+                &format!("New atom {m}"),
+            )
+            .await;
+            assert_eq!(again[0]["action"], action, "{name:?}: {again:?}");
+            assert_eq!(node(&again[0]), author, "{name:?}: {again:?}");
+            let has = credit(&pool, author, &doi).await;
+            assert_eq!(has.0, 1, "{name:?}");
+            assert!(has.1 > had.1, "{name:?}: the new atom is credited");
+            assert_eq!(authors_of(&pool, &doi).await, vec![author], "{name:?}");
+        }
+        let original = ingest(&pool, &server, who, &doi, json!([given])).await;
+        assert_eq!(node(&original[0]), author, "{original:?}");
+        assert_eq!(authors_of(&pool, &doi).await, vec![author]);
+    }
+}
+
 /// Another ingester's name-only entry says nothing about this one's: the
 /// ORCID author it gave stays its author, whoever ingested first.
 #[sqlx::test(migrations = "../../migrations")]
