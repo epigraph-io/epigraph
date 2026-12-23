@@ -518,6 +518,8 @@ struct PhaseSummary {
     skipped_non_epistemic: usize,
     skipped_vacuous: usize,
     skipped_candidate: usize,
+    /// Retracted between the selection and the edge's turn.
+    skipped_not_in_force: usize,
     failed: usize,
 }
 
@@ -525,13 +527,14 @@ impl std::fmt::Display for PhaseSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "eligible={} wired={} skipped_source_factorless={} skipped_non_epistemic={} skipped_vacuous={} skipped_candidate={} failed={}",
+            "eligible={} wired={} skipped_source_factorless={} skipped_non_epistemic={} skipped_vacuous={} skipped_candidate={} skipped_not_in_force={} failed={}",
             self.eligible,
             self.wired,
             self.skipped_source_factorless,
             self.skipped_non_epistemic,
             self.skipped_vacuous,
             self.skipped_candidate,
+            self.skipped_not_in_force,
             self.failed
         )
     }
@@ -721,6 +724,7 @@ async fn run_edge_phase(
             Ok(EdgeFactorOutcome::NonEpistemic) => summary.skipped_non_epistemic += 1,
             Ok(EdgeFactorOutcome::Vacuous) => summary.skipped_vacuous += 1,
             Ok(EdgeFactorOutcome::Candidate) => summary.skipped_candidate += 1,
+            Ok(EdgeFactorOutcome::NotInForce) => summary.skipped_not_in_force += 1,
             Err(e) => {
                 tracing::warn!(edge=%edge_id, target=%target_id, "edge wire failed: {e}");
                 summary.failed += 1;

@@ -820,6 +820,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_in_force",
+        "`is_in_force` on the row held FOR SHARE: READ of one `edges` row by primary key, \
+         returning only whether it is in force. Its caller is the DS edge-factor wire, about \
+         to store that edge's BBA; `edges_tenancy` on the stamped connection backstops the \
+         read, and its UPDATE arm the lock.",
+    ),
+    (
+        "edge.rs",
         "reaches_in_force_conn",
         "READ of `edges` only, returning one boolean: whether one node reaches another along \
          in-force edges of the named relationships (backlog 41d7b27a, the cycle guard for \

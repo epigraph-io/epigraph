@@ -3001,6 +3001,45 @@ impl EdgeRepository {
         Ok(found.unwrap_or(false))
     }
 
+    /// [`Self::is_in_force`], decided on the edge row held `FOR SHARE` until
+    /// the caller's transaction ends: for a writer about to store something
+    /// derived from the edge.
+    ///
+    /// A retraction that is already open is waited for, and its outcome is
+    /// what this returns; one that starts afterwards waits for the caller to
+    /// commit, so its cleanup sees what the caller stored.
+    ///
+    /// "Now" is the clock, not the transaction's start: a retraction that began
+    /// after the caller's transaction did closes the edge at a time `now()`
+    /// there is still short of.
+    ///
+    /// A session that may read the edge but not update it gets no row from a
+    /// locking read (the UPDATE policy filters it). For that session the answer
+    /// is a plain read in a second statement, without the lock.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(conn))]
+    pub async fn lock_in_force(
+        conn: &mut sqlx::PgConnection,
+        edge_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let in_force = EDGE_IN_FORCE.replace("now()", "clock_timestamp()");
+        let read = format!("SELECT {in_force} FROM edges e WHERE e.id = $1");
+        let locked: Option<bool> = sqlx::query_scalar(&format!("{read} FOR SHARE"))
+            .bind(edge_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if let Some(in_force) = locked {
+            return Ok(in_force);
+        }
+        let found: Option<bool> = sqlx::query_scalar(&read)
+            .bind(edge_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(found.unwrap_or(false))
+    }
+
     /// Whether `to` is reachable from `from` along IN-FORCE edges whose
     /// relationship is one of `relationships`, followed source -> target
     /// (backlog 41d7b27a: the cycle guard for the workflow references
