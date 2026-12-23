@@ -266,6 +266,15 @@ say whether one exists: to name a registered agent, use `agent_id`. A `team`
 or `private` ingest matches inside its owning group. Never fill in an ORCID
 from a name; leave it out when the source does not state it.
 
+The author node carries one name, the spelling of the ingest that created it.
+A later paper that spells the author otherwise is ingested as usual and does
+not rename the node: the entry reports the node's name in `stored_name`, so
+check then that the ORCID is that person's. `query_paper`, a claim's `paper`
+block and `GET /api/v1/papers` list each paper's author under that paper's own
+spelling; the agent card and the graph views show the node's name. An
+administrator (`agents:write` with `claims:admin`) corrects the name of a
+public node with `PUT /api/v1/agents/:id`.
+
 **Refused before any write:** an unknown id, a system identity, a role node,
 an id on a placeholder name, the same id twice, an id that is another entry's
 author node, an ORCID that is malformed or fails its check digit, on a
@@ -363,12 +372,16 @@ as it would be without the key, under `added_authors`, or under
 
 - `agent_id`, `name`, `position`;
 - `status`: `explicit` | `matched` | `created` | `ambiguous`;
-- `action`: `attached_given` | `kept_attached` | `retracted_name_key` |
-  `reused_name_key` | `created_name_key`;
-- `attribution`: `name_derived` | `caller` | `operated_by_caller` |
+- `action`: `attached_given` | `kept_attached` | `reused_orcid` |
+  `created_orcid` | `kept_orcid` | `retracted_orcid` | `reused_name_key` |
+  `created_name_key` | `kept_unverified` | `retracted_name_key`;
+- `attribution`: `name_derived` | `orcid` | `caller` | `operated_by_caller` |
   `confirmed` | `pending_countersign`;
 - `asserts_claims`;
 - `pending_ingested_by` (pending only), `display_name` (explicit only);
+- `orcid` (matched on ORCID only) and `stored_name` (only when the ORCID's
+  node carries a name that differs from `name` in more than case, spacing or
+  ASCII punctuation);
 - `replaced {agent_id, authored_edges_retracted, asserts_edges_retracted}`;
 - `also_at_position` (agent ids);
 - `candidates [{agent_id, display_name, tier, created_at}]` and

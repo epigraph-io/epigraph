@@ -326,6 +326,76 @@ async fn two_orcids_are_two_authors_whatever_the_names(pool: PgPool) {
     assert_eq!(next[0]["action"], "reused_name_key", "{next:?}");
 }
 
+/// The ORCID alone decides who the author is. A node that carries another
+/// name keeps it, the ingest says so, and each paper lists its own spelling.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_orcid_reused_under_another_name_is_reported_and_renames_nobody(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-names").await;
+    let entry = |name: &str| json!([{"name": name, "orcid": ORCID_A}]);
+    let (d1, d2, d3) = (
+        "10.9999/orcid-names-1",
+        "10.9999/orcid-names-2",
+        "10.9999/orcid-names-3",
+    );
+    let first = ingest(&pool, &server, who, d1, entry("Ada Quill")).await;
+    let id = node(&first[0]);
+    assert_eq!(first[0].get("stored_name"), None, "{:?}", first[0]);
+
+    // Reported on the first ingest of a paper and on a re-run of it.
+    for _ in 0..2 {
+        let other = ingest(&pool, &server, who, d2, entry("Eva M\u{fc}ller")).await;
+        assert_eq!(node(&other[0]), id, "the ORCID decides");
+        assert_eq!(other[0]["action"], "reused_orcid", "{:?}", other[0]);
+        assert_eq!(other[0]["asserts_claims"], true, "{:?}", other[0]);
+        assert_eq!(other[0]["name"], "Eva M\u{fc}ller", "{:?}", other[0]);
+        assert_eq!(other[0]["stored_name"], "Ada Quill", "{:?}", other[0]);
+    }
+    // A name-only re-run keeps the author, and still says so.
+    let kept = ingest(
+        &pool,
+        &server,
+        who,
+        d2,
+        json!([{"name": "Eva M\u{fc}ller"}]),
+    )
+    .await;
+    assert_eq!(kept[0]["action"], "kept_orcid", "{:?}", kept[0]);
+    assert_eq!(kept[0]["stored_name"], "Ada Quill", "{:?}", kept[0]);
+    // Case, spacing and ASCII punctuation are no difference.
+    let same = ingest(&pool, &server, who, d3, entry("ada  QUILL.")).await;
+    assert_eq!(node(&same[0]), id);
+    assert_eq!(same[0].get("stored_name"), None, "{:?}", same[0]);
+
+    let stored: String = sqlx::query_scalar("SELECT display_name FROM agents WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("node");
+    assert_eq!(stored, "Ada Quill", "the node keeps its name");
+
+    let viewer = fixture::public_viewer(&pool).await;
+    for (doi, spelling) in [
+        (d1, "Ada Quill"),
+        (d2, "Eva M\u{fc}ller"),
+        (d3, "ada  QUILL."),
+    ] {
+        let paper: Uuid = sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1")
+            .bind(doi)
+            .fetch_one(&pool)
+            .await
+            .expect("paper");
+        let listed = epigraph_db::PaperRepository::list_authors(&pool, &viewer, paper)
+            .await
+            .expect("list_authors");
+        let names: Vec<_> = listed
+            .iter()
+            .map(|a| (a.agent_id, a.display_name.as_deref()))
+            .collect();
+        assert_eq!(names, [(id, Some(spelling))], "{doi}: its own spelling");
+    }
+}
+
 /// Refused on every document entry point before anything is written, and
 /// never dropped silently.
 #[sqlx::test(migrations = "../../migrations")]

@@ -2991,6 +2991,13 @@ pub struct IngestAuthorReport {
     /// The attached agent's own `display_name`, on an `explicit` author.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// On an author matched on ORCID whose node existed: the name that node
+    /// carries, when it is not `name` in another case, spacing or ASCII
+    /// punctuation. For the caller to check that the ORCID is this person's.
+    /// The ingest went through, the node keeps its name, and this paper lists
+    /// the author as `name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_name: Option<String>,
     /// The name-derived author an earlier ingest attached for this entry's
     /// spelling, which this call's `agent_id` or `orcid` replaced: its
     /// `authored` edge on

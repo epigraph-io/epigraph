@@ -19,7 +19,8 @@
 //!   "exists" is "visible to the caller".
 //! * `orcid` given: the author is the node the ingest recorded for that
 //!   ORCID, created and recorded when there is none, whatever the spelling
-//!   (`super::author_nodes`). Two ORCIDs are two authors; one ORCID on two
+//!   (`super::author_nodes`). A node that carries another name than the
+//!   document's keeps it, and the entry reports it (`stored_name`). Two ORCIDs are two authors; one ORCID on two
 //!   entries is refused, and so is an `orcid` beside an `agent_id`.
 //!   `agents.orcid`, which an agent states about itself, is never read or
 //!   written here, so an agent's profile neither attracts a paper nor is
@@ -112,14 +113,14 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use super::author_nodes::{
-    find, find_or_create, listed_by_name, name_key, Document, Found, Identity,
+    find, find_or_create, listed_by_name, name_identity, name_key, Document, Found, Identity,
 };
 use super::{AuthorCandidate, IngestAuthorReport, ReplacedAuthor};
 use crate::errors::{internal_error, invalid_params, ServiceError};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    AgentLookupRepository, AgentRepository, AuthorNode, AuthorRecord, DbError, PaperAuthorEdge,
-    PaperRepository, SpeaksFor,
+    AgentDisclosureRepository, AgentLookupRepository, AgentRepository, AuthorNode, AuthorRecord,
+    DbError, PaperAuthorEdge, PaperRepository, SpeaksFor,
 };
 use epigraph_ingest::common::schema::AuthorEntry;
 
@@ -841,6 +842,7 @@ pub async fn resolve_document_authors(
                     asserts_claims: asserts,
                     pending_ingested_by: pending_by.map(|u| u.to_string()),
                     display_name,
+                    stored_name: None,
                     replaced: replaced.remove(&idx),
                     also_at_position: Vec::new(),
                     candidates: Vec::new(),
@@ -916,6 +918,7 @@ pub async fn resolve_document_authors(
                 asserts_claims: asserts,
                 pending_ingested_by: None,
                 display_name: None,
+                stored_name: None,
                 replaced: replaced.remove(&idx),
                 also_at_position: Vec::new(),
                 candidates: Vec::new(),
@@ -961,6 +964,23 @@ pub async fn resolve_document_authors(
             }
         }
         r.report.also_at_position = also.iter().map(Uuid::to_string).collect();
+    }
+    // The ORCID decided; a node that carries another name is reported, never
+    // renamed and never a refusal. Read as this session may see it.
+    let reused: Vec<Uuid> = out
+        .iter()
+        .filter(|r| r.report.orcid.is_some() && r.report.status == "matched")
+        .map(|r| r.agent_id)
+        .collect();
+    let stored = AgentDisclosureRepository::names(conn, &reused)
+        .await
+        .map_err(internal_error)?;
+    for r in out.iter_mut().filter(|r| reused.contains(&r.agent_id)) {
+        r.report.stored_name = stored
+            .get(&r.agent_id)
+            .cloned()
+            .flatten()
+            .filter(|name| name_identity(name) != name_identity(&r.report.name));
     }
     // Other agents with each name-derived author's (folded) name: listed,
     // never chosen. An author named by agent_id or ORCID has no candidates.
