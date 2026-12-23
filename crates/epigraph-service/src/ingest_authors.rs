@@ -411,6 +411,7 @@ struct Replaced {
 /// walk's transaction, and on the preflight's (rolled back) so a refusal
 /// reaches the queued caller. `doc.edges` is
 /// [`PaperRepository::author_edges_conn`] of the paper.
+#[allow(clippy::too_many_arguments)]
 async fn retract_replaced_name_nodes(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,

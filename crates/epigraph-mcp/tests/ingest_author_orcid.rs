@@ -636,7 +636,7 @@ async fn a_name_is_only_ever_its_own_spelling(pool: PgPool) {
                 &server,
                 who,
                 &doc(&format!("10.9999/orcid-names-{tag}-{n}"), authors.clone()),
-                choice.clone(),
+                choice,
             )
             .await
             .expect("ingest");
