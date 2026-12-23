@@ -2466,16 +2466,16 @@ impl MassFunctionRepository {
     /// them.
     ///
     /// The lock is `FOR NO KEY UPDATE`, the mode the cache's own UPDATE takes:
-    /// it does not block a reader or a foreign-key check. A locking read
-    /// passes the UPDATE policies too, so a session that does not own a PUBLIC
-    /// claim gets no row from it and takes the same lock through migration
-    /// 114's `epigraph_lock_public_claim_for_attach`.
+    /// it does not block a reader or a foreign-key check. A session that does
+    /// not own a PUBLIC claim takes it too: a locking read is held to the
+    /// claims policy's `USING` arm, which admits a public row, not to its
+    /// `WITH CHECK`.
     ///
-    /// Returns whether the row was locked. `false` (a missing claim, or a
-    /// private one the session may not write) is not an error: such a session
-    /// cannot write the cache either, and the write that follows gives its own
-    /// refusal. On a connection outside a transaction the lock ends with the
-    /// statement and protects nothing.
+    /// Returns whether the row was locked. `false` (a missing claim, or one the
+    /// session may not read) is not an error: such a session cannot write the
+    /// cache either, and the write that follows gives its own refusal. On a
+    /// connection outside a transaction the lock ends with the statement and
+    /// protects nothing.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] if a query fails (a `lock_timeout`
@@ -2495,16 +2495,7 @@ impl MassFunctionRepository {
         if let Some(groups) = viewer.group_bind() {
             q = q.bind(groups);
         }
-        if q.fetch_optional(&mut *conn).await?.is_some() {
-            return Ok(true);
-        }
-        Ok(
-            sqlx::query("SELECT 1 FROM public.epigraph_lock_public_claim_for_attach($1)")
-                .bind(claim_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .is_some(),
-        )
+        Ok(q.fetch_optional(&mut *conn).await?.is_some())
     }
 
     /// The frame a claim's cached belief records (`claims.belief_frame_id`):
