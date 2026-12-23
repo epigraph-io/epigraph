@@ -13,7 +13,9 @@
 //! It is bound to ONE embedding space (`embedding_spaces`, migration 420).
 //! [`LoopbackProvider::connect`] refuses to build a provider unless the weights
 //! file hashes to the space's `weights_hash`, the server says it serves the
-//! space's model, and a probe vector has the space's dimension. There is no
+//! space's model, and a probe vector has the space's dimension. The model is asked
+//! for again after every embedding request, before its vectors are returned, in
+//! case the server was restarted with another one. There is no
 //! fallback to another provider: a failed check is an error for the caller.
 
 use async_trait::async_trait;
@@ -116,16 +118,7 @@ impl LoopbackProvider {
             .map_err(|e| {
                 EmbeddingError::ConfigError(format!("Failed to build HTTP client: {e}"))
             })?;
-        let response = client.get(format!("{base_url}/info")).send().await?;
-        let info: ServerInfo = success(response).await?.json().await?;
-        if info.model_id != space.model {
-            return Err(EmbeddingError::ConfigError(format!(
-                "the local embedding server serves model {:?}, but embedding space {} is \
-                 pinned to {:?}",
-                info.model_id, space.name, space.model
-            )));
-        }
-
+        let info = checked_info(&client, &base_url, &space).await?;
         let provider = Self {
             space,
             base_url,
@@ -173,8 +166,29 @@ impl LoopbackProvider {
             }
             Normalizer::normalize_in_place(vector)?;
         }
+        // Asked after the vectors, so a server restarted with another model of
+        // the same dimension at any time before them is caught.
+        checked_info(&self.client, &self.base_url, &self.space).await?;
         Ok(vectors)
     }
+}
+
+/// The server's `/info`, or a refusal if it serves another model than `space`'s.
+async fn checked_info(
+    client: &reqwest::Client,
+    base_url: &str,
+    space: &LocalSpace,
+) -> Result<ServerInfo, EmbeddingError> {
+    let response = client.get(format!("{base_url}/info")).send().await?;
+    let info: ServerInfo = success(response).await?.json().await?;
+    if info.model_id != space.model {
+        return Err(EmbeddingError::ConfigError(format!(
+            "the local embedding server serves model {:?}, but embedding space {} is \
+             pinned to {:?}",
+            info.model_id, space.name, space.model
+        )));
+    }
+    Ok(info)
 }
 
 /// `response`, or an `ApiError` for any non-2xx status. A redirect is one:

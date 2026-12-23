@@ -60,7 +60,12 @@ fn inputs(request: &Request) -> Vec<String> {
 /// a vector returned for the wrong text is visible.
 async fn server(max_batch: usize) -> MockServer {
     let server = MockServer::start().await;
-    mount_info(&server, MODEL, max_batch).await;
+    serve(&server, MODEL, max_batch).await;
+    server
+}
+
+async fn serve(server: &MockServer, model: &str, max_batch: usize) {
+    mount_info(server, model, max_batch).await;
     Mock::given(method("POST"))
         .and(path("/embed"))
         .respond_with(|r: &Request| {
@@ -70,9 +75,8 @@ async fn server(max_batch: usize) -> MockServer {
                 .collect();
             ResponseTemplate::new(200).set_body_json(vectors)
         })
-        .mount(&server)
+        .mount(server)
         .await;
-    server
 }
 
 #[tokio::test]
@@ -183,6 +187,25 @@ async fn a_server_of_another_model_is_refused_before_any_text_is_sent() {
     );
     let requests = server.received_requests().await.expect("on");
     assert!(requests.iter().all(|r| r.url.path() == "/info"));
+}
+
+/// The other model's vectors have the space's dimension, so only its name tells
+/// them apart.
+#[tokio::test]
+async fn a_server_restarted_with_another_model_is_refused() {
+    let server = server(8).await;
+    let provider = LoopbackProvider::connect(space(), &settings(&server.uri(), "restart"))
+        .await
+        .expect("connect");
+    provider.generate("a").await.expect("the pinned model");
+
+    server.reset().await;
+    serve(&server, "example/other", 8).await;
+    let err = provider.generate("a").await.expect_err("another model");
+    assert!(
+        matches!(&err, EmbeddingError::ConfigError(m) if m.contains("example/other")),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]

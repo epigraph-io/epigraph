@@ -213,10 +213,13 @@ What the provider checks before it embeds anything: the endpoint is `http` on a 
 reports the space's model; a probe vector has the space's dimension. It ignores proxy settings and
 follows no redirect. Any failure ends the run with nothing written; no other provider is tried.
 
+After every embedding request it asks for the model again before it returns the vectors, so a server
+restarted with another model is refused even when both models have the same dimension.
+
 What it does not prove: that the server loaded the file that was hashed (it checks the name the
-server reports), that the tokenizer and pooling settings are the pinned ones, or that the server was
-not restarted with another model during a run. It pins one weights file, not a sharded set. It adds
-no query or passage prefix, so a model that needs one is not supported yet.
+server reports, so other weights served under the same name go unnoticed), or that the tokenizer and
+pooling settings are the pinned ones. It pins one weights file, not a sharded set. It adds no query
+or passage prefix, so a model that needs one is not supported yet.
 
 A space has no vector index until a migration adds its partial HNSW index (see "The store").
 
