@@ -60,7 +60,7 @@
 //! ```
 
 use epigraph_crypto::{AgentSigner, ContentHasher, SignedEntity};
-use epigraph_ingest::common::licence::passage_retention_permitted;
+use epigraph_ingest::common::licence::{passage_retention_permitted, withheld_passage_body};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -568,14 +568,12 @@ fn passage_evidence_body(
         locator.push_str(&format!(", section {section:?}"));
     }
     let passage_hash = hex::encode(ContentHasher::hash(claim.supporting_text.as_bytes()));
-    let licence = source.licence.as_deref().map_or_else(
-        || "licence unknown".to_string(),
-        |l| format!("licence: {l}"),
-    );
-    format!(
-        "Source: {} (DOI: {}). Locator: {locator}. Passage BLAKE3: {passage_hash}. \
-         Passage not retained ({licence}).",
-        source.title, source.doi
+    withheld_passage_body(
+        &source.title,
+        &source.doi,
+        &locator,
+        &passage_hash,
+        source.licence.as_deref(),
     )
 }
 

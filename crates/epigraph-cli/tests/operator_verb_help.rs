@@ -31,6 +31,18 @@ fn each_verbs_help_opens_with_its_own_description() {
         ("reown-workflows", "Move listed workflow LINEAGES"),
         ("withdraw-claims", "Retire listed claims as WITHDRAWN"),
         (
+            "strip-evidence-passages",
+            "Replace the verbatim source passage in old literature evidence rows",
+        ),
+        (
+            "verify-evidence-strip",
+            "Check a `strip-evidence-passages` run from its manifest",
+        ),
+        (
+            "reown-workflow-edges",
+            "Move the world-owned public edges with a WORKFLOW end",
+        ),
+        (
             "withdraw-claims-reverse",
             "Reverse one applied `withdraw-claims` manifest",
         ),
@@ -46,4 +58,23 @@ fn each_verbs_help_opens_with_its_own_description() {
             "{verb} --help must open with {opening:?}:\n{help}"
         );
     }
+}
+
+/// The operator must read, before an apply, that nothing gives the text back.
+#[test]
+fn the_strips_help_says_a_re_ingest_does_not_restore_a_passage() {
+    let out = Command::new(BIN)
+        .args(["strip-evidence-passages", "--help"])
+        .env_remove("DATABASE_URL")
+        .output()
+        .expect("spawn epigraph-operator");
+    let help = String::from_utf8_lossy(&out.stdout);
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains(
+            "ingesting the source again does not restore a stripped passage on a claim that \
+             already exists"
+        ),
+        "{help}"
+    );
 }

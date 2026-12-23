@@ -38,6 +38,26 @@
 //! tenancy, would carry a title typed for that claim's work to readers the
 //! claim is hidden from.
 //!
+//! # `--work-visibility narrowest` (backlog 4ab3dd6b)
+//!
+//! Instead of the merged row's tenancy, each work's row takes the narrowest
+//! one its claims need ([`derive_tenancy`]), so whoever reads the row reads
+//! every claim of the work:
+//!
+//! * no claim of the work is private: the merged row's own tenancy (never
+//!   wider);
+//! * every private claim is one group's, and the merged row is public or
+//!   that group's: that group's;
+//! * the private claims (with the merged row, when it is a group's) name two
+//!   groups: a paper row has ONE owner group and no co-owner, so no row fits.
+//!   The work is named, its private claims stay counted as narrower, and
+//!   `--apply` refuses until its theses leave the works file.
+//!
+//! The moved edges follow: `edges_tenancy` re-derives a re-pointed edge from
+//! its two ends, so the edge of a PUBLIC claim onto a narrowed row becomes
+//! that group's too, and the claim stops showing a public paper link. The dry
+//! run counts those edges. The claims' own tenancy never changes.
+//!
 //! # What moves
 //!
 //! Each work gets a NEW `papers` row keyed on a synthetic `urn:epigraph:doc:`
@@ -68,13 +88,18 @@
 //!
 //! Maintenance DSN only. A dry run is READ-ONLY. `--apply` needs `--works`,
 //! `--confirm-count` (the dry run's `to_move` under the same works file),
-//! `--manifest-out` (a new file) and `--reason`, and refuses a merged row
-//! whose key is not a placeholder. It runs in ONE transaction under
+//! `--confirm-tenancy` (the dry run's digest of each work's title and who may
+//! read its new row: [`tenancy_digest`]), `--manifest-out` (a new file) and
+//! `--reason`, and refuses a merged row whose key is not a placeholder. It runs in ONE transaction under
 //! `lock_timeout` (a merged row holds a few thousand edges), holding the
 //! advisory lock [`LOCK_NAME`]; the plan is recomputed inside it and must
-//! still equal the confirmed count. The manifest (the new rows, and every
+//! still equal the confirmed count and digest, so a claim made public, or
+//! narrowed, since the dry run is refused rather than titled for readers nobody
+//! approved. The manifest (the new rows, and every
 //! re-pointed edge) is `fsync`ed BEFORE the commit and gets a `committed`
-//! line after it. One `security_events` row.
+//! line after it. One `security_events` row. The merged row and its asserted
+//! claims are locked against a tenancy change until the commit, so a claim
+//! narrowed meanwhile cannot end up under a wider row.
 //!
 //! # Reversal
 //!
@@ -82,27 +107,42 @@
 //! to the merged row, only while it still runs from the recorded new row to
 //! the recorded claim with the recorded relationship (an edge moved or
 //! re-keyed since is left alone and counted), under the same declaration.
+//! The re-point alone does not undo a narrowed edge: `edges_tenancy` never
+//! widens a group edge between two public ends. So the manifest records each
+//! edge's tenancy before and after the split, and the reversal puts the
+//! recorded one back where both ends are public and the edge still has the
+//! tenancy the split left it; any other edge keeps what the trigger derives,
+//! and an edge left narrower than recorded is counted.
+//! The claims and papers those ends are stay locked against a tenancy change
+//! from before the first re-point until the commit, so an end narrowed
+//! meanwhile is either seen by the reversal or narrows the restored edge.
 //! Then each paper row the run CREATED is deleted, only while no edge names
 //! it any more (a row something else uses since is kept and counted). A dry
 //! reversal rolls back. A second reversal changes nothing.
 
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, SecondsFormat, Utc};
-use epigraph_core::{TenancyDecl, Visibility};
+use epigraph_core::{TenancyDecl, Visibility, WORLD_GROUP};
 use epigraph_db::repos::paper::is_placeholder_document_key;
 use epigraph_db::{PaperRepository, INGEST_WRITTEN_SETTING};
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, Row};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// The manifest's `manifest` key.
 pub const OPERATION: &str = "split-paper";
-/// The manifest format version this build writes and reads.
-pub const VERSION: i64 = 1;
+/// The manifest format version this build writes: 2 records each edge's
+/// tenancy (a build that reads only 1 refuses it rather than leave edges
+/// narrowed).
+pub const VERSION: i64 = 2;
+/// The manifest format versions a reversal reads. Version 1 splits always gave
+/// the new rows the merged row's tenancy, so there is no edge tenancy to put
+/// back.
+pub const READS_VERSIONS: [i64; 2] = [1, VERSION];
 /// `security_events.event_type` of an applied split.
 pub const EVENT_APPLY: &str = "paper.split";
 /// `security_events.event_type` of an applied reversal.
@@ -209,14 +249,36 @@ pub fn parse_works(text: &str) -> anyhow::Result<Works> {
     Ok(works)
 }
 
+/// Which tenancy a work's new row takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum WorkVisibility {
+    /// The merged row's. `--apply` refuses a work holding a claim narrower
+    /// than it.
+    #[default]
+    Merged,
+    /// The narrowest the work's claims need, never wider than the merged row.
+    Narrowest,
+}
+
+impl WorkVisibility {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::Narrowest => "narrowest",
+        }
+    }
+}
+
 /// The run's options.
 #[derive(Debug, Clone)]
 pub struct Options {
+    pub work_visibility: WorkVisibility,
     pub paper: Uuid,
     pub works: Option<PathBuf>,
     pub works_out: Option<PathBuf>,
     pub apply: bool,
     pub confirm_count: Option<u64>,
+    pub confirm_tenancy: Option<String>,
     pub manifest_out: Option<PathBuf>,
     pub reason: String,
     pub lock_timeout: String,
@@ -225,8 +287,9 @@ pub struct Options {
 /// Refuse a bad option set before any connection.
 ///
 /// # Errors
-/// Under `--apply`: no `--works`, `--confirm-count`, `--manifest-out` or
-/// `--reason`, or a manifest path that exists. A `--works-out` that exists.
+/// Under `--apply`: no `--works`, `--confirm-count`, `--confirm-tenancy`,
+/// `--manifest-out` or `--reason`, or a manifest path that exists. A
+/// `--works-out` that exists.
 pub fn validate(o: &Options) -> anyhow::Result<()> {
     if let Some(p) = &o.works_out {
         if p.exists() {
@@ -242,6 +305,9 @@ pub fn validate(o: &Options) -> anyhow::Result<()> {
         }
         if o.confirm_count.is_none() {
             bail!("--apply needs --confirm-count <the dry run's to_move>");
+        }
+        if o.confirm_tenancy.is_none() {
+            bail!("--apply needs --confirm-tenancy <the digest the dry run printed>");
         }
         let Some(path) = &o.manifest_out else {
             bail!("--apply needs --manifest-out <a new file>");
@@ -259,16 +325,31 @@ pub fn validate(o: &Options) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The merged row.
-#[derive(Debug, Clone)]
-pub struct SourcePaper {
-    pub id: Uuid,
-    pub doi: String,
+/// A row's `(visibility, owner_group_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tenancy {
     pub visibility: String,
     pub owner_group_id: Uuid,
 }
 
-impl SourcePaper {
+impl Tenancy {
+    fn is_public(&self) -> bool {
+        self.visibility == "public"
+    }
+
+    /// Whether every reader of a row under `row` may read one under `self`.
+    fn covers(&self, row: &Self) -> bool {
+        self.is_public() || (!row.is_public() && self.owner_group_id == row.owner_group_id)
+    }
+
+    fn describe(&self) -> String {
+        if self.is_public() {
+            "public".to_string()
+        } else {
+            format!("group {}", self.owner_group_id)
+        }
+    }
+
     fn decl(&self) -> anyhow::Result<TenancyDecl> {
         let visibility = Visibility::from_db_str(&self.visibility)
             .ok_or_else(|| anyhow!("paper visibility {:?} is not known", self.visibility))?;
@@ -279,12 +360,55 @@ impl SourcePaper {
     }
 }
 
+/// The merged row.
+#[derive(Debug, Clone)]
+pub struct SourcePaper {
+    pub id: Uuid,
+    pub doi: String,
+    pub tenancy: Tenancy,
+}
+
+/// The tenancy of a work's row under [`WorkVisibility::Narrowest`]: the
+/// narrowest its `claims` need, never wider than the merged row's. `None`
+/// when no single owner group's row fits (two groups, or a private claim with
+/// no real owner group, which `papers_group_needs_real_group` refuses).
+#[must_use]
+pub fn derive_tenancy<'a>(
+    merged: &Tenancy,
+    claims: impl IntoIterator<Item = &'a Tenancy>,
+) -> Option<Tenancy> {
+    let groups: BTreeSet<Uuid> = claims
+        .into_iter()
+        .filter(|t| !t.is_public())
+        .map(|t| t.owner_group_id)
+        .chain((!merged.is_public()).then_some(merged.owner_group_id))
+        .collect();
+    let mut groups = groups.into_iter();
+    match (groups.next(), groups.next()) {
+        (None, _) => Some(merged.clone()),
+        (Some(g), None) if ![WORLD_GROUP, super::SEED].contains(&g) => Some(Tenancy {
+            visibility: "group".to_string(),
+            owner_group_id: g,
+        }),
+        _ => None,
+    }
+}
+
+/// An edge's tenancy tuple.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+pub struct EdgeTenancy {
+    pub visibility: String,
+    pub owner_group_id: Uuid,
+    pub co_owner_group_id: Option<Uuid>,
+}
+
 /// One paper edge of the merged row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaperEdge {
     pub id: Uuid,
     pub claim: Uuid,
     pub relationship: String,
+    pub tenancy: EdgeTenancy,
 }
 
 /// The decomposition the split reads, and a thesis's provenance.
@@ -301,23 +425,15 @@ pub struct Shape {
     pub unreached: BTreeSet<Uuid>,
     /// The merged row's in-force authorships (never moved).
     pub authorships: i64,
-    /// The paper's asserted claims some reader of the merged row may not
-    /// read (module doc).
-    pub narrower: BTreeSet<Uuid>,
+    /// Each asserted claim's tenancy.
+    pub claim_tenancy: HashMap<Uuid, Tenancy>,
 }
 
-async fn read_shape(conn: &mut PgConnection, paper: Uuid) -> anyhow::Result<Shape> {
-    let source: Option<(String, String, Uuid)> = sqlx::query_as(
-        "SELECT doi, visibility::text, owner_group_id FROM public.papers WHERE id = $1",
-    )
-    .bind(paper)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((doi, visibility, owner_group_id)) = source else {
-        bail!("no papers row {paper}");
-    };
-    let edges: Vec<PaperEdge> = sqlx::query(
-        "SELECT e.id, e.target_id, e.relationship::text FROM public.edges e \
+/// The merged row's in-force `asserts` / `ingested_claim` edges, in id order.
+async fn read_edges(conn: &mut PgConnection, paper: Uuid) -> anyhow::Result<Vec<PaperEdge>> {
+    Ok(sqlx::query(
+        "SELECT e.id, e.target_id, e.relationship::text, e.visibility::text, \
+                e.owner_group_id, e.co_owner_group_id FROM public.edges e \
           WHERE e.source_type = 'paper' AND e.source_id = $1 AND e.target_type = 'claim' \
             AND e.relationship = ANY($2) \
             AND (e.valid_to IS NULL OR e.valid_to > now()) \
@@ -332,15 +448,70 @@ async fn read_shape(conn: &mut PgConnection, paper: Uuid) -> anyhow::Result<Shap
         id: r.get(0),
         claim: r.get(1),
         relationship: r.get(2),
+        tenancy: EdgeTenancy {
+            visibility: r.get(3),
+            owner_group_id: r.get(4),
+            co_owner_group_id: r.get(5),
+        },
     })
-    .collect();
-    let asserted: Vec<Uuid> = edges
-        .iter()
-        .filter(|e| e.relationship == "asserts")
-        .map(|e| e.claim)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    .collect())
+}
+
+/// Read the merged row's decomposition. With `lock`, the merged row and its
+/// asserted claims are locked `FOR SHARE`, so their tenancy cannot change
+/// before the transaction ends.
+async fn read_shape(conn: &mut PgConnection, paper: Uuid, lock: bool) -> anyhow::Result<Shape> {
+    let asserted_by = |edges: &[PaperEdge]| -> Vec<Uuid> {
+        edges
+            .iter()
+            .filter(|e| e.relationship == "asserts")
+            .map(|e| e.claim)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let mut edges = read_edges(conn, paper).await?;
+    let asserted = asserted_by(&edges);
+    if lock {
+        // Claims before the paper, as the reversal and the acts that widen a
+        // claim take them; the other way round the two can deadlock.
+        for (sql, ids) in [
+            (
+                "SELECT 1 FROM public.claims WHERE id = ANY($1) ORDER BY id FOR SHARE",
+                asserted.clone(),
+            ),
+            (
+                "SELECT 1 FROM public.papers WHERE id = ANY($1) ORDER BY id FOR SHARE",
+                vec![paper],
+            ),
+        ] {
+            sqlx::query(sql).bind(ids).execute(&mut *conn).await?;
+        }
+        // The claims are found through the edges, so an act on a claim may
+        // have changed its edges while this waited for the claim: read them
+        // again for the tenancy the manifest records. Different EDGES are
+        // another plan than the one these locks cover.
+        let which = |edges: &[PaperEdge]| -> Vec<(Uuid, Uuid, String)> {
+            edges
+                .iter()
+                .map(|e| (e.id, e.claim, e.relationship.clone()))
+                .collect()
+        };
+        let now = read_edges(conn, paper).await?;
+        if which(&now) != which(&edges) {
+            bail!("the merged row's edges changed while the run waited; re-run the dry run");
+        }
+        edges = now;
+    }
+    let source: Option<(String, String, Uuid)> = sqlx::query_as(
+        "SELECT doi, visibility::text, owner_group_id FROM public.papers WHERE id = $1",
+    )
+    .bind(paper)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((doi, visibility, owner_group_id)) = source else {
+        bail!("no papers row {paper}");
+    };
     let decomposes: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT e.source_id, e.target_id FROM public.edges e \
           WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
@@ -399,18 +570,23 @@ async fn read_shape(conn: &mut PgConnection, paper: Uuid) -> anyhow::Result<Shap
             (id, label)
         })
         .collect();
-    let narrower: BTreeSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
-        "SELECT c.id FROM public.claims c \
-          WHERE c.id = ANY($1) \
-            AND NOT (c.visibility::text = 'public' \
-                     OR ($2 = 'group' AND c.owner_group_id = $3))",
+    let claim_tenancy: HashMap<Uuid, Tenancy> = sqlx::query_as::<_, (Uuid, String, Uuid)>(
+        "SELECT c.id, c.visibility::text, c.owner_group_id FROM public.claims c \
+              WHERE c.id = ANY($1)",
     )
     .bind(&asserted)
-    .bind(&visibility)
-    .bind(owner_group_id)
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
+    .map(|(id, visibility, owner_group_id)| {
+        (
+            id,
+            Tenancy {
+                visibility,
+                owner_group_id,
+            },
+        )
+    })
     .collect();
     let authorships: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.edges e \
@@ -424,15 +600,17 @@ async fn read_shape(conn: &mut PgConnection, paper: Uuid) -> anyhow::Result<Shap
         source: Some(SourcePaper {
             id: paper,
             doi,
-            visibility,
-            owner_group_id,
+            tenancy: Tenancy {
+                visibility,
+                owner_group_id,
+            },
         }),
         edges,
         theses,
         reached_by,
         unreached,
         authorships,
-        narrower,
+        claim_tenancy,
     })
 }
 
@@ -459,8 +637,16 @@ pub struct WorkPlan {
     pub theses: BTreeSet<Uuid>,
     pub claims: BTreeSet<Uuid>,
     pub edges: Vec<PaperEdge>,
+    /// The new row's tenancy; `None` when no one row fits the work's claims
+    /// ([`derive_tenancy`]).
+    pub tenancy: Option<Tenancy>,
     /// Of `claims`, those narrower than the merged row.
+    pub narrower_than_merged: usize,
+    /// Of `claims`, those narrower than the work's own new row (every private
+    /// claim, when no row fits).
     pub narrower: usize,
+    /// Of `edges`, the public ones the re-point makes the new row's group's.
+    pub edges_narrowed: usize,
 }
 
 /// The split of one merged row under one works file.
@@ -473,16 +659,19 @@ pub struct Plan {
     /// Claims only unnamed theses reach: they stay.
     pub unassigned: BTreeSet<Uuid>,
     pub to_move: u64,
-    /// Claims narrower than the merged row, over every work: `--apply`
-    /// refuses while this is not 0.
+    /// Claims narrower than their work's new row, over every work: `--apply`
+    /// refuses while this is not 0. Under [`WorkVisibility::Merged`] that row
+    /// has the merged row's tenancy.
     pub narrower: usize,
+    /// Claims narrower than the merged row, over every work.
+    pub narrower_than_merged: usize,
 }
 
 /// Assign every claim of the merged row to a work (see the module doc).
 ///
 /// # Errors
 /// The works file names a claim that is not a thesis of this paper.
-pub fn plan(shape: &Shape, works: &Works) -> anyhow::Result<Plan> {
+pub fn plan(shape: &Shape, works: &Works, mode: WorkVisibility) -> anyhow::Result<Plan> {
     let source = shape.source.as_ref().ok_or_else(|| anyhow!("no source"))?;
     let mut work_of: HashMap<Uuid, &str> = HashMap::new();
     for (label, w) in works {
@@ -523,8 +712,34 @@ pub fn plan(shape: &Shape, works: &Works) -> anyhow::Result<Plan> {
             .cloned()
             .collect();
         out.to_move += edges.len() as u64;
-        let narrower = claims.intersection(&shape.narrower).count();
+        let tenancies: Vec<&Tenancy> = claims
+            .iter()
+            .map(|c| {
+                shape
+                    .claim_tenancy
+                    .get(c)
+                    .ok_or_else(|| anyhow!("claim {c} has no readable row"))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        let uncovered = |row: &Tenancy| tenancies.iter().filter(|t| !t.covers(row)).count();
+        let tenancy = match mode {
+            WorkVisibility::Merged => Some(source.tenancy.clone()),
+            WorkVisibility::Narrowest => derive_tenancy(&source.tenancy, tenancies.iter().copied()),
+        };
+        let narrower_than_merged = uncovered(&source.tenancy);
+        let narrower = match &tenancy {
+            Some(row) => uncovered(row),
+            None => tenancies.iter().filter(|t| !t.is_public()).count(),
+        };
+        let edges_narrowed = match &tenancy {
+            Some(row) if !row.is_public() => edges
+                .iter()
+                .filter(|e| e.tenancy.visibility == "public")
+                .count(),
+            _ => 0,
+        };
         out.narrower += narrower;
+        out.narrower_than_merged += narrower_than_merged;
         out.works.push(WorkPlan {
             label: label.clone(),
             key: work_key(source.id, label, w.title.as_deref()),
@@ -532,13 +747,49 @@ pub fn plan(shape: &Shape, works: &Works) -> anyhow::Result<Plan> {
             theses: w.theses.clone(),
             claims,
             edges,
+            tenancy,
+            narrower_than_merged,
             narrower,
+            edges_narrowed,
         });
     }
     Ok(out)
 }
 
-fn describe(shape: &Shape, plan: &Plan, out: &mut impl Write) -> anyhow::Result<()> {
+/// What `--confirm-tenancy` repeats back: a digest of each work's label, title
+/// and key, and of its new row's tenancy.
+#[must_use]
+pub fn tenancy_digest(plan: &Plan) -> String {
+    let mut h = blake3::Hasher::new();
+    for w in &plan.works {
+        let row = w
+            .tenancy
+            .as_ref()
+            .map_or_else(|| "none fits".to_string(), Tenancy::describe);
+        for field in [
+            w.label.as_str(),
+            w.title.as_deref().unwrap_or(""),
+            w.key.as_str(),
+            row.as_str(),
+        ] {
+            h.update(field.as_bytes());
+            h.update(b"\x1f");
+        }
+        // Which work each thesis goes to: a row's claims follow its theses.
+        for thesis in &w.theses {
+            h.update(thesis.as_bytes());
+        }
+        h.update(b"\x1e");
+    }
+    h.finalize().to_hex()[..16].to_string()
+}
+
+fn describe(
+    shape: &Shape,
+    plan: &Plan,
+    mode: WorkVisibility,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     let source = shape.source.as_ref().ok_or_else(|| anyhow!("no source"))?;
     let asserted: BTreeSet<Uuid> = shape
         .edges
@@ -577,11 +828,31 @@ fn describe(shape: &Shape, plan: &Plan, out: &mut impl Write) -> anyhow::Result<
                 .collect::<Vec<_>>()
                 .join(","),
             w.claims.len(),
-            w.narrower,
+            w.narrower_than_merged,
             w.edges.len(),
             asserts,
             w.edges.len() - asserts,
         )?;
+        if mode == WorkVisibility::Merged {
+            if let Some(t) = &w.tenancy {
+                writeln!(out, "  new row: {} (the merged row's)", t.describe())?;
+            }
+        } else {
+            match &w.tenancy {
+                Some(t) => writeln!(
+                    out,
+                    "  new row: {}; {} public edge(s) become that group's",
+                    t.describe(),
+                    w.edges_narrowed,
+                )?,
+                None => writeln!(
+                    out,
+                    "  new row: NONE FITS; its private claims (with the merged row) have more \
+                     than one owner group, or no real one, and a paper row has one: leave its \
+                     theses out of the works file",
+                )?,
+            }
+        }
     }
     writeln!(
         out,
@@ -593,27 +864,40 @@ fn describe(shape: &Shape, plan: &Plan, out: &mut impl Write) -> anyhow::Result<
         shape.unreached.len(),
         shape.authorships,
     )?;
-    writeln!(
-        out,
-        "narrower than the merged row: {} claim(s) in the works{}",
-        plan.narrower,
-        if plan.narrower > 0 {
-            " (--apply refuses: a work's new row would be readable by readers of those claims' \
-             merged row who cannot read the claims)"
-        } else {
-            ""
-        }
-    )?;
+    match mode {
+        WorkVisibility::Merged => writeln!(
+            out,
+            "narrower than the merged row: {} claim(s) in the works{}",
+            plan.narrower,
+            if plan.narrower > 0 {
+                " (--apply refuses: a work's new row would be readable by readers of those \
+                 claims' merged row who cannot read the claims)"
+            } else {
+                ""
+            }
+        )?,
+        // The same opening, so one check of a dry run reads both modes: the
+        // count that blocks `--apply`.
+        WorkVisibility::Narrowest => writeln!(
+            out,
+            "narrower than the merged row: {} claim(s) in the works not covered by their \
+             work's own row{} (--work-visibility narrowest; {} narrower claim(s) in all)",
+            plan.narrower,
+            if plan.narrower > 0 {
+                "; --apply refuses"
+            } else {
+                ""
+            },
+            plan.narrower_than_merged,
+        )?,
+    }
     writeln!(out, "to_move: {} edge(s)", plan.to_move)?;
     Ok(())
 }
 
 fn write_works(path: &Path, shape: &Shape, works: &Works) -> anyhow::Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let mut f =
+        super::create_private(path).with_context(|| format!("creating {}", path.display()))?;
     writeln!(
         f,
         "# split-paper works file: <thesis id> TAB <work label> [TAB <title>]. Theses with one \
@@ -682,6 +966,77 @@ async fn repoint(
     Ok(moved)
 }
 
+/// Lock, `FOR SHARE` until the transaction ends, every row whose tenancy the
+/// reversal derives an edge from: the recorded claims, the papers the edges
+/// run from and go back to, and the papers the run created. A recorded edge
+/// has no other end: the reversal re-points only `paper -> claim` edges.
+///
+/// A lock on the edge alone does not order a reversal against a narrowing of
+/// an end: the narrowing writes no edge that already carries its group, and
+/// does not see an edge that has yet to be pointed at its paper.
+///
+/// Claims before papers, and both before the edges. A narrowing locks its
+/// node and then that node's edges; a widening act locks its claims, their
+/// edges, then the papers asserting them. Papers first would let the reversal
+/// hold a paper such an act waits for while waiting for that act's claim.
+/// `--apply` takes the asserted claims and then the merged paper, in the same
+/// order (`read_shape`). Statements after this one read what a transaction
+/// waited for has committed (READ COMMITTED).
+async fn lock_ends(
+    conn: &mut PgConnection,
+    edges: &[EdgeLine],
+    created: &[Uuid],
+) -> anyhow::Result<()> {
+    let claims: BTreeSet<Uuid> = edges.iter().map(|l| l.claim).collect();
+    let papers: BTreeSet<Uuid> = edges
+        .iter()
+        .flat_map(|l| [l.from, l.to])
+        .chain(created.iter().copied())
+        .collect();
+    for (sql, ids) in [
+        (
+            "SELECT 1 FROM public.claims WHERE id = ANY($1) ORDER BY id FOR SHARE",
+            claims,
+        ),
+        (
+            "SELECT 1 FROM public.papers WHERE id = ANY($1) ORDER BY id FOR SHARE",
+            papers,
+        ),
+    ] {
+        sqlx::query(sql)
+            .bind(ids.into_iter().collect::<Vec<_>>())
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The tenancy each of the edges `ids` has now.
+async fn edge_tenancies(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> anyhow::Result<HashMap<Uuid, EdgeTenancy>> {
+    Ok(sqlx::query_as::<_, (Uuid, String, Uuid, Option<Uuid>)>(
+        "SELECT id, visibility::text, owner_group_id, co_owner_group_id \
+           FROM public.edges WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(id, visibility, owner_group_id, co_owner_group_id)| {
+        (
+            id,
+            EdgeTenancy {
+                visibility,
+                owner_group_id,
+                co_owner_group_id,
+            },
+        )
+    })
+    .collect())
+}
+
 fn manifest_line(file: &mut File, v: &Value) -> anyhow::Result<()> {
     let mut s = serde_json::to_string(v)?;
     s.push('\n');
@@ -702,8 +1057,8 @@ pub struct Report {
 /// # Errors
 /// No such paper; a works file that does not parse or names a non-thesis;
 /// under `--apply`, a key that is not a placeholder, the lock held, a
-/// `--confirm-count` that is not the plan's, or a statement failing (the one
-/// transaction rolls back).
+/// `--confirm-count` or `--confirm-tenancy` that is not the plan's, or a
+/// statement failing (the one transaction rolls back).
 pub async fn run(
     conn: &mut PgConnection,
     o: &Options,
@@ -721,11 +1076,11 @@ pub async fn run(
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let shape = read_shape(&mut tx, o.paper).await?;
+        let shape = read_shape(&mut tx, o.paper, false).await?;
         tx.rollback().await?;
         let works = given.unwrap_or_else(|| proposed_works(&shape));
-        let p = plan(&shape, &works)?;
-        describe(&shape, &p, out)?;
+        let p = plan(&shape, &works, o.work_visibility)?;
+        describe(&shape, &p, o.work_visibility, out)?;
         if let Some(path) = &o.works_out {
             write_works(path, &shape, &works)?;
             writeln!(out, "works file written to {}", path.display())?;
@@ -733,8 +1088,10 @@ pub async fn run(
         writeln!(
             out,
             "DRY RUN: read-only; nothing was written. --apply --works <reviewed file> \
-             --confirm-count {} --manifest-out <new file> --reason <text> splits the paper.",
-            p.to_move
+             --confirm-count {} --confirm-tenancy {} --manifest-out <new file> --reason <text> \
+             splits the paper.",
+            p.to_move,
+            tenancy_digest(&p)
         )?;
         return Ok(Report {
             to_move: p.to_move,
@@ -756,11 +1113,15 @@ async fn apply(
     out: &mut impl Write,
 ) -> anyhow::Result<Report> {
     let mut tx = conn.begin().await?;
+    // Each read after the locks must see what the locks waited for.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(&o.lock_timeout)
         .execute(&mut *tx)
         .await?;
-    let shape = read_shape(&mut tx, o.paper).await?;
+    let shape = read_shape(&mut tx, o.paper, true).await?;
     let source = shape.source.clone().ok_or_else(|| anyhow!("no source"))?;
     if !is_placeholder_document_key(&source.doi) {
         bail!(
@@ -770,8 +1131,8 @@ async fn apply(
             source.doi
         );
     }
-    let p = plan(&shape, works)?;
-    describe(&shape, &p, out)?;
+    let p = plan(&shape, works, o.work_visibility)?;
+    describe(&shape, &p, o.work_visibility, out)?;
     let confirm = o.confirm_count.ok_or_else(|| anyhow!("validated"))?;
     if confirm != p.to_move {
         bail!(
@@ -780,13 +1141,34 @@ async fn apply(
             p.to_move
         );
     }
+    if p.narrower > 0 && o.work_visibility == WorkVisibility::Narrowest {
+        let unfit: Vec<&str> = p
+            .works
+            .iter()
+            .filter(|w| w.tenancy.is_none())
+            .map(|w| w.label.as_str())
+            .collect();
+        bail!(
+            "refusing --apply: no one owner group's row fits work(s) {unfit:?} ({} private \
+             claim(s)); leave their theses out of the works file. Nothing was written",
+            p.narrower
+        );
+    }
     if p.narrower > 0 {
         bail!(
             "refusing --apply: {} claim(s) of the works are narrower than the merged row (a \
              reader of the merged row may not read them), and each work's new row takes the \
-             merged row's tenancy; leave those theses out of the works file or have the split \
-             of such a work ruled. Nothing was written",
+             merged row's tenancy; leave those theses out of the works file, or give each \
+             work's row the narrowest tenancy its claims need (--work-visibility narrowest). \
+             Nothing was written",
             p.narrower
+        );
+    }
+    if o.confirm_tenancy.as_deref() != Some(tenancy_digest(&p).as_str()) {
+        bail!(
+            "refusing --apply: --confirm-tenancy is not the digest of the rows above: the \
+             readers of a work's new row, or its title, are not those of the dry run. Re-run \
+             the dry run and review them. Nothing was written"
         );
     }
     let path = o
@@ -802,19 +1184,34 @@ async fn apply(
         "reason": o.reason,
         "session_user": session_user,
         "source_paper": source.id,
-        "works": p.works.iter().map(|w| &w.key).collect::<Vec<_>>(),
+        "work_visibility": o.work_visibility.as_str(),
+        // A narrowed work's key without its title: the audit row is not the
+        // group's.
+        "works": p
+            .works
+            .iter()
+            .map(|w| if w.tenancy.as_ref() == Some(&source.tenancy) {
+                w.key.clone()
+            } else {
+                work_key(source.id, &w.label, None)
+            })
+            .collect::<Vec<_>>(),
         "confirm_count": confirm,
         "manifest": path.display().to_string(),
     }))
     .execute(&mut *tx)
     .await?;
-    let decl = source.decl()?;
     let mut report = Report {
         to_move: p.to_move,
         ..Report::default()
     };
     let mut lines = Vec::new();
     for w in &p.works {
+        let tenancy = w
+            .tenancy
+            .as_ref()
+            .ok_or_else(|| anyhow!("work {:?} has no row tenancy", w.label))?;
+        let decl = tenancy.decl()?;
         let planned = PaperRepository::planned(&mut *tx, &w.key, w.title.as_deref(), decl).await?;
         // The key is computable from the merged row's id and the label, so
         // a row already holding it may be someone else's: never re-point a
@@ -850,6 +1247,8 @@ async fn apply(
             "key": w.key,
             "work": w.label,
             "created": true,
+            "visibility": tenancy.visibility,
+            "owner_group_id": tenancy.owner_group_id,
         }));
         let ids: Vec<Uuid> = w.edges.iter().map(|e| e.id).collect();
         let moved: HashSet<Uuid> = repoint(&mut tx, &ids, source.id, stored.id)
@@ -864,6 +1263,7 @@ async fn apply(
                 ids.len()
             );
         }
+        let after = edge_tenancies(&mut tx, &ids).await?;
         for e in &w.edges {
             lines.push(json!({
                 "edge_id": e.id,
@@ -871,6 +1271,10 @@ async fn apply(
                 "to": stored.id,
                 "claim_id": e.claim,
                 "relationship": e.relationship,
+                "tenancy": e.tenancy,
+                "split_tenancy": after
+                    .get(&e.id)
+                    .ok_or_else(|| anyhow!("edge {} vanished", e.id))?,
             }));
         }
         report.moved += ids.len() as u64;
@@ -878,10 +1282,7 @@ async fn apply(
     // Created only now, after every refusal above (a refused run leaves no
     // manifest, so a retry may name the same path), and durable BEFORE the
     // commit. A failure here drops `tx`, which rolls the split back.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let mut file = super::create_private(path)
         .with_context(|| format!("creating manifest {}", path.display()))?;
     manifest_line(
         &mut file,
@@ -893,6 +1294,7 @@ async fn apply(
             "reason": o.reason,
             "source_paper": source.id,
             "confirm_count": confirm,
+            "work_visibility": o.work_visibility.as_str(),
         }),
     )?;
     for l in &lines {
@@ -919,6 +1321,9 @@ pub struct ReverseReport {
     pub recorded: u64,
     pub restored: u64,
     pub not_matched: u64,
+    /// Edges moved back whose tenancy is not the recorded one (changed since
+    /// the split, or an end is private now).
+    pub tenancy_not_restored: u64,
     pub papers_deleted: u64,
     pub papers_kept: u64,
 }
@@ -930,6 +1335,8 @@ struct EdgeLine {
     to: Uuid,
     claim: Uuid,
     relationship: String,
+    /// Before and after the split; `None` in a version 1 manifest.
+    tenancy: Option<(EdgeTenancy, EdgeTenancy)>,
 }
 
 fn read_manifest(path: &Path) -> anyhow::Result<(Vec<EdgeLine>, Vec<Uuid>)> {
@@ -940,14 +1347,16 @@ fn read_manifest(path: &Path) -> anyhow::Result<(Vec<EdgeLine>, Vec<Uuid>)> {
             .next()
             .ok_or_else(|| anyhow!("{} is empty", path.display()))??,
     )?;
+    let version = header.get("version").and_then(Value::as_i64);
     if header.get("manifest").and_then(Value::as_str) != Some(OPERATION)
-        || header.get("version").and_then(Value::as_i64) != Some(VERSION)
+        || !version.is_some_and(|v| READS_VERSIONS.contains(&v))
     {
         bail!(
-            "{} is not a version {VERSION} {OPERATION} manifest; nothing was done",
+            "{} is not a version {READS_VERSIONS:?} {OPERATION} manifest; nothing was done",
             path.display()
         );
     }
+    let records_tenancy = version != Some(1);
     let (mut edges, mut created) = (Vec::new(), Vec::new());
     for line in lines {
         let line = line?;
@@ -966,7 +1375,16 @@ fn read_manifest(path: &Path) -> anyhow::Result<(Vec<EdgeLine>, Vec<Uuid>)> {
             continue;
         }
         if v.get("edge_id").is_some() {
+            let tenancy = |k: &str| -> anyhow::Result<EdgeTenancy> {
+                serde_json::from_value(v.get(k).cloned().unwrap_or(Value::Null))
+                    .with_context(|| format!("{k} in {line}"))
+            };
             edges.push(EdgeLine {
+                tenancy: if records_tenancy {
+                    Some((tenancy("tenancy")?, tenancy("split_tenancy")?))
+                } else {
+                    None
+                },
                 edge: id("edge_id")?,
                 from: id("from")?,
                 to: id("to")?,
@@ -1034,10 +1452,21 @@ async fn reverse_inner(
         ..ReverseReport::default()
     };
     let mut tx = conn.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(lock_timeout)
         .execute(&mut *tx)
         .await?;
+    lock_ends(&mut tx, edges, created).await?;
+    let ids: Vec<Uuid> = edges.iter().map(|l| l.edge).collect();
+    sqlx::query("SELECT 1 FROM public.edges WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+    let found = edge_tenancies(&mut tx, &ids).await?;
+    let mut moved_back: Vec<&EdgeLine> = Vec::new();
     declare(&mut tx, true).await?;
     for l in edges {
         let n = sqlx::query(
@@ -1055,11 +1484,46 @@ async fn reverse_inner(
         .rows_affected();
         if n > 0 {
             r.restored += 1;
+            moved_back.push(l);
         } else {
             r.not_matched += 1;
         }
     }
     declare(&mut tx, false).await?;
+    // A second statement: `edges_tenancy` fires on an endpoint change only,
+    // and its no-widening arm has kept a narrowed edge narrow. Both ends must
+    // be public, so this never shows an edge of a claim made private since.
+    for l in &moved_back {
+        let Some((before, after)) = &l.tenancy else {
+            continue;
+        };
+        if before != after && found.get(&l.edge) == Some(after) {
+            sqlx::query(
+                "UPDATE public.edges e \
+                    SET visibility = $2, owner_group_id = $3, co_owner_group_id = $4 \
+                  WHERE e.id = $1 \
+                    AND (SELECT n.v FROM public.epigraph_node_tenancy(e.source_id, \
+                                                                      e.source_type) n) = 'public' \
+                    AND (SELECT n.v FROM public.epigraph_node_tenancy(e.target_id, \
+                                                                      e.target_type) n) = 'public'",
+            )
+            .bind(l.edge)
+            .bind(&before.visibility)
+            .bind(before.owner_group_id)
+            .bind(before.co_owner_group_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    let now = edge_tenancies(&mut tx, &ids).await?;
+    r.tenancy_not_restored = moved_back
+        .iter()
+        .filter(|l| {
+            l.tenancy
+                .as_ref()
+                .is_some_and(|(before, _)| now.get(&l.edge) != Some(before))
+        })
+        .count() as u64;
     for &paper in created {
         let mut sp = tx.begin().await?;
         let deleted = sqlx::query(
@@ -1110,7 +1574,8 @@ async fn reverse_inner(
     writeln!(
         out,
         "{}: {} recorded edge(s); {} re-pointed back; {} moved or changed since (left alone); \
-         {} work paper(s) deleted; {} kept (still referenced)",
+         {} work paper(s) deleted; {} kept (still referenced); {} edge(s) moved back whose \
+         tenancy is not the recorded one",
         if apply {
             "REVERSED"
         } else {
@@ -1120,7 +1585,8 @@ async fn reverse_inner(
         r.restored,
         r.not_matched,
         r.papers_deleted,
-        r.papers_kept
+        r.papers_kept,
+        r.tenancy_not_restored
     )?;
     Ok(r)
 }
@@ -1128,6 +1594,43 @@ async fn reverse_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_work_row_is_never_wider_than_its_claims_or_the_merged_row() {
+        let public = Tenancy {
+            visibility: "public".into(),
+            owner_group_id: WORLD_GROUP,
+        };
+        let of = |n: u128| Tenancy {
+            visibility: "group".into(),
+            owner_group_id: Uuid::from_u128(n),
+        };
+        let (g, h) = (of(7), of(8));
+        // (merged row, claims, the row they need)
+        let cases: Vec<(&Tenancy, Vec<&Tenancy>, Option<&Tenancy>)> = vec![
+            (&public, vec![&public, &public], Some(&public)),
+            (&public, vec![&public, &g, &g], Some(&g)),
+            (&g, vec![&public], Some(&g)),
+            (&g, vec![&g, &public], Some(&g)),
+            (&g, vec![&h], None),
+            (&public, vec![&g, &h], None),
+        ];
+        for (merged, claims, want) in cases {
+            let got = derive_tenancy(merged, claims.iter().copied());
+            assert_eq!(got.as_ref(), want, "{merged:?} {claims:?}");
+            if let Some(row) = got {
+                assert!(claims.iter().all(|c| c.covers(&row)) && merged.covers(&row));
+            }
+        }
+        // `papers_group_needs_real_group`: no row, rather than a failed INSERT.
+        for unreal in [WORLD_GROUP, crate::operator::SEED] {
+            let c = Tenancy {
+                visibility: "group".into(),
+                owner_group_id: unreal,
+            };
+            assert_eq!(derive_tenancy(&public, [&c]), None);
+        }
+    }
 
     #[test]
     fn work_keys_are_synthetic_deterministic_and_distinct() {
