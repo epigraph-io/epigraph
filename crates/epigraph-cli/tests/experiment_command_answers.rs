@@ -234,3 +234,30 @@ async fn start_refuses_what_it_cannot_start(pool: PgPool) {
         "a repeat keeps the first start time"
     );
 }
+
+/// `design --llm` hands `protocol_gen` the output path, and `--overwrite` only
+/// when the operator gave it. A stub that prints its arguments stands in.
+#[cfg(unix)]
+#[sqlx::test(migrations = "../../migrations")]
+async fn design_passes_overwrite_on_only_when_given(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let url = fixture::database_url_for(&pool).await;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("stub-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("stub dir");
+    let stub = dir.join("protocol_gen");
+    std::fs::write(&stub, "#!/bin/sh\necho \"$@\"\n").expect("write stub");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let id = Uuid::new_v4().to_string();
+    let design = ["design", id.as_str(), "--llm", "--output", "p.md"];
+    for extra in [&[][..], &["--overwrite"][..]] {
+        let out = experiment(&url, &dir, &[&design[..], extra].concat());
+        assert!(out.status.success(), "{}", stderr(&out));
+        let mut expected = vec![id.as_str(), "--output", "p.md"];
+        expected.extend(extra);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected.join(" ")
+        );
+    }
+    std::fs::remove_dir_all(&dir).expect("remove the stub");
+}

@@ -1,7 +1,7 @@
 //! Experiment lifecycle CLI.
 //!
 //! experiment create <hypothesis_id> --agent-id UUID [--method-ids id1,id2]
-//! experiment design <hypothesis_id> [--llm]
+//! experiment design <hypothesis_id> [--llm [--output PATH] [--overwrite]]
 //! experiment search-methods <hypothesis_id> [--gap "description"]
 //! experiment start <experiment_id>
 //! experiment submit <experiment_id> <results.json>
@@ -50,6 +50,10 @@ enum Command {
         /// Output path for LLM-generated protocol
         #[arg(long, default_value = "docs/protocols/generated-protocol.md")]
         output: String,
+        /// With --llm: replace the experiment's stored protocol and the
+        /// output file. Without it the run is refused when either exists
+        #[arg(long, requires = "llm")]
+        overwrite: bool,
     },
     /// List the methods that lack evidence, with unverified leads (runs
     /// method_search, which stores nothing). Fails when gaps remain
@@ -166,13 +170,18 @@ async fn run(
             hypothesis_id,
             llm,
             output,
+            overwrite,
         } => {
             if llm {
                 // Delegate to protocol_gen binary
-                let status = tokio::process::Command::new("protocol_gen")
-                    .arg(hypothesis_id.to_string())
+                let mut cmd = tokio::process::Command::new("protocol_gen");
+                cmd.arg(hypothesis_id.to_string())
                     .arg("--output")
-                    .arg(&output)
+                    .arg(&output);
+                if overwrite {
+                    cmd.arg("--overwrite");
+                }
+                let status = cmd
                     .status()
                     .await
                     .map_err(|e| format!("Failed to run protocol_gen: {e}"))?;

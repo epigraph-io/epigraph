@@ -84,7 +84,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. |
 | `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. |
 | `method_search` | experiment | List the methods of a hypothesis's experiments that lack evidence and print unverified leads recalled by an LLM. Runs no search and stores nothing. |
-| `protocol_gen` | experiment | LLM-generated experimental protocol for a hypothesis. |
+| `protocol_gen` | experiment | LLM-generated experimental protocol for a hypothesis, from the claims every reader of the hypothesis may read. Keeps an existing protocol unless `--overwrite` is given. |
 
 ## Examples
 

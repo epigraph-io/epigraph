@@ -490,6 +490,39 @@ impl MethodRepository {
         ))
     }
 
+    /// The average belief of a method's source claims and how many there are,
+    /// over the claims a whole audience may read: public ones and, with
+    /// `Some(group)`, that group's. For text stored where that audience reads
+    /// it; the same narrowing as
+    /// [`crate::ClaimRepository::grounded_neighborhood`]. `(0.0, 0)` when none
+    /// is readable.
+    pub async fn evidence_strength_for_audience<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        method_id: Uuid,
+        audience: Option<Uuid>,
+    ) -> Result<(f64, i64), DbError> {
+        let sql = viewer.splice(
+            "SELECT COALESCE(AVG(mc.belief), 0)::float8, COUNT(*) FROM ( \
+                 SELECT DISTINCT c.id, COALESCE(c.pignistic_prob, c.truth_value) AS belief \
+                 FROM methods m \
+                 CROSS JOIN LATERAL unnest(m.source_claim_ids) AS scid \
+                 JOIN claims c ON c.id = scid \
+                 WHERE m.id = $1 \
+                   AND (c.visibility = 'public' OR c.owner_group_id = $2) \
+                   /* {VISIBILITY:c} */ \
+             ) mc",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, (f64, i64)>(&sql)
+            .bind(method_id)
+            .bind(audience);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
     /// Get source papers for a method: the papers that `asserts` one of the
     /// method's source claims, through edges `viewer` may read.
     ///
