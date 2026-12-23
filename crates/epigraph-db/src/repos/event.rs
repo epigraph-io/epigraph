@@ -762,10 +762,12 @@ impl EventRepository {
     /// The horizon, the end of the log below it, and where the scan budget
     /// counted from `after` ends.
     ///
-    /// No viewer: it returns transaction ids and one `graph_version`, never an
-    /// event's id, type, actor or payload. They do reveal activity: the
-    /// horizon moves with every write transaction in the cluster, and the
-    /// other two with events the caller may not read.
+    /// No viewer: it returns transaction ids and one `graph_version`. The
+    /// horizon moves with every write transaction in the cluster. By replaying
+    /// cursors, a caller can learn how many hidden events there are, their
+    /// `graph_version` numbers, and which share a transaction with each other
+    /// or with an event the caller can read. No event id, type, actor, payload
+    /// or claim is returned.
     async fn log_bounds(
         conn: &mut sqlx::PgConnection,
         after: EventLogCursor,

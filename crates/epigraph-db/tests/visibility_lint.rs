@@ -1448,12 +1448,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "log_bounds",
         "READ of positions in the event log (migration 448): the snapshot horizon, the highest \
          `events.written_xact` below it, and the transaction and `graph_version` where the page's \
-         scan budget ends. No event id, type, actor or payload, and no claim or owner. They do \
-         reveal activity the caller cannot read: the horizon moves with every write transaction \
-         in the cluster, and the others with hidden events. Accepted: a caller already sees \
-         hidden events as gaps in `graph_version`; what this adds is which of them shared a \
-         transaction, to a caller who builds cursors by hand. The events themselves are read by \
-         `EventRepository::fetch`, which splices the viewer.",
+         scan budget ends. The horizon moves with every write \
+         transaction in the cluster. By replaying cursors, a caller can learn how many hidden \
+         events there are, their `graph_version` numbers, and which share a transaction with \
+         each other or with an event the caller can read. No event id, type, actor, payload or \
+         claim is returned. The events themselves are read by `EventRepository::fetch`, which \
+         splices the viewer.",
     ),
     (
         "event.rs",
@@ -6467,9 +6467,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ("ego.rs", "hydrate", &["AgentDisclosureRepository::names"]),
     // untenanted: `events` has no tenancy columns, and `log_bounds` returns log positions (the
     // horizon, the newest `written_xact` below it, the end of the scan budget), never an event's
-    // id, type, actor or payload. They reveal that hidden activity happened, cluster-wide for the
-    // horizon; see its CONN_WITHOUT_VIEWER entry. The page's events come from `fetch`, which
-    // splices the viewer.
+    // id, type, actor or payload. What a caller can still learn about hidden events from them is
+    // in its CONN_WITHOUT_VIEWER entry. The page's events come from `fetch`, which splices the
+    // viewer.
     ("event.rs", "list_after", &["Self::log_bounds"]),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     ("evidence.rs", "delete", &["sqlx::query!(WITH).fetch_one"]),
