@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! atlas_nightly [--map M]... [--apply] [--max-calls N] [--keep-runs K]
-//!               [--cap N] [--theme-cap N] [--model M] [--claude-bin PATH]
+//!               [--cap N] [--theme-cap N] [--max-retired-themes N]
+//!               [--model M] [--claude-bin PATH]
 //!               [--offbox-command PROG --offbox-dir DIR [--offbox-timeout-secs N]
 //!                [--theme-cap-split scripts/theme_cap_split.py [--python PY]]]
 //! ```
@@ -47,7 +48,8 @@
 //! Exit 0: every map built, unchanged or skipped (a dry run included).
 //! Exit 1: a map failed, a configured off-box call failed (`themes.split`
 //! or a map's `offbox` says `failed`; the night still built what it could),
-//! the emptied themes could not be settled (`themes.seal_emptied`) or a
+//! the emptied themes could not be settled or were more than
+//! `--max-retired-themes` (`themes.seal_emptied`), or a
 //! split's `ClusterGraph` not enqueued (`themes.split.cluster_graph`),
 //! or a refusal before any map ran (the timer's `OnFailure=` alert fires). Exit 2: an argument error. Exit 75: another
 //! copy holds the lock; nothing ran (retry once it has finished).
@@ -61,7 +63,7 @@ use epigraph_cli::atlas_meaning::tree::parse_map_key;
 use epigraph_cli::atlas_naming::backend::{
     BackendError, ClaudeCliBackend, NameBackend, RecordingBackend, DEFAULT_MODEL,
 };
-use epigraph_cli::atlas_nightly::build::{run_night, NightOptions};
+use epigraph_cli::atlas_nightly::build::{run_night, NightOptions, DEFAULT_MAX_RETIRED_THEMES};
 use epigraph_cli::atlas_nightly::offbox::{check_work_dir, OffBox, ThemeCapSplit};
 use epigraph_db::repos::maintenance_lock::{try_take, ATLAS_NIGHTLY_LOCK_KEY};
 
@@ -108,6 +110,12 @@ struct Cli {
     /// through the off-box hook when --theme-cap-split is given.
     #[arg(long, default_value_t = 2_000)]
     theme_cap: i64,
+
+    /// Retire at most this many themes a seal emptied. With more to retire,
+    /// none is retired, they are listed (`themes.seal_emptied.not_retired`)
+    /// and the exit status is 1.
+    #[arg(long, default_value_t = DEFAULT_MAX_RETIRED_THEMES)]
+    max_retired_themes: usize,
 
     /// The off-box command: run as `PROG theme-cap|atlas-meaning EXPORT_DIR
     /// RESULT_FILE` with a cleared environment (PATH, HOME, LANG only), on
@@ -250,6 +258,7 @@ async fn main() -> anyhow::Result<()> {
         theme_cap: cli.theme_cap,
         keep_runs: cli.keep_runs,
         max_calls: cli.max_calls,
+        max_retired_themes: cli.max_retired_themes,
         offbox,
         ..NightOptions::default()
     };

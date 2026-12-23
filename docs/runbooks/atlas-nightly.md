@@ -234,12 +234,23 @@ At the top level:
   take no claims. A privatization seal leaves one when it seals a theme's last
   embedded member. `--apply` re-seeds those that hold an embedded member again
   (`reseeded`) and RETIRES the rest (`retired`): the theme row is deleted,
-  with its layout, map-level and neighbourhood rows, and its members, none of
-  which has an embedding, become unthemed until they are embedded. Only a
-  theme named by a seal's own record is touched; any other theme with no
-  centroid is listed under `unrecorded` and left alone. A dry run lists
-  `would_reseed` and `would_retire`. `status` `failed` (with `error`) wrote
-  nothing, and the exit status is 1. A retired theme does not come back with
+  with its layout, map-level and neighbourhood rows, and its members become
+  unthemed (`unthemed_claims`) until they are embedded. Two kinds are left
+  alone and only listed: a theme still used at 3072 dimensions, with a
+  `centroid_3072` or a member that has an `embedding_3072` (`kept_3072`), and
+  a theme with no centroid that no seal's own record names (`unrecorded`).
+  A night retires at most `--max-retired-themes` themes (default 25). With
+  more to retire it retires NONE: `status` is `over_limit`, `not_retired`
+  lists them, and the exit status is 1. Read the list, then run one night
+  with a higher limit if it is right. A dry run lists `would_reseed` and
+  `would_retire`, and says whether the limit would stop it (`over_limit`).
+  `status` `failed` (with `error`) wrote nothing, and the exit status is 1.
+  The settle waits a few seconds for a running privatization batch and fails
+  if the batch is still running; the next night tries again. As soon as the
+  settle commits, one line on stderr (`atlas_nightly: settled emptied
+  themes:`, in the journal) names the re-seeded and retired themes and the
+  unthemed claims, ids only, whatever happens to the rest of the night. A
+  retired theme does not come back with
   an unseal; the unsealed claim is themed by the next assignment. If a retired
   theme was a part of a theme-cap split, `theme_cap_split.py reverse` refuses
   that split's manifest (a part is missing).

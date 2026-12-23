@@ -47,6 +47,14 @@ pub const NIGHTLY_ALGO: &str = "atlas-nightly/1";
 /// next night reads back ([`update_links`]'s `prev_mirrors`).
 pub const MIRRORS_KEY: &str = "mirrors";
 
+/// What the stderr line naming a committed settle's changes starts with; one
+/// JSON object follows.
+pub const SETTLED_RECORD: &str = "atlas_nightly: settled emptied themes:";
+
+/// How many emptied themes one night retires at most by default
+/// ([`NightOptions::max_retired_themes`]).
+pub const DEFAULT_MAX_RETIRED_THEMES: usize = 25;
+
 /// What one night was asked for.
 #[derive(Debug, Clone)]
 pub struct NightOptions {
@@ -66,6 +74,9 @@ pub struct NightOptions {
     pub max_calls: Option<usize>,
     /// Claims per theme-assignment statement.
     pub assign_batch: i64,
+    /// The most emptied themes one night retires: with more to retire it
+    /// retires none, reports them and fails the night's status.
+    pub max_retired_themes: usize,
     /// The off-box hook ([`super::offbox`]): W1's split of the themes over
     /// the cap, and W4's meaning tree of a theme new to a map that does not
     /// fit one leaf. Without it both are only reported. Never called
@@ -83,6 +94,7 @@ impl Default for NightOptions {
             keep_runs: 3,
             max_calls: None,
             assign_batch: 2_000,
+            max_retired_themes: DEFAULT_MAX_RETIRED_THEMES,
             offbox: None,
         }
     }
@@ -1081,17 +1093,38 @@ fn offbox_failed(report: &Value) -> bool {
 /// ([`ClaimThemeRepository::settle_seal_emptied_themes`]), or without `apply`
 /// only listed. A failure is reported and wrote nothing; the maps do not
 /// depend on it.
-async fn settle_emptied(conn: &mut PgConnection, viewer: &Viewer, apply: bool) -> Value {
-    let settled = if apply {
-        ClaimThemeRepository::settle_seal_emptied_themes(conn, viewer).await
-    } else {
-        ClaimThemeRepository::seal_emptied_themes(conn).await
-    };
-    match settled {
-        Ok(t) if apply => json!({"status": "applied", "reseeded": t.reseed, "retired": t.retire,
-                                 "unrecorded": t.unrecorded}),
-        Ok(t) => json!({"status": "dry_run", "would_reseed": t.reseed, "would_retire": t.retire,
-                        "unrecorded": t.unrecorded}),
+///
+/// What a settle changed is also printed to stderr (the journal) as soon as
+/// it has committed, ids only, so the record does not depend on the rest of
+/// the night reaching its summary.
+async fn settle_emptied(conn: &mut PgConnection, viewer: &Viewer, opts: &NightOptions) -> Value {
+    let max = opts.max_retired_themes;
+    if !opts.apply {
+        return match ClaimThemeRepository::seal_emptied_themes(conn).await {
+            Ok(t) => json!({"status": "dry_run", "would_reseed": t.reseed,
+                            "would_retire": t.retire, "over_limit": t.retire.len() > max,
+                            "max_retired_themes": max, "kept_3072": t.kept_3072,
+                            "unrecorded": t.unrecorded}),
+            Err(e) => json!({"status": "failed", "error": format!("{e:#}")}),
+        };
+    }
+    match ClaimThemeRepository::settle_seal_emptied_themes(conn, viewer, max).await {
+        Ok(t) => {
+            if !(t.reseeded.is_empty() && t.retired.is_empty() && t.unthemed_claims.is_empty()) {
+                let record = json!({"reseeded": t.reseeded, "retired": t.retired,
+                                    "unthemed_claims": t.unthemed_claims});
+                eprintln!("{SETTLED_RECORD} {record}");
+            }
+            let mut report = json!({"status": "applied", "reseeded": t.reseeded,
+                                    "retired": t.retired, "unthemed_claims": t.unthemed_claims,
+                                    "kept_3072": t.kept_3072, "unrecorded": t.unrecorded});
+            if !t.over_limit.is_empty() {
+                report["status"] = json!("over_limit");
+                report["not_retired"] = json!(t.over_limit);
+                report["max_retired_themes"] = json!(max);
+            }
+            report
+        }
         Err(e) => json!({"status": "failed", "error": format!("{e:#}")}),
     }
 }
@@ -1144,8 +1177,8 @@ pub async fn run_night(
     // 0. The themes a seal left with no centroid (backlog 288801f8), before
     //    the assignment, so a re-seeded one takes claims tonight, and before
     //    the maps are read, so no map is built over a retired one.
-    let emptied = settle_emptied(conn, viewer, opts.apply).await;
-    ok &= emptied["status"] != "failed";
+    let emptied = settle_emptied(conn, viewer, opts).await;
+    ok &= emptied["status"] != "failed" && emptied["status"] != "over_limit";
     // 1. Themes: assign new claims to the nearest existing theme, each batch
     //    committed before any build snapshot is taken.
     let unthemed = AtlasMeaningRepository::unthemed_embedded_count(conn, viewer).await?;

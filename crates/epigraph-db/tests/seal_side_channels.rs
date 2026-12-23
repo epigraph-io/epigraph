@@ -2448,14 +2448,17 @@ async fn theme_of(pool: &PgPool, claim: Uuid) -> Option<Uuid> {
         .expect("read theme_id")
 }
 
-/// A member that waits for its embedding: themed, with none stored.
+/// A member that waits for its embedding: themed, with none stored at either
+/// width.
 async fn place_unembedded(pool: &PgPool, claim: Uuid, theme: Uuid) {
-    sqlx::query("UPDATE claims SET theme_id = $2, embedding = NULL WHERE id = $1")
-        .bind(claim)
-        .bind(theme)
-        .execute(pool)
-        .await
-        .expect("place an unembedded member");
+    sqlx::query(
+        "UPDATE claims SET theme_id = $2, embedding = NULL, embedding_3072 = NULL WHERE id = $1",
+    )
+    .bind(claim)
+    .bind(theme)
+    .execute(pool)
+    .await
+    .expect("place an unembedded member");
 }
 
 /// After real seals, the maintenance role settles the themes they left with
@@ -2467,7 +2470,7 @@ async fn place_unembedded(pool: &PgPool, claim: Uuid, theme: Uuid) {
 /// nothing, and an application session is refused.
 #[sqlx::test(migrations = "../../migrations")]
 async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPool) {
-    use epigraph_db::repos::claim_theme::SealEmptiedThemes;
+    use epigraph_db::repos::claim_theme::{SealEmptiedThemes, SettledThemes};
     use epigraph_db::ClaimThemeRepository;
 
     let world = seed_world(&pool).await;
@@ -2508,6 +2511,7 @@ async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPo
         reseed: vec![reseeded],
         retire: vec![retired],
         unrecorded: vec![fresh],
+        ..SealEmptiedThemes::default()
     };
     let (_scoped, bypass) = viewer_fixture::bypass(&pool).await;
     let viewer = &bypass;
@@ -2523,26 +2527,38 @@ async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPo
             // A viewer that may not write the leftover member: rolled back, so
             // the settle below starts from the same state.
             let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-            let ungranted = ClaimThemeRepository::settle_seal_emptied_themes(&mut tx, public).await;
+            let ungranted =
+                ClaimThemeRepository::settle_seal_emptied_themes(&mut tx, public, 1).await;
             tx.rollback().await.expect("rollback");
-            let settled = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, viewer).await;
-            let again = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, viewer).await;
+            let settled =
+                ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, viewer, 1).await;
+            let again =
+                ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, viewer, 1).await;
             (conn, (listed, untouched, ungranted, settled, again))
         })
         .await;
     assert_eq!(listed.expect("list"), want);
     assert_eq!(untouched, 3, "the listing writes nothing");
     assert_eq!(
-        ungranted.expect("settle without write authority").retire,
+        ungranted.expect("settle without write authority").retired,
         Vec::<Uuid>::new(),
         "a theme keeps its row while it holds a member the viewer may not write"
     );
-    assert_eq!(settled.expect("settle"), want);
+    assert_eq!(
+        settled.expect("settle"),
+        SettledThemes {
+            reseeded: vec![reseeded],
+            retired: vec![retired],
+            unthemed_claims: vec![left_behind],
+            unrecorded: vec![fresh],
+            ..SettledThemes::default()
+        }
+    );
     assert_eq!(
         again.expect("settle again"),
-        SealEmptiedThemes {
+        SettledThemes {
             unrecorded: vec![fresh],
-            ..SealEmptiedThemes::default()
+            ..SettledThemes::default()
         },
         "a second settle finds nothing to do"
     );
@@ -2567,7 +2583,7 @@ async fn themes_a_seal_emptied_are_retired_or_reseeded_by_maintenance(pool: PgPo
 
     viewer_fixture::grant_app_privileges(&pool, "epigraph_app").await;
     let refused = viewer_fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
-        let r = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, viewer).await;
+        let r = ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, viewer, 1).await;
         (conn, r)
     })
     .await;
@@ -2586,7 +2602,7 @@ async fn settle_beside(
     mut other: sqlx::Transaction<'static, sqlx::Postgres>,
     then: Option<(Uuid, Vec<SealCommitItem>)>,
 ) -> (
-    Result<epigraph_db::repos::claim_theme::SealEmptiedThemes, epigraph_db::DbError>,
+    Result<epigraph_db::repos::claim_theme::SettledThemes, epigraph_db::DbError>,
     Result<Vec<Uuid>, epigraph_db::DbError>,
 ) {
     let settle_pool = pool.clone();
@@ -2599,7 +2615,7 @@ async fn settle_beside(
             .await
             .expect("the settle's pid");
         tell_pid.send(me).expect("hand the pid over");
-        epigraph_db::ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, &viewer).await
+        epigraph_db::ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, &viewer, 10).await
     });
     let pid = pid.await.expect("the settle started");
     for _ in 0..200 {
@@ -2673,8 +2689,8 @@ async fn a_settle_waits_for_a_running_batch_and_reads_what_it_committed(pool: Pg
     let (settled, _) = settle_beside(&pool, batch, None).await;
 
     let settled = settled.expect("settle");
-    assert_eq!(settled.reseed, Vec::<Uuid>::new());
-    assert_eq!(settled.retire, vec![theme]);
+    assert_eq!(settled.reseeded, Vec::<Uuid>::new());
+    assert_eq!(settled.retired, vec![theme]);
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM claim_themes WHERE id = $1")
         .bind(theme)
         .fetch_one(&pool)
@@ -2710,13 +2726,142 @@ async fn a_settle_takes_the_batch_lock_before_any_row(pool: PgPool) {
         settle_beside(&pool, batch, Some((world.group, vec![payload]))).await;
 
     assert_eq!(sealed_now.expect("the batch finishes"), vec![sealed]);
-    assert_eq!(settled.expect("the settle finishes").retire, vec![retired]);
+    assert_eq!(settled.expect("the settle finishes").retired, vec![retired]);
     let (count, null, distance) = theme_state(&pool, reseeded, 1).await;
     assert_eq!((count, null), (1, false));
     assert!(
         distance.expect("a centroid") < 1e-6,
         "the theme's centroid is its one embedded member's vector"
     );
+}
+
+/// One settle on a maintenance connection, retiring at most `max_retired`.
+async fn settle(
+    pool: &PgPool,
+    max_retired: usize,
+) -> epigraph_db::repos::claim_theme::SettledThemes {
+    let (_scoped, viewer) = viewer_fixture::bypass(pool).await;
+    let mut conn = pool.acquire().await.expect("a connection");
+    epigraph_db::ClaimThemeRepository::settle_seal_emptied_themes(&mut conn, &viewer, max_retired)
+        .await
+        .expect("settle")
+}
+
+/// With more themes to retire than the limit, a settle retires none of them,
+/// unthemes no member and names them all; the re-seed still happens. At the
+/// limit it retires them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_settle_over_its_limit_retires_no_theme(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let (first, members) = emptied_theme(&pool, &world, "first of two").await;
+    let (second, _) = emptied_theme(&pool, &world, "second of two").await;
+    let (reseeded, [embedded, _]) = emptied_theme(&pool, &world, "to re-seed").await;
+    place_in_theme(&pool, embedded, reseeded, 1).await;
+    let mut both = vec![first, second];
+    both.sort_unstable();
+
+    let over = settle(&pool, 1).await;
+    assert_eq!(over.over_limit, both);
+    assert_eq!(over.retired, Vec::<Uuid>::new());
+    assert_eq!(over.unthemed_claims, Vec::<Uuid>::new());
+    assert_eq!(over.reseeded, vec![reseeded]);
+    for member in members {
+        assert_eq!(theme_of(&pool, member).await, Some(first));
+    }
+
+    let at = settle(&pool, 2).await;
+    assert_eq!((at.retired, at.over_limit), (both, Vec::new()));
+    assert_eq!(at.unthemed_claims.len(), 4, "two members of each");
+}
+
+/// A theme still used at 3072 dimensions is not retired: neither one with a
+/// member that has an `embedding_3072`, nor one with a `centroid_3072`. Both
+/// keep their members and are reported.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_theme_used_at_3072_dimensions_is_not_retired(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let (by_member, waiting) = emptied_theme(&pool, &world, "a 3072-d member").await;
+    give_3072(&pool, waiting[0], 0).await;
+    let (by_centroid, others) = emptied_theme(&pool, &world, "a 3072-d centroid").await;
+    sqlx::query("UPDATE claim_themes SET centroid_3072 = $2::vector WHERE id = $1")
+        .bind(by_centroid)
+        .bind(alternating_literal(3072, 0))
+        .execute(&pool)
+        .await
+        .expect("give the theme a centroid_3072");
+    let mut both = vec![by_member, by_centroid];
+    both.sort_unstable();
+
+    let settled = settle(&pool, 10).await;
+    assert_eq!(settled.kept_3072, both);
+    assert_eq!(settled.retired, Vec::<Uuid>::new());
+    assert_eq!(settled.unthemed_claims, Vec::<Uuid>::new());
+    for (theme, members) in [(by_member, waiting), (by_centroid, others)] {
+        for member in members {
+            assert_eq!(theme_of(&pool, member).await, Some(theme));
+        }
+    }
+}
+
+/// A write another session makes while a settle runs is kept: each write of
+/// the settle re-checks the condition it was listed under.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_settle_keeps_what_another_session_wrote_meanwhile(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let set_centroid = "UPDATE claim_themes SET centroid = $2::vector WHERE id = $1";
+    let embed = "UPDATE claims SET embedding = $2::vector WHERE id = $1";
+    let embed_3072 = "UPDATE claims SET embedding_3072 = $2::vector WHERE id = $1";
+    let set_centroid_3072 = "UPDATE claim_themes SET centroid_3072 = $2::vector WHERE id = $1";
+    let beside = |sql: &'static str, id: Uuid, dims: usize| {
+        let pool = pool.clone();
+        async move {
+            let mut other = pool.begin().await.expect("begin the other session");
+            sqlx::query(sql)
+                .bind(id)
+                .bind(alternating_literal(dims, 0))
+                .execute(&mut *other)
+                .await
+                .expect("the other session's write");
+            settle_beside(&pool, other, None).await.0.expect("settle")
+        }
+    };
+
+    // A theme to re-seed got a centroid: that one stays.
+    let (theme, [member, _]) = emptied_theme(&pool, &world, "re-seed, then a centroid").await;
+    place_in_theme(&pool, member, theme, 1).await;
+    let settled = beside(set_centroid, theme, 1536).await;
+    assert_eq!(settled.reseeded, Vec::<Uuid>::new());
+    let (_, _, distance) = theme_state(&pool, theme, 0).await;
+    assert!(
+        distance.expect("a centroid") < 1e-6,
+        "the other session's centroid was overwritten"
+    );
+
+    // A theme to retire got a centroid, at either width: its row stays.
+    for (sql, dims) in [(set_centroid, 1536), (set_centroid_3072, 3072)] {
+        let (theme, _) = emptied_theme(&pool, &world, &format!("retire, then {dims}")).await;
+        let settled = beside(sql, theme, dims).await;
+        assert_eq!(settled.retired, Vec::<Uuid>::new(), "{dims}");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM claim_themes WHERE id = $1")
+            .bind(theme)
+            .fetch_one(&pool)
+            .await
+            .expect("look the theme up");
+        assert_eq!(rows, 1, "a theme that got a {dims}-d centroid was deleted");
+    }
+
+    // A member of a theme to retire got an embedding, at either width: it
+    // keeps its theme, whose row stays; the other member is unthemed.
+    for (sql, dims) in [(embed, 1536), (embed_3072, 3072)] {
+        let (theme, [member, waiting]) =
+            emptied_theme(&pool, &world, &format!("retire, then embed {dims}")).await;
+        let settled = beside(sql, member, dims).await;
+        assert_eq!(settled.retired, Vec::<Uuid>::new(), "{dims}");
+        assert_eq!(settled.unthemed_claims, vec![waiting], "{dims}");
+        assert_eq!(theme_of(&pool, member).await, Some(theme), "{dims}");
+        // Settled, so the next round's settle does not wait on this theme.
+        settle(&pool, 10).await;
+    }
 }
 
 // =========================================================================

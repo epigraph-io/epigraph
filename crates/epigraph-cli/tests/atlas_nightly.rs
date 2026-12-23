@@ -2688,15 +2688,42 @@ async fn a_split_that_commits_and_then_fails_still_enqueues_the_rebuild(pool: Pg
     }
 }
 
+/// Leave `theme` as a seal of its embedded members does: no embedded member,
+/// no centroid, and the seal's record naming it (the seal itself is tested in
+/// epigraph-db's seal_side_channels).
+async fn empty_by_seal(pool: &PgPool, theme: Uuid) {
+    use epigraph_db::repos::privatization::{
+        SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
+    };
+    for sql in [
+        "UPDATE claims SET embedding = NULL WHERE theme_id = $1",
+        "UPDATE claim_themes SET centroid = NULL, claim_count = 0 WHERE id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(theme)
+            .execute(pool)
+            .await
+            .expect("empty the theme");
+    }
+    let mut details = serde_json::Map::new();
+    details.insert(
+        SEAL_TOUCHED_THEME_IDS_KEY.to_string(),
+        serde_json::json!([theme]),
+    );
+    sqlx::query("INSERT INTO security_events (event_type, success, details) VALUES ($1, true, $2)")
+        .bind(SEAL_THEMES_TOUCHED_EVENT)
+        .bind(Value::Object(details))
+        .execute(pool)
+        .await
+        .expect("record the seal");
+}
+
 /// Backlog 288801f8: a theme a seal emptied (no centroid, no embedded member,
 /// named by the seal's record) is retired by the night, before the maps are
 /// read: team A's map, which drew it, is written without it, and its waiting
 /// members are unthemed. A dry run only lists it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_theme_a_seal_emptied_is_retired_and_leaves_the_map(pool: PgPool) {
-    use epigraph_db::repos::privatization::{
-        SEAL_THEMES_TOUCHED_EVENT, SEAL_TOUCHED_THEME_IDS_KEY,
-    };
     let (_scoped, viewer) = fixture::bypass(&pool).await;
     let c = Corpus::new(&pool).await;
     build_all(&pool, &viewer, &c).await;
@@ -2708,29 +2735,7 @@ async fn a_theme_a_seal_emptied_is_retired_and_leaves_the_map(pool: PgPool) {
             .contains_key(&t2_root),
         "CALIBRATION: the map draws the theme before the seal"
     );
-    // What a seal of t2's embedded members leaves (the seal itself is tested
-    // in epigraph-db's seal_side_channels).
-    for sql in [
-        "UPDATE claims SET embedding = NULL WHERE theme_id = $1",
-        "UPDATE claim_themes SET centroid = NULL, claim_count = 0 WHERE id = $1",
-    ] {
-        sqlx::query(sql)
-            .bind(c.t2)
-            .execute(&pool)
-            .await
-            .expect("empty the theme");
-    }
-    let mut details = serde_json::Map::new();
-    details.insert(
-        SEAL_TOUCHED_THEME_IDS_KEY.to_string(),
-        serde_json::json!([c.t2]),
-    );
-    sqlx::query("INSERT INTO security_events (event_type, success, details) VALUES ($1, true, $2)")
-        .bind(SEAL_THEMES_TOUCHED_EVENT)
-        .bind(Value::Object(details))
-        .execute(&pool)
-        .await
-        .expect("record the seal");
+    empty_by_seal(&pool, c.t2).await;
     let exists = || async {
         sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM claim_themes WHERE id = $1)")
             .bind(c.t2)
@@ -2753,6 +2758,11 @@ async fn a_theme_a_seal_emptied_is_retired_and_leaves_the_map(pool: PgPool) {
     let e = &s["themes"]["seal_emptied"];
     assert_eq!(e["status"], "applied", "{s:#}");
     assert_eq!(e["retired"], serde_json::json!([c.t2]), "{s:#}");
+    assert_eq!(
+        serde_json::from_value::<BTreeSet<Uuid>>(e["unthemed_claims"].clone()).unwrap(),
+        set(&c.t2c),
+        "{s:#}"
+    );
     assert!(!exists().await, "the emptied theme is retired");
     let themed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM claims WHERE id = ANY($1) AND theme_id IS NOT NULL",
@@ -2768,6 +2778,126 @@ async fn a_theme_a_seal_emptied_is_retired_and_leaves_the_map(pool: PgPool) {
     assert!(
         after.contains_key(&("meaning".to_string(), root_id(a_map, M, c.t1))),
         "the map's other theme is still drawn"
+    );
+}
+
+/// A night with more emptied themes to retire than `max_retired_themes`
+/// retires none, names them and fails its status, and still builds its maps;
+/// a dry run says so too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_night_over_the_retire_limit_retires_nothing_and_fails(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    build_all(&pool, &viewer, &c).await;
+    empty_by_seal(&pool, c.t2).await;
+    empty_by_seal(&pool, c.t3).await;
+    let mut both = vec![c.t2, c.t3];
+    both.sort_unstable();
+    let o = NightOptions {
+        max_retired_themes: 1,
+        ..opts()
+    };
+    let dry = NightOptions {
+        apply: false,
+        ..o.clone()
+    };
+    let s = night(&pool, &viewer, &namer(), &dry).await;
+    assert_eq!(s["themes"]["seal_emptied"]["over_limit"], true, "{s:#}");
+
+    let mut conn = pool.acquire().await.unwrap();
+    let (s, ok) = run_night(&mut conn, &viewer, &namer(), &o).await.unwrap();
+    assert!(!ok, "a night over the limit must fail its status");
+    let e = &s["themes"]["seal_emptied"];
+    assert_eq!(e["status"], "over_limit", "{s:#}");
+    assert_eq!(e["not_retired"], serde_json::json!(both), "{s:#}");
+    assert_eq!(e["retired"], serde_json::json!([]), "{s:#}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM claim_themes WHERE id = ANY($1)")
+        .bind(&both)
+        .fetch_one(&pool)
+        .await
+        .expect("count the themes");
+    assert_eq!(left, 2);
+    assert_eq!(
+        map_report(&s, AtlasMap::Team(c.a_team))["status"],
+        "written",
+        "{s:#}"
+    );
+}
+
+/// A settle that fails (here: another session holds the batch lock past the
+/// settle's timeout) is reported and fails the night's status; the maps are
+/// still built.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_settle_fails_the_night_and_the_maps_are_still_built(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    build_all(&pool, &viewer, &c).await;
+    let mut batch = pool.begin().await.unwrap();
+    epigraph_db::repos::privatization::PrivatizationRepository::begin_batch_conn(&mut batch)
+        .await
+        .expect("take the batch lock");
+    let mut conn = pool.acquire().await.unwrap();
+    let backend = namer();
+    let o = opts();
+    let (s, ok) = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        run_night(&mut conn, &viewer, &backend, &o),
+    )
+    .await
+    .expect("the settle's wait for the batch lock is bounded")
+    .unwrap();
+    assert!(!ok, "a failed settle must fail the night's status");
+    assert_eq!(s["themes"]["seal_emptied"]["status"], "failed", "{s:#}");
+    for m in s["maps"].as_array().unwrap() {
+        assert_eq!(m["status"], "written", "{s:#}");
+    }
+    batch.rollback().await.unwrap();
+}
+
+/// The real binary, with the assignment step after the settle made to fail:
+/// no summary is printed, and stderr still names the retired theme and the
+/// unthemed claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_settles_record_survives_a_later_failure(pool: PgPool) {
+    use epigraph_cli::atlas_nightly::build::SETTLED_RECORD;
+    let c = Corpus::new(&pool).await;
+    empty_by_seal(&pool, c.t2).await;
+    claims(&pool, None, c.fa, None, 1, 0).await;
+    for sql in [
+        "CREATE FUNCTION refuse_assignment() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'no assignment tonight'; END $$",
+        "CREATE TRIGGER refuse_assignment BEFORE UPDATE OF theme_id ON claims \
+         FOR EACH ROW WHEN (NEW.theme_id IS NOT NULL) EXECUTE FUNCTION refuse_assignment()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("arm the trap");
+    }
+    let url = fixture::database_url_for(&pool).await;
+    let done = tokio::process::Command::new(env!("CARGO_BIN_EXE_atlas_nightly"))
+        .args(["--apply", "--claude-bin", "/bin/false"])
+        .env("DATABASE_URL", &url)
+        .env("MAINTENANCE_DATABASE_URL", &url)
+        .output()
+        .await
+        .expect("run the binary");
+    let stderr = String::from_utf8_lossy(&done.stderr);
+    assert!(!done.status.success());
+    assert!(
+        done.stdout.is_empty(),
+        "CALIBRATION: no summary was printed"
+    );
+    let line = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix(SETTLED_RECORD))
+        .unwrap_or_else(|| panic!("no record of the settle: {stderr}"));
+    let record: Value = serde_json::from_str(line).expect("one JSON object");
+    assert_eq!(record["retired"], serde_json::json!([c.t2]));
+    assert_eq!(
+        serde_json::from_value::<BTreeSet<Uuid>>(record["unthemed_claims"].clone()).unwrap(),
+        set(&c.t2c)
+    );
+    assert!(
+        !line.contains("nightly t2"),
+        "the record holds ids, no label"
     );
 }
 

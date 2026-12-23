@@ -243,10 +243,34 @@ pub struct SealEmptiedThemes {
     /// Emptied by a seal, and holding an embedded member again: re-seeded
     /// from its members.
     pub reseed: Vec<Uuid>,
-    /// Emptied by a seal, and still without an embedded member: retired.
+    /// Emptied by a seal, and still without a member embedded at either
+    /// width, nor a `centroid_3072`: retired.
     pub retire: Vec<Uuid>,
+    /// Emptied by a seal, but still used at 3072 dimensions (a
+    /// `centroid_3072`, or a member with an `embedding_3072`): left alone,
+    /// only reported.
+    pub kept_3072: Vec<Uuid>,
     /// Without a centroid, but named by no seal's record (a theme an operator
     /// just created, for example): left alone, only reported.
+    pub unrecorded: Vec<Uuid>,
+}
+
+/// What one [`ClaimThemeRepository::settle_seal_emptied_themes`] did. Ids
+/// only, each list in id order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SettledThemes {
+    /// The themes re-seeded from their embedded members.
+    pub reseeded: Vec<Uuid>,
+    /// The themes whose rows were deleted.
+    pub retired: Vec<Uuid>,
+    /// The claims that were members of a theme to retire and are now in none.
+    pub unthemed_claims: Vec<Uuid>,
+    /// Every theme to retire, when there were more than the caller's limit:
+    /// none of them was retired and none of their members unthemed.
+    pub over_limit: Vec<Uuid>,
+    /// As [`SealEmptiedThemes::kept_3072`].
+    pub kept_3072: Vec<Uuid>,
+    /// As [`SealEmptiedThemes::unrecorded`].
     pub unrecorded: Vec<Uuid>,
 }
 
@@ -1547,11 +1571,14 @@ impl ClaimThemeRepository {
     ) -> Result<SealEmptiedThemes, DbError> {
         super::claim::require_privileged_session(&mut *conn, "listing the themes a seal emptied")
             .await?;
-        let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+        let rows: Vec<(Uuid, bool, bool, bool)> = sqlx::query_as(
             r"
             SELECT t.id,
                    EXISTS (SELECT 1 FROM public.claims c
                             WHERE c.theme_id = t.id AND c.embedding IS NOT NULL),
+                   t.centroid_3072 IS NOT NULL
+                   OR EXISTS (SELECT 1 FROM public.claims c
+                               WHERE c.theme_id = t.id AND c.embedding_3072 IS NOT NULL),
                    EXISTS (SELECT 1 FROM public.security_events e
                             WHERE e.event_type = $1
                               AND e.details -> $2 ? t.id::text)
@@ -1566,11 +1593,12 @@ impl ClaimThemeRepository {
         .await
         .map_err(DbError::from)?;
         let mut out = SealEmptiedThemes::default();
-        for (id, has_embedded_member, recorded) in rows {
-            match (recorded, has_embedded_member) {
-                (false, _) => out.unrecorded.push(id),
-                (true, true) => out.reseed.push(id),
-                (true, false) => out.retire.push(id),
+        for (id, has_embedded_member, used_at_3072, recorded) in rows {
+            match (recorded, has_embedded_member, used_at_3072) {
+                (false, _, _) => out.unrecorded.push(id),
+                (true, true, _) => out.reseed.push(id),
+                (true, false, true) => out.kept_3072.push(id),
+                (true, false, false) => out.retire.push(id),
             }
         }
         Ok(out)
@@ -1583,16 +1611,21 @@ impl ClaimThemeRepository {
     ///   for its embedding got one) is RE-SEEDED: its centroid and count are
     ///   recomputed with [`Self::recompute_centroid_for_theme`]'s
     ///   definitions, so it takes claims again;
-    /// * one that still holds none is RETIRED: its remaining members, all
-    ///   without an embedding, become unthemed (the unthemed-assignment
-    ///   sweep places each one once it is embedded), and the row is deleted.
+    /// * one that still holds none, at 1536 or at 3072 dimensions, and has no
+    ///   `centroid_3072`, is RETIRED: its members become unthemed (the
+    ///   unthemed-assignment sweep places each one once it is embedded at
+    ///   1536 dimensions), and the row is deleted.
     ///   Its layout, map-level and neighbourhood rows go with it (`ON DELETE
     ///   CASCADE`), and so does its label, which may still summarise the
     ///   sealed text and has no public embedded member left to be re-derived
     ///   from.
     ///
-    /// Idempotent. Nothing else is touched ([`SealEmptiedThemes::unrecorded`]
-    /// is returned, not acted on). An unseal does not bring a retired theme
+    /// `max_retired` bounds what one call deletes: with more themes than that
+    /// to retire, NONE is retired and all of them are returned in
+    /// [`SettledThemes::over_limit`]; the re-seeds still happen.
+    ///
+    /// Idempotent. Nothing else is touched ([`SettledThemes::kept_3072`] and
+    /// [`SettledThemes::unrecorded`] are returned, not acted on). An unseal does not bring a retired theme
     /// back; the unsealed claim is themed by the same sweep.
     ///
     /// `viewer` gates the untheme by write authority (`WRITABLE`): a theme with
@@ -1607,9 +1640,10 @@ impl ClaimThemeRepository {
     /// lock past the timeout fails this call; the next one tries again.
     ///
     /// Other writers do not take that lock, so each write re-checks its own
-    /// condition: a theme that got a centroid meanwhile is left as it is, and
-    /// one that holds a member at the delete keeps its row and is left out of
-    /// the returned `retire`. A member still being assigned to a theme when its
+    /// condition: a theme that got a centroid meanwhile is left as it is, a
+    /// member that got an embedding keeps its theme, and a theme that holds a
+    /// member at the delete keeps its row and is left out of
+    /// [`SettledThemes::retired`]. A member still being assigned to a theme when its
     /// row is deleted fails the foreign key, which rolls the whole settle back.
     ///
     /// # Errors
@@ -1619,13 +1653,19 @@ impl ClaimThemeRepository {
     pub async fn settle_seal_emptied_themes(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
-    ) -> Result<SealEmptiedThemes, DbError> {
+        max_retired: usize,
+    ) -> Result<SettledThemes, DbError> {
         let mut tx = conn.begin().await.map_err(DbError::from)?;
         // First: the listing below must be read under the batch lock.
         PrivatizationRepository::begin_batch_conn(&mut tx).await?;
-        let mut found = Self::seal_emptied_themes(&mut tx).await?;
+        let found = Self::seal_emptied_themes(&mut tx).await?;
+        let mut done = SettledThemes {
+            kept_3072: found.kept_3072,
+            unrecorded: found.unrecorded,
+            ..SettledThemes::default()
+        };
         if !found.reseed.is_empty() {
-            found.reseed = sqlx::query_scalar(
+            done.reseeded = sqlx::query_scalar(
                 r"
                 UPDATE public.claim_themes t
                    SET centroid = m.centroid, claim_count = m.n, updated_at = now()
@@ -1642,24 +1682,30 @@ impl ClaimThemeRepository {
             .fetch_all(&mut *tx)
             .await
             .map_err(DbError::from)?;
-            found.reseed.sort_unstable();
+            done.reseeded.sort_unstable();
         }
-        if !found.retire.is_empty() {
+        if found.retire.len() > max_retired {
+            done.over_limit = found.retire;
+        } else if !found.retire.is_empty() {
             let sql = viewer.splice_write(
                 "UPDATE public.claims AS c SET theme_id = NULL, updated_at = now() \
-                  WHERE c.theme_id = ANY($1) AND c.embedding IS NULL /* {WRITABLE:c} */",
+                  WHERE c.theme_id = ANY($1) AND c.embedding IS NULL \
+                    AND c.embedding_3072 IS NULL /* {WRITABLE:c} */ \
+                 RETURNING c.id",
                 2,
             );
-            let mut untheme = sqlx::query(&sql).bind(&found.retire);
+            let mut untheme = sqlx::query_scalar(&sql).bind(&found.retire);
             if let Some(w) = viewer.writable_bind() {
                 untheme = untheme.bind(w);
             }
-            untheme.execute(&mut *tx).await.map_err(DbError::from)?;
-            found.retire = sqlx::query_scalar(
+            done.unthemed_claims = untheme.fetch_all(&mut *tx).await.map_err(DbError::from)?;
+            done.unthemed_claims.sort_unstable();
+            done.retired = sqlx::query_scalar(
                 r"
                 DELETE FROM public.claim_themes t
                  WHERE t.id = ANY($1)
                    AND t.centroid IS NULL
+                   AND t.centroid_3072 IS NULL
                    AND NOT EXISTS (SELECT 1 FROM public.claims c WHERE c.theme_id = t.id)
                 RETURNING t.id
                 ",
@@ -1668,10 +1714,10 @@ impl ClaimThemeRepository {
             .fetch_all(&mut *tx)
             .await
             .map_err(DbError::from)?;
-            found.retire.sort_unstable();
+            done.retired.sort_unstable();
         }
         tx.commit().await.map_err(DbError::from)?;
-        Ok(found)
+        Ok(done)
     }
 
     /// One page of the themes overview for `viewer`: every theme with at least
