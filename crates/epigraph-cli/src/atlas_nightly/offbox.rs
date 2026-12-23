@@ -83,13 +83,17 @@ pub struct SplitRun {
     pub report: anyhow::Result<Value>,
 }
 
-/// What a split's manifest says it changed.
+/// What a split's manifest says it changed, and what that leaves to do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SplitManifest {
     /// The themes that were split.
     pub parents: Vec<Uuid>,
     /// The new themes, by the ids the script's transaction gave them.
     pub parts: Vec<Uuid>,
+    /// Every theme whose derived rows are stale (parents and parts).
+    pub touched_theme_ids: Vec<Uuid>,
+    /// The steps that rebuild them (the script's `REBUILD_STEPS`), in order.
+    pub rebuild_next: Vec<String>,
 }
 
 /// Read a split's manifest; `None` when the script wrote none, so it cannot
@@ -110,6 +114,8 @@ pub fn read_manifest(path: &Path) -> anyhow::Result<Option<SplitManifest>> {
     #[derive(serde::Deserialize)]
     struct Doc {
         themes: Vec<Theme>,
+        touched_theme_ids: Vec<Uuid>,
+        rebuild_next: Vec<String>,
     }
     let text = match std::fs::read(path) {
         Ok(t) => t,
@@ -118,7 +124,11 @@ pub fn read_manifest(path: &Path) -> anyhow::Result<Option<SplitManifest>> {
     };
     let doc: Doc = serde_json::from_slice(&text)
         .with_context(|| format!("{} is not a split manifest", path.display()))?;
-    let mut out = SplitManifest::default();
+    let mut out = SplitManifest {
+        touched_theme_ids: doc.touched_theme_ids,
+        rebuild_next: doc.rebuild_next,
+        ..SplitManifest::default()
+    };
     for t in doc.themes {
         out.parents.push(t.parent_id);
         out.parts.extend(t.new_parts.iter().map(|p| p.theme_id));

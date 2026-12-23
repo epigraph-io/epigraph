@@ -255,6 +255,7 @@ def test_apply_and_reverse_name_every_theme_whose_derived_rows_are_stale(db, see
     assert applied["touched_theme_ids"] == stale
     assert small not in applied["touched_theme_ids"]
     assert json.loads(manifest.read_text())["touched_theme_ids"] == stale
+    assert json.loads(manifest.read_text())["rebuild_next"] == S.REBUILD_STEPS
     assert applied["rebuild_next"] == S.REBUILD_STEPS
     steps = [step.split()[0] for step in S.REBUILD_STEPS]
     assert steps.index("enqueue_job") < steps.index("drain_jobs") < steps.index("atlas_layout")
@@ -1046,8 +1047,8 @@ def clean_runs(db):
 def test_a_nightly_split_is_rebuilt_by_the_job_it_enqueues_and_a_new_layout(
         db, seed_agent, tmp_path, clean_runs):
     """Backlog 30633061, end to end with the real binaries: `atlas_nightly`
-    splits an over-cap theme through this script and enqueues the clustering
-    run; `drain_jobs` and `atlas_layout --apply` then leave the parent and
+    splits an over-cap theme through this script and, with
+    `--enqueue-cluster-graph`, enqueues the clustering run; `drain_jobs` and `atlas_layout --apply` then leave the parent and
     every new part with neighbourhood and layout rows that match the members
     each has now."""
     nightly, layout, enqueue = (_bin(b) for b in ("atlas_nightly", "atlas_layout", "enqueue_job"))
@@ -1063,12 +1064,14 @@ def test_a_nightly_split_is_rebuilt_by_the_job_it_enqueues_and_a_new_layout(
     night = _operate([nightly, "--apply", "--theme-cap", str(CAP), "--offbox-command", str(cmd),
                       "--offbox-dir", str(_work_dir(tmp_path)),
                       "--theme-cap-split", str(REPO / "scripts" / "theme_cap_split.py"),
-                      "--python", sys.executable])
+                      "--python", sys.executable, "--enqueue-cluster-graph"])
 
     split = night["themes"]["split"]
     assert split["status"] == "applied", night
     assert split["cluster_graph"]["status"] == "enqueued", night
-    touched = split["report"]["touched_theme_ids"]
+    touched = split["rebuild"]["touched_theme_ids"]
+    assert touched == split["report"]["touched_theme_ids"], split
+    assert split["rebuild"]["rebuild_next"] == S.REBUILD_STEPS, split
     assert big in touched and len(touched) == 3 and small not in touched, split
     now = _sizes(db)
     assert set(now) == {*touched, small} and max(now.values()) <= CAP, now

@@ -101,7 +101,8 @@ the same off-box step as the operator tools, on ids and embeddings only
 ```bash
 atlas_nightly --apply --offbox-command /usr/local/lib/epigraph/offbox \
   --offbox-dir /var/lib/epigraph-atlas/offbox \
-  [--theme-cap-split /opt/epigraph/scripts/theme_cap_split.py [--python python3]] \
+  [--theme-cap-split /opt/epigraph/scripts/theme_cap_split.py [--python python3] \
+   [--enqueue-cluster-graph]] \
   [--offbox-timeout-secs 3600]
 ```
 
@@ -233,10 +234,13 @@ At the top level:
   `new_parts` against `claim_themes` by hand; the exit status is 1). An error
   reading the themes over the cap is reported (`themes.over_cap_error`, or
   `still_over_cap_error` here), fails the exit status and stops nothing else.
-  After a split that committed, `cluster_graph` says what
-  became of the clustering job it needs: `enqueued` (with `job_id`),
-  `already_pending`, or `failed` (with `error`; the exit status is 1). See
-  "After a theme-cap split" for the steps still owed.
+  A split that committed has `rebuild`: `status` `needed`, with the
+  `touched_theme_ids` and the steps (`rebuild_next`) that rebuild their
+  derived rows. The night runs none of them by default. With
+  `--enqueue-cluster-graph` it enqueues the first, and `cluster_graph` says
+  what became of it: `enqueued` (with `job_id`), `already_pending`, or
+  `failed` (with `error`; the exit status is 1). See "After a theme-cap
+  split".
 - `themes.seal_emptied` (backlog 288801f8): the themes with no centroid, which
   take no claims. A privatization seal leaves one when it seals a theme's last
   embedded member. `--apply` re-seeds those that hold an embedded member again
@@ -355,11 +359,15 @@ every id in `touched_theme_ids` has neighbourhoods in it
 AND theme_id = ANY('{<ids>}'::uuid[]) GROUP BY 1`; a part with no current
 member that is a leaf in the decomposition tree has none, which is correct).
 
-When the NIGHTLY made the split (`--theme-cap-split`), it has enqueued the
-`ClusterGraph` job already (`themes.split.cluster_graph` in its summary), and
-`epigraph-jobs-drain.timer` runs it. The last two steps, the labels and the
-layout, stay the operator's: run them once that job has completed. The ids and
-steps are in `themes.split.report`.
+When the NIGHTLY made the split (`--theme-cap-split`), it reports that the
+rebuild is needed, with the ids and the steps (`themes.split.rebuild` in its
+summary), and all four steps are the operator's: a clustering run reads the
+whole graph, so it starts on demand. To have the night enqueue the first step
+itself, pass `--enqueue-cluster-graph`; `epigraph-jobs-drain.timer` then runs
+the job. Its row allows one attempt: a run that fails is not retried (one
+whose process was killed is still re-delivered by the queue, a bounded number
+of times). The last two steps, the labels and the layout, stay the operator's
+either way: run them once that job has completed.
 
 After `theme_cap_split.py reverse --manifest M`, run the same steps: the
 parts are gone, and the parent's neighbourhoods and position in the newest

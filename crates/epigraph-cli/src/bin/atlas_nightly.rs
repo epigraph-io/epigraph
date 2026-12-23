@@ -6,7 +6,8 @@
 //!               [--cap N] [--theme-cap N] [--max-retired-themes N]
 //!               [--model M] [--claude-bin PATH]
 //!               [--offbox-command PROG --offbox-dir DIR [--offbox-timeout-secs N]
-//!                [--theme-cap-split scripts/theme_cap_split.py [--python PY]]]
+//!                [--theme-cap-split scripts/theme_cap_split.py [--python PY]
+//!                 [--enqueue-cluster-graph]]]
 //! ```
 //!
 //! One night: re-seed or retire the themes a privatization seal emptied,
@@ -23,9 +24,10 @@
 //! `epigraph_cli::atlas_nightly::offbox`) and `--apply`, the clustering it
 //! needs goes through that command on ids and embeddings only: the themes
 //! over the cap are split by W1's `theme_cap_split.py offbox` (when
-//! `--theme-cap-split` names the script; a `ClusterGraph` job is then
-//! enqueued for `drain_jobs`, and the summary's `themes.split.report` lists
-//! the steps still owed under `rebuild_next`), and a theme new to a map that does
+//! `--theme-cap-split` names the script; the summary's `themes.split.rebuild`
+//! then says that a rebuild is needed, of which themes and by which steps,
+//! and with `--enqueue-cluster-graph` the first of them, a `ClusterGraph`
+//! job, is enqueued for `drain_jobs`), and a theme new to a map that does
 //! not fit one leaf gets its meaning tree computed off the box and is built
 //! the same night. Without the hook both are reported, as before.
 //!
@@ -50,7 +52,8 @@
 //! or a map's `offbox` says `failed`; the night still built what it could),
 //! the emptied themes could not be settled or were more than
 //! `--max-retired-themes` (`themes.seal_emptied`), or a
-//! split's `ClusterGraph` not enqueued (`themes.split.cluster_graph`),
+//! split's `ClusterGraph` was asked for and not enqueued
+//! (`themes.split.cluster_graph`), the themes over the cap could not be read,
 //! or a refusal before any map ran (the timer's `OnFailure=` alert fires). Exit 2: an argument error. Exit 75: another
 //! copy holds the lock; nothing ran (retry once it has finished).
 
@@ -138,6 +141,12 @@ struct Cli {
     /// are built.
     #[arg(long)]
     theme_cap_split: Option<PathBuf>,
+
+    /// After a split commits, enqueue the ClusterGraph job it needs (one
+    /// attempt, unless one is pending). Without it the summary only says that
+    /// the rebuild is needed.
+    #[arg(long, requires = "theme_cap_split")]
+    enqueue_cluster_graph: bool,
 
     /// The Python interpreter for --theme-cap-split.
     #[arg(long, default_value = "python3")]
@@ -259,6 +268,7 @@ async fn main() -> anyhow::Result<()> {
         keep_runs: cli.keep_runs,
         max_calls: cli.max_calls,
         max_retired_themes: cli.max_retired_themes,
+        enqueue_cluster_graph: cli.enqueue_cluster_graph,
         offbox,
         ..NightOptions::default()
     };

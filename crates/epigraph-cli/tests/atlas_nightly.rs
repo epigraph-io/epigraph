@@ -2623,10 +2623,10 @@ async fn a_dry_run_never_calls_the_offbox_command(pool: PgPool) {
     }
 }
 
-/// The payloads of the pending `cluster_graph` jobs.
-async fn cluster_jobs(pool: &PgPool) -> Vec<Value> {
-    sqlx::query_scalar(
-        "SELECT payload FROM jobs WHERE job_type = 'cluster_graph' AND state = 'pending'",
+/// The payload and `max_retries` of the pending `cluster_graph` jobs.
+async fn cluster_jobs(pool: &PgPool) -> Vec<(Value, i32)> {
+    sqlx::query_as(
+        "SELECT payload, max_retries FROM jobs WHERE job_type = 'cluster_graph' AND state = 'pending'",
     )
     .fetch_all(pool)
     .await
@@ -2665,8 +2665,19 @@ fn split_manifest(dir: &std::path::Path, parent: Uuid, part: Uuid) {
         "format": "theme-cap-manifest/1",
         "themes": [{"parent_id": parent, "kept_claim_ids": [],
                     "new_parts": [{"theme_id": part, "claim_ids": []}]}],
+        "touched_theme_ids": [parent, part],
+        "rebuild_next": ["the first step", "the second step"],
     });
     std::fs::write(dir.join("manifest.json"), doc.to_string()).unwrap();
+}
+
+/// What the night reports of a committed split with that manifest.
+fn rebuild_needed(parent: Uuid, part: Uuid) -> Value {
+    serde_json::json!({
+        "status": "needed",
+        "touched_theme_ids": [parent, part],
+        "rebuild_next": ["the first step", "the second step"],
+    })
 }
 
 /// A split script that fails after its commit reached the server still leaves
@@ -2709,6 +2720,7 @@ async fn a_split_that_commits_and_then_fails_is_found_committed(pool: PgPool) {
         // The night looks while this transaction is still open.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         tx.commit().await.unwrap();
+        part
     };
     let mut conn = pool.acquire().await.unwrap();
     // The check pins its own isolation level.
@@ -2717,14 +2729,13 @@ async fn a_split_that_commits_and_then_fails_is_found_committed(pool: PgPool) {
         .await
         .unwrap();
     let backend = namer();
-    let (outcome, ()) = tokio::join!(run_night(&mut conn, &viewer, &backend, &o), commit);
+    let (outcome, part) = tokio::join!(run_night(&mut conn, &viewer, &backend, &o), commit);
     let (s, ok) = outcome.unwrap();
     let split = &s["themes"]["split"];
     assert!(!ok, "a failed split must fail the night's status");
     assert_eq!(split["status"], "failed", "{s:#}");
     assert_eq!(split["committed"], true, "{s:#}");
-    assert_eq!(split["cluster_graph"]["status"], "enqueued", "{s:#}");
-    assert_eq!(cluster_jobs(&pool).await.len(), 1);
+    assert_eq!(split["rebuild"], rebuild_needed(c.t1, part), "{s:#}");
     for d in [&dir, &work] {
         std::fs::remove_dir_all(d).ok();
     }
@@ -2763,8 +2774,8 @@ async fn a_split_that_did_not_commit_is_not_reported_committed(pool: PgPool) {
     assert!(!ok);
     assert_eq!(split["still_over_cap"], serde_json::json!([]), "{s:#}");
     assert_eq!(split["committed"], false, "{s:#}");
-    assert!(split.get("cluster_graph").is_none(), "{s:#}");
-    assert_eq!(cluster_jobs(&pool).await, Vec::<Value>::new());
+    assert!(split.get("rebuild").is_none(), "{s:#}");
+    assert_eq!(cluster_jobs(&pool).await, vec![]);
     for d in [&dir, &work] {
         std::fs::remove_dir_all(d).ok();
     }
@@ -3083,17 +3094,38 @@ async fn themes_over_the_cap_are_split_through_the_theme_cap_script(pool: PgPool
         serde_json::json!([c.t1])
     );
     assert!(!dir.join("split-args").exists());
-    assert_eq!(cluster_jobs(&pool).await, Vec::<Value>::new());
+    assert_eq!(cluster_jobs(&pool).await, vec![]);
 
+    // By default a split's rebuild (backlog 30633061) is reported, not
+    // enqueued.
     let s = night(&pool, &viewer, &namer(), &o).await;
     assert_eq!(s["themes"]["split"]["status"], "applied", "{s:#}");
     assert_eq!(s["themes"]["split"]["report"]["manifest"], "m.json");
-    // Backlog 30633061: the split's neighbourhoods need a new clustering run.
+    assert_eq!(
+        s["themes"]["split"]["rebuild"],
+        rebuild_needed(c.t1, part),
+        "{s:#}"
+    );
+    assert!(s["themes"]["split"].get("cluster_graph").is_none(), "{s:#}");
+    assert_eq!(cluster_jobs(&pool).await, vec![]);
+
+    // Asked for, its clustering run is enqueued, for one attempt.
+    let o = NightOptions {
+        enqueue_cluster_graph: true,
+        ..o
+    };
+    let s = night(&pool, &viewer, &namer(), &o).await;
     assert_eq!(
         s["themes"]["split"]["cluster_graph"]["status"], "enqueued",
         "{s:#}"
     );
-    let one = vec![serde_json::json!({"ClusterGraph": {"resolution": 1.0, "retain_runs": 3}})];
+    assert_eq!(
+        s["themes"]["split"]["rebuild"],
+        rebuild_needed(c.t1, part),
+        "{s:#}"
+    );
+    let payload = serde_json::json!({"ClusterGraph": {"resolution": 1.0, "retain_runs": 3}});
+    let one = vec![(payload, 1)];
     assert_eq!(cluster_jobs(&pool).await, one);
     let args: Vec<String> = std::fs::read_to_string(dir.join("split-args"))
         .unwrap()
@@ -3138,6 +3170,28 @@ async fn themes_over_the_cap_are_split_through_the_theme_cap_script(pool: PgPool
         .await
         .expect("clear the queue");
 
+    // One that cannot be enqueued: reported, and the night not ok.
+    sqlx::query(
+        "ALTER TABLE jobs ADD CONSTRAINT refuse_clustering CHECK (job_type <> 'cluster_graph')",
+    )
+    .execute(&pool)
+    .await
+    .expect("refuse the job");
+    {
+        let mut conn = pool.acquire().await.unwrap();
+        let (s, ok) = run_night(&mut conn, &viewer, &namer(), &o).await.unwrap();
+        assert!(!ok, "a rebuild that was not enqueued must fail the status");
+        assert_eq!(s["themes"]["split"]["status"], "applied", "{s:#}");
+        assert_eq!(
+            s["themes"]["split"]["cluster_graph"]["status"], "failed",
+            "{s:#}"
+        );
+    }
+    sqlx::query("ALTER TABLE jobs DROP CONSTRAINT refuse_clustering")
+        .execute(&pool)
+        .await
+        .expect("accept the job again");
+
     // A split that fails: reported, the night not ok, every map still built,
     // and nothing enqueued, since no theme was split.
     script(&python, "exit 1");
@@ -3146,7 +3200,7 @@ async fn themes_over_the_cap_are_split_through_the_theme_cap_script(pool: PgPool
     assert!(!ok, "a failed split must fail the night's status");
     assert_eq!(s["themes"]["split"]["status"], "failed", "{s:#}");
     assert!(s["themes"]["split"].get("cluster_graph").is_none(), "{s:#}");
-    assert_eq!(cluster_jobs(&pool).await, Vec::<Value>::new());
+    assert_eq!(cluster_jobs(&pool).await, vec![]);
     for m in s["maps"].as_array().unwrap() {
         assert_ne!(m["status"], "failed", "{s:#}");
     }
@@ -3296,7 +3350,7 @@ async fn a_split_that_split_nothing_is_not_reported_applied(pool: PgPool) {
     assert_eq!(s["themes"]["split"]["status"], "nothing to split", "{s:#}");
     assert_eq!(
         cluster_jobs(&pool).await,
-        Vec::<Value>::new(),
+        vec![],
         "a night that split nothing must not ask for a whole-graph re-cluster"
     );
     for d in [&dir, &work] {

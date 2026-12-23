@@ -83,6 +83,10 @@ pub struct NightOptions {
     /// fit one leaf. Without it both are only reported. Never called
     /// without `apply`.
     pub offbox: Option<OffBox>,
+    /// After a theme split commits, enqueue the `ClusterGraph` job it needs.
+    /// Off by default: a whole-graph clustering run is an operator's to
+    /// start, and the summary says that one is needed.
+    pub enqueue_cluster_graph: bool,
 }
 
 impl Default for NightOptions {
@@ -97,6 +101,7 @@ impl Default for NightOptions {
             assign_batch: 2_000,
             max_retired_themes: DEFAULT_MAX_RETIRED_THEMES,
             offbox: None,
+            enqueue_cluster_graph: false,
         }
     }
 }
@@ -1130,18 +1135,18 @@ async fn settle_emptied(conn: &mut PgConnection, viewer: &Viewer, opts: &NightOp
     }
 }
 
-/// The clustering run a committed theme split needs (backlog 30633061): the
-/// split's parents and parts have stale or no graph neighbourhoods until a new
-/// run, so its job is enqueued for `drain_jobs`, unless one is already pending
-/// (it will read the split too; one already RUNNING may not, and does not
-/// count). The parameters are `theme_cap_split.py`'s `REBUILD_STEPS`' own.
+/// Enqueue the clustering run a committed theme split needs (backlog 30633061)
+/// for `drain_jobs`, unless one is already pending (it will read the split
+/// too; one already RUNNING may not, and does not count). The parameters are
+/// `theme_cap_split.py`'s `REBUILD_STEPS`' own. The row allows ONE attempt: a
+/// run that failed is an operator's to repeat, not the queue's.
 async fn enqueue_rebuild(conn: &mut PgConnection) -> Value {
     let job = EpiGraphJob::ClusterGraph {
         resolution: 1.0,
         retain_runs: 3,
     };
     let enqueued = match job.into_job() {
-        Ok(row) => PostgresJobQueue::enqueue_unique_pending_on(conn, row)
+        Ok(row) => PostgresJobQueue::enqueue_unique_pending_on(conn, row.with_max_retries(1))
             .await
             .map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
@@ -1175,16 +1180,20 @@ async fn committed_split(
     Ok((!there.is_empty()).then_some(m))
 }
 
-/// W1's split of `ids` (all over `theme_cap`) through the off-box hook, and
-/// what a committed one needs next. Returns the summary's `themes.split` and
+/// W1's split of `ids` (all over the theme cap) through the off-box hook, and
+/// what a committed one needs next: its parents and parts have stale or no
+/// graph neighbourhoods and layout positions until they are rebuilt, which is
+/// reported (`rebuild`), and with [`NightOptions::enqueue_cluster_graph`] the
+/// first step is enqueued. Returns the summary's `themes.split` and
 /// whether every step worked; nothing here ends the night.
 async fn split_over_cap(
     conn: &mut PgConnection,
     viewer: &Viewer,
     off: &OffBox,
     ids: &[Uuid],
-    theme_cap: i64,
+    opts: &NightOptions,
 ) -> (Value, bool) {
+    let theme_cap = opts.theme_cap;
     let run = match off.split_themes(ids, theme_cap).await {
         Ok(run) => run,
         Err(e) => {
@@ -1208,11 +1217,16 @@ async fn split_over_cap(
     // Whether it committed is read from its manifest and the database, not
     // from its exit: a script may fail, or be killed, after its commit.
     match committed_split(conn, &run.manifest).await {
-        Ok(Some(_)) => {
+        Ok(Some(m)) => {
             split["committed"] = json!(true);
-            let rebuild = enqueue_rebuild(conn).await;
-            ok &= rebuild["status"] != "failed";
-            split["cluster_graph"] = rebuild;
+            split["rebuild"] = json!({"status": "needed",
+                                      "touched_theme_ids": m.touched_theme_ids,
+                                      "rebuild_next": m.rebuild_next});
+            if opts.enqueue_cluster_graph {
+                let job = enqueue_rebuild(conn).await;
+                ok &= job["status"] != "failed";
+                split["cluster_graph"] = job;
+            }
         }
         Ok(None) => {
             split["committed"] = json!(false);
@@ -1306,7 +1320,7 @@ pub async fn run_night(
         Some(_) if over_cap.is_empty() => {}
         Some(off) if opts.apply => {
             let ids: Vec<Uuid> = over_cap.iter().map(|(t, _)| *t).collect();
-            let (split, worked) = split_over_cap(conn, viewer, off, &ids, opts.theme_cap).await;
+            let (split, worked) = split_over_cap(conn, viewer, off, &ids, opts).await;
             ok &= worked;
             themes["split"] = split;
         }
