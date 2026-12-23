@@ -204,7 +204,7 @@ pub use repos::{
     INGEST_WRITTEN_SHAPES, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
 pub use repos::{
-    preview_refusal, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo,
+    preview_refusal, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo, PrivateReason,
     ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
 };
 pub use repos::{

@@ -22,10 +22,10 @@
 //!   and its `AUTHORED` edge comes from the caller.
 //! * The tenancy is, in order: the declared `tenancy` (`group` or, the only
 //!   way to publish, `public`; the caller must write its group); else a new
-//!   generation keeps its lineage's visibility; else the caller's ONE live
-//!   non-personal writer group, private to it; else the caller's own default
-//!   group (its personal group, or its operator's for an operated agent),
-//!   private to it.
+//!   generation keeps its lineage's visibility; else where the caller's
+//!   undeclared CLAIMS land (one resolver, `visibility_note` on private): its default or only
+//!   team, private to it; else its home group (its personal group, or its
+//!   operator's for an operated agent), private to it.
 //! * A caller that writes a workflow's owner group may edit it (add, delete,
 //!   evolve, next generation) whoever submitted it.
 //! * A re-ingest of an existing workflow writes nothing to it.
@@ -1931,7 +1931,8 @@ async fn an_allowlisted_agent_of_a_human_gains_no_edit_over_its_workflows(pool: 
 }
 
 /// The default visibility of an undeclared workflow write is its OWNER GROUP:
-/// the caller's one team group, else its own default group, group-visible.
+/// where the caller's undeclared claims land (here its only team, else its own
+/// default group), group-visible.
 /// Every MCP write embeds its claims and goal all the same (stored through the
 /// caller, since a group-private claim is not readable as public), and no
 /// instance-wide `workflow.created` event announces a group-private plan.
@@ -2253,9 +2254,8 @@ async fn a_cascade_deprecation_refuses_a_lineage_with_hidden_generations(pool: P
 
 /// A member of a team through BOTH a role binding (writer) and a direct
 /// roster row (admin) has ONE team group, and an undeclared write lands
-/// there. The two memberships are different `(group, role)` rows, so only the
-/// team-group read's DISTINCT keeps them one group; counted twice, the caller
-/// would have "two" team groups and fall back to its personal group.
+/// there. The two memberships are different `(group, role)` rows: counted twice,
+/// the caller would have "two" team groups and fall back to its personal group.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_member_by_role_and_by_roster_row_has_one_team_group(pool: PgPool) {
     let w = world(&pool).await;
@@ -2727,4 +2727,258 @@ async fn stdio_admits_only_an_owner_group_writer_on_a_row_with_no_submitter(pool
             .await
             .map(|(id, _)| json!(id)),
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// One default owner: an undeclared workflow lands where an undeclared claim does
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Set `agent`'s own default (migration 209's columns; a harness write, the
+/// verb that sets them has its own tests).
+async fn set_default(pool: &PgPool, agent: Uuid, team: Option<Uuid>, private: bool) {
+    sqlx::query("UPDATE agents SET default_group_id = $2, default_private = $3 WHERE id = $1")
+        .bind(agent)
+        .bind(team)
+        .bind(private)
+        .execute(pool)
+        .await
+        .expect("set the default");
+}
+
+/// The claims resolver's own answer for `agent`: the pair every arm below
+/// compares a workflow's with, so the two cannot drift apart unseen.
+async fn claim_default(pool: &PgPool, agent: Uuid) -> (String, Uuid) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    let r = epigraph_db::ClaimRepository::resolve_write_decl(
+        &mut conn,
+        agent,
+        epigraph_core::VisibilityChoice::Default,
+    )
+    .await
+    .expect("resolve a claim's default");
+    (
+        r.decl.visibility_bind().expect("visibility").to_string(),
+        r.decl.owner_group_bind().expect("owner"),
+    )
+}
+
+/// Every edge with an end in `wf`'s plan (the row or one of its claims) that
+/// joins two of the plan's own nodes: `(relationship, visibility, owner)`.
+async fn plan_edges(pool: &PgPool, wf: Uuid) -> Vec<(String, String, Uuid)> {
+    let mut nodes: Vec<Uuid> = plan(pool, wf).await.into_iter().map(|c| c.0).collect();
+    nodes.push(wf);
+    sqlx::query_as(
+        "SELECT relationship, visibility::text, owner_group_id FROM edges \
+          WHERE source_id = ANY($1) AND target_id = ANY($1)",
+    )
+    .bind(&nodes)
+    .fetch_all(pool)
+    .await
+    .expect("plan edges")
+}
+
+/// The row, every claim and every edge of the plan are `('group', owner)`,
+/// and the answer says so.
+async fn assert_whole_plan(
+    pool: &PgPool,
+    out: &Value,
+    author: Uuid,
+    owner: Uuid,
+    what: &str,
+) -> Uuid {
+    let wf = uuid_of(&out["workflow_id"]);
+    assert_written_as(pool, wf, author, "group", owner, what).await;
+    let edges = plan_edges(pool, wf).await;
+    assert!(
+        edges.iter().any(|e| e.0 == "executes") && edges.iter().any(|e| e.0 != "executes"),
+        "{what}: PREMISE: membership and plan edges: {edges:?}"
+    );
+    for (rel, v, o) in &edges {
+        assert_eq!((v.as_str(), *o), ("group", owner), "{what}: a {rel} edge");
+    }
+    assert_eq!(out["visibility"], "group", "{what}: {out}");
+    assert_eq!(uuid_of(&out["owner_group_id"]), owner, "{what}: {out}");
+    wf
+}
+
+/// A writer of two teams with a default team set: its workflows land in that
+/// team, whole, as its claims do, on every transport, and nothing is noted.
+/// Its declared tenancy still wins.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_two_team_writers_workflow_lands_in_its_default_team(pool: PgPool) {
+    let w = world(&pool).await;
+    add_roster_row(&pool, w.beta, w.rb, "writer").await;
+    set_default(&pool, w.rb, Some(w.beta), false).await;
+    assert_eq!(
+        claim_default(&pool, w.rb).await,
+        ("group".to_string(), w.beta),
+        "PREMISE: an undeclared claim lands in beta"
+    );
+    for (via, tag) in [
+        (Via::McpHttp(&w.mcp, w.rb), "mcp"),
+        (Via::Rest(&w.router, w.rb), "rest"),
+    ] {
+        let name = format!("acme-two-teams-{tag}");
+        let out = via_ok(via.ingest(&extraction(&name, 0, 2), None).await);
+        assert_whole_plan(&pool, &out, w.rb, w.beta, tag).await;
+        assert!(out.get("visibility_note").is_none(), "{tag}: {out}");
+        // Its author goes on editing it there.
+        let (added, _) = via.add_step(&name, "acme two teams step").await.expect(tag);
+        assert_eq!(
+            claim_row(&pool, added).await,
+            (w.rb, "group".to_string(), w.beta),
+            "{tag}: the added step stays with the plan"
+        );
+
+        let stored = via_ok(
+            via.store(
+                &format!("Acme two teams stored {tag}"),
+                &["acme two teams stored step"],
+                None,
+            )
+            .await,
+        );
+        if stored["matched_existing"] != json!(true) {
+            assert_eq!(
+                uuid_of(&stored["owner_group_id"]),
+                w.beta,
+                "{tag}: {stored}"
+            );
+        }
+
+        let declared = via_ok(
+            via.ingest(
+                &extraction(&format!("acme-two-teams-declared-{tag}"), 0, 1),
+                Some(w.alpha),
+            )
+            .await,
+        );
+        assert_whole_plan(&pool, &declared, w.rb, w.alpha, tag).await;
+    }
+}
+
+/// No team is implied (two teams, no default), or the default is private: the
+/// workflow is private to the writer's home group, as its claims are, and the
+/// answer says why.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_that_falls_back_to_private_says_why(pool: PgPool) {
+    let w = world(&pool).await;
+    // A private default beats the one team rb writes.
+    set_default(&pool, w.rb, None, true).await;
+    for (via, tag) in [
+        (Via::McpHttp(&w.mcp, w.rb), "mcp"),
+        (Via::Rest(&w.router, w.rb), "rest"),
+    ] {
+        assert_eq!(
+            claim_default(&pool, w.rb).await,
+            ("group".to_string(), w.rb_g),
+            "PREMISE: its claims go home"
+        );
+        let name = format!("acme-private-default-{tag}");
+        let out = via_ok(via.ingest(&extraction(&name, 0, 1), None).await);
+        assert_whole_plan(&pool, &out, w.rb, w.rb_g, tag).await;
+        let note = out["visibility_note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("own default is private") && note.contains("PRIVATE"),
+            "{tag}: {out}"
+        );
+        // A declared tenancy is a choice, not a fallback: nothing to note.
+        let out = via_ok(
+            via.ingest(&extraction(&format!("{name}-declared"), 0, 1), Some(w.rb_g))
+                .await,
+        );
+        assert!(out.get("visibility_note").is_none(), "{tag}: {out}");
+    }
+
+    // Two teams and no default.
+    add_roster_row(&pool, w.beta, w.rb, "writer").await;
+    set_default(&pool, w.rb, None, false).await;
+    assert_eq!(claim_default(&pool, w.rb).await.1, w.rb_g, "PREMISE");
+    let out = via_ok(
+        Via::Rest(&w.router, w.rb)
+            .store("Acme ambiguous team", &["acme ambiguous step"], None)
+            .await,
+    );
+    assert_eq!(uuid_of(&out["owner_group_id"]), w.rb_g, "{out}");
+    let note = out["visibility_note"].as_str().unwrap_or_default();
+    assert!(note.contains("no default team is set"), "{out}");
+}
+
+/// The one difference from a claim: a default team the agent writes only
+/// through its operator. Its claims land there by the operator grant; a
+/// workflow there could not be edited by its author, so it lands in the home
+/// group, with a note, and the author can still edit it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_default_team_written_only_through_the_operator_is_not_a_workflows(pool: PgPool) {
+    let w = world(&pool).await;
+    set_default(&pool, w.c, Some(w.alpha), false).await;
+    assert_eq!(
+        claim_default(&pool, w.c).await,
+        ("group".to_string(), w.alpha),
+        "PREMISE: its claims land in the operator's team"
+    );
+    let via = Via::McpStdio(&w.c_server);
+    let name = "acme-operator-team-default";
+    let out = via_ok(via.ingest(&extraction(name, 0, 1), None).await);
+    assert_whole_plan(&pool, &out, w.c, w.op_g, "operated").await;
+    let note = out["visibility_note"].as_str().unwrap_or_default();
+    assert!(note.contains("only through your operator"), "{out}");
+    via.add_step(name, "acme operated step")
+        .await
+        .expect("its author edits it");
+
+    // Its OWN membership of the same team: the workflow lands there.
+    add_roster_row(&pool, w.alpha, w.c, "writer").await;
+    let out = via_ok(
+        via.ingest(&extraction("acme-own-team-default", 0, 1), None)
+            .await,
+    );
+    assert_whole_plan(&pool, &out, w.c, w.alpha, "own membership").await;
+}
+
+/// An undeclared plan written under a row that already exists without one
+/// takes the ROW's tenancy, not the writer's default, so the plan stays whole.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_written_under_an_existing_row_takes_the_rows_tenancy(pool: PgPool) {
+    let w = world(&pool).await;
+    // rb writes both teams and defaults to the OTHER one.
+    add_roster_row(&pool, w.beta, w.rb, "writer").await;
+    set_default(&pool, w.rb, Some(w.beta), false).await;
+    for visibility in ["group", "public"] {
+        let name = &format!("acme-refilled-{visibility}-row");
+        let dr = Via::McpHttp(&w.mcp, w.dr);
+        let declared = json!({"visibility": visibility, "owner_group_id": w.alpha});
+        let wf = uuid_of(
+            &via_ok(
+                dr.ingest_with(&extraction(name, 0, 1), Some(declared))
+                    .await,
+            )["workflow_id"],
+        );
+        sqlx::query("DELETE FROM edges WHERE source_id = $1 AND relationship = 'executes'")
+            .bind(wf)
+            .execute(&pool)
+            .await
+            .expect("strip the plan");
+
+        let mut refill = extraction(name, 0, 2);
+        refill["phases"][0]["steps"][1]["compound"] =
+            json!(format!("acme refilled {visibility} step"));
+        let out = via_ok(Via::Rest(&w.router, w.rb).ingest(&refill, None).await);
+        assert_eq!(uuid_of(&out["workflow_id"]), wf);
+        let claims = plan(&pool, wf).await;
+        assert!(
+            claims.iter().any(|c| c.2 == w.rb),
+            "PREMISE: rb wrote a claim: {claims:?}"
+        );
+        for (id, _, _, v, o) in &claims {
+            assert_eq!((v.as_str(), *o), (visibility, w.alpha), "claim {id}");
+        }
+        for (rel, v, o) in plan_edges(&pool, wf).await {
+            assert_eq!(v, visibility, "a {rel} edge");
+            // A public claim-to-claim edge belongs to its writer (migration 120).
+            if visibility == "group" || rel == "executes" {
+                assert_eq!(o, w.alpha, "a {rel} edge");
+            }
+        }
+    }
 }

@@ -1022,7 +1022,7 @@ pub struct StoreWorkflowParams {
     pub tags: Option<Vec<String>>,
 
     #[schemars(
-        description = "Optional declared tenancy, as for ingest_workflow: {\"visibility\": \"group\", \"owner_group_id\": <uuid>} keeps the workflow private to that group; {\"visibility\": \"public\", \"owner_group_id\": <uuid>} publishes it, owned by that group (the only way to make a new workflow public). You must yourself hold a live writer or admin membership of the group. Omitted: the workflow is private to its owner group, your one team group if you write exactly one, else your own default (personal) group."
+        description = "Optional declared tenancy, as for ingest_workflow: {\"visibility\": \"group\", \"owner_group_id\": <uuid>} keeps the workflow private to that group; {\"visibility\": \"public\", \"owner_group_id\": <uuid>} publishes it, owned by that group (the only way to make a new workflow public). You must yourself hold a live writer or admin membership of the group. Omitted: the workflow is private to its owner group: the team your claims default to when they name no visibility, else your home group (visibility_note then says why)."
     )]
     #[serde(default)]
     pub tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
@@ -1238,7 +1238,7 @@ pub struct IngestWorkflowParams {
     pub extraction: epigraph_ingest::workflow::WorkflowExtraction,
 
     #[schemars(
-        description = "Optional declared tenancy for the workflow row and the claims this ingest creates. {\"visibility\": \"group\", \"owner_group_id\": <uuid>}: readable only by live members of the group. {\"visibility\": \"public\", \"owner_group_id\": <uuid>}: readable by everyone, owned by the group; this is the only way to make a new workflow public. Either way the calling agent ITSELF must hold a live writer or admin membership of the group (its operator's membership does not count), else the call is refused and nothing is written. Omitted: a NEW workflow is private to its owner group (your one team group if you write exactly one, else your own default group: your personal group, or your operator's for an operated agent); a new generation keeps its lineage's visibility (a public lineage stays public, in its group when you write it, else in your own group; a group lineage stays in its group, which you must write). Declaring public on a new generation of a group-private lineage is refused. Claims the plan reuses (an unchanged step of an earlier generation, a shared operation atom, a whole re-ingest) keep their tenancy and, when tenancy is given, are listed in the response's reused_items; a reused claim private to a group the calling agent does not write refuses the ingest."
+        description = "Optional declared tenancy for the workflow row and the claims this ingest creates. {\"visibility\": \"group\", \"owner_group_id\": <uuid>}: readable only by live members of the group. {\"visibility\": \"public\", \"owner_group_id\": <uuid>}: readable by everyone, owned by the group; this is the only way to make a new workflow public. Either way the calling agent ITSELF must hold a live writer or admin membership of the group (its operator's membership does not count), else the call is refused and nothing is written. Omitted: a NEW workflow is private to its owner group (the team your claims default to when they name no visibility, else your home group: your personal group, or your operator's for an operated agent; visibility_note then says why); a new generation keeps its lineage's visibility (a public lineage stays public, in its group when you write it, else in your own group; a group lineage stays in its group, which you must write). Declaring public on a new generation of a group-private lineage is refused. Claims the plan reuses (an unchanged step of an earlier generation, a shared operation atom, a whole re-ingest) keep their tenancy and, when tenancy is given, are listed in the response's reused_items; a reused claim private to a group the calling agent does not write refuses the ingest."
     )]
     #[serde(default)]
     pub tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
@@ -2720,6 +2720,17 @@ pub struct StoreWorkflowResponse {
     /// `true` if a workflow with this `(canonical_name, generation)` was
     /// already present and the call short-circuited.
     pub already_ingested: bool,
+    /// Where the workflow landed: `group` or `public`, as `tenancy` spells
+    /// it. Absent when nothing was stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<&'static str>,
+    /// The group that owns it, with `visibility`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_group_id: Option<uuid::Uuid>,
+    /// Set when no tenancy was declared and the workflow fell back to
+    /// private: what happened and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility_note: Option<String>,
     /// `true` when nothing was stored because an existing hierarchical
     /// workflow under ANOTHER canonical_name, in the same tenancy this store
     /// would use, has a near-identical goal (backlog 5e54282f);

@@ -460,7 +460,8 @@ fn slugify_goal(s: &str) -> String {
 /// `WorkflowExtraction` (single `"Body"` phase, thesis = goal) and runs
 /// `execute_workflow_ingest_plan_in_group` AS THE CALLER (the request's
 /// principal authors every claim). Without `tenancy` the workflow is private
-/// to its owner group: the caller's one team group, else its default group;
+/// to its owner group: where the caller's undeclared claims land (its default
+/// team, else private to its home group, with a `visibility_note`);
 /// `tenancy` declares a group or, explicitly, public (see
 /// [`IngestWorkflowRequest`]). Each step becomes a first-class claim.
 /// Idempotent on `(slugify(goal), generation=0)`: a re-store writes nothing,
@@ -712,7 +713,7 @@ pub async fn store_workflow(
         "step_count": request.steps.len(),
         "already_ingested": result.already_ingested,
     });
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "workflow_id": result.workflow_id,
         "canonical_name": result.canonical_name,
         "goal": request.goal,
@@ -722,6 +723,7 @@ pub async fn store_workflow(
         "already_ingested": result.already_ingested,
         "matched_existing": false,
     });
+    report_workflow_tenancy(&mut body, &result);
     // `events` has no row security: every reader of the event stream sees a
     // row's payload. So the event announces only a workflow this call CREATED
     // as PUBLIC; a group-private plan's goal and id stay with its group.
@@ -736,6 +738,25 @@ pub async fn store_workflow(
     }
 
     Ok(Json(body))
+}
+
+/// Say in a workflow write's answer where what it created landed
+/// (`visibility`, `owner_group_id`, in the `tenancy` parameter's words) and,
+/// when nothing was declared and it fell back to private, why
+/// (`visibility_note`). Nothing is added when nothing was created. The MCP
+/// twins return the same three fields.
+#[cfg(feature = "db")]
+fn report_workflow_tenancy(
+    body: &mut serde_json::Value,
+    result: &epigraph_ingest_executor::WorkflowIngestExecutionResult,
+) {
+    if let Some((visibility, owner_group_id)) = result.landed() {
+        body["visibility"] = visibility.into();
+        body["owner_group_id"] = owner_group_id.to_string().into();
+    }
+    if let Some(note) = &result.visibility_note {
+        body["visibility_note"] = note.as_str().into();
+    }
 }
 
 /// Record a workflow ingest's embed opt-out (migration 382, backlog 58b5433e)
@@ -2888,8 +2909,9 @@ pub async fn record_behavioral_execution(
 ///   creates; `{"visibility": "public", "owner_group_id": G}` declares
 ///   `('public', G)`, the only way to publish a new workflow. The caller must
 ///   write G either way. Absent: a new workflow is private to the caller's
-///   owner group (its one team group, else its default group), and a new
-///   generation keeps its lineage's visibility.
+///   owner group (the team its undeclared claims default to, else its home
+///   group, with a `visibility_note` in the answer), and a new generation
+///   keeps its lineage's visibility.
 /// * `embed`: `false` embeds nothing (default `true`). It is stored on the
 ///   workflow row (`embed_opt_out`, migration 382): a new generation inherits
 ///   it, and `add_step` / `evolve_step` on the workflow embed nothing either.
@@ -3050,8 +3072,8 @@ async fn ingest_goal_match(
 /// principal and stamped from its viewer. Without `tenancy` the tenancy is
 /// `epigraph_ingest_executor::owner`'s order: a new generation of a public
 /// lineage stays public (in the lineage's group when the caller writes it,
-/// else in the caller's own); a new workflow is private to the caller's one
-/// live team group, else to its default group.
+/// else in the caller's own); a new workflow lands where the caller's
+/// undeclared claims do (its default team, else private with a note).
 #[cfg(feature = "db")]
 #[utoipa::path(
     post,
@@ -3274,6 +3296,7 @@ pub async fn ingest_workflow(
         "already_ingested": result.already_ingested,
         "matched_existing": false,
     });
+    report_workflow_tenancy(&mut body, &result);
     if declared.is_some() {
         body["reused_items"] = result
             .reused_items

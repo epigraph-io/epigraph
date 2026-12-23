@@ -100,9 +100,9 @@ pub struct Step {
 ///   members of G.
 /// * `{"visibility": "public", "owner_group_id": G}`: readable by every
 ///   principal, owned by G. The ONLY way to publish a new workflow: an
-///   undeclared write is private to its owner group (the caller's one team
-///   group, else its own default group), and a new generation keeps its
-///   lineage's visibility. Declaring public on a new generation of a
+///   undeclared write is private to its owner group (the team an
+///   undeclared claim of the caller's defaults to, else its home group), and a
+///   new generation keeps its lineage's visibility. Declaring public on a new generation of a
 ///   group-private lineage is refused (it would publish the lineage).
 ///
 /// Any other visibility is refused at deserialization. `deny_unknown_fields`,

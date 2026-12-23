@@ -735,8 +735,8 @@ pub async fn add_step_as(
     // The step is authored by the CALLER and owned where the caller writes.
     // A public plan's step stays public (`find_workflow` and
     // `find_workflow_hierarchical` read it for every principal): owned by the
-    // plan's own group when the caller writes it, else by the caller's one
-    // team group, else by its default declaration (`crate::owner`).
+    // plan's own group when the caller writes it, else by the group
+    // the caller's undeclared writes default to (`crate::owner`).
     //
     // A GROUP plan (ruling R-98 Q5(a), backlog 630af617): its new step takes
     // the `workflows` row's tenancy, read under the row lock taken above, so

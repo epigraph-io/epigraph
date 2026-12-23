@@ -3465,18 +3465,6 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "group_membership.rs",
-        "live_team_writer_groups_conn",
-        "READ of the CALLER's own live writer/admin memberships (migration 077's \
-         `epigraph_live_memberships` definer, the read `Viewer::resolve` is built from) joined \
-         to `groups` on the caller's OWN stamp (groups_tenancy filters it to the stamp's \
-         groups). It answers which team group a caller-authored workflow write lands in \
-         (`epigraph_ingest_executor::owner`), a question about the writing principal itself on \
-         a transaction stamped from it; a spliced viewer would be the same set the stamp was \
-         computed from, and the live definer is what catches a membership revoked since. \
-         Returns group ids the caller writes, no row of anyone else.",
-    ),
-    (
-        "group_membership.rs",
         "session_admits_group_write_conn",
         "READ of NO table: `epigraph_bypass() OR $1 = ANY(epigraph_writable_groups())` over the \
          caller's own connection, the predicate `edges_tenancy`'s WITH CHECK applies to a row \
