@@ -63,6 +63,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::edge::{EDGE_IN_FORCE, EDGE_IN_FORCE_UNALIASED};
 use crate::visibility::Viewer;
 
 /// `graph_cluster_runs.algo` for a bridge run, distinguishing it from the
@@ -265,7 +266,8 @@ impl ClusterRunRepository {
     /// The bridge graph's edges, as `viewer` may see them: for each pair of
     /// paragraph-level claims (`properties->>'level' = 2`), the number of atom
     /// children they share through `decomposes_to`, kept when it is at least
-    /// `min_shared_atoms`.
+    /// `min_shared_atoms`. Only edges in force count: a retracted
+    /// `decomposes_to` is no longer the paragraph's atom.
     ///
     /// Both the `decomposes_to` edge (`{EDGE_VISIBILITY:e}`) and the paragraph
     /// (`{VISIBILITY:p}`) are filtered, inside the CTE, so a bridge exists only
@@ -281,14 +283,15 @@ impl ClusterRunRepository {
         viewer: &Viewer,
         min_shared_atoms: i64,
     ) -> Result<Vec<BridgeEdgeRow>, DbError> {
-        let sql = viewer.splice(
+        let template = format!(
             "WITH atom_parents AS (
                 SELECT e.target_id AS atom_id, e.source_id AS paragraph_id
                 FROM edges e
                 JOIN claims p ON p.id = e.source_id
                 WHERE e.relationship = 'decomposes_to'
+                  AND {EDGE_IN_FORCE}
                   AND (p.properties->>'level')::int = 2
-                  /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:p} */
+                  /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:p}} */
             )
             SELECT
                 a.paragraph_id  AS para_a,
@@ -299,9 +302,9 @@ impl ClusterRunRepository {
                 ON a.atom_id = b.atom_id
                AND a.paragraph_id < b.paragraph_id
             GROUP BY a.paragraph_id, b.paragraph_id
-            HAVING COUNT(*) >= $1",
-            2,
+            HAVING COUNT(*) >= $1"
         );
+        let sql = viewer.splice(&template, 2);
         let mut q = sqlx::query_as::<_, BridgeEdgeRow>(&sql).bind(min_shared_atoms);
         // Guarded: a Bypass viewer renders no `$2`, and an unconditional bind
         // is an arity error rather than a wider read.
@@ -313,7 +316,7 @@ impl ClusterRunRepository {
 
     /// The bridge graph's nodes, as `viewer` may see them: every
     /// paragraph-level claim with at least one `decomposes_to` atom child,
-    /// through an edge the viewer can read. A paragraph with no bridge is still
+    /// through an edge in force that the viewer can read. A paragraph with no bridge is still
     /// a node (it gets a cluster of its own).
     ///
     /// # Errors
@@ -322,15 +325,16 @@ impl ClusterRunRepository {
         conn: &mut sqlx::PgConnection,
         viewer: &Viewer,
     ) -> Result<Vec<Uuid>, DbError> {
-        let sql = viewer.splice(
+        let template = format!(
             "SELECT DISTINCT e.source_id
              FROM edges e
              JOIN claims p ON p.id = e.source_id
              WHERE e.relationship = 'decomposes_to'
+               AND {EDGE_IN_FORCE}
                AND (p.properties->>'level')::int = 2
-               /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:p} */",
-            1,
+               /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:p}} */"
         );
+        let sql = viewer.splice(&template, 1);
         let mut q = sqlx::query_scalar::<_, Uuid>(&sql);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
@@ -512,8 +516,9 @@ impl ClusterRunRepository {
         .await
     }
 
-    /// `(source_id, target_id)` of every edge whose `relationship` is one of
-    /// `relationships`: the Louvain run's edge set. Corpus-wide, as
+    /// `(source_id, target_id)` of every edge in force whose `relationship` is
+    /// one of `relationships`: the Louvain run's edge set. A retracted edge
+    /// connects nothing. Corpus-wide, as
     /// [`Self::louvain_claim_nodes`].
     ///
     /// # Errors
@@ -522,11 +527,12 @@ impl ClusterRunRepository {
         pool: &PgPool,
         relationships: &[&str],
     ) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
-        sqlx::query_as::<_, (Uuid, Uuid)>(
+        sqlx::query_as::<_, (Uuid, Uuid)>(&format!(
             "SELECT source_id AS source, target_id AS target
              FROM edges
-             WHERE relationship = ANY($1)",
-        )
+             WHERE relationship = ANY($1)
+               AND {EDGE_IN_FORCE_UNALIASED}"
+        ))
         .bind(relationships)
         .fetch_all(pool)
         .await
@@ -537,8 +543,8 @@ impl ClusterRunRepository {
     /// one `claim_cluster_membership` row per `(claim_id, cluster_id)` of
     /// `memberships`, in batches of 1000. With `inter_cluster_edges` set, it
     /// then aggregates `cluster_edges` for the run: per unordered pair of
-    /// distinct clusters, the count of edges of those relationships between
-    /// their members.
+    /// distinct clusters, the count of edges in force of those relationships
+    /// between their members.
     ///
     /// # Errors
     /// The first failing statement's error; nothing is committed then.
@@ -587,7 +593,7 @@ impl ClusterRunRepository {
         }
 
         if let Some(relationships) = inter_cluster_edges {
-            sqlx::query(
+            sqlx::query(&format!(
                 r#"
                 INSERT INTO cluster_edges (run_id, cluster_a, cluster_b, weight)
                 SELECT $1::uuid AS run_id,
@@ -598,10 +604,11 @@ impl ClusterRunRepository {
                 JOIN claim_cluster_membership ma ON ma.claim_id = e.source_id AND ma.run_id = $1
                 JOIN claim_cluster_membership mb ON mb.claim_id = e.target_id AND mb.run_id = $1
                 WHERE e.relationship = ANY($2)
+                  AND {EDGE_IN_FORCE}
                   AND ma.cluster_id <> mb.cluster_id
                 GROUP BY 1, 2, 3
-                "#,
-            )
+                "#
+            ))
             .bind(run_id)
             .bind(relationships)
             .execute(&mut *tx)

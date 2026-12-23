@@ -6,6 +6,8 @@
 //!
 //! A claim is included in the theme subgraph when it:
 //!   - has `claims.theme_id = <theme>`, AND
+//!   - is current: a superseded or retired claim keeps its `theme_id`, but no
+//!     reader of a run shows it, AND
 //!   - is neither a compound nor procedural by the ONE role spelling
 //!     (`epigraph_db::repos::claim_role::{IS_COMPOUND_SQL, IS_PROCEDURAL_SQL}`;
 //!     backlog fe1cdcdf): an atom, a standalone claim, or a rule.
@@ -23,7 +25,8 @@
 //! Edge weight = `forward_strength` from `edge_to_factor_type(relationship)`
 //! (see migration 011). Edges whose `forward_strength = 0` (e.g. CONTRADICTS,
 //! DERIVED_FROM) contribute nothing to the modularity signal — the Louvain
-//! filter `weight > 0` discards them before they reach the algorithm.
+//! filter `weight > 0` discards them before they reach the algorithm. Only
+//! edges in force count, here and in `neighborhood_edges`.
 //!
 //! ## Skip thresholds
 //!
@@ -43,6 +46,7 @@ use std::collections::HashMap;
 
 use epigraph_db::repos::claim_role::{is_compound_sql, is_procedural_sql};
 use epigraph_db::repos::cluster_neighborhood::{ClusterNeighborhoodRepository, NewNeighborhood};
+use epigraph_db::repos::edge::EDGE_IN_FORCE;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -133,7 +137,7 @@ async fn run_one_theme(
     theme_id: Uuid,
     cfg: &Config,
 ) -> Result<(), sqlx::Error> {
-    // Fetch the theme's atoms: every claim in this theme that is neither a
+    // Fetch the theme's atoms: every current claim in this theme that is neither a
     // compound nor procedural by the ONE role spelling (`claim_role`; backlog
     // fe1cdcdf). A compound's cached BetP is a fold of its own BBAs, not a
     // belief, so it stays out of the neighbourhood and its `mean_betp`; a
@@ -145,6 +149,7 @@ async fn run_one_theme(
         FROM claims c
         LEFT JOIN claim_frames cf ON cf.claim_id = c.id
         WHERE c.theme_id = $1
+          AND c.is_current
           AND NOT {compound}
           AND NOT {procedural}
         ORDER BY c.id, cf.frame_id
@@ -163,10 +168,10 @@ async fn run_one_theme(
 
     let atom_ids: Vec<Uuid> = atoms.iter().map(|a| a.id).collect();
 
-    // Pull positive-weight edges between in-theme atoms.
+    // Pull positive-weight edges in force between in-theme atoms.
     // Uses a LATERAL join on edge_to_factor_type() to evaluate the function
     // once per row (cheaper than a correlated subquery).
-    let edges: Vec<WeightedEdgeRow> = sqlx::query_as::<_, WeightedEdgeRow>(
+    let edges: Vec<WeightedEdgeRow> = sqlx::query_as::<_, WeightedEdgeRow>(&format!(
         r#"
         SELECT e.source_id AS source,
                e.target_id AS target,
@@ -175,9 +180,10 @@ async fn run_one_theme(
         LEFT JOIN LATERAL edge_to_factor_type(e.relationship) ft ON true
         WHERE e.source_id = ANY($1)
           AND e.target_id = ANY($1)
+          AND {EDGE_IN_FORCE}
           AND ft.forward_strength > 0
-        "#,
-    )
+        "#
+    ))
     .bind(&atom_ids)
     .fetch_all(pool)
     .await?;
