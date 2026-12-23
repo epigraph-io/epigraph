@@ -94,10 +94,12 @@ pub struct WorkflowBackfillSummary {
 ///
 /// The caller selects first so that it can report a dry run, or skip building
 /// a provider when there is nothing to do, without this function. Per-row
-/// failures (embedding error, write error, or a row deleted, opted out or
-/// filled since the select) are counted in `failed` and logged to stderr; they never
-/// abort the run, and the row stays NULL for the next one. Each goal is read
-/// again just before it is sent, so an opt-out made meanwhile is honoured.
+/// failures (embedding error, write error, or a row deleted since the select)
+/// are counted in `failed` and logged to stderr; they never abort the run, and
+/// the row stays NULL for the next one. Each goal is read again just before it
+/// is sent. One that another writer filled, or that was opted out, since the
+/// select is not sent and counts as neither written nor failed, as in
+/// [`backfill_claims`].
 pub async fn backfill_workflow_goal_embeddings(
     pool: &PgPool,
     provider: &dyn EmbeddingService,
@@ -111,8 +113,19 @@ pub async fn backfill_workflow_goal_embeddings(
         let goal = match WorkflowRepository::goal_to_backfill(pool, workflow_id).await {
             Ok(Some(goal)) => goal,
             Ok(None) => {
-                summary.failed += 1;
-                eprintln!("workflow {workflow_id}: not sent: no longer owed an embedding");
+                match WorkflowRepository::exists(pool, workflow_id).await {
+                    Ok(true) => {
+                        eprintln!("workflow {workflow_id}: not sent: no longer owed an embedding");
+                    }
+                    Ok(false) => {
+                        summary.failed += 1;
+                        eprintln!("workflow {workflow_id}: not sent: the row is gone");
+                    }
+                    Err(e) => {
+                        summary.failed += 1;
+                        eprintln!("workflow {workflow_id}: read failed: {e}");
+                    }
+                }
                 continue;
             }
             Err(e) => {

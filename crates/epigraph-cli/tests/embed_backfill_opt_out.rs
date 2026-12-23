@@ -406,7 +406,8 @@ impl EmbeddingService for ChangesRowsOnce {
 
 /// Both legs read each text just before they send it: a claim retired, sealed,
 /// marked as telemetry or opted out after the selection, and a goal opted out
-/// after it, are neither sent nor given a vector.
+/// or filled by another writer after it, are not sent. They count as neither
+/// written nor failed, so they do not make the run exit 2.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_backfill_does_not_send_what_changed_after_the_selection(pool: PgPool) {
     let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "backfill-turn").await;
@@ -459,22 +460,30 @@ async fn the_backfill_does_not_send_what_changed_after_the_selection(pool: PgPoo
     let goals = [
         seed_workflow(&pool, "goal one", false).await,
         seed_workflow(&pool, "goal two", false).await,
+        seed_workflow(&pool, "goal three", false).await,
     ];
     let rows = WorkflowRepository::find_needing_goal_embedding(&pool, 100)
         .await
         .expect("select goals");
-    assert_eq!(rows.len(), 2, "CALIBRATION: both goals are owed a vector");
+    assert_eq!(rows.len(), 3, "CALIBRATION: all three are owed a vector");
     let provider = ChangesRowsOnce {
         pool: pool.clone(),
-        sql: std::sync::Mutex::new(vec![format!(
-            "UPDATE workflows SET embed_opt_out = true WHERE id = '{}'",
-            goals[1]
-        )]),
+        sql: std::sync::Mutex::new(vec![
+            format!(
+                "UPDATE workflows SET embed_opt_out = true WHERE id = '{}'",
+                goals[1]
+            ),
+            format!(
+                "UPDATE workflows SET goal_embedding = array_fill(0.02::real, ARRAY[1536])::vector \
+                  WHERE id = '{}'",
+                goals[2]
+            ),
+        ]),
         sent: std::sync::Mutex::default(),
     };
     let done = backfill_workflow_goal_embeddings(&pool, &provider, rows).await;
     assert_eq!(*provider.sent.lock().expect("sent"), ["goal one"]);
-    assert_eq!((done.written, done.failed), (1, 1));
+    assert_eq!((done.candidates, done.written, done.failed), (3, 1, 0));
     assert!(!has_goal(&pool, goals[1]).await);
 }
 
