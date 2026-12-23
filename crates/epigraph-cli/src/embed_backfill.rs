@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use anyhow::{bail, Context};
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{ClaimVectorRepository, MissingClaim, RegisteredSpace, WorkflowRepository};
+use epigraph_db::{ClaimVectorRepository, RegisteredSpace, WorkflowRepository};
 use epigraph_embeddings::{EmbeddingService, LocalSpace, LoopbackProvider, LoopbackSettings};
 
 /// Outcome of one run of the workflows leg.
@@ -122,7 +122,8 @@ pub async fn connect_local_space(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpaceBackfillSummary {
     pub written: usize,
-    /// Claims retired, sealed or given a vector since they were selected.
+    /// Claims no longer owed a vector when their turn came, or when it was
+    /// stored.
     pub skipped: usize,
     /// Each one is named on stderr.
     pub failed: usize,
@@ -160,7 +161,7 @@ pub async fn backfill_space(
             if summary.written == wanted {
                 break;
             }
-            embed_and_store(pool, provider, space, claim, &mut summary).await;
+            embed_and_store(pool, viewer, provider, space, claim.id, &mut summary).await;
         }
         if summary.written == before.written && summary.failed > before.failed {
             if let Err(e) = provider.health_check().await {
@@ -168,34 +169,52 @@ pub async fn backfill_space(
                 break;
             }
         }
-        after = page.last().map(MissingClaim::cursor);
+        after = page.last().copied();
     }
     Ok(summary)
 }
 
-/// Embed one claim, store its vector in `space` and count the outcome in
+/// Embed `claim`, store its vector in `space` and count the outcome in
 /// `summary`. A failure is logged to stderr with the claim's id.
+///
+/// The text is read here, not with the page, so a claim that was retired,
+/// sealed, opted out or marked as telemetry before its turn is not sent. One
+/// that leaves the population during its own request has been sent; its vector
+/// is not stored.
 pub async fn embed_and_store(
     pool: &PgPool,
+    viewer: &Viewer,
     provider: &dyn EmbeddingService,
     space: Uuid,
-    claim: &MissingClaim,
+    claim: Uuid,
     summary: &mut SpaceBackfillSummary,
 ) {
-    let vector = match provider.generate(&claim.content).await {
-        Ok(v) => epigraph_db::pgvector_literal(&v),
+    let text = match ClaimVectorRepository::text_if_missing(pool, viewer, claim, space).await {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            summary.skipped += 1;
+            return;
+        }
         Err(e) => {
             summary.failed += 1;
-            eprintln!("{}: embedding failed: {e}", claim.id);
+            eprintln!("{claim}: read failed: {e}");
             return;
         }
     };
-    match ClaimVectorRepository::store_if_missing(pool, claim.id, space, &vector).await {
+    let vector = match provider.generate(&text).await {
+        Ok(v) => epigraph_db::pgvector_literal(&v),
+        Err(e) => {
+            summary.failed += 1;
+            eprintln!("{claim}: embedding failed: {e}");
+            return;
+        }
+    };
+    match ClaimVectorRepository::store_if_missing(pool, claim, space, &vector).await {
         Ok(true) => summary.written += 1,
         Ok(false) => summary.skipped += 1,
         Err(e) => {
             summary.failed += 1;
-            eprintln!("{}: store failed: {e}", claim.id);
+            eprintln!("{claim}: store failed: {e}");
         }
     }
 }

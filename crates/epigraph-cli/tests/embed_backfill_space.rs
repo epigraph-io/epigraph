@@ -16,10 +16,10 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use epigraph_cli::embed_backfill::{connect_local_space, embed_and_store, SpaceBackfillSummary};
+use epigraph_cli::embed_backfill::backfill_space;
 use epigraph_core::ClaimId;
-use epigraph_db::{ClaimRepository, ClaimVectorRepository, EmbeddingSpaceRepository};
-use epigraph_embeddings::LoopbackSettings;
+use epigraph_db::{ClaimRepository, EmbeddingSpaceRepository};
+use epigraph_embeddings::{EmbeddingError, EmbeddingService, TokenUsage};
 use sqlx::PgPool;
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
@@ -337,10 +337,10 @@ async fn an_unknown_an_external_and_a_retired_space_are_refused(pool: PgPool) {
     world.assert_refused(&out, "is retired").await;
 }
 
-/// The text of a claim outside the embeddable population is never sent, not
-/// even to the local server. One claim per clause of the selection.
+/// The text of a claim outside the embeddable population when the run starts
+/// is not sent, not even to the local server. One claim per clause of the selection.
 #[sqlx::test(migrations = "../../migrations")]
-async fn text_outside_the_embeddable_population_is_never_sent(pool: PgPool) {
+async fn text_outside_the_embeddable_population_is_not_sent(pool: PgPool) {
     let world = World::new(&pool, MODEL).await;
     let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-population").await;
     let seed = |text: &'static str| viewer_fixture::seed_group_claim(&pool, agent, group, text);
@@ -392,59 +392,162 @@ async fn text_outside_the_embeddable_population_is_never_sent(pool: PgPool) {
     assert_eq!(stored, [owed]);
 }
 
-/// A claim retired or sealed after the selection is skipped, not failed; a
-/// refusal that is not about the claim's state still fails.
+/// What happens to a claim while the run is at the provider.
+#[derive(Clone, Copy)]
+enum Change {
+    Seal,
+    Retire,
+    Telemetry,
+    OptOut,
+}
+
+/// A provider that records every text it is sent and, before it answers for
+/// a text, makes the `changes` listed under it.
+struct ChangesClaims {
+    pool: PgPool,
+    group: Uuid,
+    changes: Vec<(&'static str, Change, Uuid)>,
+    sent: std::sync::Mutex<Vec<String>>,
+}
+
+impl ChangesClaims {
+    fn new(pool: &PgPool, group: Uuid, changes: Vec<(&'static str, Change, Uuid)>) -> Self {
+        Self {
+            pool: pool.clone(),
+            group,
+            changes,
+            sent: std::sync::Mutex::default(),
+        }
+    }
+
+    fn sent(&self) -> Vec<String> {
+        self.sent.lock().expect("sent").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl EmbeddingService for ChangesClaims {
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        self.sent.lock().expect("sent").push(text.to_string());
+        for (_, change, claim) in self.changes.iter().filter(|(during, ..)| *during == text) {
+            match change {
+                Change::Seal => seal(&self.pool, *claim, self.group).await,
+                Change::Retire => retire(&self.pool, *claim).await,
+                Change::Telemetry => {
+                    set(&self.pool, *claim, "labels = ARRAY['telemetry']").await;
+                }
+                Change::OptOut => opt_out(&self.pool, *claim).await,
+            }
+        }
+        Ok(vec![0.6, 0.8, 0.0, 0.0])
+    }
+
+    async fn batch_generate(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        unreachable!("the backfill sends one text at a time")
+    }
+
+    fn dimension(&self) -> usize {
+        4
+    }
+
+    fn token_usage(&self) -> TokenUsage {
+        TokenUsage::default()
+    }
+
+    fn reset_token_usage(&self) {}
+
+    async fn health_check(&self) -> Result<(), EmbeddingError> {
+        Ok(())
+    }
+}
+
+/// Makes `claim` a plan claim of a workflow that opted out of embedding.
+async fn opt_out(pool: &PgPool, claim: Uuid) {
+    let workflow = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, metadata, embed_opt_out) \
+         VALUES ($1, 'opted-out-mid-run', 0, 'goal', '{}'::jsonb, true)",
+    )
+    .bind(workflow)
+    .execute(pool)
+    .await
+    .expect("seed workflow");
+    executes(pool, workflow, claim).await;
+}
+
+const LEAVING: [(&str, Change); 4] = [
+    ("sealed", Change::Seal),
+    ("retired", Change::Retire),
+    ("telemetry", Change::Telemetry),
+    ("opted out", Change::OptOut),
+];
+
+/// A claim that leaves the embedded population after the run selected it, and
+/// before its turn, is neither sent nor stored.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_claim_retired_or_sealed_after_the_selection_is_skipped(pool: PgPool) {
+async fn a_claim_that_leaves_the_population_before_its_turn_is_not_sent(pool: PgPool) {
     let world = World::new(&pool, MODEL).await;
-    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-skip").await;
-    let seed = |text: &'static str| viewer_fixture::seed_group_claim(&pool, agent, group, text);
-    let kept = seed("kept").await;
-    let retired = seed("retired").await;
-    let sealed = seed("sealed").await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-turn").await;
+    let first = viewer_fixture::seed_group_claim(&pool, agent, group, "first").await;
+    let mut changes = Vec::new();
+    for (text, change) in LEAVING {
+        let claim = viewer_fixture::seed_group_claim(&pool, agent, group, text).await;
+        changes.push(("first", change, claim));
+    }
+    let provider = ChangesClaims::new(&pool, group, changes);
 
     let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
-    let rows = ClaimVectorRepository::find_claims_missing(&pool, &viewer, world.space, None, 10)
+    let done = backfill_space(&pool, &viewer, &provider, world.space, 100)
         .await
-        .expect("select");
-    assert_eq!(rows.len(), 3);
-    retire(&pool, retired).await;
-    seal(&pool, sealed, group).await;
+        .expect("run");
+    assert_eq!(provider.sent(), ["first"]);
+    assert_eq!((done.written, done.skipped, done.failed), (1, 4, 0));
+    let stored: Vec<Uuid> = world.stored().await.into_iter().map(|r| r.0).collect();
+    assert_eq!(stored, [first]);
+}
 
-    let space = EmbeddingSpaceRepository::by_name(&pool, SPACE)
-        .await
-        .expect("read space")
-        .expect("registered");
-    let settings = LoopbackSettings {
-        base_url: world.server.uri(),
-        weights_path: world.weights.clone(),
-    };
-    let provider = connect_local_space(&space, &settings)
-        .await
-        .expect("connect");
-    let mut done = SpaceBackfillSummary::default();
-    for claim in &rows {
-        embed_and_store(&pool, &provider, world.space, claim, &mut done).await;
+/// The window that remains: a claim that leaves the population during its own
+/// request has been sent, and its vector is not stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_leaves_the_population_during_its_request_is_not_stored(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-window").await;
+    let first = viewer_fixture::seed_group_claim(&pool, agent, group, "first").await;
+    let mut changes = Vec::new();
+    for (text, change) in LEAVING {
+        let claim = viewer_fixture::seed_group_claim(&pool, agent, group, text).await;
+        changes.push((text, change, claim));
     }
+    let provider = ChangesClaims::new(&pool, group, changes);
+
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let done = backfill_space(&pool, &viewer, &provider, world.space, 100)
+        .await
+        .expect("run");
     assert_eq!(
-        done,
-        SpaceBackfillSummary {
-            written: 1,
-            skipped: 2,
-            failed: 0,
-        }
+        provider.sent(),
+        ["first", "sealed", "retired", "telemetry", "opted out"]
     );
     let stored: Vec<Uuid> = world.stored().await.into_iter().map(|r| r.0).collect();
-    assert_eq!(stored, [kept]);
+    assert_eq!(stored, [first]);
+    assert_eq!((done.written, done.skipped, done.failed), (1, 4, 0));
+}
 
-    // The served vectors have 4 dimensions; this space takes 1536.
+/// A refusal that is not about the claim's state is a failure, not a skip.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_vector_the_space_refuses_is_a_failure(pool: PgPool) {
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-refused").await;
+    viewer_fixture::seed_group_claim(&pool, agent, group, "first").await;
+    let provider = ChangesClaims::new(&pool, group, Vec::new());
+    // The provider's vectors have 4 dimensions; this space takes 1536.
     let other = EmbeddingSpaceRepository::by_name(&pool, "openai-3-small-1536")
         .await
         .expect("read space")
         .expect("seeded by migration 420");
-    let claim = rows.iter().find(|c| c.id == kept).expect("selected");
-    let mut done = SpaceBackfillSummary::default();
-    embed_and_store(&pool, &provider, other.id, claim, &mut done).await;
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let done = backfill_space(&pool, &viewer, &provider, other.id, 100)
+        .await
+        .expect("run");
     assert_eq!((done.written, done.skipped, done.failed), (0, 0, 1));
 }
 

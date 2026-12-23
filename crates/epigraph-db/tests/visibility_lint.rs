@@ -4101,7 +4101,7 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "claim_embedding.rs",
         "store_if_missing",
         "WRITE of one `claim_embeddings` row, returning only whether it was stored. It locks the \
-         claim first and stores nothing for one it can see is retired or sealed. Its authority \
+         claim first and stores nothing for one it can see is not to be embedded. Its authority \
          is the database's: 420's row guard refuses (42501) a session that neither writes the \
          claim's owning group nor is a maintenance session.",
     ),

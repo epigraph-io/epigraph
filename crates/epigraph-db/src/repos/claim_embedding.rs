@@ -76,30 +76,23 @@ pub(crate) const LOCK_CLAIM_TO_RETIRE: &str = "\
      the row is not returned to a caller.\n\
      SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE";
 
-/// A claim that is owed a vector in some space. Its `Debug` leaves the text
-/// out, so that no log line or trace span carries it.
-#[derive(Clone, PartialEq, Eq, FromRow)]
+/// A claim that is owed a vector in some space, and its place in
+/// [`ClaimVectorRepository::find_claims_missing`]'s order. It carries no text:
+/// see [`ClaimVectorRepository::text_if_missing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
 pub struct MissingClaim {
     pub id: Uuid,
-    pub content: String,
     pub created_at: DateTime<Utc>,
 }
 
-impl MissingClaim {
-    /// Its place in [`ClaimVectorRepository::find_claims_missing`]'s order.
-    #[must_use]
-    pub const fn cursor(&self) -> (DateTime<Utc>, Uuid) {
-        (self.created_at, self.id)
-    }
-}
-
-impl std::fmt::Debug for MissingClaim {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MissingClaim")
-            .field("id", &self.id)
-            .field("created_at", &self.created_at)
-            .finish_non_exhaustive()
-    }
+/// The unaliased `claims` row is owed a vector in the space `$1`.
+fn owed_a_vector() -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM claim_embeddings v \
+                      WHERE v.claim_id = claims.id AND v.space_id = $1) \
+         AND {EMBEDDABLE_POPULATION} \
+         AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM}"
+    )
 }
 
 /// Writes and maintenance reads of `claim_embeddings`.
@@ -107,9 +100,13 @@ pub struct ClaimVectorRepository;
 
 impl ClaimVectorRepository {
     /// Current, embeddable claims with no vector in `space`, oldest first and
-    /// only those after the [cursor](MissingClaim::cursor) `after`: the per-space form of
+    /// only those after the claim `after` in that order: the per-space form of
     /// [`ClaimRepository::find_claims_needing_embeddings`](super::claim::ClaimRepository::find_claims_needing_embeddings),
     /// over the same population.
+    ///
+    /// Read each claim's text with [`text_if_missing`](Self::text_if_missing)
+    /// just before it is embedded: a page can take hours, and a claim can leave
+    /// the population meanwhile.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -118,7 +115,7 @@ impl ClaimVectorRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         space: Uuid,
-        after: Option<(DateTime<Utc>, Uuid)>,
+        after: Option<MissingClaim>,
         limit: i64,
     ) -> Result<Vec<MissingClaim>, DbError> {
         debug_assert!(
@@ -130,32 +127,69 @@ impl ClaimVectorRepository {
             "-- VISIBILITY-EXEMPT: the per-space embedding backfill must see every\n\
              -- unembedded row, as `find_claims_needing_embeddings` does. It runs under\n\
              -- SystemReason::EmbeddingBackfill on a maintenance connection.\n\
-             SELECT id, content, created_at FROM claims \
-              WHERE NOT EXISTS (SELECT 1 FROM claim_embeddings v \
-                                 WHERE v.claim_id = claims.id AND v.space_id = $1) \
-                AND {EMBEDDABLE_POPULATION} \
-                AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
+             SELECT id, created_at FROM claims \
+              WHERE {} \
                 AND ($3::timestamptz IS NULL OR (created_at, id) > ($3, $4::uuid)) \
               ORDER BY created_at, id \
-              LIMIT $2"
+              LIMIT $2",
+            owed_a_vector()
         ))
         .bind(space)
         .bind(limit)
-        .bind(after.map(|(created_at, _)| created_at))
-        .bind(after.map(|(_, id)| id))
+        .bind(after.map(|c| c.created_at))
+        .bind(after.map(|c| c.id))
         .fetch_all(executor)
         .await?)
     }
 
+    /// The text to embed `claim` in `space` from, or `None` when it is not owed
+    /// a vector there: the same condition as
+    /// [`find_claims_missing`](Self::find_claims_missing), as of now.
+    ///
+    /// Maintenance only, as that function is: under row security an opted-out
+    /// workflow this session cannot see would not exclude its plan.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn text_if_missing<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim: Uuid,
+        space: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        debug_assert!(
+            viewer.is_bypass(),
+            "text_if_missing reads every workflow's opt-out; a Scoped viewer's row security \
+             would hide an opted-out plan from it"
+        );
+        let sql = viewer.splice(
+            &format!(
+                "SELECT content FROM claims \
+                  WHERE id = $2 AND {} /* {{VISIBILITY:claims}} */",
+                owed_a_vector()
+            ),
+            3,
+        );
+        let mut q = sqlx::query_scalar(&sql).bind(space).bind(claim);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?)
+    }
+
     /// Store `vector` (a pgvector literal) for `claim` in `space`. `true` when
     /// this call stored it; `false` when there was nothing to store: the claim
-    /// already has a vector there, or was retired or sealed since its text was
-    /// read.
+    /// already has a vector there, or left the embedded population since its
+    /// text was read (retired, sealed, marked as telemetry, or made part of the
+    /// plan of a workflow that opted out of embedding).
     ///
     /// The claim is locked in a statement of its own first, as in
     /// [`ClaimRepository::store_embedding_if_unsealed`](super::claim::ClaimRepository::store_embedding_if_unsealed),
     /// so the insert sees a retirement or a seal that committed while this call
-    /// waited. A transaction that stores vectors for several claims takes them
+    /// waited. An opt-out does not lock the claim, so one that commits after the
+    /// insert began is not seen; nor is that of a workflow row security hides.
+    /// A transaction that stores vectors for several claims takes them
     /// in `claim_id` order.
     ///
     /// # Errors
@@ -178,16 +212,20 @@ impl ClaimVectorRepository {
         .bind(claim)
         .fetch_optional(&mut *tx)
         .await?;
-        // Phrased as "not known retired or sealed", so a claim this session
-        // cannot see still reaches the guard and its refusal, not a `false`.
-        let stored = sqlx::query(
+        // Phrased as "not known to be outside the population", so a claim this
+        // session cannot see still reaches the guard and its refusal, not a
+        // `false`.
+        let stored = sqlx::query(&format!(
             "-- VISIBILITY-EXEMPT: WRITE path. 420's row guard authorises the insert.\n\
              INSERT INTO claim_embeddings (claim_id, space_id, vector) \
              SELECT $1::uuid, $2::uuid, $3::vector \
-              WHERE NOT EXISTS (SELECT 1 FROM claims c WHERE c.id = $1 AND c.is_current IS FALSE) \
+              WHERE NOT EXISTS (SELECT 1 FROM claims \
+                                 WHERE id = $1 \
+                                   AND ({EMBEDDABLE_POPULATION} \
+                                        AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM}) IS NOT TRUE) \
                 AND NOT EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = $1) \
-             ON CONFLICT (claim_id, space_id) DO NOTHING",
-        )
+             ON CONFLICT (claim_id, space_id) DO NOTHING"
+        ))
         .bind(claim)
         .bind(space)
         .bind(vector)
@@ -195,22 +233,5 @@ impl ClaimVectorRepository {
         .await?;
         tx.commit().await?;
         Ok(stored.rows_affected() > 0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_missing_claims_debug_output_leaves_its_text_out() {
-        let claim = MissingClaim {
-            id: Uuid::from_u128(7),
-            content: "the private text".to_string(),
-            created_at: DateTime::UNIX_EPOCH,
-        };
-        let shown = format!("{claim:?} {claim:#?}");
-        assert!(!shown.contains("private"), "{shown}");
-        assert!(shown.contains(&claim.id.to_string()), "{shown}");
     }
 }

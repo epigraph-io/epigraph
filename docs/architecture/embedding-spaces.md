@@ -201,7 +201,11 @@ runtime (ONNX Runtime, candle) would have added native or large dependencies; th
 
 3. Fill it: `embed_backfill --space <name> --local-embedding-url http://127.0.0.1:<port>
    --local-embedding-weights <path>`. `--dry-run` counts the claims without contacting the server.
-   A claim retired or sealed during the run counts as skipped, not failed. `--limit` counts stored
+   Each claim's text is read just before its request, under the same conditions as the selection, so
+   a claim retired, sealed, marked as telemetry or opted out of embedding before its turn is not
+   sent. A window of one request remains: a claim that changes while its own request is running has
+   been sent to the local server. The store checks the same conditions, so its vector is not kept.
+   Both cases count as skipped, not failed. `--limit` counts stored
    vectors: a claim that fails is named on stderr and the run goes on to the claims after it, so it
    is tried again by every run but holds up none. A run in which the server stops answering ends.
 
