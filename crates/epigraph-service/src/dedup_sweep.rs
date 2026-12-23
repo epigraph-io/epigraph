@@ -557,7 +557,10 @@ pub struct SweepResponse {
     ///   committed, but the downstream belief re-derivation hit a non-fatal
     ///   error for one claim.
     pub failures: Vec<String>,
-    /// Offset to pass on the next call to continue the sweep.
+    /// Offset to pass on the next call to continue the sweep: `offset` plus
+    /// the claims scanned, less those this page retired at or before its last
+    /// claim (they left the enumeration, so every later claim moved up by one
+    /// for each).
     pub next_offset: i64,
 }
 
@@ -573,8 +576,11 @@ pub struct SweepResponse {
 /// `tests/maintenance_tools_spend_only_the_session.rs` holds that).
 ///
 /// # Errors
-/// A read failure (enumeration, neighbours, hashes). Per-pair write failures
-/// are reported in [`SweepResponse::failures`], never as an `Err`.
+/// A read failure before the first collapse (enumeration, neighbours, hashes).
+/// Per-pair write failures, and a failed count of the claims the page retired
+/// (`next_offset` then takes every one as passed, so the next page may re-read
+/// some claims and skips none), are reported in [`SweepResponse::failures`],
+/// never as an `Err`.
 pub async fn sweep(
     session: &mut epigraph_db::MaintenanceSession<'_>,
     input: &SweepInput,
@@ -702,6 +708,7 @@ pub async fn sweep(
     let mut audit_event_ids: Vec<Uuid> = Vec::new();
     let mut left_to_replay: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
+    let mut retired: Vec<Uuid> = Vec::new();
     if !dry_run {
         for (survivor, duplicates, _) in &exact_clusters {
             for dup in duplicates {
@@ -719,12 +726,38 @@ pub async fn sweep(
                 .await;
                 if r.acted {
                     pairs_marked += 1;
+                    retired.push(*dup);
                 }
                 if r.left_to_replay {
                     left_to_replay.push(format!("{dup} -> {survivor}"));
                 }
                 audit_event_ids.extend(r.applied_event);
                 failures.extend(r.failures);
+            }
+        }
+    }
+
+    // A retired claim leaves the enumeration `next_offset` indexes, so each one
+    // the walk had already passed moves the next page's start back by one.
+    let mut next_offset = offset + candidates.len() as i64;
+    if let (false, Some(last)) = (retired.is_empty(), candidates.last()) {
+        match ClaimRepository::count_retired_through(
+            &mut *conn,
+            viewer,
+            input.agent_scope.as_deref(),
+            input.labels_scope.as_deref(),
+            &retired,
+            last,
+        )
+        .await
+        {
+            Ok(n) => next_offset -= n,
+            Err(e) => {
+                next_offset -= retired.len() as i64;
+                failures.push(format!(
+                    "next_offset: the claims this page retired could not be counted ({e}); \
+                     every one is taken as passed, so the next page may re-read some claims"
+                ));
             }
         }
     }
@@ -750,6 +783,6 @@ pub async fn sweep(
         audit_event_ids,
         left_to_replay,
         failures,
-        next_offset: offset + candidates.len() as i64,
+        next_offset: next_offset.max(0),
     })
 }

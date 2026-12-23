@@ -347,9 +347,13 @@ registered human operator's own rows (to its personal group); rows of
 retired-linked and unlinked authors, and their derived rows, stay world-owned as
 the platform corpus (the walk itself skips them, so a re-run never revisits
 them). In both modes the run re-stamps a world-owned edge that touches a
-non-public claim or evidence endpoint to its endpoints' meet (arm (d) repairs
-such an edge only when one of its endpoint claims moves, and the platform
-corpus never moves). `verify` takes the same flag: without it the check is strict (no
+non-public endpoint, of any type that carries tenancy, to its endpoints' meet
+(arm (d) repairs such an edge only when one of its endpoint claims moves, and
+the platform corpus never moves). An edge that also names an endpoint which no
+longer exists cannot be updated, so the run skips it and prints how many it
+skipped, and `verify` fails on it until an operator deletes it or restores the
+endpoint. `verify` fails on the same edges the run re-stamps, and `run
+--dry-run` prints both counts. `verify` takes the same flag: without it the check is strict (no
 world-owned residue at all); under `platform` it fails only on rows that should
 have moved and REPORTS the platform corpus.
 A claim's author here is the author of its supersede chain's root, not a
