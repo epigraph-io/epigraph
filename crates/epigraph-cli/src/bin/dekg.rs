@@ -223,11 +223,15 @@ enum EvidenceCmd {
 enum AgentCmd {
     /// List all agents
     List,
-    /// Create a new agent
+    /// Register an agent under its own Ed25519 public key
     Create {
+        /// The agent's display name
         name: String,
-        #[arg(long, default_value = "human")]
-        agent_type: String,
+        /// The agent's Ed25519 public key, 64 hex characters. The API
+        /// identifies an agent by this key: registering a key it knows returns
+        /// the agent that has it.
+        #[arg(long, value_parser = parse_public_key)]
+        public_key: String,
     },
 }
 
@@ -476,17 +480,49 @@ async fn main() -> Result<()> {
 // HANDLERS
 // =============================================================================
 
+/// Send one request and parse its answer.
+///
+/// # Errors
+/// The request was not answered, the answer is not a success status (the
+/// error carries the status and the body), or the body is not a `T`. `what`
+/// opens every message.
+async fn send_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    what: &'static str,
+) -> Result<T> {
+    let response = request.send().await.context(what)?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!("{what}: HTTP {status}: {body}");
+    }
+    response
+        .json()
+        .await
+        .with_context(|| format!("{what}: unreadable response body"))
+}
+
+/// Parse `--public-key`: 64 hex characters that decode to an Ed25519 public
+/// key a signature can be checked against. The low-order points, the all-zero
+/// value among them, are refused: no agent holds a private key for one, and a
+/// placeholder would give every agent created with it the same identity.
+fn parse_public_key(value: &str) -> std::result::Result<String, String> {
+    let bytes: [u8; 32] = hex::decode(value)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or("expected 64 hex characters (32 bytes)")?;
+    match ed25519_dalek::VerifyingKey::from_bytes(&bytes) {
+        Ok(key) if !key.is_weak() => Ok(hex::encode(bytes)),
+        _ => Err("not a usable Ed25519 public key".to_string()),
+    }
+}
+
 async fn handle_frame(client: &Client, base: &str, action: FrameCmd) -> Result<()> {
     match action {
         FrameCmd::List { limit, offset } => {
             let url = format!("{base}/api/v1/frames?limit={limit}&offset={offset}");
-            let frames: Vec<FrameResponse> = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse frames response")?;
+            let frames: Vec<FrameResponse> =
+                send_json(client.get(&url), "Failed to read frames response").await?;
 
             println!("{:<36}  {:<30}  {:<5}  Hypotheses", "ID", "Name", "Refs?");
             println!("{}", "-".repeat(90));
@@ -504,13 +540,8 @@ async fn handle_frame(client: &Client, base: &str, action: FrameCmd) -> Result<(
         }
         FrameCmd::Show { id } => {
             let url = format!("{base}/api/v1/frames/{id}");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse frame response")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to read frame response").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         FrameCmd::Create {
@@ -524,14 +555,8 @@ async fn handle_frame(client: &Client, base: &str, action: FrameCmd) -> Result<(
                 "hypotheses": hypotheses,
                 "description": description,
             });
-            let resp: serde_json::Value = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to create frame")?;
+            let resp: serde_json::Value =
+                send_json(client.post(&url).json(&body), "Failed to create frame").await?;
             println!("Frame created:");
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -543,13 +568,8 @@ async fn handle_belief(client: &Client, base: &str, action: BeliefCmd) -> Result
     match action {
         BeliefCmd::Show { claim_id } => {
             let url = format!("{base}/api/v1/claims/{claim_id}/belief");
-            let resp: BeliefResponse = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse belief response")?;
+            let resp: BeliefResponse =
+                send_json(client.get(&url), "Failed to read belief response").await?;
 
             println!("Claim: {}", resp.claim_id);
             println!("  Belief:       {}", fmt_opt(resp.belief));
@@ -568,24 +588,14 @@ async fn handle_belief(client: &Client, base: &str, action: BeliefCmd) -> Result
                 use std::fmt::Write;
                 let _ = write!(url, "&scope_id={sid}");
             }
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse scoped belief")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to read scoped belief").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         BeliefCmd::Compare { claim_id } => {
             let url = format!("{base}/api/v1/claims/{claim_id}/belief/all-scopes");
-            let resp: AllScopesResponse = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse all-scopes response")?;
+            let resp: AllScopesResponse =
+                send_json(client.get(&url), "Failed to read all-scopes response").await?;
 
             println!("Claim: {}", resp.claim_id);
             println!(
@@ -611,13 +621,8 @@ async fn handle_belief(client: &Client, base: &str, action: BeliefCmd) -> Result
             let url = format!(
                 "{base}/api/v1/frames/{frame_id}/claims?sort_by=ignorance&order=desc&limit={limit}"
             );
-            let rows: Vec<FrameClaimRow> = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse frame claims")?;
+            let rows: Vec<FrameClaimRow> =
+                send_json(client.get(&url), "Failed to read frame claims").await?;
 
             println!(
                 "{:<36}  {:>6}  {:>6}  {:>6}  Content",
@@ -645,13 +650,8 @@ async fn handle_divergence(client: &Client, base: &str, action: DivergenceCmd) -
     match action {
         DivergenceCmd::Report { limit } => {
             let url = format!("{base}/api/v1/divergence/top?limit={limit}");
-            let items: Vec<DivergenceResponseItem> = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse divergence response")?;
+            let items: Vec<DivergenceResponseItem> =
+                send_json(client.get(&url), "Failed to read divergence response").await?;
 
             println!(
                 "{:<36}  {:>8}  {:>8}  {:>8}",
@@ -668,13 +668,8 @@ async fn handle_divergence(client: &Client, base: &str, action: DivergenceCmd) -
         }
         DivergenceCmd::Show { claim_id } => {
             let url = format!("{base}/api/v1/claims/{claim_id}/divergence");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse divergence")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to read divergence").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }
@@ -686,44 +681,42 @@ async fn handle_conflict(client: &Client, base: &str, action: ConflictCmd) -> Re
         ConflictCmd::List { limit } => {
             // Fetch frames, then check conflict for each
             let url = format!("{base}/api/v1/frames?limit={limit}");
-            let frames: Vec<FrameResponse> = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse frames")?;
+            let frames: Vec<FrameResponse> =
+                send_json(client.get(&url), "Failed to read frames").await?;
 
             println!(
                 "{:<36}  {:<25}  {:>8}  {:>8}  {:>5}",
                 "Frame ID", "Name", "Avg K", "Max K", "Srcs"
             );
             println!("{}", "-".repeat(90));
+            let mut unread = 0;
             for f in &frames {
                 let conflict_url = format!("{base}/api/v1/frames/{}/conflict", f.id);
-                if let Ok(resp) = client.get(&conflict_url).send().await {
-                    if let Ok(c) = resp.json::<FrameConflictResponse>().await {
-                        println!(
-                            "{:<36}  {:<25}  {:>8}  {:>8}  {:>5}",
-                            c.frame_id,
-                            prefix_on_char_boundary(&f.name, 25),
-                            fmt_opt(c.avg_conflict_k),
-                            fmt_opt(c.max_conflict_k),
-                            c.source_count,
-                        );
+                let conflict: Result<FrameConflictResponse> =
+                    send_json(client.get(&conflict_url), "Failed to read conflict").await;
+                match conflict {
+                    Ok(c) => println!(
+                        "{:<36}  {:<25}  {:>8}  {:>8}  {:>5}",
+                        c.frame_id,
+                        prefix_on_char_boundary(&f.name, 25),
+                        fmt_opt(c.avg_conflict_k),
+                        fmt_opt(c.max_conflict_k),
+                        c.source_count,
+                    ),
+                    Err(e) => {
+                        unread += 1;
+                        eprintln!("frame {}: {e:#}", f.id);
                     }
                 }
+            }
+            if unread > 0 {
+                anyhow::bail!("{unread} of {} frame(s) could not be read", frames.len());
             }
         }
         ConflictCmd::Show { frame_id } => {
             let url = format!("{base}/api/v1/frames/{frame_id}/conflict");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to parse conflict")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to read conflict").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }
@@ -750,14 +743,8 @@ async fn handle_evidence(client: &Client, base: &str, action: EvidenceCmd) -> Re
                 "conflict_threshold": 0.3,
                 "masses": masses,
             });
-            let resp: EvidenceSubmissionResponse = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to submit evidence")?;
+            let resp: EvidenceSubmissionResponse =
+                send_json(client.post(&url).json(&body), "Failed to submit evidence").await?;
 
             println!("Evidence submitted:");
             println!("  Mass function ID: {}", resp.mass_function_id);
@@ -770,13 +757,8 @@ async fn handle_evidence(client: &Client, base: &str, action: EvidenceCmd) -> Re
             let url = format!(
                 "{base}/api/v1/frames/{frame_id}/claims?sort_by=belief&order=desc&limit={limit}"
             );
-            let rows: Vec<FrameClaimRow> = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to list frame claims")?;
+            let rows: Vec<FrameClaimRow> =
+                send_json(client.get(&url), "Failed to list frame claims").await?;
 
             println!("{:<36}  {:>6}  {:>6}  Content", "Claim ID", "Bel", "Pl");
             println!("{}", "-".repeat(90));
@@ -800,30 +782,18 @@ async fn handle_agent(client: &Client, base: &str, action: AgentCmd) -> Result<(
     match action {
         AgentCmd::List => {
             let url = format!("{base}/agents");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to list agents")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to list agents").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
-        AgentCmd::Create { name, agent_type } => {
+        AgentCmd::Create { name, public_key } => {
             let url = format!("{base}/agents");
             let body = serde_json::json!({
-                "name": name,
-                "agent_type": agent_type,
-                "public_key": "0000000000000000000000000000000000000000000000000000000000000000",
+                "display_name": name,
+                "public_key": public_key,
             });
-            let resp: serde_json::Value = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to create agent")?;
+            let resp: serde_json::Value =
+                send_json(client.post(&url).json(&body), "Failed to create agent").await?;
             println!("Agent created:");
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -835,13 +805,8 @@ async fn handle_perspective(client: &Client, base: &str, action: PerspectiveCmd)
     match action {
         PerspectiveCmd::List { agent_id } => {
             let url = format!("{base}/agents/{agent_id}/perspectives");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to list perspectives")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to list perspectives").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         PerspectiveCmd::Create {
@@ -855,14 +820,11 @@ async fn handle_perspective(client: &Client, base: &str, action: PerspectiveCmd)
                 "owner_agent_id": agent_id,
                 "perspective_type": perspective_type,
             });
-            let resp: serde_json::Value = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to create perspective")?;
+            let resp: serde_json::Value = send_json(
+                client.post(&url).json(&body),
+                "Failed to create perspective",
+            )
+            .await?;
             println!("Perspective created:");
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -874,13 +836,8 @@ async fn handle_community(client: &Client, base: &str, action: CommunityCmd) -> 
     match action {
         CommunityCmd::List => {
             let url = format!("{base}/api/v1/communities");
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to list communities")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to list communities").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         CommunityCmd::Create {
@@ -894,14 +851,8 @@ async fn handle_community(client: &Client, base: &str, action: CommunityCmd) -> 
                 "governance_type": governance,
                 "description": description,
             });
-            let resp: serde_json::Value = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to create community")?;
+            let resp: serde_json::Value =
+                send_json(client.post(&url).json(&body), "Failed to create community").await?;
             println!("Community created:");
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
@@ -912,13 +863,8 @@ async fn handle_community(client: &Client, base: &str, action: CommunityCmd) -> 
             let url = format!(
                 "{base}/api/v1/claims/{claim_id}/belief/scoped?scope=community&scope_id={community_id}"
             );
-            let resp: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await?
-                .json()
-                .await
-                .context("Failed to get community belief")?;
+            let resp: serde_json::Value =
+                send_json(client.get(&url), "Failed to get community belief").await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }
