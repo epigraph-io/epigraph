@@ -352,6 +352,7 @@ async fn the_ingest_only_relationships_are_refused_for_every_caller(pool: PgPool
             ((doc, "paper"), (claim, "claim"), "ingested_claim"),
             ((caller, "agent"), (doc, "paper"), "AUTHORED"),
             ((caller, "agent"), (doc, "paper"), "authored"),
+            ((caller, "agent"), (doc, "paper"), "author_replacement"),
         ] {
             let before = edge_count(&pool).await;
             let (status, body) = post_edge(&state, caller, source, target, relationship).await;
