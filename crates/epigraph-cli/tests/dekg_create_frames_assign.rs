@@ -11,9 +11,8 @@
 //!   (`ON CONFLICT DO NOTHING`) is not counted, and its existing binding is
 //!   left as it was;
 //! * a failing insert is an error, not a skip: a frame id that does not exist
-//!   fails the call, and a bad row in the middle of a cluster stops the loop
-//!   there (the rows after it are never attempted; the rows before it are
-//!   taken back by the command's transaction);
+//!   fails the call, and a bad row in the middle of a cluster leaves none of
+//!   the cluster's bindings;
 //! * an index the frame does not have, and so any index of a frame with no
 //!   hypotheses, is refused before anything is written;
 //! * the one call site in `src/bin/dekg.rs` adds the returned count to the
@@ -23,14 +22,11 @@
 //!
 //! # Verified to fail
 //!
-//! Run against three mutations of the function (PR for backlog 02612a76):
-//! counting each attempted row (`+= 1` instead of `rows_affected()`) fails
-//! `conflicting_binding_is_not_counted`; discarding a failed insert and
-//! continuing fails `missing_frame_aborts` and `bad_row_mid_cluster_stops_the_loop`;
-//! finishing the loop and only then returning the first error fails
-//! `bad_row_mid_cluster_stops_the_loop` alone (on the row-after assertion);
-//! keeping only the last row's count (`=` instead of `+=`) fails
-//! `conflicting_binding_is_not_counted`. Swallowing the error at the call site
+//! Counting the assignments passed in instead of the rows written fails
+//! `conflicting_binding_is_not_counted`; discarding a failed insert fails
+//! `missing_frame_aborts` and `bad_row_mid_cluster_binds_nothing`; one insert
+//! per claim outside a transaction fails the latter alone.
+//! Swallowing the error at the call site
 //! (`.await.unwrap_or(0)`) or dropping the count there (`let _n = ...`) fails
 //! `create_frames_call_site_counts_and_propagates`.
 
@@ -107,8 +103,7 @@ async fn bindings_of_frame(pool: &PgPool, frame: Uuid) -> i64 {
 
 /// (a) A claim already bound to the frame is not counted, and its binding is
 /// not overwritten; the new claims are written with the index they were given
-/// and counted across the whole loop (two new rows, so a count that keeps only
-/// the last row's `rows_affected()` is caught too).
+/// and counted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn conflicting_binding_is_not_counted(pool: PgPool) {
     let agent = seed_agent(&pool).await;
@@ -173,12 +168,10 @@ async fn missing_frame_aborts(pool: PgPool) {
     assert_eq!(bindings_of_frame(&pool, missing).await, 0);
 }
 
-/// (c) A bad row in the middle of a cluster stops the loop: the row before it
-/// stays written and the row after it is never attempted. Distinguishes
-/// "abort at once" from "keep looping and return the first error at the end",
-/// which (b) cannot (there every row fails, so both shapes write nothing).
+/// (c) A bad row in the middle of a cluster fails the call, and neither the
+/// good row before it nor the one after it is bound.
 #[sqlx::test(migrations = "../../migrations")]
-async fn bad_row_mid_cluster_stops_the_loop(pool: PgPool) {
+async fn bad_row_mid_cluster_binds_nothing(pool: PgPool) {
     let agent = seed_agent(&pool).await;
     let frame = seed_frame(&pool, "dekg-assign-mid-cluster").await;
     let a = seed_claim(&pool, agent, "dekg assign mid-cluster A").await;
@@ -191,17 +184,7 @@ async fn bad_row_mid_cluster_stops_the_loop(pool: PgPool) {
         got.is_err(),
         "a claim id that does not exist must fail the call, got {got:?}"
     );
-    assert_eq!(
-        binding(&pool, a, frame).await,
-        Some(Some(0)),
-        "the row before the failure stays written"
-    );
-    assert_eq!(
-        binding(&pool, c, frame).await,
-        None,
-        "the row after the failure is never attempted"
-    );
-    assert_eq!(bindings_of_frame(&pool, frame).await, 1);
+    assert_eq!(bindings_of_frame(&pool, frame).await, 0);
 }
 
 /// An index the frame does not have is refused before any insert, the valid
@@ -237,8 +220,8 @@ async fn zero_hypotheses_is_refused(pool: PgPool) {
 /// (which returns `Result`, so the command exits non-zero). The tests above pin
 /// the library function; this pins the call site, whose error path they cannot
 /// reach: the end-to-end run in `tests/dekg_migrate_verbs.rs` only sees a
-/// clustering whose writes all succeed, or fail as a whole. A source check, so it runs without a
-/// database.
+/// clustering whose writes all succeed, or fail as a whole. A source check, so
+/// it runs without a database.
 #[test]
 fn create_frames_call_site_counts_and_propagates() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/dekg.rs"))

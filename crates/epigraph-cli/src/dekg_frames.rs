@@ -15,14 +15,43 @@
 //!   not counted;
 //! * a failed insert (a frame or claim that does not exist, a refused row)
 //!   stops the run with an error, and the caller's transaction takes the frame
-//!   and every earlier binding back with it.
+//!   back with it.
 //!
 //! `tests/dekg_create_frames_assign.rs` pins the write on a fresh database,
 //! `tests/dekg_migrate_verbs.rs` the whole command.
 
 use anyhow::{Context, Result};
 use sqlx::PgConnection;
+use std::collections::HashSet;
 use uuid::Uuid;
+
+/// The claims of `claim_ids` that a frame may quote and bind (public and
+/// current), locked until the caller's transaction ends.
+///
+/// `FOR SHARE` conflicts with any update of the claim. Without it a claim
+/// restricted between this read and the commit would keep a public binding:
+/// the restriction carries over to the bindings it can see, and an uncommitted
+/// one is not among them. The rows are locked in id order, as the writes that
+/// restrict, share or publish a batch of claims do, so two of them wait for
+/// each other instead of deadlocking.
+///
+/// # Errors
+/// The read fails.
+pub async fn lock_qualifying_claims(
+    conn: &mut PgConnection,
+    claim_ids: &[Uuid],
+) -> Result<HashSet<Uuid>> {
+    let locked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM claims \
+          WHERE id = ANY($1) AND is_current AND visibility = 'public' \
+          ORDER BY id FOR SHARE",
+    )
+    .bind(claim_ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("lock the cluster's claims")?;
+    Ok(locked.into_iter().collect())
+}
 
 /// The index of the hypothesis closest to `claim`, by Euclidean distance
 /// between embeddings. A tie goes to the lower index. `None` when there is no
@@ -51,15 +80,14 @@ pub fn cluster_count_score(mean_squared_distance: f64, k: usize) -> f64 {
 
 /// Bind each `(claim_id, hypothesis_index)` of one cluster to `frame_id`.
 ///
-/// Each insert is `ON CONFLICT DO NOTHING`, and the return value is the number
-/// of rows actually inserted. `conn` is the transaction that created the
-/// frame.
+/// One statement, `ON CONFLICT DO NOTHING`; the return value is the number of
+/// rows actually inserted. `conn` is the transaction that created the frame
+/// and locked the claims, so what is written here does not wait on a round
+/// trip per claim while other writers wait on the claims.
 ///
 /// # Errors
-/// An index is not one of the frame's `hypothesis_count` hypotheses (checked
-/// for every assignment before anything is written), or an insert fails. The
-/// first failure is returned at once and none after it is attempted; the
-/// caller must roll back.
+/// An index is not one of the frame's `hypothesis_count` hypotheses, or the
+/// insert fails. Nothing is written then.
 pub async fn assign_claims_to_frame(
     conn: &mut PgConnection,
     frame_id: Uuid,
@@ -72,21 +100,25 @@ pub async fn assign_claims_to_frame(
              {hypothesis_count}"
         );
     }
-    let mut inserted_total = 0u64;
-    for (claim_id, index) in assignments {
-        let inserted = sqlx::query(
-            "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) \
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-        )
-        .bind(claim_id)
-        .bind(frame_id)
-        .bind(i32::try_from(*index).context("hypothesis index")?)
-        .execute(&mut *conn)
-        .await
-        .context("insert claim_frames assignment")?;
-        inserted_total += inserted.rows_affected();
-    }
-    Ok(inserted_total)
+    let claim_ids: Vec<Uuid> = assignments.iter().map(|(id, _)| *id).collect();
+    let indexes = assignments
+        .iter()
+        .map(|(_, index)| i32::try_from(*index))
+        .collect::<Result<Vec<i32>, _>>()
+        .context("hypothesis index")?;
+    let inserted = sqlx::query(
+        "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) \
+         SELECT a.claim_id, $2, a.hypothesis_index \
+           FROM unnest($1::uuid[], $3::int[]) AS a(claim_id, hypothesis_index) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&claim_ids)
+    .bind(frame_id)
+    .bind(&indexes)
+    .execute(&mut *conn)
+    .await
+    .context("insert claim_frames assignment")?;
+    Ok(inserted.rows_affected())
 }
 
 #[cfg(test)]
