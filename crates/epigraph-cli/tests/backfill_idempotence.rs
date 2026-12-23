@@ -1632,13 +1632,15 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// re-states none of them, but its vector store references 420's
 /// `embedding_spaces`, so its runbook goes before 420's.
 /// 470's follow triggers name columns that 426's and 405's undos drop, so its
-/// runbook goes before theirs.
+/// runbook goes before theirs. 476 re-states 406's paper step, so its runbook
+/// goes first of all.
 ///
 /// Each runbook is named by its full literal path: the CI shard planner maps
 /// a literal path to the file it names, and a bare directory literal would
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
+        "../../docs/runbooks/476-undo.sql",
         "../../docs/runbooks/456-undo.sql",
         "../../docs/runbooks/455-undo.sql",
         "../../docs/runbooks/430-undo.sql",

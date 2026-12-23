@@ -3251,6 +3251,20 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // and `edges` are RLS-filtered: it refuses (PTM05) or leaves edges
     // unmoved, counted in its report (loud).
     ("epigraph_revert_paper_merge", 406),
+    // 476: the widening acts' author step. Under a non-member owner its reads
+    // of `agents` and `edges` are RLS-filtered: it misses a candidate (fail
+    // CLOSED: the author node stays private) or refuses the act (42501, loud).
+    ("epigraph_widen_act_authors", 476),
+    // 476: the merged-author redirect. Under a non-maintenance owner it holds
+    // no privilege on `agent_merges` (42501, loud); under one that does and
+    // is not a member it reads only the session's agents (fail CLOSED: an old
+    // id resolves to nothing).
+    ("epigraph_agent_merged_into", 476),
+    // 476: the operator's named merge and the merge revert. Under a
+    // non-member owner their writes of `agents` and `edges` are RLS-filtered:
+    // they refuse, or leave edges unmoved, counted in their report (loud).
+    ("epigraph_merge_authors", 476),
+    ("epigraph_revert_agent_merge", 476),
     // 417 (backlog d24e7189), the factor mint 217's edge trigger now calls
     // and the trigger that mints a factor when a candidate edge or endpoint is
     // committed. Both write `factors`, on which the application role holds no
@@ -5280,6 +5294,33 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_revert_paper_merge",
         "public.epigraph_revert_paper_merge(uuid, text)",
+        false,
+    ),
+    // 476: called only from the paper step's maintenance-owned frame; an app
+    // grant would let the request DSN widen any group's author record.
+    (
+        "epigraph_widen_act_authors",
+        "public.epigraph_widen_act_authors(uuid[], uuid[], uuid[], uuid, text, text)",
+        false,
+    ),
+    // 476: a merged author's old id resolves through it on the request DSN,
+    // for a caller who may read both rows.
+    (
+        "epigraph_agent_merged_into",
+        "public.epigraph_agent_merged_into(uuid)",
+        true,
+    ),
+    // 476: merging two author records by name and reverting a merge are
+    // maintenance acts; an app grant would let the request DSN re-point the
+    // edges of any author record.
+    (
+        "epigraph_merge_authors",
+        "public.epigraph_merge_authors(uuid, uuid, text)",
+        false,
+    ),
+    (
+        "epigraph_revert_agent_merge",
+        "public.epigraph_revert_agent_merge(uuid, text)",
         false,
     ),
     // 410: the custodial frame delete. A maintenance verb (`delete-frames`);

@@ -530,10 +530,14 @@ async fn writer_scope_catalog(
 async fn the_256_undo_restores_166s_writer_scope(pool: PgPool) {
     let undo = repo_text("docs/runbooks/256-undo.sql");
     let migration = repo_text("migrations/256_derived_writer_scope_read_committed.sql");
+    sqlx::raw_sql(&repo_text("docs/runbooks/476-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("476's undo applies first (476 re-states 406's paper step)");
     sqlx::raw_sql(&repo_text("docs/runbooks/456-undo.sql"))
         .execute(&pool)
         .await
-        .expect("456's undo applies first (456 re-states 455's share, newest first)");
+        .expect("456's undo applies next (456 re-states 455's share)");
     sqlx::raw_sql(&repo_text("docs/runbooks/455-undo.sql"))
         .execute(&pool)
         .await
