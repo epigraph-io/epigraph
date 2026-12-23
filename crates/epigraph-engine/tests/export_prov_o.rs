@@ -651,3 +651,68 @@ async fn every_id_expands_to_an_absolute_record_iri(pool: PgPool) {
         "{doc}"
     );
 }
+
+/// Close the edge's validity window, as a retraction does.
+async fn retract_edge(pool: &PgPool, edge: Uuid) {
+    let n = sqlx::query("UPDATE edges SET valid_to = now() - interval '1 hour' WHERE id = $1")
+        .bind(edge)
+        .execute(pool)
+        .await
+        .expect("retract edge")
+        .rows_affected();
+    assert_eq!(n, 1, "the edge to retract must exist");
+}
+
+/// The export states the edges in force. A retracted `derived_from` brings in
+/// no ancestor, a retracted `supersedes` no predecessor, and a retracted edge
+/// between two exported claims is not a relation; the same edges in force are
+/// all there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retracted_edge_is_not_exported(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "prov-retracted").await;
+    let root = fixture::seed_public_claim(&pool, agent, "retracted root").await;
+    let parent = fixture::seed_public_claim(&pool, agent, "retracted parent").await;
+    let gone_parent = fixture::seed_public_claim(&pool, agent, "retracted ancestor").await;
+    let gone_prior = fixture::seed_public_claim(&pool, agent, "retracted predecessor").await;
+    public_edge(&pool, parent, root, "derived_from").await;
+    let ancestor = public_edge(&pool, gone_parent, root, "derived_from").await;
+    let supersedes = public_edge(&pool, root, gone_prior, "supersedes").await;
+    let between = public_edge(&pool, parent, root, "uses_evidence").await;
+
+    let viewer = fixture::public_viewer(&pool).await;
+    let before = export_as(&pool, &viewer, root, 5, None).await;
+    assert_eq!(
+        entity_set(&before),
+        claim_set(&[root, parent, gone_parent, gone_prior]),
+        "CALIBRATION: every edge in force is followed: {before}"
+    );
+    let relation_ids = |doc: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        doc["relations"]
+            .as_array()
+            .expect("relations")
+            .iter()
+            .filter(|r| r["@type"] == "prov:Relation")
+            .map(|r| r["@id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(relation_ids(&before).len(), 4, "CALIBRATION: {before}");
+
+    for edge in [ancestor, supersedes, between] {
+        retract_edge(&pool, edge).await;
+    }
+    let after = export_as(&pool, &viewer, root, 5, None).await;
+    assert_eq!(
+        entity_set(&after),
+        claim_set(&[root, parent]),
+        "a claim reached only over a retracted edge is not in the export: {after}"
+    );
+    let left = relation_ids(&after);
+    assert_eq!(
+        left.len(),
+        1,
+        "only the relation in force is stated: {after}"
+    );
+    for edge in [ancestor, supersedes, between] {
+        assert!(!left.contains(&format!("edge:{edge}")), "{after}");
+    }
+}
