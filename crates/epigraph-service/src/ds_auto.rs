@@ -869,6 +869,11 @@ pub async fn auto_wire_ds_update_filed_on(
     seed_truth_prior: bool,
     file_on: Option<Uuid>,
 ) -> Result<DsAutoResult, String> {
+    // Before anything is read: the prior, the clamp and the fold all belong to
+    // one writer of this claim at a time (backlog a9fb90d0).
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(|e| format!("lock claim: {e}"))?;
     if let Some(status_frame) = file_on {
         return wire_evidence_on_status_frame(
             conn,

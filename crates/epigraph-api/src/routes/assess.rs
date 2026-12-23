@@ -475,6 +475,10 @@ pub async fn assess_claim(
     .map_err(|e| ApiError::InternalError {
         message: format!("lock assessment slot: {e}"),
     })?;
+    // Then the claim's row, before any BBA of it is read or written: another
+    // writer of this claim's belief waits, and folds this assessment too
+    // (backlog a9fb90d0).
+    epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, &viewer, claim_id).await?;
     let replaced = |row: &epigraph_db::MassFunctionRow, retired: bool| {
         let old = MassFunction::from_json_masses(ds_frame.clone(), &row.masses).ok();
         ReplacedAssessment {

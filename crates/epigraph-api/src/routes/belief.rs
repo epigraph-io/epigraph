@@ -1658,6 +1658,12 @@ pub async fn submit_evidence(
         }
     }
 
+    // 5a''. One writer of this claim's belief at a time, from before the reads
+    //       of 5a' to the commit: an overlapping submission waits here and
+    //       then folds this one's BBA too (backlog a9fb90d0).
+    epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, &viewer, request.claim_id)
+        .await?;
+
     // 5b. Store the individual BBA (with optional perspective).
     //     The masses are the reliability-discounted ones (step 4), which the
     //     REST readers of `'discount'` rows (`get_pignistic`, 18b's velocity

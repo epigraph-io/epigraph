@@ -1265,6 +1265,7 @@ const DS_UPDATE_STEPS: &[&str] = &[
     "get_by_name",
     "get_for_claim_binary_frames",
     "intra_evidence_locality_factor",
+    "lock claim",
     "parse stored BBA",
     "serialize BBA",
     "store BBA",
@@ -1589,6 +1590,13 @@ pub async fn update_with_evidence(
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, author, "update_with_evidence")
             .await?;
+
+    // One writer of this claim's belief at a time, from before the first read
+    // (`before`, the prior belief) to the commit: an overlapping submission
+    // waits here and then folds this one's BBA too (backlog a9fb90d0).
+    epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, claim_id)
+        .await
+        .map_err(internal_error)?;
 
     // Read the claim through the caller's viewer on THIS stamped transaction,
     // before anything is written, as `submit_ds_evidence` does. Not on

@@ -380,6 +380,11 @@ async fn refold_binary_cache(
     // frame owns. The owner is resolved after the BBA is stored, so a claim
     // whose only input is this BBA gets `binary_truth`. The BBA is stored
     // either way, so the outcome is still `Wired`.
+    // Under the claim's row lock, so the fold misses no BBA a concurrent
+    // writer of this claim commits (backlog a9fb90d0).
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, target_id)
+        .await
+        .map_err(|e| format!("lock claim: {e}"))?;
     let owner = MassFunctionRepository::cache_owner_frame_for_claim(&mut *conn, viewer, target_id)
         .await
         .map_err(|e| format!("cache_owner_frame_for_claim: {e}"))?;
@@ -952,6 +957,12 @@ pub async fn recompute_claim_belief_binary(
 /// BBAs, so `recompute_beliefs` counted a fold that emptied without a write
 /// as a recompute and a frame write.
 ///
+/// Takes the claim's row lock before it reads anything
+/// (`MassFunctionRepository::lock_claim_for_refold`), held until the caller's
+/// transaction ends, so two refolds of one claim run one after the other. A
+/// caller that also stores or retracts a BBA of the claim takes that lock
+/// itself, before the store.
+///
 /// # Errors
 /// String error if the frame row can't be loaded, the frame's hypothesis
 /// list can't be parsed into a `FrameOfDiscernment`, or any DS combination
@@ -962,6 +973,9 @@ pub async fn recompute_claim_belief_on_frame(
     claim_id: Uuid,
     frame_id: Uuid,
 ) -> Result<bool, String> {
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(|e| format!("lock claim: {e}"))?;
     let row = FrameRepository::get_by_id(&mut *conn, viewer, frame_id)
         .await
         .map_err(|e| format!("frame get_by_id: {e}"))?
@@ -2217,6 +2231,9 @@ pub async fn recompute_claim_cached_belief(
     viewer: &epigraph_db::visibility::Viewer,
     claim_id: Uuid,
 ) -> Result<bool, String> {
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(|e| format!("lock claim: {e}"))?;
     let Some(owner) =
         MassFunctionRepository::cache_owner_frame_for_claim(&mut *conn, viewer, claim_id)
             .await
@@ -2269,6 +2286,9 @@ pub async fn recompute_widened_claim_cached_belief(
     viewer: &epigraph_db::visibility::Viewer,
     claim_id: Uuid,
 ) -> Result<bool, String> {
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(|e| format!("lock claim: {e}"))?;
     let Some(owner) =
         MassFunctionRepository::cache_owner_frame_keeping_recorded(&mut *conn, viewer, claim_id)
             .await

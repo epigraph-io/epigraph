@@ -1808,6 +1808,11 @@ pub async fn report_workflow_outcome(
         crate::claim_helper::begin_author_stamped_tx(server, author, "report_workflow_outcome")
             .await?;
 
+    // Before the first read, as `update_with_evidence` takes it.
+    epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, workflow_id)
+        .await
+        .map_err(internal_error)?;
+
     // ── MIGRATION 114: A NON-OWNER REPORTING ON A PUBLIC WORKFLOW CLAIM ──
     //
     // Most legacy flat workflow claims are public and owned by a group no

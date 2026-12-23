@@ -63,6 +63,12 @@
 //! discard a live cross-frame result. They are reported under
 //! [`CascadeReport::unchanged`], so the caller can see the cache was kept.
 //!
+//! **Lock order.** Each edge's holders are locked (their `claims` rows, in id
+//! order) before the edge's BBAs are deleted, and each target before it is
+//! refolded or vacated ([`MassFunctionRepository::lock_claim_for_refold`]): the
+//! claim first, then its BBAs, as the evidence writers, a BBA retraction and a
+//! seal take them.
+//!
 //! # Structural discipline
 //!
 //! Mirrors the in-repo precedent
@@ -589,6 +595,11 @@ async fn invalidate_and_rewire(
                 return queued;
             }
         };
+        if let Err(e) = lock_holders(&mut sp, viewer, &[*target_id]).await {
+            report.note_error(&format!("lock claim {target_id} for edge {edge_id}"), e);
+            let _ = sp.rollback().await;
+            continue;
+        }
         let deleted = match MassFunctionRepository::delete_for_edge(&mut *sp, *edge_id).await {
             Ok(n) => n,
             Err(e) => {
@@ -794,6 +805,11 @@ async fn invalidate_only(
                 return queued;
             }
         };
+        if let Err(e) = lock_holders(&mut sp, viewer, holders).await {
+            report.note_error(&format!("lock the holders of stayed edge {edge_id}"), e);
+            let _ = sp.rollback().await;
+            continue;
+        }
         let mut images = Vec::new();
         let removed = match &delete {
             InertDelete::EdgePerspective => {
@@ -1025,6 +1041,21 @@ async fn repair_one(
     outcome
 }
 
+/// Lock `holders`' claim rows, in ascending id order, before BBAs they hold
+/// are deleted (the module doc's lock order).
+async fn lock_holders(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    holders: &[Uuid],
+) -> Result<(), epigraph_db::DbError> {
+    let mut ids = holders.to_vec();
+    ids.sort_unstable();
+    for id in ids {
+        MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, id).await?;
+    }
+    Ok(())
+}
+
 /// Refold `target_id`'s cache for a repair, on the frame its edge BBAs sit on.
 ///
 /// A HYPOTHESIS files its edge BBAs on its status frame (backlog 4146768d,
@@ -1106,6 +1137,12 @@ async fn repair_targets(
                 return;
             }
         };
+        if let Err(e) = lock_holders(&mut sp, viewer, &[target_id]).await {
+            report.targets.push(target_id);
+            report.note_error(&format!("lock claim {target_id}"), e);
+            let _ = sp.rollback().await;
+            continue;
+        }
         let ok = match refold_repair_target(&mut sp, viewer, frame_id, target_id).await {
             Ok(true) => {
                 report.targets.push(target_id);
