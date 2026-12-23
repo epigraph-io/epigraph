@@ -15,17 +15,32 @@
 //!    the lineage.
 //! 3. A PUBLIC container (a new generation of a public lineage, a step added
 //!    to a public plan) stays public: in the container's own owner group when
-//!    the caller writes it, else in the caller's own group (steps 4, 5), with
+//!    the caller writes it, else in the caller's own group (step 4), with
 //!    the parent link (`parent_id`, the `variant_of` edge) kept by the plan walk.
-//! 4. Otherwise the caller's ONE team group: exactly one live non-personal
-//!    writer or admin membership
-//!    (`GroupMembershipRepository::live_team_writer_groups_conn`):
-//!    `('group', team)`.
-//! 5. Otherwise the owner group of the caller's own default declaration
-//!    (`ClaimRepository::default_decl_for_author`): its personal group, or its
-//!    operator's for an operated agent, `('group', that group)`. Its refusals
-//!    stand (`OPL01` for an unbound author, `OPL02` for an operated agent its
-//!    operator does not let write there).
+//! 4. Otherwise what a CLAIM the caller submits without naming a visibility
+//!    gets, asked of the same resolver
+//!    (`ClaimRepository::resolve_visibility_choice` with
+//!    `VisibilityChoice::Default`; `docs/tenancy/claim-visibility-controls.md`
+//!    section 3.2): a private default first, then the caller's default team,
+//!    its live human's default team, its only writable team, else private. A
+//!    team is `('group', team)`; private is `('group', home)`, `home` being the
+//!    owner group of the caller's own default declaration
+//!    (`ClaimRepository::default_decl_for_author`: its personal group, or its
+//!    operator's for an operated agent), whose refusals stand (`OPL01` for an
+//!    unbound author, `OPL02` for an operated agent its operator does not let
+//!    write there).
+//!
+//! ONE DIFFERENCE from a claim: a team the caller writes only through its live
+//! human (the claims path's `TeamWriteGrant`) is not used. Every later write to
+//! a plan (a step, a new generation) needs the caller's OWN live membership of
+//! the plan's group, so a plan there could not be edited by its author. It
+//! lands private instead, and says why. The same holds for a team the session
+//! stamp does not write (a membership granted during the request).
+//!
+//! Whenever step 4 lands an undeclared new workflow in private,
+//! [`CallerOwner::note`] says so and why; every entry point returns it. The
+//! row, its claims and its edges take the one answer, so a plan is never split
+//! between a team and a personal group by its defaults.
 //!
 //! An undeclared new workflow is therefore readable only by its owner group
 //! (the team, or the person): public only when the caller asks for it.
@@ -39,17 +54,20 @@ use crate::error::IngestExecutorError;
 pub enum OwnerSource {
     /// The existing public workflow or lineage's own owner group.
     Container,
-    /// The caller's one live team group.
+    /// The team the caller's writes default to.
     Team,
-    /// The caller's own default declaration (personal, or its operator's).
+    /// The caller's home group (personal, or its operator's).
     Default,
 }
 
 /// The tenancy the rows of a caller-authored workflow write take.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerOwner {
     pub decl: epigraph_core::TenancyDecl,
     pub source: OwnerSource,
+    /// Set exactly when nothing was declared and the write fell back to
+    /// private: what happened and why, for the response.
+    pub note: Option<String>,
 }
 
 /// Whether `caller` writes `group` NOW, on `conn` (the write's own
@@ -77,7 +95,7 @@ pub async fn caller_writes_group_now(
 }
 
 /// Resolve the tenancy of a caller-authored workflow write with no declared
-/// tenancy and no group-private container (the module doc's steps 3 to 5).
+/// tenancy and no group-private container (the module doc's steps 3 and 4).
 /// `public_container` is the owner group of the PUBLIC workflow or lineage
 /// the write extends, if any: the rows stay public. With none they are
 /// private to the caller's own owner group. Runs on the write's own
@@ -96,38 +114,94 @@ pub async fn resolve_caller_owner(
             return Ok(CallerOwner {
                 decl: epigraph_core::TenancyDecl::public(group),
                 source: OwnerSource::Container,
+                note: None,
             });
         }
     }
-    let (own, source) = callers_own_decl(&mut *conn, caller).await?;
-    let decl = match own.owner_group_bind() {
-        // A public container keeps its visibility wherever it lands.
-        Some(group) if public_container.is_some() => epigraph_core::TenancyDecl::public(group),
-        Some(group) => epigraph_core::TenancyDecl::group(group),
-        // A declaration that names no owner group: passed through as is.
-        None => own,
+    let (group, source, why) = match callers_default(&mut *conn, caller).await? {
+        CallerDefault::Team(team) => (Some(team), OwnerSource::Team, None),
+        CallerDefault::Home(why) => (
+            epigraph_db::ClaimRepository::default_decl_for_author(&mut *conn, caller)
+                .await?
+                .owner_group_bind(),
+            OwnerSource::Default,
+            Some(why),
+        ),
     };
-    Ok(CallerOwner { decl, source })
+    let group = group.ok_or_else(|| epigraph_db::DbError::InvalidData {
+        reason: "default_decl_for_author returned an inherited declaration".to_string(),
+    })?;
+    Ok(if public_container.is_some() {
+        // A public container keeps its visibility wherever it lands.
+        CallerOwner {
+            decl: epigraph_core::TenancyDecl::public(group),
+            source,
+            note: None,
+        }
+    } else {
+        CallerOwner {
+            decl: epigraph_core::TenancyDecl::group(group),
+            source,
+            note: why.map(|why| private_note(&why)),
+        }
+    })
 }
 
-/// The caller's OWN declaration: its one live team group (`Team`), else its
-/// default declaration (`Default`: its personal group, or its operator's).
-async fn callers_own_decl(
+/// Where the caller's undeclared writes go, before its home group is asked for.
+enum CallerDefault {
+    Team(Uuid),
+    /// Its home group, and why no team was used.
+    Home(String),
+}
+
+/// The claims resolver's answer for `caller`, less a team the caller could not
+/// go on writing the plan in (the module doc's one difference).
+async fn callers_default(
     conn: &mut sqlx::PgConnection,
     caller: Uuid,
-) -> Result<(epigraph_core::TenancyDecl, OwnerSource), IngestExecutorError> {
-    let teams =
-        epigraph_db::GroupMembershipRepository::live_team_writer_groups_conn(&mut *conn, caller)
-            .await?;
-    if let [team] = teams.as_slice() {
-        if epigraph_db::GroupMembershipRepository::session_can_write_group_conn(&mut *conn, *team)
+) -> Result<CallerDefault, IngestExecutorError> {
+    use epigraph_db::ChoiceResolution;
+    let resolved = epigraph_db::ClaimRepository::resolve_visibility_choice(
+        &mut *conn,
+        caller,
+        epigraph_core::VisibilityChoice::Default,
+    )
+    .await?;
+    Ok(match resolved {
+        ChoiceResolution::Team {
+            group,
+            grant: Some(_),
+        } => CallerDefault::Home(format!(
+            "your default team {group} is one you write only through your operator, where you \
+             could not edit the workflow afterwards"
+        )),
+        ChoiceResolution::Team { group, grant: None } => {
+            if epigraph_db::GroupMembershipRepository::session_can_write_group_conn(
+                &mut *conn, group,
+            )
             .await?
-        {
-            return Ok((epigraph_core::TenancyDecl::group(*team), OwnerSource::Team));
+            {
+                CallerDefault::Team(group)
+            } else {
+                CallerDefault::Home(format!(
+                    "this session does not write your default team {group} yet (retry the call)"
+                ))
+            }
         }
-    }
-    Ok((
-        epigraph_db::ClaimRepository::default_decl_for_author(&mut *conn, caller).await?,
-        OwnerSource::Default,
-    ))
+        ChoiceResolution::Home { fallback, .. } => CallerDefault::Home(
+            fallback.map_or_else(|| "none was resolved".to_string(), |why| why.to_string()),
+        ),
+    })
+}
+
+/// The response note of an undeclared workflow that landed private. It names
+/// `tenancy` as the remedy and not `share_claims_with_team`, which moves
+/// claims and leaves the `workflows` row behind.
+fn private_note(why: &str) -> String {
+    format!(
+        "no tenancy was declared and {why}, so this workflow (its row, steps and edges) is \
+         PRIVATE (readable only by your home group). To choose, declare `tenancy` with a group \
+         you write, or set a default team you write yourself (set_default_group), before you \
+         ingest a workflow; share_claims_with_team moves claims only, not the workflow"
+    )
 }

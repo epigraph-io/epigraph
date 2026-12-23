@@ -34,8 +34,8 @@
 //!   group.
 //! * A lineage with generations the caller cannot read is not written at all
 //!   (migration 202), re-ingests included.
-//! * Without `tenancy`: public, no `reused_items` key, owned by the caller's
-//!   one team group (else its default group).
+//! * Without `tenancy`: no `reused_items` key, and the owner and visibility an
+//!   undeclared claim of the caller gets (here its only team, group-private).
 //!
 //! # The ownership the tests use: the operator group, and a team group
 //!

@@ -93,6 +93,7 @@ back. Migration 062 forbids that pairing outright with
 |---|---|
 | Pre-existing rows (the one-shot backfill) | the **author's personal group**, `visibility = 'public'` — plan D2. Those rows were already world-readable, so declaring `public` is a no-op, not a new disclosure. |
 | A new claim from an authenticated principal | the principal's declared write target |
+| A new workflow (its row, claims and `executes` edges) that declares no `tenancy` | what an undeclared claim of the caller gets. See [claim visibility controls](tenancy/claim-visibility-controls.md), section 3.7 |
 | A claim-derived row (`evidence`, `triples`, …) | inherited from the parent claim by 070 arm (c), at insert |
 | A visibility change on a claim | propagated to 17 derived tables, `harvester_fragments` and `edges` by 070 arm (d), in the same transaction |
 | A `harvester_fragments` row whose provenance row arrives later | stamped from the cited claim by **089**, when the `harvester_claim_provenance` row linking them is inserted — but only if the fragment is still unstamped. With several citing claims the most restrictive wins (**218**). See the note below the table. |

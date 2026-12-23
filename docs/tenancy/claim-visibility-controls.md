@@ -219,9 +219,9 @@ declaration into `create_claim_idempotent`.
 
 These keep `default_decl_for_author` (public over the home group):
 
-* the system-agent and registry writers: workflow ingest, which already has its own `tenancy`
-  parameter; conventions; policies and challenges; hypothesis; and the CLI binaries other than
-  the operator `ingest-document` CLI (section 3.1);
+* the system-agent and registry writers: conventions; policies and challenges; hypothesis; and
+  the CLI binaries other than the operator `ingest-document` CLI (section 3.1). (Workflow ingest
+  was in this list. It now follows section 3.2: see 3.7);
 * `TenancyDecl` and the `Visibility` vocabulary;
 * the database's widening, sealed and owner-immutability guards.
 
@@ -283,6 +283,37 @@ team-or-private, where it used to write public:
 * A home group minted mid-request (an author's first write) is not in the viewer resolved at
   request start. `create_claim_core`, `persist_packet` and MCP `claim_helper::write_viewer`
   re-resolve the viewer once in that case, so the dedup find and the DS wiring see the row.
+
+### 3.7 Workflows, and the other record types
+
+A workflow write that declares no `tenancy` (`ingest_workflow`, `store_workflow` and their REST
+routes) asks the resolver of section 3.2 what an undeclared claim would get. The row, its claims
+and its edges take that one answer (`epigraph-ingest-executor/src/owner.rs`). A new generation,
+or a step added to a plan, keeps the plan's own tenancy. Undeclared steps written under an
+existing row that has no steps take that row's tenancy.
+
+One difference from a claim: a team the caller writes only through its live human is not used.
+Every later write to a plan needs the caller's own membership of the plan's group, so the caller
+could not edit a plan it put there. The workflow lands private.
+
+The response carries `visibility` and `owner_group_id` of a new workflow, and a
+`visibility_note` whenever nothing was declared and it landed private, saying why.
+
+No other record type has a default of its own to align:
+
+| Record | Owner and visibility |
+|---|---|
+| evidence, reasoning traces, embeddings and other claim-derived rows | the claim's |
+| edges | the endpoint meet; when public, the source's group for an edge with a workflow end, and the writer's group for a claim-to-claim edge |
+| papers written by a document ingest | the ingest's, resolved by section 3.2 |
+| workflow executions and their outcomes | the workflow's |
+| experiments and their results | the hypothesis's |
+| workflow runs, recall events | the caller's own control records |
+| frames, contexts, perspectives, communities | declared instance-wide by the writer: shared registries |
+
+`epigraph-operator list-split-plans` lists the workflows whose row, claims and `executes` edges
+do not share one tenancy, from before this rule or from a later share of the claims alone. It is
+read-only.
 
 ## 4. Part B: publish later (and share private work with a team)
 

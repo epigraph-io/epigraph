@@ -452,10 +452,16 @@ workflow, a re-ingest) keeps its creator's edge and gets none.
 **Tenancy (visibility).** The workflow row, every claim the call creates and
 their `executes` edges take one tenancy.
 
-- By default a NEW workflow is PRIVATE to its owner group: your one team
-  group if you hold a live writer or admin membership of exactly one, else
-  your own default group (your personal group, or your operator's for an
-  operated agent).
+- By default a NEW workflow lands where a claim you submit without naming a
+  visibility lands: in your default team (`set_default_group`, else your
+  human's default, else the only team you write), readable by its members. If
+  your default is private, or no team is implied, it is PRIVATE to your home
+  group (your personal group, or your operator's for an operated agent) and
+  the response's `visibility_note` says why. One difference from a claim: a
+  team you write only through your operator is not used, because you could not
+  edit the workflow there; it lands private with a note.
+- The response names where it landed: `visibility` (`group` or `public`) and
+  `owner_group_id`.
 - A new generation keeps its lineage's visibility: a public lineage stays
   public (in its group when you write it, else in your own group); a group
   lineage stays in its group, which you must write.
@@ -1557,8 +1563,9 @@ nothing is written. The steps are filed under a phase titled 'Body'; its rows
 (and the step rows) are scoped to this workflow, so phase and step texts
 shared with other workflows do not conflict.
 
-VISIBILITY: by default the new workflow is PRIVATE to its owner group (your
-one team group if you write exactly one, else your own default group); pass
+VISIBILITY: by default the new workflow is PRIVATE to its owner group (the
+team your claims default to when they name no visibility, else your home group,
+and then `visibility_note` says why; see `ingest_workflow`); pass
 tenancy={"visibility":"public","owner_group_id":G} to publish it, owned by a
 group G you write, or tenancy={"visibility":"group","owner_group_id":G} to
 keep it private to G. A re-store of an existing goal writes nothing, not even

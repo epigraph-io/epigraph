@@ -62,6 +62,46 @@ impl TeamWriteGrant {
     }
 }
 
+/// Why a write that named no visibility fell back to the author's home group,
+/// PRIVATE. Typed, so each record type words its own note (a claim can be
+/// shared afterwards; a workflow row cannot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateReason {
+    /// The agent's own default is private (migration 209).
+    OwnDefault,
+    /// The default of the agent's live human is private.
+    HumanDefault,
+    /// The author may write no team.
+    NoTeam,
+    /// The author may write this many teams and no default team is set.
+    NoDefaultTeam(usize),
+}
+
+impl std::fmt::Display for PrivateReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OwnDefault => f.write_str("this agent's own default is private"),
+            Self::HumanDefault => f.write_str("the default of this agent's live human is private"),
+            Self::NoTeam => f.write_str("you may write no team"),
+            Self::NoDefaultTeam(n) => {
+                write!(f, "you may write {n} teams and no default team is set")
+            }
+        }
+    }
+}
+
+impl PrivateReason {
+    /// The reason as a CLAIM write words it, with that surface's own remedy.
+    fn for_claims(self) -> String {
+        match self {
+            Self::NoDefaultTeam(_) => {
+                format!("{self} (set one with set_default_group, or pass group_id)")
+            }
+            _ => self.to_string(),
+        }
+    }
+}
+
 /// Whose a claim is, before the home group is known:
 /// [`ClaimRepository::resolve_visibility_choice`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +110,8 @@ pub enum ChoiceResolution {
     Home {
         /// `true` for `public`, `false` for private.
         public: bool,
-        /// D-V1's note when a default write fell back to private.
-        note: Option<String>,
+        /// Why, when a default write fell back to private (D-V1).
+        fallback: Option<PrivateReason>,
     },
     /// A team owns it, group-visible.
     Team {
@@ -125,7 +165,14 @@ impl ChoiceResolution {
     #[must_use]
     pub fn note(&self) -> Option<String> {
         match self {
-            Self::Home { note, .. } => note.clone(),
+            Self::Home { fallback, .. } => fallback.map(|why| {
+                format!(
+                    "no visibility was named and {}, so this is PRIVATE (readable only by your \
+                     home group). share_claims_with_team moves it into a team and \
+                     publicize_claims publishes it",
+                    why.for_claims()
+                )
+            }),
             Self::Team { .. } => None,
         }
     }
@@ -888,11 +935,11 @@ impl ClaimRepository {
         match choice {
             VisibilityChoice::Public => Ok(ChoiceResolution::Home {
                 public: true,
-                note: None,
+                fallback: None,
             }),
             VisibilityChoice::Private => Ok(ChoiceResolution::Home {
                 public: false,
-                note: None,
+                fallback: None,
             }),
             VisibilityChoice::Team(Some(g)) => {
                 let teams = Self::writable_teams_as_self(&mut *conn, agent).await?;
@@ -916,9 +963,7 @@ impl ClaimRepository {
                 // names no visibility. An explicit `team` asked for a team.
                 let by_default = choice == VisibilityChoice::Default;
                 if by_default && Self::default_private_of(&mut *conn, agent).await? {
-                    return Ok(Self::private_by_default(
-                        "this agent's own default is private",
-                    ));
+                    return Ok(Self::private_by_default(PrivateReason::OwnDefault));
                 }
                 let teams = Self::writable_teams_as_self(&mut *conn, agent).await?;
                 let writable =
@@ -933,9 +978,7 @@ impl ClaimRepository {
                     // The agent has no usable default team of its own, so its
                     // live human's default decides, private included (209).
                     if by_default && Self::human_default_private_of(&mut *conn, agent).await? {
-                        return Ok(Self::private_by_default(
-                            "the default of this agent's live human is private",
-                        ));
+                        return Ok(Self::private_by_default(PrivateReason::HumanDefault));
                     }
                     picked = writable(Self::human_default_group_of(&mut *conn, agent).await?);
                 }
@@ -944,44 +987,30 @@ impl ClaimRepository {
                     return Ok(team_of(*g, via));
                 }
                 let why = if teams.is_empty() {
-                    "you may write no team".to_string()
+                    PrivateReason::NoTeam
                 } else {
-                    format!(
-                        "you may write {} teams and no default team is set (set one with \
-                         set_default_group, or pass group_id)",
-                        teams.len()
-                    )
+                    PrivateReason::NoDefaultTeam(teams.len())
                 };
                 if choice == VisibilityChoice::Team(None) {
                     return Err(DbError::Refused {
                         kind: RefusalKind::Input,
                         message: format!(
                             "visibility \"team\" without a group_id needs a default team, but \
-                             {why}. Nothing was written"
+                             {}. Nothing was written",
+                            why.for_claims()
                         ),
                     });
                 }
-                Ok(ChoiceResolution::Home {
-                    public: false,
-                    note: Some(format!(
-                        "no visibility was named and {why}, so this is PRIVATE (readable only \
-                         by your home group). share_claims_with_team moves it into a team and \
-                         publicize_claims publishes it"
-                    )),
-                })
+                Ok(Self::private_by_default(why))
             }
         }
     }
 
-    /// A no-visibility write that a private default (209) sent home.
-    fn private_by_default(why: &str) -> ChoiceResolution {
+    /// A no-visibility write that `why` sent home, private.
+    const fn private_by_default(why: PrivateReason) -> ChoiceResolution {
         ChoiceResolution::Home {
             public: false,
-            note: Some(format!(
-                "no visibility was named and {why}, so this is PRIVATE (readable only by your \
-                 home group). share_claims_with_team moves it into a team and publicize_claims \
-                 publishes it"
-            )),
+            fallback: Some(why),
         }
     }
 
