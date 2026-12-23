@@ -1090,14 +1090,11 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // untenanted: the latest cluster run (`ClusterRunRepository::latest`, shared
-    // with `/claims/:id/placement`) and the neighborhood id in that run.
+    // with `/claims/:id/placement`).
     (
         "graph_neighborhood.rs",
         "expand",
-        &[
-            "ClusterRunRepository::latest",
-            "sqlx::query_as(SELECT).fetch_optional",
-        ],
+        &["ClusterRunRepository::latest"],
     ),
     // stamped: `groups`, `group_memberships` and `group_key_epochs` have row
     // security (077), and each route runs on ONE connection stamped with the
