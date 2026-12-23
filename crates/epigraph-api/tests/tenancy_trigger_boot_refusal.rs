@@ -161,18 +161,15 @@ async fn a_database_below_354_boots(pool: PgPool) {
     );
 }
 
-/// Run one documented undo runbook on `pool`.
-async fn undo(pool: &PgPool, name: &str) {
-    let sql = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/runbooks")
-            .join(name),
-    )
-    .unwrap_or_else(|e| panic!("{name}: {e}"));
+/// Run one documented undo runbook on `pool`. Callers spell its whole path, so
+/// CI's affected-target scan sees which runbooks this target reads, not all.
+async fn undo(pool: &PgPool, path: &str) {
+    let sql = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
     sqlx::raw_sql(&sql)
         .execute(pool)
         .await
-        .unwrap_or_else(|e| panic!("run {name}: {e}"));
+        .unwrap_or_else(|e| panic!("run {path}: {e}"));
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +196,7 @@ const STALE_TRIGGERS_210: &[(&str, &str)] = &[
 /// of 210's three functions dropped alongside.
 #[sqlx::test(migrations = "../../migrations")]
 async fn dropped_210_staleness_triggers_are_refused(pool: PgPool) {
-    undo(&pool, "452-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/452-undo.sql").await;
     for (rel, tg) in STALE_TRIGGERS_210 {
         sqlx::query(&format!("DROP TRIGGER {tg} ON public.{rel}"))
             .execute(&pool)
@@ -228,7 +225,7 @@ async fn dropped_210_staleness_triggers_are_refused(pool: PgPool) {
 /// A disabled staleness trigger is refused too.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_disabled_210_staleness_trigger_is_refused(pool: PgPool) {
-    undo(&pool, "452-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/452-undo.sql").await;
     sqlx::query("ALTER TABLE public.claims DISABLE TRIGGER claims_atlas_map_stale")
         .execute(&pool)
         .await
@@ -249,8 +246,8 @@ async fn a_disabled_210_staleness_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_210_undone_still_boots(pool: PgPool) {
-    undo(&pool, "452-undo.sql").await;
-    undo(&pool, "210-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/452-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/210-undo.sql").await;
     let state = AppState::with_db(pool, ApiConfig::default());
     assert!(
         state.assert_tenancy_triggers_armed().await.is_ok(),
@@ -600,7 +597,7 @@ async fn each_dropped_or_disabled_452_trigger_is_refused(pool: PgPool) {
 /// back at 210's tier, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_452_undone_still_boots(pool: PgPool) {
-    undo(&pool, "452-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/452-undo.sql").await;
     let state = AppState::with_db(pool, ApiConfig::default());
     state
         .assert_tenancy_triggers_armed()
