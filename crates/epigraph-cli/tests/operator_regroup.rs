@@ -2301,7 +2301,7 @@ async fn an_experiment_edge_takes_the_exact_meet(pool: PgPool) {
     );
 }
 
-/// An analysis FOLLOWS the claim it concludes on (migration 462), as an
+/// An analysis FOLLOWS the claim it concludes on (migration 472), as an
 /// experiment follows its hypothesis: regrouping C carries it to the target
 /// with its `concludes` edge, and an `analyzes` edge onto C's own result, which
 /// has no claim end, goes there too. The analysis of S2, which stays in SRC,

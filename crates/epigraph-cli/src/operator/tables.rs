@@ -935,11 +935,11 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// of the parents and their results, and each must afterwards carry its
 /// parent's pair. The experiment halves are a no-op before 426.
 ///
-/// Since migration 462 (backlog 75d6dd3c) an `analyses` row carries the pair its
-/// concluded claims decide, and 462's follow trigger derives it again when one
+/// Since migration 472 (backlog 75d6dd3c) an `analyses` row carries the pair its
+/// concluded claims decide, and 472's follow trigger derives it again when one
 /// of them changes its pair. The snapshot names the analyses that conclude on a
 /// parent, and the provenance rows about them; each analysis must afterwards
-/// carry what the derivation answers. That half is a no-op before 462.
+/// carry what the derivation answers. That half is a no-op before 472.
 ///
 /// Since migration 449 (backlog 770e32e0) an `evidence_embeddings` row carries
 /// its EVIDENCE row's pair, and 449's follow trigger on `evidence` re-stamps
@@ -976,7 +976,7 @@ pub struct RunsFollow {
     /// batch's first write; empty before migration 426.
     experiment_results_before: BTreeMap<Uuid, (Uuid, String)>,
     /// Analysis id -> `(owner_group_id, visibility)` before the batch's first
-    /// write; empty before migration 462.
+    /// write; empty before migration 472.
     analyses_before: BTreeMap<Uuid, (Uuid, String)>,
     /// `(evidence id, space id)` -> `(owner_group_id, visibility)` of each
     /// evidence vector before the batch's first write; empty before migration
@@ -1016,7 +1016,7 @@ const PROVENANCE_OF_PARENTS_SQL: &str = "\
          OR (p.record_type = 'edge' AND p.record_id IN (SELECT id FROM ed)))";
 
 /// The `provenance_log` rows about the analyses that conclude on a claim of
-/// `$1`; only on a database with migration 462.
+/// `$1`; only on a database with migration 472.
 const PROVENANCE_OF_ANALYSES_SQL: &str = "\
     SELECT p.id, p.owner_group_id, p.visibility::text, p.co_owner_group_id \
       FROM provenance_log p JOIN analyses a ON a.id = p.record_id \
@@ -1160,7 +1160,7 @@ impl RunsFollow {
             } else {
                 Vec::new()
             };
-        // 462: an analysis follows the claims it concludes on, and the ledger
+        // 472: an analysis follows the claims it concludes on, and the ledger
         // rows about it follow the analysis.
         let analyses: Vec<(Uuid, Uuid, String)> =
             if has_column(conn, "analyses", "concluded_claim_ids").await? {
@@ -1529,7 +1529,7 @@ impl RunsFollow {
                 rows,
                 "analyses",
                 ("the analysis", "what its conclusions decide"),
-                "462",
+                "472",
                 expected,
                 &mut v,
             );

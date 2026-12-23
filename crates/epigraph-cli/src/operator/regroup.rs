@@ -72,7 +72,7 @@
 //!   trace that follows a moved claim counts as moved, and so do an
 //!   experiment of a moved hypothesis and its result, which follow it through
 //!   migration 426's triggers, and an analysis that concludes on a moved
-//!   claim, which follows it through migration 462's). An edge to such a trace (or experiment, or
+//!   claim, which follows it through migration 472's). An edge to such a trace (or experiment, or
 //!   result) is read through it as well as through its other end, as an
 //!   evidence edge is read through the evidence: the batch that moves the
 //!   trace re-meets it whichever batch moved its other end, and an edge from a claim outside the run to a moving trace
@@ -568,7 +568,7 @@ type Followers = BTreeMap<(String, Uuid), Uuid>;
 /// experiment or result `ids` name, each mapped to its hypothesis. Empty
 /// below 426 (neither type is in `nodes`).
 ///
-/// Migration 462: an analysis carries the pair its concluded claims decide, so
+/// Migration 472: an analysis carries the pair its concluded claims decide, so
 /// it is a follower too, mapped to the lowest id among its group-visible
 /// conclusions (all of its conclusions when none is). For an analysis with
 /// several, a batch that moves some of them only can predict another pair than
@@ -2659,7 +2659,7 @@ async fn reverse_batch(
     lock_rows(conn, "edges", &edge_ids(&all_keys)).await?;
     let ends_now = ends_of(conn, rc.nodes, &edge_ids(&all_keys)).await?;
     // Every experiment, result or analysis endpoint, with the claim it
-    // follows: its prior is that claim's (426 and 462 derive it from the claim,
+    // follows: its prior is that claim's (426 and 472 derive it from the claim,
     // and nothing else moves it), whichever batch of the manifest moved the claim.
     let followers = claim_followers(conn, rc.nodes, &[], &follower_endpoints(&ends_now)).await?;
     let follower_claim = |(id, ty): &Pair| followers.get(&(ty.clone(), *id)).copied();

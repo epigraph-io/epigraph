@@ -894,7 +894,7 @@ pub struct CreateAnalysisResponse {
 /// POST /api/v1/analyses
 ///
 /// `claim_ids` are the claims the analysis concludes on, and whoever can read
-/// them can read the analysis (migration 462). Without any, it is readable to
+/// them can read the analysis (migration 472). Without any, it is readable to
 /// the caller's own group only.
 ///
 /// # Errors

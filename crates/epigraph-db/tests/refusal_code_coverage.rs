@@ -234,7 +234,7 @@ const REDACTED: &[(&[&str], &str)] = &[
     (&["EVP01"], "the evidence passage licence guard"),
     (
         &["ANL02", "ANL03"],
-        "462's analyses stamp (23503: a conclusion that names no claim; `create_analysis` reads \
+        "472's analyses stamp (23503: a conclusion that names no claim; `create_analysis` reads \
          every conclusion through the viewer first) and row guard (42501: the application role \
          holds no UPDATE). ANL01 is the migration's own preflight DO block, not a function",
     ),

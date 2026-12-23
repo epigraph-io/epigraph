@@ -216,7 +216,7 @@ anything added in 0.8.1–0.8.6 without confirming prod's patch version.
   (backlog 15fc940e): no application reader or writer, so FORCEd row security
   with one bypass-only policy; revisit the class if a writer appears. The
   `entities` registry is still unclassified. The `analyses` of a result were
-  the next slice, closed by migration 462: an analysis carries what the claims
+  the next slice, closed by migration 472: an analysis carries what the claims
   it concludes on decide, with the same open edge residual), `counterfactual_scenarios.scenario_a` / `scenario_b`,
   `learning_events.lesson` / `resolution`, `match_candidates.verifier_rationale`
   (whose `(claim_a, claim_b)` pair is itself a near-duplicate oracle over the

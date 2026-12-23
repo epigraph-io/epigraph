@@ -1,5 +1,5 @@
 -- ===================================================================
--- 462: an `analyses` row carries the tenancy of the claims it concludes on,
+-- 472: an `analyses` row carries the tenancy of the claims it concludes on,
 -- under FORCEd row security (backlog 75d6dd3c, NRS T1).
 -- ===================================================================
 --
@@ -96,7 +96,7 @@
 -- analyses, because its census does not expect the follow's updates.
 -- `docs/deploy.md` has the statement that repairs a row recorded in between.
 --
--- Undo (roll the binary back first): `docs/runbooks/462-undo.sql`.
+-- Undo (roll the binary back first): `docs/runbooks/472-undo.sql`.
 
 SET LOCAL lock_timeout = '3s';
 
@@ -120,7 +120,7 @@ BEGIN
                       WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_roles
                                      WHERE rolname = 'epigraph_maintenance')), false);
     IF NOT reads_all THEN
-        RAISE EXCEPTION 'ANL01: migration 462 derives analyses rows from claims and edges, which '
+        RAISE EXCEPTION 'ANL01: migration 472 derives analyses rows from claims and edges, which '
                         'are FORCEd, and role % cannot read every row of them (not a superuser, '
                         'no BYPASSRLS, not a member of epigraph_maintenance); nothing was '
                         'changed. Run as a superuser or maintenance login.', current_user
@@ -137,8 +137,8 @@ BEGIN
      WHERE p.oid = to_regprocedure('public.epigraph_provenance_record_tenancy(text, uuid)');
     IF v_node IS DISTINCT FROM '97241dbf3627cd87e3192465e7a84b51'
        OR v_rec IS DISTINCT FROM 'e8dba2280d94559639f661de2c87d73c' THEN
-        RAISE EXCEPTION '462: epigraph_node_tenancy (prosrc md5 %) or '
-                        'epigraph_provenance_record_tenancy (%) is not the body 462 builds on '
+        RAISE EXCEPTION '472: epigraph_node_tenancy (prosrc md5 %) or '
+                        'epigraph_provenance_record_tenancy (%) is not the body 472 builds on '
                         '(426''s and 421''s). Another migration re-bodied it; nothing was changed',
                         COALESCE(v_node, '(absent)'), COALESCE(v_rec, '(absent)')
               USING ERRCODE = '55000',
@@ -148,7 +148,7 @@ BEGIN
     IF EXISTS (SELECT 1 FROM information_schema.columns
                 WHERE table_schema = 'public' AND table_name = 'analyses'
                   AND column_name IN ('owner_group_id', 'visibility', 'concluded_claim_ids')) THEN
-        RAISE EXCEPTION '462: public.analyses already has a tenancy column this file did not '
+        RAISE EXCEPTION '472: public.analyses already has a tenancy column this file did not '
                         'create. Reconcile by hand, then re-run'
               USING ERRCODE = '55000';
     END IF;
@@ -240,7 +240,7 @@ BEGIN
            count(*) FILTER (WHERE visibility = 'group'),
            count(*) FILTER (WHERE concluded_claim_ids = '{}')
       INTO n_public, n_group, n_none FROM public.analyses;
-    RAISE NOTICE '462 backfill: analyses public=% group=% (of which without a conclusion=%)',
+    RAISE NOTICE '472 backfill: analyses public=% group=% (of which without a conclusion=%)',
         n_public, n_group, n_none;
 END $$;
 
@@ -427,7 +427,7 @@ BEGIN
         RETURN QUERY SELECT k.owner_group_id, k.visibility
                        FROM public.experiment_results k WHERE k.id = p_id;
     ELSIF p_type = 'analysis' THEN
-        -- 462: an analysis carries the tenancy of the claims it concludes on.
+        -- 472: an analysis carries the tenancy of the claims it concludes on.
         RETURN QUERY SELECT y.owner_group_id, y.visibility FROM public.analyses y WHERE y.id = p_id;
     END IF;
     -- An edge pointing at an unscoped agent or a task has no tenancy of its own,
@@ -467,7 +467,7 @@ BEGIN
                             NULL::uuid
                        FROM public.agents a WHERE a.id = p_id FOR SHARE;
     ELSIF p_type = 'analysis' THEN
-        -- 462: an analysis carries the tenancy of the claims it concludes on.
+        -- 472: an analysis carries the tenancy of the claims it concludes on.
         RETURN QUERY SELECT a.owner_group_id, a.visibility, NULL::uuid
                        FROM public.analyses a WHERE a.id = p_id FOR SHARE;
     END IF;
@@ -566,7 +566,7 @@ BEGIN
            (SELECT count(*) FROM d WHERE d.held AND d.refs_ok),
            (SELECT count(*) FROM d WHERE NOT d.refs_ok)
       INTO v_total, v_summary, v_held, v_dangling;
-    RAISE NOTICE '462: re-met % edge(s) with a group-private analysis '
+    RAISE NOTICE '472: re-met % edge(s) with a group-private analysis '
                  'endpoint (%); % held (they need three groups); % skipped with a dangling '
                  'endpoint', v_total, v_summary, v_held, v_dangling;
 END $$;
@@ -589,16 +589,16 @@ BEGIN
             EXECUTE 'ALTER FUNCTION public.' || f || ' OWNER TO epigraph_maintenance';
         END LOOP;
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 462 definer '
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 472 definer '
                      'bodies stay owned by the migration runner.';
     END IF;
 END $$;
 
 COMMENT ON COLUMN public.analyses.concluded_claim_ids IS
     'The claims the analysis concludes on, stated by its writer at INSERT. They decide who reads '
-    'it (owner_group_id, visibility); a later `concludes` edge does not (migration 462).';
+    'it (owner_group_id, visibility); a later `concludes` edge does not (migration 472).';
 COMMENT ON COLUMN public.analyses.owner_group_id IS
     'Derived from concluded_claim_ids at INSERT and again when one of those claims changes its '
-    'pair (migration 462, epigraph_analysis_conclusion_tenancy). Never declared by a writer.';
+    'pair (migration 472, epigraph_analysis_conclusion_tenancy). Never declared by a writer.';
 COMMENT ON COLUMN public.analyses.visibility IS
-    'public when every concluded claim is public, else group; see owner_group_id (migration 462).';
+    'public when every concluded claim is public, else group; see owner_group_id (migration 472).';

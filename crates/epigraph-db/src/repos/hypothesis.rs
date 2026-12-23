@@ -122,7 +122,7 @@ impl HypothesisRepository {
     /// in the edge route's allow-list: only the gated experiment loop (and the
     /// operator CLI) writes it.
     ///
-    /// Takes no viewer. `analyses` (migration 462) and `edges` are under forced
+    /// Takes no viewer. `analyses` (migration 472) and `edges` are under forced
     /// row security, so the caller's stamped connection decides which it sees:
     /// a reader of the hypothesis reads every analysis that concludes on it
     /// alone. It returns one bool about a hypothesis the caller must have read

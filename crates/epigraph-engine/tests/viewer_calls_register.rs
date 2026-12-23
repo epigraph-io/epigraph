@@ -345,7 +345,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write, on the caller's transaction (a route's is stamped with this
     // viewer, a command's is the maintenance connection; backlog 2e64b8a2):
     // the evidence row, the analysis node (which takes the hypothesis's
-    // tenancy, migration 462), its three edges, its BBA and the two statuses, on the hypothesis the
+    // tenancy, migration 472), its three edges, its BBA and the two statuses, on the hypothesis the
     // caller's gate read. keyed: `result_row` reads the one result the caller
     // named, which carries its experiment's tenancy under forced row security
     // (migration 426).

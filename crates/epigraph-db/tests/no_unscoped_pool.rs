@@ -1276,7 +1276,7 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `create_evidence`, `update_evidence`, `create_reasoning_trace`,
     // `upsert_cluster` and `assign_claim_to_frame` are written on a
     // transaction stamped from the caller's viewer. `create_analysis`'s stayed
-    // on the pool until 462 gave `analyses` its conclusions' tenancy.
+    // on the pool until 472 gave `analyses` its conclusions' tenancy.
     // 17 -> 10 (backlog d7368e01): `reassign_claim` (6 sites) and
     // `assign_unthemed` (1) run on the caller's stamped connections.
     // 10 -> 8 (backlog ea506ff9): `recompute_centroids` reads nothing now; the
@@ -1284,7 +1284,7 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 8 -> 2: `update_evidence` (1), `upsert_cluster` (3) and
     // `assign_claim_to_frame` (2) each run on one `AppState::write_as`
     // transaction.
-    // 2 -> 0 (backlog 75d6dd3c, migration 462): `create_analysis` writes the
+    // 2 -> 0 (backlog 75d6dd3c, migration 472): `create_analysis` writes the
     // analysis and its ledger row on transactions stamped from the caller's
     // viewer, so `routes/crud.rs` is GONE, not zeroed.
     // `routes/edges.rs` was 4 and is GONE (backlog 95c3f4fc, migration 421):

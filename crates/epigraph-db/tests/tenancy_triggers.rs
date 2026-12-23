@@ -1056,7 +1056,7 @@ async fn every_tenancy_trigger_is_enabled(pool: PgPool) {
     // (`evidence_embeddings_inherit_tenancy`) and its follow
     // (`evidence_evidence_embeddings_inherit_tenancy`).
     //
-    // 42 SINCE MIGRATION 462 (backlog 75d6dd3c): the analysis stamp
+    // 42 SINCE MIGRATION 472 (backlog 75d6dd3c): the analysis stamp
     // (`analyses_inherit_tenancy`), its follow
     // (`claims_analyses_inherit_tenancy`) and its ledger arm
     // (`analyses_provenance_log_inherit_tenancy`).
@@ -1068,9 +1068,9 @@ async fn every_tenancy_trigger_is_enabled(pool: PgPool) {
          migration 421's ledger stamp and its six record→ledger arms + \
          migration 426's two experiment stamps and two parent→row follows + \
          migration 449's evidence-vector stamp and follow + \
-         migration 462's analysis stamp, follow and ledger arm); \
+         migration 472's analysis stamp, follow and ledger arm); \
          found {armed}. A changed count means arm (c)'s table set moved, or a \
-         240, 363, 368, 421, 426, 449 or 462 trigger is gone."
+         240, 363, 368, 421, 426, 449 or 472 trigger is gone."
     );
 }
 

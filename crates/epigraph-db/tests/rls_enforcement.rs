@@ -583,7 +583,7 @@ const PROTECTED: &[&str] = &[
     // tenancy, a result its experiment's.
     "experiments",
     "experiment_results",
-    // Migration 462 (backlog 75d6dd3c): an analysis carries the tenancy of the
+    // Migration 472 (backlog 75d6dd3c): an analysis carries the tenancy of the
     // claims it concludes on.
     "analyses",
     // Migration 439 (backlog 96c04e99): 356's posture, privileged policies only.

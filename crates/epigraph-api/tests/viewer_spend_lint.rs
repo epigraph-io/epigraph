@@ -739,7 +739,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // gated / write (backlog 75d6dd3c): each concluded claim is read through the
     // viewer first (`require_readable_claim`, 404); the analysis and its edges
     // are written on one `AppState::write_as` transaction, where the row
-    // policies admit them only into a group the caller writes (migration 462).
+    // policies admit them only into a group the caller writes (migration 472).
     (
         "crud.rs",
         "create_analysis",

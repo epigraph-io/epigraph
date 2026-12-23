@@ -1,4 +1,4 @@
-//! Migration 462 (backlog 75d6dd3c): an `analyses` row carries the tenancy of
+//! Migration 472 (backlog 75d6dd3c): an `analyses` row carries the tenancy of
 //! the claims it concludes on, under FORCEd row security, measured AS the
 //! application role under real stamps.
 //!
@@ -453,7 +453,7 @@ async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) {
 
 #[sqlx::test(migrations = false)]
 async fn the_backfill_derives_each_analysis_from_its_concludes_edges(pool: PgPool) {
-    migrate(&pool, &migrator_through(461)).await;
+    migrate(&pool, &migrator_through(471)).await;
     let (m, g) = fixture::seed_agent_with_group(&pool, "ana-bf").await;
     let (n, h) = fixture::seed_agent_with_group(&pool, "ana-bf-other").await;
     let private = fixture::seed_group_claim(&pool, m, g, "bf private").await;
@@ -489,7 +489,7 @@ async fn the_backfill_derives_each_analysis_from_its_concludes_edges(pool: PgPoo
         .bind(m)
         .fetch_one(&pool)
         .await
-        .expect("pre-462 analysis");
+        .expect("pre-472 analysis");
         for c in &claims {
             edge(&pool, (id, "analysis"), (*c, "claim"), rel).await;
         }
@@ -570,26 +570,26 @@ async fn catalog(pool: &PgPool) -> std::collections::BTreeSet<String> {
 
 async fn undo(pool: &PgPool) -> Result<(), sqlx::Error> {
     let sql = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/462-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/472-undo.sql"),
     )
-    .expect("462-undo.sql");
+    .expect("472-undo.sql");
     sqlx::raw_sql(&sql).execute(pool).await.map(|_| ())
 }
 
-/// `docs/runbooks/462-undo.sql` returns the catalog exactly to the one below
-/// 462, a second run changes nothing, and it refuses (55000) an oracle a later
+/// `docs/runbooks/472-undo.sql` returns the catalog exactly to the one below
+/// 472, a second run changes nothing, and it refuses (55000) an oracle a later
 /// migration re-stated.
 #[sqlx::test(migrations = false)]
-async fn the_462_undo_returns_the_catalog_below_462(pool: PgPool) {
-    migrate(&pool, &migrator_through(461)).await;
+async fn the_472_undo_returns_the_catalog_below_472(pool: PgPool) {
+    migrate(&pool, &migrator_through(471)).await;
     let before = catalog(&pool).await;
-    migrate(&pool, &migrator_through(462)).await;
+    migrate(&pool, &migrator_through(472)).await;
     assert!(
         catalog(&pool)
             .await
             .difference(&before)
             .any(|e| e.starts_with("pol analyses.analyses_tenancy ")),
-        "CALIBRATION: 462 adds the tenancy policy"
+        "CALIBRATION: 472 adds the tenancy policy"
     );
     for run in ["first", "second"] {
         undo(&pool)

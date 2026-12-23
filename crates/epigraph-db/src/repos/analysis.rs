@@ -114,7 +114,7 @@ impl AnalysisRepository {
     /// experiment loop files it on the transaction that also writes its edges.
     ///
     /// `concluded_claim_ids` are the claims it concludes on. They decide who
-    /// reads the row (migration 462): the database derives its tenancy from
+    /// reads the row (migration 472): the database derives its tenancy from
     /// them at INSERT, and a `concludes` edge written afterwards changes
     /// nothing. With none, the analysis is readable to the writer's own group
     /// only.

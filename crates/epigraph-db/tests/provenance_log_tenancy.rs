@@ -427,7 +427,7 @@ async fn each_kind_takes_its_records_pair_whatever_the_writer_declared(pool: PgP
     assert_eq!(
         pair_of(&pool, "k-analysis").await,
         group,
-        "an analysis carries its conclusion's pair (migration 462)"
+        "an analysis carries its conclusion's pair (migration 472)"
     );
 }
 

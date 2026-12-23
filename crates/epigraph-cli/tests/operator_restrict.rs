@@ -710,7 +710,7 @@ async fn a_restricted_hypothesis_takes_its_experiments_with_it_and_reverse_resto
     assert_eq!(row(&pool, "experiment_results", res).await, publ(WORLD));
 }
 
-/// Migration 462: an analysis carries the pair its concluded claim decides, so
+/// Migration 472: an analysis carries the pair its concluded claim decides, so
 /// restricting that claim takes the analysis into the target group and the
 /// reversal makes it public again. The batch's census accounts for the
 /// follow's UPDATE (`tables::RunsFollow`); unpredicted, it would roll the

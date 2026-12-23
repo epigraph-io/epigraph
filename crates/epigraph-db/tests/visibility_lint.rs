@@ -782,7 +782,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "INSERTs one `analyses` row and its `concludes` and `interpreted_by` edges, and returns \
          the ids it wrote. It reads nothing. Its one caller, `create_analysis`, reads every \
          concluded claim through the viewer first and passes the transaction `AppState::write_as` \
-         stamped, whose policies decide what may be written (migration 462).",
+         stamped, whose policies decide what may be written (migration 472).",
     ),
     (
         "claim_theme.rs",
@@ -4335,7 +4335,7 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "hypothesis.rs",
         "has_explicit_scope",
         "READ of one boolean: whether an analysis of this hypothesis's own experiments states \
-         `scope_limitations`. `analyses` (migration 462) and `edges` are under forced row \
+         `scope_limitations`. `analyses` (migration 472) and `edges` are under forced row \
          security, so the stamped connection its one caller passes \
          (`epigraph_engine::hypothesis_loop::hypothesis_status`, after reading the hypothesis \
          through the viewer) decides which rows it sees. Moved from the route and the \
@@ -4344,7 +4344,7 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "analysis.rs",
         "insert",
-        "INSERT of one `analyses` row. It reads nothing: 462's stamp derives the pair from \
+        "INSERT of one `analyses` row. It reads nothing: 472's stamp derives the pair from \
          the conclusions and the row policy admits it only into a group the stamped session \
          writes. Widened from `&PgPool` so \
          `epigraph_engine::hypothesis_loop::analyze` files the analysis on the transaction that \

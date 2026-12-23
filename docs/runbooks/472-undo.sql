@@ -1,27 +1,27 @@
 -- ===================================================================
--- 462-undo.sql: take migration 462 (`analyses` carries the tenancy of the
+-- 472-undo.sql: take migration 472 (`analyses` carries the tenancy of the
 -- claims it concludes on, under FORCEd row security; backlog 75d6dd3c) back
 -- out, in ONE transaction, on the migration (superuser or maintenance) DSN.
 --
--- ROLL THE BINARY BACK FIRST. A binary built with 462 lists `analyses` in
+-- ROLL THE BINARY BACK FIRST. A binary built with 472 lists `analyses` in
 -- `FORCE_PROTECTED_SET`, refuses to serve where it is un-FORCEd, and writes
 -- `concluded_claim_ids`, which this file drops.
 --
--- WHAT IT DOES: drops 462's triggers, functions, policies, indexes,
+-- WHAT IT DOES: drops 472's triggers, functions, policies, indexes,
 -- constraints and three columns; NO FORCE and DISABLE row security; restores
 -- 426's `epigraph_node_tenancy` and 421's `epigraph_provenance_record_tenancy`
 -- verbatim; puts the `analysis` tier back to `derived`.
 --
 -- WHAT IT LEAVES:
 --   * every analysis row, readable to every application session again;
---   * the edges and the `provenance_log` rows 462 narrowed: they STAY narrowed;
---   * 462's `_sqlx_migrations` row. Re-introducing the posture is a NEW
---     migration, never a re-run of 462;
+--   * the edges and the `provenance_log` rows 472 narrowed: they STAY narrowed;
+--   * 472's `_sqlx_migrations` row. Re-introducing the posture is a NEW
+--     migration, never a re-run of 472;
 --   * `analyses` in `docs/runbooks/079-undo.sql`'s list, a no-op there.
 --
 -- ORDER: before 426's and 421's undos, which this file's two restored bodies
 -- belong to. It REFUSES (55000, nothing changed) unless both functions are
--- 462's bodies or the ones it restores. Idempotent.
+-- 472's bodies or the ones it restores. Idempotent.
 -- ===================================================================
 
 BEGIN;
@@ -34,10 +34,10 @@ BEGIN
      WHERE p.oid = 'public.epigraph_node_tenancy(uuid, text)'::regprocedure;
     SELECT md5(p.prosrc) INTO v_rec FROM pg_catalog.pg_proc p
      WHERE p.oid = 'public.epigraph_provenance_record_tenancy(text, uuid)'::regprocedure;
-    IF v_node NOT IN ('5ab9c2c1429df3b688913a660c75a318', '97241dbf3627cd87e3192465e7a84b51')
-       OR v_rec NOT IN ('be2c945ccc6719ea3e2f4bb96b094f0e', 'e8dba2280d94559639f661de2c87d73c') THEN
-        RAISE EXCEPTION '462-undo: epigraph_node_tenancy (prosrc md5 %) or '
-                        'epigraph_provenance_record_tenancy (%) is neither 462''s body nor the '
+    IF v_node NOT IN ('77ead2c4086d2b687687b4a92ebeee8c', '97241dbf3627cd87e3192465e7a84b51')
+       OR v_rec NOT IN ('aaffabe02d6907082ed7c9ae507a6a9b', 'e8dba2280d94559639f661de2c87d73c') THEN
+        RAISE EXCEPTION '472-undo: epigraph_node_tenancy (prosrc md5 %) or '
+                        'epigraph_provenance_record_tenancy (%) is neither 472''s body nor the '
                         'one this file restores: a later migration re-stated it. Undo that '
                         'migration first; nothing was changed', v_node, v_rec
               USING ERRCODE = '55000';
