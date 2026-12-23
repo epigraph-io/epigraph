@@ -28,6 +28,12 @@
 //! permits holds the row: the passage may be that paper's. A licence recorded
 //! under the DOI answers for its own text, whatever another paper permits.
 //!
+//! A DOI is case-insensitive and the stored key keeps its writer's case, so
+//! rows are also looked up by the document's folded identity
+//! ([`document_identity_key`]). The guard does not do that, so such a row never
+//! answers for the DOI: one that may permit HOLDS the evidence row, for its own
+//! DOI and for the DOI of a paper asserting its claim.
+//!
 //! A PLACEHOLDER DOI (`unknown`, `n/a`: [`is_placeholder_document_key`]) names
 //! no document, so the paper row under it answers for none of the works merged
 //! there. Such a row is stripped only when the papers asserting its claim
@@ -130,7 +136,9 @@ use epigraph_crypto::{
     AgentSigner, ContentHasher, SignatureScheme, SignatureVerifier, SignedEntity,
 };
 use epigraph_db::repos::agent_key::KeyAdmissionEnd;
-use epigraph_db::repos::paper::{canonical_document_key, is_bare_doi, is_placeholder_document_key};
+use epigraph_db::repos::paper::{
+    canonical_document_key, document_identity_key, is_bare_doi, is_placeholder_document_key,
+};
 use epigraph_db::AgentKeyRepository;
 use epigraph_ingest::common::licence::withheld_passage_body;
 use epigraph_ingest::document::builder::NOT_SOURCE_VERIFIABLE;
@@ -353,6 +361,8 @@ pub fn classify<'a>(body: &'a str, doi: &str, target: &str) -> Shape<'a> {
 #[derive(Debug, Clone)]
 struct Paper {
     id: Uuid,
+    /// Its key, as stored.
+    doi: String,
     title: Option<String>,
     licence: Option<String>,
     reading: Reading,
@@ -363,6 +373,7 @@ struct Paper {
 impl Paper {
     fn new(
         id: Uuid,
+        doi: String,
         title: Option<String>,
         licence: Option<String>,
         visibility: String,
@@ -371,6 +382,7 @@ impl Paper {
         let filled = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
         Self {
             id,
+            doi,
             reading: licence_text::read(licence.as_deref()),
             title: filled(title),
             licence: filled(licence),
@@ -402,8 +414,46 @@ fn readable(visibility: &str, owner: Uuid, row: &EvidenceRow) -> bool {
 }
 
 /// Every paper row by canonical document key, so a DOI finds its rows under
-/// any stored spelling.
-type Papers = HashMap<String, Vec<Paper>>;
+/// any stored spelling, and the keys that name one document.
+#[derive(Default)]
+struct Papers {
+    by_key: HashMap<String, Vec<Paper>>,
+    /// The canonical keys of each document, by its case-folded identity.
+    spellings: HashMap<String, BTreeSet<String>>,
+}
+
+impl Papers {
+    fn add(&mut self, paper: Paper) {
+        let key = canonical_document_key(&paper.doi);
+        if let Some(document) = document_identity_key(&key) {
+            self.spellings
+                .entry(document)
+                .or_default()
+                .insert(key.clone());
+        }
+        self.by_key.entry(key).or_default().push(paper);
+    }
+
+    /// The rows under `doi`, as migration 349's guard finds them.
+    fn under(&self, doi: &str) -> &[Paper] {
+        self.by_key
+            .get(&canonical_document_key(doi))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The rows of the document `doi` names under another key: a DOI is
+    /// case-insensitive, and the stored key is not folded.
+    fn twins(&self, doi: &str) -> impl Iterator<Item = &Paper> {
+        let key = canonical_document_key(doi);
+        document_identity_key(&key)
+            .and_then(|document| self.spellings.get(&document))
+            .into_iter()
+            .flatten()
+            .filter(move |other| **other != key)
+            .filter_map(|other| self.by_key.get(other))
+            .flatten()
+    }
+}
 
 async fn read_papers(conn: &mut PgConnection) -> anyhow::Result<Papers> {
     type Row = (String, Uuid, Option<String>, Option<String>, String, Uuid);
@@ -413,11 +463,9 @@ async fn read_papers(conn: &mut PgConnection) -> anyhow::Result<Papers> {
     )
     .fetch_all(&mut *conn)
     .await?;
-    let mut out = Papers::new();
+    let mut out = Papers::default();
     for (doi, id, title, licence, visibility, owner) in rows {
-        out.entry(canonical_document_key(&doi))
-            .or_default()
-            .push(Paper::new(id, title, licence, visibility, owner));
+        out.add(Paper::new(id, doi, title, licence, visibility, owner));
     }
     Ok(out)
 }
@@ -612,6 +660,8 @@ const HELD_ASSERTER: &str =
     "its DOI has no licence recorded, and a paper asserting its claim may permit retention";
 const HELD_UNRECOGNISED: &str =
     "a licence text that is not recognised: it may permit retention until normalised";
+const HELD_TWIN: &str =
+    "a paper row of the same document under another spelling of its key may permit retention";
 
 /// A paper asserting a row's claim.
 #[derive(Debug, Clone)]
@@ -656,8 +706,8 @@ async fn read_asserters(
     .await?;
     for (claim, id, doi, title, licence, visibility, owner, edge_visibility, edge_owner) in rows {
         out.entry(claim).or_default().push(Asserter {
-            paper: Paper::new(id, title, licence, visibility, owner),
             keyed: !is_placeholder_document_key(&doi),
+            paper: Paper::new(id, doi, title, licence, visibility, owner),
             edge_visibility,
             edge_owner,
         });
@@ -672,30 +722,44 @@ async fn judge(
     bare_signers: &BTreeSet<Uuid>,
     rows: Vec<EvidenceRow>,
 ) -> anyhow::Result<Vec<Verdict>> {
-    let of_doi = |r: &EvidenceRow| {
-        r.doi
-            .as_deref()
-            .and_then(|d| papers.get(&canonical_document_key(d)))
-    };
     // Whose licence its DOI does not answer.
-    let unanswered: Vec<Uuid> = rows
+    let unanswered: Vec<&EvidenceRow> = rows
         .iter()
         .filter(|r| {
             r.has_placeholder_doi()
-                || of_doi(r)
-                    .is_none_or(|papers| papers.iter().all(|p| p.reading == Reading::Unrecorded))
+                || papers
+                    .under(r.doi.as_deref().unwrap_or(""))
+                    .iter()
+                    .all(|p| p.reading == Reading::Unrecorded)
         })
-        .map(|r| r.claim_id)
         .collect();
-    let asserters = read_asserters(conn, &unanswered).await?;
+    let claims: Vec<Uuid> = unanswered.iter().map(|r| r.claim_id).collect();
+    let unanswered: HashSet<Uuid> = unanswered.iter().map(|r| r.id).collect();
+    let asserters = read_asserters(conn, &claims).await?;
     let signers: BTreeSet<Uuid> = rows.iter().filter_map(|r| r.signer_id).collect();
     let keys = read_keys(conn, &signers).await?;
     Ok(rows
         .into_iter()
         .map(|r| {
-            let under_doi = of_doi(&r).map_or(&[][..], Vec::as_slice);
-            let asserting = asserters.get(&r.claim_id).map_or(&[][..], Vec::as_slice);
-            judge_row(r, under_doi, asserting, bare_signers, &keys)
+            let doi = r.doi.clone().unwrap_or_default();
+            // Read for this row only when its DOI does not answer.
+            let asserting = if unanswered.contains(&r.id) {
+                asserters.get(&r.claim_id).map_or(&[][..], Vec::as_slice)
+            } else {
+                &[]
+            };
+            let twins: Vec<&Paper> = papers
+                .twins(&doi)
+                .chain(asserting.iter().flat_map(|a| papers.twins(&a.paper.doi)))
+                .collect();
+            judge_row(
+                r,
+                papers.under(&doi),
+                &twins,
+                asserting,
+                bare_signers,
+                &keys,
+            )
         })
         .collect())
 }
@@ -703,6 +767,7 @@ async fn judge(
 fn judge_row(
     r: EvidenceRow,
     papers: &[Paper],
+    twins: &[&Paper],
     asserting: &[Asserter],
     bare_signers: &BTreeSet<Uuid>,
     keys: &SignerKeys,
@@ -800,6 +865,7 @@ fn judge_row(
         papers: papers
             .iter()
             .chain(asserting.iter().map(|a| &a.paper))
+            .chain(twins.iter().copied())
             .map(|p| p.id)
             .collect(),
         key,
@@ -808,6 +874,7 @@ fn judge_row(
         licences: papers
             .iter()
             .chain(asserting.iter().map(|a| &a.paper))
+            .chain(twins.iter().copied())
             .filter_map(|p| Some((p.reading, p.licence.clone()?)))
             .collect(),
         unproven: unproven(&r, keys),
@@ -822,6 +889,8 @@ fn judge_row(
         .any(|p| p.reading == Reading::Unrecognised)
     {
         Verdict::Kept(HELD_UNRECOGNISED, strip)
+    } else if twins.iter().any(|p| p.reading.may_permit()) {
+        Verdict::Kept(HELD_TWIN, strip)
     } else if placeholder
         && (asserting.is_empty()
             || asserting
@@ -1896,6 +1965,7 @@ mod tests {
             let (title, licence) = (Some(title.to_string()), licence.map(str::to_string));
             Paper::new(
                 Uuid::new_v4(),
+                "10.5555/work".to_string(),
                 title,
                 licence,
                 visibility.to_string(),
@@ -1931,7 +2001,8 @@ mod tests {
             };
             let merged = paper("Merged", None, "public", world);
             let named = BTreeSet::from([signer]);
-            let Verdict::Strip(s) = judge_row(row, &[merged], &[asserting], &named, &keys) else {
+            let Verdict::Strip(s) = judge_row(row, &[merged], &[], &[asserting], &named, &keys)
+            else {
                 panic!("not stripped");
             };
             let (title, licence) = if readable {

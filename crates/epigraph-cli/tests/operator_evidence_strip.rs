@@ -1337,6 +1337,73 @@ async fn a_placeholder_licence_records_nothing(pool: PgPool) {
     }
 }
 
+/// A DOI is case-insensitive and its stored key is not folded: a licensed row
+/// of the same document under another letter case keeps the passage, with a
+/// paper row under the evidence's own spelling and, after a merge has taken
+/// that row away, without one. So does one of a work asserting the claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_licensed_row_under_another_letter_case_holds_the_row(pool: PgPool) {
+    const UPPER: &str = "10.5555/CaSe.1";
+    const LOWER: &str = "10.5555/case.1";
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 82).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-case").await;
+    let asserted = fixture::seed_public_claim(&pool, agent, "strip: case, asserted").await;
+    let bare = fixture::seed_public_claim(&pool, agent, "strip: case, not asserted").await;
+    let works = fixture::seed_public_claim(&pool, agent, "strip: case, a work's").await;
+    paper(&pool, UPPER, "Duplicate", Some("CC-BY-NC-4.0"), None).await;
+    paper(&pool, LOWER, "Canonical", Some("CC-BY-4.0"), None).await;
+    asserts(&pool, asserted, UPPER).await;
+    asserts(&pool, works, UPPER).await;
+    guard(&pool, "DISABLE").await;
+    let mut held = Vec::new();
+    for (claim, doi) in [(asserted, UPPER), (bare, UPPER), (works, "unknown")] {
+        let body = marker("W", doi);
+        held.push(old_row(&pool, claim, (cli, &cli_key), doi, "level_3", &body).await);
+    }
+    guard(&pool, "ENABLE").await;
+    let label = "under another spelling of its key may permit retention: ";
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
+    let three = format!("{label}3 (e.g. ");
+    assert!(dry.stdout.contains(&three), "{}", dry.show());
+
+    let id = |doi: &'static str| {
+        let pool = &pool;
+        async move {
+            sqlx::query_scalar::<_, Uuid>("SELECT id FROM papers WHERE doi = $1")
+                .bind(doi)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+                .to_string()
+        }
+    };
+    let (duplicate, canonical) = (id(UPPER).await, id(LOWER).await);
+    // A merge refuses a duplicate that has a licence of its own.
+    sqlx::query("UPDATE papers SET licence = NULL WHERE doi = $1")
+        .bind(UPPER)
+        .execute(&pool)
+        .await
+        .expect("no licence");
+    let merged = dir.join("merge.jsonl");
+    let mut merge = vec!["merge-papers", "--duplicate", &duplicate];
+    merge.extend(["--canonical", &canonical, "--apply", "--confirm-count", "2"]);
+    merge.extend(["--manifest-out", s(&merged), "--reason", "test"]);
+    let merge = run_op(&pool, &merge).await;
+    assert_eq!(merge.code, 0, "{}", merge.show());
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
+    // The other two are now asserted by the licensed paper itself.
+    let one = format!("{label}1 (e.g. {})", held[1]);
+    assert!(dry.stdout.contains(&one), "{}", dry.show());
+
+    // A twin that refuses changes nothing.
+    licence(&pool, LOWER, "CC-BY-NC-4.0").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 3\n"), "{}", dry.show());
+}
+
 /// Another client's note under the named signer's id: the id is a claim, the
 /// signature is the proof, and this one is another key's.
 #[sqlx::test(migrations = "../../migrations")]
