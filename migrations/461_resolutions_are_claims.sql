@@ -433,10 +433,14 @@ SET search_path = pg_catalog, pg_temp AS $$
 $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_lineage(uuid[]) FROM PUBLIC;
 
--- One lock per ordinary claim at the bottom, in id order, held to the end of
--- the transaction. Two acts that can change one answer share a claim there, so
--- they take turns; acts about different claims do not meet. No row is locked
--- while one of these is waited for.
+-- One lock per claim of that lineage that the session can read, in id order,
+-- held to the end of the transaction. Two acts on what both sessions can
+-- settle share at least the claim they settle, so they take turns; acts about
+-- different claims do not meet. A claim the session cannot read is not locked:
+-- a wait would tell that somebody is at work on it. Two sessions that each
+-- read only the other side of a conflict therefore do not wait here; they meet
+-- on the challenge rows, which `epigraph_resolution_project` locks by id and
+-- then works out again. No row is locked while one of these is waited for.
 CREATE FUNCTION public.epigraph_resolution_lock(p_claims uuid[])
 RETURNS void
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -444,7 +448,8 @@ SET search_path = pg_catalog, pg_temp AS $$
 DECLARE v_root uuid;
 BEGIN
     FOR v_root IN SELECT l.o_claim FROM public.epigraph_resolution_lineage(p_claims) l
-                   WHERE l.o_key IS NULL ORDER BY l.o_claim LOOP
+                   WHERE public.epigraph_resolution_readable(l.o_claim)
+                   ORDER BY l.o_claim LOOP
         PERFORM pg_advisory_xact_lock(hashtextextended('claim_resolutions:' || v_root::text, 461));
     END LOOP;
 END $$;
@@ -495,7 +500,7 @@ RETURNS TABLE (o_kind text, o_key text, o_lo uuid, o_hi uuid, o_settled uuid, o_
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 DECLARE v_state text; v_settled_owner uuid; v_named uuid[]; v_n integer; s record;
-        v_other uuid; v_answered boolean := false;
+        v_other uuid; v_answered boolean := false; v_roots uuid[];
 BEGIN
     IF public.epigraph_principal_id() IS NULL THEN
         RAISE EXCEPTION 'CR01: a resolution needs a session principal to name as the resolver; '
@@ -537,15 +542,19 @@ BEGIN
             v_other := NULL;
         END IF;
         IF v_n = 1 THEN
-            -- The ordinary claims at the bottom then keep their tenancy, and
-            -- with them every resolution that follows them (section 6), until
-            -- this transaction ends. Rows by id, after the locks.
+            -- The ordinary claims at the bottom that the session can read then
+            -- keep their tenancy, and with them the resolutions that follow
+            -- them (section 6), until this transaction ends. Rows by id, after
+            -- the locks. A resolution kept to one side follows only that
+            -- side's claim. One that its author's own group holds may move
+            -- meanwhile with a claim out of sight; what is written about it
+            -- then stays in that group.
             PERFORM public.epigraph_resolution_lock(v_named || v_other);
+            SELECT array_agg(l.o_claim) INTO v_roots
+              FROM public.epigraph_resolution_lineage(v_named || v_other) l
+             WHERE l.o_key IS NULL AND public.epigraph_resolution_readable(l.o_claim);
             PERFORM 1 FROM public.claims c
-             WHERE c.id IN (SELECT l.o_claim
-                              FROM public.epigraph_resolution_lineage(v_named || v_other) l
-                             WHERE l.o_key IS NULL)
-             ORDER BY c.id FOR SHARE OF c;
+             WHERE c.id = ANY (v_roots) ORDER BY c.id FOR SHARE OF c;
         END IF;
     END LOOP;
 

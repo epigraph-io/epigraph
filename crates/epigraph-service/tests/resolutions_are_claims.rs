@@ -2311,3 +2311,334 @@ async fn below_461_the_new_code_writes_nothing_and_the_undo_is_clean(pool: PgPoo
     assert_eq!(catalog(&w.pool).await, with);
     w.settle(w.bob, ch, "accepted").await;
 }
+
+// ---- a claim the session cannot read --------------------------------------
+
+/// `begin` holds the claims it returns an answer about, also one that moved
+/// while it waited: the place it names is still right when the resolution is
+/// written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn begin_holds_a_claim_that_moved_while_it_waited(pool: PgPool) {
+    let w = world(pool).await;
+    let bob = w.viewer(w.bob).await;
+    for round in 0..6 {
+        let a = w.public(&format!("a{round}")).await;
+        let b = w.public(&format!("b{round}")).await;
+        let challenge = w.challenge(w.stranger, a).await;
+        let subject = if round % 2 == 0 {
+            ResolutionSubject::Challenge(challenge)
+        } else {
+            conflict(a, b, b)
+        };
+        let mut mover = w.pool.begin().await.expect("begin");
+        sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+            .bind(a)
+            .execute(&mut *mover)
+            .await
+            .expect("narrow");
+        let mut tx = w.app.begin_as(&bob).await.expect("begin");
+        let plan = {
+            let begin = ResolutionRepository::begin(&mut tx, subject, "accepted");
+            tokio::pin!(begin);
+            tokio::select! {
+                r = &mut begin => panic!("round {round}: did not wait: {r:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+            }
+            mover.commit().await.expect("commit");
+            begin.await.expect("a writer of the group")
+        };
+        assert_eq!(
+            (plan.owner_group_id, plan.visibility.as_str()),
+            (w.team, GROUP)
+        );
+        let e = sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(a)
+            .execute(&w.pool)
+            .await
+            .expect_err("the claim is held");
+        let code = e.as_database_error().and_then(|d| d.code());
+        assert_eq!(code.as_deref(), Some("55P03"), "round {round}: {e}");
+        tx.rollback().await.expect("release");
+    }
+}
+
+/// Settling what one can read does not wait for a claim one cannot: not for
+/// its row, and not for a resolver at work on it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resolver_does_not_wait_for_a_claim_it_cannot_read(pool: PgPool) {
+    let w = world(pool).await;
+    let (carol, other) = w.second_team().await;
+    for round in ["its row is held", "a resolver is at work on it"] {
+        let ours = w.private(w.team, &format!("ours, {round}")).await;
+        let theirs = w.private(other, &format!("theirs, {round}")).await;
+        let r = w
+            .act(w.alice, conflict(ours, theirs, ours), "accepted", "x")
+            .await
+            .expect("alice reads both");
+        let on_it = w.challenge(carol, r.resolution_claim_id).await;
+        let unrelated = w.challenge(w.bob, ours).await;
+
+        let mut row = w.pool.begin().await.expect("begin");
+        let v = w.viewer(w.bob).await;
+        let mut act = w.app.begin_as(&v).await.expect("begin");
+        if round == "its row is held" {
+            sqlx::query("UPDATE claims SET updated_at = now() WHERE id = $1")
+                .bind(ours)
+                .execute(&mut *row)
+                .await
+                .expect("hold the row");
+        } else {
+            resolve(
+                &mut act,
+                &v,
+                None,
+                w.bob,
+                ResolutionSubject::Challenge(unrelated),
+                says("accepted", "y"),
+            )
+            .await
+            .expect("bob is at work on it");
+        }
+        // CALIBRATION: whoever reads both does wait for it.
+        let both = w.act(w.alice, conflict(ours, theirs, ours), "accepted", "z");
+        tokio::pin!(both);
+        tokio::select! {
+            r = &mut both => panic!("{round}: a reader of both did not wait: {r:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+        row.rollback().await.expect("release");
+        act.commit().await.expect("release");
+        both.await.expect("then it goes on");
+
+        let mut row = w.pool.begin().await.expect("begin");
+        let mut act = w.app.begin_as(&v).await.expect("begin");
+        if round == "its row is held" {
+            sqlx::query("UPDATE claims SET updated_at = now() WHERE id = $1")
+                .bind(ours)
+                .execute(&mut *row)
+                .await
+                .expect("hold the row");
+        } else {
+            resolve(
+                &mut act,
+                &v,
+                None,
+                w.bob,
+                ResolutionSubject::Challenge(unrelated),
+                says("rejected", "y"),
+            )
+            .await
+            .expect("bob is at work on it");
+        }
+        for (what, ch) in [
+            ("the challenge on her own claim", r.decided_challenge_id),
+            ("the dispute about the resolution she reads", on_it),
+        ] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                w.act(carol, ResolutionSubject::Challenge(ch), "rejected", "n"),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{round}: carol waits, settling {what}"))
+            .expect("she writes the group");
+        }
+        act.commit().await.expect("release");
+        row.rollback().await.expect("release");
+        w.rows_agree().await;
+    }
+}
+
+/// One session reads both claims of a conflict and another only the losing
+/// one. They still take turns on what both can settle: the second sees the
+/// first and challenges it, neither fails, and the rows say what the record
+/// says.
+#[sqlx::test(migrations = "../../migrations")]
+async fn readers_of_one_side_and_of_both_take_turns(pool: PgPool) {
+    let w = world(pool).await;
+    let (carol, other) = w.second_team().await;
+    for round in 0..8 {
+        let ours = w.private(w.team, &format!("ours{round}")).await;
+        let theirs = w.private(other, &format!("theirs{round}")).await;
+        let r = w
+            .act(w.alice, conflict(ours, theirs, ours), "accepted", "x")
+            .await
+            .expect("alice reads both");
+        let on_it = w.challenge(carol, r.resolution_claim_id).await;
+        let gate = Arc::new(Barrier::new(2));
+        let run = |by: Uuid, subject: ResolutionSubject, verdict: &'static str| {
+            let gate = gate.clone();
+            let w = &w;
+            async move {
+                let v = w.viewer(by).await;
+                let mut tx = w.app.begin_as(&v).await.expect("begin");
+                gate.wait().await;
+                let r = resolve(&mut tx, &v, None, by, subject, says(verdict, "mine"))
+                    .await
+                    .unwrap_or_else(|e| panic!("round {round}, {verdict}: {e:?}"));
+                tx.commit().await.expect("commit");
+                r
+            }
+        };
+        // The same dispute, in opposite ways.
+        let (x, y) = tokio::join!(
+            run(w.alice, ResolutionSubject::Challenge(on_it), "accepted"),
+            run(carol, ResolutionSubject::Challenge(on_it), "rejected")
+        );
+        let (first, second) = if earlier(&x).is_none() {
+            (x, y)
+        } else {
+            (y, x)
+        };
+        assert_eq!(earlier(&first), None, "round {round}");
+        assert_eq!(
+            earlier(&second),
+            Some(first.resolution_claim_id),
+            "round {round}: exactly one is first"
+        );
+        w.rows_agree().await;
+        // The conflict again by the one, its losing side's challenge by the
+        // other, who cannot know that it is the same conflict.
+        tokio::join!(
+            run(w.alice, conflict(ours, theirs, ours), "accepted"),
+            run(
+                carol,
+                ResolutionSubject::Challenge(r.decided_challenge_id),
+                "rejected"
+            )
+        );
+        w.rows_agree().await;
+        assert_eq!(w.state(r.decided_challenge_id).await, "rejected");
+    }
+
+    // Not only by luck: whoever is second waits for the claim they share.
+    let ours = w.private(w.team, "ours").await;
+    let theirs = w.private(other, "theirs").await;
+    let hers = w.challenge(carol, theirs).await;
+    let v = w.viewer(w.alice).await;
+    let mut tx = w.app.begin_as(&v).await.expect("begin");
+    resolve(
+        &mut tx,
+        &v,
+        None,
+        w.alice,
+        conflict(ours, theirs, ours),
+        says("accepted", "x"),
+    )
+    .await
+    .expect("alice is first");
+    let later = w.act(carol, ResolutionSubject::Challenge(hers), "accepted", "y");
+    tokio::pin!(later);
+    tokio::select! {
+        r = &mut later => panic!("did not wait: {r:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(700)) => {}
+    }
+    tx.commit().await.expect("commit");
+    later.await.expect("second");
+    w.rows_agree().await;
+}
+
+/// Each side's own reader settles a dispute at the same moment, on resolutions
+/// of one conflict that decided opposite ways. They share no claim, so the
+/// second meets the first only on the rows that show the conflict's answer, and
+/// then works them out again: both go through, and the rows of both sides end
+/// as the record gives them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn readers_of_opposite_sides_leave_the_rows_as_the_record_gives_them(pool: PgPool) {
+    let w = world(pool).await;
+    let (carol, other) = w.second_team().await;
+    // Every pair of verdicts, each side first in turn. The rows are locked in
+    // the order of their random ids, so each case runs several times.
+    for round in 0..32 {
+        let ours = w.private(w.team, &format!("ours{round}")).await;
+        let theirs = w.private(other, &format!("theirs{round}")).await;
+        let mut on = Vec::new();
+        for (n, (by, winner)) in [(w.bob, theirs), (carol, ours)].into_iter().enumerate() {
+            let r = w
+                .act(w.alice, conflict(ours, theirs, winner), "accepted", "x")
+                .await
+                .expect("alice reads both");
+            let dispute = w.challenge(by, r.resolution_claim_id).await;
+            let verdict = if (round >> n) & 1 == 0 {
+                "accepted"
+            } else {
+                "rejected"
+            };
+            on.push((by, ResolutionSubject::Challenge(dispute), verdict));
+        }
+        if round & 4 != 0 {
+            on.reverse();
+        }
+        let (by, subject, verdict) = on[0];
+        let v = w.viewer(by).await;
+        let mut tx = w.app.begin_as(&v).await.expect("begin");
+        resolve(&mut tx, &v, None, by, subject, says(verdict, "1"))
+            .await
+            .expect("the first writes its side");
+        let (by, subject, verdict) = on[1];
+        let later = w.act(by, subject, verdict, "2");
+        tokio::pin!(later);
+        tokio::select! {
+            r = &mut later => panic!("round {round}: did not meet the first: {r:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        }
+        tx.commit().await.expect("commit");
+        later.await.expect("the second writes its side");
+        w.rows_agree().await;
+    }
+}
+
+/// Resolutions that only their author can still read, their claims having
+/// become private in two other groups: two answers to a conflict between them
+/// still take turns.
+#[sqlx::test(migrations = "../../migrations")]
+async fn resolutions_whose_claims_are_all_out_of_sight_are_still_settled_in_turn(pool: PgPool) {
+    let w = world(pool).await;
+    let (_, one) = w.second_team().await;
+    let two = fixture::verb_team_group(&w.pool, "rac-two", w.alice).await;
+    let mut pair = Vec::new();
+    for n in 0..2 {
+        let a = w.public(&format!("a{n}")).await;
+        let b = w.public(&format!("b{n}")).await;
+        let r = w
+            .act(w.bob, conflict(a, b, a), "accepted", "x")
+            .await
+            .expect("bob writes the team");
+        if n == 1 {
+            // Out of force already, so that settling against it changes no
+            // answer about a claim whose group bob does not write.
+            let on_it = w.challenge(w.stranger, r.resolution_claim_id).await;
+            w.settle(w.bob, on_it, "accepted").await;
+        }
+        w.home(&[a], one, GROUP).await.expect("narrow a");
+        w.home(&[b], two, GROUP).await.expect("narrow b");
+        pair.push(r.resolution_claim_id);
+    }
+    assert_eq!(
+        w.tenancy(pair[0]).await,
+        w.tenancy(pair[1]).await,
+        "CALIBRATION: both in their author's own group"
+    );
+    let v = w.viewer(w.bob).await;
+    let mut tx = w.app.begin_as(&v).await.expect("begin");
+    let first = resolve(
+        &mut tx,
+        &v,
+        None,
+        w.bob,
+        conflict(pair[0], pair[1], pair[0]),
+        says("accepted", "1"),
+    )
+    .await
+    .expect("first");
+    let later = w.act(w.bob, conflict(pair[1], pair[0], pair[0]), "accepted", "2");
+    tokio::pin!(later);
+    tokio::select! {
+        r = &mut later => panic!("did not wait: {r:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(700)) => {}
+    }
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        earlier(&later.await.expect("second")),
+        Some(first.resolution_claim_id)
+    );
+}

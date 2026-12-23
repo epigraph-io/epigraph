@@ -54,9 +54,13 @@ resolution about a resolution is at most 12 levels deep, and a subject has at
 most 32 undecided resolutions; beyond that the act is refused (`RSV03`) with
 what to do instead.
 
-Acts that can change one another's answer share a claim at the bottom, and wait
-for each other on one lock per such claim, taken in id order. Rows are locked
-after that, by id. A deadlock with a writer outside this path is answered as
+Acts on what two sessions can both settle share at least the claim they settle,
+and wait for each other on one lock per claim, taken in id order: the claim, and
+those it is about, down to the bottom. Rows are locked after that, by id. An act
+takes no lock on a claim its session cannot read, so it does not wait for one.
+Two sessions that each read a different side of a conflict meet on the challenge
+rows that show its answer: whoever comes second works them out again. A
+deadlock with a writer outside this path is answered as
 "retry", and nothing was written.
 
 ## Which resolution is in force
