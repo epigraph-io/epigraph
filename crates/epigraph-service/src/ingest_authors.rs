@@ -116,7 +116,8 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use super::author_nodes::{
-    find, find_or_create, listed_by_name, name_identity, name_key, Document, Found, Identity,
+    find, find_or_create, listed_by_name, name_identity, name_key, same_name, Document, Found,
+    Identity,
 };
 use super::{AuthorCandidate, IngestAuthorReport, ReplacedAuthor};
 use crate::errors::{internal_error, invalid_params, ServiceError};
@@ -384,10 +385,13 @@ pub async fn check_explicit_author_ids(
                  name the person who holds the role"
             )));
         }
-        if let Some((j, _)) = name_path_keys
-            .iter()
-            .find(|(_, k)| k.as_slice() == node.public_key.as_slice())
-        {
+        // One key can stand for several names, so the node's name decides.
+        // An entry whose node this is under another name it had is refused
+        // where the entries are resolved.
+        if let Some((j, _)) = name_path_keys.iter().find(|(j, k)| {
+            k.as_slice() == node.public_key.as_slice()
+                && same_name(node.display_name.as_deref(), &authors[*j].name)
+        }) {
             return Err(invalid_params(format!(
                 "source.authors[{i}].agent_id {id} is the name-derived author of \
                  source.authors[{j}] ({:?}): two authors cannot be one agent. Give \

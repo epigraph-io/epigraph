@@ -67,17 +67,31 @@ fn key_is_exact(name: &str) -> bool {
     normalize_author_name(name) == name_identity(name)
 }
 
-/// Whether a node holding [`name_key`] of `name`, stored as `stored`, is an
-/// author of that name: the stored name decides. One whose own key is another
-/// was renamed since it was made, so for a [`key_is_exact`] name the key does.
-fn same_name(stored: Option<&str>, name: &str) -> bool {
-    match stored {
-        Some(s) => {
-            name_identity(s) == name_identity(name)
-                || (key_is_exact(name) && name_key(s) != name_key(name))
-        }
-        None => key_is_exact(name),
+/// Whether a node that has the name `stored` is an author of `name`. The key it
+/// holds does not say: [`name_key`] is one key for several names.
+pub(super) fn same_name(stored: Option<&str>, name: &str) -> bool {
+    stored.is_some_and(|s| name_identity(s) == name_identity(name))
+}
+
+/// Whether `id`, which holds [`name_key`] of `name`, is a node for that name:
+/// by the name it has or, for one renamed since, by the name it was registered
+/// under. A renamed node with no record of that name is nobody's match.
+async fn holds_name(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    stored: Option<&str>,
+    name: &str,
+) -> Result<bool, ServiceError> {
+    if same_name(stored, name) {
+        return Ok(true);
     }
+    if stored.is_some_and(|s| name_key(s) == name_key(name)) {
+        return Ok(false);
+    }
+    let registered = IngestAuthorRepository::registered_name_conn(conn, id)
+        .await
+        .map_err(internal_error)?;
+    Ok(same_name(registered.as_deref(), name))
 }
 
 /// How one entry's author is known.
@@ -178,9 +192,11 @@ async fn public_name_nodes(
     let holder = IngestAuthorRepository::key_holder_conn(conn, None, &name_key(name))
         .await
         .map_err(internal_error)?
-        .filter(|(_, stored)| same_name(stored.as_deref(), name))
-        .map(|(id, _)| id)
-        .filter(|id| Some(*id) != recorded);
+        .filter(|(id, _)| Some(*id) != recorded);
+    let holder = match holder {
+        Some((id, stored)) if holds_name(conn, id, stored.as_deref(), name).await? => Some(id),
+        _ => None,
+    };
     Ok((recorded, holder))
 }
 
@@ -437,7 +453,8 @@ mod tests {
         assert!(!same_name(Some("Eva M\u{fc}ller"), "Eva M\u{f6}ller"));
         assert!(!same_name(Some("Eva M\u{fc}ller"), "Eva Mller"));
         assert!(!same_name(None, "Eva M\u{fc}ller"));
-        // Renamed since it was made: the key still says which name it had.
-        assert!(same_name(Some("Ada B. Quill"), "Ada Quill"));
+        // Another name, even one a node's key does not rule out.
+        assert!(!same_name(Some("Ada B. Quill"), "Ada Quill"));
+        assert!(!same_name(None, "Ada Quill"));
     }
 }

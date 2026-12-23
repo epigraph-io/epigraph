@@ -3584,6 +3584,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "ingest_author.rs",
+        "registered_name_conn",
+        "UNTENANTED. The name an agent was registered under, from its `agent.registered` event \
+         (backlog def105f5): `events` has no visibility column. Compared with the document's own \
+         spelling for a node renamed since, and never output.",
+    ),
+    (
+        "ingest_author.rs",
         "lock_identities_conn",
         "LOCK. Transaction advisory locks on the author identities an ingest is about to create \
          (backlog def105f5); touches no table.",

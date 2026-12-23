@@ -663,6 +663,80 @@ async fn a_name_is_only_ever_its_own_spelling(pool: PgPool) {
     assert_eq!(seen.len(), all, "a group's authors are its own nodes");
 }
 
+/// Give `node` the key an earlier ingest derived from `name`.
+async fn keyed_by_name(pool: &PgPool, node: Uuid, name: &str) {
+    let key = epigraph_crypto::did_key::did_key_for_author(None, name).1;
+    let n = sqlx::query("UPDATE agents SET public_key = $2 WHERE id = $1")
+        .bind(node)
+        .bind(key.as_slice())
+        .execute(pool)
+        .await
+        .expect("key")
+        .rows_affected();
+    assert_eq!(n, 1);
+}
+
+/// An earlier ingest's node that was renamed since is an author of the name it
+/// was registered under, and of no other; without that record, of none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_renamed_node_is_no_author_of_a_third_name(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-renamed").await;
+    let named = |n: &str| json!([{"name": n}]);
+    let original = "\u{d6}zg\u{fc}r Kaya";
+    let first = ingest(&pool, &server, who, "10.9999/renamed-1", named(original)).await;
+    let id = node(&first[0]);
+    keyed_by_name(&pool, id, original).await;
+    without_record(&pool, id).await;
+    sqlx::query("UPDATE agents SET display_name = 'Ozgur Kaya' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("rename");
+
+    let third = ingest(&pool, &server, who, "10.9999/renamed-2", named("Zgr Kaya")).await;
+    assert_ne!(node(&third[0]), id, "{third:?}");
+    assert_eq!(credit(&pool, id, "10.9999/renamed-2").await, (0, 0));
+
+    let same = ingest(&pool, &server, who, "10.9999/renamed-3", named(original)).await;
+    assert_eq!(node(&same[0]), id, "{same:?}");
+
+    without_record(&pool, id).await;
+    as_history(&pool, "DELETE FROM events WHERE actor_id = $1", id).await;
+    let unknown = ingest(&pool, &server, who, "10.9999/renamed-4", named(original)).await;
+    assert_ne!(node(&unknown[0]), id, "{unknown:?}");
+}
+
+/// Two names one derived key stands for are two authors, also when one of
+/// them is given by `agent_id`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_id_beside_another_name_of_the_same_key_is_two_authors(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-one-key").await;
+    let (wang, li) = ("\u{738b}\u{4f1f}", "\u{674e}\u{5a1c}");
+    let first = ingest(
+        &pool,
+        &server,
+        who,
+        "10.9999/one-key-1",
+        json!([{"name": wang}]),
+    )
+    .await;
+    let id = node(&first[0]);
+    keyed_by_name(&pool, id, li).await;
+    let r = ingest(
+        &pool,
+        &server,
+        who,
+        "10.9999/one-key-2",
+        json!([{"name": wang, "agent_id": id.to_string()}, {"name": li}]),
+    )
+    .await;
+    assert_eq!(node(&r[0]), id, "{r:?}");
+    assert_ne!(node(&r[1]), id, "{r:?}");
+    assert_eq!(r[1]["asserts_claims"], true, "{r:?}");
+}
+
 /// One agent given by `agent_id` that another entry's ORCID or name also
 /// comes to is refused, on the queued path and in the walk, before any write.
 #[sqlx::test(migrations = "../../migrations")]

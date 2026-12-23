@@ -176,6 +176,27 @@ impl IngestAuthorRepository {
         .await?)
     }
 
+    /// The name `agent` had when it was registered, from its oldest
+    /// `agent.registered` event. For comparing with a document's spelling when
+    /// the node was renamed since, never for output.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn registered_name_conn(
+        conn: &mut sqlx::PgConnection,
+        agent: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        Ok(sqlx::query_scalar::<_, Option<String>>(
+            "SELECT payload ->> 'display_name' FROM events \
+              WHERE event_type = 'agent.registered' AND actor_id = $1 \
+              ORDER BY created_at, graph_version LIMIT 1",
+        )
+        .bind(agent)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten())
+    }
+
     /// Serialise ingests that are about to create the node of one of
     /// `identities`, until `conn`'s transaction ends. All at once and in one
     /// order, so two ingests sharing several authors cannot deadlock. Re-read

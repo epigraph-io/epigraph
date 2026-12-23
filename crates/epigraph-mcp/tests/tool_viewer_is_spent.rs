@@ -1433,11 +1433,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["group_node"],
     ),
     // stamped: `IngestAuthorRepository::key_holder_conn` (the public node by key, `agents`
-    // under 405's `agents_identity` on the walk's stamped transaction).
+    // under 405's `agents_identity` on the walk's stamped transaction), and `holds_name` (that
+    // node's name as registered, from its event).
     (
         "epigraph-service/src/ingest_author_nodes.rs",
         "public_name_nodes",
-        &["IngestAuthorRepository::key_holder_conn"],
+        &["IngestAuthorRepository::key_holder_conn", "holds_name"],
     ),
     // write (locks): `ClaimRepository::lock_new_content_hash_agents` takes, in key order, the
     // (content hash, ingesting agent) dedup lock of every NEW atom in the plan before the walk
