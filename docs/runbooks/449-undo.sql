@@ -24,6 +24,12 @@
 -- to be re-applied by `epigraph-migrate`:
 --     DELETE FROM _sqlx_migrations WHERE version = 449;
 --
+-- LOCKS: ACCESS EXCLUSIVE on `evidence`, `evidence_encryption`, `groups` and
+-- `embedding_spaces` (dropping a trigger or a foreign key takes it on the table
+-- it points at), so READS of those tables wait too, until COMMIT. Run it in a
+-- quiet window. `lock_timeout` is 3s: on a timeout nothing has changed, run it
+-- again.
+--
 -- ORDER: before 420's undo, which drops `embedding_spaces`.
 -- Idempotent: a second run changes nothing.
 -- ===================================================================

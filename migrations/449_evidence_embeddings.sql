@@ -124,14 +124,24 @@
 --
 -- Apply 449 BEFORE a binary of this release: its seal deletes from
 -- `evidence_embeddings` and fails (42P01, the seal rolls back) without the
--- table. An older binary runs on a database at 449 unchanged.
+-- table. An older API or MCP binary runs on a database at 449 unchanged while
+-- the table is empty; once it holds a row, that binary's seal of that evidence
+-- is refused at COMMIT (section 4).
+--
+-- Rebuild and install the OPERATOR CLI with this release too. An older
+-- `epigraph-operator` does not count the vectors that follow their evidence,
+-- so its restrict, regroup and re-own batches, and their reversals, roll back
+-- as soon as evidence they move has a vector.
 --
 -- Undo: docs/runbooks/449-undo.sql. Run it before 420's undo, whose
 -- `embedding_spaces` this table references.
 --
--- Lock: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `evidence` and
--- `evidence_encryption`. The timeout makes a busy table fail this migration
--- fast (re-run it) instead of queueing every evidence write behind it.
+-- Locks, held to COMMIT: SHARE ROW EXCLUSIVE on `evidence` and
+-- `evidence_encryption` (CREATE TRIGGER, and the foreign key to `evidence`),
+-- and on `groups` and `embedding_spaces` (the other two foreign keys). Reads
+-- go on; writes to the four tables wait. The timeout makes a busy table fail
+-- this migration fast (re-run it) instead of queueing writes behind it. The
+-- undo takes ACCESS EXCLUSIVE on the same four, which blocks reads as well.
 SET LOCAL lock_timeout = '3s';
 
 -- ===================================================================
