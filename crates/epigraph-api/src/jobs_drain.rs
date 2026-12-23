@@ -67,6 +67,13 @@ pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 /// The default `--max-runtime`: the run stops claiming new jobs after this.
 pub const DEFAULT_MAX_RUNTIME: Duration = Duration::from_secs(50 * 60);
 
+/// How many jobs of one type may fail in a row on an unavailable provider
+/// ([`JobError::ProviderUnavailable`]) before the run stops claiming that type
+/// (backlog c1cea5b6). More than one, so that a single input the provider
+/// always answers with a 5xx cannot keep the jobs behind it waiting; small,
+/// because each failure can cost the provider client's full timeout.
+pub const PROVIDER_FAILURES_BEFORE_PAUSE: u32 = 3;
+
 /// Build the job runner with every production handler registered, on the
 /// maintenance pool.
 ///
@@ -164,6 +171,9 @@ pub struct DrainFailure {
     /// `false`: it is back to `pending`, and the first run at or after
     /// `retry_not_before` retries it.
     pub terminal: bool,
+    /// `false`: an unavailable provider failed it, and the failure did not use
+    /// up one of its attempts ([`epigraph_jobs::failure_uses_an_attempt`]).
+    pub attempt_used: bool,
     /// For a retryable failure, the row's stored not-before time (`jobs.run_after`,
     /// migration 261): when this run failed it, plus the handler's
     /// `JobHandler::backoff` for the retry. `None` for a terminal failure.
@@ -190,6 +200,12 @@ pub struct DrainReport {
     /// `true` when the run stopped claiming jobs because `max_runtime` ran out
     /// with work still pending.
     pub out_of_time: bool,
+    /// Job types this run stopped claiming because their provider was
+    /// unavailable for [`PROVIDER_FAILURES_BEFORE_PAUSE`] jobs in a row, each
+    /// with the number of due jobs left `pending`, untouched, for the next
+    /// run. The failures themselves are in `failures`, so such a run exits 1.
+    /// Empty when no provider was down.
+    pub paused_provider_unavailable: BTreeMap<String, i64>,
     /// Pending jobs of a type this run has NO handler for, counted per type at
     /// the end of the run. The drain never claims them, so they wait until a
     /// run registers their type (an `embedding_generation` job on an instance
@@ -311,6 +327,18 @@ pub const fn failure_is_terminal(error: &JobError, retry_count: u32, max_retries
 /// that backs off exponentially, for example against a rate-limited
 /// provider, was retried at the timer's cadence whatever its backoff said.
 ///
+/// # A provider outage does not use up the jobs' attempts
+///
+/// A job failed by [`JobError::ProviderUnavailable`] goes back to `pending`
+/// with its attempts intact, due no sooner than
+/// [`epigraph_jobs::PROVIDER_OUTAGE_RETRY_DELAY`] later. After
+/// [`PROVIDER_FAILURES_BEFORE_PAUSE`] of them in a row the run stops claiming
+/// that job type and carries on with the others
+/// ([`DrainReport::paused_provider_unavailable`]). A job older than
+/// [`epigraph_jobs::MAX_PROVIDER_OUTAGE_AGE`] uses an attempt each time, and
+/// the run that spends its last one gives it up: `failed`, a terminal entry in
+/// [`DrainReport::failures`] whose error says so (backlog c1cea5b6).
+///
 /// # Errors
 /// A database error reading or claiming from the queue (the run stops; the
 /// rows it had not reached are untouched).
@@ -387,6 +415,7 @@ pub async fn drain_cancelling(
                 }
                 .to_string(),
                 terminal: true,
+                attempt_used: true,
                 retry_not_before: None,
             })
             .collect(),
@@ -407,22 +436,34 @@ pub async fn drain_cancelling(
         );
     }
     let mut retry_next_run: Vec<Uuid> = Vec::new();
+    // The types still being claimed, and how many jobs of each have failed in
+    // a row on an unavailable provider.
+    let mut claiming = report.registered.clone();
+    let mut provider_failures: BTreeMap<String, u32> = BTreeMap::new();
     loop {
         if started.elapsed() >= max_runtime {
             // Out of time only if work this run could have done is left.
             report.out_of_time = queue
-                .count_pending_of_types(&report.registered, &retry_next_run)
+                .count_pending_of_types(&claiming, &retry_next_run)
                 .await?
                 > 0;
             break;
         }
-        let Some(mut job) = queue
-            .dequeue_of_types(&report.registered, &retry_next_run)
-            .await?
-        else {
+        let Some(mut job) = queue.dequeue_of_types(&claiming, &retry_next_run).await? else {
             break;
         };
-        match runner.process_job(&mut job).await {
+        let attempts_before = job.retry_count;
+        let outcome = runner.process_job(&mut job).await;
+        if matches!(outcome, Err(JobError::ProviderUnavailable { .. })) {
+            let failed = provider_failures.entry(job.job_type.clone()).or_default();
+            *failed += 1;
+            if *failed >= PROVIDER_FAILURES_BEFORE_PAUSE {
+                claiming.retain(|t| *t != job.job_type);
+            }
+        } else {
+            provider_failures.remove(&job.job_type);
+        }
+        match outcome {
             Ok(_) => {
                 job.state = JobState::Completed;
                 job.updated_at = chrono::Utc::now();
@@ -432,7 +473,16 @@ pub async fn drain_cancelling(
             }
             Err(e) => {
                 let terminal = failure_is_terminal(&e, job.retry_count, job.max_retries);
-                job.error_message = Some(e.to_string());
+                let error = if terminal && matches!(e, JobError::ProviderUnavailable { .. }) {
+                    format!(
+                        "given up: the provider was still unavailable after the job's age limit \
+                         of {} days and its last attempt: {e}",
+                        epigraph_jobs::MAX_PROVIDER_OUTAGE_AGE.as_secs() / 86_400
+                    )
+                } else {
+                    e.to_string()
+                };
+                job.error_message = Some(error.clone());
                 job.updated_at = chrono::Utc::now();
                 let retry_not_before = if terminal {
                     job.state = JobState::Failed;
@@ -440,9 +490,10 @@ pub async fn drain_cancelling(
                     queue.update(&job).await?;
                     None
                 } else {
-                    // `process_job` counted this attempt, so the retry about to
-                    // be scheduled is number `retry_count - 1` (0 = the first),
-                    // as in the worker loop. The handler is registered (the
+                    // `process_job` counted this attempt (unless the provider
+                    // was unavailable), so the retry about to be scheduled is
+                    // number `retry_count - 1` (0 = the first), as in the
+                    // worker loop. The handler is registered (the
                     // claim only hands out registered types). A rate limit's
                     // retry-after lengthens it (backlog 000cca08).
                     let backoff = runner
@@ -462,18 +513,32 @@ pub async fn drain_cancelling(
                     job_type = %job.job_type,
                     terminal,
                     ?retry_not_before,
-                    error = %e,
+                    %error,
                     "drain: job failed"
                 );
                 report.failures.push(DrainFailure {
                     job_id: job.id.into(),
                     job_type: job.job_type.clone(),
-                    error: e.to_string(),
+                    error,
                     terminal,
+                    attempt_used: job.retry_count > attempts_before,
                     retry_not_before,
                 });
             }
         }
+    }
+    for job_type in report.registered.iter().filter(|t| !claiming.contains(t)) {
+        let waiting = queue
+            .count_pending_of_types(std::slice::from_ref(job_type), &retry_next_run)
+            .await?;
+        tracing::error!(
+            %job_type,
+            waiting,
+            "drain: the provider of this job type is unavailable; stopped claiming it for this run"
+        );
+        report
+            .paused_provider_unavailable
+            .insert(job_type.clone(), waiting);
     }
     report.stranded_privatization_plans = queue.stranded_privatization_plans().await?;
     if !report.stranded_privatization_plans.is_empty() {

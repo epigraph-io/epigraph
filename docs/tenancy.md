@@ -2708,8 +2708,10 @@ things that does not amount to:
   from `live_missing` is still bounded to 24 hours: without the bound an
   unsealed claim on such an instance would be hidden from the audit forever. A
   non-zero count of `embedding_generation` jobs older than the bound now means
-  the instance's embedding provider is not the one that owns the column, or its
-  `drain_jobs` timer is not running, which is a deployment signal rather than a
+  the instance's embedding provider is not the one that owns the column, that
+  the provider has been unavailable for that long (`drain_jobs` exits 1 and
+  reports `paused_provider_unavailable`), or that its `drain_jobs` timer is not
+  running, which is a deployment signal rather than a
   missing-code one.
 - **It does not name an evidence row.** The job payload carries a claim id and
   there is no evidence-shaped variant, so an unsealed evidence row keeps NULL

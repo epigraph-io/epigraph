@@ -343,11 +343,11 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
         claim_id: uuid::Uuid,
         text: &str,
     ) -> Result<Vec<f32>, epigraph_jobs::EmbeddingJobError> {
-        let vector = self.embedder.generate(text).await.map_err(|e| {
-            epigraph_jobs::EmbeddingJobError::ApiError {
-                message: e.to_string(),
-            }
-        })?;
+        let vector = self
+            .embedder
+            .generate(text)
+            .await
+            .map_err(provider_job_error)?;
 
         let (mut conn, lease) = self
             .scoped
@@ -416,9 +416,103 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
     }
 }
 
+/// Split a provider's failure into "the provider is down for every claim" and
+/// "this request failed" (backlog c1cea5b6).
+///
+/// Down: a rate limit, a 5xx, a request timeout or a connection that failed,
+/// and a refused sign-in (401, 403). None of them says anything about the
+/// claim, so the job waits without using up its attempts. Anything else, for
+/// example a 400 for one text, stays an ordinary failure of the job.
+///
+/// A refused sign-in is reported by status alone: the provider's body quotes
+/// part of the API key, and this message is stored on the job row and printed
+/// in the drain's report.
+#[cfg(feature = "db")]
+fn provider_job_error(e: epigraph_embeddings::EmbeddingError) -> epigraph_jobs::EmbeddingJobError {
+    use epigraph_embeddings::EmbeddingError;
+    use epigraph_jobs::EmbeddingJobError;
+    match e {
+        EmbeddingError::RateLimitExceeded { retry_after_secs } => {
+            EmbeddingJobError::RateLimitExceeded { retry_after_secs }
+        }
+        EmbeddingError::ApiError {
+            status_code: Some(status @ (401 | 403)),
+            ..
+        } => EmbeddingJobError::ProviderUnavailable {
+            message: format!("sign-in refused (HTTP {status})"),
+        },
+        EmbeddingError::ApiError {
+            message,
+            status_code: Some(status @ (408 | 429 | 500..=599)),
+        } => EmbeddingJobError::ProviderUnavailable {
+            message: format!("HTTP {status}: {message}"),
+        },
+        e @ (EmbeddingError::NetworkError(_) | EmbeddingError::ProviderUnavailable { .. }) => {
+            EmbeddingJobError::ProviderUnavailable {
+                message: e.to_string(),
+            }
+        }
+        e => EmbeddingJobError::ApiError {
+            message: e.to_string(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::EmbeddingProviderKind;
+
+    /// Which provider failures leave the job's attempts alone.
+    #[cfg(feature = "db")]
+    #[test]
+    fn only_a_failure_every_claim_would_hit_counts_as_an_outage() {
+        use epigraph_embeddings::EmbeddingError;
+        use epigraph_jobs::EmbeddingJobError;
+        let http = |status_code| EmbeddingError::ApiError {
+            message: "body quoting sk-abc".to_string(),
+            status_code,
+        };
+
+        for status in [401, 403, 408, 429, 500, 502, 503, 529] {
+            let mapped = super::provider_job_error(http(Some(status)));
+            let EmbeddingJobError::ProviderUnavailable { message } = &mapped else {
+                panic!("HTTP {status} is an outage, got {mapped:?}");
+            };
+            assert!(message.contains(&status.to_string()), "{message}");
+            assert_eq!(
+                message.contains("sk-abc"),
+                !matches!(status, 401 | 403),
+                "only a refused sign-in's body is withheld: {message}"
+            );
+        }
+        for down in [
+            EmbeddingError::NetworkError("connection refused".into()),
+            EmbeddingError::ProviderUnavailable {
+                provider: "openai".into(),
+            },
+        ] {
+            let mapped = super::provider_job_error(down);
+            assert!(
+                matches!(mapped, EmbeddingJobError::ProviderUnavailable { .. }),
+                "{mapped:?}"
+            );
+        }
+        assert!(matches!(
+            super::provider_job_error(EmbeddingError::RateLimitExceeded {
+                retry_after_secs: 77
+            }),
+            EmbeddingJobError::RateLimitExceeded {
+                retry_after_secs: 77
+            }
+        ));
+        for own_fault in [http(Some(400)), http(Some(404)), http(None)] {
+            let mapped = super::provider_job_error(own_fault);
+            assert!(
+                matches!(mapped, EmbeddingJobError::ApiError { .. }),
+                "a failure of this one request must use an attempt: {mapped:?}"
+            );
+        }
+    }
 
     /// The gate is on the provider that owns the column, not on "is not mock".
     ///

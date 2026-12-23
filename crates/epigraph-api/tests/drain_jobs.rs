@@ -1281,6 +1281,7 @@ fn a_failed_job_outranks_running_out_of_time_in_the_exit_code() {
         job_type: "cluster_graph".to_string(),
         error: "boom".to_string(),
         terminal,
+        attempt_used: true,
         retry_not_before: None,
     };
     let clean = jobs_drain::DrainReport::default();
@@ -1714,5 +1715,268 @@ async fn cancel_pending_also_takes_a_job_queued_during_the_run(pool: PgPool) {
         report.exit_code(),
         0,
         "a run with --cancel-pending exited non-zero for a job queued while it ran: {report:?}"
+    );
+}
+
+/// An embedding provider that answers every call with a 503 while `down`, and
+/// is the deterministic mock otherwise. Counts the calls it gets.
+struct OutageProvider {
+    inner: epigraph_embeddings::MockProvider,
+    down: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicU32,
+}
+
+impl OutageProvider {
+    fn down() -> Arc<Self> {
+        Arc::new(Self {
+            inner: epigraph_embeddings::MockProvider::new(
+                epigraph_embeddings::EmbeddingConfig::openai(1536),
+            ),
+            down: true.into(),
+            calls: 0.into(),
+        })
+    }
+
+    /// The calls since the last time this was asked.
+    fn take_calls(&self) -> u32 {
+        self.calls.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[epigraph_jobs::async_trait]
+impl epigraph_embeddings::EmbeddingService for OutageProvider {
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, epigraph_embeddings::EmbeddingError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(epigraph_embeddings::EmbeddingError::ApiError {
+                message: "upstream unavailable".to_string(),
+                status_code: Some(503),
+            });
+        }
+        self.inner.generate(text).await
+    }
+
+    async fn batch_generate(
+        &self,
+        texts: &[&str],
+    ) -> Result<Vec<Vec<f32>>, epigraph_embeddings::EmbeddingError> {
+        self.inner.batch_generate(texts).await
+    }
+
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
+
+    fn token_usage(&self) -> epigraph_embeddings::TokenUsage {
+        self.inner.token_usage()
+    }
+
+    fn reset_token_usage(&self) {
+        self.inner.reset_token_usage();
+    }
+
+    async fn health_check(&self) -> Result<(), epigraph_embeddings::EmbeddingError> {
+        self.inner.health_check().await
+    }
+}
+
+/// The production runner over `provider`, on the maintenance login.
+fn runner_over(
+    scoped: &Arc<ScopedPool>,
+    provider: &Arc<OutageProvider>,
+) -> (epigraph_jobs::JobRunner, PostgresJobQueue) {
+    let queue = PostgresJobQueue::new(scoped.inner().clone());
+    let embedder: Arc<dyn epigraph_embeddings::EmbeddingService> = provider.clone();
+    let runner = jobs_drain::build_job_runner(
+        Arc::clone(scoped),
+        Arc::new(queue.clone()),
+        embedder,
+        EmbeddingProviderKind::OpenAi,
+    );
+    (runner, queue)
+}
+
+/// Make every waiting retry due now, as if its not-before time had passed.
+async fn let_the_waits_pass(pool: &PgPool) {
+    sqlx::query("UPDATE jobs SET run_after = now() - interval '1 second' WHERE state = 'pending'")
+        .execute(pool)
+        .await
+        .expect("let the waits pass");
+}
+
+/// A provider outage longer than the retry budget costs no claim its vector
+/// (backlog c1cea5b6). Five claims are queued and the provider answers 503 for
+/// five runs, two more than a job's three attempts: every job stays `pending`
+/// with no attempt used, and each run stops after three failures instead of
+/// calling the provider for every queued claim. Once the provider answers
+/// again, the next run embeds all five.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_provider_outage_leaves_the_jobs_pending_and_a_later_run_embeds_them(pool: PgPool) {
+    let (agent, _group) = viewer_fixture::seed_agent_with_group(&pool, "drain-outage").await;
+    let mut claims = Vec::new();
+    for i in 0..5 {
+        claims.push(
+            viewer_fixture::seed_public_claim(&pool, agent, &format!("outage claim {i}")).await,
+        );
+    }
+    let mut jobs = Vec::new();
+    for claim in &claims {
+        jobs.push(outbox_job_of(&pool, *claim).await);
+    }
+
+    let scoped = maintenance_scoped(&pool).await;
+    let provider = OutageProvider::down();
+    let (runner, queue) = runner_over(&scoped, &provider);
+    for run in 1..=5 {
+        let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+            .await
+            .expect("drain");
+        assert_eq!(
+            provider.take_calls(),
+            jobs_drain::PROVIDER_FAILURES_BEFORE_PAUSE,
+            "run {run} did not stop calling a provider that is down: {report:?}"
+        );
+        assert_eq!(
+            report.paused_provider_unavailable,
+            std::collections::BTreeMap::from([("embedding_generation".to_string(), 2)]),
+            "run {run}: the two jobs it did not reach must be reported"
+        );
+        assert!(
+            report
+                .failures
+                .iter()
+                .all(|f| !f.terminal && !f.attempt_used && f.retry_not_before.is_some()),
+            "run {run}: {report:?}"
+        );
+        assert_eq!(report.exit_code(), 1, "an outage must alert");
+        assert!(!report.out_of_time, "{report:?}");
+        for job in &jobs {
+            assert_eq!(job_state(&pool, *job).await.0, "pending", "run {run}");
+            assert_eq!(wait_and_retries(&pool, *job).await.1, 0, "run {run}");
+        }
+        let_the_waits_pass(&pool).await;
+    }
+
+    provider
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("drain");
+    assert_eq!(report.completed, 5, "{report:?}");
+    assert!(report.paused_provider_unavailable.is_empty(), "{report:?}");
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    for claim in claims {
+        assert!(has_embedding(&pool, claim).await);
+    }
+}
+
+/// The outage exemption ends at `MAX_PROVIDER_OUTAGE_AGE`: an older job uses
+/// its attempts on the same 503 and is then given up, `failed`, with an error
+/// that says so on the row and in the run's report. It is never retried for
+/// ever.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_job_past_the_outage_age_limit_is_given_up_and_reported(pool: PgPool) {
+    let (agent, _group) = viewer_fixture::seed_agent_with_group(&pool, "drain-outage-age").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "an old outage claim").await;
+    let job = outbox_job_of(&pool, claim).await;
+    sqlx::query("UPDATE jobs SET created_at = now() - make_interval(secs => $2) WHERE id = $1")
+        .bind(job)
+        .bind(epigraph_jobs::MAX_PROVIDER_OUTAGE_AGE.as_secs_f64() + 60.0)
+        .execute(&pool)
+        .await
+        .expect("age the job past the limit");
+
+    let scoped = maintenance_scoped(&pool).await;
+    let provider = OutageProvider::down();
+    let (runner, queue) = runner_over(&scoped, &provider);
+    for attempt in 1..=3 {
+        let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+            .await
+            .expect("drain");
+        assert_eq!(report.failures.len(), 1, "attempt {attempt}: {report:?}");
+        let failure = &report.failures[0];
+        assert!(failure.attempt_used, "attempt {attempt}: {report:?}");
+        assert_eq!(failure.terminal, attempt == 3, "attempt {attempt}");
+        let (state, error) = job_state(&pool, job).await;
+        assert_eq!(state, if attempt == 3 { "failed" } else { "pending" });
+        assert_eq!(
+            error.as_deref(),
+            Some(failure.error.as_str()),
+            "the row and the report must say the same"
+        );
+        assert_eq!(
+            failure.error.starts_with("given up: "),
+            attempt == 3,
+            "attempt {attempt}: {}",
+            failure.error
+        );
+        let_the_waits_pass(&pool).await;
+    }
+    jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("drain");
+    assert_eq!(
+        provider.take_calls(),
+        3,
+        "a job that was given up was tried again"
+    );
+}
+
+/// A handler of `drain_test_ok` jobs that always succeeds.
+struct Succeeds;
+
+#[epigraph_jobs::async_trait]
+impl epigraph_jobs::JobHandler for Succeeds {
+    async fn handle(
+        &self,
+        _job: &epigraph_jobs::Job,
+    ) -> Result<epigraph_jobs::JobResult, epigraph_jobs::JobError> {
+        Ok(epigraph_jobs::JobResult {
+            output: serde_json::json!({}),
+            execution_duration: Duration::ZERO,
+            metadata: epigraph_jobs::JobResultMetadata::default(),
+        })
+    }
+
+    fn job_type(&self) -> &str {
+        "drain_test_ok"
+    }
+}
+
+/// A provider outage pauses only the job type that needs the provider: a job
+/// of another type queued BEHIND all of the failing ones still runs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_outage_of_one_types_provider_does_not_stop_the_other_types(pool: PgPool) {
+    for _ in 0..5 {
+        enqueue_typed(&pool, "drain_test_outage", 3).await;
+    }
+    let other = enqueue_typed(&pool, "drain_test_ok", 1).await;
+
+    let scoped = maintenance_scoped(&pool).await;
+    let handler = FailsWith::at_once(
+        "drain_test_outage",
+        epigraph_jobs::JobError::ProviderUnavailable {
+            message: "503".to_string(),
+            retry_after_secs: 0,
+        },
+    );
+    let calls = Arc::clone(&handler.calls);
+    let queue = PostgresJobQueue::new(scoped.inner().clone());
+    let mut runner = epigraph_jobs::JobRunner::new(1, Arc::new(queue.clone()));
+    runner.register_handler(Arc::new(handler));
+    runner.register_handler(Arc::new(Succeeds));
+
+    let report = jobs_drain::drain(&runner, &queue, Duration::from_secs(600))
+        .await
+        .expect("drain");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        jobs_drain::PROVIDER_FAILURES_BEFORE_PAUSE
+    );
+    assert_eq!(job_state(&pool, other).await.0, "completed", "{report:?}");
+    assert_eq!(
+        report.paused_provider_unavailable,
+        std::collections::BTreeMap::from([("drain_test_outage".to_string(), 2)])
     );
 }
