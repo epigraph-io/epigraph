@@ -120,8 +120,9 @@ true after `ingest_document_spine` or any earlier ingest of the same
 document. The queued acknowledgement carries no `authors[]`.
 
 **Idempotence and convergence.** Structural nodes (thesis, section,
-paragraph) are keyed on (document title, structural path, text) and atoms on
-content hash. Re-ingesting a full paper after its abstract was ingested is
+paragraph) are keyed on (document key, title, structural path, text) and atoms
+on content hash. (A document ingested before the key was part of the id keeps
+its recorded ids.) Re-ingesting a full paper after its abstract was ingested is
 safe: existing nodes are reused and only new content is written. Structural
 nodes are NOT shared between documents. Atoms still converge across
 documents by design: an atom another author already stored is reused, never
@@ -189,8 +190,8 @@ thesis, sections and paragraphs and ignores atom fields.
   (0 when this server has no embedding provider), not vectors stored:
   embeddings are stored after the response, best-effort.
   `paragraphs_embedded` is a deprecated alias of it.
-- Idempotent PER DOCUMENT: structural nodes are keyed on (document title,
-  structural path, text), so re-running the spine on a paper whose abstract
+- Idempotent PER DOCUMENT: structural nodes are keyed on (document key,
+  title, structural path, text), so re-running the spine on a paper whose abstract
   was already ingested returns the abstract's paragraphs in
   `paragraphs_deduped` and the new body paragraphs in `new_paragraph_paths`.
   A DIFFERENT paper that shares a section heading or a boilerplate paragraph

@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::common::edges::{decomposes_edge, thesis_derivation_str};
 use crate::common::ids::{
-    compound_claim_id, compound_content_hash, content_hash, scoped_atom_content_hash,
-    scoped_atom_id, scoped_seed, ID_SCOPE_KEY, ID_SCOPE_OWNER_GROUP,
+    compound_claim_id, compound_content_hash, content_hash, document_seed_base,
+    scoped_atom_content_hash, scoped_atom_id, scoped_seed, ID_SCOPE_KEY, ID_SCOPE_OWNER_GROUP,
 };
 use crate::common::paths::normalize_claim_path;
 use crate::common::plan::{IngestPlan, PlannedClaim, PlannedEdge};
@@ -83,7 +83,8 @@ const WORKFLOW_SOURCE_TYPE: &str = "workflow";
 /// # What it deliberately does NOT do
 ///
 /// It does not attempt to re-derive the stored digest. For DOCUMENT rows the
-/// artifact seed is `"{document title}\u{1f}{path}"`, which is not carried on
+/// artifact seed holds the document's key, title and path (title and path only
+/// for a document ingested before the key was added), which are not carried on
 /// the claim row, so recomputation would have to guess it — and a guessed seed
 /// that happened to match would manufacture exactly the false confidence this
 /// predicate exists to remove. The honest answer for that class is
@@ -306,7 +307,8 @@ fn spine_text_kind(extraction: &DocumentExtraction) -> &'static str {
 /// Walk a `DocumentExtraction` tree and produce a flat list of operations,
 /// with the GLOBAL ids of a public ingest: [`build_ingest_plan_scoped`] with
 /// no scope. Every id and stored hash is exactly what it was before ids could
-/// be scope-derived.
+/// be scope-derived. Its compound ids carry no document key: an ingest writes
+/// [`build_ingest_plan_keyed`] and uses this one to recognise recorded ids.
 #[must_use]
 pub fn build_ingest_plan(extraction: &DocumentExtraction) -> IngestPlan {
     build_ingest_plan_scoped(extraction, None)
@@ -333,24 +335,56 @@ fn mark_scope(mut properties: serde_json::Value, scope: Option<Uuid>) -> serde_j
 /// "Scope-derived ids". The plan's SHAPE (claims, their order, edges, paths)
 /// does not depend on `scope`, only its ids and hashes do, so two plans of one
 /// extraction twin claim by claim ([`adopt_recorded_ids`] relies on it).
+///
+/// Compound seeds hold the title and path but no document key: the derivation
+/// used before [`build_ingest_plan_keyed`], kept byte for byte because
+/// documents ingested under it are recognised by these ids.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_ingest_plan_scoped(
     extraction: &DocumentExtraction,
     scope: Option<Uuid>,
 ) -> IngestPlan {
+    build_plan(extraction, &extraction.source.title, scope)
+}
+
+/// [`build_ingest_plan_scoped`] with `document_key` in every compound seed
+/// ([`document_seed_base`]), so two documents with one title share no thesis,
+/// section or paragraph claim (backlog 216db143). Atoms do not depend on the
+/// key: they converge across documents as before. The plan twins claim by
+/// claim with the unkeyed plans of the same extraction.
+///
+/// `document_key` must be one string for every spelling of the document's
+/// key, or a re-ingest under another spelling writes the document again. A
+/// document ingested before the key was part of the seed keeps its recorded
+/// ids only if the caller passes this plan through [`adopt_recorded_ids`].
+#[must_use]
+pub fn build_ingest_plan_keyed(
+    extraction: &DocumentExtraction,
+    document_key: &str,
+    scope: Option<Uuid>,
+) -> IngestPlan {
+    build_plan(
+        extraction,
+        &document_seed_base(document_key, &extraction.source.title),
+        scope,
+    )
+}
+
+/// The one walk behind every document plan. `seed_base` is what a compound
+/// seed holds before `"\u{1f}" + path`.
+#[allow(clippy::too_many_lines)]
+fn build_plan(extraction: &DocumentExtraction, seed_base: &str, scope: Option<Uuid>) -> IngestPlan {
     let mut claims = Vec::new();
     let mut edges = Vec::new();
     let mut path_index = HashMap::new();
 
     let source_type = source_type_str(&extraction.source.source_type);
-    let doc_title = &extraction.source.title;
 
     // Step 1: Thesis (level 0)
     #[allow(clippy::option_if_let_else)]
     let thesis_id = if let Some(ref thesis_text) = extraction.thesis {
         let hash = content_hash(thesis_text);
-        let seed = scoped_seed(&format!("{doc_title}\u{1f}thesis"), scope);
+        let seed = scoped_seed(&format!("{seed_base}\u{1f}thesis"), scope);
         let id = compound_claim_id(&hash, &seed);
         // Stored hash is scoped too, so the (content_hash, agent_id) dedup
         // (`uq_claims_content_hash_agent` through migration 149, the app-layer
@@ -395,7 +429,7 @@ pub fn build_ingest_plan_scoped(
     for (si, section) in extraction.sections.iter().enumerate() {
         let section_path = format!("sections[{si}]");
         let section_hash = content_hash(&section.title);
-        let section_seed = scoped_seed(&format!("{doc_title}\u{1f}{section_path}"), scope);
+        let section_seed = scoped_seed(&format!("{seed_base}\u{1f}{section_path}"), scope);
         let section_id = compound_claim_id(&section_hash, &section_seed);
         let section_stored_hash = compound_content_hash(&section_hash, &section_seed);
         section_ids.push(section_id);
@@ -448,7 +482,7 @@ pub fn build_ingest_plan_scoped(
                 locate_passage(extraction, &paragraph.text, paragraph.span.as_ref()).as_ref(),
             );
             let para_hash = content_hash(&paragraph.text);
-            let para_seed = scoped_seed(&format!("{doc_title}\u{1f}{para_path}"), scope);
+            let para_seed = scoped_seed(&format!("{seed_base}\u{1f}{para_path}"), scope);
             let para_id = compound_claim_id(&para_hash, &para_seed);
             let para_stored_hash = compound_content_hash(&para_hash, &para_seed);
             para_ids.push(para_id);
