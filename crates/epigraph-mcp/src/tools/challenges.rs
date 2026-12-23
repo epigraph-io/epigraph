@@ -426,7 +426,7 @@ pub async fn resolve_challenge(
     )
     .await
     .map_err(|e| {
-        // Migration 453's refusals, in their own words.
+        // Migration 461's refusals, in their own words.
         if let epigraph_db::DbError::Refused { message, .. } = &e {
             return McpError {
                 code: ErrorCode::INVALID_REQUEST,

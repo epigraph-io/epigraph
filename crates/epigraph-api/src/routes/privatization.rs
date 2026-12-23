@@ -334,7 +334,7 @@ pub struct SideEffects {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept_rows: Option<&'static str>,
     /// **Seal mode only.** That claims outside the plan lose their words too:
-    /// every resolution that names a sealed claim (migration 453).
+    /// every resolution that names a sealed claim (migration 461).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blanks_resolutions: Option<&'static str>,
     /// **Seal mode only.** That the server cannot undo this by itself.

@@ -2460,7 +2460,7 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // and FORCEs both tables itself; reached through `tier_a` below.
     "experiments",
     "experiment_results",
-    // What each resolution claim settled (453, backlog 915dc064): tier-A since
+    // What each resolution claim settled (461, backlog 915dc064): tier-A since
     // that migration, which gives each row its claim's tenancy and FORCEs the
     // table itself; reached through `tier_a` below.
     "claim_resolutions",
@@ -2708,7 +2708,7 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
     // 32 -> 34 (backlog 75d6dd3c): migration 426 gives `experiments` (its
     // hypothesis's pair) and `experiment_results` (its experiment's) both
     // columns and FORCEs them.
-    // 34 -> 35 (backlog 915dc064): migration 453 creates `claim_resolutions`
+    // 34 -> 35 (backlog 915dc064): migration 461 creates `claim_resolutions`
     // with both tenancy columns (its resolution claim's) and FORCEs it.
     assert_eq!(
         tier_a.len(),
@@ -2717,7 +2717,7 @@ async fn d4_the_force_array_is_tier_a_plus_the_control_tables(pool: PgPool) {
          183 adds workflows, 210 the three atlas_map_* tables, 240 \
          behavioral_executions, 246 papers, 363 workflow_outcome_reports, 420 \
          claim_embeddings, 421 provenance_log, 426 experiments and \
-         experiment_results and 453 claim_resolutions; got {}: \
+         experiment_results and 461 claim_resolutions; got {}: \
          {tier_a:?}",
         tier_a.len()
     );

@@ -776,7 +776,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "resolution.rs",
         "begin",
-        "`SELECT .. FROM public.epigraph_resolution_begin(..)` (migration 453). The read control is \
+        "`SELECT .. FROM public.epigraph_resolution_begin(..)` (migration 461). The read control is \
          inside the definer, from the session GUCs a Viewer is stamped from: each claim the caller \
          names must be public or in `epigraph_session_groups()` (else 'challenge not found', as for \
          a random id), and a decision the session cannot read is left out without naming it. \
@@ -785,7 +785,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "resolution.rs",
         "record",
-        "`SELECT public.epigraph_resolution_record(..)` (migration 453): a WRITE that returns \
+        "`SELECT public.epigraph_resolution_record(..)` (migration 461): a WRITE that returns \
          nothing. The definer runs `begin`'s checks again before it writes, so there is no FROM \
          and no marker to fill.",
     ),
@@ -6324,7 +6324,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Self::snapshot_at",
         ],
     ),
-    // write: the lock a withdrawal takes before the row it updates (migration 453). The
+    // write: the lock a withdrawal takes before the row it updates (migration 461). The
     // definer locks, and says, nothing for a challenge the stamped session cannot read.
     (
         "challenge.rs",

@@ -7,7 +7,7 @@ migrated from empty, pinned by
 `crates/epigraph-db/tests/authority_snapshot.rs`); section headings name the
 snapshot rows each summarises by their first field. History and reasoning are
 in `docs/tenancy.md`. Written against the snapshot at `4ea9de5ea`
-(migrations through 389; the counts re-measured through 453).
+(migrations through 389; the counts re-measured through 461).
 
 ## 1. Database roles (`role |`, `member |`)
 

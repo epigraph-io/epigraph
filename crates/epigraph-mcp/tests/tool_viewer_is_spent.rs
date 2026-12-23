@@ -959,7 +959,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // The resolution act shared by both transports (backlog 915dc064), on the
     // caller's author-stamped transaction. write: the automatic challenge and
-    // the record row; `ResolutionRepository::record` is 453's definer, which
+    // the record row; `ResolutionRepository::record` is 461's definer, which
     // re-derives the plan and the authority from the stamped principal.
     (
         "epigraph-service/src/resolutions.rs",
@@ -969,7 +969,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ResolutionRepository::record",
         ],
     ),
-    // write: 453's `epigraph_resolution_begin` and 168's resolution definer,
+    // write: 461's `epigraph_resolution_begin` and 168's resolution definer,
     // which refuse a session that cannot read or may not settle the challenge.
     (
         "epigraph-service/src/resolutions.rs",

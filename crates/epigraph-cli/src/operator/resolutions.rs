@@ -1,4 +1,4 @@
-//! Resolution claims (migration 453) in the operator verbs that move claims.
+//! Resolution claims (migration 461) in the operator verbs that move claims.
 //!
 //! A resolution lives where the claims it settles live
 //! (`epigraph_resolution_tenancy`), and a trigger moves it when they move. A
@@ -23,7 +23,7 @@
 //! * on a reversal, a resolution written since the run, which would follow.
 //!
 //! Claims that share a resolution go in one batch ([`Links::batches`]). Every
-//! batch asks again under its locks ([`held`]). On a database before 453 there
+//! batch asks again under its locks ([`held`]). On a database before 461 there
 //! are no resolutions and none of this does anything.
 
 use std::collections::{BTreeMap, BTreeSet};

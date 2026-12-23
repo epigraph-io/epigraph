@@ -1326,7 +1326,7 @@ pub async fn get_claim(
         .map_err(internal_error)?;
 
     // The resolution claims that settle something about this claim, and its own
-    // record when it is one (migration 453; backlog 915dc064). Absent when
+    // record when it is one (migration 461; backlog 915dc064). Absent when
     // there is none the caller can read.
     let resolutions = epigraph_db::ResolutionRepository::for_claim(&mut read, viewer, id)
         .await

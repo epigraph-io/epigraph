@@ -294,7 +294,7 @@ pub struct Caches {
     pub operator_of: BTreeMap<Uuid, Option<Uuid>>,
     pub personal: BTreeMap<Uuid, Option<Uuid>>,
     pub linked_writer: BTreeMap<Uuid, bool>,
-    /// The resolution claims (migration 453) the plan added because the claim
+    /// The resolution claims (migration 461) the plan added because the claim
     /// they settle moves. The [`Rule`] asks whose claim a claim is; these are
     /// whoever's resolved, and go with the claim, so the rule is not asked.
     pub followers: BTreeSet<Uuid>,

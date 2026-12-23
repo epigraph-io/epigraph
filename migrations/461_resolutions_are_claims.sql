@@ -1,5 +1,5 @@
 -- ===================================================================
--- 453: a resolution is a claim, and resolving again challenges it
+-- 461: a resolution is a claim, and resolving again challenges it
 -- (backlog 915dc064). Design: docs/architecture/resolutions-are-claims.md
 -- ===================================================================
 --
@@ -29,7 +29,7 @@
 -- WHAT IT CHANGES
 --   * `epigraph_resolve_challenge` (168, path 190) also refuses (RSV04) a
 --     challenge that a resolution claim answers. Otherwise as it was: a binary
---     older than 453 keeps settling through it.
+--     older than 461 keeps settling through it.
 --
 -- WHAT IT LEAVES ALONE
 --   * Existing settled challenges: no row and no claim is written for them.
@@ -38,8 +38,8 @@
 --
 -- DEPLOY: apply before a binary built with this change serves. That binary
 -- calls `epigraph_resolution_begin` and reads `claim_resolutions`, so on a
--- database below 453 it refuses to resolve and writes nothing.
--- UNDO: docs/runbooks/453-undo.sql.
+-- database below 461 it refuses to resolve and writes nothing.
+-- UNDO: docs/runbooks/461-undo.sql.
 --
 -- LOCKS: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `claims`, `challenges`
 -- and `claim_encryption`, briefly.
@@ -70,7 +70,7 @@ CREATE TABLE public.claim_resolutions (
         CONSTRAINT claim_resolutions_verdict CHECK (verdict IN ('accepted', 'rejected')),
     -- The challenge row on `settled_claim_id` whose state shows the answer.
     decided_challenge_id  uuid NOT NULL,
-    -- Challenges settled for the same conflict before 453, taken over here.
+    -- Challenges settled for the same conflict before 461, taken over here.
     taken_over_ids        uuid[] NOT NULL DEFAULT '{}',
     seq                   integer NOT NULL CONSTRAINT claim_resolutions_seq CHECK (seq >= 1),
     -- The resolutions this one competes with, and the challenge it filed on
@@ -130,7 +130,7 @@ CREATE INDEX claim_resolutions_group_owner_idx
     ON public.claim_resolutions (owner_group_id) WHERE visibility = 'group';
 
 COMMENT ON TABLE public.claim_resolutions IS
-    'Migration 453: one row per resolution claim, saying what it settled. Written only by '
+    'Migration 461: one row per resolution claim, saying what it settled. Written only by '
     'epigraph_resolution_record; afterwards only its tenancy follows its claims and only a '
     'seal removes its words. Readable only with the resolution claim and every '
     'claim it names. See docs/architecture/resolutions-are-claims.md.';
@@ -445,7 +445,7 @@ DECLARE v_root uuid;
 BEGIN
     FOR v_root IN SELECT l.o_claim FROM public.epigraph_resolution_lineage(p_claims) l
                    WHERE l.o_key IS NULL ORDER BY l.o_claim LOOP
-        PERFORM pg_advisory_xact_lock(hashtextextended('claim_resolutions:' || v_root::text, 453));
+        PERFORM pg_advisory_xact_lock(hashtextextended('claim_resolutions:' || v_root::text, 461));
     END LOOP;
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_lock(uuid[]) FROM PUBLIC;
@@ -607,7 +607,7 @@ BEGIN
         o_winner := CASE WHEN p_verdict = 'accepted' THEN v_other END;
         IF p_challenge IS NULL THEN
             -- The losing side's challenge: the conflict's own, or one that was
-            -- accepted for this winner before 453. Never one that is answered
+            -- accepted for this winner before 461. Never one that is answered
             -- on its own, or that is gone.
             SELECT ch.id INTO o_decided FROM public.challenges ch
              WHERE ch.claim_id = o_settled AND ch.state <> 'withdrawn'
@@ -719,7 +719,7 @@ BEGIN
                     'state_after',              a.o_state,
                     'resolver_agent_id',        v_by,
                     'resolution_claim_id',      a.o_resolution,
-                    'migration',                453));
+                    'migration',                461));
     END LOOP;
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_project(text[]) FROM PUBLIC;
@@ -798,7 +798,7 @@ BEGIN
     v_decided := COALESCE(b.o_decided, p_filed[cardinality(p_filed)]);
     v_key := COALESCE(b.o_key, 'challenge:' || v_decided::text);
 
-    -- Answers from before 453 that this one now stands beside: the row itself,
+    -- Answers from before 461 that this one now stands beside: the row itself,
     -- and for a conflict every challenge accepted on either side for the
     -- other. Kept as they were in prior_decision; no claim is written for
     -- them.
@@ -863,13 +863,13 @@ BEGIN
                 'filed_ids',            COALESCE(p_filed, '{}'),
                 'owner_group_id',       b.o_owner,
                 'resolver_agent_id',    v_me,
-                'migration',            453));
+                'migration',            461));
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_record(
     uuid, uuid, uuid, uuid, uuid, text, uuid[], jsonb) FROM PUBLIC;
 
 -- 168's body on 190's path, and one check more: a challenge a resolution claim
--- answers is answered again only by another one. A binary older than 453 would
+-- answers is answered again only by another one. A binary older than 461 would
 -- otherwise overwrite the row and leave the record saying something else.
 CREATE OR REPLACE FUNCTION public.epigraph_resolve_challenge(
     p_challenge uuid, p_state text, p_details jsonb)
@@ -930,7 +930,7 @@ BEGIN
             'rejected); nothing was written', COALESCE(p_state, 'NULL')
             USING ERRCODE = '22023';
     END IF;
-    -- 453: answered by a resolution claim, so answered again only by another.
+    -- 461: answered by a resolution claim, so answered again only by another.
     IF EXISTS (SELECT 1 FROM public.claim_resolutions r
                 WHERE r.decided_challenge_id = p_challenge
                    OR r.taken_over_ids @> ARRAY[p_challenge]) THEN
@@ -1200,7 +1200,7 @@ BEGIN
      WHERE ch.claim_id = ANY (v_mine) AND NOT ch.writer_owned;
     INSERT INTO public.security_events (event_type, agent_id, success, details)
     VALUES ('challenges.resolution_sealed', NULL, true,
-            jsonb_build_object('resolution_claim_ids', v_mine, 'migration', 453));
+            jsonb_build_object('resolution_claim_ids', v_mine, 'migration', 461));
     RETURN NULL;
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_resolution_scrub() FROM PUBLIC;
@@ -1238,7 +1238,7 @@ BEGIN
             EXECUTE 'ALTER FUNCTION public.' || f || ' OWNER TO epigraph_maintenance';
         END LOOP;
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 453 functions '
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 461 functions '
                      'stay owned by the migration runner.';
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'epigraph_app') THEN

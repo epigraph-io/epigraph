@@ -917,12 +917,12 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// of the parents and their results, and each must afterwards carry its
 /// parent's pair. The experiment halves are a no-op before 426.
 ///
-/// Since migration 453 (backlog 915dc064) the record of a resolution claim
+/// Since migration 461 (backlog 915dc064) the record of a resolution claim
 /// carries that claim's pair (`epigraph_claim_resolutions_follow`). The
 /// snapshot names the records of the resolutions among the parents: a batch
 /// moves a resolution as one of its own claims (`resolutions::Links`), so a
 /// record that changed for any other claim fails the census. A no-op before
-/// 453.
+/// 461.
 #[derive(Debug, Default)]
 pub struct RunsFollow {
     /// Run id -> `(owner_group_id, visibility)` before the batch's first write.
@@ -940,7 +940,7 @@ pub struct RunsFollow {
     /// batch's first write; empty before migration 426.
     experiment_results_before: BTreeMap<Uuid, (Uuid, String)>,
     /// Resolution claim id -> its record's `(owner_group_id, visibility)`
-    /// before the batch's first write; empty before migration 453.
+    /// before the batch's first write; empty before migration 461.
     resolutions_before: BTreeMap<Uuid, (Uuid, String)>,
 }
 
@@ -1063,7 +1063,7 @@ impl RunsFollow {
             } else {
                 (Vec::new(), Vec::new())
             };
-        // 453: a resolution claim's record follows the claim.
+        // 461: a resolution claim's record follows the claim.
         let resolutions: Vec<(Uuid, Uuid, String)> =
             if has_column(conn, "claim_resolutions", "owner_group_id").await? {
                 sqlx::query_as(
@@ -1251,7 +1251,7 @@ impl RunsFollow {
                 rows,
                 "claim_resolutions",
                 ("the record", "its resolution claim"),
-                "453",
+                "461",
                 expected,
                 &mut v,
             );

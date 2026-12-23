@@ -7496,7 +7496,7 @@ the commit that closes it. No block is open.
   `docs/runbooks/445-undo.sql`. **Deploy order:** either order with the binary. Policy DDL under
   `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a throwaway
   database when written.**
-- **453**: `resolutions_are_claims` (backlog 915dc064; design `docs/architecture/resolutions-are-claims.md`).
+- **461**: `resolutions_are_claims` (backlog 915dc064; design `docs/architecture/resolutions-are-claims.md`).
   Accepting or rejecting a challenge, or resolving a conflict, writes a resolution CLAIM and one row
   of the new `claim_resolutions` that says what it settled; resolving again writes another claim and
   one pending challenge on the resolution in force and on every other undecided one, instead of
@@ -7515,7 +7515,7 @@ the commit that closes it. No block is open.
   challenge settled before has no resolution claim until it is resolved again, and that row keeps the
   old answer in `prior_decision`. Pinned by `epigraph-service/tests/resolutions_are_claims.rs` on the
   application role, `epigraph-cli/tests/operator_resolutions.rs` (operator moves and reversals) and
-  `epigraph-api/tests/privatization_seal.rs` (sealing). Undo: `docs/runbooks/453-undo.sql`, binary
+  `epigraph-api/tests/privatization_seal.rs` (sealing). Undo: `docs/runbooks/461-undo.sql`, binary
   first. **Deploy order: BEFORE the binary**, which calls the new definers and answers 42883 without
   them; an older binary keeps working on it. **Validated on a throwaway database when
   written.**

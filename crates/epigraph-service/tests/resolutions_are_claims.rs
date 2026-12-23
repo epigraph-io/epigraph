@@ -1,5 +1,5 @@
 //! A resolution is a claim, and resolving again challenges the earlier one
-//! (migration 453, `epigraph_service::resolutions`; backlog 915dc064).
+//! (migration 461, `epigraph_service::resolutions`; backlog 915dc064).
 //!
 //! Every act runs on the application role through a stamped transaction, as in
 //! production; the superuser pool only seeds and reads back.
@@ -2051,7 +2051,7 @@ async fn no_resolution_moves_belief(pool: PgPool) {
 
 // ---- older rows, older binaries, older schemas ----------------------------
 
-/// A challenge settled before 453 has no resolution claim. The next answer is
+/// A challenge settled before 461 has no resolution claim. The next answer is
 /// recorded first and keeps what the row said.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_challenge_settled_the_old_way_keeps_its_old_answer_on_record(pool: PgPool) {
@@ -2062,7 +2062,7 @@ async fn a_challenge_settled_the_old_way_keeps_its_old_answer_on_record(pool: Pg
     let mut tx = w.app.begin_as(&v).await.expect("begin");
     ChallengeRepository::resolve_as_claim_owner(&mut *tx, ch, "accepted", None)
         .await
-        .expect("a binary older than 453 settles on a database at 453");
+        .expect("a binary older than 461 settles on a database at 461");
     tx.commit().await.expect("commit");
     assert!(
         w.about(w.alice, claim).await.is_empty(),
@@ -2083,12 +2083,12 @@ async fn a_challenge_settled_the_old_way_keeps_its_old_answer_on_record(pool: Pg
     assert_eq!(w.state(ch).await, "rejected");
 }
 
-/// A pair settled both ways before 453 shows both claims as losers. The first
+/// A pair settled both ways before 461 shows both claims as losers. The first
 /// resolution by the pair takes both rows over: one side loses, the other does
 /// not, what they said is kept, and no claim is written in the old resolver's
 /// name.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_conflict_settled_both_ways_before_453_ends_with_one_loser(pool: PgPool) {
+async fn a_conflict_settled_both_ways_before_461_ends_with_one_loser(pool: PgPool) {
     let w = world(pool).await;
     let (a, b, c) = (
         w.public("a").await,
@@ -2109,7 +2109,7 @@ async fn a_conflict_settled_both_ways_before_453_ends_with_one_loser(pool: PgPoo
             .bind(winner)
             .fetch_one(&w.pool)
             .await
-            .expect("an answer from before 453")
+            .expect("an answer from before 461")
         }
     };
     let (on_a, on_b, unrelated) = (old(a, b).await, old(b, a).await, old(a, c).await);
@@ -2170,7 +2170,7 @@ async fn a_conflict_settled_both_ways_before_453_ends_with_one_loser(pool: PgPoo
     w.rows_agree().await;
 }
 
-/// A binary older than 453 keeps settling, but not over a resolution claim,
+/// A binary older than 461 keeps settling, but not over a resolution claim,
 /// which would leave the row and the record at odds.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_old_way_does_not_overwrite_a_resolution(pool: PgPool) {
@@ -2224,10 +2224,10 @@ async fn catalog(pool: &PgPool) -> BTreeSet<String> {
 }
 
 /// The undo returns the catalog to what it was, twice over; the new code then
-/// refuses to settle anything rather than settle it the old way; 453 applies
+/// refuses to settle anything rather than settle it the old way; 461 applies
 /// again.
 #[sqlx::test(migrations = "../../migrations")]
-async fn below_453_the_new_code_writes_nothing_and_the_undo_is_clean(pool: PgPool) {
+async fn below_461_the_new_code_writes_nothing_and_the_undo_is_clean(pool: PgPool) {
     let w = world(pool).await;
     let claim = w.public("c").await;
     let ch = w.challenge(w.stranger, claim).await;
@@ -2237,7 +2237,7 @@ async fn below_453_the_new_code_writes_nothing_and_the_undo_is_clean(pool: PgPoo
         .await
         .expect("a conflict");
     let with = catalog(&w.pool).await;
-    let undo = &repo_file("docs/runbooks/453-undo.sql");
+    let undo = &repo_file("docs/runbooks/461-undo.sql");
     let mut below = None;
     for run in ["first", "second"] {
         sqlx::raw_sql(undo)
@@ -2251,7 +2251,7 @@ async fn below_453_the_new_code_writes_nothing_and_the_undo_is_clean(pool: PgPoo
                 .all(|l| l.contains("epigraph_resolve") || l.contains("epigraph_challenge")),
             "{run}: left behind {left:?}"
         );
-        // It only removes, but for the one body 453 replaced, which is 168's
+        // It only removes, but for the one body 461 replaced, which is 168's
         // again.
         let new: Vec<_> = now.difference(&with).collect();
         assert_eq!(new.len(), 1, "{run}: {new:?}");
@@ -2290,10 +2290,10 @@ async fn below_453_the_new_code_writes_nothing_and_the_undo_is_clean(pool: PgPoo
     assert_eq!(w.state(ch).await, "pending");
 
     let mut tx = w.pool.begin().await.expect("begin");
-    sqlx::raw_sql(&repo_file("migrations/453_resolutions_are_claims.sql"))
+    sqlx::raw_sql(&repo_file("migrations/461_resolutions_are_claims.sql"))
         .execute(&mut *tx)
         .await
-        .expect("453 re-applies after its undo");
+        .expect("461 re-applies after its undo");
     tx.commit().await.expect("commit");
     assert_eq!(catalog(&w.pool).await, with);
     w.settle(w.bob, ch, "accepted").await;
