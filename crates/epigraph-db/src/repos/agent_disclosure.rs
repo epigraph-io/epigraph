@@ -122,10 +122,11 @@ fn author_record_of(props: &JsonValue) -> bool {
 }
 
 /// Does this edge carry an author's name or ORCID on an agent's `authored`
-/// edge?
+/// edge, or on its [`crate::AUTHOR_REPLACEMENT_RELATIONSHIP`] record, which
+/// names the author an operator replaced?
 fn carries_author_identity(source_type: &str, relationship: &str, props: &JsonValue) -> bool {
     source_type == "agent"
-        && relationship == "authored"
+        && (relationship == "authored" || relationship == crate::AUTHOR_REPLACEMENT_RELATIONSHIP)
         && (AUTHORED_IDENTITY_KEYS
             .iter()
             .any(|k| props.get(*k).is_some())
@@ -324,6 +325,11 @@ mod tests {
         let plain = serde_json::json!({"position": 0});
         assert!(carries_author_identity("agent", "authored", &named));
         assert!(carries_author_identity("agent", "authored", &replaced));
+        assert!(carries_author_identity(
+            "agent",
+            "author_replacement",
+            &replaced
+        ));
         assert!(!carries_author_identity("agent", "authored", &plain));
         let bare = serde_json::json!({"ingest_written": {"tool": "t", "by": "b"}});
         assert!(!carries_author_identity("agent", "authored", &bare));
