@@ -768,8 +768,9 @@ pub struct NeighborhoodResponse {
 ///   equivalence, which gets an `evidential_support` BP factor)
 ///   (`epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN`, 400)
 /// - the document ingest's own provenance (a paper's `asserts` or
-///   `authored`, `authored` into a paper, `ingested_claim`), in any
-///   spelling, is refused by name (`epigraph_db::INGEST_ONLY_REFUSAL`, 400)
+///   `authored`, `authored` into a paper, `ingested_claim`,
+///   `author_replacement`), in any spelling, is refused by name
+///   (`epigraph_db::INGEST_ONLY_REFUSAL`, 400)
 /// - a WORKFLOW source, in any case, is refused by name: every edge from a
 ///   workflow is written only through the workflow tools
 ///   (`epigraph_db::workflow_source_edge_refusal`, `WSE01`, 403)

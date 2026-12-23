@@ -39,8 +39,11 @@
 //!   "retracted_name_key"`, no `asserts`); the replacing agent is reported in
 //!   `also_at_position`. "Removed by a replacement" is read only from the
 //!   replacement's own record: the replacing author's `authored` edge names
-//!   the node it replaced (`epigraph_db::AUTHORED_REPLACES_KEY`), which only
-//!   the maintenance replacement writes. Any other retraction, and any match
+//!   the node it replaced (`epigraph_db::AUTHORED_REPLACES_KEY`), or, when
+//!   that author already had an `authored` edge here (a signed edge is never
+//!   edited), a separate signed `author_replacement` edge does
+//!   (`epigraph_db::record_author_replacement_signed_conn`). Only the
+//!   maintenance replacement writes either. Any other retraction, and any match
 //!   by position or spelling, is no replacement.
 //!
 //! # Who asserts the claims (the explicit-author rule)
@@ -140,6 +143,20 @@ pub struct ResolvedAuthor {
     pub report: IngestAuthorReport,
 }
 
+impl ResolvedAuthor {
+    /// The name-derived author this walk's retraction took off the paper for
+    /// this one: `Some` only when an `authored` edge was actually retracted,
+    /// which only a maintenance connection can do.
+    #[must_use]
+    pub fn replaced_author(&self) -> Option<Uuid> {
+        self.report
+            .replaced
+            .as_ref()
+            .filter(|r| r.authored_edges_retracted > 0)
+            .and_then(|r| r.agent_id.parse().ok())
+    }
+}
+
 /// The `authored` edge properties for one resolved author.
 pub fn authored_edge_properties(
     resolved: &ResolvedAuthor,
@@ -168,14 +185,11 @@ pub fn authored_edge_properties(
     // written only when this walk's retraction actually retracted that
     // author's `authored` edge (only a maintenance connection can), and the
     // one signal a later name path reads to withhold the removed author's
-    // credit (`PaperRepository::retracted_author_ids_conn`).
-    if let Some(r) = resolved
-        .report
-        .replaced
-        .as_ref()
-        .filter(|r| r.authored_edges_retracted > 0)
-    {
-        props[epigraph_db::AUTHORED_REPLACES_KEY] = serde_json::Value::String(r.agent_id.clone());
+    // credit (`PaperRepository::retracted_author_ids_conn`). When this edge
+    // deduplicates onto one the author already has, the walk writes the same
+    // key on a record of its own instead.
+    if let Some(replaced) = resolved.replaced_author() {
+        props[epigraph_db::AUTHORED_REPLACES_KEY] = serde_json::Value::String(replaced.to_string());
     }
     props
 }

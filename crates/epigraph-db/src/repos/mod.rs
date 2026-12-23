@@ -293,7 +293,8 @@ pub use graph_view::{
 };
 pub use ingest_written::{
     create_ingest_written_edge_if_absent_conn, ingest_written_by_sql, ingest_written_edge_sql,
-    same_ingest_sql, without_ingest_marker, INGEST_AUTHORSHIP_SETTING, INGEST_WRITTEN_BY_FIELD,
+    record_author_replacement_signed_conn, same_ingest_sql, without_ingest_marker,
+    AUTHOR_REPLACEMENT_RELATIONSHIP, INGEST_AUTHORSHIP_SETTING, INGEST_WRITTEN_BY_FIELD,
     INGEST_WRITTEN_KEY_RESERVED, INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING,
     INGEST_WRITTEN_SHAPES,
 };
