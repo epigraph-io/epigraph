@@ -1801,10 +1801,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // written on a transaction stamped as the caller (`principal`), which
     // resolves only the caller's owner group (`recall_audit_owner_group`
     // below). Moved from `memory.rs`, where it was `server.scoped` (6c79d2df).
+    // opener: `optional_read`, the savepoint on the page's own stamped read that
+    // one degradable read runs in (backlog d6d73a05). It returns no row; the
+    // read inside it is handed the viewer.
     (
         "epigraph-service/src/recall.rs",
         "recall_post_embed",
-        &["host.audit_scoped"],
+        &[
+            "host.audit_scoped",
+            "optional_read",
+            "optional_read",
+            "optional_read",
+            "optional_read",
+        ],
     ),
     // write: `EvidenceRepository::create_with_source_url` (the caller's corroborating evidence
     // on the matched claim), `claim_helper::emit_verb_edge_best_effort` (its CORROBORATED edge), both
