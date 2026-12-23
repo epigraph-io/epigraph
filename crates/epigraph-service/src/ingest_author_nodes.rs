@@ -244,6 +244,18 @@ pub(super) async fn find(
             Found::Node { id, record }
         })
     };
+    if let Identity::Orcid(orcid) = identity {
+        // The author this document already lists with this ORCID is the
+        // entry's, whichever node another document's lookup would find: after
+        // a merge is reverted the two are different nodes.
+        if let Some(e) = doc
+            .edges
+            .iter()
+            .find(|e| e.orcid.as_deref() == Some(orcid.as_str()))
+        {
+            return Ok(credited(e.agent_id, true));
+        }
+    }
     if let (Identity::Orcid(orcid), None) = (identity, doc.scope) {
         return Ok(IngestAuthorRepository::by_orcid_conn(conn, viewer, orcid)
             .await
