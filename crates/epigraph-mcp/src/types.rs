@@ -3478,7 +3478,7 @@ pub struct ResolveChallengeParams {
     pub reasoning: Option<String>,
 
     #[schemars(
-        description = "What the decision relies on, kept as the resolution claim's evidence. Default: the challenge's own explanation."
+        description = "What the decision relies on, kept as the resolution claim's evidence. Default: `The challenge weighed: <id>.`, with the challenge's id."
     )]
     #[serde(default)]
     pub evidence: Option<String>,

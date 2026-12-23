@@ -583,8 +583,8 @@ pub struct ResolveChallengeRequest {
     /// resolution claim. Absent: `resolution_details.reason`, when it is text.
     #[serde(default)]
     pub reasoning: Option<String>,
-    /// What the resolver relied on, kept as the claim's evidence. Absent: the
-    /// challenge's own explanation.
+    /// What the resolver relied on, kept as the claim's evidence. Absent:
+    /// `The challenge weighed: <id>.`, with the challenge's id.
     #[serde(default)]
     pub evidence: Option<String>,
 }
