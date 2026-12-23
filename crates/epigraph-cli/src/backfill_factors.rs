@@ -56,25 +56,34 @@
 /// where set, a bulk attestation key. Since migration 120 an edge's author
 /// record is its writer group, and the agent behind what it asserts is its
 /// source claim's author.
+///
+/// `$1`/`$2` page by TARGET, never by row: a page holds every eligible edge of
+/// each of its targets, because wiring one of them takes the target out of
+/// the selection.
 pub const EDGE_QUERY: &str = r#"
-SELECT e.id, src.agent_id AS agent_id,
-       e.source_id, e.target_id, e.relationship
-FROM edges e
-JOIN claims tgt ON tgt.id = e.target_id
-JOIN claims src ON src.id = e.source_id
-WHERE tgt.is_current AND src.is_current
-  AND e.source_type = 'claim' AND e.target_type = 'claim'
-  AND LOWER(e.relationship) IN (
-    'supports','corroborates','contradicts','refutes','refines','undercuts','rebuts',
-    'elaborates','specializes','generalizes','informs','frame_validates'
-  )
-  AND (e.valid_to IS NULL OR e.valid_to > now())
-  AND NOT EXISTS (SELECT 1 FROM mass_functions mf WHERE mf.claim_id = tgt.id)
-  -- An edge marked "moves_belief": false (an abstract consolidation's
-  -- generalizes edge) carries no mass: see epigraph_db::EDGE_MOVES_BELIEF_SQL.
-  AND (e.properties->>'moves_belief') IS DISTINCT FROM 'false'
-ORDER BY e.target_id, e.created_at
-LIMIT $1 OFFSET $2
+WITH eligible AS (
+  SELECT e.id, src.agent_id AS agent_id,
+         e.source_id, e.target_id, e.relationship, e.created_at
+  FROM edges e
+  JOIN claims tgt ON tgt.id = e.target_id
+  JOIN claims src ON src.id = e.source_id
+  WHERE tgt.is_current AND src.is_current
+    AND e.source_type = 'claim' AND e.target_type = 'claim'
+    AND LOWER(e.relationship) IN (
+      'supports','corroborates','contradicts','refutes','refines','undercuts','rebuts',
+      'elaborates','specializes','generalizes','informs','frame_validates'
+    )
+    AND (e.valid_to IS NULL OR e.valid_to > now())
+    AND NOT EXISTS (SELECT 1 FROM mass_functions mf WHERE mf.claim_id = tgt.id)
+    -- An edge marked "moves_belief": false (an abstract consolidation's
+    -- generalizes edge) carries no mass: see epigraph_db::EDGE_MOVES_BELIEF_SQL.
+    AND (e.properties->>'moves_belief') IS DISTINCT FROM 'false'
+), page AS (
+  SELECT DISTINCT target_id FROM eligible ORDER BY target_id LIMIT $1 OFFSET $2
+)
+SELECT id, agent_id, source_id, target_id, relationship
+FROM eligible JOIN page USING (target_id)
+ORDER BY target_id, created_at, id
 "#;
 
 use std::collections::{BTreeMap, HashMap};
