@@ -1242,6 +1242,62 @@ async fn a_bare_body_the_named_signer_did_not_sign_is_held(pool: PgPool) {
     assert!(dry.stdout.contains(&basis), "{}", dry.show());
 }
 
+/// Anyone can compute a seed-derived key's private half, so a signature under
+/// one proves no signer, on the agent or on its identity-legacy key row. A
+/// signing key the same agent enrolled does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bare_body_signed_under_a_seed_derived_key_is_held(pool: PgPool) {
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 70).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-seed-derived").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: seed-derived").await;
+    paper(&pool, CLOSED, "Closed", Some("CC-BY-NC-4.0"), None).await;
+    guard(&pool, "DISABLE").await;
+    let id = old_row(&pool, claim, (cli, &cli_key), CLOSED, "Page 1", PASSAGE).await;
+    guard(&pool, "ENABLE").await;
+    sqlx::query("DELETE FROM agent_keys WHERE agent_id = $1")
+        .bind(cli)
+        .execute(&pool)
+        .await
+        .expect("no enrolled key");
+    let named = cli.to_string();
+    let args = ["strip-evidence-passages", "--bare-signer", &named];
+    let held = format!("did not provably sign: 1 (e.g. {id})\n");
+
+    let dry = run_op(&pool, &args).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+
+    sqlx::query("UPDATE agents SET key_kind = 'seed-derived' WHERE id = $1")
+        .bind(cli)
+        .execute(&pool)
+        .await
+        .expect("seed-derived");
+    let dry = run_op(&pool, &args).await;
+    assert!(dry.stdout.contains("to_strip: 0\n"), "{}", dry.show());
+    assert!(dry.stdout.contains(&held), "{}", dry.show());
+
+    for (key_type, to_strip) in [("identity-legacy", 0), ("signing", 1)] {
+        sqlx::query("DELETE FROM agent_keys WHERE agent_id = $1")
+            .bind(cli)
+            .execute(&pool)
+            .await
+            .expect("clear");
+        sqlx::query(
+            "INSERT INTO agent_keys (agent_id, public_key, key_type, status) \
+             VALUES ($1, $2, $3, 'active')",
+        )
+        .bind(cli)
+        .bind(cli_key.public_key().to_vec())
+        .bind(key_type)
+        .execute(&pool)
+        .await
+        .expect("key row");
+        let dry = run_op(&pool, &args).await;
+        let text = format!("to_strip: {to_strip}\n");
+        assert!(dry.stdout.contains(&text), "{key_type}: {}", dry.show());
+    }
+}
+
 /// The confirmation is of the rows the dry run showed, not of how many: one
 /// licensed and another no longer licensed since leaves the count as it was.
 #[sqlx::test(migrations = "../../migrations")]

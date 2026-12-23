@@ -905,13 +905,23 @@ pub struct Bare {
 /// The public keys of each agent.
 type SignerKeys = HashMap<Uuid, Vec<[u8; 32]>>;
 
-/// Every public key each of `agents` has or had, in any state.
+/// Every key each of `agents` signs or signed with, in any state.
+///
+/// Never a key that proves no signer: anyone can compute a `seed-derived`
+/// key's private half, and a `derived` placeholder has none. An
+/// `identity-legacy` row of a `seed-derived` agent holds that same key. The
+/// rule is `EdgeSignatureRepository::verify_conn`'s and
+/// `AgentKeyRepository::attested_keys_for_claim`'s.
 async fn read_keys(conn: &mut PgConnection, agents: &BTreeSet<Uuid>) -> anyhow::Result<SignerKeys> {
     let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
         "SELECT a.id, a.public_key FROM public.agents a \
-          WHERE a.id = ANY($1) AND a.public_key IS NOT NULL \
+          WHERE a.id = ANY($1) AND a.key_kind = 'ed25519' \
          UNION SELECT k.agent_id, k.public_key FROM public.agent_keys k \
-          WHERE k.agent_id = ANY($1)",
+           JOIN public.agents a ON a.id = k.agent_id \
+          WHERE k.agent_id = ANY($1) \
+            AND lower(btrim(k.key_type)) IN ('signing', 'identity-legacy') \
+            AND NOT (lower(btrim(k.key_type)) = 'identity-legacy' \
+                     AND a.key_kind <> 'ed25519')",
     )
     .bind(agents.iter().copied().collect::<Vec<_>>())
     .fetch_all(&mut *conn)
