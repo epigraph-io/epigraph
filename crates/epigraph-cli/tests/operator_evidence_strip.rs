@@ -1758,6 +1758,32 @@ async fn a_placeholder_licence_settles_no_placeholder_doi(pool: PgPool) {
     assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
 }
 
+/// A paper row under another letter case of the DOI holds the evidence row while
+/// nobody can read its licence, as one that permits does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unread_licence_under_another_letter_case_holds_the_row(pool: PgPool) {
+    const UPPER: &str = "10.5555/TwIn.1";
+    const LOWER: &str = "10.5555/twin.1";
+    let dir = scratch();
+    let (cli, cli_key, _) = signer(&pool, &dir, 97).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "strip-twin-text").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "strip: twin text").await;
+    paper(&pool, UPPER, "Own", Some("CC-BY-NC-4.0"), None).await;
+    paper(&pool, LOWER, "Twin", Some("CC BY 4.0 International"), None).await;
+    guard(&pool, "DISABLE").await;
+    let body = marker("W", UPPER);
+    let id = old_row(&pool, claim, (cli, &cli_key), UPPER, "level_3", &body).await;
+    guard(&pool, "ENABLE").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    let held = format!("under another spelling of its key may permit retention: 1 (e.g. {id})\n");
+    for line in ["to_strip: 0\n", &held] {
+        assert!(dry.stdout.contains(line), "{line:?}: {}", dry.show());
+    }
+    licence(&pool, LOWER, "CC-BY-NC-4.0").await;
+    let dry = run_op(&pool, &["strip-evidence-passages"]).await;
+    assert!(dry.stdout.contains("to_strip: 1\n"), "{}", dry.show());
+}
+
 /// The confirmation is of the rows the dry run showed, not of how many: one
 /// licensed and another no longer licensed since leaves the count as it was.
 #[sqlx::test(migrations = "../../migrations")]
