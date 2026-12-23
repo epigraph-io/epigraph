@@ -255,8 +255,9 @@ async fn equivalent_to_is_accepted_and_feeds_an_evidential_factor(pool: PgPool) 
 }
 
 /// The legacy spelling is refused by name, with both choices, and nothing is
-/// written: no edge, no factor, no event. That includes a pair that already
-/// holds a legacy row, which is left exactly as it was.
+/// written: no edge, no factor, no event but the `tool.invoked` that every
+/// edge write call leaves before it is judged. That includes a pair that
+/// already holds a legacy row, which is left exactly as it was.
 #[sqlx::test(migrations = "../../migrations")]
 async fn legacy_equivalent_to_is_refused_with_both_choices_and_writes_nothing(pool: PgPool) {
     let state = state(&pool).await;
@@ -291,11 +292,20 @@ async fn legacy_equivalent_to_is_refused_with_both_choices_and_writes_nothing(po
         (
             count("SELECT COUNT(*) FROM edges").await,
             count("SELECT COUNT(*) FROM factors").await,
-            count("SELECT COUNT(*) FROM events").await,
+            count("SELECT COUNT(*) FROM events WHERE event_type <> 'tool.invoked'").await,
             count("SELECT COUNT(*) FROM mass_functions").await,
         )
     };
+    let calls = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM events WHERE event_type = 'tool.invoked'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count the call events")
+    };
     let before = totals(pool.clone()).await;
+    let calls_before = calls(pool.clone()).await;
 
     for (source, target, relationship) in [
         (a, b, "EQUIVALENT_TO"),
@@ -327,6 +337,11 @@ async fn legacy_equivalent_to_is_refused_with_both_choices_and_writes_nothing(po
         totals(pool.clone()).await,
         before,
         "a refused EQUIVALENT_TO write must write nothing (edges, factors, events, BBAs)"
+    );
+    assert_eq!(
+        calls(pool.clone()).await - calls_before,
+        3,
+        "each refused call is recorded once, as a call"
     );
     assert_eq!(
         legacy_row(pool.clone()).await,
