@@ -517,8 +517,12 @@ pub struct PlanSummary {
     /// The depth band the last committed batch reached. Apply walks deepest
     /// first, so this DESCENDS while a plan is `applying`.
     pub cursor_depth: Option<i32>,
-    /// How many restatement-tier drifts the post-apply rescan found.
+    /// How many restatement-tier drifts the post-apply rescan found. Says
+    /// nothing while `drift_unknown` is `true`.
     pub drift_count: i64,
+    /// `true` when the post-apply rescan did not complete: the plan is applied,
+    /// and whether anything restates its rows still has to be looked at.
+    pub drift_unknown: bool,
     /// `item state -> count`. Served by `GET /plans/:id` and `null` on the list
     /// endpoint, which would otherwise run one aggregate per row.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3666,6 +3670,7 @@ fn summarise(row: epigraph_db::repos::privatization::PlanRow) -> PlanSummary {
         dispatched_by: row.dispatched_by,
         cursor_depth: row.cursor_depth,
         drift_count: row.drift_count,
+        drift_unknown: row.drift_unknown,
         items_by_state: None,
         created_at: row.created_at,
         expires_at: row.created_at + chrono::Duration::hours(PLAN_TTL_HOURS),

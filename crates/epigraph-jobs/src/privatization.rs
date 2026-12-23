@@ -116,8 +116,8 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use epigraph_db::repos::privatization::{
-    ConflictPolicy, ConflictVerdict, ItemAuditBatch, ItemAuditDirection, PlanAuditEntry, PlanRow, PlanTransition,
-    PrivatizationRepository, SelectionError,
+    ConflictPolicy, ConflictVerdict, ItemAuditBatch, ItemAuditDirection, PlanAuditEntry, PlanRow,
+    PlanTransition, PrivatizationRepository, SelectionError, DRIFT_UNKNOWN_ACTION,
 };
 use epigraph_db::repos::security_event::SecurityEventRepository;
 use epigraph_db::visibility::SystemReason;
@@ -173,8 +173,8 @@ pub const MAX_BATCH: i64 = 500;
 /// The rescan is one hop along the restatement tier plus the hull, so it is
 /// bounded by the applied set's own neighbourhood rather than by the corpus. The
 /// cap is here so that a pathological fan-out REFUSES — surfacing as a plan left
-/// `applied` with the drift unrecorded and an error in the log — rather than
-/// walking the whole graph inside a batch transaction.
+/// `applied` whose drift is recorded as UNKNOWN ([`DRIFT_UNKNOWN_ACTION`]) —
+/// rather than walking the whole graph inside a batch transaction.
 pub const DRIFT_NODE_CAP: i32 = 50_000;
 
 /// Which direction a run walks.
@@ -513,15 +513,18 @@ async fn run(
         });
     }
 
+    // `None` is "the rescan did not answer", which is neither zero nor a count.
     let drift = if direction == Direction::Apply {
         rescan_for_drift(pool, &plan, dispatched_by, correlation_id).await
     } else {
-        0
+        Some(0)
     };
 
+    // An unknown drift does not change the STATE: the rows are private and
+    // `applied` says so. What it changes is the record beside the state.
     let terminal = match (direction, drift) {
-        (Direction::Apply, 0) => "applied",
-        (Direction::Apply, _) => "applied_with_drift",
+        (Direction::Apply, Some(0) | None) => "applied",
+        (Direction::Apply, Some(_)) => "applied_with_drift",
         (Direction::Revert, _) => "reverted",
     };
     // THE TERMINAL WRITE IS CONDITIONAL, AND IT IS CONDITIONAL FOR A RACE THAT
@@ -537,8 +540,14 @@ async fn run(
             .unscoped_for_maintenance(reason(direction))
             .await
             .map_err(processing_failed)?;
-        PrivatizationRepository::transition_plan_conn(
-            &mut conn,
+        // ONE TRANSACTION for the state and the "drift unknown" row, so no
+        // reader sees `applied` with a zero count and no word that the count
+        // was never taken.
+        let mut tx = sqlx::Connection::begin(&mut *conn)
+            .await
+            .map_err(processing_failed)?;
+        let finished = PrivatizationRepository::transition_plan_conn(
+            &mut tx,
             plan_id,
             PlanTransition::Finish {
                 state: terminal,
@@ -546,7 +555,25 @@ async fn run(
             },
         )
         .await
-        .map_err(processing_failed)?
+        .map_err(processing_failed)?;
+        if finished == 1 && drift.is_none() {
+            PrivatizationRepository::record_plan_audit_conn(
+                &mut tx,
+                PlanAuditEntry {
+                    plan_id,
+                    actor_agent_id: dispatched_by,
+                    action: DRIFT_UNKNOWN_ACTION,
+                    kind: None,
+                    entity_id: None,
+                    plan_digest: plan.plan_digest.as_deref(),
+                    correlation_id: Some(correlation_id),
+                },
+            )
+            .await
+            .map_err(processing_failed)?;
+        }
+        tx.commit().await.map_err(processing_failed)?;
+        finished
     };
     let terminal = if finished == 1 {
         terminal
@@ -786,9 +813,7 @@ async fn check(
         {
             ConflictVerdict::Resolved => {}
             ConflictVerdict::Abort(_) => return Ok(Some(Refusal::ConflictsUnresolved)),
-            ConflictVerdict::NotAdministered(_) => {
-                return Ok(Some(Refusal::ReassignNotAuthorized))
-            }
+            ConflictVerdict::NotAdministered(_) => return Ok(Some(Refusal::ReassignNotAuthorized)),
         }
     }
 
@@ -1163,7 +1188,8 @@ async fn record_reassignment_conn(
     .map(|_| ())
 }
 
-/// The post-apply drift rescan (sec F9). Returns how many drifted ids it found.
+/// The post-apply drift rescan (sec F9). Returns how many drifted ids it found,
+/// or `None` when the rescan did not complete and the number is not known.
 ///
 /// §6.5.5's sec-F9 fix has two halves. This is the half that READS: after the
 /// apply it re-derives the restatement neighbourhood of the applied set and
@@ -1184,7 +1210,7 @@ async fn rescan_for_drift(
     plan: &PlanRow,
     dispatched_by: Uuid,
     correlation_id: &str,
-) -> usize {
+) -> Option<usize> {
     // A RESCAN FAULT IS NOT A FAILED APPLY, AND THAT DECISION IS MADE ONCE HERE
     // RATHER THAN PER ERROR ARM. By the time this runs every item is `applied`
     // and every claim has moved; `run` writes the terminal state only after this
@@ -1192,6 +1218,10 @@ async fn rescan_for_drift(
     // `applying` forever — and, with a one-attempt budget, the stale-job reaper
     // would re-dispatch it into the same fault indefinitely. The refusal arm
     // already made exactly this call; the database arms had not inherited it.
+    //
+    // NOR IS IT A ZERO. `None` travels back to `run`, which records it on the
+    // plan, so "nothing restates these rows" is only ever said by a rescan that
+    // looked.
     match rescan_for_drift_inner(pool, plan, dispatched_by, correlation_id).await {
         Ok(found) => found,
         Err(e) => {
@@ -1199,21 +1229,22 @@ async fn rescan_for_drift(
                 target: "tenancy.privatization",
                 plan_id = %plan.id,
                 error = %e,
-                "the post-apply drift rescan faulted; the plan is applied and the rescan is \
-                 not recorded"
+                "the post-apply drift rescan faulted; the plan is applied and its drift is \
+                 recorded as unknown"
             );
-            0
+            None
         }
     }
 }
 
-/// The rescan itself. Its caller decides what a fault means.
+/// The rescan itself. Its caller decides what a fault means. `Ok(None)` is a
+/// refused rescan: nothing failed, and nothing was measured.
 async fn rescan_for_drift_inner(
     pool: &ScopedPool,
     plan: &PlanRow,
     dispatched_by: Uuid,
     correlation_id: &str,
-) -> Result<usize, epigraph_db::DbError> {
+) -> Result<Option<usize>, epigraph_db::DbError> {
     // ONE VALUE, NOT TWO. This was the file's only site that paired a locally
     // minted bypass `Viewer` with a separately-owned `MaintenanceConn` — the
     // shape `D-PR17-maintenance-lease-coupling-is-a-convention` names. The other
@@ -1226,7 +1257,7 @@ async fn rescan_for_drift_inner(
 
     let applied = PrivatizationRepository::applied_entity_ids_conn(session.conn(), plan.id).await?;
     if applied.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
 
     // `split` rather than two accessors: `restatement_drift_conn` needs the
@@ -1244,22 +1275,22 @@ async fn rescan_for_drift_inner(
         Ok(drift) => drift,
         // A REFUSED rescan is not a failed apply. The rows are private; what
         // is missing is the report that something restates them. Surfaced as
-        // a log line and a zero, so the plan lands `applied` rather than
-        // `failed` and an operator can re-run the selection by hand.
+        // an UNKNOWN, so the plan lands `applied` rather than `failed` and an
+        // operator can see that the selection has to be re-run by hand.
         Err(SelectionError::Refused(refusal)) => {
             tracing::warn!(
                 target: "tenancy.privatization",
                 plan_id = %plan.id,
                 refusal = %refusal,
-                "the post-apply drift rescan was refused; the plan is applied and the \
-                 rescan is not recorded"
+                "the post-apply drift rescan was refused; the plan is applied and its \
+                 drift is recorded as unknown"
             );
-            return Ok(0);
+            return Ok(None);
         }
         Err(SelectionError::Db(e)) => return Err(e),
     };
     if drift.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
 
     let drift_ids: Vec<Uuid> = drift.iter().map(|c| c.claim_id).collect();
@@ -1300,7 +1331,7 @@ async fn rescan_for_drift_inner(
         .await
         .map_err(|source| epigraph_db::DbError::QueryFailed { source })?;
 
-    Ok(drift_ids.len())
+    Ok(Some(drift_ids.len()))
 }
 
 /// A database fault is a transient job failure, not a refusal.

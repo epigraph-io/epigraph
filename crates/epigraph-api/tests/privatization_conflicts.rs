@@ -136,7 +136,10 @@ async fn abort_refuses_the_apply_and_lists_only_the_readable_conflicts(pool: PgP
         None,
     )
     .await;
-    assert_eq!(plan.counts.conflicts, 2, "the public item is not a conflict");
+    assert_eq!(
+        plan.counts.conflicts, 2,
+        "the public item is not a conflict"
+    );
     assert_eq!(plan.counts.conflicts_not_visible_to_actor, 1);
     assert_eq!(plan.conflicts.len(), 1);
     assert_eq!(plan.conflicts[0].id, readable);
@@ -285,10 +288,7 @@ async fn reassign_needs_an_admin_of_both_groups_and_is_recorded(pool: PgPool) {
     )
     .await
     .expect_err("the job re-reads the membership");
-    assert!(
-        matches!(err, JobError::PermanentFailure { .. }),
-        "{err:?}"
-    );
+    assert!(matches!(err, JobError::PermanentFailure { .. }), "{err:?}");
     assert_eq!(fx::tenancy(&pool, conflict).await.1, other);
 
     // An admin of both, start to finish.

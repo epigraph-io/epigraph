@@ -26,8 +26,7 @@
 mod fx;
 
 use epigraph_db::repos::privatization::{
-    ConflictPolicy,
-    ItemAuditBatch, ItemAuditDirection, PlanTransition, PrivatizationRepository,
+    ConflictPolicy, ItemAuditBatch, ItemAuditDirection, PlanTransition, PrivatizationRepository,
 };
 use epigraph_db::visibility::SystemReason;
 use fx::viewer_fixture;

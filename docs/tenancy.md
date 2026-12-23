@@ -2637,6 +2637,12 @@ captured pre-image is the state a revert restores. The rest stay as they are:
 
 The job's output counts the skipped rows by reason.
 
+After an apply, a rescan looks for claims that restate the applied rows and are
+not in the plan. If it finds some, the plan lands in `applied_with_drift` and a
+follow-up plan is previewed. If the rescan **cannot complete**, the plan is still
+`applied`, but `drift_unknown` is `true` on `GET /plans/:id` and a
+`plan.drift_unknown` audit row says so: run the selection again by hand.
+
 A `seal` plan that costs an author access to their own claims needs
 `acknowledge_author_loss: true` in the apply request. It is recorded on the plan
 with the dispatch.

@@ -532,7 +532,13 @@ pub struct PlanRow {
     pub cursor_depth: Option<i32>,
     /// How many restatement-tier drifts the post-apply rescan found. A COUNT;
     /// see the type's doc for why the ids do not travel on this struct.
+    /// Meaningful only while [`Self::drift_unknown`] is `false`.
     pub drift_count: i64,
+    /// The post-apply rescan did not complete, so whether anything restates the
+    /// applied rows is not known. Read off the plan's [`DRIFT_UNKNOWN_ACTION`]
+    /// audit row, which carries no entity and is therefore readable by exactly
+    /// the readers the plan row itself admits.
+    pub drift_unknown: bool,
     /// When the plan was created. The TTL is measured from here.
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -547,7 +553,14 @@ const PLAN_ROW_COLUMNS: &str = "p.id, p.state, p.mode, p.target_group_id, p.plan
      p.item_count, p.authors_losing_count, p.acknowledge_author_loss, \
      p.on_conflict, p.pad_to, p.created_by, p.approved_by, p.approved_at, \
      p.dispatched_by, p.cursor_depth, \
-     cardinality(p.drift_ids)::bigint AS drift_count, p.created_at";
+     cardinality(p.drift_ids)::bigint AS drift_count, \
+     EXISTS (SELECT 1 FROM public.privatization_audit a \
+              WHERE a.plan_id = p.id AND a.action = 'plan.drift_unknown') AS drift_unknown, \
+     p.created_at";
+
+/// The plan-level audit action recorded when an apply's drift rescan was refused
+/// or faulted. Spelled again in [`PLAN_ROW_COLUMNS`], which must stay a literal.
+pub const DRIFT_UNKNOWN_ACTION: &str = "plan.drift_unknown";
 
 /// One row of a plan's frozen item set.
 ///
@@ -816,7 +829,8 @@ pub struct PlanAuditEntry<'a> {
     pub plan_id: Uuid,
     /// The agent the action is attributed to.
     pub actor_agent_id: Uuid,
-    /// `plan.create`|`plan.approve`|`plan.dispatch`|`plan.abort`|`plan.drift`.
+    /// `plan.create`|`plan.approve`|`plan.dispatch`|`plan.abort`|`plan.drift`|
+    /// `plan.drift_unknown`.
     pub action: &'a str,
     /// `claim` or `evidence` when the row is about one entity.
     pub kind: Option<&'a str>,
