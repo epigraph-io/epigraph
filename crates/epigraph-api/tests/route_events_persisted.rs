@@ -176,3 +176,178 @@ async fn create_community_persists_community_formed(pool: PgPool) {
     assert_eq!(rows.len(), 1, "exactly one persisted community.formed");
     assert_eq!(rows[0].1["name"], "evt persisted community");
 }
+
+/// Backlog c8f3f96a: `contradiction.predicted` follows the direction of the
+/// mass that is stored. It used to model every submission as support as strong
+/// as its `reliability`, so evidence agreeing with a refutation was reported
+/// as contradicting it, and evidence refuting a supported claim was not
+/// reported at all.
+#[sqlx::test(migrations = "../../migrations")]
+async fn contradiction_predicted_follows_the_direction_of_the_mass(pool: PgPool) {
+    struct Case {
+        name: &'static str,
+        existing_edge: &'static str,
+        /// The claim's `claim_frames.hypothesis_index`; `None` = no link yet.
+        linked_at: Option<i32>,
+        reliability: f64,
+        masses: serde_json::Value,
+        predicted: bool,
+    }
+    let case = |name, existing_edge, linked_at, reliability, masses, predicted| Case {
+        name,
+        existing_edge,
+        linked_at,
+        reliability,
+        masses,
+        predicted,
+    };
+    let refuting = serde_json::json!({"1": 0.9, "0,1": 0.1});
+    let supporting = serde_json::json!({"0": 0.9, "0,1": 0.1});
+    let not_h0 = serde_json::json!({"~0": 0.9, "0,1": 0.1});
+    let near_vacuous = serde_json::json!({"0": 0.05, "0,1": 0.95});
+    let cases = [
+        case(
+            "agreeing refutation",
+            "refutes",
+            None,
+            1.0,
+            refuting.clone(),
+            false,
+        ),
+        case(
+            "refuting a supported claim",
+            "supports",
+            None,
+            1.0,
+            refuting.clone(),
+            true,
+        ),
+        case(
+            "upper-case edge",
+            "SUPPORTS",
+            None,
+            1.0,
+            refuting.clone(),
+            true,
+        ),
+        case("complement refutation", "supports", None, 1.0, not_h0, true),
+        case(
+            "agreeing support",
+            "supports",
+            None,
+            1.0,
+            supporting.clone(),
+            false,
+        ),
+        case(
+            "supporting a refuted claim",
+            "refutes",
+            None,
+            1.0,
+            supporting.clone(),
+            true,
+        ),
+        case(
+            "near-vacuous mass",
+            "refutes",
+            None,
+            1.0,
+            near_vacuous,
+            false,
+        ),
+        // 0.9 * 0.3 = 0.27 is stored: the discount is in the strength.
+        case(
+            "discounted away",
+            "refutes",
+            None,
+            0.3,
+            supporting.clone(),
+            false,
+        ),
+        // The claim asserts hypothesis 1, so mass on "1" supports it.
+        case(
+            "linked at 1, support",
+            "supports",
+            Some(1),
+            1.0,
+            refuting,
+            false,
+        ),
+        case(
+            "linked at 1, refutation",
+            "supports",
+            Some(1),
+            1.0,
+            supporting,
+            true,
+        ),
+    ];
+
+    let state = state(&pool).await;
+    let (caller, _) = seed_agent_with_group(&pool, "evt-predict-caller").await;
+    let (author, _) = seed_agent_with_group(&pool, "evt-predict-author").await;
+    let frame = new_frame(&state, caller, "evt_predict_frame").await;
+    for c in cases {
+        let target = seed_public_claim(&pool, author, &format!("target: {}", c.name)).await;
+        let other = seed_public_claim(&pool, author, &format!("other: {}", c.name)).await;
+        sqlx::query(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship, properties) \
+             VALUES (gen_random_uuid(), $1, 'claim', $2, 'claim', $3, '{\"strength\": 0.8}')",
+        )
+        .bind(other)
+        .bind(target)
+        .bind(c.existing_edge)
+        .execute(&pool)
+        .await
+        .expect("existing edge");
+        if let Some(index) = c.linked_at {
+            sqlx::query(
+                "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(target)
+            .bind(frame)
+            .bind(index)
+            .execute(&pool)
+            .await
+            .expect("claim_frames link");
+        }
+
+        let request = serde_json::from_value(serde_json::json!({
+            "claim_id": target,
+            "agent_id": caller,
+            "reliability": c.reliability,
+            "masses": c.masses,
+        }))
+        .expect("evidence request");
+        let viewer = Viewer::resolve(&pool, caller)
+            .await
+            .expect("resolve caller");
+        submit_evidence(
+            RequireScopeWrite(auth(caller, "claims:write")),
+            ViewerExtractor(viewer),
+            State(state.clone()),
+            Path(frame),
+            Json(request),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}: submit_evidence failed: {e:?}", c.name));
+
+        let events = persisted(&pool, "contradiction.predicted", "claim_id", target).await;
+        assert_eq!(
+            events.len(),
+            usize::from(c.predicted),
+            "{}: {events:?}",
+            c.name
+        );
+        if let Some((_, payload)) = events.first() {
+            let parties = payload["contradicting_claims"].as_array().expect("parties");
+            assert!(
+                parties.contains(&serde_json::json!(other)),
+                "{}: names the claim it contradicts; got {payload}",
+                c.name
+            );
+        }
+    }
+}
