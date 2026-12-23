@@ -3544,6 +3544,19 @@ epigraph-operator reown-reverse --manifest private-move-1.jsonl [--apply]
   operated agent passed as `--operator` cannot move its own group's rows. The target must be another group that
   passes the same rule (the one `regroup-claims` applies). `--visibility
   group` is required and `--catch-up` is refused.
+- **Override for a person's own request**: `--override-personal-source
+  <owner>` (with `--from-group <the owner's personal group>`) admits that
+  person's OWN personal group as the source, for a move the owner asked for.
+  It refuses unless the group is active and the owner's own (the owner a
+  registered human operator; an operated agent's group is never admitted),
+  the owner is a live member of the target, the target is an active team the
+  operator (a registered human operator) administers, and `--ruling` and
+  `--reason` are given on the dry run too. The operator need not administer
+  the source. Each run prints one `SOURCE-MEMBER` line per live member of the
+  source; a `NONE` target role means that member loses read of every moved
+  row, so seat those members in the target first or accept it. The manifest
+  header and the audit row record `override_personal_source`; `reown-reverse`
+  reverses it like any private move.
 - **Public input is refused**: a public generation holds its lineage
   (`PublicInput`). An unshared public plan claim, or a public row a moving
   claim carries, holds its lineage as a hand-off, and an `--apply` then exits
