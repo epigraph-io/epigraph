@@ -203,13 +203,17 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
      the claim store de-duplicates them.
 
    The edges are `repo decomposes_to PR`, dated at the merge time, and
-   `PR decomposes_to commit`, dated at the commit time. A UUID in the PR body
-   or in a commit header adds `<that claim> RESOLVED_BY PR`, if the claim
-   exists. A `#N` token does the same for the current claims that cite
-   exactly `PR #N` (`PR #80` and `SPR #8` do not count for `#8`). The server's search
-   is a substring match that returns up to 25 current claims, and the exact
-   match is applied to those 25, so with many `PR #8…` claims an exact one
-   can fall outside them.
+   `PR decomposes_to commit`, dated at the commit time. A claim UUID that the
+   PR body or a commit header names directly after a resolving word (a form of
+   `close`, `fix` or `resolve`, or `Resolves-Claim:`) adds
+   `<that claim> RESOLVED_BY PR`, if the claim exists. A `#N` listed there
+   does the same for the current claims that cite exactly `PR #N` (`PR #80`
+   and `SPR #8` do not count for `#8`). `Resolves claim <uuid>, #7 and #8`
+   names three; a mention (`see also #7`), a negation (`does not fix #7`) and
+   `partly resolves #7` name none. The server's search is a substring match;
+   all its pages are read, up to 100 current claims at a time, and the exact
+   match is applied to each. A lookup that fails fails the run, which can be
+   repeated.
 
 3. **Read it back.** In an MCP session, call
    `query_claims_by_label(labels=["node:pr", "repo:epigraph-io/epigraph"])`
@@ -228,6 +232,10 @@ re-run finds the same node again instead of making a new one.
 ## Change log
 
 Newest first.
+
+- 2026-12-23: only a claim or PR number listed after a resolving word is
+  linked with `RESOLVED_BY` (every mention was before), and all the claims that
+  cite a PR are found, not only those among the first 25 matches.
 
 - 2026-12-05 (backlog 7d9e60c6): `--orchestrator-key-file` (and the
   reconciler's `orchestrator_key_file` / `EPIGRAPH_ORCHESTRATOR_KEY_FILE`)

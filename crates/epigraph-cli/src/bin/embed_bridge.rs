@@ -6,6 +6,20 @@
 //! sends them to the LLM for relationship classification, and submits
 //! confirmed edges to the API.
 //!
+//! Only claims that are public and current are read: their text is sent to the
+//! model, and an edge between two public claims is one any caller holding
+//! `edges:write` may create. Each batch is checked against the database again
+//! just before its model call, because a run can outlast a retirement.
+//!
+//! Environment: `EPIGRAPH_TOKEN` (required unless `--dry-run`; a Bearer token
+//! with `edges:write`, checked for presence before the corpus read and the
+//! first model call), `API_ENDPOINT` (default `http://localhost:8080`), and
+//! `DATABASE_URL` / `MAINTENANCE_DATABASE_URL`.
+//!
+//! Exit status: 1 when a model call failed or an edge was refused, after the
+//! report. A batch whose every edge is refused ends the run, before another
+//! model call is paid for.
+//!
 //! Supports multiple LLM providers via `--provider`:
 //! - `anthropic` (default) — direct API, requires `ANTHROPIC_API_KEY` or OAuth token
 //! - `mock` — returns empty results (for testing)
@@ -79,7 +93,8 @@ const VALID_RELATIONSHIPS: &[&str] = &[
 ///
 /// Uses iterative label propagation to detect connected components, then
 /// finds high-similarity pairs across different components that don't
-/// already have edges.
+/// already have edges. Both ends of a pair are public, current claims; the
+/// components are computed over the whole graph.
 async fn find_bridge_candidates(
     pool: &sqlx::PgPool,
 ) -> Result<Vec<CandidatePair>, Box<dyn std::error::Error>> {
@@ -155,6 +170,8 @@ async fn find_bridge_candidates(
             FROM claims c2x
             JOIN comp l2 ON l2.node_id = c2x.id AND l2.label <> l1.label
             WHERE c2x.embedding IS NOT NULL
+              AND c2x.is_current
+              AND c2x.visibility = 'public'
               AND c2x.id > c1.id
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
@@ -165,6 +182,8 @@ async fn find_bridge_candidates(
             LIMIT $1
         ) c2
         WHERE c1.embedding IS NOT NULL
+          AND c1.is_current
+          AND c1.visibility = 'public'
           AND (1 - (c1.embedding <=> c2.embedding)) >= $2
         ORDER BY similarity DESC",
         )
@@ -192,6 +211,30 @@ async fn find_bridge_candidates(
         .collect();
 
     Ok(candidates)
+}
+
+/// The pairs of `batch` whose two claims are still public and current.
+async fn still_eligible(
+    pool: &sqlx::PgPool,
+    batch: &[CandidatePair],
+) -> Result<Vec<CandidatePair>, sqlx::Error> {
+    let ids: Vec<Uuid> = batch
+        .iter()
+        .flat_map(|p| [p.source_id, p.target_id])
+        .collect();
+    let eligible: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM claims WHERE id = ANY($1) AND is_current AND visibility = 'public'",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    Ok(batch
+        .iter()
+        .filter(|p| eligible.contains(&p.source_id) && eligible.contains(&p.target_id))
+        .cloned()
+        .collect())
 }
 
 // =============================================================================
@@ -287,10 +330,16 @@ async fn call_llm(
 // EDGE SUBMISSION
 // =============================================================================
 
+/// Where confirmed edges go, and as whom.
+struct EdgeApi {
+    client: reqwest::Client,
+    endpoint: String,
+    token: String,
+}
+
 /// Submit a confirmed edge to the API
 async fn submit_edge(
-    client: &reqwest::Client,
-    endpoint: &str,
+    api: &EdgeApi,
     source_id: Uuid,
     target_id: Uuid,
     relationship: &str,
@@ -310,9 +359,11 @@ async fn submit_edge(
         })),
     };
 
-    let url = format!("{endpoint}/api/v1/edges");
-    let response = client
+    let url = format!("{}/api/v1/edges", api.endpoint);
+    let response = api
+        .client
         .post(&url)
+        .bearer_auth(&api.token)
         .json(&request)
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -328,88 +379,43 @@ async fn submit_edge(
 }
 
 // =============================================================================
-// MAIN
+// CLASSIFY AND SUBMIT
 // =============================================================================
 
-#[tokio::main]
-async fn main() {
-    dotenvy::dotenv().ok();
+/// What a run did, for the report and the exit status.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Outcome {
+    /// Relationships the model confirmed.
+    discovered: usize,
+    submitted: usize,
+    /// Edges the API refused or never answered.
+    failed: usize,
+    /// Batches whose model call failed: their pairs were not evaluated.
+    failed_batches: usize,
+    /// The run ended early because every edge of one batch was refused.
+    stopped: bool,
+}
 
-    let endpoint = std::env::var("API_ENDPOINT").unwrap_or_else(|_| DEFAULT_ENDPOINT.to_string());
-    let dry_run = std::env::args().any(|a| a == "--dry-run");
-
-    // Parse --provider (default: epigraph auto-detect)
-    let args: Vec<String> = std::env::args().collect();
-    let provider = args
-        .windows(2)
-        .find(|w| w[0] == "--provider")
-        .map(|w| w[1].as_str())
-        .unwrap_or("epigraph");
-
-    // Resolve LLM provider via the kernel registry (interfaces). Built-ins
-    // are installed once from `register_builtin_llm_providers`; private
-    // extensions register themselves earlier in `main`.
-    let llm: std::sync::Arc<dyn LlmProvider> = match create_llm_client(provider) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("ERROR: Failed to resolve LLM provider: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    println!("=== Embedding Bridge Detection ===");
-    println!("Endpoint:   {endpoint}");
-    println!("Provider:   {provider}");
-    println!("Model:      {}", llm.model_name());
-    println!("Min sim:    {MIN_SIMILARITY}");
-    println!("Top-K:      {TOP_K_PER_CLAIM}");
-    println!("Batch size: {LLM_BATCH_SIZE}");
-    println!("Dry run:    {dry_run}");
-    println!();
-
-    // Connect to database. Corpus-wide, and it writes bridge edges.
-    // See `epigraph_cli::MaintenancePool`.
-    println!("Connecting to PostgreSQL...");
-    let maint = epigraph_cli::MaintenancePool::connect("embed_bridge")
-        .await
-        .expect("Failed to connect to PostgreSQL");
-    let pool = maint.pool().clone();
-
-    // Step 1: Find bridge candidates
-    println!("Finding cross-component bridge candidates...");
-    let candidates = find_bridge_candidates(&pool)
-        .await
-        .expect("Failed to find candidates");
-
-    println!(
-        "Found {} candidate pairs (similarity >= {MIN_SIMILARITY})",
-        candidates.len()
-    );
-    if candidates.is_empty() {
-        println!("No bridge candidates found. Graph may already be fully connected.");
-        return;
+impl Outcome {
+    fn is_complete(&self) -> bool {
+        self.failed == 0 && self.failed_batches == 0
     }
+}
 
-    // Show similarity distribution
-    let avg_sim: f64 =
-        candidates.iter().map(|c| c.similarity).sum::<f64>() / candidates.len() as f64;
-    let max_sim = candidates
-        .iter()
-        .map(|c| c.similarity)
-        .fold(0.0_f64, f64::max);
-    let min_sim = candidates
-        .iter()
-        .map(|c| c.similarity)
-        .fold(1.0_f64, f64::min);
-    println!("Similarity range: {min_sim:.4} — {max_sim:.4} (avg: {avg_sim:.4})");
-    println!();
-
-    // Step 2: Process in LLM batches
-    let http_client = reqwest::Client::new();
+/// Ask the model about each batch of candidates and submit what it confirms.
+/// `api` is `None` on a dry run, which calls the model and submits nothing.
+///
+/// # Errors
+/// A database failure of the per-batch check. A failed model call or a
+/// refused edge is counted in the [`Outcome`] instead.
+async fn classify_and_submit(
+    pool: &sqlx::PgPool,
+    llm: &dyn LlmProvider,
+    api: Option<&EdgeApi>,
+    candidates: &[CandidatePair],
+) -> Result<Outcome, sqlx::Error> {
     let num_batches = candidates.len().div_ceil(LLM_BATCH_SIZE);
-    let mut total_edges = 0;
-    let mut total_submitted = 0;
-    let mut total_failed = 0;
+    let mut outcome = Outcome::default();
 
     for (batch_idx, batch) in candidates.chunks(LLM_BATCH_SIZE).enumerate() {
         println!(
@@ -419,21 +425,29 @@ async fn main() {
             batch.len()
         );
 
+        let batch = still_eligible(pool, batch).await?;
+        if batch.is_empty() {
+            println!("  no pair is still public and current; skipped");
+            continue;
+        }
+
         // Build prompt
-        let prompt = build_bridge_prompt(batch);
+        let prompt = build_bridge_prompt(&batch);
 
         // Call LLM
         print!("  Calling {}... ", llm.model_name());
-        let relationships = match call_llm(llm.as_ref(), &prompt).await {
+        let relationships = match call_llm(llm, &prompt).await {
             Ok(rels) => {
                 println!("got {} relationships", rels.len());
                 rels
             }
             Err(e) => {
                 println!("ERROR: {e}");
+                outcome.failed_batches += 1;
                 continue;
             }
         };
+        let (submitted_before, failed_before) = (outcome.submitted, outcome.failed);
 
         // Validate and submit edges
         for rel in &relationships {
@@ -486,7 +500,7 @@ async fn main() {
                     (src, tgt)
                 };
 
-            total_edges += 1;
+            outcome.discovered += 1;
             let src_str = source_id.to_string();
             let tgt_str = target_id.to_string();
             println!(
@@ -498,10 +512,9 @@ async fn main() {
                 rel.rationale.chars().take(60).collect::<String>()
             );
 
-            if !dry_run {
+            if let Some(api) = api {
                 match submit_edge(
-                    &http_client,
-                    &endpoint,
+                    api,
                     source_id,
                     target_id,
                     &rel.relationship,
@@ -510,24 +523,273 @@ async fn main() {
                 )
                 .await
                 {
-                    Ok(()) => total_submitted += 1,
+                    Ok(()) => outcome.submitted += 1,
                     Err(e) => {
                         eprintln!("  FAIL: {e}");
-                        total_failed += 1;
+                        outcome.failed += 1;
                     }
                 }
             }
         }
+
+        if outcome.failed > failed_before && outcome.submitted == submitted_before {
+            eprintln!(
+                "  every edge of this batch was refused; stopping before the next model call"
+            );
+            outcome.stopped = true;
+            break;
+        }
     }
+
+    Ok(outcome)
+}
+
+// =============================================================================
+// MAIN
+// =============================================================================
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+
+    let endpoint = std::env::var("API_ENDPOINT").unwrap_or_else(|_| DEFAULT_ENDPOINT.to_string());
+    let dry_run = std::env::args().any(|a| a == "--dry-run");
+
+    // Parse --provider (default: epigraph auto-detect)
+    let args: Vec<String> = std::env::args().collect();
+    let provider = args
+        .windows(2)
+        .find(|w| w[0] == "--provider")
+        .map(|w| w[1].as_str())
+        .unwrap_or("epigraph");
+
+    // Resolve LLM provider via the kernel registry (interfaces). Built-ins
+    // are installed once from `register_builtin_llm_providers`; private
+    // extensions register themselves earlier in `main`.
+    let llm: std::sync::Arc<dyn LlmProvider> = match create_llm_client(provider) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR: Failed to resolve LLM provider: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    // Before the corpus read and the first model call: without a token every
+    // edge would be refused after the calls are paid for.
+    let api = if dry_run {
+        None
+    } else {
+        match std::env::var("EPIGRAPH_TOKEN") {
+            Ok(token) if !token.trim().is_empty() => Some(EdgeApi {
+                client: reqwest::Client::new(),
+                endpoint: endpoint.clone(),
+                token: token.trim().to_string(),
+            }),
+            _ => {
+                eprintln!(
+                    "ERROR: EPIGRAPH_TOKEN is not set: submitting edges needs a Bearer token \
+                     with edges:write (or pass --dry-run)"
+                );
+                std::process::exit(1);
+            }
+        }
+    };
+
+    println!("=== Embedding Bridge Detection ===");
+    println!("Endpoint:   {endpoint}");
+    println!("Provider:   {provider}");
+    println!("Model:      {}", llm.model_name());
+    println!("Min sim:    {MIN_SIMILARITY}");
+    println!("Top-K:      {TOP_K_PER_CLAIM}");
+    println!("Batch size: {LLM_BATCH_SIZE}");
+    println!("Dry run:    {dry_run}");
+    println!();
+
+    // Connect to database. Corpus-wide, and it writes bridge edges.
+    // See `epigraph_cli::MaintenancePool`.
+    println!("Connecting to PostgreSQL...");
+    let maint = epigraph_cli::MaintenancePool::connect("embed_bridge")
+        .await
+        .expect("Failed to connect to PostgreSQL");
+    let pool = maint.pool().clone();
+
+    // Step 1: Find bridge candidates
+    println!("Finding cross-component bridge candidates...");
+    let candidates = find_bridge_candidates(&pool)
+        .await
+        .expect("Failed to find candidates");
+
+    println!(
+        "Found {} candidate pairs (similarity >= {MIN_SIMILARITY})",
+        candidates.len()
+    );
+    if candidates.is_empty() {
+        println!("No bridge candidates found. Graph may already be fully connected.");
+        return;
+    }
+
+    // Show similarity distribution
+    let avg_sim: f64 =
+        candidates.iter().map(|c| c.similarity).sum::<f64>() / candidates.len() as f64;
+    let max_sim = candidates
+        .iter()
+        .map(|c| c.similarity)
+        .fold(0.0_f64, f64::max);
+    let min_sim = candidates
+        .iter()
+        .map(|c| c.similarity)
+        .fold(1.0_f64, f64::min);
+    println!("Similarity range: {min_sim:.4} — {max_sim:.4} (avg: {avg_sim:.4})");
+    println!();
+
+    // Step 2: Process in LLM batches
+    let outcome = classify_and_submit(&pool, llm.as_ref(), api.as_ref(), &candidates)
+        .await
+        .expect("Failed to re-check candidates");
 
     println!();
     println!("=== Bridge Detection Complete ===");
     println!("Candidates evaluated: {}", candidates.len());
-    println!("Edges discovered:     {total_edges}");
+    println!("Edges discovered:     {}", outcome.discovered);
     if dry_run {
         println!("Dry run — no edges submitted");
     } else {
-        println!("Edges submitted:      {total_submitted}");
-        println!("Edges failed:         {total_failed}");
+        println!("Edges submitted:      {}", outcome.submitted);
+        println!("Edges failed:         {}", outcome.failed);
+    }
+    if outcome.failed_batches > 0 {
+        println!("Model calls failed:   {}", outcome.failed_batches);
+    }
+    if outcome.stopped {
+        println!("Stopped early: every edge of one batch was refused");
+    }
+    if !outcome.is_complete() {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use epigraph_cli::enrichment::llm_client::MockLlmClient;
+    use sqlx::PgPool;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn api_answering(status: u16) -> (MockServer, EdgeApi) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/edges"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(status).set_body_string("stub"))
+            .mount(&server)
+            .await;
+        let api = EdgeApi {
+            client: reqwest::Client::new(),
+            endpoint: server.uri(),
+            token: "test-token".to_string(),
+        };
+        (server, api)
+    }
+
+    async fn claim(pool: &PgPool, content: &str) -> Uuid {
+        sqlx::query_scalar(
+            "WITH a AS (INSERT INTO agents (public_key, display_name) \
+                        VALUES (sha256(gen_random_uuid()::text::bytea), 'embed-bridge') \
+                        RETURNING id) \
+             INSERT INTO claims (content, content_hash, truth_value, agent_id) \
+             SELECT $1, sha256($1::bytea), 0.5, a.id FROM a RETURNING id",
+        )
+        .bind(content)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// `n` pairs of seeded claims.
+    async fn pairs(pool: &PgPool, n: usize) -> Vec<CandidatePair> {
+        let mut out = Vec::new();
+        for i in 0..n {
+            let (source_content, target_content) = (format!("left {i}"), format!("right {i}"));
+            out.push(CandidatePair {
+                source_id: claim(pool, &source_content).await,
+                target_id: claim(pool, &target_content).await,
+                source_content,
+                target_content,
+                similarity: 0.9,
+            });
+        }
+        out
+    }
+
+    /// The model confirms the first pair of the batch.
+    fn confirms_first_pair() -> serde_json::Value {
+        serde_json::json!([{
+            "source_index": 0, "target_index": 1, "relationship": "supports",
+            "strength": 0.8, "rationale": "one restates the other",
+        }])
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_confirmed_pair_is_submitted_with_the_token(pool: PgPool) {
+        let candidates = pairs(&pool, 1).await;
+        let (server, api) = api_answering(201).await;
+        let llm = MockLlmClient::with_responses(vec![confirms_first_pair()]);
+        let outcome = classify_and_submit(&pool, &llm, Some(&api), &candidates)
+            .await
+            .unwrap();
+        // The stub answers 201 only to a request carrying the token.
+        assert_eq!((outcome.submitted, outcome.failed), (1, 0));
+        assert!(outcome.is_complete());
+        let sent = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body["source_id"], candidates[0].source_id.to_string());
+        assert_eq!(body["target_id"], candidates[0].target_id.to_string());
+    }
+
+    /// Two batches, both confirmed by the model: the refusal of the first
+    /// batch's only edge ends the run before the second call.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_wholly_refused_batch_ends_the_run_as_failed(pool: PgPool) {
+        let candidates = pairs(&pool, LLM_BATCH_SIZE + 1).await;
+        let (server, api) = api_answering(403).await;
+        let llm = MockLlmClient::with_responses(vec![confirms_first_pair(), confirms_first_pair()]);
+        let outcome = classify_and_submit(&pool, &llm, Some(&api), &candidates)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Outcome {
+                discovered: 1,
+                failed: 1,
+                stopped: true,
+                ..Outcome::default()
+            }
+        );
+        assert!(!outcome.is_complete());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Retired or restricted after the candidate read: the pair is left out,
+    /// and a batch with none left makes no model call.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_pair_that_no_longer_qualifies_is_not_sent(pool: PgPool) {
+        let candidates = pairs(&pool, 2).await;
+        sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+            .bind(candidates[0].target_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let left = still_eligible(&pool, &candidates).await.unwrap();
+        assert_eq!(
+            left.iter().map(|p| p.source_id).collect::<Vec<_>>(),
+            vec![candidates[1].source_id]
+        );
+
+        let llm = MockLlmClient::with_responses(vec![confirms_first_pair()]);
+        let outcome = classify_and_submit(&pool, &llm, None, &candidates[..1])
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::default());
     }
 }
