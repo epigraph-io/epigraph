@@ -7433,9 +7433,11 @@ the commit that closes it. No block is open.
   only a maintenance session (or an audited elevated read) reads, its events included. The hold ends
   in the statement that makes room; with both endpoints public the edge is back on its exact
   declaration. `epigraph_edges_declared_guard()` (450's, re-stated under an md5 guard) decides it for
-  every writer; NEW `epigraph_held_edges_follow()` with one AFTER UPDATE trigger per endpoint table
-  (`<table>_held_edges_follow`, eleven) ends a hold no re-meet would reach. An undeclared edge and a
-  role projection edge behave as under 450. **No backfill** (the header has the measuring query).
+  every writer; NEW `epigraph_declared_edges_follow()` with one AFTER UPDATE trigger per endpoint table
+  (`<table>_declared_edges_follow`, eleven) has the guard settle a declared edge again whenever an
+  endpoint's tenancy changes, into a hold or out of it, under the edge's lock and from both endpoints
+  as they are then. An undeclared edge and a role projection edge behave as under 450. **No
+  backfill** (the header has the measuring query).
   Pinned by `epigraph-db/tests/declared_edge_hold_460.rs`. **Deploy order:** none against the
   binaries; after 450. Undo: `docs/runbooks/460-undo.sql`, before 450's; an edge held then stays
   held. **Applied to throwaway databases only, NOT to any deployed database.**

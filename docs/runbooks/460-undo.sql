@@ -4,7 +4,7 @@
 -- transaction, on the migration (superuser) DSN. No order against the binaries.
 --
 -- WHAT IT DOES:
---   * drops the eleven `<table>_held_edges_follow` triggers and their function;
+--   * drops the eleven `<table>_declared_edges_follow` triggers and their function;
 --   * puts 450's `epigraph_edges_declared_guard()` body and trigger back (TEN09
 --     goes); refused (55000) over any body but 460's or 450's own;
 --   * puts 450's comment on `edges.declared_owner_group_id` back.
@@ -27,7 +27,7 @@ BEGIN
       FROM pg_catalog.pg_proc p
      WHERE p.oid = pg_catalog.to_regprocedure('public.epigraph_edges_declared_guard()');
     IF v_src IS NULL OR pg_catalog.md5(v_src) NOT IN (
-            '7993c12a5bb5fbf888cf8c68b04b4cc6', '2d0e2952661e087ab42eea7654ebcdfe') THEN
+            'c8b073461fa158f48d03db226845fb74', '2d0e2952661e087ab42eea7654ebcdfe') THEN
         RAISE EXCEPTION '460-undo: epigraph_edges_declared_guard() is absent or its body is '
                         'neither 460''s nor 450''s; undo the later migration first; nothing was '
                         'changed' USING ERRCODE = '55000';
@@ -41,10 +41,10 @@ BEGIN
                              'perspectives', 'communities', 'experiments', 'experiment_results',
                              'agents'] LOOP
         EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS %I ON public.%I',
-                                  t || '_held_edges_follow', t);
+                                  t || '_declared_edges_follow', t);
     END LOOP;
 END $$;
-DROP FUNCTION IF EXISTS public.epigraph_held_edges_follow();
+DROP FUNCTION IF EXISTS public.epigraph_declared_edges_follow();
 
 -- 450's body and trigger, verbatim. CREATE OR REPLACE keeps the owner and the ACL.
 CREATE OR REPLACE FUNCTION public.epigraph_edges_declared_guard() RETURNS trigger

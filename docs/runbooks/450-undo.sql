@@ -43,7 +43,7 @@ BEGIN
                         'changed' USING ERRCODE = '55000';
     END IF;
     -- 460's triggers rely on the guard this file drops.
-    IF pg_catalog.to_regprocedure('public.epigraph_held_edges_follow()') IS NOT NULL THEN
+    IF pg_catalog.to_regprocedure('public.epigraph_declared_edges_follow()') IS NOT NULL THEN
         RAISE EXCEPTION '450-undo: migration 460 is applied; run 460-undo.sql first; nothing was '
                         'changed' USING ERRCODE = '55000';
     END IF;

@@ -222,14 +222,18 @@ async fn widen(pool: &PgPool, table: &str, id: Uuid) {
     tx.commit().await.expect("commit");
 }
 
-/// [`widen`], then the edge re-meet every act that opens a claim makes.
-async fn open(pool: &PgPool, claim: Uuid) {
-    widen(pool, "claims", claim).await;
-    let mut tx = pool.begin().await.expect("begin");
-    PrivatizationRepository::recompute_boundary_meet_conn(&mut tx, &[claim])
+const RE_OWN: &str = "SET visibility = 'group', owner_group_id = $2 WHERE id = $1";
+
+/// `id` becomes private to `group`, with no act and no edge re-meet.
+async fn re_own(pool: &PgPool, table: &str, id: Uuid, group: Uuid) {
+    let n = sqlx::query(&format!("UPDATE {table} {RE_OWN}"))
+        .bind(id)
+        .bind(group)
+        .execute(pool)
         .await
-        .expect("re-meet");
-    tx.commit().await.expect("commit");
+        .expect("an endpoint's own change is never refused")
+        .rows_affected();
+    assert_eq!(n, 1);
 }
 
 fn refusal(r: Result<impl std::fmt::Debug, sqlx::Error>) -> (String, String) {
@@ -291,9 +295,8 @@ async fn world(pool: &PgPool) -> World {
 // 1. An endpoint moves: the edge is held, then restored
 // ===========================================================================
 
-/// Both ends move in ONE statement, then in one transaction of two. The first
-/// end back ends the hold, by a plain widening no edge re-meet follows; the
-/// second gives the exact declaration.
+/// Both ends move in ONE statement, then in one transaction of two; each end
+/// comes back alone, by a plain widening no edge re-meet follows.
 #[sqlx::test(migrations = "../../migrations")]
 async fn two_ends_moving_together_hold_the_edge_until_one_comes_back(pool: PgPool) {
     let w = world(&pool).await;
@@ -344,7 +347,7 @@ async fn two_ends_moving_together_hold_the_edge_until_one_comes_back(pool: PgPoo
             t(w.g2, None),
             "control: the undeclared edge keeps only the private end's group"
         );
-        open(&pool, w.b).await;
+        widen(&pool, "claims", w.b).await;
         assert_eq!(
             tuple(&pool, edge).await,
             t(w.h, None),
@@ -353,9 +356,16 @@ async fn two_ends_moving_together_hold_the_edge_until_one_comes_back(pool: PgPoo
         assert!(reads(&pool, &[w.h], edge).await);
         assert_eq!(
             tuple(&pool, derived).await,
-            (WORLD, "public".to_string(), None),
-            "control"
+            t(w.g2, None),
+            "control: a plain widening leaves an undeclared edge as it was"
         );
+        // The control starts the next round afresh.
+        sqlx::query("UPDATE edges SET visibility = 'public', owner_group_id = $2 WHERE id = $1")
+            .bind(derived)
+            .bind(WORLD)
+            .execute(&pool)
+            .await
+            .expect("reset the control");
     }
 }
 
@@ -595,18 +605,12 @@ async fn owner_of(pool: &PgPool, claim: Uuid) -> Uuid {
 }
 
 /// A frame has no edge re-meet of its own, and a workflow's never writes an
-/// edge whose ends became public: the hold still ends with its cause.
+/// edge whose ends became public: a declared edge follows either all the same,
+/// into a hold and out of it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_hold_ends_with_any_endpoint_type(pool: PgPool) {
     let w = world(&pool).await;
-    let frame: Uuid = sqlx::query_scalar(
-        "INSERT INTO frames (name, hypotheses, visibility, owner_group_id) \
-         VALUES ('held-460', ARRAY['h0','h1']::text[], 'public', $1) RETURNING id",
-    )
-    .bind(WORLD)
-    .fetch_one(&pool)
-    .await
-    .expect("seed a frame");
+    let frame = public_frame(&pool, "held-460").await;
     let workflow = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO workflows (id, canonical_name, goal, generation, metadata, visibility, \
@@ -625,20 +629,17 @@ async fn a_hold_ends_with_any_endpoint_type(pool: PgPool) {
     ] {
         let none = serde_json::json!({});
         let edge = declare(&pool, (w.a, "claim"), (id, ty), w.h, None, none).await;
-        sqlx::query(&format!(
-            "UPDATE {table} SET visibility = 'group', owner_group_id = $2 WHERE id = $1"
-        ))
-        .bind(id)
-        .bind(w.g2)
-        .execute(&pool)
-        .await
-        .expect(table);
+        re_own(&pool, table, id, w.g2).await;
+        assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.g2)), "{table}");
         narrow(&pool, &[w.a], w.g).await;
         assert_held(&pool, edge, (w.h, None), &w.all()).await;
 
         widen(&pool, table, id).await;
         assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.g)), "{table}");
-        open(&pool, w.a).await;
+        re_own(&pool, table, id, w.g2).await;
+        assert_held(&pool, edge, (w.h, None), &w.all()).await;
+        widen(&pool, table, id).await;
+        widen(&pool, "claims", w.a).await;
         assert_eq!(tuple(&pool, edge).await, t(w.h, None), "{table}");
     }
 }
@@ -648,14 +649,7 @@ async fn a_hold_ends_with_any_endpoint_type(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_held_edge_with_a_deleted_end_blocks_no_change(pool: PgPool) {
     let w = world(&pool).await;
-    let frame: Uuid = sqlx::query_scalar(
-        "INSERT INTO frames (name, hypotheses, visibility, owner_group_id) \
-         VALUES ('held-460-gone', ARRAY['h0','h1']::text[], 'public', $1) RETURNING id",
-    )
-    .bind(WORLD)
-    .fetch_one(&pool)
-    .await
-    .expect("seed a frame");
+    let frame = public_frame(&pool, "held-460-gone").await;
     let none = serde_json::json!({});
     let ends = ((w.a, "claim"), (frame, "frame"));
     let edge = declare(&pool, ends.0, ends.1, w.h, Some(w.k), none).await;
@@ -666,7 +660,7 @@ async fn a_held_edge_with_a_deleted_end_blocks_no_change(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("delete the frame");
-    let r = sqlx::query("UPDATE edges SET owner_group_id = owner_group_id WHERE id = $1")
+    let r = sqlx::query("UPDATE edges SET properties = '{\"n\": 1}'::jsonb WHERE id = $1")
         .bind(edge)
         .execute(&pool)
         .await;
@@ -697,7 +691,7 @@ async fn every_endpoint_table_ends_a_hold(pool: PgPool) {
     assert!(types.len() >= 11, "CALIBRATION: {types:?}");
     let covered: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT trim(trailing '\\000' from encode(tgargs, 'escape')) FROM pg_trigger \
-          WHERE tgfoid = 'public.epigraph_held_edges_follow()'::regprocedure ORDER BY 1",
+          WHERE tgfoid = 'public.epigraph_declared_edges_follow()'::regprocedure ORDER BY 1",
     )
     .fetch_all(&pool)
     .await
@@ -717,24 +711,164 @@ async fn two_concurrent_moves_hold_the_edge(pool: PgPool) {
         .expect("the first move");
     let (p, b, g2) = (pool.clone(), w.b, w.g2);
     let second = tokio::spawn(async move { narrow(&p, &[b], g2).await });
-    let mut waiting = false;
-    for _ in 0..200 {
-        waiting = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("pg_stat_activity");
-        if waiting {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(waiting, "CALIBRATION: the second move waits for the edge");
+    wait_for_lock(&pool, "transactionid").await;
     first.commit().await.expect("commit the first");
     second.await.expect("the second move");
     assert_held(&pool, edge, (w.h, None), &w.all()).await;
+}
+
+/// Wait until a backend of this database waits for a lock of `kind`.
+async fn wait_for_lock(pool: &PgPool, kind: &str) {
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                               AND wait_event = $1)",
+        )
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .expect("pg_stat_activity");
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("CALIBRATION: nothing waits for a {kind} lock");
+}
+
+async fn public_frame(pool: &PgPool, name: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses, visibility, owner_group_id) \
+         VALUES ($1, ARRAY['h0','h1']::text[], 'public', $2) RETURNING id",
+    )
+    .bind(name)
+    .bind(WORLD)
+    .fetch_one(pool)
+    .await
+    .expect("seed a frame")
+}
+
+/// A held edge is settled by one session while another changes its other
+/// endpoint and waits for the edge. The second then decides from both
+/// endpoints as they are: for a frame endpoint, and for a claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_waiting_for_a_settled_edge_counts_both_ends(pool: PgPool) {
+    let w = world(&pool).await;
+    let frame = public_frame(&pool, "held-460-wait").await;
+    for (table, ty, other) in [("frames", "frame", frame), ("claims", "claim", w.b)] {
+        let none = serde_json::json!({});
+        let edge = declare(&pool, (w.a, "claim"), (other, ty), w.h, None, none).await;
+        re_own(&pool, table, other, w.g2).await;
+        re_own(&pool, "claims", w.a, w.g).await;
+        assert_held(&pool, edge, (w.h, None), &w.all()).await;
+
+        // The first session opens the claim: the edge names G2 beside H.
+        let mut first = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL epigraph.allow_declassify = 'yes'")
+            .execute(&mut *first)
+            .await
+            .expect("allow declassify");
+        sqlx::query("UPDATE claims SET visibility = 'public', owner_group_id = $2 WHERE id = $1")
+            .bind(w.a)
+            .bind(WORLD)
+            .execute(&mut *first)
+            .await
+            .expect("open the claim");
+        // The second gives the other endpoint to K, and waits.
+        let (p, k) = (pool.clone(), w.k);
+        let second = tokio::spawn(async move { re_own(&p, table, other, k).await });
+        wait_for_lock(&pool, "transactionid").await;
+        first.commit().await.expect("commit the first");
+        second.await.expect("the second change");
+        assert_eq!(
+            tuple(&pool, edge).await,
+            t(w.h, Some(w.k)),
+            "{table}: the endpoint's new group is kept"
+        );
+        assert!(!reads(&pool, &[w.h, w.g2], edge).await);
+        widen(&pool, table, other).await;
+        assert_eq!(tuple(&pool, edge).await, t(w.h, None), "{table}");
+    }
+}
+
+/// Two endpoints change at once, and the first session settles the edge before
+/// it can see the other's change. The second session's change still counts:
+/// its endpoint's row is changed, but its edge triggers run only after the
+/// first session has committed (a test trigger holds them back).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_settled_before_the_other_change_is_seen_is_settled_again(pool: PgPool) {
+    let w = world(&pool).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.probe_460_wait() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock(460); RETURN NULL; END $$; \
+         CREATE TRIGGER aaa_probe_460 AFTER UPDATE ON public.frames \
+             FOR EACH ROW EXECUTE FUNCTION public.probe_460_wait();",
+    )
+    .execute(&pool)
+    .await
+    .expect("the test's own trigger");
+    let frame = public_frame(&pool, "held-460-early").await;
+    let none = serde_json::json!({});
+    let ends = ((w.a, "claim"), (frame, "frame"));
+    let edge = declare(&pool, ends.0, ends.1, w.h, Some(w.k), none).await;
+    re_own(&pool, "claims", w.a, w.g).await;
+    assert_held(&pool, edge, (w.h, Some(w.k)), &w.all()).await;
+
+    let mut first = pool.begin().await.expect("begin");
+    sqlx::raw_sql("SELECT pg_advisory_xact_lock(460); SET LOCAL epigraph.allow_declassify = 'yes'")
+        .execute(&mut *first)
+        .await
+        .expect("hold the second session back");
+    let (p, g2) = (pool.clone(), w.g2);
+    let second = tokio::spawn(async move { re_own(&p, "frames", frame, g2).await });
+    wait_for_lock(&pool, "advisory").await;
+    sqlx::query("UPDATE claims SET visibility = 'public', owner_group_id = $2 WHERE id = $1")
+        .bind(w.a)
+        .bind(WORLD)
+        .execute(&mut *first)
+        .await
+        .expect("open the claim");
+    let settled: Option<Uuid> =
+        sqlx::query_scalar("SELECT co_owner_group_id FROM edges WHERE id = $1")
+            .bind(edge)
+            .fetch_one(&mut *first)
+            .await
+            .expect("the first session's view");
+    assert_eq!(settled, Some(w.k), "CALIBRATION: settled without the frame");
+    first.commit().await.expect("commit the first");
+    second.await.expect("the second change");
+    assert_held(&pool, edge, (w.h, Some(w.k)), &w.all()).await;
+    widen(&pool, "frames", frame).await;
+    assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.k)));
+}
+
+/// An update of a declared edge that would leave out an endpoint's own group
+/// keeps it: a re-meet can have read the endpoints before another change.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_update_keeps_the_endpoints_groups(pool: PgPool) {
+    let w = world(&pool).await;
+    let edge = declare_claims(&pool, w.a, w.b, w.h, None).await;
+    re_own(&pool, "claims", w.a, w.g).await;
+    for co in [None, Some(w.g2)] {
+        sqlx::query("UPDATE edges SET owner_group_id = $2, co_owner_group_id = $3 WHERE id = $1")
+            .bind(edge)
+            .bind(w.h)
+            .bind(co)
+            .execute(&pool)
+            .await
+            .expect("within the declaration");
+        assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.g)), "{co:?}");
+    }
+    // Between public ends a narrower tuple than the declaration stands.
+    widen(&pool, "claims", w.a).await;
+    sqlx::query("UPDATE edges SET co_owner_group_id = $2 WHERE id = $1")
+        .bind(edge)
+        .bind(w.k)
+        .execute(&pool)
+        .await
+        .expect("narrow the edge");
+    assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.k)));
 }
 
 /// An event about a held edge is listed to no viewer of its groups, and is
@@ -928,6 +1062,23 @@ async fn a_re_point_that_leaves_no_room_is_refused(pool: PgPool) {
         .await
         .expect("a re-point that leaves room");
     assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.k)));
+
+    // A re-point can change the end's type alone: a frame with the claim's id.
+    sqlx::query(
+        "INSERT INTO frames (id, name, hypotheses, visibility, owner_group_id) \
+         VALUES ($1, 'held-460-type', ARRAY['h0','h1']::text[], 'group', $2)",
+    )
+    .bind(open)
+    .bind(w.g2)
+    .execute(&pool)
+    .await
+    .expect("seed a frame");
+    let r = sqlx::query("UPDATE edges SET target_type = 'frame' WHERE id = $1")
+        .bind(edge)
+        .execute(&pool)
+        .await;
+    assert_ten09(refusal(r));
+    assert_eq!(tuple(&pool, edge).await, t(w.h, Some(w.k)));
 }
 
 /// The repository functions that re-point edges: the refusal reaches the
@@ -1042,10 +1193,10 @@ async fn objects(pool: &PgPool) -> Vec<String> {
         "SELECT p.proname || ' ' || md5(p.prosrc) || ' ' || pg_get_userbyid(p.proowner) || ' ' \
                 || coalesce(p.proacl::text, '-') \
            FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace \
-            AND p.proname IN ('epigraph_edges_declared_guard', 'epigraph_held_edges_follow') \
+            AND p.proname IN ('epigraph_edges_declared_guard', 'epigraph_declared_edges_follow') \
          UNION ALL \
          SELECT pg_get_triggerdef(oid) FROM pg_trigger \
-          WHERE tgname = 'edges_tenancy_declared_guard' OR tgname LIKE '%held_edges_follow' \
+          WHERE tgname = 'edges_tenancy_declared_guard' OR tgname LIKE '%declared_edges_follow' \
          UNION ALL \
          SELECT col_description('public.edges'::regclass, attnum) FROM pg_attribute \
           WHERE attrelid = 'public.edges'::regclass AND attname = 'declared_owner_group_id' \

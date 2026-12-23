@@ -46,19 +46,23 @@
 --    a plain UPDATE. The re-meets are NOT re-stated, and neither is
 --    `epigraph_edge_declared_meet`: 396 passes it an UNDECLARED edge's tuple,
 --    which must not be held.
---    Its reads are fresh (a VOLATILE body), and an UPDATE holds the edge's row
---    lock, so of two transactions each moving one end the second sees both.
---    A write that leaves a held row as it was is skipped (NULL), so repeating a
---    re-meet writes nothing.
--- b. `edges_tenancy_declared_guard` is re-created to fire on a re-point too: a
+--    Its reads are fresh (a VOLATILE body) and made under the edge's row lock,
+--    so of two transactions each changing one endpoint the later one decides
+--    from both.
+--    It settles the tuple from the declaration and the endpoints whenever they
+--    leave no room, the old or the new row carries the hold, or the new one
+--    leaves out one of the groups they give. A write that leaves the row as it was is skipped (NULL).
+-- b. `edges_tenancy_declared_guard` is re-created to fire on a re-point too (a
 --    held edge re-pointed onto ends that make room is restored, although the
---    UPDATE itself changes no tenancy column.
--- c. NEW `epigraph_held_edges_follow()`, one AFTER UPDATE row trigger on each
---    table `epigraph_node_tenancy` reads. The re-meets do not write an edge
---    whose endpoints became public (they never widen), and four registries have
---    none, so without it a hold could outlive its cause. It touches HELD edges
---    of the changed row only, found by the endpoint indexes, and runs only when
---    the row's tenancy changed.
+--    UPDATE itself changes no tenancy column), and on any update of a held one.
+-- c. NEW `epigraph_declared_edges_follow()`, one AFTER UPDATE row trigger on
+--    each table `epigraph_node_tenancy` reads: it asks the guard to settle the
+--    declared edges of a row whose tenancy changed, found by the endpoint
+--    indexes. The re-meets do not write an edge whose endpoints became public
+--    (they never widen), and four registries have none.
+--    LOCKS: an endpoint's row, then its declared edges in id order. Nothing
+--    waits for an endpoint's row while deciding an edge, so two endpoints of
+--    one edge changing at once wait for each other's edge lock only.
 --
 -- LIMITS
 --   * No row is changed here. A declared edge 284 had already put on its
@@ -72,11 +76,9 @@
 --                    e.declared_co_owner_group_id IN (e.owner_group_id, e.co_owner_group_id)));
 --   * A held edge is invisible to its declarer too, who may write the same edge
 --     again.
---   * With one endpoint still private the hold ends on the declaration beside
---     that endpoint's group. The edge is then an ordinary declared one: it gets
---     its exact declaration back when an act that re-meets edges (publicize, a
---     privatization revert) opens that endpoint too. A bare UPDATE of the
---     endpoint leaves it narrower than declared, as before 460.
+--   * An edge written or re-pointed while its new endpoint's tenancy is being
+--     changed by an uncommitted transaction is decided from the committed one,
+--     as every edge write is. The endpoint's next change settles it.
 --
 -- DEPLOY ORDER: none against the binaries. After 450.
 -- UNDO: `docs/runbooks/460-undo.sql`, before 450's.
@@ -87,7 +89,7 @@ DECLARE r record; v_src text;
 BEGIN
     FOR r IN SELECT * FROM (VALUES
         ('public.epigraph_edges_declared_guard()',
-         ARRAY['2d0e2952661e087ab42eea7654ebcdfe', '7993c12a5bb5fbf888cf8c68b04b4cc6']),
+         ARRAY['2d0e2952661e087ab42eea7654ebcdfe', 'c8b073461fa158f48d03db226845fb74']),
         ('public.epigraph_edge_declared_meet(uuid, uuid, character varying, uuid, uuid)',
          ARRAY['896adc06993258dc5ced92c77bf46196'])) AS x(sig, md5s)
     LOOP
@@ -116,33 +118,41 @@ DECLARE
     v_held CONSTANT boolean :=
         OLD.declared_owner_group_id IS NOT NULL
         AND OLD.co_owner_group_id IS NOT DISTINCT FROM c_nobody;
+    v_ruled CONSTANT boolean := NEW.visibility = 'group'
+        AND NOT COALESCE(NEW.properties
+                         @> '{"source": "role_assignments", "projection": true}'::jsonb, false);
+    s record;
+    t record;
+    w record;
     d record;
 BEGIN
-    IF NEW.visibility = 'group'
-       AND NOT COALESCE(NEW.properties
-                        @> '{"source": "role_assignments", "projection": true}'::jsonb, false) THEN
+    IF v_ruled THEN
         -- What the declaration and the endpoints, as they are NOW, give.
-        SELECT m.g, m.co, m.unmet INTO d
-          FROM public.epigraph_node_tenancy(NEW.source_id, NEW.source_type) s
-         CROSS JOIN public.epigraph_node_tenancy(NEW.target_id, NEW.target_type) t
-         CROSS JOIN LATERAL public.epigraph_edge_declared_meet(
+        -- Three statements, not one join: each function is estimated at 1000
+        -- rows, and the product makes the planner compile every call (JIT).
+        SELECT x.v, x.g INTO s
+          FROM public.epigraph_node_tenancy(NEW.source_id, NEW.source_type) x;
+        SELECT x.v, x.g INTO t
+          FROM public.epigraph_node_tenancy(NEW.target_id, NEW.target_type) x;
+        SELECT x.g, x.co, x.unmet INTO w
+          FROM public.epigraph_edge_declared_meet(
                 NEW.declared_owner_group_id, NEW.declared_co_owner_group_id,
                 (CASE WHEN s.v = 'public' AND t.v = 'public' THEN 'public'
                       ELSE 'group' END)::character varying,
                 CASE WHEN s.v = 'public' THEN t.g ELSE s.g END,
-                CASE WHEN s.v = 'group' AND t.v = 'group' AND s.g <> t.g THEN t.g END) m;
-        IF d.unmet AND v_repointed AND NOT v_held THEN
+                CASE WHEN s.v = 'group' AND t.v = 'group' AND s.g <> t.g THEN t.g END) x;
+        IF w.unmet AND v_repointed AND NOT v_held THEN
             RAISE EXCEPTION 'TEN09: epigraph tenancy: this edge is declared private to a group '
                             'that its new endpoints'' own groups leave no room for: an edge names '
                             'at most two owning groups; nothing was changed'
                 USING ERRCODE = '23514';
         END IF;
-        IF d.unmet OR v_held THEN
-            NEW.owner_group_id := CASE WHEN d.unmet THEN NEW.declared_owner_group_id ELSE d.g END;
-            NEW.co_owner_group_id := CASE
-                WHEN NOT d.unmet THEN d.co
-                -- Never the declared owner itself (062 refuses that INSERT).
-                ELSE c_nobody END;
+        -- A write that names the reserved group asks for this too (section B).
+        IF w.unmet OR v_held OR NEW.co_owner_group_id IS NOT DISTINCT FROM c_nobody THEN
+            -- 072's shape: the hold's two owners differ, for no edge is
+            -- declared to the reserved group as its owner (062).
+            NEW.owner_group_id := CASE WHEN w.unmet THEN NEW.declared_owner_group_id ELSE w.g END;
+            NEW.co_owner_group_id := CASE WHEN w.unmet THEN c_nobody ELSE w.co END;
             IF NEW IS NOT DISTINCT FROM OLD THEN
                 RETURN NULL;
             END IF;
@@ -168,6 +178,15 @@ BEGIN
     IF NEW.visibility = 'group'
        AND ((d.g = NEW.owner_group_id AND d.co IS NOT DISTINCT FROM NEW.co_owner_group_id)
             OR (d.g = NEW.co_owner_group_id AND d.co = NEW.owner_group_id)) THEN
+        -- Within the declaration. The endpoints' own groups are kept as well.
+        IF v_ruled THEN
+            IF (w.g IN (NEW.owner_group_id, NEW.co_owner_group_id)
+                AND (w.co IS NULL
+                     OR w.co IN (NEW.owner_group_id, NEW.co_owner_group_id))) IS NOT TRUE THEN
+                NEW.owner_group_id := w.g;
+                NEW.co_owner_group_id := w.co;
+            END IF;
+        END IF;
         RETURN NEW;
     END IF;
     RAISE EXCEPTION 'TEN08: epigraph tenancy: this edge was declared private, and the update '
@@ -181,24 +200,27 @@ CREATE TRIGGER edges_tenancy_declared_guard
     BEFORE UPDATE ON public.edges
     FOR EACH ROW
     WHEN (NEW.declared_owner_group_id IS NOT NULL
-          AND (OLD.visibility, OLD.owner_group_id, OLD.co_owner_group_id,
-               OLD.declared_owner_group_id, OLD.declared_co_owner_group_id,
-               OLD.source_id, OLD.source_type, OLD.target_id, OLD.target_type)
-              IS DISTINCT FROM
-              (NEW.visibility, NEW.owner_group_id, NEW.co_owner_group_id,
-               NEW.declared_owner_group_id, NEW.declared_co_owner_group_id,
-               NEW.source_id, NEW.source_type, NEW.target_id, NEW.target_type))
+          AND (NEW.co_owner_group_id = '00000000-0000-0000-0000-00000000dead'::uuid
+               OR (OLD.visibility, OLD.owner_group_id, OLD.co_owner_group_id,
+                   OLD.declared_owner_group_id, OLD.declared_co_owner_group_id,
+                   OLD.source_id, OLD.source_type, OLD.target_id, OLD.target_type)
+                  IS DISTINCT FROM
+                  (NEW.visibility, NEW.owner_group_id, NEW.co_owner_group_id,
+                   NEW.declared_owner_group_id, NEW.declared_co_owner_group_id,
+                   NEW.source_id, NEW.source_type, NEW.target_id, NEW.target_type)))
     EXECUTE FUNCTION public.epigraph_edges_declared_guard();
 
 -- ===================================================================
--- B. A HOLD ENDS WITH ITS CAUSE
+-- B. A DECLARED EDGE FOLLOWS ITS ENDPOINTS
 -- ===================================================================
--- Asks for the declaration; the guard answers with what the endpoints allow
--- (the hold again when they still do not). TG_ARGV[0] is the endpoint type.
+-- Asks for the hold on every declared edge of the changed row. The guard
+-- answers with what the declaration and both endpoints allow, read after the
+-- edge's lock is taken, whatever state another transaction left the edge in.
+-- TG_ARGV[0] is the endpoint type.
 -- One edge at a time: an edge whose other endpoint no longer exists refuses
--- every UPDATE (`edges_validate_refs`, 23503). It stays held, and refuses
+-- every UPDATE (`edges_validate_refs`, 23503). It keeps its tuple, and refuses
 -- neither the endpoint's change nor the other edges.
-CREATE OR REPLACE FUNCTION public.epigraph_held_edges_follow() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.epigraph_declared_edges_follow() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE v_edge uuid;
 BEGIN
@@ -206,28 +228,30 @@ BEGIN
         SELECT x.id FROM public.edges x
          WHERE ((x.source_id = NEW.id AND x.source_type = TG_ARGV[0])
              OR (x.target_id = NEW.id AND x.target_type = TG_ARGV[0]))
-           AND x.co_owner_group_id = '00000000-0000-0000-0000-00000000dead'::uuid
            AND x.declared_owner_group_id IS NOT NULL
-           AND NOT COALESCE(x.properties
-                            @> '{"source": "role_assignments", "projection": true}'::jsonb, false)
          ORDER BY x.id
     LOOP
         BEGIN
             UPDATE public.edges e
                SET owner_group_id = e.declared_owner_group_id,
-                   co_owner_group_id = e.declared_co_owner_group_id
-             WHERE e.id = v_edge;
+                   co_owner_group_id = '00000000-0000-0000-0000-00000000dead'::uuid
+             WHERE e.id = v_edge
+               AND e.visibility = 'group'
+               AND e.declared_owner_group_id IS NOT NULL
+               AND NOT COALESCE(e.properties
+                                @> '{"source": "role_assignments", "projection": true}'::jsonb,
+                                false);
         EXCEPTION WHEN foreign_key_violation THEN
             NULL;
         END;
     END LOOP;
     RETURN NULL;
 END $$;
-REVOKE EXECUTE ON FUNCTION public.epigraph_held_edges_follow() FROM PUBLIC;
-COMMENT ON FUNCTION public.epigraph_held_edges_follow() IS
-    'Migration 460: re-settles the HELD edges (co-owner the reserved memberless group) of an '
-    'endpoint row whose tenancy changed. Trigger body of <table>_held_edges_follow; TG_ARGV[0] is '
-    'the endpoint type.';
+REVOKE EXECUTE ON FUNCTION public.epigraph_declared_edges_follow() FROM PUBLIC;
+COMMENT ON FUNCTION public.epigraph_declared_edges_follow() IS
+    'Migration 460: settles the declared edges of an endpoint row whose tenancy changed (the edges '
+    'guard computes the tuple). Trigger body of <table>_declared_edges_follow; TG_ARGV[0] is the '
+    'endpoint type.';
 
 DO $$
 DECLARE r record;
@@ -239,21 +263,21 @@ BEGIN
         ('experiments', 'experiment'), ('experiment_results', 'experiment_result')) AS x(tbl, ty)
     LOOP
         EXECUTE pg_catalog.format('DROP TRIGGER IF EXISTS %I ON public.%I',
-                                  r.tbl || '_held_edges_follow', r.tbl);
+                                  r.tbl || '_declared_edges_follow', r.tbl);
         EXECUTE pg_catalog.format(
             'CREATE TRIGGER %I AFTER UPDATE OF owner_group_id, visibility ON public.%I '
             'FOR EACH ROW WHEN ((OLD.owner_group_id, OLD.visibility) '
             'IS DISTINCT FROM (NEW.owner_group_id, NEW.visibility)) '
-            'EXECUTE FUNCTION public.epigraph_held_edges_follow(%L)',
-            r.tbl || '_held_edges_follow', r.tbl, r.ty);
+            'EXECUTE FUNCTION public.epigraph_declared_edges_follow(%L)',
+            r.tbl || '_declared_edges_follow', r.tbl, r.ty);
     END LOOP;
 END $$;
 -- 405: an author node's group is `agents.scope_group_id`.
-DROP TRIGGER IF EXISTS agents_held_edges_follow ON public.agents;
-CREATE TRIGGER agents_held_edges_follow
+DROP TRIGGER IF EXISTS agents_declared_edges_follow ON public.agents;
+CREATE TRIGGER agents_declared_edges_follow
     AFTER UPDATE OF scope_group_id ON public.agents
     FOR EACH ROW WHEN (OLD.scope_group_id IS DISTINCT FROM NEW.scope_group_id)
-    EXECUTE FUNCTION public.epigraph_held_edges_follow('agent');
+    EXECUTE FUNCTION public.epigraph_declared_edges_follow('agent');
 
 COMMENT ON COLUMN public.edges.declared_owner_group_id IS
     'Migrations 260, 450 and 460: the owner of the tuple the edge''s INSERT DECLARED, when it '
@@ -268,7 +292,7 @@ COMMENT ON COLUMN public.edges.declared_owner_group_id IS
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_maintenance') THEN
         EXECUTE 'ALTER FUNCTION public.epigraph_edges_declared_guard() OWNER TO epigraph_maintenance';
-        EXECUTE 'ALTER FUNCTION public.epigraph_held_edges_follow() OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_declared_edges_follow() OWNER TO epigraph_maintenance';
     ELSE
         RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 460 functions stay '
                      'owned by the migration runner.';
