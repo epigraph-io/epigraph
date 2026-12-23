@@ -450,6 +450,126 @@ async fn next_offset_advances_for_resumable_paging(pool: PgPool) {
     );
 }
 
+/// One page of the sweep, as the CLI runs it.
+async fn sweep_page(pool: &PgPool, p: SweepSemanticDuplicatesParams) -> serde_json::Value {
+    let j = json_of(
+        sweep_semantic_duplicates(
+            &mut fixture::scoped_pool(pool)
+                .await
+                .maintenance_session(epigraph_db::visibility::SystemReason::DedupSweep)
+                .await
+                .expect("a maintenance session over the test database"),
+            p,
+            acting_agent(pool).await,
+        )
+        .await
+        .expect("sweep"),
+    );
+    assert!(j["failures"].as_array().unwrap().is_empty(), "{j}");
+    j
+}
+
+/// An executing sweep that follows `next_offset` to the end visits every
+/// claim. A page's own collapses take rows out of the enumeration the next
+/// offset indexes, so the offset moves by the rows the page LEFT in it: three
+/// exact-restatement pairs, swept four claims at a time, all collapse.
+///
+/// Verified to fail with `next_offset = offset + scanned`: the first page
+/// retires two claims, the second starts two too far on, and the third pair
+/// is never read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_executing_sweep_that_follows_next_offset_skips_no_claim(pool: PgPool) {
+    let (a1, a2) = (seed_agent(&pool).await, seed_agent(&pool).await);
+    for i in 0..3 {
+        let text = format!("restated {i}");
+        seed(&pool, a1, &text, 0.9, &pgvec(4 * i, 0.0), &[]).await;
+        seed(&pool, a2, &text, 0.4, &pgvec(4 * i, 0.001), &[]).await;
+    }
+    let mut offset = 0;
+    let mut offsets = Vec::new();
+    let mut marked = 0;
+    // Three pages at most (two with rows, one empty); bounded so an offset
+    // that stopped advancing fails instead of looping.
+    for _ in 0..6 {
+        let mut p = params(false);
+        p.limit = Some(4);
+        p.offset = Some(offset);
+        let j = sweep_page(&pool, p).await;
+        if j["scanned"] == serde_json::json!(0) {
+            break;
+        }
+        marked += j["pairs_marked"].as_i64().unwrap();
+        offset = j["next_offset"].as_i64().unwrap();
+        offsets.push(offset);
+    }
+    let current: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE is_current")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        (marked, current),
+        (3, 3),
+        "every pair collapses in one walk; offsets {offsets:?}"
+    );
+    assert_eq!(
+        offsets,
+        [2, 3],
+        "each page resumes after the rows it left current"
+    );
+}
+
+/// Only a retired claim that sat at or before the page's end, in the sweep's
+/// own scope, moves `next_offset` back. A page can also retire a claim an
+/// EARLIER page read (it counts), one AFTER the page (it does not: the next
+/// page simply no longer meets it), and one outside the label scope (it was
+/// never in the enumeration).
+///
+/// Verified to fail both with `offset + scanned` (5, past the last claim) and
+/// with every retired claim subtracted (2, which re-reads two claims).
+#[sqlx::test(migrations = "../../migrations")]
+async fn next_offset_counts_only_retired_claims_the_scope_had_already_passed(pool: PgPool) {
+    let (a1, a2) = (seed_agent(&pool).await, seed_agent(&pool).await);
+    let scope: &[&str] = &["swept"];
+    let outside = seed(&pool, a2, "text z", 0.4, &pgvec(8, 0.001), &[]).await;
+    let earlier = seed(&pool, a2, "text x", 0.4, &pgvec(0, 0.001), scope).await;
+    seed(&pool, a1, "alone", 0.7, &pgvec(20, 0.0), scope).await;
+    // The page: offset 2, limit 3.
+    seed(&pool, a1, "text x", 0.9, &pgvec(0, 0.0), scope).await;
+    seed(&pool, a1, "text y", 0.9, &pgvec(4, 0.0), scope).await;
+    seed(&pool, a1, "text z", 0.9, &pgvec(8, 0.0), scope).await;
+    let after = seed(&pool, a2, "text y", 0.4, &pgvec(4, 0.001), scope).await;
+    seed(&pool, a1, "the last claim", 0.7, &pgvec(24, 0.0), scope).await;
+
+    let mut p = params(false);
+    p.labels_scope = Some(vec!["swept".to_string()]);
+    p.limit = Some(3);
+    p.offset = Some(2);
+    let j = sweep_page(&pool, p).await;
+    assert_eq!(j["scanned"], serde_json::json!(3));
+    let retired: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM claims WHERE id = ANY($1) AND NOT is_current")
+            .bind(vec![outside, earlier, after])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retired, 3, "CALIBRATION: the page retires all three: {j}");
+    assert_eq!(
+        j["next_offset"],
+        serde_json::json!(4),
+        "2 + 3 read, less the one retired claim the walk had passed"
+    );
+
+    let mut p = params(true);
+    p.labels_scope = Some(vec!["swept".to_string()]);
+    p.offset = Some(4);
+    let j = sweep_page(&pool, p).await;
+    assert_eq!(
+        j["scanned"],
+        serde_json::json!(1),
+        "the next page is exactly the last claim"
+    );
+}
+
 /// The BULK collapse path repairs belief too (backlog 20e9ed83).
 ///
 /// `sweep_semantic_duplicates` was rewired from `ClaimRepository::mark_duplicate`

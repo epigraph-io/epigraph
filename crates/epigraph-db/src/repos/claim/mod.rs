@@ -10938,7 +10938,8 @@ impl ClaimRepository {
     ///
     /// Ordered by `created_at, id` so `offset` paging is stable across calls —
     /// the sweep is resumable by design, since the corpus is far larger than
-    /// one invocation should touch.
+    /// one invocation should touch. A claim the sweep retires leaves this list,
+    /// so the sweep's next offset is reduced by [`Self::count_retired_through`].
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the query fails.
@@ -10985,6 +10986,50 @@ impl ClaimRepository {
                 created_at: r.created_at,
             })
             .collect())
+    }
+
+    /// How many of `retired` (claims a sweep page has just retired) sat, before
+    /// the page retired them, at or before `last` in
+    /// [`Self::enumerate_current_embedded`]'s order and scope: the rows the page
+    /// took out from under an offset past `last`.
+    ///
+    /// Reads that function's predicates less the ones a retirement changes
+    /// (`is_current`, `supersedes`) and the embedding, which a claim the sweep
+    /// paired has. A predicate added there belongs here too.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    #[instrument(skip(executor, viewer, retired))]
+    pub async fn count_retired_through<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        agent_scope: Option<&[Uuid]>,
+        labels_scope: Option<&[String]>,
+        retired: &[Uuid],
+        last: &SweepCandidate,
+    ) -> Result<i64, DbError> {
+        Ok(sqlx::query_scalar(
+            r#"
+            SELECT count(*)
+            FROM claims
+            WHERE id = ANY($3)
+              AND NOT (labels @> ARRAY['telemetry']::text[])
+              AND properties->>'level' IS NULL
+              AND ($1::uuid[] IS NULL OR agent_id = ANY($1))
+              AND ($2::text[] IS NULL OR labels @> $2)
+              AND ($6::bool OR visibility = 'public' OR owner_group_id = ANY($7::uuid[]))
+              AND (created_at, id) <= ($4, $5)
+            "#,
+        )
+        .bind(agent_scope)
+        .bind(labels_scope)
+        .bind(retired)
+        .bind(last.created_at)
+        .bind(last.id)
+        .bind(viewer.bypass_bind())
+        .bind(viewer.group_bind().unwrap_or(&[]))
+        .fetch_one(executor)
+        .await?)
     }
 
     /// Nearest `is_current` neighbours of a STORED claim, by cosine distance.
