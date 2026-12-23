@@ -485,6 +485,16 @@ pub async fn submit_ds_evidence(
     MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, claim_id)
         .await
         .map_err(internal_error)?;
+    // The claim as this caller reads it NOW: the lock may have waited for an
+    // act that narrowed its audience.
+    epigraph_db::ClaimRepository::get_by_id(
+        &mut *tx,
+        viewer,
+        epigraph_core::ClaimId::from_uuid(claim_id),
+    )
+    .await
+    .map_err(internal_error)?
+    .ok_or_else(|| invalid_params(format!("claim {claim_id} not found")))?;
     // The claim's index on the frame BEFORE this call assigns it: the index a
     // BBA this call replaces was counted with on the Beta track, and so the
     // one its increment is withdrawn at (backlog 862d8404).

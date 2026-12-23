@@ -1660,8 +1660,17 @@ pub async fn submit_evidence(
     //    would wait on this transaction forever.
     let mut tx = state.write_as(&viewer, "submit_evidence").await?;
 
+    // 5a''. One writer of this claim's belief at a time, from before the reads
+    //       of 5a and 5a' to the commit: an overlapping submission waits
+    //       here and then folds this one's BBA too (backlog a9fb90d0). A claim
+    //       the caller cannot read is not waited for.
+    epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, &viewer, request.claim_id)
+        .await?;
+
     // 5a. The claim, read as the caller. An unreadable claim gets the same 404
-    //     as a nonexistent one, so the route is no existence oracle.
+    //     as a nonexistent one, so the route is no existence oracle. Read after
+    //     the lock: the wait may have been for an act that narrowed the claim's
+    //     audience.
     {
         let sql = viewer.splice(
             "SELECT c.id FROM claims c WHERE c.id = $1 /* {VISIBILITY:c} */",
@@ -1684,12 +1693,6 @@ pub async fn submit_evidence(
             });
         }
     }
-
-    // 5a''. One writer of this claim's belief at a time, from before the reads
-    //       of 5a' to the commit: an overlapping submission waits here and
-    //       then folds this one's BBA too (backlog a9fb90d0).
-    epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, &viewer, request.claim_id)
-        .await?;
 
     // 5b. Store the individual BBA (with optional perspective).
     //     The masses are the reliability-discounted ones (step 4), which the
