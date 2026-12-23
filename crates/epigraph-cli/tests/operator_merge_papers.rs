@@ -723,3 +723,171 @@ async fn an_unresolved_key_mark_is_recorded_and_the_reversal_restores_it(pool: P
     );
     drop_login(&pool, &login).await;
 }
+
+/// An `agent -rel-> paper` row marked by `by`'s ingest, naming `replaces` as
+/// the author it replaced, written `age_days` ago; retracted `closed_days`
+/// ago when given.
+async fn author_row(
+    pool: &PgPool,
+    (agent, rel, paper): (Uuid, &str, Uuid),
+    by: Uuid,
+    replaces: Option<Uuid>,
+    age_days: i32,
+    closed_days: Option<i32>,
+) -> Uuid {
+    let mut props = serde_json::json!({
+        "ingest_written": {"tool": "ingest_document", "by": by.to_string()}
+    });
+    if let Some(x) = replaces {
+        props[epigraph_db::AUTHORED_REPLACES_KEY] = serde_json::json!(x.to_string());
+    }
+    let mut tx = pool.begin().await.unwrap();
+    for setting in [
+        INGEST_WRITTEN_SETTING,
+        epigraph_db::INGEST_AUTHORSHIP_SETTING,
+    ] {
+        sqlx::query("SELECT set_config($1, 'on', true)")
+            .bind(setting)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties, created_at, valid_to) \
+         VALUES ($1, 'agent', $2, 'paper', $3, $4, now() - make_interval(days => $5), \
+                 now() - make_interval(days => $6)) \
+         RETURNING id",
+    )
+    .bind(agent)
+    .bind(paper)
+    .bind(rel)
+    .bind(&props)
+    .bind(age_days)
+    .bind(closed_days)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("author row");
+    tx.commit().await.unwrap();
+    id
+}
+
+/// An operator's replacement record also says WHOM it replaced, so the merge
+/// closes one only beside a canonical record of the same replaced author
+/// that is no older. The duplicate's record of ANOTHER removed author stays
+/// in force, and that author's credit is still withheld on the canonical row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_keeps_replacement_records_that_name_different_removed_authors(pool: PgPool) {
+    let (login, dsn) = maintenance_login(&pool).await;
+    let record = epigraph_db::AUTHOR_REPLACEMENT_RELATIONSHIP;
+    let (by, _) = fixture::seed_agent_with_group(&pool, "merge-replacer").await;
+    let canonical = paper(&pool, CANONICAL_KEY, "public", WORLD).await;
+    let duplicate = paper(&pool, DUPLICATE_KEY, "public", WORLD).await;
+    let mut agents = Vec::new();
+    for i in 0..7 {
+        let (a, _) = fixture::seed_agent_with_group(&pool, &format!("merge-author-{i}")).await;
+        agents.push(a);
+    }
+    let (y, y2, y3) = (agents[0], agents[1], agents[2]);
+    let (x1, x2, x3, x4) = (agents[3], agents[4], agents[5], agents[6]);
+
+    // `y` stands on both rows, and replaced x1 on the canonical one, x2 on
+    // the duplicate.
+    author_row(&pool, (y, "authored", canonical), by, None, 9, None).await;
+    let plain = author_row(&pool, (y, "authored", duplicate), by, None, 9, None).await;
+    author_row(&pool, (x1, "authored", canonical), by, None, 9, Some(5)).await;
+    author_row(&pool, (x2, "authored", duplicate), by, None, 9, Some(5)).await;
+    let kept = author_row(&pool, (y, record, canonical), by, Some(x1), 5, None).await;
+    let other_removed = author_row(&pool, (y, record, duplicate), by, Some(x2), 5, None).await;
+    // The same replaced author on both rows: the canonical record is newer
+    // for x3 and older for x4.
+    author_row(&pool, (y, record, canonical), by, Some(x3), 3, None).await;
+    let same_older = author_row(&pool, (y, record, duplicate), by, Some(x3), 4, None).await;
+    author_row(&pool, (y, record, canonical), by, Some(x4), 4, None).await;
+    let same_newer = author_row(&pool, (y, record, duplicate), by, Some(x4), 3, None).await;
+    // The key on the `authored` row itself, beside a plain row and the
+    // reverse.
+    author_row(&pool, (y2, "authored", canonical), by, None, 5, None).await;
+    let keyed = author_row(&pool, (y2, "authored", duplicate), by, Some(x3), 5, None).await;
+    author_row(&pool, (y3, "authored", canonical), by, Some(x4), 5, None).await;
+    let beside_keyed = author_row(&pool, (y3, "authored", duplicate), by, None, 5, None).await;
+
+    let (dup, canon) = (duplicate.to_string(), canonical.to_string());
+    let dry = run_with(
+        &["merge-papers", "--duplicate", &dup, "--canonical", &canon],
+        &dsn,
+    );
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        dry.stdout.contains("parallel: 3 in-force edge(s)"),
+        "{}",
+        dry.show()
+    );
+    let manifest = scratch("merge-replacements.jsonl");
+    let count = to_move(&dry.stdout);
+    let apply = run_with(
+        &[
+            "merge-papers",
+            "--duplicate",
+            &dup,
+            "--canonical",
+            &canon,
+            "--apply",
+            "--confirm-count",
+            &count,
+            "--manifest-out",
+            p(&manifest),
+            "--reason",
+            "probe",
+        ],
+        &dsn,
+    );
+    assert_eq!(apply.code, 0, "{}", apply.show());
+
+    for (edge, open, what) in [
+        (kept, true, "the canonical row's own record"),
+        (other_removed, true, "a record of another removed author"),
+        (same_older, false, "the same replacement, held no older"),
+        (
+            same_newer,
+            true,
+            "the same author, but the canonical record is older",
+        ),
+        (
+            keyed,
+            true,
+            "an authored row naming a removed author, beside a plain one",
+        ),
+        (
+            beside_keyed,
+            false,
+            "a plain authored row beside a keyed one",
+        ),
+        (plain, false, "a plain authored row beside a plain one"),
+    ] {
+        assert_eq!(in_force(&pool, edge).await, open, "{what}");
+        assert_eq!(edge_end(&pool, edge).await.1, canonical, "{what}");
+    }
+    let (_maintenance, viewer) = fixture::bypass(&pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut withheld =
+        epigraph_db::PaperRepository::retracted_author_ids_conn(&mut conn, &viewer, canonical)
+            .await
+            .expect("withheld authors");
+    withheld.sort_unstable();
+    let mut want = vec![x1, x2];
+    want.sort_unstable();
+    assert_eq!(withheld, want, "both removed authors stay uncredited");
+    // `y2` keeps two in-force rows after the merge.
+    let listed =
+        epigraph_db::PaperRepository::list_authors_by(&mut *conn, &viewer, canonical, by, 10)
+            .await
+            .expect("listed authors");
+    let mut listed: Vec<Uuid> = listed.iter().map(|a| a.agent_id).collect();
+    listed.sort_unstable();
+    let mut want = vec![y, y2, y3];
+    want.sort_unstable();
+    assert_eq!(listed, want, "each standing author is listed once");
+    drop(conn);
+    drop_login(&pool, &login).await;
+}

@@ -275,7 +275,7 @@ pub async fn do_patch_edge(
         .await
         .map_err(internal_error)?;
     let valid_to = requested_valid_to.map(|v| v.at(now));
-    let updated = match EdgeRepository::update_valid_to_and_properties(
+    let mut updated = match EdgeRepository::update_valid_to_and_properties(
         &mut tx,
         edge_id,
         valid_to,
@@ -286,6 +286,14 @@ pub async fn do_patch_edge(
         Ok(updated) => updated,
         Err(e) => return Err(refuse_or_map(&mut tx, viewer, edge_id, "patch", e).await),
     };
+    // The response is a read of the stored row: an `authored` edge shows its
+    // author record to the same audience as REST `GET /api/v1/edges`.
+    epigraph_db::AgentDisclosureRepository::redact_authored_edges(
+        &mut tx,
+        std::slice::from_mut(&mut updated),
+    )
+    .await
+    .map_err(internal_error)?;
     // A patch that took the edge out of force withdraws it: its edge-keyed
     // BBAs are cleaned up in this transaction (migration 120). A future-dated
     // `valid_to` withdraws nothing yet, and the helper records nothing.

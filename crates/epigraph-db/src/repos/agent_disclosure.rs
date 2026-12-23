@@ -49,6 +49,7 @@ use serde_json::Value as JsonValue;
 
 use crate::errors::DbError;
 use crate::repos::edge::EdgeRow;
+use crate::repos::ingest_written::{AUTHOR_RECORD_FIELDS, INGEST_WRITTEN_PROPERTY};
 
 /// What the caller may see of one agent.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -108,14 +109,45 @@ pub const AUTHORED_IDENTITY_KEYS: [&str; 2] = [
     crate::repos::paper::AUTHORED_REPLACES_KEY,
 ];
 
-/// Does this edge carry an author's spelling of a name on an agent's
-/// `authored` edge?
+/// The ingest's marker object on an `authored` edge, when it holds a member of
+/// its author record ([`AUTHOR_RECORD_FIELDS`]: the ORCID, the spelling, the
+/// name). Withheld like [`AUTHORED_IDENTITY_KEYS`], and for the same reason
+/// whoever the agent is; what is left (`tool`, `by`) is the marker every other
+/// ingest-written edge carries, so the projection marks no one.
+fn author_record_of(props: &JsonValue) -> bool {
+    props
+        .get(INGEST_WRITTEN_PROPERTY)
+        .is_some_and(|m| AUTHOR_RECORD_FIELDS.iter().any(|k| m.get(*k).is_some()))
+}
+
+/// Does this edge carry an author's name or ORCID on an agent's `authored`
+/// edge, or on its [`crate::AUTHOR_REPLACEMENT_RELATIONSHIP`] record, which
+/// names the author an operator replaced?
 fn carries_author_identity(source_type: &str, relationship: &str, props: &JsonValue) -> bool {
     source_type == "agent"
-        && relationship == "authored"
-        && AUTHORED_IDENTITY_KEYS
+        && (relationship == "authored" || relationship == crate::AUTHOR_REPLACEMENT_RELATIONSHIP)
+        && (AUTHORED_IDENTITY_KEYS
             .iter()
             .any(|k| props.get(*k).is_some())
+            || author_record_of(props))
+}
+
+/// Drop from `props` everything [`carries_author_identity`] looks for.
+fn strip_author_identity(props: &mut JsonValue) {
+    let Some(o) = props.as_object_mut() else {
+        return;
+    };
+    for k in AUTHORED_IDENTITY_KEYS {
+        o.remove(k);
+    }
+    if let Some(marker) = o
+        .get_mut(INGEST_WRITTEN_PROPERTY)
+        .and_then(JsonValue::as_object_mut)
+    {
+        for k in AUTHOR_RECORD_FIELDS {
+            marker.remove(k);
+        }
+    }
 }
 
 /// Disclosure reads. See the module doc: every call runs on a stamped
@@ -205,10 +237,13 @@ impl AgentDisclosureRepository {
         )
     }
 
-    /// Remove [`AUTHORED_IDENTITY_KEYS`] from every agent `authored` edge in
-    /// `edges`, in place, unless the session is privileged (a maintenance
-    /// session or a live elevated viewer: the same privileged term migration
-    /// 309's session wrapper passes to the core). Not per agent: an explicit
+    /// Remove [`AUTHORED_IDENTITY_KEYS`] and the ingest marker's author record
+    /// ([`AUTHOR_RECORD_FIELDS`]) from every agent `authored` edge in `edges`,
+    /// in place, unless the session is privileged (a maintenance session or a
+    /// live elevated viewer: the same privileged term migration 309's session
+    /// wrapper passes to the core). Every surface that can return the
+    /// `properties` of such an edge calls it, a write's response included.
+    /// Not per agent: an explicit
     /// edge reads alike whether its agent is a named person, an unnamed one or
     /// a nameless service principal, so the edge is no marker (operator ruling
     /// C7; review 2, leaks#2). The edge itself, its endpoints, `position`,
@@ -232,11 +267,7 @@ impl AgentDisclosureRepository {
         }
         for e in edges.iter_mut() {
             if carries_author_identity(&e.source_type, &e.relationship, &e.properties) {
-                if let Some(o) = e.properties.as_object_mut() {
-                    for k in AUTHORED_IDENTITY_KEYS {
-                        o.remove(k);
-                    }
-                }
+                strip_author_identity(&mut e.properties);
             }
         }
         Ok(())
@@ -291,10 +322,32 @@ mod tests {
         let plain = serde_json::json!({"position": 0});
         assert!(carries_author_identity("agent", "authored", &named));
         assert!(carries_author_identity("agent", "authored", &replaced));
+        assert!(carries_author_identity(
+            "agent",
+            "author_replacement",
+            &replaced
+        ));
         assert!(!carries_author_identity("agent", "authored", &plain));
+        let bare = serde_json::json!({"ingest_written": {"tool": "t", "by": "b"}});
+        assert!(!carries_author_identity("agent", "authored", &bare));
         assert!(!carries_author_identity("claim", "authored", &named));
         assert!(!carries_author_identity("agent", "asserts", &named));
         assert_eq!(AUTHORED_IDENTITY_KEYS, ["author_name", "replaces_author"]);
+    }
+
+    #[test]
+    fn every_field_of_the_author_record_is_withheld_and_the_marker_stays() {
+        let bare = serde_json::json!({"position": 0, "ingest_written": {"tool": "t", "by": "b"}});
+        for field in AUTHOR_RECORD_FIELDS {
+            let mut props = bare.clone();
+            props["ingest_written"][field] = "x".into();
+            assert!(
+                carries_author_identity("agent", "authored", &props),
+                "{field}"
+            );
+            strip_author_identity(&mut props);
+            assert_eq!(props, bare, "{field}");
+        }
     }
 
     #[test]

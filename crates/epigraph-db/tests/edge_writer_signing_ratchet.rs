@@ -105,6 +105,8 @@ const CALLS: &[&str] = &[
     // The document ingest's marked writer's primitive: one row of a fact per
     // ingest principal (`ingest_written.rs`).
     "EdgeRepository::create_if_absent_for_ingest_principal_signed_conn(",
+    // The operator's author replacement record: takes the walk's key.
+    "epigraph_db::record_author_replacement_signed_conn(",
     // A public plan's `executes` edge through migration 414's definer
     // (`add_step` when the caller does not write the plan's group): a signed
     // twin taking the transport's key.
@@ -644,10 +646,19 @@ const REGISTER: &[Site] = &[
     // The document ingest's writer of the edges a provenance read trusts
     // (`authored`, paper and agent `asserts`): the walks call it with their
     // `edge_signing_key()`, so their counts above are the edges they write
-    // directly.
+    // directly. The one body behind `create_ingest_written_edge_if_absent_conn`
+    // and `create_ingest_author_edge_if_absent_conn`.
     site(
         "crates/epigraph-db/src/repos/ingest_written.rs",
-        "create_ingest_written_edge_if_absent_conn",
+        "write_ingest_edge_conn",
+        1,
+        Signed,
+    ),
+    // The operator's author replacement on an edge of its own, when the
+    // replacing author's signed `authored` edge already existed.
+    site(
+        "crates/epigraph-db/src/repos/ingest_written.rs",
+        "record_author_replacement_signed_conn",
         1,
         Signed,
     ),
@@ -711,12 +722,14 @@ const REGISTER: &[Site] = &[
     // The one document walk (the full and the spine ingests, backlog
     // 3716a30b; in the service crate since 15f37caf): its two unmarked edge writes (an unmapped plan edge and the
     // processed_by stamp), plus the ingest record after the paper's asserts
-    // edge on the created and on the converged branch. The marked edges go
-    // through `create_ingest_written_edge_if_absent_conn`.
+    // edge on the created and on the converged branch, and the operator's
+    // author replacement record. The marked edges go through
+    // `create_ingest_written_edge_if_absent_conn`, an author's through
+    // `create_ingest_author_edge_if_absent_conn`.
     site(
         "crates/epigraph-service/src/ingest_walk.rs",
         "walk_document",
-        4,
+        5,
         Signed,
     ),
     // The same walk's claim-to-claim `decomposes_to` plan edge, under its own

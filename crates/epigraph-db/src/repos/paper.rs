@@ -1037,9 +1037,12 @@ impl PaperRepository {
     /// never as a plain author: the same predicate the agent card counts by
     /// ([`crate::agent_lookup::authorship_pending_sql`]).
     ///
-    /// One row per authorship EDGE: every principal whose ingest names an
-    /// author keeps an edge of its own (`crate::ingest_written`), so an author
-    /// two principals' ingests named is listed once per principal, each row
+    /// One row per author and INGEST PRINCIPAL: every principal whose ingest
+    /// names an author keeps an edge of its own (`crate::ingest_written`), and
+    /// where one principal has several in-force edges for one author (two rows
+    /// of a document merged into one) the author is listed from the edge not
+    /// awaiting countersignature, then the oldest. An author two principals'
+    /// ingests named is listed once per principal, each row
     /// with its own `written_by`. A reader groups by `written_by`; it never
     /// shows one principal's rows beside another's claims.
     ///
@@ -1085,17 +1088,25 @@ impl PaperRepository {
     ) -> Result<Vec<PaperAuthorListing>, DbError> {
         let sql = viewer.splice(
             &format!(
-                "SELECT {columns} \
-                   FROM edges e \
-                   JOIN agents a ON a.id = e.source_id \
-                  WHERE e.target_id = $1 AND {authored} \
-                    AND ($2::text IS NULL OR {written_by} = $2::text) \
-                    /* {{EDGE_VISIBILITY:e}} */ \
-                  ORDER BY {order} \
+                "SELECT d.agent, d.name, d.position, d.role, d.affiliations, \
+                        d.pending, d.ingested_by, d.written_by \
+                   FROM (SELECT DISTINCT ON (e.source_id, {written_by}) \
+                                {columns}, {pos}, e.created_at, e.id \
+                           FROM edges e \
+                           JOIN agents a ON a.id = e.source_id \
+                          WHERE e.target_id = $1 AND {authored} \
+                            AND ($2::text IS NULL OR {written_by} = $2::text) \
+                            /* {{EDGE_VISIBILITY:e}} */ \
+                          ORDER BY e.source_id, {written_by}, {pending}, \
+                                   e.created_at, e.id) \
+                        AS d(agent, name, position, role, affiliations, pending, \
+                             ingested_by, written_by, pos, at, edge) \
+                  ORDER BY d.pos NULLS LAST, d.at, d.edge \
                   LIMIT $3",
                 columns = author_listing_columns(),
                 authored = authored_in_force_readable(),
-                order = AUTHOR_LISTING_ORDER,
+                pos = AUTHOR_LISTING_POSITION,
+                pending = crate::agent_lookup::authorship_pending_sql("e"),
                 written_by = crate::repos::ingest_written::ingest_written_by_sql("e"),
             ),
             4,
@@ -1602,7 +1613,7 @@ impl PaperRepository {
                         e.properties ->> '{name}', \
                         {pending}, \
                         CASE WHEN {pending} THEN e.properties ->> '{ingested_by}' END, \
-                        {written_by} \
+                        {written_by}, e.properties -> '{marker}' \
                    FROM edges e \
                   WHERE e.target_id = $1 AND e.target_type = 'paper' \
                     AND e.source_type = 'agent' AND e.relationship = 'authored' \
@@ -1615,6 +1626,7 @@ impl PaperRepository {
                 ingested_by = AUTHORED_INGESTED_BY_KEY,
                 written_by = crate::repos::ingest_written::ingest_written_by_sql("e"),
                 in_force = crate::repos::edge::EDGE_IN_FORCE,
+                marker = crate::repos::ingest_written::INGEST_WRITTEN_PROPERTY,
             ),
             2,
         );
@@ -1627,6 +1639,7 @@ impl PaperRepository {
             bool,
             Option<String>,
             Option<String>,
+            Option<serde_json::Value>,
         );
         let mut q = sqlx::query_as::<_, Row>(&sql).bind(paper_id);
         if let Some(g) = viewer.group_bind() {
@@ -1636,8 +1649,25 @@ impl PaperRepository {
             .await?
             .into_iter()
             .map(
-                |(edge_id, agent_id, position, explicit, author_name, pending, by, written)| {
+                |(
+                    edge_id,
+                    agent_id,
+                    position,
+                    explicit,
+                    author_name,
+                    pending,
+                    by,
+                    written,
+                    marker,
+                )| {
+                    let field = |f: &str| {
+                        let value = marker.as_ref()?.get(f)?.as_str()?;
+                        Some(value.to_string())
+                    };
                     PaperAuthorEdge {
+                        orcid: field(crate::repos::ingest_written::AUTHOR_ORCID_FIELD),
+                        orcid_spelling: field(crate::repos::ingest_written::AUTHOR_SPELLING_FIELD),
+                        recorded_name: field(crate::repos::ingest_written::AUTHOR_NAME_FIELD),
                         edge_id,
                         agent_id,
                         position,
@@ -1658,9 +1688,15 @@ impl PaperRepository {
     /// itself recorded. The replacing author's own in-force, ingest-written
     /// `authored` edge into the paper names the removed agent
     /// ([`AUTHORED_REPLACES_KEY`]), which only the maintenance replacement
-    /// writes. A retraction nothing recorded, or one matched only by position
-    /// or spelling, is no replacement and is not listed. The document walk's
-    /// name path never credits a listed agent again.
+    /// writes; or, when that author already had an `authored` edge here, its
+    /// separate [`crate::AUTHOR_REPLACEMENT_RELATIONSHIP`] record names it,
+    /// counted while the SAME ingest's own `authored` edge of that author is
+    /// in force (so a declined authorship ends both forms alike), the
+    /// condition [`Self::recorded_author_replacements_conn`] counts it under:
+    /// a record that reader does not count withholds no credit. A retraction
+    /// nothing recorded, or one matched only by position or spelling, is no
+    /// replacement and is not listed. The document walk's name path never
+    /// credits a listed agent again.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails.
@@ -1679,13 +1715,28 @@ impl PaperRepository {
                     AND EXISTS (SELECT 1 FROM edges rp \
                                  WHERE rp.target_id = $1 AND rp.target_type = 'paper' \
                                    AND rp.source_type = 'agent' \
-                                   AND rp.relationship = 'authored' \
                                    AND {in_force_rp} AND {marked_rp} \
                                    AND rp.properties ->> '{replaces}' = e.source_id::text \
+                                   AND (rp.relationship = 'authored' \
+                                        OR (rp.relationship = '{record}' \
+                                            AND EXISTS ( \
+                                                SELECT 1 FROM edges ra \
+                                                 WHERE ra.source_id = rp.source_id \
+                                                   AND ra.source_type = 'agent' \
+                                                   AND ra.target_id = $1 \
+                                                   AND ra.target_type = 'paper' \
+                                                   AND ra.relationship = 'authored' \
+                                                   AND {in_force_ra} AND {marked_ra} \
+                                                   AND {same_ingest} \
+                                                   /* {{EDGE_VISIBILITY:ra}} */))) \
                                    /* {{EDGE_VISIBILITY:rp}} */) \
                     /* {{EDGE_VISIBILITY:e}} */",
                 in_force = crate::repos::edge::EDGE_IN_FORCE,
                 in_force_rp = crate::repos::edge::EDGE_IN_FORCE.replace("e.", "rp."),
+                in_force_ra = crate::repos::edge::EDGE_IN_FORCE.replace("e.", "ra."),
+                marked_ra = crate::repos::ingest_written::ingest_written_edge_sql("ra"),
+                same_ingest = crate::repos::ingest_written::same_ingest_sql("ra", "rp"),
+                record = crate::AUTHOR_REPLACEMENT_RELATIONSHIP,
                 marked_rp = crate::repos::ingest_written::ingest_written_edge_sql("rp"),
                 replaces = AUTHORED_REPLACES_KEY,
             ),
@@ -1711,7 +1762,10 @@ impl PaperRepository {
     /// * Y's in-force, ingest-written `authored` row on the paper names X
     ///   under [`AUTHORED_REPLACES_KEY`], which only the maintenance
     ///   replacement writes, and was written by one of `writers` (the
-    ///   ingests that recorded the claim through this document);
+    ///   ingests that recorded the claim through this document); or Y's
+    ///   [`crate::AUTHOR_REPLACEMENT_RELATIONSHIP`] record there does (the
+    ///   replacement found Y already an author and could not edit its signed
+    ///   row), while the SAME ingest's own `authored` row of Y is in force;
     /// * Y's row was written at or after EVERY retraction of `creator`'s rows
     ///   of X: the replacement writes the key only once its own retraction
     ///   retracted X (in the same transaction, so at the same `now()`), so a
@@ -1750,7 +1804,17 @@ impl PaperRepository {
                 "SELECT DISTINCT rp.source_id, e.source_id, {written_rp} \
                    FROM edges e \
                    JOIN edges rp \
-                     ON {authored_rp} AND {in_force_rp} AND {marked_rp} \
+                     ON rp.target_id = $1 AND rp.target_type = 'paper' \
+                    AND rp.source_type = 'agent' \
+                    AND (rp.relationship = 'authored' \
+                         OR (rp.relationship = '{record}' \
+                             AND EXISTS (SELECT 1 FROM edges ra \
+                                          WHERE {authored_ra} \
+                                            AND ra.source_id = rp.source_id \
+                                            AND {in_force_ra} AND {marked_ra} \
+                                            AND {same_ingest} \
+                                            /* {{EDGE_VISIBILITY:ra}} */))) \
+                    AND {in_force_rp} AND {marked_rp} \
                     AND rp.properties ->> '{replaces}' = e.source_id::text \
                     AND {written_rp} = ANY($4::text[]) \
                   WHERE {authored_e} \
@@ -1767,7 +1831,11 @@ impl PaperRepository {
                 written_rp = written("rp"),
                 written_e = written("e"),
                 written_k = written("k"),
-                authored_rp = authored("rp"),
+                authored_ra = authored("ra"),
+                in_force_ra = in_force("ra"),
+                marked_ra = crate::repos::ingest_written::ingest_written_edge_sql("ra"),
+                same_ingest = crate::repos::ingest_written::same_ingest_sql("ra", "rp"),
+                record = crate::AUTHOR_REPLACEMENT_RELATIONSHIP,
                 authored_e = authored("e"),
                 authored_k = authored("k"),
                 in_force_rp = in_force("rp"),
@@ -1936,8 +2004,11 @@ pub const AUTHORED_INGESTED_BY_KEY: &str = crate::agent_lookup::AUTHORSHIP_INGES
 /// walk writes it only when its retraction actually retracted an `authored`
 /// edge, which only a maintenance connection can do (an application session
 /// is refused before anything is written), and it is a reserved edge key
-/// ([`crate::RESERVED_EDGE_PROPERTIES`]), so no generic writer sets it. It is
-/// the one signal [`PaperRepository::retracted_author_ids_conn`] reads.
+/// ([`crate::RESERVED_EDGE_PROPERTIES`]), so no generic writer sets it. When
+/// the replacing agent already had an `authored` edge into the paper, the same
+/// key sits on a separate [`crate::AUTHOR_REPLACEMENT_RELATIONSHIP`] edge
+/// instead (a signed edge is never edited). It is the one signal
+/// [`PaperRepository::retracted_author_ids_conn`] reads.
 pub const AUTHORED_REPLACES_KEY: &str = "replaces_author";
 
 /// The refusal for an application edge write whose `properties` carry
@@ -1980,6 +2051,23 @@ pub struct PaperAuthorEdge {
     /// ingest-written marker (`crate::ingest_written_by_sql`); `None` for an
     /// edge the walk did not mark (written before the marker existed).
     pub written_by: Option<Uuid>,
+    /// The canonical ORCID the ingest matched this author on, from its
+    /// marker's author record (`crate::AuthorRecord`).
+    pub orcid: Option<String>,
+    /// On an ORCID-matched author, the spelling it was ingested under.
+    pub orcid_spelling: Option<String>,
+    /// The normalised name the ingest recorded for an author it knows by
+    /// name only.
+    pub recorded_name: Option<String>,
+}
+
+impl PaperAuthorEdge {
+    /// Written by the ingest's name path: neither for an `agent_id` nor
+    /// matched on an ORCID.
+    #[must_use]
+    pub fn by_name(&self) -> bool {
+        !self.explicit && self.orcid.is_none()
+    }
 }
 
 /// What [`PaperRepository::list_authors_bounded`] returns: per paper, its
@@ -1996,9 +2084,14 @@ pub type BoundedAuthorListings =
 /// `oauth:<client row id>` placeholder a nameless service principal carries
 /// (migration 322, operator ruling C7); its position, role and affiliations are the
 /// ingester's edge data and shown as for any author.
+///
+/// An author matched on ORCID is one node for every spelling, so a named one
+/// is listed under the spelling THIS paper's ingest recorded
+/// ([`crate::AuthorRecord`]), not under the name its node carries.
 fn author_listing_columns() -> String {
     format!(
-        "a.id, CASE WHEN public.epigraph_human_named_to_viewer(a.id) THEN a.display_name \
+        "a.id, CASE WHEN public.epigraph_human_named_to_viewer(a.id) \
+                    THEN COALESCE(e.properties -> '{marker}' ->> '{spelling}', a.display_name) \
                     ELSE public.epigraph_unnamed_agent_name(a.id) END, \
          CASE WHEN e.properties ->> 'position' ~ '^[0-9]{{1,9}}$' \
               THEN (e.properties ->> 'position')::bigint END, \
@@ -2008,6 +2101,8 @@ fn author_listing_columns() -> String {
          {pending}, \
          CASE WHEN {pending} THEN e.properties ->> '{ingested_by}' END, \
          {written_by}",
+        marker = crate::repos::ingest_written::INGEST_WRITTEN_PROPERTY,
+        spelling = crate::repos::ingest_written::AUTHOR_SPELLING_FIELD,
         pending = crate::agent_lookup::authorship_pending_sql("e"),
         ingested_by = AUTHORED_INGESTED_BY_KEY,
         written_by = crate::repos::ingest_written::ingest_written_by_sql("e"),
@@ -2031,10 +2126,6 @@ fn authored_in_force_readable() -> String {
 /// integer.
 const AUTHOR_LISTING_POSITION: &str = "CASE WHEN e.properties ->> 'position' ~ '^[0-9]{1,9}$' \
      THEN (e.properties ->> 'position')::bigint END";
-
-/// The listing order: the extraction's position (missing last), then age.
-const AUTHOR_LISTING_ORDER: &str = "CASE WHEN e.properties ->> 'position' ~ '^[0-9]{1,9}$' \
-     THEN (e.properties ->> 'position')::bigint END NULLS LAST, e.created_at, e.id";
 
 type AuthorListingRow = (
     Uuid,
@@ -2073,6 +2164,8 @@ fn author_listing(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaperAuthorListing {
     pub agent_id: Uuid,
+    /// This paper's own spelling for an author its ingest matched on ORCID,
+    /// else the agent's name (both only where the reader may see it named).
     pub display_name: Option<String>,
     /// `properties.position` (the extraction's index), when it is a
     /// non-negative integer.

@@ -3593,6 +3593,58 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          nothing a viewer could filter; the walk spends its viewer on the stamp.",
     ),
     (
+        "ingest_written.rs",
+        "create_ingest_author_edge_if_absent_conn",
+        "WRITE. create_ingest_written_edge_if_absent_conn for an author's `authored` edge, with \
+         the ingest's author record inside the marker (backlog def105f5); the same one writer.",
+    ),
+    (
+        "ingest_written.rs",
+        "write_ingest_edge_conn",
+        "WRITE. The one body behind create_ingest_written_edge_if_absent_conn and \
+         create_ingest_author_edge_if_absent_conn: the marked INSERT on `edges`, authorised by \
+         edges_tenancy's WITH CHECK on the walk's stamped transaction; it reads nothing a viewer \
+         could filter.",
+    ),
+    (
+        "ingest_author.rs",
+        "key_holder_conn",
+        "UNTENANTED. The public `agents` row holding a public key, or one group's own author \
+         node by its scoped key (backlog def105f5): `agents` has no visibility column, and its \
+         row security (migration 405) hides another group's node from the walk's stamped \
+         transaction. Returns an id and the stored name, which the ingest compares with the \
+         document's own spelling and never outputs.",
+    ),
+    (
+        "ingest_author.rs",
+        "registered_name_conn",
+        "UNTENANTED. The name an agent was registered under, from its `agent.registered` event \
+         (backlog def105f5): `events` has no visibility column. Compared with the document's own \
+         spelling for a node renamed since, and never output.",
+    ),
+    (
+        "ingest_author.rs",
+        "lock_identities_conn",
+        "LOCK. Transaction advisory locks on the author identities an ingest is about to create \
+         (backlog def105f5); touches no table.",
+    ),
+    (
+        "ingest_written.rs",
+        "record_author_replacement_signed_conn",
+        "WRITE. One signed, marked `agent -author_replacement-> paper` (or, beside a legacy \
+         unmarked row, `agent -authored-> paper`) INSERT through \
+         EdgeRepository::create_signed_conn on the document walk's own transaction, authorised \
+         by edges_tenancy's WITH CHECK. Its one read is the dedup probe that picks the shape; \
+         its answer is not returned.",
+    ),
+    (
+        "ingest_written.rs",
+        "declare_ingest_authorship",
+        "SESSION SETTING. Sets or clears migration 399's transaction-local declaration \
+         `INGEST_AUTHORSHIP_SETTING` around record_author_replacement_signed_conn's INSERT; \
+         touches no table, so there is nothing a viewer could filter.",
+    ),
+    (
         "claim_ingest.rs",
         "declare_ingest_record",
         "SESSION SETTING. Sets or clears migration 399's transaction-local declaration \

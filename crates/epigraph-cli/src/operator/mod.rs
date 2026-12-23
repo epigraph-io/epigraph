@@ -311,6 +311,7 @@ pub mod admin_scopes;
 pub mod agent_scopes;
 pub mod approve_client;
 pub mod arm;
+pub mod author_orcid_report;
 pub mod authority_scope;
 pub mod backfill_markers;
 pub mod bind;

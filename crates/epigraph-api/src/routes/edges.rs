@@ -770,8 +770,9 @@ pub struct NeighborhoodResponse {
 ///   equivalence, which gets an `evidential_support` BP factor)
 ///   (`epigraph_core::edge::relationships::EQUIVALENT_TO_NOT_WRITTEN`, 400)
 /// - the document ingest's own provenance (a paper's `asserts` or
-///   `authored`, `authored` into a paper, `ingested_claim`), in any
-///   spelling, is refused by name (`epigraph_db::INGEST_ONLY_REFUSAL`, 400)
+///   `authored`, `authored` into a paper, `ingested_claim`,
+///   `author_replacement`), in any spelling, is refused by name
+///   (`epigraph_db::INGEST_ONLY_REFUSAL`, 400)
 /// - a WORKFLOW source, in any case, is refused by name: every edge from a
 ///   workflow is written only through the workflow tools
 ///   (`epigraph_db::workflow_source_edge_refusal`, `WSE01`, 403)
@@ -1708,7 +1709,7 @@ pub async fn patch_edge(
     // `DbError::NotFound` (an edge the caller cannot see) maps to 404 through
     // the From impl in crates/epigraph-api/src/errors.rs.
     let mut tx = state.write_as(&viewer, "patch_edge").await?;
-    let updated = match EdgeRepository::update_valid_to_and_properties(
+    let mut updated = match EdgeRepository::update_valid_to_and_properties(
         &mut tx,
         id,
         request.valid_to,
@@ -1727,6 +1728,12 @@ pub async fn patch_edge(
         }
         Err(e) => return Err(e.into()),
     };
+    // The response is a read of the stored row, as `list_edges` is.
+    epigraph_db::AgentDisclosureRepository::redact_authored_edges(
+        &mut tx,
+        std::slice::from_mut(&mut updated),
+    )
+    .await?;
     // A patch that took the edge out of force withdraws it (migration 120);
     // a future-dated `valid_to` withdraws nothing yet and records nothing.
     if request.valid_to.is_some() {

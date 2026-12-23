@@ -144,6 +144,7 @@
 //!     epigraph-operator backfill-evidence-edges [--batch-size N] [--max-batches N] \
 //!         [--apply --confirm-count N --manifest-out ev-edges-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-evidence-edges --manifest ev-edges-1.jsonl [--apply]
+//!     epigraph-operator author-orcid-report [--limit N]
 //!     epigraph-operator legacy-dedup-residue [--sample N] [--sample-p1 N] [--limit N] \
 //!         [--batch-size N] [--apply --confirm-count N --manifest-out ldr-strip-1.jsonl \
 //!          --reason TEXT]
@@ -282,13 +283,13 @@
 use clap::{Parser, Subcommand};
 use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
-    self, admin_scopes, approve_client, arm, authority_scope, backfill_markers, bind,
-    binding_client, clear_belief_cache, client_scope, client_status, confirmations, custodian,
-    dcr_sweep, default_group, delete_frames, elevation, evidence_edges, factor_audit,
-    frame_belief_profile, group_role, hallucination_screen, hash_agent_duplicates, hide, human,
-    legacy, legacy_dedup_residue, link, merge_papers, paper_correct, passkey, privatization,
-    reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows, restrict,
-    retire_link, reverse, role_agent, role_restore, split_paper, system_agent,
+    self, admin_scopes, approve_client, arm, author_orcid_report, authority_scope,
+    backfill_markers, bind, binding_client, clear_belief_cache, client_scope, client_status,
+    confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation, evidence_edges,
+    factor_audit, frame_belief_profile, group_role, hallucination_screen, hash_agent_duplicates,
+    hide, human, legacy, legacy_dedup_residue, link, merge_papers, paper_correct, passkey,
+    privatization, reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows,
+    restrict, retire_link, reverse, role_agent, role_restore, split_paper, system_agent,
     team_authority_reader, team_group, type_retirements, withdraw_claims, workflow_edges,
     workflow_submitter, write_scopes,
 };
@@ -2274,6 +2275,17 @@ enum Command {
     AgentScopes {
         #[command(subcommand)]
         act: AgentScopesAct,
+    },
+    /// The papers with a DOI whose authors have no ORCID recorded by the
+    /// document ingest, with counts, as JSON on stdout. Reads in one READ
+    /// ONLY transaction; no mode writes anything or calls a network service.
+    AuthorOrcidReport {
+        /// Papers listed (the counts always cover all of them).
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// `statement_timeout` for the read.
+        #[arg(long, default_value = "5min")]
+        statement_timeout: String,
     },
     /// Report-only data-quality screens of stored claims for likely
     /// hallucinations (backlog a784836c). No mode writes anything: each
@@ -5031,6 +5043,13 @@ async fn main_inner() -> anyhow::Result<i32> {
             )
             .await?;
             Ok(if apply && r.held > 0 { 3 } else { 0 })
+        }
+        Command::AuthorOrcidReport {
+            limit,
+            statement_timeout,
+        } => {
+            author_orcid_report::run(&mut conn, limit, &statement_timeout, &mut stdout).await?;
+            Ok(0)
         }
         Command::LegacyDedupResidue { .. } => {
             let opts = residue_opts.expect("built above");

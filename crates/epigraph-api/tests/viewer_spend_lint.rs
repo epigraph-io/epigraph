@@ -879,15 +879,18 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &["sqlx::query_as(SELECT).fetch_optional"],
     ),
     // write: the `edge.updated` / `edge.retired` events are `events` inserts
-    // on the patch's transaction (backlog 8fcc36a0).
+    // on the patch's transaction (backlog 8fcc36a0). stamped: the response's
+    // author record, as in `list_edges`; no SQL: `slice::from_mut`.
     (
         "edges.rs",
         "patch_edge",
         &[
+            "AgentDisclosureRepository::redact_authored_edges",
             "EdgeRepository::update_valid_to_and_properties",
             "EdgeRepository::withdraw_edge_bbas_conn",
             "EventRepository::publish_or_log_conn",
             "EventRepository::publish_or_log_conn",
+            "slice::from_mut",
         ],
     ),
     // gated (both claims through the viewer) then write.

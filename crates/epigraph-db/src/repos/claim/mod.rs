@@ -1597,7 +1597,7 @@ pub const SUPERSEDE_ACT_KEY_RESERVED: &str =
 /// | `ingest_written` | 198/208 `edges_ingest_written_guard`, `IWE01` | [`crate::INGEST_WRITTEN_SETTING`] |
 /// | `supersede_act` | 399 `edges_reserved_act_keys_guard`, `REK01` | [`SUPERSEDE_ACT_SETTING`] |
 /// | `ingested_by`, `created_claim`, `ingest_authors` on `paper -ingested_claim-> claim` | 399, `REK02` | [`crate::INGEST_RECORD_SETTING`] |
-/// | `ingested_by`, `replaces_author` on `agent -authored-> paper` | 399, `REK03` | [`crate::INGEST_AUTHORSHIP_SETTING`] |
+/// | `ingested_by`, `replaces_author` on `agent -authored-> paper` (`replaces_author` also on `agent -author_replacement-> paper`) | 399, `REK03` | [`crate::INGEST_AUTHORSHIP_SETTING`] |
 ///
 /// Each owning act declares its setting with `set_config(.., true)` around its
 /// own INSERT, inside a savepoint of its own, and clears it again. KNOWN
