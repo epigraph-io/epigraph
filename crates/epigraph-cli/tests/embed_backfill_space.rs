@@ -592,6 +592,85 @@ async fn three_unanswered_requests_end_the_run_only_if_the_probe_fails(pool: PgP
     }
 }
 
+/// Only unanswered requests in a row ask the probe: an answer between them
+/// shows that the server is there, even if the probe would fail.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_answer_between_unanswered_requests_starts_the_count_again(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-mixed").await;
+    for text in ["slow 1", "good 1", "slow 2", "good 2", "slow 3", "good 3"] {
+        viewer_fixture::seed_group_claim(&pool, agent, group, text).await;
+    }
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let mut provider = ChangesClaims::new(&pool, group, Vec::new());
+    provider.hung = true;
+    let done = backfill_space(&pool, &viewer, &provider, world.space, 100)
+        .await
+        .expect("run");
+    assert_eq!((done.written, done.failed, done.stopped), (3, 3, false));
+}
+
+/// While the probe is answered, whole pages of failing claims do not end the
+/// run, whatever the page size.
+#[sqlx::test(migrations = "../../migrations")]
+async fn whole_failed_pages_do_not_end_the_run_while_the_probe_is_answered(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-pages").await;
+    for i in 0..10 {
+        viewer_fixture::seed_group_claim(&pool, agent, group, &format!("slow {i}")).await;
+    }
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    for limit in 1..=3 {
+        viewer_fixture::seed_group_claim(&pool, agent, group, &format!("good {limit}")).await;
+        let provider = ChangesClaims::new(&pool, group, Vec::new());
+        let done = backfill_space(&pool, &viewer, &provider, world.space, limit)
+            .await
+            .expect("run");
+        assert_eq!(
+            (done.written, done.failed, done.stopped),
+            (1, 10, false),
+            "limit {limit}"
+        );
+    }
+}
+
+/// A run that ends early exits 2 even if no claim failed: here the space is
+/// retired by the commit that stores the first vector.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stopped_run_with_no_failed_claim_exits_2(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-stopped").await;
+    for text in ["one", "two"] {
+        viewer_fixture::seed_group_claim(&pool, agent, group, text).await;
+    }
+    sqlx::raw_sql(
+        "CREATE FUNCTION retire_the_space() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER \
+           SET search_path = public AS $$ \
+         BEGIN \
+             UPDATE embedding_spaces SET retired_at = now() WHERE id = NEW.space_id; \
+             RETURN NULL; \
+         END $$; \
+         CREATE TRIGGER retire_the_space AFTER INSERT ON claim_embeddings \
+             FOR EACH ROW EXECUTE FUNCTION retire_the_space();",
+    )
+    .execute(&pool)
+    .await
+    .expect("retire the space on the first vector");
+
+    let out = world.run(&["--space", SPACE]).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("1 claims embedded in space local-test-4, 0 skipped, 0 failed"),
+        "CALIBRATION: nothing failed: {stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("the embedding space is retired"),
+        "{stderr}"
+    );
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+}
+
 /// A refusal that is not about the claim's state is a failure, not a skip.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_vector_the_space_refuses_is_a_failure(pool: PgPool) {
