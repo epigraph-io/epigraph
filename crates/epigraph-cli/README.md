@@ -62,7 +62,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `backfill_factors` | one-shot | Tier A factor backfill (evidence phase, edge rewire phases). `--limit`/`--offset` page the evidence and edge phases by claim; exit 1 when a row failed. |
 | `restore_edge_factors` | one-shot | Undoes a targeted edge-factor rewire's row writes by compare-and-swap. *Undo path* of `backfill_factors`'s rewire phases. |
 | `refresh_truth_mirrors` | one-shot | Compare-and-set refresh of `claims.truth_value` copies of an old belief cache, from recompute wave files, and its undo. |
-| `retire_match_candidates` | one-shot | Retires listed match candidates and retracts the evidential edges they promoted (a same-source provenance leak). |
+| `retire_match_candidates` | one-shot | Retires listed match candidates and retracts the evidential edges they promoted (a same-source provenance leak), all or nothing, with a new undo record per run. |
 | `backfill_evidence_type` | one-shot | Types legacy mass-function rows whose provenance determines their evidence type (backlog `bc06ec6f`). |
 | `replay_beta_track` | one-shot | Rebuilds the Beta-Bernoulli track of claims still on the prior by replaying their BBAs. |
 | `rebuild_moved_beta_tracks` | one-shot | Rebuilds the Beta-Bernoulli track of claims moved to a new audience before the act rebuilt it (backlog `6e4ff46e`). |

@@ -8,15 +8,16 @@
 //! that are same-paper (or otherwise same-source) leaks. This binary retires
 //! them.
 //!
-//! Retirement is NOT just an edge delete. The `edges_auto_factor` AFTER INSERT
-//! trigger (migration 001; corroborates strength from score in migration 038)
-//! auto-creates a `factors` row keyed by `properties->>'source_edge_id'`, and
-//! there is NO delete trigger — so deleting the edge alone leaves the factor
-//! (and its `bp_messages`) corroborating in the belief graph. This mirrors the
-//! proven cull pattern of `migration 012_cull_low_similarity_corroborates`:
-//! per matcher edge, delete `bp_messages` -> `factors` -> `edges`, all keyed by
-//! `source_edge_id`, in ONE transaction. Then flip the candidates to `stale`
-//! and emit the affected claim ids.
+//! Each candidate goes through the online retirement's own function,
+//! `MatchCandidateRepo::retire_conn`: it flips the candidate to `stale`,
+//! retracts the matcher edges between its two claims (`valid_to`; the rows
+//! stay) and deletes what was derived from them, the `factors` (which no
+//! trigger removes), their `bp_messages` and the edges' BBAs.
+//!
+//! ALL OR NOTHING. The run is one transaction. It locks the listed candidates
+//! and their matcher edges, reads the undo record under those locks, writes it
+//! to `--dump` and only then retires. If what the retirement changed is not
+//! what the record holds, or any candidate fails, nothing is committed.
 //!
 //! Bulk-only as of the `retire` verdict on
 //! `POST /api/v1/match_candidates/:id/decide` and its
@@ -36,17 +37,12 @@
 //! fed no cache and is left alone, as the online path's per-candidate guard
 //! leaves it.
 //!
-//! Two gaps to the online retirement remain, both older than the
-//! re-derivation: this binary does not delete matcher-edge-keyed
-//! `mass_functions` (keyed on the edge's slot; the online path's
-//! `delete_edge_bbas`), so it passes `invalidated = 0` and a DS re-derivation
-//! would fold such a BBA back in (prod measured 0 of them on 2026-08-19); and
-//! neither the retirement nor the re-derivation writes a `security_events`
-//! audit row, where the online path records `cascade.admin_applied` and
-//! `cascade.belief_rederived`.
+//! One gap to the online retirement remains: the re-derivation writes no
+//! `security_events` row of its own (the online path's
+//! `cascade.belief_rederived`). The retirement does
+//! (`match_candidates.bulk_retired`, with `--reason`), in its transaction.
 //!
-//! Earlier
-//! revisions sent the operator to `POST /api/v1/bp/propagate` instead, on the
+//! Earlier revisions sent the operator to `POST /api/v1/bp/propagate` instead, on the
 //! grounds that a matcher promotion writes no `mass_functions` (measured on
 //! prod 2026-08-19: 716 `cross_source_matcher` edges, 715 derived `factors`,
 //! **0** `mass_functions` keyed on a matcher edge), so a DS
@@ -66,20 +62,32 @@
 //! confirmed same-source pair is a leak, so deleting by (pair, source) is both
 //! correct and robust.
 //!
-//! Dry-run by default. `--apply` performs the writes. The set of edges that
-//! would be / were deleted is always dumped to `--dump` first, as an undo
-//! record.
+//! Dry-run by default. `--apply` performs the writes. Both write `--dump`: the
+//! full rows, as stored before the run, of every listed candidate, matcher
+//! edge, factor, `bp_messages` row and edge BBA. The file is created new, so an
+//! undo record is never overwritten: give the dry run and the apply their own.
+//!
+//! Exit 3 when a listed id is not a candidate (the others are still done, and
+//! it is named), 1 on a failure, 0 otherwise.
 //!
 //! Usage:
-//!     retire_match_candidates --ids-file leaked.txt --dump /tmp/deleted_edges.json
-//!     retire_match_candidates --ids-file leaked.txt --dump /tmp/deleted_edges.json \
+//!     retire_match_candidates --ids-file leaked.txt --dump /tmp/planned.json
+//!     retire_match_candidates --ids-file leaked.txt --dump /tmp/retired.json \
 //!         --affected-out /tmp/affected_claims.txt --apply
 
-use clap::Parser;
-use sqlx::Row;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::PathBuf;
+
+use anyhow::Context;
+use clap::Parser;
+use epigraph_db::MatchCandidateRepo;
+use serde_json::Value;
+use sqlx::PgConnection;
 use uuid::Uuid;
+
+/// `security_events.event_type` of an applied run.
+const EVENT_RETIRED: &str = "match_candidates.bulk_retired";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -92,8 +100,8 @@ struct Args {
     #[arg(long)]
     ids_file: PathBuf,
 
-    /// Where to write the JSON dump of edges that will be / were deleted
-    /// (undo record). Written in BOTH dry-run and apply.
+    /// Where to write the undo record, the JSON of every row the run will
+    /// change or changed. Written in BOTH dry-run and apply; must not exist.
     #[arg(long)]
     dump: PathBuf,
 
@@ -109,7 +117,7 @@ struct Args {
     #[arg(long)]
     apply: bool,
 
-    /// Rationale recorded on the retired candidates.
+    /// Why, recorded in the undo record and in the audit row.
     #[arg(
         long,
         default_value = "retired: same-source leak (derive_source_key relational-DOI provenance fix)"
@@ -117,84 +125,123 @@ struct Args {
     reason: String,
 }
 
-/// One candidate row we were asked to retire.
-struct Candidate {
-    id: Uuid,
-    a: Uuid,
-    b: Uuid,
-    status: String,
-}
-
-/// An edge slated for deletion, captured for the undo dump.
+/// The undo record: every row the run changes, whole, as stored before it.
 #[derive(serde::Serialize)]
-struct DeletedEdge {
-    edge_id: Uuid,
-    source_id: Uuid,
-    source_type: String,
-    target_id: Uuid,
-    target_type: String,
-    relationship: String,
-    properties: serde_json::Value,
-    created_at: String,
+struct Dump<'a> {
+    tool: &'static str,
+    mode: &'static str,
+    reason: &'a str,
+    missing: &'a [Uuid],
+    candidates: &'a [Value],
+    edges: &'a [Value],
+    factors: &'a [Value],
+    bp_messages: &'a [Value],
+    mass_functions: &'a [Value],
 }
 
+/// Rows of `sql` (one `jsonb` column) for the ids `$1`.
+async fn images(conn: &mut PgConnection, sql: &str, ids: &[Uuid]) -> anyhow::Result<Vec<Value>> {
+    sqlx::query_scalar(sql)
+        .bind(ids)
+        .fetch_all(conn)
+        .await
+        .with_context(|| format!("reading the undo record: {sql}"))
+}
+
+/// The UUID in `row[key]`.
+fn id_in(row: &Value, key: &str) -> anyhow::Result<Uuid> {
+    row[key]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .with_context(|| format!("no {key} in {row}"))
+}
+
+/// The ids of `path`, each once, in id order (the order they are locked in).
 fn read_ids(path: &PathBuf) -> anyhow::Result<Vec<Uuid>> {
     let text = std::fs::read_to_string(path)?;
-    let mut out = Vec::new();
+    let mut out = BTreeSet::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        out.push(Uuid::parse_str(line)?);
+        out.insert(Uuid::parse_str(line)?);
     }
-    Ok(out)
-}
-
-/// Canonical unordered pair key so reversed candidates collapse to one pair.
-fn pair_key(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
-    if a <= b {
-        (a, b)
-    } else {
-        (b, a)
-    }
+    Ok(out.into_iter().collect())
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    let ids = read_ids(&args.ids_file)?;
+    if ids.is_empty() {
+        anyhow::bail!("no candidate ids in {}", args.ids_file.display());
+    }
+    // Before the database: a path already taken holds an earlier undo record.
+    let mut dump = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&args.dump)
+        .with_context(|| format!("create --dump {} (it must not exist)", args.dump.display()))?;
+
+    // Until the COMMIT is attempted a failure has changed nothing, and an
+    // undo record of nothing would only be in the next run's way.
+    let mut committing = false;
+    let done = run(&args, &ids, &mut dump, &mut committing).await;
+    if done.is_err() && !committing {
+        let _ = std::fs::remove_file(&args.dump);
+    }
+    let missing = done?;
+    if missing > 0 {
+        eprintln!("{missing} requested id(s) were not found (named above)");
+        std::process::exit(3);
+    }
+    Ok(())
+}
+
+/// Returns how many of `ids` are not candidates. `committing` is set once the
+/// changes may have been committed.
+async fn run(
+    args: &Args,
+    ids: &[Uuid],
+    dump: &mut std::fs::File,
+    committing: &mut bool,
+) -> anyhow::Result<usize> {
     // Corpus-wide, and it writes: the retirement UPDATEs must match the rows
     // the operator named, not the subset an application connection can see.
     // See `epigraph_cli::MaintenancePool`.
     let maint = epigraph_cli::MaintenancePool::connect("retire_match_candidates")
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let pool = maint.pool().clone();
-
-    let ids = read_ids(&args.ids_file)?;
-    if ids.is_empty() {
-        anyhow::bail!("no candidate ids in {}", args.ids_file.display());
-    }
     println!("Requested retirement of {} candidate id(s).", ids.len());
+    let mut tx = maint.pool().begin().await?;
 
-    // Load the candidate rows. Report any missing / already-decided.
-    let rows =
-        sqlx::query("SELECT id, claim_a, claim_b, status FROM match_candidates WHERE id = ANY($1)")
-            .bind(&ids)
-            .fetch_all(&pool)
-            .await?;
-    let candidates: Vec<Candidate> = rows
+    // Locked from here to the end, so nothing is decided between what the
+    // undo record says and what the retirement does.
+    let candidates = images(
+        &mut tx,
+        "SELECT to_jsonb(m) FROM match_candidates m WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        ids,
+    )
+    .await?;
+    let mut found: Vec<(Uuid, String)> = Vec::new();
+    let mut pairs: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+    let mut affected_claims: BTreeSet<Uuid> = BTreeSet::new();
+    for c in &candidates {
+        let (a, b) = (id_in(c, "claim_a")?, id_in(c, "claim_b")?);
+        found.push((
+            id_in(c, "id")?,
+            c["status"].as_str().unwrap_or("?").to_string(),
+        ));
+        // Unordered, so reversed candidates collapse to one pair.
+        pairs.insert((a.min(b), a.max(b)));
+        affected_claims.extend([a, b]);
+    }
+    let missing: Vec<Uuid> = ids
         .iter()
-        .map(|r| Candidate {
-            id: r.get("id"),
-            a: r.get("claim_a"),
-            b: r.get("claim_b"),
-            status: r.get("status"),
-        })
+        .copied()
+        .filter(|i| !found.iter().any(|(f, _)| f == i))
         .collect();
-
-    let found: BTreeSet<Uuid> = candidates.iter().map(|c| c.id).collect();
-    let missing: Vec<Uuid> = ids.iter().copied().filter(|i| !found.contains(i)).collect();
     if !missing.is_empty() {
         println!(
             "WARNING: {} requested id(s) not found in match_candidates:",
@@ -204,27 +251,16 @@ async fn main() -> anyhow::Result<()> {
             println!("  missing: {m}");
         }
     }
-    let non_promoted: Vec<&Candidate> = candidates
-        .iter()
-        .filter(|c| c.status != "promoted")
-        .collect();
+    let non_promoted: Vec<&(Uuid, String)> =
+        found.iter().filter(|(_, s)| s != "promoted").collect();
     if !non_promoted.is_empty() {
         println!(
             "NOTE: {} candidate(s) are not currently 'promoted' (status will still be set to stale):",
             non_promoted.len()
         );
-        for c in &non_promoted {
-            println!("  {} status={}", c.id, c.status);
+        for (id, status) in &non_promoted {
+            println!("  {id} status={status}");
         }
-    }
-
-    // Dedup to unique unordered claim pairs.
-    let mut pairs: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
-    let mut affected_claims: BTreeSet<Uuid> = BTreeSet::new();
-    for c in &candidates {
-        pairs.insert(pair_key(c.a, c.b));
-        affected_claims.insert(c.a);
-        affected_claims.insert(c.b);
     }
     println!(
         "{} candidate(s) -> {} unique claim pair(s), {} affected claim endpoint(s).",
@@ -233,51 +269,81 @@ async fn main() -> anyhow::Result<()> {
         affected_claims.len()
     );
 
-    // Find every matcher-created edge between each pair (either direction),
-    // scoped by the cross_source_matcher provenance marker.
-    let mut deleted: Vec<DeletedEdge> = Vec::new();
-    let mut rel_counts: std::collections::BTreeMap<String, usize> = Default::default();
-    for (a, b) in &pairs {
-        let erows = sqlx::query(
-            "SELECT id, source_id, source_type, target_id, target_type, relationship, \
-                    properties, created_at \
-             FROM edges \
-             WHERE ((source_id = $1 AND target_id = $2) OR (source_id = $2 AND target_id = $1)) \
-               AND properties->>'source' = 'cross_source_matcher'",
-        )
-        .bind(a)
-        .bind(b)
-        .fetch_all(&pool)
-        .await?;
-        for r in erows {
-            let relationship: String = r.get("relationship");
-            *rel_counts.entry(relationship.clone()).or_default() += 1;
-            let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
-            deleted.push(DeletedEdge {
-                edge_id: r.get("id"),
-                source_id: r.get("source_id"),
-                source_type: r.get("source_type"),
-                target_id: r.get("target_id"),
-                target_type: r.get("target_type"),
-                relationship,
-                properties: r.get("properties"),
-                created_at: created_at.to_rfc3339(),
-            });
-        }
+    // The rows `MatchCandidateRepo::retire_conn` selects, by the same rule:
+    // every matcher edge between a listed pair, either way round.
+    let found_ids: Vec<Uuid> = found.iter().map(|(id, _)| *id).collect();
+    let edges = images(
+        &mut tx,
+        "SELECT to_jsonb(e) FROM edges e \
+          WHERE e.properties->>'source' = 'cross_source_matcher' \
+            AND EXISTS (SELECT 1 FROM match_candidates m WHERE m.id = ANY($1) \
+                           AND ((e.source_id = m.claim_a AND e.target_id = m.claim_b) \
+                             OR (e.source_id = m.claim_b AND e.target_id = m.claim_a))) \
+          ORDER BY e.id FOR UPDATE OF e",
+        &found_ids,
+    )
+    .await?;
+    let mut rel_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut edge_ids: Vec<Uuid> = Vec::new();
+    for e in &edges {
+        *rel_counts
+            .entry(e["relationship"].as_str().unwrap_or("?"))
+            .or_default() += 1;
+        edge_ids.push(id_in(e, "id")?);
     }
     println!(
         "Found {} matcher edge(s) to delete. Relationship distribution:",
-        deleted.len()
+        edges.len()
     );
     for (rel, n) in &rel_counts {
         println!("  {rel}: {n}");
     }
+    let factors = images(
+        &mut tx,
+        "SELECT to_jsonb(f) FROM factors f WHERE f.properties->>'source_edge_id' = ANY($1::uuid[]::text[]) \
+          ORDER BY f.id FOR UPDATE",
+        &edge_ids,
+    )
+    .await?;
+    let bp_messages = images(
+        &mut tx,
+        "SELECT to_jsonb(b) FROM bp_messages b WHERE b.factor_id IN \
+           (SELECT id FROM factors WHERE properties->>'source_edge_id' = ANY($1::uuid[]::text[])) FOR UPDATE",
+        &edge_ids,
+    )
+    .await?;
+    let mass_functions = images(
+        &mut tx,
+        "SELECT to_jsonb(m) FROM mass_functions m \
+          WHERE m.slot_kind = 'edge' AND m.slot_id = ANY($1) AND m.retracted_at IS NULL \
+          ORDER BY m.id FOR UPDATE",
+        &edge_ids,
+    )
+    .await?;
 
-    // Always dump the target edges first — this is the undo record.
-    std::fs::write(&args.dump, serde_json::to_string_pretty(&deleted)?)?;
+    serde_json::to_writer_pretty(
+        &mut *dump,
+        &Dump {
+            tool: "retire_match_candidates",
+            mode: if args.apply { "apply" } else { "dry-run" },
+            reason: &args.reason,
+            missing: &missing,
+            candidates: &candidates,
+            edges: &edges,
+            factors: &factors,
+            bp_messages: &bp_messages,
+            mass_functions: &mass_functions,
+        },
+    )?;
+    dump.write_all(b"\n")?;
+    dump.sync_all().context("syncing --dump")?;
     println!(
-        "Dumped {} edge(s) to {}",
-        deleted.len(),
+        "Dumped {} candidate(s), {} edge(s), {} factor(s), {} bp_message(s) and {} BBA(s) to {}",
+        candidates.len(),
+        edges.len(),
+        factors.len(),
+        bp_messages.len(),
+        mass_functions.len(),
         args.dump.display()
     );
 
@@ -296,76 +362,84 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if !args.apply {
-        println!("\nDRY RUN — no writes performed. Re-run with --apply to execute.");
-        return Ok(());
+        tx.rollback().await?;
+        println!(
+            "\nDRY RUN — no writes performed. Re-run with --apply and another --dump to execute."
+        );
+        return Ok(missing.len());
     }
 
-    // APPLY: one transaction. Per edge, mirror migration 012's cull order
-    // (bp_messages -> factors -> edge), all keyed by source_edge_id. Then flip
-    // every requested candidate to stale.
-    let mut tx = pool.begin().await?;
-    let mut bp_deleted = 0u64;
-    let mut factors_deleted = 0u64;
-    let mut edges_deleted = 0u64;
-    // The endpoints of the edges this run withdrew something from: the only
-    // claims whose cache a removed belief input can have fed. Per edge, not
-    // per batch, so a mixed batch leaves a pending pair's endpoints alone.
+    let mut retired_edges: BTreeSet<Uuid> = BTreeSet::new();
+    let (mut edges_deleted, mut factors_deleted) = (0u64, 0u64);
+    let (mut bp_deleted, mut bbas_deleted) = (0u64, 0u64);
+    // The endpoints of the pairs this run withdrew something from: the only
+    // claims whose cache a removed belief input can have fed. Per candidate,
+    // not per batch, so a mixed batch leaves a pending pair's endpoints alone.
     let mut withdrawn_endpoints: BTreeSet<Uuid> = BTreeSet::new();
-    for e in &deleted {
-        let mut withdrew_here = 0u64;
-        let eid_text = e.edge_id.to_string();
-        let r = sqlx::query(
-            "DELETE FROM bp_messages WHERE factor_id IN \
-             (SELECT id FROM factors WHERE properties->>'source_edge_id' = $1)",
-        )
-        .bind(&eid_text)
-        .execute(&mut *tx)
-        .await?;
-        bp_deleted += r.rows_affected();
-        withdrew_here += r.rows_affected();
-
-        let r = sqlx::query("DELETE FROM factors WHERE properties->>'source_edge_id' = $1")
-            .bind(&eid_text)
-            .execute(&mut *tx)
-            .await?;
-        factors_deleted += r.rows_affected();
-        withdrew_here += r.rows_affected();
-
-        // Retraction, matching the online path (`MatchCandidateRepo::retire`).
-        // This operator binary performs the same act, so it must not be the one
-        // place that still destroys the edge and its `properties.decided_by`.
-        let r = sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1 AND valid_to IS NULL")
-            .bind(e.edge_id)
-            .execute(&mut *tx)
-            .await?;
-        edges_deleted += r.rows_affected();
-        withdrew_here += r.rows_affected();
-        if withdrew_here > 0 {
-            withdrawn_endpoints.insert(e.source_id);
-            withdrawn_endpoints.insert(e.target_id);
+    for (id, status) in &found {
+        let done = MatchCandidateRepo::retire_conn(&mut tx, *id, None, Some(status))
+            .await
+            .with_context(|| format!("retiring candidate {id}; nothing was committed"))?;
+        retired_edges.extend(done.retracted_edges.iter().map(|e| e.edge_id));
+        edges_deleted += done.edges_retracted;
+        factors_deleted += done.factors_deleted;
+        bp_deleted += done.bp_messages_deleted;
+        bbas_deleted += done.bbas_invalidated;
+        if done.edges_retracted
+            + done.factors_deleted
+            + done.bp_messages_deleted
+            + done.bbas_invalidated
+            > 0
+        {
+            withdrawn_endpoints.extend(done.affected_claims);
         }
     }
-
-    // Flip every requested (found) candidate to stale.
-    let found_ids: Vec<Uuid> = candidates.iter().map(|c| c.id).collect();
-    let r = sqlx::query(
-        "UPDATE match_candidates \
-         SET status = 'stale', decided_at = now(), verifier_rationale = $2 \
-         WHERE id = ANY($1)",
+    let recorded = (
+        edge_ids.iter().copied().collect::<BTreeSet<_>>(),
+        factors.len() as u64,
+        bp_messages.len() as u64,
+        mass_functions.len() as u64,
+    );
+    let changed = (retired_edges, factors_deleted, bp_deleted, bbas_deleted);
+    anyhow::ensure!(
+        changed == recorded,
+        "the retirement changed rows the undo record does not hold (a concurrent write): \
+         changed {changed:?}, recorded {recorded:?}; nothing was committed, run it again"
+    );
+    epigraph_db::SecurityEventRepository::log_conn(
+        &mut tx,
+        &epigraph_db::SecurityEventRow {
+            id: Uuid::new_v4(),
+            event_type: EVENT_RETIRED.to_string(),
+            agent_id: None,
+            success: Some(true),
+            details: serde_json::json!({
+                "tool": "retire_match_candidates",
+                "reason": args.reason,
+                "candidates": found_ids,
+                "edges": edge_ids,
+                "edges_retracted_now": edges_deleted,
+                "factors_deleted": factors_deleted,
+                "bp_messages_deleted": bp_deleted,
+                "bbas_invalidated": bbas_deleted,
+            }),
+            ip_address: None,
+            user_agent: None,
+            correlation_id: None,
+            created_at: chrono::Utc::now(),
+        },
     )
-    .bind(&found_ids)
-    .bind(&args.reason)
-    .execute(&mut *tx)
-    .await?;
-    let candidates_staled = r.rows_affected();
-
+    .await
+    .context("writing the audit row; nothing was committed")?;
+    *committing = true;
     tx.commit().await?;
 
     println!("\nAPPLIED:");
     println!("  bp_messages deleted: {bp_deleted}");
     println!("  factors deleted:     {factors_deleted}");
     println!("  edges deleted:       {edges_deleted}");
-    println!("  candidates -> stale: {candidates_staled}");
+    println!("  edge BBAs deleted:   {bbas_deleted}");
+    println!("  candidates -> stale: {}", found.len());
 
     // Re-derive the belief of the endpoints this run withdrew something from,
     // from the `mass_functions` that survive, as the online retirement does
@@ -373,7 +447,7 @@ async fn main() -> anyhow::Result<()> {
     // withdrew nothing (never promoted, or retired already) fed no cache.
     if withdrawn_endpoints.is_empty() {
         println!("\nNothing was withdrawn, so no belief was re-derived.");
-        return Ok(());
+        return Ok(missing.len());
     }
     let endpoints: Vec<Uuid> = withdrawn_endpoints.into_iter().collect();
     let mut session = maint
@@ -382,7 +456,10 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("maintenance viewer: {e}"))?;
     let (conn, viewer) = session.split();
     let report = epigraph_engine::retraction_cascade::cascade_after_edge_withdrawal(
-        conn, viewer, &endpoints, 0,
+        conn,
+        viewer,
+        &endpoints,
+        bbas_deleted,
     )
     .await;
     println!(
@@ -412,5 +489,5 @@ async fn main() -> anyhow::Result<()> {
             report.errors.len()
         );
     }
-    Ok(())
+    Ok(missing.len())
 }
