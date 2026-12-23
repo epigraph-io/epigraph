@@ -10,10 +10,12 @@
 //!   private → a team the caller writes by its own membership, never by an
 //!   operated agent (migration 242);
 //! * `POST /api/v1/claims/narrow` `{claim_ids, to: group | private, reason}`:
-//!   a person takes their OWN claims back from public to their group, or
-//!   from a team to their home group, admitted only when no current reader
-//!   loses them or inside the undo window of their own publicize or share
-//!   (migration 396; refused `SHR11` / `SHR13` otherwise);
+//!   a person takes claims back from public to their group, or from a team
+//!   to their home group, admitted when the claims are their own and no
+//!   current reader loses them, or inside the undo window of their own
+//!   publicize or share (migration 396; refused `SHR11` / `SHR13` otherwise).
+//!   Taking a publicize or a share back needs a registered person's own
+//!   sign-in, as those acts do (migration 455);
 //! * `PUT /api/v1/agents/me/default-group` `{group_id}` | `{private: true}` |
 //!   `{}` / `null`: the caller's default (D-V1; private since migration 209);
 //! * `PUT /api/v1/agents/:id/default-group`, the same body: the default of an

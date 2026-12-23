@@ -433,7 +433,8 @@ it never answers `shared` or writes the audit row for a claim it did not move. V
 `group`, so this is not a widening and the GUC is not armed. Propagation re-owns the derived
 rows. Pinned evidence keeps its pin owner. Edges take the meet as usual, since narrowing and
 group-to-group moves are not blocked. One `security_events` row, `claim.shared_with_team`, is
-written. `narrow_claims` (396) is the way back; there is no `team → other team`.
+written. `narrow_claims` (396) is the way back, and since 455 it asks for what the act asks: a
+registered person, signed in as themselves. There is no `team → other team`.
 
 **Saved revisions (migration 456, share-with-team ruling R9).** With `p_hull` the act also moves
 the claims' saved revisions: the `supersedes` chain both ways and the step-lineage siblings, to a
