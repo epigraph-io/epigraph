@@ -1211,7 +1211,28 @@ async fn an_author_with_other_private_work_is_not_shared(pool: PgPool) {
 // 5. At the same time
 // ===========================================================================
 
-/// Two groups publicize one ORCID at once: one public node.
+/// Returns once `n` sessions of this database wait for a lock, one of them for
+/// an advisory one.
+async fn queued(pool: &PgPool, n: i64) {
+    loop {
+        let (waiting, on_identity): (i64, bool) = sqlx::query_as(
+            "SELECT count(DISTINCT l.pid), COALESCE(bool_or(l.locktype = 'advisory'), false) \
+               FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+              WHERE NOT l.granted AND a.datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("pg_locks");
+        if waiting >= n && on_identity {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Two groups publicize one ORCID at once: one public node. Both acts are under
+/// way before either gets the identity: one waits for it, the other for it or
+/// for the first act.
 #[sqlx::test(migrations = "../../migrations")]
 async fn two_groups_publicizing_one_orcid_at_once_leave_one_public_node(pool: PgPool) {
     let (a, ga) = fixture::seed_human_operator(&pool, "aw-race-a").await;
@@ -1237,7 +1258,21 @@ async fn two_groups_publicizing_one_orcid_at_once_leave_one_public_node(pool: Pg
         )
         .await;
         let (ca, cb) = ([da.claim], [db.claim]);
-        tokio::join!(publicize(&pool, a, &ca), publicize(&pool, b, &cb));
+        let mut gate = pool.begin().await.expect("tx");
+        epigraph_db::IngestAuthorRepository::lock_identities_conn(
+            &mut gate,
+            &[format!("public:orcid:{orcid}")],
+        )
+        .await
+        .expect("the identity's lock");
+        let acts = async { tokio::join!(publicize(&pool, a, &ca), publicize(&pool, b, &cb)) };
+        tokio::pin!(acts);
+        tokio::select! {
+            _ = &mut acts => panic!("round {round}: an act did not wait for the identity"),
+            () = queued(&pool, 2) => {}
+        }
+        gate.commit().await.expect("release");
+        acts.await;
         let public: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM agents WHERE id IN ($1, $2) AND scope_group_id IS NULL",
         )
@@ -1269,12 +1304,10 @@ async fn publicize_waits_for_an_ingest_of_the_same_author(pool: PgPool) {
     let claims = [d.claim];
     let act = publicize(&pool, a, &claims);
     tokio::pin!(act);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(1500), &mut act)
-            .await
-            .is_err(),
-        "the act waits"
-    );
+    tokio::select! {
+        _ = &mut act => panic!("the act did not wait for the ingest"),
+        () = queued(&pool, 1) => {}
+    }
     let s: Uuid = sqlx::query_scalar(
         "INSERT INTO agents (public_key, display_name, key_kind) \
          VALUES (sha256('aw-ingest'), 'Ada I', 'seed-derived') RETURNING id",
